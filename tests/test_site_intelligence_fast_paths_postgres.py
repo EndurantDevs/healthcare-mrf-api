@@ -12,8 +12,10 @@ import asyncpg
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import make_url, text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
+from api.endpoint import site_intelligence
 from db import procedure_taxonomy_signal_sql as taxonomy_signal_sql
 from db.plan_release_storage import storage_identifier, storage_relation
 
@@ -689,3 +691,58 @@ async def test_named_taxonomy_publication_preserves_incumbent_and_exact_rollback
         await connection.execute(f'DROP SCHEMA IF EXISTS "{source_schema}" CASCADE')
         await connection.execute(f"DROP ROLE IF EXISTS {writer_role}, {api_reader_role}, {publisher_role}")
         await connection.close()
+
+
+_ZCTA_POLYGONS_BY_ZIP = {
+    # Inside a 5 km circle around the center, crossing it, and far outside it.
+    "60601": "MULTIPOLYGON(((-87.621 41.879,-87.619 41.879,-87.619 41.881,-87.621 41.881,-87.621 41.879)))",
+    "60602": "MULTIPOLYGON(((-87.621 41.78,-87.619 41.78,-87.619 41.98,-87.621 41.98,-87.621 41.78)))",
+    "60999": "MULTIPOLYGON(((-88.51 42.49,-88.49 42.49,-88.49 42.51,-88.51 42.51,-88.51 42.49)))",
+    # Its 1,430 km top edge bows north to about 50.43N, past the planar envelope that ends at 50N.
+    "59999": "MULTIPOLYGON(((-100 49,-80 49,-80 50,-100 50,-100 49)))",
+    # Near the margin's limit: this 50-degree top edge at 70N bows north to about 71.74N.
+    "99999": "MULTIPOLYGON(((-170 69,-120 69,-120 70,-170 70,-170 69)))",
+}
+
+
+@pytest.mark.asyncio
+async def test_radius_zip_overlap_weights_postgis(monkeypatch):
+    """Weight NAD83 ZCTA polygons against a WGS84 radius on real PostGIS."""
+    dsn = os.getenv(POSTGRES_DSN_ENV)
+    if not dsn:
+        pytest.skip(f"{POSTGRES_DSN_ENV} is required")
+    database = f"site_zcta_test_{uuid.uuid4().hex[:16]}"
+    admin = await asyncpg.connect(dsn)
+    await admin.execute(f'CREATE DATABASE "{database}"')
+    engine = create_async_engine(make_url(_async_dsn(dsn)).set(database=database), pool_size=1, max_overflow=0)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("CREATE EXTENSION postgis"))
+            await connection.execute(text("CREATE SCHEMA tiger"))
+            await connection.execute(
+                text("CREATE TABLE tiger.zcta5 (zcta5ce varchar(5) PRIMARY KEY, the_geom geometry(MultiPolygon,4269))")
+            )
+            await connection.execute(text("CREATE INDEX zcta5_the_geom_gist ON tiger.zcta5 USING gist (the_geom)"))
+            for zip_code, polygon in _ZCTA_POLYGONS_BY_ZIP.items():
+                await connection.execute(
+                    text("INSERT INTO tiger.zcta5 VALUES (:zip_code, ST_GeomFromText(:polygon, 4269))"),
+                    {"zip_code": zip_code, "polygon": polygon},
+                )
+        monkeypatch.setattr(site_intelligence, "_TABLE_EXISTS_CACHE", {})
+        async with AsyncSession(engine) as session:
+            weights_by_zip, tier = await site_intelligence._radius_zip_weights(session, 41.88, -87.62, 5 / 1.609344)
+        assert tier == "zcta_polygon_overlap"
+        assert set(weights_by_zip) == {"60601", "60602"}
+        assert weights_by_zip["60601"] == pytest.approx(1.0)
+        # 10 km of the 22.2 km strip lies inside the circle.
+        assert weights_by_zip["60602"] == pytest.approx(10 / 22.24, abs=0.02)
+        async with AsyncSession(engine) as session:
+            long_edge_weights_by_zip, _ = await site_intelligence._radius_zip_weights(session, 50.3, -90.0, 3.0)
+        assert set(long_edge_weights_by_zip) == {"59999"}
+        async with AsyncSession(engine) as session:
+            arctic_weights_by_zip, _ = await site_intelligence._radius_zip_weights(session, 71.6, -145.0, 2.0)
+        assert set(arctic_weights_by_zip) == {"99999"}
+    finally:
+        await engine.dispose()
+        await admin.execute(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+        await admin.close()
