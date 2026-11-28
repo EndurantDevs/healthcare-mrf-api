@@ -86,6 +86,16 @@ def _is_relations_current(source):
     )
 
 
+def _is_leaf_current(source, family_id):
+    """True when a family leaf already checks its own family instead of stored relation ids."""
+    return "landing_table_oid" not in source and f"f.family_id={family_id}" in source
+
+
+def _is_owner_gate_removed(source):
+    """True when a leaf no longer compares the caller with the function owner."""
+    return "INTO owner_name" not in source
+
+
 def _is_index_current(source):
     """True when index checks read relations by name and no longer compare owners."""
     return (
@@ -393,6 +403,11 @@ def _refresh_writers(schema):
         "guard_custom_import_build_graph",
     ):
         _refresh(f"{quoted}.{name}()", _without_trigger_owner_gate)
+    _refresh_family_leaves(bulk, legacy, storage, quoted)
+
+
+def _refresh_family_leaves(bulk, legacy, storage, quoted):
+    """Rewrite each retained family's leaf writers; a leaf already in final form is kept."""
     families = op.get_bind().execute(
         text(f"SELECT family_id FROM {quoted}.custom_import_snapshot_family ORDER BY family_id")
     )
@@ -412,6 +427,9 @@ def _refresh_writers(schema):
                     identity,
                     lambda source, fn=transform, family=family_id: (
                         fn(source, family) if fn is _bulk_leaf else fn(source)
+                    ),
+                    current=lambda source, fn=transform, family=family_id: (
+                        _is_leaf_current(source, family) if fn is _bulk_leaf else _is_owner_gate_removed(source)
                     ),
                 )
 
