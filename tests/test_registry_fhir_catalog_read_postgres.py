@@ -68,6 +68,7 @@ async def catalog_database(monkeypatch):
         await connection.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
         await connection.execute(f'CREATE SCHEMA "{metadata}"; CREATE SCHEMA "{memberships}"')
         for table in (
+            "registry_fhir_catalog_observation",
             "registry_fhir_catalog_network",
             "registry_fhir_catalog_relationship",
             "registry_fhir_catalog_binding",
@@ -231,6 +232,54 @@ async def _source_plan(fixture, network_id, generation, source_id, plan_name):
     )
     relationship["plan"]["display_name"] = plan_name
     await _edge(fixture, network_id, relationship, binding_id=binding_id, source_generation=generation)
+
+
+async def _plan_alias_observation(fixture, generation, aliases):
+    await fixture.connection.execute(
+        f'INSERT INTO "{fixture.metadata}".registry_fhir_catalog_observation '
+        "(source_generation,resource_type,resource_id,observation_kind,ordinal,document_json) "
+        "VALUES($1,'InsurancePlan','plan-one','edge',0,$2::jsonb)",
+        generation,
+        json.dumps({"plan_aliases": aliases}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_aliases_follow_the_published_source_generation(catalog_database):
+    fixture = catalog_database
+    await _source_plan(fixture, 8, "d" * 64, "source-beta", "Regional Plan")
+    aliases = ["Regional PPO", "Régional Plan B"]
+    await _plan_alias_observation(fixture, "d" * 64, aliases)
+    await _plan_alias_observation(fixture, "e" * 64, [])
+    page = await _read(fixture)
+    plan_by_network = {
+        row["network_id"]: row["matching_relationships"]["items"][0]["plan"]
+        for row in page["items"]
+        if row["matching_relationships"]["items"]
+    }
+    assert plan_by_network[8]["aliases"] == aliases
+    assert plan_by_network[7]["aliases"] == []
+    assert all(not row["aliases"] for row in page["items"])
+
+
+@pytest.mark.asyncio
+async def test_missing_plan_observation_and_manual_relationship_keep_their_shape(catalog_database):
+    fixture = catalog_database
+    manual_by_field = {
+        **relationship_document(),
+        "relationship_id": "f" * 64,
+        "source_id": "registry-manual",
+        "organization_reference": None,
+        "company_role": None,
+        "plan": None,
+    }
+    await _edge(fixture, 7, manual_by_field)
+    page = await _read(fixture, network_id=7)
+    relationships = page["items"][0]["matching_relationships"]
+    assert relationships["total"] == 2
+    first, second = relationships["items"]
+    assert first["plan"] == {**relationship_document()["plan"], "aliases": []}
+    assert second["plan"] is None
 
 
 @pytest.mark.asyncio
@@ -594,12 +643,15 @@ async def test_visibility_precedes_counts(catalog_database):
     second["relationship_id"] = "2" * 64
     second["group"]["group_id"] = SECOND_GROUP
     second["group"]["display_name"] = "Other Parent"
-    await _edge(fixture, 7, second)
+    await _edge(fixture, 7, second, source_generation="f" * 64)
+    await _plan_alias_observation(fixture, "e" * 64, ["First Edition"])
+    await _plan_alias_observation(fixture, "f" * 64, ["Second Edition"])
     assert (await _read(fixture))["items"][0]["matching_relationships"]["total"] == 2
     policy = RegistryOrganizationVisibility((), tuple(sorted((GROUP, SECOND_GROUP))))
     hidden = await _read(fixture, policy=policy)
     relationships = hidden["items"][0]["matching_relationships"]
     assert relationships["total"] == 1 and relationships["items"][0]["group"] is None
+    assert relationships["items"][0]["plan"]["aliases"] == ["Second Edition"]
     assert (await _read(fixture, catalog.FHIRCatalogQuery(group_id=GROUP), policy))["total"] == 0
     policy = RegistryOrganizationVisibility((COMPANY,), ())
     assert (await _read(fixture, catalog.FHIRCatalogQuery(plan_search="Gold"), policy))["total"] == 0

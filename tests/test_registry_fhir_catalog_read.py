@@ -55,6 +55,14 @@ def test_manual_company_link_does_not_invent_a_fhir_role():
         catalog._relationship_document({**relationship_by_field, "source_id": "sample-fhir"})
 
 
+@pytest.mark.parametrize("aliases", [None, "Alias", [None], [""], ["a" * 513], ["Alias", "Alias"], ["a"] * 101])
+def test_plan_rejects_malformed_aliases(aliases):
+    document = relationship_document()
+    document["plan"]["aliases"] = aliases
+    with pytest.raises(catalog.RegistryNetworkCatalogError):
+        catalog.fhir_catalog_relationship_document(document)
+
+
 def binding_document():
     return {
         "namespace": "source_binding",
