@@ -188,7 +188,18 @@ def _nullable_text(text, maximum):
 def _plan_document(plan):
     if plan is None:
         return
-    _object(plan, {"resource_id", "scope_path", "display_name", "valid_from", "valid_to"})
+    fields = {"resource_id", "scope_path", "display_name", "valid_from", "valid_to"}
+    if type(plan) is dict and "aliases" in plan:
+        fields.add("aliases")
+        aliases = plan["aliases"]
+        if type(aliases) is not list or len(aliases) > 100:
+            _invalid()
+        for alias in aliases:
+            if len(catalog_text(alias, 512).encode()) > 512:
+                _invalid()
+        if len(set(aliases)) != len(aliases):
+            _invalid()
+    _object(plan, fields)
     if type(plan["resource_id"]) is not str or _FHIR_ID.fullmatch(plan["resource_id"]) is None:
         _invalid()
     catalog_text(plan["scope_path"], 512)
@@ -612,7 +623,10 @@ WITH source_companies AS MATERIALIZED (
          AND lower(company.display_name) LIKE $7 ESCAPE '\'))
 ), {edge_networks}
 ), visible_edges AS NOT MATERIALIZED (
- SELECT network_id,visible_document,(CASE WHEN bool_or(redacted)
+ SELECT network_id,visible_document,
+   -- Use the source of the same representative relationship when redaction groups several documents.
+   (min(ARRAY[relationship_id,source_generation]))[2] AS source_generation,
+   (CASE WHEN bool_or(redacted)
      THEN encode(sha256(convert_to(visible_document::text,'UTF8')),'hex')
      ELSE min(relationship_id) END) COLLATE "default" AS relationship_id
  FROM matching_edges GROUP BY network_id,visible_document
@@ -703,10 +717,23 @@ _EDGE_NETWORKS_SQL = r"""edge_networks AS MATERIALIZED (
  WHERE ($5::uuid IS NOT NULL OR $6::uuid IS NOT NULL OR $7::text IS NOT NULL OR $8::text IS NOT NULL)
    AND ($7::text IS NULL OR edge.company_search LIKE $7 ESCAPE '\')"""
 
-_GROUPED_RELATIONSHIPS_SQL = r"""SELECT count(*) AS total,coalesce(jsonb_agg(numbered.visible_document
+
+# Each InsurancePlan edge carries the same plan-level aliases. Read one observation by primary key
+# for each returned plan, including from snapshots that predate aliases in the public response.
+def _plan_aliases_sql(control, document, source_generation):
+    return f"""CASE WHEN jsonb_typeof({document}->'plan')='object' THEN
+       jsonb_set({document},'{{plan,aliases}}',coalesce((
+         SELECT observation.document_json->'plan_aliases' FROM {control}.registry_fhir_catalog_observation observation
+         WHERE observation.source_generation={source_generation} AND observation.resource_type='InsurancePlan'
+           AND observation.resource_id={document}#>>'{{plan,resource_id}}'
+           AND observation.observation_kind='edge' AND observation.ordinal=0),'[]'::jsonb))
+     ELSE {document} END"""
+
+
+_GROUPED_RELATIONSHIPS_SQL = r"""SELECT count(*) AS total,coalesce(jsonb_agg({document}
        || jsonb_build_object('relationship_id',numbered.relationship_id) ORDER BY numbered.relationship_id)
      FILTER (WHERE numbered.position>$16 AND numbered.position<=$16+5),'[]'::jsonb) AS documents
-   FROM (SELECT edge.visible_document,edge.relationship_id,
+   FROM (SELECT edge.visible_document,edge.relationship_id,edge.source_generation,
        row_number() OVER (ORDER BY edge.relationship_id) AS position
      FROM visible_edges edge WHERE edge.network_id=page.network_id) numbered"""
 
@@ -765,7 +792,7 @@ _SUMMARY_RELATIONSHIPS_SQL = r""" CROSS JOIN LATERAL (
    FROM company_keys summary WHERE summary.network_id=page.network_id
  ) summary
  CROSS JOIN LATERAL (
-   SELECT summary.total,coalesce((SELECT jsonb_agg((edge.document_json-'relationship_id')
+   SELECT summary.total,coalesce((SELECT jsonb_agg({document}
        || jsonb_build_object('relationship_id',edge.relationship_id) ORDER BY edge.relationship_id)
      FROM unnest(summary.first_ids) first(relationship_id)
      JOIN {control}.registry_fhir_catalog_relationship edge
@@ -861,7 +888,13 @@ def _catalog_page_statement(snapshot, manifest, *, summary="", include_stats=Non
             network_stats_filter=stats_filter,
             network_stats_projection=stats_projection,
             edge_networks=edge_networks.format(control=control, plan_filter=plan_filter, plan_networks=plan_networks),
-            relationships=relationships.format(control=control, grouped=_GROUPED_RELATIONSHIPS_SQL),
+            relationships=relationships.format(
+                control=control,
+                document=_plan_aliases_sql(control, "edge.document_json", "edge.source_generation"),
+                grouped=_GROUPED_RELATIONSHIPS_SQL.format(
+                    document=_plan_aliases_sql(control, "numbered.visible_document", "numbered.source_generation")
+                ),
+            ),
             label_edges=label_edges,
             searched_networks=_SUMMARY_SEARCHED_NETWORKS_SQL if summary == "plan" else _SEARCHED_NETWORKS_SQL,
         ),
