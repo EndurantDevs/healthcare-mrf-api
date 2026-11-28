@@ -494,3 +494,73 @@ async def test_real_postgres_reader_does_not_create_missing_relation_window(
                     await publish_task
             await reader_database.disconnect()
             await observer_database.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_real_postgres_cutover_names_a_long_lock_holder_instead_of_waiting(monkeypatch):
+    async with _temporary_schema() as (publisher_database, schema):
+        reader_database = Database()
+        await reader_database.connect()
+        monkeypatch.setattr(entity_address_unified, "db", publisher_database)
+        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT", "20ms")
+        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_ATTEMPTS", "4800")
+        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_BACKOFF_MS", "20")
+        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_MAX_BACKOFF_MS", "50")
+        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LONG_BLOCKER_SECONDS", "1")
+        await _prepare_complete_live_and_stage(publisher_database, schema)
+        reader_ready, release_reader = asyncio.Event(), asyncio.Event()
+        reader_task = asyncio.create_task(
+            _hold_access_share_lock(reader_database, schema, reader_ready, release_reader)
+        )
+        try:
+            await reader_ready.wait()
+            reader_pid = await publisher_database.scalar(
+                "SELECT pid FROM pg_locks WHERE locktype = 'relation' AND granted AND mode = 'AccessShareLock' "
+                "AND relation = to_regclass(:relation) AND pid <> pg_backend_pid() LIMIT 1;",
+                relation=f"{schema}.entity_address_unified",
+            )
+            started = time.monotonic()
+            with pytest.raises(RuntimeError, match=f"pid={reader_pid} role="):
+                await entity_address_unified._publish_staged_entity_address_tables(
+                    schema,
+                    _StageTable,
+                    {},
+                    partial_support_patch=False,
+                    affected_group_table="",
+                    context=_candidate_context(schema),
+                )
+            assert 1 <= time.monotonic() - started < 5
+            assert await publisher_database.scalar(f"SELECT marker FROM {schema}.entity_address_unified;") == "old"
+        finally:
+            release_reader.set()
+            await reader_task
+            await reader_database.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_real_postgres_unprivileged_role_sees_another_roles_lock_holder():
+    from process import entity_address_cutover_blockers as cutover_blockers
+
+    async with _temporary_schema() as (database, schema):
+        await _prepare_complete_live_and_stage(database, schema)
+        reader_database, probe_role = Database(), f"eau_probe_{uuid.uuid4().hex[:12]}"
+        await reader_database.connect()
+        await database.status(f"CREATE ROLE {probe_role} NOLOGIN NOSUPERUSER;")
+        reader_ready, release_reader = asyncio.Event(), asyncio.Event()
+        reader_task = asyncio.create_task(
+            _hold_access_share_lock(reader_database, schema, reader_ready, release_reader)
+        )
+        try:
+            await reader_ready.wait()
+            async with database.transaction():
+                # The publisher role lacks pg_read_all_stats; pg_locks still names the other backend.
+                await database.status(f"SET LOCAL ROLE {probe_role};")
+                holder_rows = await database.all(
+                    cutover_blockers._HOLDERS_SQL, db_schema=schema, relation_names=["entity_address_unified"]
+                )
+            assert len(holder_rows) == 1 and holder_rows[0][0] != await database.scalar("SELECT pg_backend_pid();")
+        finally:
+            release_reader.set()
+            await reader_task
+            await reader_database.disconnect()
+            await database.status(f"DROP ROLE IF EXISTS {probe_role};")
