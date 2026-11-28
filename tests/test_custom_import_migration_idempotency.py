@@ -110,3 +110,23 @@ def test_layout_table_created_or_verified(monkeypatch, regclass, shapes, error):
     expected = '"control"' if regclass is None else '"pg_temp"'
     assert created_tables == [f"CREATE TABLE {expected}.custom_import_family_block_layout"]
     assert (regclass is not None) == ("DROP TABLE pg_temp.custom_import_family_block_layout" in statements)
+
+
+def test_family_leaf_checks_recognize_converted_leaves():
+    names = _load("20261114010000_custom_import_snapshot_names")
+    bulk = names._previous("20261005040000_custom_import_bulk_snapshot_writers")
+    statement_list = bulk._resource("snapshot_writers.sql")
+    leaf_list = [
+        statement.replace("__CANDIDATE__", "ci_snapshot_41")
+        for statement in statement_list
+        if any(statement.startswith(f"CREATE FUNCTION __CANDIDATE__.{name}(") for name in names._BULK_LEAVES)
+    ]
+    gated_list = [statement for statement in statement_list if "owner_name name;" in statement]
+    assert leaf_list and gated_list
+    for old in leaf_list:
+        converted = names._bulk_leaf(old, 41)
+        assert not names._is_leaf_current(old, 41)
+        assert names._is_leaf_current(converted, 41) and not names._is_leaf_current(converted, 42)
+    for old in gated_list:
+        assert not names._is_owner_gate_removed(old)
+        assert names._is_owner_gate_removed(names._without_owner_gate(old))
