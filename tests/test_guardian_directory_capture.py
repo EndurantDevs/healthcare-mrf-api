@@ -212,6 +212,70 @@ def test_retained_reservations_prevent_duplicate_attempts(capture):
     assert capture.lookup("search", "c") is None
 
 
+def _project_site(capture, key, site, *others):
+    capture.reserve("detail", key)
+    capture.retain("detail", key, b"{}")
+    capture.project(key, (site, *others))
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_conflicting_site_positions_remain_absent_after_restart(capture, order):
+    site_map = {"resourceType": "Location", "id": "site", "address": {"city": "Example"}}
+    role_map = {"resourceType": "PractitionerRole", "id": "role", "location": [{"reference": "Location/site"}]}
+    positions = [{"latitude": 40, "longitude": -80}, {"latitude": 40.001, "longitude": -80}]
+    _project_site(capture, "missing", site_map)
+    # Existing captures add the position ledger when reopened.
+    capture.db.execute("DROP TABLE ambiguous_site_position")
+    reopened = GuardianCapture(capture.db, "edition", 100, fresh=False)
+    first_map = {**site_map, "name": "First", "position": positions[order[0]]}
+    other_map = {
+        **site_map,
+        "name": "Second",
+        "position": positions[order[1]],
+        "telecom": [{"system": "phone", "value": "555-0100"}],
+    }
+    _project_site(reopened, "first", first_map, role_map)
+    _project_site(reopened, "equal", first_map)
+    assert list(reopened.iter_resources())[0]["position"] == positions[order[0]]
+    _project_site(reopened, "different", other_map)
+    restarted = GuardianCapture(capture.db, "edition", 100, fresh=False)
+    _project_site(restarted, "third", first_map)
+    _project_site(restarted, "missing-again", site_map)
+    assert list(restarted.iter_resources()) == [
+        {**site_map, "name": "First", "alias": ["Second"], "telecom": other_map["telecom"]},
+        role_map,
+    ]
+    assert restarted.db.execute("SELECT id FROM ambiguous_site_position").fetchall() == [("site",)]
+
+
+def test_unrelated_conflict_rolls_back_site_position_and_pending_detail(capture):
+    site_map = {
+        "resourceType": "Location",
+        "id": "site",
+        "address": {"city": "Example"},
+        "position": {"latitude": 40, "longitude": -80},
+    }
+    other_site_map = {**site_map, "id": "other"}
+    network_map = {"resourceType": "Organization", "id": "network", "name": "Example"}
+    _project_site(capture, "existing", site_map, network_map, other_site_map)
+    changed_map = {**site_map, "position": {"latitude": 40.1, "longitude": -80}}
+    with pytest.raises(ValueError, match="resource_payload_conflict"):
+        _project_site(capture, "new", changed_map, {**network_map, "name": "Different"})
+    assert list(capture.iter_resources()) == [other_site_map, site_map, network_map]
+    assert capture.projected_count() == 1 and capture.lookup("detail", "new") == b"{}"
+    assert capture.db.execute("SELECT count(*) FROM ambiguous_site_position").fetchone() == (0,)
+    with pytest.raises(ValueError, match="resource_payload_conflict"):
+        capture.project("new", [{**changed_map, "address": {"city": "Elsewhere"}}])
+    assert capture.db.execute("SELECT count(*) FROM ambiguous_site_position").fetchone() == (0,)
+    capture.project("new", [changed_map])
+    projected_resources = list(capture.iter_resources())
+    assert projected_resources == [
+        other_site_map,
+        {field: value for field, value in site_map.items() if field != "position"},
+        network_map,
+    ]
+
+
 def test_safe_circle_and_distinct_observation_coverage(capture):
     center = (40.0, -80.0)
     capture.observe(

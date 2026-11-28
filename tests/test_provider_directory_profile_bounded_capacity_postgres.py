@@ -122,6 +122,9 @@ async def _prepare(database, scenario):
     )
     delta = replace(_prepared_scenario_delta(scenario, lineage, oids, context.geometry), expected_evidence_rows=3)
     admission = await _delta_capacity_admission(database, lineage, context)
+    # The prepared delta has already finished writing all three staging relations.
+    for relation_name in ("evidence_stage", "affected_npi_stage", "profile_stage"):
+        await fhir.profile_capacity_projection.complete_relation_class(fhir, admission, relation_name)
     return delta, admission
 
 
