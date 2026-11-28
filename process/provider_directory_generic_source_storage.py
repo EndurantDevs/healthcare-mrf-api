@@ -1855,24 +1855,31 @@ def _verify_postal_cursors(directory, checkpoints, identity, expected_counts, ru
 
 def _covered_postal_counts(directory, leaves, identity, source_record, expected_counts):
     """Check the exact source, resource and partition identity for every finished leaf."""
+    from process.provider_directory_postal_checkpoint import UNREADABLE_SLOTS_SUFFIX
+
     resource_by_kind = {
         kind: resource
         for resource in expected_counts
         if (kind := directory._uhc_partition_checkpoint_type(source_record, resource))
     }
+    unreadable_by_kind = {f"{kind}{UNREADABLE_SLOTS_SUFFIX}": resource for kind, resource in resource_by_kind.items()}
     counts_by_resource = {}
     for leaf in leaves:
-        resource = resource_by_kind.get(leaf["checkpoint_type"])
+        checkpoint_type = leaf["checkpoint_type"]
+        is_unreadable = checkpoint_type in unreadable_by_kind
+        resource = unreadable_by_kind[checkpoint_type] if is_unreadable else resource_by_kind.get(checkpoint_type)
+        has_valid_counts = leaf["rows_fetched"] >= leaf["pages_fetched"] if is_unreadable else leaf["rows_fetched"] >= 0
         _require(
             leaf["dataset_id"] == identity["dataset_id"]
             and leaf["acquisition_root_run_id"] == identity["acquisition_root_run_id"]
             and resource is not None
             and _valid_postal_transition_leaf(directory, source_record, resource, leaf["partition_identity"])
             and leaf["pages_fetched"] > 0
-            and leaf["rows_fetched"] >= 0,
+            and has_valid_counts,
             "transition_checkpoint_changed",
         )
-        counts_by_resource[resource] = counts_by_resource.get(resource, 0) + leaf["rows_fetched"]
+        if not is_unreadable:
+            counts_by_resource[resource] = counts_by_resource.get(resource, 0) + leaf["rows_fetched"]
     return counts_by_resource
 
 
