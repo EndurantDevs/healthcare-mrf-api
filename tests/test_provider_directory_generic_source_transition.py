@@ -426,6 +426,46 @@ async def test_stopped_postal_scan_preserves_complete_cursors_leaves_and_uncover
     assert all(sql.startswith('UPDATE "source_schema"."provider_directory_endpoint_dataset"') for sql, _ in case.writes)
 
 
+@pytest.mark.asyncio
+async def test_stopped_postal_scan_preserves_unreadable_slot_leaves(case):
+    from process.provider_directory_postal_checkpoint import UNREADABLE_SLOTS_SUFFIX
+
+    counts = _attach_interrupted_postal_scan(case)
+    unreadable_type = case.postal_leaves[0]["checkpoint_type"] + UNREADABLE_SLOTS_SUFFIX
+    case.postal_leaves.append(
+        dict(
+            dataset_id=DATASET,
+            acquisition_root_run_id=ROOT,
+            checkpoint_type=unreadable_type,
+            partition_identity="12345-68",
+            pages_fetched=2,
+            rows_fetched=10,
+        )
+    )
+    transition = await _transition(case, counts)
+    assert transition["rows"] == 7 and transition["lineage_run_ids"] == [ROOT, FAILED]
+
+
+@pytest.mark.asyncio
+async def test_stopped_postal_scan_rejects_short_unreadable_slot_counts(case):
+    from process.provider_directory_postal_checkpoint import UNREADABLE_SLOTS_SUFFIX
+
+    counts = _attach_interrupted_postal_scan(case)
+    unreadable_type = case.postal_leaves[0]["checkpoint_type"] + UNREADABLE_SLOTS_SUFFIX
+    case.postal_leaves.append(
+        dict(
+            dataset_id=DATASET,
+            acquisition_root_run_id=ROOT,
+            checkpoint_type=unreadable_type,
+            partition_identity="12345-68",
+            pages_fetched=3,
+            rows_fetched=2,
+        )
+    )
+    with pytest.raises(GenericCandidateError, match="transition_checkpoint_changed"):
+        await _transition(case, counts)
+
+
 def _attach_copying_conversion(case, total_rows):
     """Attach an active legacy-to-compact conversion state matching the retained candidate."""
     document = case.header["candidate_storage_json"]

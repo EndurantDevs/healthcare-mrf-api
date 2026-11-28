@@ -2,6 +2,7 @@
 """Finalize retained REST input without converting an unfinished traversal to EOF."""
 
 import asyncio
+import re
 from dataclasses import replace
 
 from sqlalchemy import text
@@ -11,6 +12,8 @@ from process.import_completion_policy import (
     validate_completion_receipt,
     validate_completion_request,
 )
+
+_PARTITION_ERROR_COUNT = re.compile(r"partition_errors_([1-9][0-9]*)_last_")
 
 
 class CompletionNotAccepted(ValueError):
@@ -207,8 +210,8 @@ def _checkpoint_diagnostic(directory, resume):
     return diagnostic_by_field
 
 
-def _resource_retry_evidence(metrics_by_key, resource, previous_status):
-    stats = metrics_by_key.get("resource_fetch_stats", {}).get(resource, {})
+def _cooldown_retries(metrics_by_key, resource):
+    stats_by_field = metrics_by_key.get("resource_fetch_stats", {}).get(resource, {})
     # Canceled scans can retain running timings before producing final aggregate stats.
     active_timings = [
         group.get("resource_fetch_timing", {}).get(resource, {})
@@ -216,22 +219,145 @@ def _resource_retry_evidence(metrics_by_key, resource, previous_status):
         if isinstance(group, dict)
     ]
     retries = max(
-        [stats.get("pagination_cooldown_retries", 0)]
+        [stats_by_field.get("pagination_cooldown_retries", 0)]
         + [timing.get("pagination_cooldown_retries", 0) for timing in active_timings]
     )
+    return stats_by_field, retries
+
+
+def _resource_retry_evidence(metrics_by_key, resource, previous_status):
+    stats_by_field, retries = _cooldown_retries(metrics_by_key, resource)
     _require(type(retries) is int and retries >= 1, "retry_evidence_missing")
     return {
         "retries": retries,
-        "exhausted": stats.get("pagination_cooldown_exhausted_sources", 0) > 0,
+        "exhausted": stats_by_field.get("pagination_cooldown_exhausted_sources", 0) > 0,
         "operator_stopped": previous_status in {"canceled", "cancelled"},
     }
+
+
+def _settled_postal_scan(metrics_by_key, resource):
+    for group in metrics_by_key.get("active_source_groups", []):
+        if not isinstance(group, dict):
+            continue
+        scan_by_field = group.get("resource_scans", {}).get(resource)
+        if isinstance(scan_by_field, dict):
+            return scan_by_field
+    return {}
+
+
+def _partition_error_count(error_text):
+    if not isinstance(error_text, str):
+        return 0
+    matched = _PARTITION_ERROR_COUNT.match(error_text)
+    return int(matched.group(1)) if matched else 0
+
+
+async def _postal_checkpoint_evidence(directory, candidate, resource):
+    context = candidate.checkpoint_context
+    if (
+        context is None
+        or context.dataset_id != candidate.dataset_id
+        or context.acquisition_root_run_id != candidate.acquisition_root_run_id
+    ):
+        return None
+    source_by_field = {
+        "canonical_api_base": context.canonical_api_base,
+        "source_id": candidate.source_ids[0] if len(candidate.source_ids) == 1 else "",
+        "_partition_checkpoint_source_ids": tuple(candidate.source_ids),
+    }
+    checkpoint_type = directory._uhc_partition_checkpoint_type(source_by_field, resource)
+    if not checkpoint_type:
+        return None
+    completed_ids, pages_fetched, rows_fetched = await directory.postal_checkpoint.completed_partitions(
+        directory.db, directory._schema(), context, checkpoint_type
+    )
+    unreadable_ids, unreadable_pages, unreadable_slots = await directory.postal_checkpoint.unreadable_partitions(
+        directory.db, directory._schema(), context, checkpoint_type
+    )
+    return {
+        "completed_partitions": len(completed_ids),
+        "pages_fetched": pages_fetched,
+        "rows_fetched": rows_fetched,
+        "unreadable_partitions": len(unreadable_ids),
+        "unreadable_pages": unreadable_pages,
+        "unreadable_slots": unreadable_slots,
+    }
+
+
+def _postal_checkpoint_diagnostic(postal_by_field, *, is_complete):
+    diagnostic_by_field = {
+        "complete": is_complete,
+        "collection_complete": is_complete,
+        "bounded": False,
+        "error": None if is_complete else "source_input_unavailable",
+        "fetch_mode": "partitioned_paged",
+        "pages_fetched": postal_by_field["pages_fetched"],
+        "rows_fetched": postal_by_field["rows_fetched"],
+        "rows_written": 0,
+        "next_url_remaining": False,
+        "completed_partitions": postal_by_field["completed_partitions"],
+        "absence_semantics": "unknown_for_unavailable_input",
+    }
+    if postal_by_field["unreadable_pages"] > 0:
+        diagnostic_by_field["unreadable_optum_page_count"] = postal_by_field["unreadable_pages"]
+        diagnostic_by_field["unreadable_optum_slot_count"] = postal_by_field["unreadable_slots"]
+    return diagnostic_by_field
+
+
+def _postal_retry_evidence(metrics_by_key, resource, previous_status, postal_by_field):
+    stats_by_field, cooldown_retries = _cooldown_retries(metrics_by_key, resource)
+    unreadable_pages = postal_by_field["unreadable_pages"]
+    partition_errors = _partition_error_count(_settled_postal_scan(metrics_by_key, resource).get("error"))
+    retries = max(
+        cooldown_retries if type(cooldown_retries) is int else 0,
+        unreadable_pages,
+        partition_errors,
+    )
+    _require(type(retries) is int and retries >= 1, "retry_evidence_missing")
+    is_exhausted = bool(
+        stats_by_field.get("pagination_cooldown_exhausted_sources", 0) > 0
+        or unreadable_pages > 0
+        or partition_errors > 0
+    )
+    return {
+        "retries": retries,
+        "exhausted": is_exhausted,
+        "operator_stopped": previous_status in {"canceled", "cancelled"},
+    }
+
+
+async def _retained_postal_resource(directory, candidate, request, previous_status, metrics_by_key, resource):
+    postal_by_field = await _postal_checkpoint_evidence(directory, candidate, resource)
+    _require(postal_by_field is not None and postal_by_field["completed_partitions"] > 0, "checkpoint_missing")
+    scan_by_field = _settled_postal_scan(metrics_by_key, resource)
+    is_complete = bool(
+        request["expected_counts"][resource] is not None
+        and postal_by_field["unreadable_pages"] == 0
+        and scan_by_field.get("complete") is True
+        and not scan_by_field.get("error")
+    )
+    if request["expected_counts"][resource] is not None:
+        _require(is_complete, "expected_count_evidence_missing")
+        return _postal_checkpoint_diagnostic(postal_by_field, is_complete=True), None
+    _require(request["accept_unknown_coverage"] is True, "not_accepted")
+    return (
+        _postal_checkpoint_diagnostic(postal_by_field, is_complete=False),
+        _postal_retry_evidence(metrics_by_key, resource, previous_status, postal_by_field),
+    )
 
 
 async def _retained_diagnostics(directory, candidate, request, previous_status, metrics_by_key):
     diagnostic_by_resource, retry_evidence_by_resource = {}, {}
     for resource in candidate.selected_resources:
         checkpoint = await directory._fetch_pagination_checkpoint(candidate.checkpoint_context, resource)
-        _require(bool(checkpoint), "checkpoint_missing")
+        if not checkpoint:
+            diagnostic_by_field, retry_evidence = await _retained_postal_resource(
+                directory, candidate, request, previous_status, metrics_by_key, resource
+            )
+            diagnostic_by_resource[resource] = diagnostic_by_field
+            if retry_evidence is not None:
+                retry_evidence_by_resource[resource] = retry_evidence
+            continue
         resume = directory._compatible_pagination_resume_state(
             checkpoint,
             candidate.checkpoint_context,

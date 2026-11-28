@@ -3,6 +3,7 @@
 
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -359,3 +360,256 @@ async def test_control_evidence_refuses_an_inherited_database_context(control_at
     with pytest.raises(CompletionNotAccepted, match="control_reader_bound"):
         await _attempt_evidence(case)
     case.directory.db.first.assert_not_awaited()
+
+
+def _postal_parent_row(api_base, scans_by_resource):
+    """Build a synthetic settled parent run for postal retained completion tests."""
+    return {
+        "run_id": "example-parent",
+        "retry_of_run_id": None,
+        "status": "failed",
+        "finished_at": "2026-01-01T00:00:00Z",
+        "params": {
+            "source_ids": ["example-uhc-source"],
+            "provider_directory_pagination_root_run_id": "example-root",
+            "provider_directory_endpoint_scope": api_base,
+            "allow_retained_pagination_reset": False,
+        },
+        "metrics": {
+            "audit": {
+                "active_source_groups": [
+                    {
+                        "resource_scans": {
+                            "Organization": {"complete": False, "error": "partition_errors_6_last_http_500"},
+                            **(scans_by_resource or {}),
+                        }
+                    }
+                ]
+            }
+        },
+    }
+
+
+def _postal_completion_case(
+    *,
+    completed_by_resource=None,
+    unreadable_by_resource=None,
+    expected_by_resource=None,
+    scans_by_resource=None,
+    accept_unknown_coverage=True,
+    is_postal_source=True,
+):
+    """Assemble synthetic postal checkpoints, request, and parent metrics."""
+    import importlib
+
+    importer = importlib.import_module("process.provider_directory_fhir")
+    completed_state = completed_by_resource or {
+        "Location": ({"00501", "00502"}, 12, 420),
+        "Organization": ({"AA"}, 4, 95),
+    }
+    unreadable_state = unreadable_by_resource or {"Location": ({"01844"}, 3, 4), "Organization": (set(), 0, 0)}
+    expected_counts = expected_by_resource or {"InsurancePlan": 10, "Location": None, "Organization": None}
+    request_by_field = {
+        "policy_id": IMPORT_COMPLETION_POLICY_ID,
+        "candidate_id": "example-postal-candidate",
+        "acquisition_root_run_id": "example-root",
+        "retry_of_run_id": "example-parent",
+        "retained_counts": {"InsurancePlan": 10, "Location": 420, "Organization": 95},
+        "expected_counts": expected_counts,
+        "accept_unknown_coverage": accept_unknown_coverage,
+    }
+    parent_by_field = _postal_parent_row(importer.UHC_PROVIDER_DIRECTORY_BASE, scans_by_resource)
+    return _build_postal_completion_fixture(
+        importer,
+        parent_by_field,
+        request_by_field,
+        completed_state,
+        unreadable_state,
+        is_postal_source=is_postal_source,
+    )
+
+
+@dataclass(frozen=True)
+class _PostalCandidate:
+    dataset_id: str
+    source_ids: tuple[str, ...]
+    acquisition_root_run_id: str
+    selected_resources: tuple[str, ...]
+    expected_resources: tuple[str, ...]
+    reused_from_checkpoint: bool
+    already_validated: bool
+    already_published: bool
+    completion_proof_required_version: str | None
+    requires_twin_root_verification: bool
+    source_release: str | None
+    checkpoint_context: SimpleNamespace
+    import_completion: dict[str, object] | None = None
+
+
+def _postal_candidate(api_base):
+    """Build a synthetic postal candidate bound to the example UHC scope."""
+    return _PostalCandidate(
+        dataset_id="example-postal-candidate",
+        source_ids=("example-uhc-source",),
+        acquisition_root_run_id="example-root",
+        selected_resources=("InsurancePlan", "Location", "Organization"),
+        expected_resources=("InsurancePlan", "Location", "Organization"),
+        reused_from_checkpoint=True,
+        already_validated=False,
+        already_published=False,
+        completion_proof_required_version=None,
+        requires_twin_root_verification=False,
+        source_release=None,
+        checkpoint_context=SimpleNamespace(
+            dataset_id="example-postal-candidate",
+            acquisition_root_run_id="example-root",
+            canonical_api_base=api_base,
+        ),
+    )
+
+
+def _postal_directory_stub(importer, parent_by_field, completed_state, unreadable_state, *, is_postal_source):
+    """Build a minimal directory stub with isolated control and postal readers."""
+    session = SimpleNamespace(execute=AsyncMock())
+
+    @asynccontextmanager
+    async def transaction():
+        yield session
+
+    async def fetch_pagination(_context, resource):
+        return {"start_url_hash": "hash"} if resource == "InsurancePlan" else None
+
+    def read_postal(state_by_resource, _db, _schema, _context, checkpoint_type):
+        return state_by_resource.get(checkpoint_type.split(":")[1], (set(), 0, 0))
+
+    return SimpleNamespace(
+        db=SimpleNamespace(
+            first=AsyncMock(return_value=parent_by_field),
+            transaction=transaction,
+            _reader_binding=lambda: None,
+            _transaction_binding=lambda: None,
+        ),
+        ImportRun=SimpleNamespace(__tablename__="import_run"),
+        timestamp_recovery=SimpleNamespace(marked=lambda _value: False, diagnostic_is_complete=lambda *_a, **_k: True),
+        postal_checkpoint=SimpleNamespace(
+            completed_partitions=AsyncMock(side_effect=lambda *args: read_postal(completed_state, *args)),
+            unreadable_partitions=AsyncMock(side_effect=lambda *args: read_postal(unreadable_state, *args)),
+        ),
+        _schema=lambda: "example_catalog",
+        _qt=lambda schema, table: f'"{schema}"."{table}"',
+        _pagination_checkpoint_row_mapping=lambda row_by_field: row_by_field or {},
+        _json_object=lambda raw_value: raw_value or {},
+        _canonical_base=lambda api_base: api_base.rstrip("/"),
+        _fetch_pagination_checkpoint=AsyncMock(side_effect=fetch_pagination),
+        _compatible_pagination_resume_state=lambda _cp, _ctx, _hash: SimpleNamespace(
+            complete=True, completeness=None, pages_processed=10, rows_processed=10, next_url=None
+        ),
+        _uhc_partition_checkpoint_type=(
+            importer._uhc_partition_checkpoint_type if is_postal_source else lambda _src, _res: None
+        ),
+    )
+
+
+def _build_postal_completion_fixture(
+    importer, parent_by_field, request_by_field, completed_state, unreadable_state, *, is_postal_source
+):
+    """Return directory stub, candidate, and request for one postal completion case."""
+    directory = _postal_directory_stub(
+        importer, parent_by_field, completed_state, unreadable_state, is_postal_source=is_postal_source
+    )
+    return directory, _postal_candidate(importer.UHC_PROVIDER_DIRECTORY_BASE), request_by_field
+
+
+@pytest.mark.asyncio
+async def test_postal_retained_completion_uses_durable_checkpoints_and_retry_evidence():
+    from process.provider_directory_import_completion import is_publishable, metadata, retained_completion
+
+    directory, candidate, request_by_field = _postal_completion_case()
+    completed_candidate, diagnostics_by_resource = await retained_completion(
+        directory, candidate, request_by_field, retry_of_run_id="example-parent"
+    )
+    assert is_publishable(directory, completed_candidate, diagnostics_by_resource) is True
+    assert diagnostics_by_resource["InsurancePlan"]["complete"] is True
+    assert diagnostics_by_resource["Location"]["complete"] is False
+    assert diagnostics_by_resource["Location"]["fetch_mode"] == "partitioned_paged"
+    assert diagnostics_by_resource["Location"]["completed_partitions"] == 2
+    assert diagnostics_by_resource["Location"]["unreadable_optum_page_count"] == 3
+    assert diagnostics_by_resource["Location"]["unreadable_optum_slot_count"] == 4
+    assert diagnostics_by_resource["Organization"]["complete"] is False
+    assert completed_candidate.import_completion["incomplete_partitions"] == ["Location", "Organization"]
+    assert completed_candidate.import_completion["retry_evidence"]["Location"] == {
+        "retries": 3,
+        "exhausted": True,
+        "operator_stopped": False,
+    }
+    assert completed_candidate.import_completion["retry_evidence"]["Organization"] == {
+        "retries": 6,
+        "exhausted": True,
+        "operator_stopped": False,
+    }
+    proof = SimpleNamespace(
+        dataset_hash="c" * 64,
+        resource_counts={"InsurancePlan": 10, "Location": 420, "Organization": 95},
+    )
+    receipt_by_field = metadata(completed_candidate, proof)["import_completion"]
+    header_by_field = {
+        "dataset_id": candidate.dataset_id,
+        "acquisition_root_run_id": candidate.acquisition_root_run_id,
+        "dataset_hash": proof.dataset_hash,
+        "resource_count": 525,
+        "publication_metadata_json": {
+            "selected_resources": list(candidate.selected_resources),
+            "resource_diagnostics": diagnostics_by_resource,
+            "import_completion": receipt_by_field,
+        },
+    }
+    assert validate_metadata(header_by_field, retained_counts=proof.resource_counts) == {"Location", "Organization"}
+
+
+@pytest.mark.asyncio
+async def test_postal_retained_completion_accepts_a_cleanly_finished_postal_resource():
+    from process.provider_directory_import_completion import is_publishable, retained_completion
+
+    directory, candidate, request_by_field = _postal_completion_case(
+        expected_by_resource={"InsurancePlan": 10, "Location": None, "Organization": 95},
+        scans_by_resource={"Organization": {"complete": True, "error": None}},
+    )
+    completed_candidate, diagnostics_by_resource = await retained_completion(
+        directory, candidate, request_by_field, retry_of_run_id="example-parent"
+    )
+    assert is_publishable(directory, completed_candidate, diagnostics_by_resource) is True
+    assert diagnostics_by_resource["Organization"]["complete"] is True
+    assert diagnostics_by_resource["Organization"]["error"] is None
+    assert completed_candidate.import_completion["incomplete_partitions"] == ["Location"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides_by_field", "error_pattern"),
+    [
+        ({"completed_by_resource": {"Location": (set(), 0, 0), "Organization": ({"AA"}, 4, 95)}}, "checkpoint_missing"),
+        ({"is_postal_source": False}, "checkpoint_missing"),
+        ({"scans_by_resource": {"Organization": {"complete": False, "error": None}}}, "retry_evidence_missing"),
+        ({"accept_unknown_coverage": False}, "not_accepted"),
+        (
+            {
+                "expected_by_resource": {"InsurancePlan": 10, "Location": 420, "Organization": None},
+                "scans_by_resource": {"Location": {"complete": True, "error": None}},
+            },
+            "expected_count_evidence_missing",
+        ),
+        (
+            {
+                "expected_by_resource": {"InsurancePlan": 10, "Location": None, "Organization": 95},
+                "scans_by_resource": {"Organization": {"complete": False, "error": "partition_errors_6_last_http_500"}},
+            },
+            "expected_count_evidence_missing",
+        ),
+    ],
+)
+async def test_postal_retained_completion_fails_closed_without_durable_evidence(overrides_by_field, error_pattern):
+    from process.provider_directory_import_completion import CompletionNotAccepted, retained_completion
+
+    directory, candidate, request_by_field = _postal_completion_case(**overrides_by_field)
+    with pytest.raises(CompletionNotAccepted, match=error_pattern):
+        await retained_completion(directory, candidate, request_by_field, retry_of_run_id="example-parent")
