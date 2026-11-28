@@ -40,6 +40,7 @@ from process import cms_npd_typed_address_source as cms_npd_source
 from process import entity_address_aggregation_batch as aggregate_batches
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
+from process import entity_address_cutover_blockers as cutover_blockers
 from process import entity_address_partial_projection as partial_projection
 from process import entity_address_preparation_admission as preparation_admission
 from process import entity_address_prepared_doctors as prepared_doctors
@@ -2261,6 +2262,7 @@ async def _publish_staged_entity_address_tables(
     context.update(stage_persistence="p", result_generation_mode="ordinary")
     callbacks = ordinary_address_receipt_callbacks(db, db_schema, _sql_literal)
     max_attempts, base_backoff_ms, max_backoff_ms = _cutover_retry_settings()
+    held_since_by_pid: dict[int, float] = {}
     for attempt in range(1, max_attempts + 1):
         context["cutover_attempts"] = attempt
         try:
@@ -2278,13 +2280,9 @@ async def _publish_staged_entity_address_tables(
             if attempt >= max_attempts or not _is_retryable_cutover_lock_error(exc):
                 raise
             delay_ms = min(base_backoff_ms * (2 ** (attempt - 1)), max_backoff_ms)
-            logger.warning(
-                "Entity-address cutover lock unavailable on attempt %d/%d; retrying in %dms",
-                attempt,
-                max_attempts,
-                delay_ms,
+            await cutover_blockers.wait_before_retry(
+                db, db_schema, relation_names, held_since_by_pid, attempt, max_attempts, delay_ms
             )
-            await asyncio.sleep(delay_ms / 1000)
 
 
 async def _drop_stage_artifacts(

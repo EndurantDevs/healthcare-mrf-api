@@ -91,7 +91,9 @@ class _RecordingDB:
         advisory_values=(True,),
         existing_names=None,
         dependent_views=(),
+        long_blockers=(),
     ):
+        self.long_blockers = list(long_blockers)
         self.persistence_values = list(persistence_values)
         self.advisory_values = list(advisory_values)
         self.statements = []
@@ -135,6 +137,8 @@ class _RecordingDB:
         self.events.append(statement)
         if "pg_depend AS dependency" in statement:
             return self.dependent_views
+        if "FROM pg_locks AS held" in statement:
+            return self.long_blockers
         assert "ORDER BY c.relname" in statement
         return [(name,) for name in sorted(set(params["relation_names"]) & self.existing_names)]
 
@@ -381,6 +385,32 @@ async def test_entity_address_cutover_retries_only_within_bound(monkeypatch):
         "COMMIT",
     ]
     assert cutover_context_map["cutover_attempts"] == 3
+
+
+@pytest.mark.asyncio
+async def test_entity_address_cutover_stops_when_one_holder_outlasts_the_bound(monkeypatch):
+    from process import entity_address_cutover_blockers as cutover_blockers
+
+    recording_db = _RecordingDB(advisory_values=(False, False, True), long_blockers=[(4242, "network_role")])
+    monkeypatch.setattr(entity_address_unified, "db", recording_db)
+    monkeypatch.setattr(cutover_blockers, "monotonic", iter((0.0, 400.0)).__next__)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_ATTEMPTS", "4800")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_BACKOFF_MS", "0")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_MAX_BACKOFF_MS", "0")
+    cutover_context_map = _candidate_context()
+
+    with pytest.raises(RuntimeError, match="blocked for 400s by pid=4242 role=network_role"):
+        await entity_address_unified._publish_staged_entity_address_tables(
+            "mrf",
+            _StageTable,
+            {},
+            partial_support_patch=False,
+            affected_group_table="",
+            context=cutover_context_map,
+        )
+
+    assert recording_db.transaction_events == ["BEGIN", "ROLLBACK", "BEGIN", "ROLLBACK"]
+    assert cutover_context_map["cutover_attempts"] == 2
 
 
 @pytest.mark.asyncio
