@@ -53,6 +53,7 @@ class GuardianCapture:
                 self.db.execute("INSERT INTO edition VALUES (?, 0)", (scope,))
         if self.db.execute("SELECT scope FROM edition").fetchall() != [(scope,)]:
             raise ValueError("guardian_retained_scope_changed")
+        self.db.execute("CREATE TABLE IF NOT EXISTS ambiguous_site_position (id TEXT PRIMARY KEY) WITHOUT ROWID")
         if not self.db.execute("PRAGMA user_version").fetchone()[0]:
             # Rebuild legacy geographic shortcuts from retained responses under the current rules.
             with self.db:
@@ -139,9 +140,24 @@ class GuardianCapture:
             "SELECT payload FROM resource WHERE family=? AND id=?", (family, identifier)
         ).fetchone()
         if prior != payload:
-            merged = canonical_json(merge_guardian_resources(strict_json(prior), resource))
+            previous = strict_json(prior)
+            if family == "Location" and "position" in resource and resource["position"] != previous.get("position"):
+                previous, resource = self._site_positions(previous, resource)
+            merged = canonical_json(merge_guardian_resources(previous, resource))
             if merged != prior:
                 self.db.execute("UPDATE resource SET payload=? WHERE family=? AND id=?", (merged, family, identifier))
+
+    def _site_positions(self, prior, incoming):
+        """Omit conflicting positions permanently for this site within the acquired edition."""
+        site_id = incoming["id"]
+        if "position" in prior:
+            self.db.execute("INSERT OR IGNORE INTO ambiguous_site_position VALUES (?)", (site_id,))
+        elif not self.db.execute("SELECT 1 FROM ambiguous_site_position WHERE id=?", (site_id,)).fetchone():
+            return prior, incoming
+        return (
+            {field: value for field, value in prior.items() if field != "position"},
+            {field: value for field, value in incoming.items() if field != "position"},
+        )
 
     def attempt_count(self):
         """Count charged requests including interrupted attempts and confirmed rate limits."""
