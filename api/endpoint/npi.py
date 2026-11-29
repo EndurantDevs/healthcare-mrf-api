@@ -98,6 +98,7 @@ from api.provider_geo_cursor import decode_nearby_cursor as _decode_nearby_curso
 from api.provider_geo_cursor import encode_nearby_cursor as _encode_nearby_cursor
 from api.provider_geo_search import ProviderGeoSearch, nearby_search_fields, nearest_first_pages, request_geo_search
 from api.provider_geo_sql import (
+    EXACT_GEO_PRECISION_CLAUSE,
     ImportedGeoQuery,
     ImportedGeoStatements,
     NearbySqlQuery,
@@ -4919,9 +4920,7 @@ def _nearby_cursor_filter(
 
 
 def _exact_geo_precision_clause(address_table_sql: str) -> str:
-    if _is_unified_address_table(address_table_sql):
-        return "\n                          AND COALESCE(a.address_precision, '') <> 'city_zip'"
-    return ""
+    return EXACT_GEO_PRECISION_CLAUSE if _is_unified_address_table(address_table_sql) else ""
 
 
 def _name_like_clause(alias: str = "", param: str = "name_like") -> str:
@@ -10527,7 +10526,7 @@ async def get_near_npi(
                 extra_filters.append(exists_clause if medication_table_available else "1=0")
 
         taxonomy_clauses: list[str] = []
-        if zip_codes:
+        if zip_codes and (args.get("lat") or args.get("long") or len(zip_codes) > 1 or in_lat is None):
             extra_filters.append(_address_zip5_filter("a", address_table_sql, any_array=True))
 
         if classification:

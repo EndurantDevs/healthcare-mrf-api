@@ -1394,7 +1394,7 @@ async def test_get_near_npi_honors_zip_radius_and_specialization(monkeypatch, ra
     class RecordingConnection:
         async def all(self, sql, **params):
             sql_text = str(sql)
-            if "from tiger.zcta5" in sql_text.lower():
+            if "zcta5.intptlat" in sql_text.lower():
                 captured_query_map["zip_code"] = params["zip_code"]
                 return [{"intptlat": "41.0", "intptlon": "-87.0"}]
             captured_query_map["sql"] = sql_text
@@ -1426,6 +1426,40 @@ async def test_get_near_npi_honors_zip_radius_and_specialization(monkeypatch, ra
     assert "specialization = :specialization" in captured_query_map["sql"]
     assert captured_query_map["params"]["specialization"] == "Family Medicine"
     assert captured_query_map["params"]["radius"] == 7
+
+
+@pytest.mark.parametrize(
+    ("anchor_args", "is_zip_filtered"),
+    [
+        ({"zip_codes": "60601", "radius": "25"}, False),
+        ({"zip_codes": "60601", "lat": "41.0", "long": "-87.0"}, True),
+        ({"zip_codes": "60601", "lat": "41.0"}, True),
+        ({"zip_codes": "60601", "long": "-87.0"}, True),
+        ({"zip_codes": "60601,60602"}, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_near_single_zip_is_a_radius_center(monkeypatch, anchor_args, is_zip_filtered):
+    sql_texts = []
+
+    class RecordingConnection:
+        async def all(self, sql, **_params):
+            if "zcta5.intptlat" in str(sql).lower():
+                return [{"intptlat": "41.0", "intptlon": "-87.0"}]
+            sql_texts.append(str(sql))
+            return [_build_near_row(5556667778)]
+
+        async def first(self, *_args, **_kwargs):
+            return None
+
+    class FakeDB:
+        def acquire(self):
+            return FakeAcquire(RecordingConnection())
+
+    monkeypatch.setattr(npi_module, "db", FakeDB())
+    request = types.SimpleNamespace(args={**anchor_args, "limit": "1"}, app=types.SimpleNamespace())
+    assert len(json.loads((await npi_module.get_near_npi(request)).body)) == 1
+    assert sql_texts and all(("= ANY (:zip_codes)" in sql) is is_zip_filtered for sql in sql_texts)
 
 
 @pytest.mark.asyncio

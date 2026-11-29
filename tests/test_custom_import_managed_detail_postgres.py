@@ -36,6 +36,7 @@ from tests.custom_import_managed_detail_postgres_support import (
 from tests.test_provider_directory_cms_resource_batch_postgres import cms_source_template as cms_source_template
 from tests.test_provider_profile_network_facts_postgres import published_profile_source as published_profile_source
 from tests.test_registry_provider_profile_transport_postgres import profile_transport as profile_transport
+from tests.zcta_fixture_support import fixture_zcta5
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures(cms_source_template.__name__)]
 
@@ -464,7 +465,8 @@ async def signed_collection_transport(signed_collection_coordinates, managed_imp
     context.writer_statements.clear()
     context.statements.clear()
     context.transactions.clear()
-    yield observed
+    async with fixture_zcta5(context.fixture.connection):
+        yield observed
 
 
 def _signed_collection_document(case, kind, policy, include_filter, *, page=False):
