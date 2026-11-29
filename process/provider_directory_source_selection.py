@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from process import beam_directory_integration as beam_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
@@ -340,6 +341,7 @@ def requires_verified_session(directory, source_record):
     """Keep strict source transports independent of the ordinary TLS setting."""
     return bool(
         vsp_directory.is_source(source_record)
+        or beam_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE}
         or directory.current_version_census_contract(source_record) is not None
@@ -451,7 +453,7 @@ def probe_flush_every():
         return 50
 
 
-LOCATOR_ADAPTERS = (nomi_directory, eyemed_directory, guardian_directory)
+LOCATOR_ADAPTERS = (nomi_directory, eyemed_directory, guardian_directory, beam_directory)
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
 
