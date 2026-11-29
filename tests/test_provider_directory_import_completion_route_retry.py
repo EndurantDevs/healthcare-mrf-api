@@ -132,10 +132,11 @@ async def test_import_completion_launches_after_stopped_canceled_parent(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_proxied_depth_two_completion_preserves_stopped_parent_cooldown(monkeypatch):
+@pytest.mark.parametrize("depth", [1, 2])
+async def test_proxied_completion_preserves_stopped_parent_cooldown(monkeypatch, depth):
     """Carry the stopped canceled parent's active proxy cooldown into the completion Job."""
     active_cooldown_by_field = {"proxy_id": "proxy-07", "retry_not_before": _ACTIVE_RETRY_NOT_BEFORE}
-    lineage_records = _completion_rows(2, proxied=True, parent_cooldown_entries=(active_cooldown_by_field,))
+    lineage_records = _completion_rows(depth, proxied=True, parent_cooldown_entries=(active_cooldown_by_field,))
     before = deepcopy(lineage_records)
     connection, calls, route = configured_launch(monkeypatch, lineage_records)
     _configure_proxy_route(monkeypatch, lineage_records)
@@ -146,6 +147,46 @@ async def test_proxied_depth_two_completion_preserves_stopped_parent_cooldown(mo
     assert jobs[0]["spec"]["template"]["spec"]["containers"][0]["image"] == route["image"]
     cooldowns_by_field = json.loads(_environment(jobs[0])[source.PROXY_COOLDOWNS_ENV]["value"])
     assert cooldowns_by_field["cooldowns"] == [active_cooldown_by_field]
+    assert lineage_records == before
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_records[-2]["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_retained_proxy_completion_preserves_direct_prefix_and_stopped_parent_cooldown(monkeypatch):
+    """Preserve direct root lineage and stopped-parent cooldown across retained-proxy activation."""
+    active_cooldown_by_field = {"proxy_id": "proxy-07", "retry_not_before": _ACTIVE_RETRY_NOT_BEFORE}
+    lineage_records = _completion_rows(2, proxied=True, parent_cooldown_entries=(active_cooldown_by_field,))
+    lineage_records[0]["source_http_proxy_binding"] = None
+    lineage_records[0]["source_http_proxy_cooldowns"] = None
+    before = deepcopy(lineage_records)
+    connection, calls, route = configured_launch(monkeypatch, lineage_records)
+    routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+    routes[0].pop("allow_retained_retries", None)
+    routes[0]["root_run_id"] = lineage_records[0]["run_id"]
+    routes[0]["retained_proxy"] = {
+        "last_direct_run_id": lineage_records[0]["run_id"],
+        "policy_revision": _PROXY_POLICY_REVISION,
+        "pool_revision": _PROXY_POOL_REVISION,
+        "secret_name": _PROXY_POOL_SECRET,
+        "partition_concurrency": 64,
+    }
+    monkeypatch.setenv(source.ROUTES_ENV, json.dumps(routes))
+    existing_selectors = json.loads(workers.os.environ["HLTHPRT_WORKER_JOB_SECRET_ENV_JSON"])
+    monkeypatch.setenv(
+        "HLTHPRT_WORKER_JOB_SECRET_ENV_JSON",
+        json.dumps([*existing_selectors, {**_pool_selector(), "secretName": _PROXY_POOL_SECRET}]),
+    )
+    launch_response = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert launch_response["status"] == "started"
+    jobs = [body for method, _path, body in calls if method == "POST"]
+    assert len(jobs) == 1
+    job_environment_by_name = _environment(jobs[0])
+    assert jobs[0]["spec"]["template"]["spec"]["containers"][0]["image"] == route["image"]
+    assert jobs[0]["metadata"]["annotations"]["healthporta.com/source-root-run-id"] == lineage_records[0]["run_id"]
+    assert job_environment_by_name[source.PARTITION_CONCURRENCY_ENV]["value"] == "64"
+    assert json.loads(job_environment_by_name[source.PROXY_COOLDOWNS_ENV]["value"])["cooldowns"] == [
+        active_cooldown_by_field
+    ]
     assert lineage_records == before
     workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_records[-2]["run_id"])
 
