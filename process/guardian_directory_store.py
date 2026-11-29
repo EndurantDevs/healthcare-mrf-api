@@ -4,6 +4,7 @@
 import zlib
 from collections import Counter
 
+from process.guardian_directory_facility import migrate_facilities, register_facilities
 from process.guardian_directory_normalization import merge_guardian_resources
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_geometry import distance_miles
@@ -60,6 +61,12 @@ class GuardianCapture:
                 self.db.execute("DELETE FROM circle")
                 self.db.execute("PRAGMA user_version=1")
 
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                migrate_facilities(self.db)
+                self.db.execute("PRAGMA user_version=2")
+
     def reserve(self, kind, key):
         """Charge before sending. A lost response must never be silently replayed."""
         with self.db:
@@ -81,7 +88,7 @@ class GuardianCapture:
         row = self.db.execute("SELECT status,body FROM request WHERE kind=? AND payload=?", (kind, key)).fetchone()
         if row is None or row[0] == "pending":
             return None
-        if row[0] == "sent":
+        if row[0] in ("sent", "superseded"):
             raise ValueError("guardian_request_outcome_unresolved")
         return zlib.decompress(row[1])
 
@@ -101,17 +108,31 @@ class GuardianCapture:
                 "UPDATE request SET status='pending' WHERE kind=? AND payload=? AND status='sent'", (kind, key)
             )
 
-    def enqueue_details(self, keys):
+    def enqueue_details(self, keys, facility_observations=()):
         """Deduplicate exact publisher detail keys across all search modes."""
         with self.db:
             self.db.executemany(
                 "INSERT OR IGNORE INTO request VALUES ('detail',?,'pending',NULL)", ((canonical_json(k),) for k in keys)
             )
+            register_facilities(self.db, facility_observations)
+
+    def facility_bindings(self, key):
+        """Require direct search evidence before admitting a name-routed facility request."""
+        bindings = self.db.execute("SELECT card,address FROM facility_card WHERE wire=?", (key,)).fetchall()
+        if not bindings:
+            raise ValueError("guardian_facility_lookup_unobserved")
+        return bindings
+
+    def ambiguous_facility_count(self):
+        """Count exact facility lookups that cannot distinguish their observed offices."""
+        return self.db.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM facility_card GROUP BY wire HAVING min(address)<>max(address))"
+        ).fetchone()[0]
 
     def detail_batch(self, after, limit):
         """Use keyset order so retained progress needs no unbounded in-memory identifier set."""
         return self.db.execute(
-            "SELECT payload FROM request WHERE kind='detail' AND payload>? AND status!='projected' "
+            "SELECT payload FROM request WHERE kind='detail' AND payload>? AND status NOT IN ('projected','superseded') "
             "ORDER BY payload LIMIT ?",
             (after, limit),
         ).fetchall()
@@ -307,6 +328,10 @@ class GuardianCapture:
         return {
             "origin_requests_by_kind": dict(self.db.execute("SELECT kind,amount FROM attempts")),
             "coverage_gaps": self.db.execute("SELECT count(*) FROM gap").fetchone()[0],
+            "ambiguous_facility_lookups": self.ambiguous_facility_count(),
+            "superseded_facility_requests": self.db.execute(
+                "SELECT count(*) FROM request WHERE status='superseded'"
+            ).fetchone()[0],
             "delegated_windows": self.db.execute("SELECT count(*) FROM delegation").fetchone()[0],
         }
 
@@ -319,9 +344,13 @@ class GuardianCapture:
         """Require complete coverage and account for all normalized resource families."""
         if self.db.execute("SELECT 1 FROM gap LIMIT 1").fetchone():
             raise ValueError("guardian_directory_coverage_incomplete")
+        if self.ambiguous_facility_count():
+            raise ValueError("guardian_facility_lookup_coverage_incomplete")
         if self.db.execute("SELECT 1 FROM request WHERE status IN ('pending','sent') LIMIT 1").fetchone():
             raise ValueError("guardian_request_outcome_unresolved")
-        if self.db.execute("SELECT 1 FROM request WHERE kind='detail' AND status!='projected' LIMIT 1").fetchone():
+        if self.db.execute(
+            "SELECT 1 FROM request WHERE kind='detail' AND status NOT IN ('projected','superseded') LIMIT 1"
+        ).fetchone():
             raise ValueError("guardian_detail_coverage_incomplete")
         counts = dict.fromkeys(families, 0)
         counts.update(self.db.execute("SELECT family,count(*) FROM resource GROUP BY family"))
