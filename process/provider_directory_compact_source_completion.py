@@ -80,7 +80,7 @@ async def _select_latest_aliases(connection, policy, previous, tables_by_root):
 
 
 async def _conflicting_keys(connection, policy, binding):
-    """Reconstruct repeated keys only, preserving the complete divergence predicate."""
+    """Find divergent repeated keys without expanding JSONB when hashes already differ."""
     name = "compact_conflicts_" + uuid4().hex
     relation = storage_relation("pg_temp", name)
     await connection.execute(
@@ -89,16 +89,29 @@ async def _conflicting_keys(connection, policy, binding):
     )
     tables = layout.payload_tables(policy, binding["tables"])
     resource = tables.relation("aliases")
+    active_where = completion._active_where("resource_input")
+    active_arguments = completion._active_arguments(binding)
+    # Pass 1 avoids joining body tables for repeated keys whose hashes already diverge.
+    await connection.execute(
+        f"INSERT INTO {relation} SELECT resource_type,resource_id FROM {resource} "
+        + active_where
+        + "GROUP BY resource_type,resource_id "
+        + "HAVING count(*)>1 AND count(DISTINCT (payload_hash,coalesce(acquired_resource_sha256,'')))>1",
+        *active_arguments,
+    )
+    # Pass 2 checks JSONB divergence only for repeated keys with identical hashes.
     logical_sql = compact.compact_resource_sql(tables, observations=True, alias_cte="selected")
     await connection.execute(
-        f"WITH repeated AS MATERIALIZED (SELECT resource_type,resource_id FROM {resource} "
-        + completion._active_where("resource_input")
-        + "GROUP BY resource_type,resource_id HAVING count(*)>1),selected AS MATERIALIZED ("
-        + f"SELECT a.* FROM {resource} a JOIN repeated USING(resource_type,resource_id) "
-        + completion._active_where("resource_input")
+        f"WITH repeated AS MATERIALIZED (SELECT r.resource_type,r.resource_id FROM {resource} r "
+        + active_where
+        + "GROUP BY r.resource_type,r.resource_id HAVING count(*)>1),unchecked AS MATERIALIZED ("
+        + f"SELECT r.resource_type,r.resource_id FROM repeated r WHERE NOT EXISTS("
+        + f"SELECT FROM {relation} c WHERE (c.resource_type,c.resource_id)=(r.resource_type,r.resource_id))"
+        + f"),selected AS MATERIALIZED (SELECT a.* FROM {resource} a JOIN unchecked USING(resource_type,resource_id) "
+        + active_where
         + f") INSERT INTO {relation} SELECT resource_type,resource_id FROM ({logical_sql}) logical "
         + f"GROUP BY resource_type,resource_id HAVING count(DISTINCT ({completion._DIVERGENCE_FIELDS['resource_input']}))>1",
-        *completion._active_arguments(binding),
+        *active_arguments,
     )
     return relation
 
@@ -303,7 +316,7 @@ async def _validate_aliases(connection, tables, alias_sql, dataset_id):
         shared_join = "LEFT " + shared_join
     shared_invalid = " OR d.body_hash IS NULL" if tables.shared_bodies is not None else ""
     invalid = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}) SELECT EXISTS(SELECT FROM aliases a "
+        f"WITH aliases AS ({alias_sql}) SELECT count(*)>0 FROM aliases a "
         f"LEFT JOIN {tables.relation('body_blocks')} b "
         "ON (b.dataset_id,b.batch_ordinal,b.block_ordinal)=(a.dataset_id,a.batch_ordinal,a.block_ordinal) "
         f"LEFT JOIN {tables.relation('reference_sets')} s ON (s.dataset_id,s.set_hash)=(a.dataset_id,a.service_set_hash) "
@@ -314,7 +327,7 @@ async def _validate_aliases(connection, tables, alias_sql, dataset_id):
         "OR b.dataset_id IS NULL OR a.body_ordinal>=jsonb_array_length(b.bodies) "
         "OR jsonb_typeof(b.bodies->a.body_ordinal) NOT IN('object','string') "
         "OR (a.service_field_state=2 AND s.set_hash IS NULL) "
-        f"OR a.npi_text IS DISTINCT FROM {compact._npi_expression_sql(tables)}{shared_invalid})",
+        f"OR a.npi_text IS DISTINCT FROM {compact._npi_expression_sql(tables)}{shared_invalid}",
         dataset_id,
     )
     storage._require(not invalid, "compact_alias_changed")
@@ -467,9 +480,9 @@ async def _validate_selected_aliases(connection, policy, binding):
     expected = ",".join("a." + name for name in columns)
     selected = ",".join("o." + name for name in columns)
     invalid = await connection.fetchval(
-        f"SELECT EXISTS(SELECT FROM {output} o LEFT JOIN {source} a "
+        f"SELECT count(*)>0 FROM {output} o LEFT JOIN {source} a "
         "ON (a.dataset_id,a.batch_ordinal,a.row_ordinal)=(o.dataset_id,o.batch_ordinal,o.row_ordinal) "
-        f"WHERE o.batch_ordinal<=$1 AND ROW({expected}) IS DISTINCT FROM ROW({selected}))",
+        f"WHERE o.batch_ordinal<=$1 AND ROW({expected}) IS DISTINCT FROM ROW({selected})",
         binding["ordinal"],
     )
     storage._require(not invalid, "compact_selected_observation_changed")
@@ -515,15 +528,25 @@ async def complete(publisher, previous, candidate, directory):
     tables_by_root = await _prepare_relations(connection, policy, previous)
     binding_by_field = {**previous, "phase": "prepared", "tables": tables_by_root}
     await _select_latest_aliases(connection, policy, previous, tables_by_root)
-    conflicts = await _conflicting_keys(connection, policy, previous)
-    changed = _changed_resources(connection, policy, previous, candidate, directory, conflicts)
-    await _store_changed_resources(
-        connection, policy, binding_by_field, changed, session=policy_scope.source_copy_session()
-    )
-    await connection.execute(f"DROP TABLE {conflicts}")
+    uses_latest_postal = completion._uses_latest_observation_merge(directory, candidate)
+    if not uses_latest_postal:
+        conflicts = await _conflicting_keys(connection, policy, previous)
+        changed = _changed_resources(connection, policy, previous, candidate, directory, conflicts)
+        await _store_changed_resources(
+            connection, policy, binding_by_field, changed, session=policy_scope.source_copy_session()
+        )
+        await connection.execute(f"DROP TABLE {conflicts}")
     await _finish_indexes(connection, policy, binding_by_field)
     await validate_storage(connection, policy, binding_by_field)
     await validate_output(connection, policy, binding_by_field, candidate, directory)
+    if uses_latest_postal:
+        await completion._rebuild_latest_proof_shards(
+            connection,
+            policy,
+            storage_relation(policy.schema, binding_by_field["tables"][storage.RESOURCE]["name"]),
+            candidate,
+            directory,
+        )
     storage._validate_binding(binding_by_field, previous["identity"], phases=("prepared",))
     await storage._store(connection, policy, previous["identity"], previous, binding_by_field)
     return binding_by_field

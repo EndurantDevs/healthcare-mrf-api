@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Finish isolated SOURCE keys/indexes and attach only a validated closed group."""
 
+import asyncio
 import hashlib
 from types import SimpleNamespace
 
@@ -67,9 +68,21 @@ def _payload(row):
     return value
 
 
+def _uses_latest_observation_merge(directory, candidate):
+    """Keep the latest observation when signed completion closes a multi-day postal scan."""
+    context = getattr(candidate, "checkpoint_context", None)
+    return bool(
+        getattr(candidate, "import_completion", None) is not None
+        and context is not None
+        and not is_role_repeat_source(getattr(candidate, "source_ids", None))
+        and directory._canonical_base(context.canonical_api_base) == directory.UHC_PROVIDER_DIRECTORY_BASE
+    )
+
+
 def _resource_callbacks(directory, candidate):
     contract = candidate.resource_hash_contract
     is_semantic = directory.is_semantic_resource_hash_contract(contract)
+    uses_latest_observation = not is_semantic or _uses_latest_observation_merge(directory, candidate)
 
     def prepare(resource_by_field):
         """Validate the existing canonical projection/hash/date before reduction."""
@@ -95,7 +108,7 @@ def _resource_callbacks(directory, candidate):
 
     def merge(previous, incoming):
         """Apply the existing pure family union or ordered last-observation rule."""
-        if not is_semantic:
+        if uses_latest_observation:
             return incoming
         previous_payload = previous["payload_json"]
         if previous["payload_hash"] != incoming["payload_hash"]:
@@ -371,6 +384,74 @@ async def _reduce_payloads_python(connection, policy, previous, candidate, direc
             raise storage.GenericCandidateError("provider_directory_generic_source_unexpected_witness")
 
 
+_PROOF_SHARD_FETCH_ROWS = 5_000
+_PROOF_SHARD_REBUILD_ROWS = 25_000
+
+
+async def _store_rebuilt_proof_shard(connection, proof_table, candidate, chunk_rows, proof_scope_set):
+    """Persist and replay-verify one single-family shard built from final rows."""
+    from process import provider_directory_proof_store as proof_store
+
+    descriptor_by_field, compressed = proof_store.build_dataset_proof_shard(
+        chunk_rows,
+        dataset_id=candidate.dataset_id,
+        endpoint_id=candidate.endpoint_id,
+        acquisition_root_run_id=candidate.acquisition_root_run_id,
+        source_ids=candidate.source_ids,
+        resource_hash_contract=candidate.resource_hash_contract,
+    )
+    if proof_scope_set is not None:
+        storage._require(
+            set(descriptor_by_field["resource_counts"]).issubset(proof_scope_set),
+            "proof_rebuild_scope_changed",
+        )
+    await proof_store._insert_dataset_proof_shard(
+        connection, proof_table, proof_store._proof_shard_insert_params(descriptor_by_field, compressed)
+    )
+    await proof_store._assert_persisted_shard_replay(
+        connection, proof_table, candidate.dataset_id, descriptor_by_field, compressed
+    )
+
+
+async def _rebuild_latest_proof_shards(connection, policy, output_relation, candidate, directory):
+    """Replace multi-day raw shards with conflict-free shards over the final rows."""
+    from process import provider_directory_proof_store as proof_store
+
+    storage._require(bool(candidate.acquisition_root_run_id), "proof_rebuild_root_required")
+    proof_table = storage_relation(policy.schema, proof_store.PROVIDER_DIRECTORY_PROOF_SHARD_TABLE)
+    await connection.execute(f"DELETE FROM {proof_table} WHERE dataset_id=$1", candidate.dataset_id)
+    prepare, _ = _resource_callbacks(directory, candidate)
+    resource_scope = sorted(set(candidate.proof_resource_scope or candidate.selected_resources))
+    proof_scope_set = set(candidate.proof_resource_scope) if candidate.proof_resource_scope is not None else None
+    columns = ",".join(storage_identifier(name) for name in RESOURCE_COLUMNS)
+    query = (
+        f"SELECT {columns} FROM {output_relation} "
+        'WHERE dataset_id=$1 AND resource_type=$2 AND ($3::text IS NULL OR resource_id COLLATE "C" > $3) '
+        'ORDER BY resource_id COLLATE "C" LIMIT $4'
+    )
+    for resource_type in resource_scope:
+        after_resource_id = None
+        chunk_rows = []
+        while True:
+            page_records = await connection.fetch(
+                query, candidate.dataset_id, resource_type, after_resource_id, _PROOF_SHARD_FETCH_ROWS
+            )
+            if not page_records:
+                break
+            for resource_record in page_records:
+                chunk_rows.append(prepare(dict(resource_record)))
+            after_resource_id = page_records[-1]["resource_id"]
+            if len(chunk_rows) >= _PROOF_SHARD_REBUILD_ROWS:
+                await _store_rebuilt_proof_shard(connection, proof_table, candidate, chunk_rows, proof_scope_set)
+                chunk_rows = []
+            await asyncio.sleep(0)
+            if len(page_records) < _PROOF_SHARD_FETCH_ROWS:
+                break
+        if chunk_rows:
+            await _store_rebuilt_proof_shard(connection, proof_table, candidate, chunk_rows, proof_scope_set)
+            await asyncio.sleep(0)
+
+
 async def _complete_payloads(connection, policy, previous, candidate, directory, tables_by_root):
     """Reduce every complete payload key before finishing its native indexes.
 
@@ -385,6 +466,7 @@ async def _complete_payloads(connection, policy, previous, candidate, directory,
     if await _observed_divergence(connection, policy, previous, "witness_input"):
         raise storage.GenericCandidateError("provider_directory_generic_candidate_witness_replay_conflict")
     is_merged_role_source = is_role_repeat_source(previous["identity"]["metadata"].get("source_ids"))
+    uses_latest_postal = _uses_latest_observation_merge(directory, candidate)
     if is_merged_role_source:
         await require_one_content_per_native_role(
             connection,
@@ -393,7 +475,9 @@ async def _complete_payloads(connection, policy, previous, candidate, directory,
             _active_arguments(previous),
         )
     # Only the ordered reduction drops the source-role commitments, so a listed source always takes it.
-    if is_merged_role_source or await _observed_divergence(connection, policy, previous, "resource_input"):
+    if is_merged_role_source or (
+        not uses_latest_postal and await _observed_divergence(connection, policy, previous, "resource_input")
+    ):
         await _reduce_payloads_python(connection, policy, previous, candidate, directory, tables_by_root, release_id)
     else:
         await _reduce_payloads_sql(connection, policy, previous, candidate, directory, tables_by_root, release_id)
@@ -403,6 +487,14 @@ async def _complete_payloads(connection, policy, previous, candidate, directory,
         )
     for root in (storage.RESOURCE, storage.WITNESS):
         await _indexes(connection, policy, root, tables_by_root[root]["name"])
+    if uses_latest_postal:
+        await _rebuild_latest_proof_shards(
+            connection,
+            policy,
+            storage_relation(policy.schema, tables_by_root[storage.RESOURCE]["name"]),
+            candidate,
+            directory,
+        )
 
 
 async def complete_generic_source_candidate(database, directory, candidate):

@@ -231,3 +231,188 @@ async def test_matching_owner_keeps_ordinary_transition_without_new_control_read
     assert not any(
         ProviderDirectoryAPIEndpoint.__tablename__ in call.args[0] for call in case.connection.fetchval.await_args_list
     )
+
+
+def _postal_completion_entry(template, run_id, retry_parent, base_params_by_field, request_by_field, error_message):
+    return {
+        **template,
+        "run_id": run_id,
+        "status": "failed",
+        "retry_of_run_id": retry_parent,
+        "postal_error_code": "import_failed",
+        "error_message": error_message,
+        "has_import_completion": True,
+        "params": {
+            **base_params_by_field,
+            "retry_of_run_id": retry_parent,
+            "import_completion": {**request_by_field, "retry_of_run_id": retry_parent},
+        },
+        "metrics": {"audit": {"resource_rows": {}, "resource_fetch_stats": {}}},
+    }
+
+
+def _postal_completion_runs(
+    case, counts_by_type, base_params_by_field, *, parent_run_id, completion_one_id, parent_status, completion_hops
+):
+    completion_request_by_field = {
+        "policy_id": IMPORT_COMPLETION_POLICY_ID,
+        "candidate_id": DATASET,
+        "acquisition_root_run_id": ROOT,
+        "retry_of_run_id": parent_run_id,
+        "retained_counts": dict(counts_by_type),
+        "expected_counts": {
+            resource_type: (count if resource_type == "InsurancePlan" else None)
+            for resource_type, count in counts_by_type.items()
+        },
+        "accept_unknown_coverage": True,
+    }
+    root_run_by_field = {
+        **case.runs[-1],
+        "run_id": ROOT,
+        "status": "failed",
+        "retry_of_run_id": None,
+        "has_import_completion": False,
+        "params": {**base_params_by_field, "retry_of_run_id": None},
+        "metrics": {"resource_rows": counts_by_type, "resource_fetch_stats": {}},
+    }
+    parent_run_by_field = {
+        **case.runs[0],
+        "run_id": parent_run_id,
+        "status": parent_status,
+        "retry_of_run_id": ROOT,
+        "postal_error_code": None if parent_status == "canceled" else "import_interrupted",
+        "error_message": None if parent_status == "canceled" else "worker task was cancelled",
+        "has_import_completion": False,
+        "params": {**base_params_by_field, "retry_of_run_id": ROOT},
+        "metrics": {"resource_rows": counts_by_type, "resource_fetch_stats": {}},
+    }
+    leaf_retry_parent = completion_one_id if completion_hops == 2 else parent_run_id
+    run_records = [
+        _postal_completion_entry(
+            case.runs[0],
+            FAILED,
+            leaf_retry_parent,
+            base_params_by_field,
+            completion_request_by_field,
+            "temporary file size exceeds temp_file_limit",
+        )
+    ]
+    if completion_hops == 2:
+        run_records.append(
+            _postal_completion_entry(
+                case.runs[0],
+                completion_one_id,
+                parent_run_id,
+                base_params_by_field,
+                completion_request_by_field,
+                "permission denied to create temporary tables",
+            )
+        )
+    run_records.extend([parent_run_by_field, root_run_by_field])
+    return run_records
+
+
+def _postal_completion_case(case, monkeypatch, *, parent_status="canceled", completion_hops=2):
+    from tests.test_provider_directory_generic_source_transition import _attach_interrupted_postal_scan
+
+    directory = importlib.import_module("process.provider_directory_fhir")
+    counts_by_type = _attach_interrupted_postal_scan(case)
+    postal_base = directory.UHC_PROVIDER_DIRECTORY_BASE
+    source_ids = list(case.header["candidate_storage_json"]["identity"]["metadata"]["source_ids"])
+    parent_run_id = "run_" + "d" * 32
+    completion_one_id = "run_" + "e" * 32
+    base_params_by_field = {
+        "source_ids": source_ids,
+        "provider_directory_pagination_root_run_id": ROOT,
+        "provider_directory_endpoint_scope": postal_base,
+        "allow_retained_pagination_reset": False,
+    }
+    case.runs[:] = _postal_completion_runs(
+        case,
+        counts_by_type,
+        base_params_by_field,
+        parent_run_id=parent_run_id,
+        completion_one_id=completion_one_id,
+        parent_status=parent_status,
+        completion_hops=completion_hops,
+    )
+    for checkpoint in case.checkpoints:
+        checkpoint["owner_run_id"] = parent_run_id
+    _native_control_rows(case, monkeypatch)
+    case.endpoint_base = postal_base
+    case.connection.cursor = _forbid_observation_cursor()
+    return counts_by_type, parent_run_id, completion_one_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("parent_status", "completion_hops"), [("canceled", 2), ("failed", 1)])
+async def test_postal_completion_successor_preserves_stopped_parent_checkpoint_owner(
+    case, monkeypatch, parent_status, completion_hops
+):
+    counts_by_type, parent_run_id, completion_one_id = _postal_completion_case(
+        case, monkeypatch, parent_status=parent_status, completion_hops=completion_hops
+    )
+    before_checkpoints = deepcopy(case.checkpoints)
+    transition_receipt = await _transition(case, counts_by_type)
+    assert transition_receipt["rows"] == sum(counts_by_type.values())
+    assert case.header["import_run_id"] == FAILED and case.checkpoints == before_checkpoints
+    expected_reads = [FAILED, completion_one_id, parent_run_id] if completion_hops == 2 else [FAILED, parent_run_id]
+    assert case.control_reads == expected_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "parent-unexpected-failure",
+        "older-canceled",
+        "older-completion-flag",
+        "unfinished-completion",
+        "non-zero-completion-rows",
+        "wrong-checkpoint-owner",
+    ],
+)
+async def test_postal_completion_successor_rejects_broken_lineage_without_writing(case, monkeypatch, damage):
+    counts_by_type, _parent_run_id, _completion_one_id = _postal_completion_case(
+        case, monkeypatch, parent_status="canceled", completion_hops=2
+    )
+    match damage:
+        case "parent-unexpected-failure":
+            case.runs[2].update(status="failed", postal_error_code="import_failed", error_message="unexpected_error")
+        case "older-canceled":
+            case.runs[3]["status"] = "canceled"
+        case "older-completion-flag":
+            case.runs[3]["has_import_completion"] = True
+        case "unfinished-completion":
+            case.runs[1]["finished_at"] = None
+        case "non-zero-completion-rows":
+            case.runs[0]["metrics"] = {"audit": {"resource_rows": {"Location": 1}, "resource_fetch_stats": {}}}
+        case "wrong-checkpoint-owner":
+            case.checkpoints[0]["owner_run_id"] = ROOT
+    with pytest.raises(GenericCandidateError):
+        await _transition(case, counts_by_type)
+    assert not case.writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_fetched_rows", [False, True])
+async def test_postal_completion_with_copying_conversion_still_enforces_zero_fetch_lineage(
+    case, monkeypatch, with_fetched_rows
+):
+    from tests.test_provider_directory_generic_source_transition import _attach_copying_conversion
+
+    counts_by_type, parent_run_id, completion_one_id = _postal_completion_case(
+        case, monkeypatch, parent_status="canceled", completion_hops=2
+    )
+    _attach_copying_conversion(case, sum(counts_by_type.values()))
+    for checkpoint in case.checkpoints:
+        checkpoint["owner_run_id"] = ROOT
+    if with_fetched_rows:
+        case.runs[0]["metrics"] = {"audit": {"resource_rows": {"Location": 1}, "resource_fetch_stats": {}}}
+        with pytest.raises(GenericCandidateError, match="transition_completion_lineage_changed"):
+            await _transition(case, counts_by_type)
+        assert not case.writes
+        return
+    transition_receipt = await _transition(case, counts_by_type)
+    assert transition_receipt["rows"] == sum(counts_by_type.values())
+    assert case.control_reads == [FAILED, completion_one_id, parent_run_id]

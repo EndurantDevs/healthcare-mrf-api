@@ -37,10 +37,13 @@ def _checkpoint_candidate(directory, candidate, checkpoints):
     )
 
 
-async def _ordinary_checkpoint_owner(connection, directory, candidate, identity, run_evidence, relation):
+async def _ordinary_checkpoint_owner(
+    connection, directory, candidate, identity, run_evidence, relation, *, allow_canceled_parent=False
+):
     parent_id = identity["failed_run_id"]
     observed_ids = set()
     request = None
+    allowed_parent_statuses = {"failed", "canceled", "cancelled"} if allow_canceled_parent else {"failed"}
     for _ in range(64):
         _require(
             parent_id in run_evidence["ancestor_run_ids"] and parent_id not in observed_ids,
@@ -64,21 +67,31 @@ async def _ordinary_checkpoint_owner(connection, directory, candidate, identity,
                 "transition_completion_lineage_changed",
             )
         if "import_completion" not in params:
-            _require(previous["status"] == "failed", "transition_run_changed")
+            _require(previous["status"] in allowed_parent_statuses, "transition_run_changed")
             return parent_id
         _require(not metrics.get("source_candidate_handoffs"), "transition_completion_lineage_changed")
         parent_id = completion._failed_completion_parent(previous, params, metrics, request)
     _require(False, "transition_completion_lineage_changed")
 
 
-async def checkpoint_owner(connection, candidate_by_field, identity, checkpoints, run_evidence):
+async def checkpoint_owner(
+    connection,
+    candidate_by_field,
+    identity,
+    checkpoints,
+    run_evidence,
+    *,
+    allow_canceled_parent=False,
+    require_completion_lineage=False,
+):
     """Resolve only a differing unanimous ordinary owner through exact no-fetch ancestors."""
     owners = {checkpoint["owner_run_id"] for checkpoint in checkpoints}
-    if owners == {identity["failed_run_id"]}:
-        return identity["failed_run_id"]
     conversion_owner = _conversion_checkpoint_owner(candidate_by_field, checkpoints, identity, run_evidence)
-    if owners == {conversion_owner}:
-        return conversion_owner
+    if not require_completion_lineage:
+        if owners == {identity["failed_run_id"]}:
+            return identity["failed_run_id"]
+        if owners == {conversion_owner}:
+            return conversion_owner
     _require(len(owners) == 1 and bool(checkpoints), "transition_checkpoint_changed")
     directory = import_module("process.provider_directory_fhir")
     candidate = _checkpoint_candidate(directory, candidate_by_field, checkpoints)
@@ -99,13 +112,17 @@ async def checkpoint_owner(connection, candidate_by_field, identity, checkpoints
                 identity,
                 run_evidence,
                 storage_relation(catalog_schema, "import_run"),
+                allow_canceled_parent=allow_canceled_parent,
             )
     except ValueError as error:
         raise GenericCandidateError(
             "provider_directory_generic_source_transition_completion_lineage_changed"
         ) from error
-    _require(owners == {owner}, "transition_checkpoint_changed")
-    return owner
+    allowed_owners = {owner}
+    if require_completion_lineage and conversion_owner != identity["failed_run_id"]:
+        allowed_owners.add(conversion_owner)
+    _require(owners <= allowed_owners, "transition_checkpoint_changed")
+    return next(iter(owners))
 
 
 async def require_rest(connection, candidate_by_field, identity, checkpoints, expected_counts, run_evidence):

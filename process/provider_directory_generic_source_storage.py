@@ -1228,13 +1228,14 @@ async def _verify_transition_run(
         _require(
             len(run_rows) == len(ancestor_run_ids)
             and run_rows[0].get("error_message") == expected_failure_error
-            and all(
-                run_record["status"] == "failed" and run_record["finished_at"] is not None for run_record in run_rows
-            ),
+            and all(run["status"] == "failed" and run["finished_at"] is not None for run in run_rows),
             "transition_run_changed",
         )
     elif is_vsp_artifact_failure:
         _verify_vsp_pre_capture_lineage(run_rows, root_run_id, ancestor_run_ids, expected_failure_error)
+    is_postal_completion_retry, is_stopped_postal = _postal_transition_flags(
+        directory, run_rows, ancestor_run_ids, is_pre_takeover_postal=is_pre_takeover_postal
+    )
     return {
         "lineage_run_ids": sorted(run_ids),
         "ancestor_run_ids": ancestor_run_ids,
@@ -1243,12 +1244,19 @@ async def _verify_transition_run(
         "status": run_rows[0]["status"],
         "is_empty_vsp_failure": is_empty_vsp_failure,
         "is_postal_start_failure": is_postal_start_failure,
-        "is_stopped_postal_scan": is_pre_takeover_postal
-        or _is_stopped_postal_scan(directory, run_rows, ancestor_run_ids),
+        "is_postal_completion_retry": is_postal_completion_retry,
+        "is_stopped_postal_scan": is_stopped_postal,
         "pending_highmark_resources": _transition_pending_resources(run_rows[0])
         if is_highmark_companion_source
         else (),
     }
+
+
+def _postal_transition_flags(directory, run_rows, ancestor_run_ids, *, is_pre_takeover_postal):
+    if is_pre_takeover_postal:
+        return False, True
+    is_completion_retry = _is_postal_completion_tail(directory, run_rows, ancestor_run_ids)
+    return is_completion_retry, is_completion_retry or _is_stopped_postal_scan(directory, run_rows, ancestor_run_ids)
 
 
 def _verify_pre_takeover_postal_retry(directory, runs, ancestor_ids, failed_ancestor_ids, header_owner_run_id):
@@ -1296,6 +1304,7 @@ async def _read_transition_runs(connection, catalog_schema, root_run_id):
         "params::jsonb->'source_ids' AS source_ids,"
         "params::jsonb->>'provider_directory_endpoint_scope' AS postal_endpoint_scope,"
         "params::jsonb->'allow_retained_pagination_reset' IS NOT DISTINCT FROM 'false'::jsonb AS postal_reset_disabled,"
+        "params::jsonb ? 'import_completion' AS has_import_completion,"
         "error::jsonb->>'code' AS postal_error_code,error::jsonb->>'message' AS error_message,"
         "metrics::jsonb#>'{audit,pagination_resume_required}' AS pending_resources FROM "
         + storage_relation(catalog_schema, "import_run")
@@ -1313,6 +1322,47 @@ def _is_postal_start_failure(run, expected_failure_error):
     if run["postal_endpoint_scope"] != directory.UHC_PROVIDER_DIRECTORY_BASE:
         return False
     _require(run["error_message"] == expected_failure_error, "transition_run_changed")
+    return True
+
+
+def _is_settled_postal_run(run_record, endpoint, *, allowed_statuses=("failed",), require_completion=False):
+    return (
+        run_record["status"] in allowed_statuses
+        and run_record["finished_at"] is not None
+        and run_record.get("postal_endpoint_scope") == endpoint
+        and run_record.get("postal_reset_disabled") is True
+        and (run_record.get("has_import_completion") is True) is require_completion
+    )
+
+
+def _is_postal_completion_tail(directory, runs, ancestor_ids):
+    """Recognize failed completion retries directly above a stopped postal scan."""
+    endpoint = directory.UHC_PROVIDER_DIRECTORY_BASE
+    leaf = runs[0]
+    if leaf.get("postal_endpoint_scope") != endpoint or leaf.get("has_import_completion") is not True:
+        return False
+    _require(len(runs) == len(ancestor_ids), "transition_run_changed")
+    run_by_id = {run_record["run_id"]: run_record for run_record in runs}
+    cursor_id = leaf["run_id"]
+    completion_run_ids = set()
+    while cursor_id is not None and run_by_id[cursor_id].get("has_import_completion") is True:
+        current_run = run_by_id[cursor_id]
+        _require(_is_settled_postal_run(current_run, endpoint, require_completion=True), "transition_run_changed")
+        completion_run_ids.add(cursor_id)
+        cursor_id = current_run["retry_of_run_id"]
+    parent_run = run_by_id.get(cursor_id)
+    _require(
+        parent_run is not None
+        and _is_settled_postal_run(parent_run, endpoint, allowed_statuses=("failed", "canceled", "cancelled"))
+        and (parent_run["status"] in {"canceled", "cancelled"} or _has_postal_stop_result(directory, parent_run)),
+        "transition_run_changed",
+    )
+    older_runs = [
+        run_record
+        for run_record in runs
+        if run_record["run_id"] not in completion_run_ids and run_record["run_id"] != cursor_id
+    ]
+    _require(all(_is_settled_postal_run(run_record, endpoint) for run_record in older_runs), "transition_run_changed")
     return True
 
 
@@ -1819,7 +1869,9 @@ def _conversion_checkpoint_owner(candidate, checkpoints, identity, run_evidence)
     return identity["failed_run_id"]
 
 
-def _verify_postal_cursors(directory, checkpoints, identity, expected_counts, run_evidence, candidate):
+async def _verify_postal_cursors(
+    connection, directory, checkpoints, identity, expected_counts, run_evidence, candidate
+):
     """Keep the completed plan cursor and validate any other ordinary markers."""
     endpoint = directory.UHC_PROVIDER_DIRECTORY_BASE
     source_ids = candidate["identity"]["metadata"]["source_ids"]
@@ -1842,7 +1894,20 @@ def _verify_postal_cursors(directory, checkpoints, identity, expected_counts, ru
         ),
         "transition_checkpoint_changed",
     )
-    owner_run_id = _conversion_checkpoint_owner(candidate, checkpoints, identity, run_evidence)
+    if run_evidence.get("is_postal_completion_retry"):
+        from process.provider_directory_completion_successor import checkpoint_owner
+
+        owner_run_id = await checkpoint_owner(
+            connection,
+            candidate,
+            identity,
+            checkpoints,
+            run_evidence,
+            allow_canceled_parent=True,
+            require_completion_lineage=True,
+        )
+    else:
+        owner_run_id = _conversion_checkpoint_owner(candidate, checkpoints, identity, run_evidence)
     _require_rest_transition_checkpoints(
         checkpoints,
         identity,
@@ -1891,7 +1956,9 @@ async def _verify_stopped_postal_checkpoints(
 
     directory = import_module("process.provider_directory_fhir")
     source_ids = candidate["identity"]["metadata"]["source_ids"]
-    ordinary_types = _verify_postal_cursors(directory, checkpoints, identity, expected_counts, run_evidence, candidate)
+    ordinary_types = await _verify_postal_cursors(
+        connection, directory, checkpoints, identity, expected_counts, run_evidence, candidate
+    )
     source_by_field = {"canonical_api_base": directory.UHC_PROVIDER_DIRECTORY_BASE, "source_id": source_ids[0]}
     leaves = await connection.fetch(
         "SELECT dataset_id,acquisition_root_run_id,checkpoint_type,partition_identity,pages_fetched,rows_fetched "

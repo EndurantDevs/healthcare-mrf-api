@@ -1244,3 +1244,230 @@ async def test_named_source_rows_preserve_query_parameters_and_require_atomic_re
         with pytest.raises(GenericCandidateError, match="transaction_required"):
             await reader.all(query, dataset_id="dataset")
         session.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("has_completion", "api_base", "is_merged_role", "expected"),
+    [
+        (True, "https://postal.example.test/fhir/", False, True),
+        (True, "https://postal.example.test/fhir/", True, False),
+        (True, "https://other.example.test/fhir", False, False),
+        (False, "https://postal.example.test/fhir", False, False),
+        (True, None, False, False),
+    ],
+)
+def test_latest_observation_merge_applies_only_to_signed_postal_completion(
+    monkeypatch, has_completion, api_base, is_merged_role, expected
+):
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: is_merged_role)
+    directory = SimpleNamespace(
+        UHC_PROVIDER_DIRECTORY_BASE="https://postal.example.test/fhir",
+        _canonical_base=lambda endpoint: endpoint.rstrip("/"),
+        is_semantic_resource_hash_contract=lambda _contract: True,
+        _merged_semantic_dataset_payload=lambda *_args: (_ for _ in ()).throw(ValueError("strict_merge_called")),
+        resource_payload_sha256_for_contract=lambda payload, _contract, **_options: hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode()
+        ).hexdigest(),
+    )
+    candidate = SimpleNamespace(
+        source_ids=("postal-source",),
+        resource_hash_contract="semantic_content_v4",
+        import_completion={"request": {}} if has_completion else None,
+        checkpoint_context=SimpleNamespace(canonical_api_base=api_base) if api_base is not None else None,
+    )
+    assert completion._uses_latest_observation_merge(directory, candidate) is expected
+    _, merge = completion._resource_callbacks(directory, candidate)
+    prior_resource = _resource("same", values=("first",))
+    incoming_resource = _resource("same", values=("second",))
+    if expected:
+        assert merge(prior_resource, incoming_resource) is incoming_resource
+    else:
+        with pytest.raises(ValueError, match="strict_merge_called"):
+            merge(prior_resource, incoming_resource)
+
+
+def _postal_proof_candidate(*, root_run_id="run_" + "a" * 32, proof_scope=None):
+    from process import provider_directory_proof_store as proof_store
+
+    return SimpleNamespace(
+        dataset_id="dataset-postal",
+        endpoint_id="endpoint-postal",
+        acquisition_root_run_id=root_run_id,
+        source_ids=("source-postal",),
+        selected_resources=("Location", "Organization"),
+        proof_resource_scope=proof_scope,
+        resource_hash_contract=proof_store.LEGACY_RESOURCE_HASH_CONTRACT,
+        semantic_projection_as_of=None,
+        import_completion={"request": {}},
+        checkpoint_context=SimpleNamespace(canonical_api_base="https://postal.example.test/fhir"),
+    )
+
+
+def _postal_proof_resource(resource_type, resource_id, payload_hash_fn):
+    payload_by_field = {"id": resource_id, "resourceType": resource_type}
+    return {
+        "dataset_id": "dataset-postal",
+        "resource_type": resource_type,
+        "resource_id": resource_id,
+        "payload_hash": payload_hash_fn(payload_by_field, "legacy"),
+        "payload_json": json.dumps(payload_by_field, sort_keys=True),
+        "acquired_resource_sha256": None,
+    }
+
+
+def _postal_proof_harness(monkeypatch, pages_by_family):
+    from process import provider_directory_proof_store as proof_store
+
+    stored_shards = []
+    replayed_shards = []
+    executed_queries = []
+
+    def payload_hash(payload_by_field, _contract, **_options):
+        return hashlib.sha256(json.dumps(payload_by_field, sort_keys=True).encode()).hexdigest()
+
+    async def fetch_page(_query, _dataset_id, resource_type, _after_id, _limit):
+        family_pages = pages_by_family[resource_type]
+        return family_pages.pop(0) if family_pages else []
+
+    async def execute_sql(statement, *arguments):
+        executed_queries.append((statement, arguments))
+
+    async def insert_shard(_connection, table_ref, params_by_name):
+        stored_shards.append((table_ref, params_by_name["resource_count"]))
+
+    async def replay_shard(_connection, table_ref, dataset_id, descriptor_by_field, _compressed):
+        replayed_shards.append((table_ref, dataset_id, descriptor_by_field["resource_counts"]))
+
+    monkeypatch.setattr(proof_store, "_insert_dataset_proof_shard", insert_shard)
+    monkeypatch.setattr(proof_store, "_assert_persisted_shard_replay", replay_shard)
+    directory = SimpleNamespace(
+        is_semantic_resource_hash_contract=lambda _contract: False,
+        resource_payload_sha256_for_contract=payload_hash,
+        UHC_PROVIDER_DIRECTORY_BASE="https://postal.example.test/fhir",
+        _canonical_base=lambda endpoint: endpoint.rstrip("/"),
+    )
+    connection = SimpleNamespace(execute=execute_sql, fetch=fetch_page)
+    return SimpleNamespace(
+        connection=connection,
+        directory=directory,
+        payload_hash=payload_hash,
+        stored_shards=stored_shards,
+        replayed_shards=replayed_shards,
+        executed_queries=executed_queries,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rebuild_latest_proof_shards_pages_families_and_replaces_stale_shards(monkeypatch):
+    monkeypatch.setattr(completion, "_PROOF_SHARD_FETCH_ROWS", 2)
+    monkeypatch.setattr(completion, "_PROOF_SHARD_REBUILD_ROWS", 2)
+    pages_by_family = {"Location": [], "Organization": []}
+    proof_harness = _postal_proof_harness(monkeypatch, pages_by_family)
+    pages_by_family["Organization"] = [
+        [
+            _postal_proof_resource("Organization", "org-1", proof_harness.payload_hash),
+            _postal_proof_resource("Organization", "org-2", proof_harness.payload_hash),
+        ],
+        [_postal_proof_resource("Organization", "org-3", proof_harness.payload_hash)],
+    ]
+    candidate = _postal_proof_candidate(proof_scope=("Location", "Organization"))
+    await completion._rebuild_latest_proof_shards(
+        proof_harness.connection,
+        SimpleNamespace(schema="source_schema"),
+        '"source_schema"."final_r"',
+        candidate,
+        proof_harness.directory,
+    )
+    assert proof_harness.executed_queries == [
+        (
+            'DELETE FROM "source_schema"."provider_directory_dataset_proof_shard" WHERE dataset_id=$1',
+            ("dataset-postal",),
+        )
+    ]
+    assert proof_harness.stored_shards == [
+        ('"source_schema"."provider_directory_dataset_proof_shard"', 2),
+        ('"source_schema"."provider_directory_dataset_proof_shard"', 1),
+    ]
+    assert proof_harness.replayed_shards == [
+        ('"source_schema"."provider_directory_dataset_proof_shard"', "dataset-postal", {"Organization": 2}),
+        ('"source_schema"."provider_directory_dataset_proof_shard"', "dataset-postal", {"Organization": 1}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rebuild_latest_proof_shards_enforces_root_and_scope(monkeypatch):
+    proof_harness = _postal_proof_harness(monkeypatch, {"Location": [], "Organization": []})
+    candidate = _postal_proof_candidate(proof_scope=("Location", "Organization"))
+    with pytest.raises(GenericCandidateError, match="proof_rebuild_root_required"):
+        await completion._rebuild_latest_proof_shards(
+            proof_harness.connection,
+            SimpleNamespace(schema="source_schema"),
+            '"source_schema"."final_r"',
+            _postal_proof_candidate(root_run_id=None),
+            proof_harness.directory,
+        )
+    practitioner_by_field = {
+        **_postal_proof_resource("Practitioner", "prac-1", proof_harness.payload_hash),
+        "payload_json": {"id": "prac-1", "resourceType": "Practitioner"},
+    }
+    with pytest.raises(GenericCandidateError, match="proof_rebuild_scope_changed"):
+        await completion._store_rebuilt_proof_shard(
+            proof_harness.connection,
+            '"source_schema"."provider_directory_dataset_proof_shard"',
+            candidate,
+            [practitioner_by_field],
+            {"Location", "Organization"},
+        )
+    organization_by_field = {
+        **_postal_proof_resource("Organization", "org-4", proof_harness.payload_hash),
+        "payload_json": {"id": "org-4", "resourceType": "Organization"},
+    }
+    await completion._store_rebuilt_proof_shard(
+        proof_harness.connection,
+        '"source_schema"."provider_directory_dataset_proof_shard"',
+        _postal_proof_candidate(proof_scope=None),
+        [organization_by_field],
+        None,
+    )
+    assert proof_harness.stored_shards == [('"source_schema"."provider_directory_dataset_proof_shard"', 1)]
+
+
+@pytest.mark.asyncio
+async def test_complete_payloads_takes_sql_reduction_and_rebuilds_proofs_for_postal_completion(monkeypatch):
+    reduce_sql_mock = AsyncMock()
+    reduce_python_mock = AsyncMock()
+    rebuild_mock = AsyncMock()
+    divergence_calls = []
+
+    async def has_observed_divergence(_connection, _policy, _previous, key):
+        divergence_calls.append(key)
+        return False
+
+    monkeypatch.setattr(completion.storage, "refresh_statistics", AsyncMock())
+    monkeypatch.setattr(completion, "_observed_divergence", has_observed_divergence)
+    monkeypatch.setattr(completion, "_reduce_payloads_sql", reduce_sql_mock)
+    monkeypatch.setattr(completion, "_reduce_payloads_python", reduce_python_mock)
+    monkeypatch.setattr(completion, "_indexes", AsyncMock())
+    monkeypatch.setattr(completion, "_rebuild_latest_proof_shards", rebuild_mock)
+    monkeypatch.setattr(completion, "_uses_latest_observation_merge", lambda *_args: True)
+
+    previous_by_field = {
+        "identity": {"metadata": {"source_ids": ["source-postal"]}},
+        "tables": {"resource_input": {"name": "in_r"}, "witness_input": {"name": "in_w"}},
+    }
+    tables_by_root = {
+        completion.storage.RESOURCE: {"name": "out_r"},
+        completion.storage.WITNESS: {"name": "out_w"},
+    }
+    await completion._complete_payloads(
+        SimpleNamespace(),
+        SimpleNamespace(schema="source_schema"),
+        previous_by_field,
+        SimpleNamespace(source_release=None),
+        SimpleNamespace(),
+        tables_by_root,
+    )
+    assert divergence_calls == ["witness_input"]
+    reduce_sql_mock.assert_awaited_once()
+    reduce_python_mock.assert_not_awaited()
+    rebuild_mock.assert_awaited_once()

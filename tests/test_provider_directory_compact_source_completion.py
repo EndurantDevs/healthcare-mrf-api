@@ -330,3 +330,84 @@ def test_prepared_compact_inventory_is_closed_by_name(damage):
         return
     with pytest.raises(ValueError):
         layout.validate_tables(binding_by_field)
+
+
+@pytest.mark.asyncio
+async def test_conflicting_keys_checks_hash_divergence_before_jsonb_expansion():
+    executed_statements = []
+
+    async def execute(statement, *arguments):
+        executed_statements.append((statement, arguments))
+
+    binding_by_field = {
+        "resets": {"*": 0},
+        "tables": {root: {"name": "pdgs_" + "b" * 32 + "_" + suffix} for root, suffix in layout.TABLE_SUFFIXES.items()},
+    }
+    connection = SimpleNamespace(execute=execute)
+    conflict_relation = await compact_completion._conflicting_keys(
+        connection, SimpleNamespace(schema="source_schema"), binding_by_field
+    )
+    assert conflict_relation.startswith('"pg_temp"."compact_conflicts_')
+    assert len(executed_statements) == 3
+    pass_one_sql = executed_statements[1][0]
+    pass_two_sql = executed_statements[2][0]
+    assert "count(DISTINCT (payload_hash,coalesce(acquired_resource_sha256,'')))>1" in pass_one_sql
+    assert "body_blocks" not in pass_one_sql
+    assert "unchecked AS MATERIALIZED" in pass_two_sql
+    assert "NOT EXISTS(SELECT FROM " + conflict_relation in pass_two_sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uses_latest_postal", [True, False])
+async def test_compact_complete_skips_conflict_pass_and_rebuilds_proofs_for_postal_completion(
+    monkeypatch, uses_latest_postal
+):
+    binding_tables_by_root = {
+        root: {"schema": "source_schema", "name": "pdgs_" + "c" * 32 + "_" + suffix}
+        for root, suffix in {
+            **layout.TABLE_SUFFIXES,
+            "resource_output_aliases": "oa",
+            **{root: storage._SUFFIXES[root] for root in storage.RELATIONS},
+        }.items()
+    }
+    previous_by_field = {
+        "phase": "loading",
+        "identity": {"dataset_id": "dataset"},
+        "resets": {},
+        "ordinal": 1,
+        "tables": {root: binding_tables_by_root[root] for root in layout.TABLE_SUFFIXES},
+    }
+    conflicting_mock = AsyncMock(return_value='"pg_temp"."conflicts_1"')
+    store_changed_mock = AsyncMock()
+    rebuild_mock = AsyncMock()
+    store_binding_mock = AsyncMock()
+    connection = SimpleNamespace(execute=AsyncMock())
+    publisher = SimpleNamespace(connection=connection, policy=SimpleNamespace(schema="source_schema"))
+    monkeypatch.setattr(compact_completion, "_prepare_relations", AsyncMock(return_value=binding_tables_by_root))
+    monkeypatch.setattr(compact_completion, "_select_latest_aliases", AsyncMock())
+    monkeypatch.setattr(compact_completion, "_conflicting_keys", conflicting_mock)
+    monkeypatch.setattr(compact_completion, "_changed_resources", lambda *_args: _stream(()))
+    monkeypatch.setattr(compact_completion, "_store_changed_resources", store_changed_mock)
+    monkeypatch.setattr(compact_completion, "_finish_indexes", AsyncMock())
+    monkeypatch.setattr(compact_completion, "validate_storage", AsyncMock())
+    monkeypatch.setattr(compact_completion, "validate_output", AsyncMock())
+    monkeypatch.setattr(compact_completion.policy_scope, "source_copy_session", lambda: object())
+    monkeypatch.setattr(completion, "_uses_latest_observation_merge", lambda *_args: uses_latest_postal)
+    monkeypatch.setattr(completion, "_rebuild_latest_proof_shards", rebuild_mock)
+    monkeypatch.setattr(storage, "_validate_binding", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(storage, "_store", store_binding_mock)
+
+    completed_by_field = await compact_completion.complete(
+        publisher, previous_by_field, SimpleNamespace(dataset_id="dataset"), SimpleNamespace()
+    )
+    assert completed_by_field["phase"] == "prepared"
+    store_binding_mock.assert_awaited_once()
+    if uses_latest_postal:
+        conflicting_mock.assert_not_awaited()
+        store_changed_mock.assert_not_awaited()
+        rebuild_mock.assert_awaited_once()
+    else:
+        conflicting_mock.assert_awaited_once()
+        store_changed_mock.assert_awaited_once()
+        rebuild_mock.assert_not_awaited()
+        connection.execute.assert_awaited_once_with('DROP TABLE "pg_temp"."conflicts_1"')
