@@ -918,8 +918,6 @@ async def require_fhir_source_route_ancestry(connection, launch):
         lineage_record = runs_by_id.get(current_id)
         if lineage_record is None:
             break
-        if current_id != launch.run_id and lineage_record["status"] != "canceled":
-            ancestors.append(lineage_record)
         params = lineage_record["params"]
         if not (
             type(params) is dict
@@ -940,6 +938,8 @@ async def require_fhir_source_route_ancestry(connection, launch):
         is_stopped_source_parent = await is_stopped_source_route_parent(
             connection, launch, lineage_record, current_params
         )
+        if current_id != launch.run_id and (lineage_record["status"] != "canceled" or is_stopped_source_parent):
+            ancestors.append(lineage_record)
         if current_id == launch.root_run_id:
             if _is_admissible_route_root(lineage_record, launch) or is_stopped_source_parent:
                 return (

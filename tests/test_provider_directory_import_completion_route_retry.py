@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Stopped acquisition parents can admit validated import-completion launches."""
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -10,7 +11,13 @@ from api import provider_directory_source_worker as source
 from process.import_completion_policy import IMPORT_COMPLETION_POLICY_ID
 from tests.test_provider_directory_partition_source_retry import partition_rows
 from tests.test_provider_directory_rooted_source_retry import configured_launch
+from tests.test_provider_directory_source_proxy_launch import _environment, _pool_selector
 from tests.test_provider_directory_source_worker_launch import IMAGE, RUN_ID
+
+_ACTIVE_RETRY_NOT_BEFORE = "2099-01-01T00:15:00Z"
+_PROXY_POOL_SECRET = "synthetic-proxy-pool"
+_PROXY_POLICY_REVISION = "source-proxy-policy-v1"
+_PROXY_POOL_REVISION = "source-proxy-pool-v2"
 
 
 def _completion_request(root_run_id, parent_run_id):
@@ -25,33 +32,64 @@ def _completion_request(root_run_id, parent_run_id):
     }
 
 
-def _completion_rows(depth, *, proxied=False):
+def _proxy_snapshot(source_id, endpoint_scope, cooldown_entries):
+    binding_by_field = {
+        "source_id": source_id,
+        "endpoint_scope": endpoint_scope,
+        "policy_revision": _PROXY_POLICY_REVISION,
+        "pool_revision": _PROXY_POOL_REVISION,
+    }
+    cooldowns_by_field = {
+        "origin": "https://example.test",
+        "version": 1,
+        "cooldowns": cooldown_entries,
+        "pool_revision": _PROXY_POOL_REVISION,
+    }
+    return binding_by_field, cooldowns_by_field
+
+
+def _completion_rows(depth, *, proxied=False, parent_cooldown_entries=()):
     lineage_records = partition_rows(depth)
     root = lineage_records[0]
     parent = lineage_records[-2]
     child = lineage_records[-1]
     parent["source_audit"].pop("active_source_groups", None)
     if proxied:
-        binding_by_field = {
-            "source_id": parent["params"]["source_ids"][0],
-            "endpoint_scope": parent["params"]["provider_directory_endpoint_scope"],
-            "policy_revision": "source-proxy-policy-v1",
-            "pool_revision": "source-proxy-pool-v2",
-        }
-        cooldowns_by_field = {
-            "origin": "https://example.test",
-            "version": 1,
-            "cooldowns": [],
-            "pool_revision": "source-proxy-pool-v2",
-        }
-        parent["source_http_proxy_binding"] = dict(binding_by_field)
-        parent["source_http_proxy_cooldowns"] = dict(cooldowns_by_field)
+        source_id = parent["params"]["source_ids"][0]
+        endpoint_scope = parent["params"]["provider_directory_endpoint_scope"]
+        root_binding_by_field, root_cooldowns_by_field = _proxy_snapshot(source_id, endpoint_scope, [])
+        if depth > 1:
+            root["source_http_proxy_binding"] = dict(root_binding_by_field)
+            root["source_http_proxy_cooldowns"] = dict(root_cooldowns_by_field)
+        parent_binding_by_field, parent_cooldowns_by_field = _proxy_snapshot(
+            source_id, endpoint_scope, list(parent_cooldown_entries)
+        )
+        parent["source_http_proxy_binding"] = dict(parent_binding_by_field)
+        parent["source_http_proxy_cooldowns"] = dict(parent_cooldowns_by_field)
         parent["source_audit"]["source_http_proxy"] = {
-            "binding": dict(binding_by_field),
-            "cooldowns": dict(cooldowns_by_field),
+            "binding": dict(parent_binding_by_field),
+            "cooldowns": dict(parent_cooldowns_by_field),
         }
     child["params"]["import_completion"] = _completion_request(root["run_id"], parent["run_id"])
     return lineage_records
+
+
+def _configure_proxy_route(monkeypatch, lineage_records):
+    source_id = lineage_records[-1]["params"]["source_ids"][0]
+    endpoint_scope = lineage_records[-1]["params"]["provider_directory_endpoint_scope"]
+    policy_by_field = {
+        "version": 1,
+        "revision": _PROXY_POLICY_REVISION,
+        "sources": [{"source_id": source_id, "endpoint_scope": endpoint_scope, "use_proxy": True}],
+    }
+    monkeypatch.setenv(source.PROXY_POLICY_ENV, json.dumps(policy_by_field))
+    monkeypatch.setenv(source.PROXY_POOL_REVISION_ENV, _PROXY_POOL_REVISION)
+    monkeypatch.setenv(source.PROXY_POOL_SECRET_ENV, _PROXY_POOL_SECRET)
+    existing_selectors = json.loads(workers.os.environ["HLTHPRT_WORKER_JOB_SECRET_ENV_JSON"])
+    monkeypatch.setenv(
+        "HLTHPRT_WORKER_JOB_SECRET_ENV_JSON",
+        json.dumps([*existing_selectors, {**_pool_selector(), "secretName": _PROXY_POOL_SECRET}]),
+    )
 
 
 def _apply_rejection_drift(drift_kind, parent, child):
@@ -78,10 +116,10 @@ def _apply_rejection_drift(drift_kind, parent, child):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("depth", "proxied"), [(1, False), (2, False), (2, True)])
-async def test_import_completion_launches_after_stopped_canceled_parent(monkeypatch, depth, proxied):
-    """Admit stopped canceled parents for both direct and proxy-routed completion children."""
-    lineage_records = _completion_rows(depth, proxied=proxied)
+@pytest.mark.parametrize("depth", [1, 2])
+async def test_import_completion_launches_after_stopped_canceled_parent(monkeypatch, depth):
+    """Admit stopped canceled parents for direct import-completion children."""
+    lineage_records = _completion_rows(depth, proxied=False)
     before = deepcopy(lineage_records)
     connection, calls, route = configured_launch(monkeypatch, lineage_records)
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
@@ -91,6 +129,44 @@ async def test_import_completion_launches_after_stopped_canceled_parent(monkeypa
     assert jobs[0]["spec"]["template"]["spec"]["containers"][0]["image"] == route["image"]
     assert lineage_records == before
     workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_records[-2]["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_proxied_depth_two_completion_preserves_stopped_parent_cooldown(monkeypatch):
+    """Carry the stopped canceled parent's active proxy cooldown into the completion Job."""
+    active_cooldown_by_field = {"proxy_id": "proxy-07", "retry_not_before": _ACTIVE_RETRY_NOT_BEFORE}
+    lineage_records = _completion_rows(2, proxied=True, parent_cooldown_entries=(active_cooldown_by_field,))
+    before = deepcopy(lineage_records)
+    connection, calls, route = configured_launch(monkeypatch, lineage_records)
+    _configure_proxy_route(monkeypatch, lineage_records)
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "started"
+    jobs = [body for method, _path, body in calls if method == "POST"]
+    assert len(jobs) == 1
+    assert jobs[0]["spec"]["template"]["spec"]["containers"][0]["image"] == route["image"]
+    cooldowns_by_field = json.loads(_environment(jobs[0])[source.PROXY_COOLDOWNS_ENV]["value"])
+    assert cooldowns_by_field["cooldowns"] == [active_cooldown_by_field]
+    assert lineage_records == before
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_records[-2]["run_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_drift", ["direct_route", "missing_binding", "bad_cooldown_revision"])
+async def test_proxied_completion_refuses_unhonorable_stopped_parent_proxy_snapshot(monkeypatch, proxy_drift):
+    """Fail closed when a stopped canceled parent's proxy snapshot cannot be honored."""
+    active_cooldown_by_field = {"proxy_id": "proxy-07", "retry_not_before": _ACTIVE_RETRY_NOT_BEFORE}
+    lineage_records = _completion_rows(2, proxied=True, parent_cooldown_entries=(active_cooldown_by_field,))
+    parent = lineage_records[-2]
+    _connection, calls, _route = configured_launch(monkeypatch, lineage_records)
+    if proxy_drift != "direct_route":
+        _configure_proxy_route(monkeypatch, lineage_records)
+    if proxy_drift == "missing_binding":
+        parent["source_http_proxy_binding"] = None
+    elif proxy_drift == "bad_cooldown_revision":
+        parent["source_http_proxy_cooldowns"]["pool_revision"] = "unrelated-pool"
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "failed"
+    assert all(method == "GET" for method, _path, _body in calls)
 
 
 @pytest.mark.asyncio
@@ -141,6 +217,7 @@ async def test_import_completion_refuses_invalid_or_active_canceled_parent(
     lineage_records = _completion_rows(2, proxied=True)
     _apply_rejection_drift(drift_kind, lineage_records[-2], lineage_records[-1])
     _connection, calls, _route = configured_launch(monkeypatch, lineage_records, active=active, unavailable=unavailable)
+    _configure_proxy_route(monkeypatch, lineage_records)
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "failed"
     assert all(method == "GET" for method, _path, _body in calls)
