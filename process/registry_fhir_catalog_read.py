@@ -14,7 +14,14 @@ from uuid import UUID
 import asyncpg
 
 from db.plan_release_storage import storage_identifier
-from db.registry_fhir_catalog import MAX_CORE_BYTES, NESTED_LIMIT, NETWORK_COMPANY_TABLE, SNAPSHOT_COLUMNS, VIEW
+from db.registry_fhir_catalog import (
+    MAX_CORE_BYTES,
+    NESTED_LIMIT,
+    NETWORK_COMPANY_ROLLUP_TABLE,
+    NETWORK_COMPANY_TABLE,
+    SNAPSHOT_COLUMNS,
+    VIEW,
+)
 from db.registry_schema import registry_schema
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_compact_layout import CompactNetworkLayout
@@ -760,7 +767,7 @@ _SUMMARY_EDGE_NETWORKS_SQL = r"""label_generations AS MATERIALIZED (
  WHERE $7::text IS NOT NULL AND $5::uuid IS NULL AND $6::uuid IS NULL
    AND lower(company.display_name) LIKE $7 ESCAPE '\'
 ), company_keys AS NOT MATERIALIZED (
- SELECT summary.* FROM {control}.registry_fhir_catalog_network_company summary
+ SELECT summary.* FROM {control}.{summary_table} summary
  WHERE summary.metadata_generation=$1
    AND (summary.company_id IS NULL OR NOT summary.company_id=ANY($3::uuid[]))
    AND ($5::uuid IS NULL OR summary.company_id=$5)
@@ -851,7 +858,8 @@ def _network_stats_filter_sql(layout, query, first_parameter: int) -> tuple[str,
 
 
 def _catalog_page_statement(snapshot, manifest, *, summary="", include_stats=None, query=None):
-    """summary is "" for the grouped read, "company" for a summary without plan_search, "plan" with it."""
+    """summary is "" for the grouped read, "company" for a summary without plan_search, "plan" with it, and "rollup"
+    for its roll-up across plans, which answers plan-free reads like "company"."""
     parameters = ()
     directory_available = "false"
     layout = None
@@ -887,7 +895,12 @@ def _catalog_page_statement(snapshot, manifest, *, summary="", include_stats=Non
             directory_available=directory_available,
             network_stats_filter=stats_filter,
             network_stats_projection=stats_projection,
-            edge_networks=edge_networks.format(control=control, plan_filter=plan_filter, plan_networks=plan_networks),
+            edge_networks=edge_networks.format(
+                control=control,
+                plan_filter=plan_filter,
+                plan_networks=plan_networks,
+                summary_table=NETWORK_COMPANY_ROLLUP_TABLE if summary == "rollup" else NETWORK_COMPANY_TABLE,
+            ),
             relationships=relationships.format(
                 control=control,
                 document=_plan_aliases_sql(control, "edge.document_json", "edge.source_generation"),
@@ -908,14 +921,15 @@ _NETWORK_COMPANY_SCHEMAS = {}
 async def _network_summary(connection, schema_name):
     """Published schemas never change, so one lookup per schema decides the summarized statement."""
     if schema_name not in _NETWORK_COMPANY_SCHEMAS:
-        relation = storage_identifier(schema_name) + "." + NETWORK_COMPANY_TABLE
+        namespace = storage_identifier(schema_name) + "."
         summary = await connection.fetchval(
-            "SELECT CASE WHEN to_regclass($1) IS NULL THEN '' WHEN EXISTS(SELECT FROM pg_attribute "
-            "WHERE attrelid=to_regclass($1) AND attname='plan_search' AND NOT attisdropped) "
-            "THEN 'plan' ELSE 'company' END",
-            relation,
+            "SELECT CASE WHEN to_regclass($1) IS NULL THEN '' WHEN NOT EXISTS(SELECT FROM pg_attribute "
+            "WHERE attrelid=to_regclass($1) AND attname='plan_search' AND NOT attisdropped) THEN 'company' "
+            "WHEN to_regclass($2) IS NULL THEN 'plan' ELSE 'rollup' END",
+            namespace + NETWORK_COMPANY_TABLE,
+            namespace + NETWORK_COMPANY_ROLLUP_TABLE,
         )
-        _NETWORK_COMPANY_SCHEMAS[schema_name] = summary if summary in ("company", "plan") else ""
+        _NETWORK_COMPANY_SCHEMAS[schema_name] = summary if summary in ("company", "plan", "rollup") else ""
     return _NETWORK_COMPANY_SCHEMAS[schema_name]
 
 
@@ -1040,7 +1054,10 @@ async def read_fhir_catalog(
             query, manifest, snapshot, exclusions, policy, access_scope_sha256
         )
         summary = await _network_summary(connection, snapshot["schema_name"])
-        if query.plan_search is not None and summary != "plan":
+        if summary == "rollup" and (query.plan_search is not None or query.search is not None):
+            # Plan filters and text search match plan text, which only the plan-split summary holds.
+            summary = "plan"
+        elif query.plan_search is not None and summary != "plan":
             summary = ""
         sql, address_parameters = _catalog_page_statement(
             snapshot, manifest, summary=summary, include_stats=query.include_stats, query=query

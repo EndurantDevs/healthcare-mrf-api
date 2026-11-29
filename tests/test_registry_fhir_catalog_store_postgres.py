@@ -289,10 +289,10 @@ async def test_copy_batches_are_bounded(storage_database):
             )
             == 11
         )
-    # Six heap indexes, eleven secondary indexes and five on the derived network company summary.
+    # Six heap indexes, eleven secondary indexes, five on the network company summary and four on its roll-up.
     assert (
         await fixture.connection.fetchval("SELECT count(*) FROM pg_indexes WHERE schemaname=$1", candidate.schema_name)
-        == 22
+        == 26
     )
     await _assert_catalog_source_indexes(fixture.connection, candidate.schema_name)
     assert (
@@ -315,6 +315,12 @@ async def _assert_network_company_summary(fixture, candidate):
         candidate.schema_name + ".registry_fhir_catalog_network_company",
     )
     assert summary["owner"] == fixture.loader and summary["documents"] == summary["visible"]
+    rollup = await fixture.connection.fetchrow(
+        f"SELECT (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid=$1::regclass) AS owner,"
+        f"(SELECT coalesce(sum(relationship_count),0) FROM {candidate.schema_name}.registry_fhir_catalog_network_company_rollup) AS documents",
+        candidate.schema_name + ".registry_fhir_catalog_network_company_rollup",
+    )
+    assert rollup["owner"] == fixture.loader and rollup["documents"] == summary["visible"]
     async with fixture.connection.transaction():
         assert await store.discard_fhir_catalog_candidate(
             fixture.connection, candidate, loader_role=fixture.loader, control_schema=fixture.control
