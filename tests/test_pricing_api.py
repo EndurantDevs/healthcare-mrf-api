@@ -3736,6 +3736,41 @@ async def test_procedure_taxonomy_defaults_code_system_for_unmapped_sanic_parame
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "args", "default_system", "expected_system"),
+    [
+        ("73721", {}, "HP_PROCEDURE_CODE", "CPT"),
+        ("j1745", {}, "HP_PROCEDURE_CODE", "HCPCS"),
+        ("D0120", {}, "HP_PROCEDURE_CODE", "CDT"),
+        ("-1968542682", {}, "HP_PROCEDURE_CODE", "HP_PROCEDURE_CODE"),
+        ("1099885900", {}, "HP_PROCEDURE_CODE", "HP_PROCEDURE_CODE"),
+        ("73721", {"code_system": "HP_PROCEDURE_CODE"}, "HP_PROCEDURE_CODE", "HP_PROCEDURE_CODE"),
+        ("73721", {}, "HCPCS", "HCPCS"),
+    ],
+)
+async def test_resolve_internal_codes_reads_bare_reported_codes_as_their_system(
+    monkeypatch, code, args, default_system, expected_system
+):
+    seen_systems = []
+
+    async def fake_resolve_context(_session, code_system, code_value, *, expand_codes):
+        seen_systems.append(code_system)
+        return {
+            "input_code": {"code_system": code_system, "code": code_value},
+            "resolved_codes": [],
+            "internal_codes": [1],
+            "matched_via": [],
+            "expanded": expand_codes,
+        }
+
+    monkeypatch.setattr(pricing_module, "_resolve_code_context", fake_resolve_context)
+
+    await pricing_module._resolve_internal_codes_for_request(None, code, args, default_system=default_system)
+
+    assert seen_systems == [expected_system]
+
+
+@pytest.mark.asyncio
 async def test_resolve_procedure_taxonomy_acl_uses_soft_ortho_boost(monkeypatch):
     async def fake_resolve_internal_codes(_session, _code, _args, default_system=None):
         return [12329888], {
