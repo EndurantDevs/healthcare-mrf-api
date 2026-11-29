@@ -1011,7 +1011,7 @@ def _transition_candidate_document(stored_document, old_storage, new_storage):
     """Project only known saved candidate encodings onto qualified logical names."""
     raw = json.loads(stored_document) if isinstance(stored_document, str) else stored_document
     identity = raw.get("identity") if type(raw) is dict else None
-    _validate_binding_shape(raw, identity, phases=("loading",))
+    _validate_binding_shape(raw, identity, phases=("loading", "prepared"))
     _require(raw["contract"] in (ISOLATED_CONTRACT, *NAMED_CONTRACTS), "transition_candidate_changed")
     recorded = raw["storage"]
     names = {"catalog_schema", "storage_schema"}
@@ -1115,7 +1115,7 @@ def _require_transition_candidate_binding(
         candidate_by_field["contract"] in (ISOLATED_CONTRACT, *NAMED_CONTRACTS)
         and allow_header_owner
         and candidate_by_field["admission"] is None
-        and candidate_by_field["auxiliary"] is None
+        and (candidate_by_field["auxiliary"] is None or candidate_by_field["phase"] == "prepared")
         and all(
             stored_identity[field] == identity_by_field[field]
             for field in ("dataset_id", "endpoint_id", "acquisition_root_run_id")
@@ -1148,7 +1148,7 @@ async def _locked_transition_candidate(
         header["candidate_storage_json"], old_storage, new_storage
     )
     stored_identity = candidate_by_field.get("identity") if type(candidate_by_field) is dict else None
-    _validate_binding_shape(candidate_by_field, stored_identity, phases=("loading",))
+    _validate_binding_shape(candidate_by_field, stored_identity, phases=("loading", "prepared"))
     _validate_binding_tables(candidate_by_field, stored_identity)
     is_empty_vsp_failure = _is_empty_vsp_checkpoint_failure(
         header, raw_candidate, identity_by_field, expected_counts, new_storage, manifest_replay=manifest_replay

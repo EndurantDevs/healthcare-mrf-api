@@ -63598,31 +63598,9 @@ async def _validate_endpoint_dataset_candidate(
     diagnostics: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """Validate closed private heaps and atomically attach their finished group."""
-    from process.provider_directory_generic_source_policy import source_transaction
+    from process.provider_directory_stage2_parallel import validate_endpoint_dataset_candidate_staged
 
-    async with source_transaction(db, isolation="repeatable read"):
-        from process.provider_directory_generic_source_adapters import (
-            completed_source_scope,
-            require_source_transaction,
-        )
-        from process.provider_directory_generic_source_completion import attach_generic_source_candidate
-
-        require_source_transaction(repeatable_read=True)
-        async with completed_source_scope(sys.modules[__name__], candidate) as (publisher, binding):
-            async with db.acquire() as connection:
-                validation_state = await _persist_endpoint_dataset_validation(connection, candidate, diagnostics)
-            source_handoff = await attach_generic_source_candidate(publisher, binding)
-        summary_by_field = _endpoint_dataset_validation_summary(candidate, *validation_state)
-        if source_handoff is not None:
-            from process.provider_directory_source_storage_binding import FHIRSourceCandidateHandoff
-
-            if type(source_handoff) is not FHIRSourceCandidateHandoff:
-                raise RuntimeError("provider_directory_source_handoff_invalid")
-            summary_by_field["source_candidate_handoff"] = {
-                "document": source_handoff.document,
-                "sha256": source_handoff.document_sha256,
-            }
-        return summary_by_field
+    return await validate_endpoint_dataset_candidate_staged(sys.modules[__name__], candidate, diagnostics)
 
 
 async def _endpoint_dataset_validation_proofs(

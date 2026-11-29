@@ -897,9 +897,20 @@ async def _validate_v2_aliases_and_prov(connection, tables, alias_sql, dataset_i
     sb, pb = tables.relation("shared_bodies"), tables.relation("body_blocks")
     rs, rt = tables.relation("reference_sets"), tables.relation("reference_tokens")
     invalid_alias = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}) SELECT EXISTS(SELECT FROM aliases a "
-        f"LEFT JOIN {sb} sb ON (sb.dataset_id,sb.shared_block_ordinal)=(a.dataset_id,a.shared_block_ordinal) "
-        f"LEFT JOIN {pb} pb ON a.block_ordinal>=0 "
+        f"WITH aliases AS ({alias_sql}), "
+        "sb_meta AS ("
+        "SELECT dataset_id,shared_block_ordinal,cardinality(bodies) AS body_count,"
+        "ARRAY(SELECT CASE WHEN json_typeof(u.elem::json)='object' THEN u.elem::json->>'npi' ELSE NULL END "
+        "FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS npis,"
+        "ARRAY(SELECT (json_typeof(u.elem::json)='object') "
+        f"FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS is_obj FROM {sb}), "
+        "pb_meta AS ("
+        "SELECT dataset_id,batch_ordinal,block_ordinal,cardinality(bodies) AS body_count,"
+        "ARRAY(SELECT (json_typeof(u.elem::json)='object') "
+        f"FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS is_obj FROM {pb}) "
+        "SELECT count(*)>0 FROM aliases a "
+        "LEFT JOIN sb_meta sb ON (sb.dataset_id,sb.shared_block_ordinal)=(a.dataset_id,a.shared_block_ordinal) "
+        "LEFT JOIN pb_meta pb ON a.block_ordinal>=0 "
         "AND (pb.dataset_id,pb.batch_ordinal,pb.block_ordinal)=(a.dataset_id,a.batch_ordinal,a.block_ordinal) "
         f"LEFT JOIN {rs} ss ON a.service_field_state=2 "
         "AND (ss.dataset_id,ss.set_id)=(a.dataset_id,a.service_set_id) "
@@ -910,26 +921,50 @@ async def _validate_v2_aliases_and_prov(connection, tables, alias_sql, dataset_i
         "WHERE a.dataset_id<>$1 OR a.resource_type='' OR a.resource_id='' "
         "OR a.payload_hash!~'^[0-9a-f]{64}$' "
         "OR (a.acquired_resource_sha256 IS NOT NULL AND a.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
-        "OR sb.dataset_id IS NULL OR a.shared_body_ordinal>=cardinality(sb.bodies) "
-        "OR json_typeof((sb.bodies[a.shared_body_ordinal + 1])::json) IS DISTINCT FROM 'object' "
-        "OR (a.block_ordinal>=0 AND (pb.dataset_id IS NULL OR a.body_ordinal>=cardinality(pb.bodies) "
-        "OR json_typeof((pb.bodies[a.body_ordinal + 1])::json) IS DISTINCT FROM 'object')) "
+        "OR sb.dataset_id IS NULL OR a.shared_body_ordinal>=sb.body_count "
+        "OR sb.is_obj[a.shared_body_ordinal + 1] IS DISTINCT FROM true "
+        "OR (a.block_ordinal>=0 AND (pb.dataset_id IS NULL OR a.body_ordinal>=pb.body_count "
+        "OR pb.is_obj[a.body_ordinal + 1] IS DISTINCT FROM true)) "
         "OR (a.service_field_state=2 AND ss.set_id IS NULL) "
         "OR (a.network_field_state=2 AND ns.set_id IS NULL) "
         "OR (a.url_restore_mask>0 AND up.token_id IS NULL) "
-        "OR a.npi_text IS DISTINCT FROM ((sb.bodies[a.shared_body_ordinal + 1])::json->>'npi'))",
+        "OR a.npi_text IS DISTINCT FROM sb.npis[a.shared_body_ordinal + 1]",
         dataset_id,
     )
     storage._require(not invalid_alias, "compact_alias_changed")
     invalid_prov = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}),uses AS (SELECT dataset_id,batch_ordinal,block_ordinal,"
-        "count(DISTINCT body_ordinal) AS used FROM aliases WHERE block_ordinal>=0 "
-        "GROUP BY dataset_id,batch_ordinal,block_ordinal) "
-        f"SELECT EXISTS(SELECT FROM {pb} b LEFT JOIN uses u USING(dataset_id,batch_ordinal,block_ordinal) "
-        "WHERE b.dataset_id<>$1 OR u.used IS DISTINCT FROM cardinality(b.bodies)::bigint)",
+        f"WITH aliases AS ({alias_sql}),"
+        "distinct_slots AS (SELECT dataset_id,batch_ordinal,block_ordinal,body_ordinal FROM aliases "
+        "WHERE block_ordinal>=0 GROUP BY dataset_id,batch_ordinal,block_ordinal,body_ordinal),"
+        "uses AS (SELECT dataset_id,batch_ordinal,block_ordinal,count(*) AS used "
+        "FROM distinct_slots GROUP BY dataset_id,batch_ordinal,block_ordinal) "
+        f"SELECT count(*)>0 FROM {pb} b LEFT JOIN uses u USING(dataset_id,batch_ordinal,block_ordinal) "
+        "WHERE b.dataset_id<>$1 OR u.used IS DISTINCT FROM cardinality(b.bodies)::bigint",
         dataset_id,
     )
     storage._require(not invalid_prov, "compact_block_changed")
+
+
+async def _validate_v2_shared_index(connection, sb, si, dataset_id):
+    from process import provider_directory_generic_source_storage as storage
+
+    for relation in (sb, si):
+        has_foreign = await connection.fetchval(
+            f"SELECT coalesce(min(dataset_id)<>$1 OR max(dataset_id)<>$1,false) FROM {relation}",
+            dataset_id,
+        )
+        storage._require(not has_foreign, "compact_shared_body_changed")
+    invalid_shared = await connection.fetchval(
+        "WITH slots AS ("
+        "SELECT sb.dataset_id,sb.shared_block_ordinal,(u.ord - 1)::smallint AS shared_body_ordinal,"
+        "sha256(convert_to(u.body,'UTF8')) AS body_hash "
+        f"FROM {sb} sb,unnest(sb.bodies) WITH ORDINALITY u(body,ord) WHERE sb.dataset_id=$1) "
+        f"SELECT count(*)>0 FROM slots s FULL OUTER JOIN {si} i "
+        "USING(dataset_id,shared_block_ordinal,shared_body_ordinal) "
+        "WHERE s.body_hash IS NULL OR i.body_hash IS NULL OR i.body_hash<>s.body_hash",
+        dataset_id,
+    )
+    storage._require(not invalid_shared, "compact_shared_body_changed")
 
 
 async def validate_v2_storage(connection, tables, alias_sql, dataset_id):
@@ -942,6 +977,11 @@ async def validate_v2_storage(connection, tables, alias_sql, dataset_id):
         tables.relation("reference_sets"),
         tables.relation("reference_tokens"),
     )
+    invalid_tokens = await connection.fetchval(
+        f"SELECT count(*)>0 FROM {rt} WHERE dataset_id<>$1 OR token_hash<>sha256(convert_to(reference_text,'UTF8'))",
+        dataset_id,
+    )
+    storage._require(not invalid_tokens, "compact_reference_changed")
     invalid_sets = await connection.fetchval(
         f"WITH aliases AS ({alias_sql}),uses AS MATERIALIZED ("
         "SELECT dataset_id,service_set_id AS set_id FROM aliases WHERE service_set_id IS NOT NULL "
@@ -956,27 +996,13 @@ async def validate_v2_storage(connection, tables, alias_sql, dataset_id):
         "convert_to('['||coalesce(string_agg(ref::text,',' ORDER BY ordinal),'')||']','UTF8') AS ref_bytes "
         "FROM (SELECT e.ordinal,tm.refs->(e.token_id::text) AS ref "
         "FROM unnest(s.token_ids) WITH ORDINALITY e(token_id,ordinal)) looked_up) enc) "
-        f"SELECT EXISTS(SELECT FROM {rt} WHERE dataset_id<>$1 "
-        "OR token_hash<>sha256(convert_to(reference_text,'UTF8'))) OR ("
         "SELECT count(*) FILTER (WHERE dataset_id<>$1 OR used_id IS NULL "
         "OR coalesce(array_ndims(token_ids),1)<>1 OR array_position(token_ids,NULL) IS NOT NULL "
         "OR matched IS DISTINCT FROM cardinality(token_ids) "
-        "OR set_hash<>sha256(ref_bytes))>0 FROM checked)",
+        "OR set_hash<>sha256(ref_bytes))>0 FROM checked",
         dataset_id,
     )
     storage._require(not invalid_sets, "compact_reference_changed")
     if tables.shared_body_index is not None:
         si = tables.relation("shared_body_index")
-        invalid_shared = await connection.fetchval(
-            f"WITH idx_uses AS (SELECT dataset_id,shared_block_ordinal,count(DISTINCT shared_body_ordinal) AS used "
-            f"FROM {si} GROUP BY dataset_id,shared_block_ordinal) "
-            f"SELECT EXISTS(SELECT FROM {sb} sb LEFT JOIN idx_uses u USING(dataset_id,shared_block_ordinal) "
-            "WHERE sb.dataset_id<>$1 OR u.used IS DISTINCT FROM cardinality(sb.bodies)::bigint) OR EXISTS("
-            f"SELECT FROM {si} si LEFT JOIN {sb} sb "
-            "ON (sb.dataset_id,sb.shared_block_ordinal)=(si.dataset_id,si.shared_block_ordinal) "
-            "WHERE si.dataset_id<>$1 OR sb.dataset_id IS NULL "
-            "OR si.shared_body_ordinal>=cardinality(sb.bodies) "
-            "OR si.body_hash<>sha256(convert_to(sb.bodies[si.shared_body_ordinal + 1],'UTF8')))",
-            dataset_id,
-        )
-        storage._require(not invalid_shared, "compact_shared_body_changed")
+        await _validate_v2_shared_index(connection, sb, si, dataset_id)
