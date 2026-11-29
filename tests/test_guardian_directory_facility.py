@@ -222,3 +222,37 @@ def test_migration_rejects_an_already_projected_unchanged_lookup():
         assert not db.execute("SELECT 1 FROM facility_card").fetchone()
         assert capture.lookup("detail", key) == body and capture.projected_count() == 1
         assert capture.attempt_count() == 2 and list(capture.iter_resources()) == prior_resources
+
+
+def test_facility_detail_may_omit_observed_address2_when_unambiguous():
+    """A facility detail omitting address2 still binds when all other address parts match unambiguously."""
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "edition", 100, fresh=True)
+        unnamed_card_map = _card(master="D10", practice="0", name="", address2="Unit 1")
+        named_zero_card_map = _card(
+            master="D11", practice="0", name="Example Clinic", address2="Building A", suite="Ste 10"
+        )
+        named_card_map = {**named_zero_card_map, "practiceId": "420"}
+        _observe(capture, unnamed_card_map, named_zero_card_map, named_card_map)
+
+        unnamed_wire_map = {"cardType": "F", "planType": "PPO", "denMastId": "D10"}
+        named_wire_map = {"cardType": "F", "planType": "PPO", "denMastId": "D11", "practiceId": "Example Clinic"}
+
+        unnamed_resources = _project(capture, unnamed_wire_map, _response(unnamed_card_map, address2=None))
+        assert any(resource["resourceType"] == "Location" for resource in unnamed_resources)
+
+        named_bindings = capture.facility_bindings(canonical_json(named_wire_map))
+        for bad_change in ({"address2": "Unit 9"}, {"suite": ""}, {"address1": "9 Other Rd"}):
+            with pytest.raises(ValueError, match="identity_changed"):
+                sweep._validated_detail(named_wire_map, _response(named_card_map, **bad_change), named_bindings)
+
+        named_resources = _project(
+            capture, named_wire_map, _response(named_card_map, practiceId="420", address2=None, networks="Example PPO")
+        )
+        office = next(resource for resource in named_resources if resource["resourceType"] == "Organization")
+        assert office["name"] == "Example Clinic"
+
+        _observe(capture, {**unnamed_card_map, "address2": "Unit 2"})
+        ambiguous_bindings = capture.facility_bindings(canonical_json(unnamed_wire_map))
+        with pytest.raises(ValueError, match="identity_changed"):
+            sweep._validated_detail(unnamed_wire_map, _response(unnamed_card_map, address2=None), ambiguous_bindings)

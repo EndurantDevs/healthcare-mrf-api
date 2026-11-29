@@ -5,7 +5,7 @@ import hashlib
 import os
 import re
 import sqlite3
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -405,6 +405,9 @@ async def _capture_with_proxy(capture, binding, cancel_check, progress, pause):
             await admission.report_hold(binding, pause, access_error="nomi_directory_access_denied")
             await pause(unavailable.retry_not_before, binding.cooldown_snapshot())
             raise
+        finally:
+            with suppress(OSError):
+                admission.flush_rate()
 
 
 @asynccontextmanager

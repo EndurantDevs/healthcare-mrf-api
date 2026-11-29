@@ -7,7 +7,7 @@ import re
 import sqlite3
 import ssl
 import uuid
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, suppress
 from pathlib import Path
 from tempfile import gettempdir
 from urllib.parse import urlsplit
@@ -346,6 +346,9 @@ async def _requester(plan, capture, binding, cancel_check, pause, progress):
                 await pause(error.retry_not_before, binding.cooldown_snapshot())
             await request.admission.report_hold(binding, pause, access_error="guardian_directory_access_denied")
             raise
+        finally:
+            with suppress(OSError):
+                request.admission.flush_rate()
 
 
 @asynccontextmanager

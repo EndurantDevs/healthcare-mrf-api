@@ -26,8 +26,8 @@ from process.vsp_directory_http import strict_json
 RADII = (2, 5, 10, 20, 50, 100, 150, 200)
 _UNIT_RADIUS = 1
 _CARD_LIMIT = 150
-_MAX_CONCURRENCY = 64
-_DETAIL_BATCH_SIZE = 500
+_MAX_CONCURRENCY = 128
+_DETAIL_BATCH_SIZE = 2000
 _ALPHA_PREFIXES = tuple(string.ascii_lowercase)
 _ALNUM_PREFIXES = tuple(string.ascii_lowercase + string.digits)
 

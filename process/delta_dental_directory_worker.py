@@ -405,6 +405,7 @@ def _mark_egress_started(plan):
 
 
 _RATE_NAME = "destination-last-attempt.json"
+_RATE_PERSIST_INTERVAL = 1.0
 
 
 def _previous_rate_delay(root, interval):
@@ -437,6 +438,25 @@ class FinderAdmission:
         self.next_start = None
         self.loop = asyncio.get_running_loop()
         self.interval = 0 if plan.requests_per_second is None else 1 / plan.requests_per_second
+        self.last_admitted_at = None
+        self.last_rate_persist = None
+        self.last_rate_interval = None
+
+    def _persist_rate(self, timestamp):
+        _write_destination_state(self.root, _RATE_NAME, [timestamp, self.interval])
+        self.last_rate_persist = timestamp
+        self.last_rate_interval = self.interval
+
+    def flush_rate(self):
+        """Persist the latest request timestamp when sub-second admissions were coalesced."""
+        if self.last_admitted_at is None or self.hold_error is not None:
+            return
+        if (
+            self.last_rate_persist is None
+            or self.last_admitted_at != self.last_rate_persist
+            or self.interval != self.last_rate_interval
+        ):
+            self._persist_rate(self.last_admitted_at)
 
     def record_hold(self, retry_not_before, is_transient):
         """Fence new starts before durably merging the publisher boundary."""
@@ -466,7 +486,15 @@ class FinderAdmission:
                     await asyncio.wait_for(self.held.wait(), timeout=min(delay, 1))
                 await self.check_egress()
             reserve_request()
-            _write_destination_state(self.root, _RATE_NAME, [time(), self.interval])
+            admitted_at = time()
+            self.last_admitted_at = admitted_at
+            if (
+                self.last_rate_persist is None
+                or self.interval >= _RATE_PERSIST_INTERVAL
+                or self.interval != self.last_rate_interval
+                or admitted_at - self.last_rate_persist >= _RATE_PERSIST_INTERVAL
+            ):
+                self._persist_rate(admitted_at)
             self.next_start = self.loop.time() + self.interval
 
     async def report_hold(self, binding, pause, *, access_error="delta_dental_finder_access_denied"):
@@ -521,6 +549,9 @@ async def _run_http_capture(binding, plan, cancel_check, pause, *, report=None):
         except Exception:
             await admission.report_hold(binding, pause)
             raise
+        finally:
+            with suppress(OSError):
+                admission.flush_rate()
     summary["transport"] = counts_by_transport_action
     return summary
 

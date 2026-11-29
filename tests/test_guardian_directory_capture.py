@@ -78,8 +78,8 @@ def test_plan_requires_complete_geography(tmp_path, plan_regions):
     rows = plan_regions
     assert len(_plan(tmp_path, rows).regions) == len(rows)
     assert _plan(tmp_path, rows).max_concurrency == 1
-    assert _plan(tmp_path, rows, max_concurrency=64).max_concurrency == 64
-    for invalid_limit in (True, 0, 65, 1.5):
+    assert _plan(tmp_path, rows, max_concurrency=128).max_concurrency == 128
+    for invalid_limit in (True, 0, 129, 1.5):
         with pytest.raises(ValueError, match="concurrency_invalid"):
             _plan(tmp_path, rows, max_concurrency=invalid_limit)
     for invalid in (rows[:-1], [*rows, rows[0]], [*rows[1:], {**rows[0], "zip_code": "123"}]):
