@@ -720,6 +720,121 @@ async def test_duplicate_leaf_reconciles_only_simultaneous_same_query_occurrence
     assert not sweep._is_gap_closed(capture, window, count - 1, target.keys, reason)
 
 
+@pytest.mark.parametrize(("reported", "distinct", "returned"), [(149, 149, 150), (2, 3, 4), (3, 2, 4)])
+async def test_unexplained_cardinalities_remain_gaps(capture, reported, distinct, returned):
+    region = sweep.SearchRegion("PA", "00001", GeoTile(39.999, 40.001, -80.001, -79.999))
+    cards = [_card(str(index % distinct)) for index in range(returned)]
+    request = AsyncMock(return_value={"redirect": False, "totalResults": reported, "providers": cards})
+    await sweep._sweep(capture, region, ("PLAN-A", ""), region.tile, request, {})
+    assert capture.db.execute("SELECT reason,reported FROM gap").fetchall() == [
+        ("search_cardinality_mismatch", reported)
+    ]
+    assert len(capture.detail_batch("", returned)) == distinct
+
+
+@pytest.mark.parametrize("other_phone", ["555 0100", "555 0101"])
+async def test_repeated_presentations_cannot_close_a_mismatched_page(capture, other_phone):
+    region = sweep.SearchRegion("PA", "00001", GeoTile(39.96, 40.04, -80.04, -79.96, depth=24))
+    selector = ("PLAN-A", "")
+    scope = canonical_json([region.state, region.zip_code, *selector])
+    first_card_map = {
+        **_card("A"),
+        "address1": "1 Example Way",
+        "state": "PA",
+        "city": "Example",
+        "zip": "00001",
+        "phone": "555 0100",
+    }
+    second_card_map = {**first_card_map, "denMastId": "B"}
+    source_cards = [
+        first_card_map,
+        {**first_card_map, "phone": other_phone},
+        second_card_map,
+        {**second_card_map, "phone": other_phone},
+    ]
+    page_map = {"redirect": False, "totalResults": 2, "providers": source_cards}
+    query = canonical_json(sweep.search_payload(region, region.tile.center, 5, selector, {}))
+    capture.reserve("search", query)
+    capture.retain("search", query, canonical_json(page_map).encode())
+    await sweep._sweep(capture, region, selector, region.tile, AsyncMock(return_value=page_map), {})
+    reopened = GuardianCapture(capture.db, "edition", 100, fresh=False)
+    request = AsyncMock()
+    await sweep._reconcile_gaps(reopened, request, AsyncMock(), AsyncMock(), Counter())
+    ((window_parts, total, keys, _, reason),) = reopened.gap_batches(scope)
+    assert window_parts == [scope, list(region.tile.bounds)] and reason == "search_cardinality_mismatch"
+    assert total == len(keys) == 2 and keys.total() == 4
+    assert len(reopened.detail_batch("", 10)) == 2
+    assert reopened.db.execute("SELECT count(*) FROM circle").fetchone() == (0,)
+    request.assert_not_awaited()
+
+
+def test_irregular_tile_requires_full_containment_in_its_own_scope(capture):
+    tile = GeoTile(39.99, 40.01, -80.01, -79.99)
+    scope = canonical_json(["PA", "00001", "PLAN-A", ""])
+    window_parts = [scope, tile.bounds]
+    reason = "search_cardinality_mismatch"
+    keys = Counter(["a"])
+    capture.record_gap(window_parts, reason, 2, keys, 0.0)
+    extent = sweep._extent(tile)
+    capture.add_circle("other scope", tile.center, 2 * extent)
+    capture.add_circle(scope, tile.center, extent / 2)
+    assert not sweep._is_gap_closed(capture, window_parts, 2, keys, reason) and capture.has_gaps()
+    capture.add_circle(scope, tile.center, 2 * extent)
+    assert sweep._is_gap_closed(capture, window_parts, 2, keys, reason) and not capture.has_gaps()
+
+
+async def test_irregular_parent_stays_pending_until_every_child_returns(capture):
+    region = sweep.SearchRegion("PA", "00001", GeoTile(39.96, 40.04, -80.001, -79.999))
+    selector = ("PLAN-A", "")
+    scope = canonical_json([region.state, region.zip_code, *selector])
+    first, last = region.tile.split()
+    inconsistent_page_map = {"redirect": False, "totalResults": 2, "providers": [_card()]}
+    request = AsyncMock(side_effect=[inconsistent_page_map, inconsistent_page_map, RuntimeError("interrupted")])
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await sweep._sweep(capture, region, selector, region.tile, request, {})
+    pending_windows = {canonical_json(row[0]) for row in capture.gap_batches(scope)}
+    assert pending_windows == {canonical_json([scope, tile.bounds]) for tile in (region.tile, first)}
+    reopened = GuardianCapture(capture.db, "edition", 100, fresh=False)
+    sibling_page_map = {"redirect": False, "totalResults": 1, "providers": [_card("sibling", *last.center)]}
+    sibling_request = AsyncMock(side_effect=[inconsistent_page_map, inconsistent_page_map, sibling_page_map])
+    await sweep._sweep(reopened, region, selector, region.tile, sibling_request, {})
+    assert [row[0] for row in reopened.gap_batches(scope)] == [[scope, list(first.bounds)]]
+    assert list(reopened.db.execute("SELECT lat,lon FROM circle")) == [last.center]
+
+
+@pytest.mark.parametrize("is_complete", [True, False])
+async def test_minimum_radius_mismatch_needs_an_independent_complete_circle(capture, monkeypatch, is_complete):
+    monkeypatch.setattr(sweep, "_CARD_LIMIT", 3)
+    region = sweep.SearchRegion("PA", "00001", GeoTile(39.99, 40.01, -80.01, -79.99))
+    selector = ("PLAN-A", "CLIENT-X")
+    scope = canonical_json([region.state, region.zip_code, *selector])
+    window_parts = [scope, region.tile.bounds]
+    keys = Counter(["a", "a", "b"])
+    capture.record_gap(window_parts, "search_cardinality_mismatch", 2, keys, 1)
+    queries = []
+
+    async def request(kind, fields):
+        query = fields["searchParams"]
+        center = (query["latitude"], query["longitude"])
+        assert kind == "search" and fields == sweep.search_payload(region, center, 2, selector, {})
+        assert sweep.distance_miles(*center, *region.tile.center) + sweep._extent(region.tile) < 1.9 / 1.01
+        queries.append(center)
+        row = _card(str(len(queries)), *center)
+        if is_complete:
+            return {"redirect": False, "totalResults": 1, "providers": [row]}
+        if len(queries) == 1:
+            return {"redirect": True, "totalResults": 0, "providers": [], "redirectURL": "https://example.org"}
+        if len(queries) == 2:
+            return {"redirect": False, "totalResults": 2, "providers": [row, row]}
+        cards = [_card(f"{len(queries)}-{number}", *center) for number in range(3)]
+        return {"redirect": False, "totalResults": 3, "providers": cards}
+
+    await sweep._reconcile_gaps(capture, request, AsyncMock(), AsyncMock(), Counter())
+    assert capture.has_gaps() is not is_complete
+    assert len(queries) == len(set(queries)) == (1 if is_complete else 4)
+    assert list(capture.db.execute("SELECT lat,lon FROM circle")) == (queries if is_complete else [])
+
+
 async def test_short_page_keeps_gap_and_independent_known_details(capture, monkeypatch):
     first = sweep.SearchRegion("PA", "00001", GeoTile(39.999, 40.001, -80.001, -79.999))
     second = sweep.SearchRegion("PA", "00001", GeoTile(40.999, 41.001, -80.001, -79.999))
@@ -737,14 +852,14 @@ async def test_short_page_keeps_gap_and_independent_known_details(capture, monke
             return fields
         latitude = fields["searchParams"]["latitude"]
         return {
-            "providers": [_card(str(latitude), latitude)],
-            "totalResults": 2 if latitude == 40 else 1,
+            "providers": [_card("south", 40) if latitude < 40.5 else _card("north", 41)],
+            "totalResults": 2 if latitude < 40.5 else 1,
             "redirect": False,
         }
 
     with pytest.raises(ValueError, match="coverage_incomplete"):
         await sweep.capture_directory(capture, plan, request, AsyncMock(), AsyncMock())
-    assert actions == ["detail", "search", "detail", "search", "detail"]
+    assert actions == ["detail", "search", "detail", "search", *(["search"] * 4), "detail"]
     assert capture.projected_count() == 3
     assert capture.db.execute("SELECT reason FROM gap").fetchall() == [("search_cardinality_mismatch",)]
 

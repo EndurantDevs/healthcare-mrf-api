@@ -312,11 +312,12 @@ class GuardianCapture:
             after = rows[-1][0]
 
     def gap_batches(self, scope):
-        """Read one selector's capped cells without revisiting cleared rows."""
+        """Read one selector's unresolved search windows without revisiting cleared rows."""
         after = ""
         while rows := self.db.execute(
             "SELECT window,reported,keys,observed_span,reason FROM gap WHERE scope=? AND window>? "
-            "AND reason IN ('unresolved_result_cap','direct_only_result_cap') ORDER BY window LIMIT 32",
+            "AND reason IN ('unresolved_result_cap','direct_only_result_cap','search_cardinality_mismatch') "
+            "ORDER BY window LIMIT 32",
             (scope, after),
         ).fetchall():
             for window, count, keys, observed_span, reason in rows:
