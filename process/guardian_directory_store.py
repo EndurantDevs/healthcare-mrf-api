@@ -137,6 +137,21 @@ class GuardianCapture:
             (after, limit),
         ).fetchall()
 
+    def received_detail_batch(self, limit):
+        """Read retained details awaiting projection before admitting new requests."""
+        return self.db.execute(
+            "SELECT payload FROM request WHERE kind='detail' AND status='received' ORDER BY payload LIMIT ?", (limit,)
+        ).fetchall()
+
+    def pending_practitioner_details(self, masters, limit):
+        """Select already queued direct lookups for a practitioner with conflicting observations."""
+        return self.db.execute(
+            "SELECT payload FROM request WHERE kind='detail' AND status='pending' "
+            "AND json_extract(payload,'$.cardType')='P' AND CAST(json_extract(payload,'$.denMastId') AS TEXT) "
+            "IN (SELECT value FROM json_each(?)) ORDER BY payload LIMIT ?",
+            (canonical_json(sorted(masters)), limit),
+        ).fetchall()
+
     def projected_count(self):
         """Count acknowledged detail projections when reopening the capture."""
         return self.db.execute("SELECT count(*) FROM request WHERE kind='detail' AND status='projected'").fetchone()[0]
