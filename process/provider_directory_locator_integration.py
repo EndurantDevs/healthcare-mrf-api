@@ -147,6 +147,8 @@ async def import_group(
             checkpoint.retry_of_run_id and not getattr(checkpoint, "allow_initial_nomi_capture", False)
         ),
     ) as (capture, proof):
+        if prepare := getattr(adapter, "prepare_capture", None):
+            await prepare(directory, capture, proof, progress=progress_callback, cancel_check=cancel_check)
         async with getattr(adapter, "candidate_write_scope", nullcontext)(directory.db):
             written = await _persist_capture(
                 adapter,

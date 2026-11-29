@@ -14,6 +14,7 @@ from api.provider_directory_rooted_fhir_publication import (
     unavailable_rooted_fhir_publication,
 )
 from api.provider_directory_source_worker import has_fresh_source_route, is_delta_route_available
+from process import ameritas_directory_integration as ameritas_directory
 from process import beam_directory_integration as beam_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
@@ -193,6 +194,12 @@ def _append_locator_sources(catalog_items):
             "beam-benefits",
             "Beam Benefits",
             None,
+        ),
+        (
+            ameritas_directory,
+            "ameritas",
+            "Ameritas Dental",
+            "Dental network directory. Membership comes from network flags on provider-location records.",
         ),
     ):
         if has_fresh_source_route(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):

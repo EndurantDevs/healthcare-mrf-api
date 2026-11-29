@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from process import ameritas_directory_integration as ameritas_directory
 from process import beam_directory_integration as beam_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
@@ -453,7 +454,7 @@ def probe_flush_every():
         return 50
 
 
-LOCATOR_ADAPTERS = (nomi_directory, eyemed_directory, guardian_directory, beam_directory)
+LOCATOR_ADAPTERS = (nomi_directory, eyemed_directory, guardian_directory, beam_directory, ameritas_directory)
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
 
