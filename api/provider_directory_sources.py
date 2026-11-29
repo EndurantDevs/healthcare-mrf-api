@@ -14,6 +14,7 @@ from api.provider_directory_rooted_fhir_publication import (
     unavailable_rooted_fhir_publication,
 )
 from api.provider_directory_source_worker import has_fresh_source_route, is_delta_route_available
+from process import beam_directory_integration as beam_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
@@ -187,24 +188,30 @@ def _append_locator_sources(catalog_items):
             "EyeMed",
             "Network memberships come from ranked searches for the configured ZIP codes.",
         ),
+        (
+            beam_directory,
+            "beam-benefits",
+            "Beam Benefits",
+            None,
+        ),
     ):
         if has_fresh_source_route(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):
-            catalog_items.append(
-                {
-                    "entry_id": adapter.ENTRY_ID,
-                    "display_name": f"{name} Provider Directory",
-                    "owner_id": owner,
-                    "source_ids": [adapter.SOURCE_ID],
-                    "canonical_base": adapter.ENDPOINT_SCOPE,
-                    "classification": "acquisition",
-                    "resource_profile": "M5",
-                    "resources": list(adapter.RESOURCE_TYPES),
-                    "supported_resources": list(adapter.RESOURCE_TYPES),
-                    "profile_enabled": False,
-                    "runnable": True,
-                    "coverage_warning": warning,
-                }
-            )
+            catalog_entry_map = {
+                "entry_id": adapter.ENTRY_ID,
+                "display_name": f"{name} Provider Directory",
+                "owner_id": owner,
+                "source_ids": [adapter.SOURCE_ID],
+                "canonical_base": adapter.ENDPOINT_SCOPE,
+                "classification": "acquisition",
+                "resource_profile": "M5",
+                "resources": list(adapter.RESOURCE_TYPES),
+                "supported_resources": list(adapter.RESOURCE_TYPES),
+                "profile_enabled": False,
+                "runnable": True,
+            }
+            if warning is not None:
+                catalog_entry_map["coverage_warning"] = warning
+            catalog_items.append(catalog_entry_map)
 
 
 def provider_directory_source_catalog(
