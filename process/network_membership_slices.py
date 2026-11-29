@@ -278,6 +278,9 @@ async def _copy_changed_edges(connection, copy_target, work_table, *, independen
         f"SELECT EXISTS(SELECT FROM {ref_table} WHERE artifact_candidate_id=$1)", UUID(copy_target.candidate_id)
     ):
         return 0
+    from process.network_typed_slice_native import ensure_work_index
+
+    await ensure_work_index(connection, work_table)
     last_network, last_bucket, last_key = 0, -1, ""
     copied_rows = 0
     while True:
@@ -335,9 +338,15 @@ async def _finish_slice_relations(connection, copy_target, work_table, *, typed=
     if independent or not typed:
         await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
     if independent:
-        await connection.execute(f"ALTER TABLE {schema}.network_office_edge ADD PRIMARY KEY (slice_id,location_key)")
-        await connection.execute(
-            f"CREATE INDEX network_office_edge_location_idx ON {schema}.network_office_edge(location_key,slice_id)"
+        from process.network_phase_transactions import with_build_settings
+
+        # Both sort every edge; the build settings add a larger sort budget to the parallel workers.
+        await with_build_settings(
+            connection, f"ALTER TABLE {schema}.network_office_edge ADD PRIMARY KEY (slice_id,location_key)"
+        )
+        await with_build_settings(
+            connection,
+            f"CREATE INDEX network_office_edge_location_idx ON {schema}.network_office_edge(location_key,slice_id)",
         )
     if independent or not typed:
         await connection.execute(
@@ -350,8 +359,8 @@ async def _finish_slice_relations(connection, copy_target, work_table, *, typed=
 
 
 async def _slice_facts(connection, candidate, relations, affected, office_sources, prepared_work):
-    """Reuse only complete same-transaction facts; otherwise build the selected work."""
-    schema, address_table, office_relation = relations
+    """Reuse complete prepared facts, reading no addresses; otherwise build the selected work."""
+    schema, copy_target, address_source = relations
     is_typed = registry_typed_membership_parity.is_typed_candidate(candidate)
     if prepared_work is not None:
         from process.network_typed_slice_native import require_complete_facts
@@ -361,7 +370,13 @@ async def _slice_facts(connection, candidate, relations, affected, office_source
         work_table, accounting = prepared_work
         require_complete_facts(accounting, candidate, None)
     else:
+        address_table, office_relation = await _office_relation(connection, copy_target, address_source, office_sources)
         work_table = _identifier("network_slice_work_" + uuid4().hex)
+        if is_typed:
+            from process.network_typed_membership_accounting import PREPARED_WORK
+
+            # Typed facts build in parallel as an unlogged candidate table; a failed build's leftover is replaced.
+            work_table = schema + "." + _identifier(PREPARED_WORK)
         if is_typed and office_sources is not None:
             from process.network_compact_offices import compact_bound_office_sql
 
@@ -396,11 +411,10 @@ async def _prepare_slices(
         )
         previous_table = await _pin_previous(connection, previous, copy_target)
         affected_table = await _pin_affected(connection, affected, copy_target, previous)
-        address_table, office_relation = await _office_relation(connection, copy_target, address_source, office_sources)
         work_table, accounting, is_typed = await _slice_facts(
             connection,
             candidate,
-            (schema, address_table, office_relation),
+            (schema, copy_target, address_source),
             affected_table,
             office_sources,
             prepared_work,

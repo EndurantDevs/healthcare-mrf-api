@@ -485,3 +485,166 @@ async def _assert_rollback_then_publish(fixture, copy_target, first_pin, first_r
         first_pin.candidate_id,
         copy_target.candidate_id,
     }
+
+
+_LIVE_ADDRESS_TABLES = ("entity_address_unified", "entity_address_result_generation")
+
+
+async def _live_address_locks(fixture, pid):
+    return await fixture.connection.fetch(
+        "SELECT c.relname,l.mode FROM pg_locks l JOIN pg_class c ON c.oid=l.relation "
+        "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE l.pid=$1 AND n.nspname=$2 AND c.relname=ANY($3::text[])",
+        pid,
+        fixture.address.schema,
+        list(_LIVE_ADDRESS_TABLES),
+    )
+
+
+async def _cut_over(fixture, monkeypatch):
+    """Publish a different address edition like unify: exclusive NOWAIT locks first, then the native rename."""
+    address, schema = fixture.address, fixture.address.schema
+    await address.admin.execute(
+        f'CREATE TABLE "{schema}".entity_address_unified_next (LIKE "{schema}".entity_address_unified INCLUDING ALL)'
+    )
+    await address.admin.execute(
+        f'ALTER TABLE "{schema}".entity_address_unified_next OWNER TO "{address.roles["owner"]}"'
+    )
+    await address.admin.execute(
+        f'GRANT SELECT ON "{schema}".entity_address_unified_next TO "{address.roles["reader"]}"'
+    )
+    await address.admin.execute(
+        f'INSERT INTO "{schema}".entity_address_unified_next SELECT * FROM "{schema}".entity_address_unified'
+    )
+    await address.admin.execute(
+        f"UPDATE \"{schema}\".entity_address_unified_next SET location_key=location_key||'-next',city_name='New City'"
+    )
+    async with address.publisher.transaction():
+        await address.publisher.execute(
+            f'LOCK TABLE ONLY "{schema}".entity_address_unified,"{schema}".entity_address_result_generation '
+            "IN ACCESS EXCLUSIVE MODE NOWAIT"
+        )
+        return await address_tests._native_swap(address, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", [1, 2], ids=["after-offices", "after-validation"])
+async def test_compact_build_lets_address_cutover_commit_and_publishes_pinned_edition(
+    compact_publication_db, monkeypatch, step
+):
+    from process import network_compact_preparation as preparation
+    from process import network_phase_transactions as phases
+
+    fixture = compact_publication_db
+    pinned = await fixture.connection.fetch(
+        f'SELECT location_key,city_name FROM "{fixture.address.schema}".entity_address_unified ORDER BY location_key'
+    )
+    target = await _candidate(fixture, (42, 88), 0)
+    pid = await fixture.execution_connection.fetchval("SELECT pg_backend_pid()")
+    original, commits, observed = preparation.commit_phase, [], {}
+
+    async def commit_then_cut_over(connection, **options):
+        await original(connection, **options)
+        commits.append(phases._phase(connection).commits)
+        if commits.count(step) == 1 and commits[-1] == step:
+            observed["locks"] = await _live_address_locks(fixture, pid)
+            observed["retained"] = await _cut_over(fixture, monkeypatch)
+
+    monkeypatch.setattr(preparation, "commit_phase", commit_then_cut_over)
+    assert (await _prepare(fixture, target))["state"] == "ready"
+    assert observed["locks"] == [] and observed["retained"] is not None
+    await _seal(fixture, target)
+    await _publish(fixture, target)
+    manifest, rows = await _read(fixture)
+    assert manifest.compact_layout.base.table_name != "entity_address_unified"
+    assert [(row["location_key"], row["city_name"]) for row in rows] == [tuple(pinned[0])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", [1, 2], ids=["after-offices", "after-validation"])
+async def test_compact_build_resumes_after_failing_past_a_phase_commit(compact_publication_db, monkeypatch, step):
+    from process import network_compact_preparation as preparation
+    from process import network_phase_transactions as phases
+
+    fixture = compact_publication_db
+    target = await _candidate(fixture, (42, 88), 0)
+    original = preparation.commit_phase
+
+    async def commit_then_fail(connection, **options):
+        await original(connection, **options)
+        if phases._phase(connection).commits == step:
+            raise RuntimeError("injected build failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(preparation, "commit_phase", commit_then_fail)
+        with pytest.raises(RuntimeError, match="injected build failure"):
+            await _prepare(fixture, target)
+    assert (await _prepare(fixture, target))["state"] == "ready"
+    await _seal(fixture, target)
+    await _publish(fixture, target)
+    _manifest, rows = await _read(fixture)
+    assert len(rows) == 1 and rows[0]["canonical_network_ids"] == [42]
+
+
+@pytest.mark.asyncio
+async def test_compact_build_resumes_after_failing_between_paged_commits(compact_publication_db, monkeypatch):
+    from process import network_geo_search as geo_search
+    from process import network_phase_transactions as phases
+
+    fixture = compact_publication_db
+    target = await _candidate(fixture, (42, 88), 0)
+    build_index = geo_search._build_geo_search_index
+
+    async def fail_after_pages(*_arguments):
+        raise RuntimeError("injected failure after paged commits")
+
+    with monkeypatch.context() as patch:
+        # Every page commits, so slices and the partial search projection are durable when the build fails.
+        patch.setattr(phases, "PAGE_COMMIT_SECONDS", 0.0)
+        patch.setattr(geo_search, "_build_geo_search_index", fail_after_pages)
+        with pytest.raises(RuntimeError, match="injected failure after paged commits"):
+            await _prepare(fixture, target)
+    assert await fixture.connection.fetchval("SELECT to_regclass($1)", target.schema_name + ".network_slice_ref")
+    assert geo_search._build_geo_search_index is build_index
+    assert (await _prepare(fixture, target))["state"] == "ready"
+    await _seal(fixture, target)
+    await _publish(fixture, target)
+    _manifest, rows = await _read(fixture)
+    assert len(rows) == 1 and rows[0]["canonical_network_ids"] == [42]
+
+
+@pytest.mark.asyncio
+async def test_compact_preparation_refuses_a_concurrent_preparer_between_phase_commits(
+    compact_publication_db, monkeypatch
+):
+    from process import network_compact_preparation as preparation
+    from process.network_membership_pipeline import NetworkMembershipPipelineError
+
+    fixture = compact_publication_db
+    copy_target = await _candidate(fixture, (42, 88), 0)
+    url = _native_execution_url(fixture.execution_url).set(drivername="postgresql")
+    second = await asyncpg.connect(url.render_as_string(hide_password=False))
+    original, refusals = preparation.commit_phase, []
+
+    async def commit_then_race(connection, **options):
+        await original(connection, **options)
+        if not refusals:
+            # The first preparation holds no candidate row lock here, only its preparation lock.
+            with pytest.raises(NetworkMembershipPipelineError, match="already running") as refused:
+                await prepare_network_candidate(
+                    second,
+                    copy_target,
+                    fixture.source,
+                    **fixture.writer_roles,
+                    control_schema=fixture.control_schema,
+                    compact=True,
+                )
+            refusals.append(refused.value)
+
+    try:
+        monkeypatch.setattr(preparation, "commit_phase", commit_then_race)
+        assert (await _prepare(fixture, copy_target))["state"] == "ready"
+    finally:
+        await second.close()
+    assert len(refusals) == 1
+    await _seal(fixture, copy_target)
+    await _publish(fixture, copy_target)

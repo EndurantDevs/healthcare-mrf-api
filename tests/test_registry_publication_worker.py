@@ -1711,8 +1711,8 @@ async def test_ptg_sealed_preparation_requires_fence_before_raw_driver(
     session.connection = AsyncMock(return_value=SimpleNamespace(get_raw_connection=raw_connection))
 
     @asynccontextmanager
-    async def transaction(sessions, *, control_schema):
-        assert sessions is isolated_ptg_runtime.sessions and control_schema == "registry"
+    async def transaction(sessions, *, control_schema, phased=False):
+        assert sessions is isolated_ptg_runtime.sessions and control_schema == "registry" and phased is True
         events.append("begin")
         yield session
 

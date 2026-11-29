@@ -145,15 +145,33 @@ def bind_compact_network_stats(layout, schema_name, *, state_gin: bool = True):
     return layout
 
 
+def _rotated_search_sources(sources, layout, candidate):
+    """Treat the base a search was built from as this layout's base when both name one pinned heap."""
+    from process.network_address_artifact import pinned_heap_names
+
+    if type(sources) is not dict or type(sources.get("base")) is not dict or sources["base"] == asdict(layout.base):
+        return sources
+    validation = candidate["validation_json"]
+    if isinstance(validation, str):
+        validation = json.loads(validation)
+    try:
+        names = pinned_heap_names(validation["serving_readiness"].get("address_artifact"))
+        built_from = CompactAddressRelation(**sources["base"])
+    except TypeError, ValueError:
+        return sources
+    return {**sources, "base": asdict(layout.base)} if {built_from, layout.base} <= names else sources
+
+
 def bind_compact_geo_search_candidate(layout, candidate):
     """Bind an optional receipt after the caller authenticates candidate custody."""
     from process.network_geo_search import geo_search_receipt, geo_search_relation
     from process.network_stats_contract import has_network_stats_state_gin, network_stats_receipt, network_stats_schema
 
     search = geo_search_receipt(candidate)
-    bound = bind_compact_geo_search(
-        layout, geo_search_relation(candidate), sources=search["sources"] if search is not None else None
-    )
+    sources = None
+    if search is not None:
+        sources = _rotated_search_sources(search["sources"], layout, candidate)
+    bound = bind_compact_geo_search(layout, geo_search_relation(candidate), sources=sources)
     if search is not None:
         validation = candidate["validation_json"]
         if isinstance(validation, str):

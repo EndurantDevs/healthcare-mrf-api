@@ -9,7 +9,7 @@ from process.network_compact_offices import CompactOfficeSources
 from process.network_compact_readiness import _require, compact_readiness
 from process.network_compact_slice_validation import verify_compact_slice_contents
 from process.network_membership_validation import _json_object, _scope_report
-from process.network_published_api_pin import published_network_layout
+from process.network_published_api_pin import pinned_candidate_layout
 from process.registry_typed_membership_parity import (
     has_order_index,
     is_typed_candidate,
@@ -201,7 +201,7 @@ async def _typed_memberships_match(connection, namespace, layout, expected_rows)
 
 async def _verify_typed_memberships(connection, copy_target, candidate, layout, address_source, serving):
     from process.network_compact_custom_preparation import compact_carrier_receipt
-    from process.network_compact_offices import compact_bound_office_sql
+    from process.network_compact_offices import OfficeRepin
     from process.network_typed_membership_accounting import _orphan_bindings
 
     _require(candidate["accepted_rows"] == candidate["expected_rows"])
@@ -215,7 +215,10 @@ async def _verify_typed_memberships(connection, copy_target, candidate, layout, 
         )
         await require_order_index(connection, namespace + ".network_membership")
         await require_not_null_keys(connection, namespace + ".network_membership")
-        _require(await _orphan_bindings(connection, binding_table, compact_bound_office_sql(offices)) == 0)
+        # A phased owner commits between audit pages and before the set comparison, which reads no addresses.
+        repin = OfficeRepin(connection, offices)
+        _require(await _orphan_bindings(connection, binding_table, repin.sql, repin) == 0)
+        await repin.release(needs_addresses=False)
         _require(await _typed_memberships_match(connection, namespace, layout, candidate["accepted_rows"]))
     else:
         # Older ready candidates lack exact reuse metadata and may lack the inverse binding index.
@@ -232,11 +235,17 @@ async def verify_compact_final_proof(
     connection, copy_target, candidate, *, control_schema, office_authority=None, source_witness_runtime=None
 ):
     """Check slice reuse, reference ownership and membership-to-slice consistency before publication."""
+    from process.network_phase_transactions import pin_phase_address
+
     report = _json_object(candidate["validation_json"])
     address_source = PinnedAddressSource(**report["address_source"])
     _, serving = compact_readiness(candidate, report, _scope_report(candidate, address_source))
-    layout = published_network_layout(candidate)
-    await verify_compact_slice_contents(connection, copy_target, layout)
+    pin_phase_address(connection, serving.get("address_artifact"))
+    # The pinned heap, under its retained name if unify rotated it after preparation.
+    layout = await pinned_candidate_layout(connection, candidate)
+    if not (is_typed_candidate(candidate) and serving.get("slice_ref_revision") == 2):
+        # Typed candidates compare every edge with the memberships below; re-hashing them adds nothing.
+        await verify_compact_slice_contents(connection, copy_target, layout)
     namespace = _identifier(copy_target.schema_name)
     artifact_ids = [artifact.candidate_id for artifact in layout.artifacts]
     _require(

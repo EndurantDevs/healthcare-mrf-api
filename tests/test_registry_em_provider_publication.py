@@ -57,13 +57,29 @@ def _candidate(state="ready"):
     return candidate_by_field, target, receipt_by_field
 
 
-def _connection():
-    @asynccontextmanager
-    async def transaction(**options):
-        yield
+class _Transaction:
+    """Accept both the context-manager and the start/commit forms of an asyncpg transaction."""
 
+    async def start(self):
+        """Begin nothing; the fake has no backend."""
+
+    async def commit(self):
+        """Commit nothing; the fake has no backend."""
+
+    async def rollback(self):
+        """Roll back nothing; the fake has no backend."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_error):
+        return False
+
+
+def _connection():
     return SimpleNamespace(
-        transaction=transaction,
+        is_in_transaction=lambda: False,
+        transaction=lambda **options: _Transaction(),
         fetchrow=AsyncMock(return_value=None),
         fetchval=AsyncMock(),
         execute=AsyncMock(return_value="UPDATE 1"),
@@ -236,7 +252,7 @@ async def test_actual_logical_readiness_precedes_insert_or_retained_replay(monke
     from process import network_membership_serving_indexes as search_indexes
     from process import network_published_api_pin as layouts
 
-    monkeypatch.setattr(layouts, "published_network_layout", lambda actual: None)
+    monkeypatch.setattr(layouts, "published_network_layout", lambda actual, **_options: None)
 
     search_gate = AsyncMock(side_effect=lambda *args, **kwargs: events.append("search"))
     monkeypatch.setattr(search_indexes, "verify_network_search_indexes", search_gate)

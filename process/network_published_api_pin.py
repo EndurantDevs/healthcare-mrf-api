@@ -175,6 +175,15 @@ async def _rotated_base_name(connection, entry):
     return retained.table_name
 
 
+async def pinned_candidate_layout(connection, candidate):
+    """Decode a candidate's layout on its pinned heap, under the retained name once unify rotated it."""
+    candidate_by_field = dict(candidate)
+    return published_network_layout(
+        candidate_by_field,
+        retained_base_name=await _rotated_base_name(connection, {"candidate_json": candidate_by_field}),
+    )
+
+
 def _decode_published_pin(entry, schema, *, approved=True, retained_base_name=None):
     if entry is None:
         raise NetworkServingReadUnavailable("Published network generation is unavailable")

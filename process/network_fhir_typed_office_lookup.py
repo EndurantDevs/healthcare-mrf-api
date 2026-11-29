@@ -6,6 +6,13 @@ from uuid import UUID
 
 from process.network_address_projection import _identifier
 from process.network_fhir_typed_contract import require
+from process.network_phase_transactions import (
+    PAGE_COMMIT_SECONDS,
+    commit_phase,
+    phase_address_descriptor,
+    phase_savepoint,
+    phase_source_sql,
+)
 
 _REQUEST_PAGE_ROWS = 20000
 
@@ -36,10 +43,14 @@ async def _requested_keys(connection, offices, requested):
         )
 
 
-async def _address_matches(connection, address, requested, matches):
-    """Keep at most two exact candidates per key, enough to distinguish a unique match."""
+async def _address_matches(connection, address_source, requested, matches):
+    """Keep at most two exact candidates per key, enough to distinguish a unique match.
+
+    A phased build commits between pages and reads the pinned heap under its current name.
+    """
     after = "", UUID(int=0)
     while True:
+        address = await phase_source_sql(connection, address_source)
         page = await connection.fetchrow(
             f"""WITH page AS MATERIALIZED (
                 SELECT provider_id,address_key FROM {requested}
@@ -70,6 +81,8 @@ async def _address_matches(connection, address, requested, matches):
             type(following[0]) is str and isinstance(following[1], UUID) and following > after, "office_lookup_cursor"
         )
         after = following
+        if phase_address_descriptor(connection, address_source) is not None:
+            await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
 
 
 @asynccontextmanager
@@ -79,8 +92,7 @@ async def typed_office_lookup(connection, office_names, address_source, *, owned
     requested = "pg_temp." + _identifier(names_by_kind["office_keys"])
     matches = "pg_temp." + _identifier(names_by_kind["office_matches"])
     offices = ["pg_temp." + _identifier(name) for name in office_names]
-    address = _identifier(address_source.schema_name) + "." + _identifier(address_source.table_name)
-    async with nullcontext() if owned_workspace else connection.transaction():
+    async with nullcontext() if owned_workspace else phase_savepoint(connection):
         require(
             await connection.fetchval(
                 f"SELECT NOT EXISTS(SELECT FROM {requested}) AND NOT EXISTS(SELECT FROM {matches})"
@@ -89,7 +101,7 @@ async def typed_office_lookup(connection, office_names, address_source, *, owned
         )
         await _requested_keys(connection, offices, requested)
         await connection.execute(f"ANALYZE {requested}")
-        await _address_matches(connection, address, requested, matches)
+        await _address_matches(connection, address_source, requested, matches)
         await connection.execute(f"ANALYZE {matches}")
         yield matches
         if owned_workspace:

@@ -183,6 +183,8 @@ async def materialize_registry_composition(connection, copy_target, command_stag
         raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
     if is_typed_candidate(candidate):
         await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
+        # Both membership indexes sort every row; a larger sort budget avoids many merge passes.
+        await connection.execute("SET LOCAL maintenance_work_mem = '1GB'")
         await create_order_index(connection, table, "typed_effective_membership_order_idx", allow_populated=True)
         await connection.execute(
             f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {table}"

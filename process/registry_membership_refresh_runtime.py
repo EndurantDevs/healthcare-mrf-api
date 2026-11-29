@@ -40,6 +40,7 @@ from process.registry_membership_refresh_contract import (
 from process.registry_membership_refresh_execution import RegistryMembershipRefreshRuntime
 from process.registry_membership_refresh_queue import (
     RegistryMembershipRefreshAddressProfile,
+    pinned_command_address,
     validated_membership_refresh_request_status,
 )
 from process.registry_ptg_graph_reader import RegistryPTGGraphReadBudget
@@ -356,15 +357,24 @@ class _Resources:
     readers: object = field(repr=False)
 
     @asynccontextmanager
-    async def address(self):
-        """Open a fresh independent RO snapshot only after the caller owns source fences."""
+    async def address(self, pinned=None):
+        """Open a fresh independent RO snapshot only after the caller owns source fences.
+
+        pinned is the edition a finished build was prepared from; once unify rotated it,
+        the build publishes against that edition's retained heap instead of the live one.
+        """
         async with self.address_sessions() as session, session.begin():
             await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             await session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '0'"))
             driver = await _driver(session)
-            authority, _legacy_key = await address._current_authority(driver, self.settings.address_profile.schema_name)
+            schema = self.settings.address_profile.schema_name
+            authority, _legacy_key = await address._current_authority(driver, schema)
             generation = address._digest(authority)
-            pin = PinnedAddressSource(self.settings.address_profile.schema_name, "entity_address_unified", generation)
+            if pinned is not None and pinned["generation_id"] != generation:
+                await address.verify_network_address_artifact(driver, pinned)
+                yield driver, PinnedAddressSource(schema, "entity_address_unified", pinned["generation_id"]), pinned
+                return
+            pin = PinnedAddressSource(schema, "entity_address_unified", generation)
             descriptor = await address.capture_network_address_artifact(
                 driver, pin, runtime_roles=self.settings.address_profile.runtime_roles
             )
@@ -600,7 +610,8 @@ class _SourceResolver:
                 + retained_unavailable_fhir_recipes(retained, inventory)
                 + recipes
             )
-        async with self.resources.address() as (_address_driver, pin, descriptor):
+        pinned = await pinned_command_address(connection, command, self.resources.settings.control_schema)
+        async with self.resources.address(pinned) as (_address_driver, pin, descriptor):
             if descriptor["descriptor_sha256"] != command["address_artifact_sha256"]:
                 raise _unavailable()
             yield self._composition(pin, recipes, source_manifest, self.source_runtime)
@@ -617,6 +628,7 @@ class _SourceResolver:
             return
         resources = self.resources
         command = envelope["command"]
+        pinned = await pinned_command_address(connection, command, resources.settings.control_schema)
         async with registry_company_approval_transaction(
             resources.fence_sessions, control_schema=resources.settings.control_schema
         ) as session:
@@ -629,7 +641,7 @@ class _SourceResolver:
             ) as selected:
                 if _source_body(selected.accepted_sources) != command["accepted_sources"]:
                     raise _unavailable()
-                async with resources.address() as (_driver, pin, descriptor):
+                async with resources.address(pinned) as (_driver, pin, descriptor):
                     if descriptor["descriptor_sha256"] != command["address_artifact_sha256"]:
                         raise _unavailable()
                     yield self._composition(pin, selected.recipes, source_manifest)

@@ -16,7 +16,8 @@ from process.network_compact_layout import is_independent_network_candidate
 from process.network_compact_readiness import COMPONENT, _require, compact_index_digest, has_named_compact_index_proof
 from process.network_membership_candidate_lifecycle import _locked_candidate
 from process.network_membership_slices import PinnedMembershipSlices, _prepare_slices
-from process.network_membership_validation import _scope_report, _validated_candidate
+from process.network_membership_validation import _scope_report, validate_network_candidate_work
+from process.network_phase_transactions import commit_phase, phase_address_heap, pin_phase_address
 from process.registry_network_import_progress import network_publication_step
 from process.registry_typed_membership_parity import is_typed_candidate
 
@@ -58,22 +59,70 @@ def _require_address_origin(candidate, artifact):
         raise ValueError("registry_compact_address_origin_changed")
 
 
+async def _save_address_artifact(connection, copy_target, candidate, artifact, control_schema):
+    """Name the pinned edition on the unfinished candidate so retention keeps its retained heap."""
+    from process.network_membership_validation import _json_object
+
+    if "serving_readiness" in (_json_object(candidate["validation_json"]) or {}):
+        return
+    await connection.execute(
+        f"UPDATE {_identifier(control_schema)}.network_membership_candidate "
+        "SET validation_json=coalesce(validation_json,'{}'::jsonb)||jsonb_build_object('serving_readiness',"
+        "jsonb_build_object('address_artifact',$2::jsonb)) WHERE candidate_id=$1",
+        UUID(copy_target.candidate_id),
+        json.dumps(artifact, sort_keys=True),
+    )
+
+
+# Built after validation; a build that failed after a later phase commit leaves them partly built.
+_UNFINISHED_OUTPUTS = (
+    "network_slice_ref",
+    "network_office_edge",
+    "network_slice_ref_stage",
+    "network_geo_search",
+    "network_geo_search_staged",
+)
+
+
+async def _drop_unfinished_outputs(connection, copy_target):
+    """Rebuild the post-validation outputs of an unfinished candidate from scratch."""
+    from process.network_membership_serving_indexes import _serving_plan
+    from process.network_stats_contract import STATS_TABLE_ORDER
+    from process.network_stats_sql import STAGE_TABLES
+
+    schema = _identifier(copy_target.schema_name)
+    names = (*_UNFINISHED_OUTPUTS, *STATS_TABLE_ORDER, *STAGE_TABLES)
+    await connection.execute("DROP TABLE IF EXISTS " + ",".join(schema + "." + _identifier(name) for name in names))
+    custom_indexes = [schema + "." + _identifier(name) for name, _ in _serving_plan(copy_target.schema_name)]
+    await connection.execute("DROP INDEX IF EXISTS " + ",".join(custom_indexes))
+
+
 async def _validated_slices(connection, copy_target, address_source, candidate, control_schema, offices):
-    """Consume fresh accounting only inside its validating transaction and savepoint."""
-    async with _validated_candidate(
+    """Validate, commit the validated state, then build slices from the session's prepared work.
+
+    Slices read no addresses, so a phased owner releases the address locks before them.
+    A resumed build replays the validated report and rebuilds the work inside the slice step.
+    """
+    offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
+    report, prepared_work = await validate_network_candidate_work(
         connection, copy_target, address_source, control_schema=control_schema, office_sources=offices
-    ) as (report, prepared_work):
-        await network_publication_step("Building serving slices")
-        slices = await _prepare_slices(
-            connection,
-            copy_target,
-            address_source,
-            await _previous_slices(connection, candidate, control_schema),
-            None,
-            control_schema,
-            offices,
-            prepared_work,
-        )
+    )
+    await commit_phase(connection)
+    if prepared_work is None:
+        # Without prepared work the slices match addresses again; prepared work needs none.
+        offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
+    await _drop_unfinished_outputs(connection, copy_target)
+    await network_publication_step("Building serving slices")
+    slices = await _prepare_slices(
+        connection,
+        copy_target,
+        address_source,
+        await _previous_slices(connection, candidate, control_schema),
+        None,
+        control_schema,
+        offices,
+        prepared_work,
+    )
     return report, slices
 
 
@@ -103,6 +152,8 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
     if geo_search is not None and candidate is not None and is_independent_network_candidate(candidate):
         from process.network_stats import prepare_network_stats
 
+        # The search projection committed; read the pinned heap under its current name.
+        layout = replace(layout, base=await phase_address_heap(connection, layout.base))
         network_stats = await prepare_network_stats(connection, copy_target, layout)
     return edge_artifacts, geo_search, network_stats
 
@@ -152,6 +203,8 @@ async def prepare_compact_network_readiness(
         connection, candidate, address_source, runtime_roles=runtime_roles, control_schema=control_schema
     )
     _require_address_origin(candidate, artifact)
+    pin_phase_address(connection, artifact)
+    await _save_address_artifact(connection, copy_target, candidate, artifact, control_schema)
     office_options_by_name = dict(
         runtime_roles=runtime_roles, control_schema=control_schema, office_authority=office_authority, **source_options
     )
@@ -159,13 +212,17 @@ async def prepare_compact_network_readiness(
         connection, copy_target, candidate, address_source, **office_options_by_name
     )
     offices = replace(offices, physical_base=physical)
+    # The origin and custom offices are durable; a resumed build verifies them instead of redoing them.
+    await commit_phase(connection)
     candidate = await _locked_candidate(connection, copy_target, _identifier(control_schema))
     report, slices = await _validated_slices(
         connection, copy_target, address_source, candidate, control_schema, offices
     )
+    offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
     search_outputs = await _prepare_address_search(
         connection, copy_target, offices, slices, control_schema, candidate=candidate
     )
+    physical = offices.physical_base
     scope = _scope_report(candidate, address_source)
     canonical_readiness_by_field = _slice_readiness(scope, report, slices)
     serving_readiness_by_field = await _serving_readiness_document(

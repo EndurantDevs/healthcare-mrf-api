@@ -358,7 +358,9 @@ async def _stage_typed_source_recipes(
     address_source, roles = read_context.verified_office_inputs
     recipes, recipe_hash = _source_stage_recipes(recipes, True)
     table = "registry_source_page_" + uuid5(request_id, recipe_hash + ":" + approved.generation_id).hex
-    async with connection.transaction():
+    from process.network_phase_transactions import phase_savepoint
+
+    async with phase_savepoint(connection):
         await connection.execute(
             "CREATE TEMP TABLE "
             + _identifier(table)

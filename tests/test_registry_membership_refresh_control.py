@@ -228,14 +228,16 @@ async def test_graph_progress_keeps_first_safe_failure_after_status_write_error(
 async def test_publication_progress_reports_source_and_index_counts(monkeypatch):
     from process import network_compact_preparation as compact
     from process import registry_network_import_progress as progress
+    from process.network_address_projection import PinnedAddressSource
+    from process.network_compact_offices import CompactOfficeSources
 
-    @asynccontextmanager
     async def validate_candidate(*_args, **_kwargs):
         await progress.network_source_mapped()
         await progress.network_source_mapped(batch=True)
-        yield {}, None
+        return {}, None
 
-    monkeypatch.setattr(compact, "_validated_candidate", validate_candidate)
+    monkeypatch.setattr(compact, "validate_network_candidate_work", validate_candidate)
+    monkeypatch.setattr(compact, "_drop_unfinished_outputs", AsyncMock())
     monkeypatch.setattr(compact, "_previous_slices", AsyncMock(return_value=None))
     monkeypatch.setattr(compact, "_prepare_slices", AsyncMock(return_value=None))
     events = []
@@ -245,7 +247,8 @@ async def test_publication_progress_reports_source_and_index_counts(monkeypatch)
         await progress.network_publication_step("Unrelated status")
         await progress.network_import_stage("Membership publication")
         await progress.network_publication_step("Mapping sources", unit="source", total=2)
-        await compact._validated_slices(None, None, None, {}, "registry", None)
+        offices = CompactOfficeSources(PinnedAddressSource("addresses", "entity_address_unified", "a" * 64))
+        await compact._validated_slices(None, None, None, {}, "registry", offices)
         await progress.network_publication_step("Building serving indexes", unit="index", total=3)
         await progress.network_publication_step("Building serving indexes", unit="index", done=1, total=3)
         await progress.network_publication_step("Validating final membership snapshot")

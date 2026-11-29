@@ -2,6 +2,7 @@
 """Phase-owned native preparation and atomic publication of a membership candidate."""
 
 import json
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 from db.registry_schema import registry_schema
@@ -21,6 +22,7 @@ from process.network_membership_validation import (
     validate_network_membership_candidate,
 )
 from process.network_membership_writer_closure import _role_names
+from process.network_phase_transactions import phased_transaction
 from process.network_serving_read import _pinned_manifest, _read_manifest
 
 
@@ -49,7 +51,7 @@ async def _prepare_phase(
     compact=False,
     source_witness_runtime=None,
 ):
-    async with connection.transaction(isolation="repeatable_read"):
+    async with phased_transaction(connection):
         await _prepare_phase_snapshot(
             connection,
             copy_target,
@@ -59,6 +61,19 @@ async def _prepare_phase(
             compact=compact,
             **({"source_witness_runtime": source_witness_runtime} if source_witness_runtime is not None else {}),
         )
+
+
+@asynccontextmanager
+async def _candidate_preparation_lock(connection, copy_target):
+    """Serialize preparations of one candidate across phase commits, which release its row lock.
+
+    A session lock survives those commits; a failed owner retires its connection, which releases it.
+    """
+    key = "network-candidate-preparation:" + copy_target.candidate_id
+    if await connection.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", key) is not True:
+        raise NetworkMembershipPipelineError("Candidate preparation is already running")
+    yield
+    await connection.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", key)
 
 
 async def _prepare_phase_snapshot(
@@ -93,9 +108,10 @@ async def _prepare_phase_snapshot(
         from process.network_compact_preparation import prepare_compact_network_readiness
 
         runtime_roles = tuple(sorted(set(roles_by_group["loader_roles"] + roles_by_group["reader_roles"])))
-        await prepare_compact_network_readiness(
-            connection, copy_target, address_source, runtime_roles=runtime_roles, **proof_options_by_name
-        )
+        async with _candidate_preparation_lock(connection, copy_target):
+            await prepare_compact_network_readiness(
+                connection, copy_target, address_source, runtime_roles=runtime_roles, **proof_options_by_name
+            )
     else:
         await validate_network_membership_candidate(
             connection, copy_target, address_source, control_schema=control_schema

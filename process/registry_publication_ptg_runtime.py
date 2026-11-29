@@ -125,7 +125,8 @@ class RegistryPublicationPTGRuntime:
     async def validation_snapshot(self):
         """Keep the existing company approval fence while checking complete candidate data."""
         schema = self.store.control_schema
-        async with registry_company_approval_transaction(self.sessions, control_schema=schema) as session:
+        # Final validation commits after its address reads, before the long membership comparison.
+        async with registry_company_approval_transaction(self.sessions, control_schema=schema, phased=True) as session:
             await require_registry_company_approval_fence(session, schema)
             driver = (await (await session.connection()).get_raw_connection()).driver_connection
             budget = RegistryPTGGraphReadBudget(**dict(zip(_LIMIT_FIELDS, self._limits, strict=True)))
@@ -171,7 +172,9 @@ class RegistryPublicationPTGRuntime:
             )
         if candidate["state"] == "published":
             return candidate
-        async with registry_company_approval_transaction(self.sessions, control_schema=control_schema) as session:
+        async with registry_company_approval_transaction(
+            self.sessions, control_schema=control_schema, phased=True
+        ) as session:
             await require_registry_company_approval_fence(session, control_schema)
             driver = (await (await session.connection()).get_raw_connection()).driver_connection
             budget = RegistryPTGGraphReadBudget(**dict(zip(_LIMIT_FIELDS, self._limits, strict=True)))

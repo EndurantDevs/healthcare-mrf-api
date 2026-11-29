@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from uuid import UUID, uuid5
 
@@ -868,6 +869,7 @@ async def _prepare_composition_snapshot(
     inputs, inventory = await _registered_composition_inputs(
         inputs, (request_id, approved_revision, expected_head), address_sources, control_schema
     )
+    await _pin_composition_address(inputs, address_sources)
     source_metadata, phase_artifact = await _prepare_composition_sources_for_format(
         inputs,
         request_id,
@@ -892,6 +894,32 @@ async def _prepare_composition_snapshot(
         control_schema,
         phase_artifact=phase_artifact,
     )
+
+
+async def _pin_composition_address(inputs, address_sources):
+    """Pin the address edition before staging reads it, then release its locks until mapping needs them.
+
+    Typed mapping and the later origin check read this pinned edition, under its retained name
+    once unify rotates it, so the build never needs the live heap to stay unchanged.
+    """
+    from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
+
+    if not (
+        address_sources.compact
+        and inputs.independent_storage
+        and any(
+            type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
+            for recipe in address_sources.introduced_source_recipes
+        )
+    ):
+        return
+    from process.network_address_artifact import capture_network_address_artifact
+    from process.network_phase_transactions import commit_phase, pin_phase_address
+
+    pin_phase_address(
+        inputs.connection, await capture_network_address_artifact(inputs.connection, address_sources.base_source)
+    )
+    await commit_phase(inputs.connection)
 
 
 async def _prepare_inventory_artifact(
@@ -1191,7 +1219,7 @@ async def _compose_fenced_candidate(
     """Retain the genuine connection; release the preparation fence before COPY."""
     schema = _namespace(control_schema)[1:-1]
     async with _company_approval_connection(sessions) as connection:
-        async with _company_approval_snapshot(sessions, connection, control_schema=schema) as session:
+        async with _company_approval_snapshot(sessions, connection, control_schema=schema, phased=True) as session:
             prepared = await _prepare_composition_snapshot(
                 session,
                 request_id,
@@ -1541,9 +1569,16 @@ async def _prepare_selected_source_stage(
         inputs, recipes, preservation, request_id, control_schema, artifact_inputs
     )
     revision = await _contribution_revision(connection, recipes, approved, request_id, expected_head, control_schema)
-    source_stage = await _stage_selected_sources(
-        inputs, recipes, request_id, control_schema, revision, inventory, verified_inputs
-    )
+    from process.network_phase_transactions import commit_phase, held_phase, is_phase_pinned
+
+    # Preservation keeps transaction-scoped tables through staging, so its build cannot commit early.
+    with held_phase(connection) if preservation is not None else nullcontext():
+        source_stage = await _stage_selected_sources(
+            inputs, recipes, request_id, control_schema, revision, inventory, verified_inputs
+        )
+    if preservation is None and is_phase_pinned(connection):
+        # Mapping read the pinned heap; the remaining composition does not. Unpinned builds keep one snapshot.
+        await commit_phase(connection)
     if inputs.independent_storage and revision == 4:
         generations_by_source[INDEPENDENT_STORAGE_KEY] = INDEPENDENT_STORAGE
     _bind_composition_stage(

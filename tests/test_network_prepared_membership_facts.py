@@ -27,7 +27,7 @@ async def test_prepared_facts_refuse_untyped_or_partial_candidates(monkeypatch, 
         await slices._slice_facts(
             object(),
             {"accepted_rows": 4, "expected_rows": 4},
-            ('"candidate"', '"addresses"', None),
+            ('"candidate"', None, None),
             affected,
             None,
             ('"prepared_facts"', _complete_counts()),
@@ -44,7 +44,7 @@ async def test_complete_prepared_facts_are_reused_without_rebuilding(monkeypatch
     result = await slices._slice_facts(
         object(),
         {"accepted_rows": 4, "expected_rows": 4},
-        ('"candidate"', '"addresses"', None),
+        ('"candidate"', None, None),
         None,
         None,
         ('"prepared_facts"', counts),
@@ -59,6 +59,7 @@ async def test_fresh_typed_facts_use_pinned_compact_office_arms(monkeypatch):
     counts = _complete_counts()
     build = AsyncMock(return_value=counts)
     monkeypatch.setattr(slices, "_matched_facts", build)
+    monkeypatch.setattr(slices, "_office_relation", AsyncMock(return_value=('"addresses"', "unselected")))
     connection, candidate = object(), {"accepted_rows": 4, "expected_rows": 4}
     offices = CompactOfficeSources(
         PinnedAddressSource("retained_offices", "addresses", "a" * 64),
@@ -66,9 +67,10 @@ async def test_fresh_typed_facts_use_pinned_compact_office_arms(monkeypatch):
         physical_base=CompactAddressRelation("retained_offices", "address_heap"),
     )
     work, actual, typed = await slices._slice_facts(
-        connection, candidate, ('"candidate"', '"addresses"', "unselected"), None, offices, None
+        connection, candidate, ('"candidate"', None, None), None, offices, None
     )
-    assert actual is counts and typed is True and work.startswith('"network_slice_work_')
+    # Typed facts are an unlogged candidate table, replaced if a failed build left one behind.
+    assert actual is counts and typed is True and work == '"candidate"."network_slice_work"'
     build.assert_awaited_once_with(connection, '"candidate"', '"addresses"', work, candidate, None, ANY)
     office_sql = build.await_args.args[-1]
     assert 'FROM "retained_offices"."address_heap" a' in office_sql
@@ -141,6 +143,7 @@ async def test_native_ref_preparation_keeps_last_page_and_reuse_count(monkeypatc
     pages = AsyncMock(side_effect=[[]] if empty else [metadata_records[:2], metadata_records[2:], []])
     copy = AsyncMock(return_value=1)
     monkeypatch.setattr(native, "_ref_metadata_page", pages)
+    monkeypatch.setattr(native, "ensure_work_index", AsyncMock())
     monkeypatch.setattr(slices, "_copy_ref_page", copy)
     connection, reference_target, previous = object(), object(), object()
     assert await native.prepare_refs(connection, reference_target, '"facts"', previous) == ((0, 0) if empty else (3, 2))

@@ -2,6 +2,7 @@
 """Resolve current addresses or a named retained logical Source edition."""
 
 from process.network_address_artifact import (
+    CONTRACT,
     _descriptor,
     address_artifact_data,
     capture_network_address_artifact,
@@ -52,6 +53,9 @@ async def _is_legacy_bootstrap_origin(connection, candidate, address_source, con
 
 
 async def _retained_origin(connection, candidate, address_source, control_schema):
+    rotated = await _rotated_saved_origin(connection, candidate)
+    if rotated is not None:
+        return rotated
     if await _is_legacy_bootstrap_origin(connection, candidate, address_source, control_schema):
         return None
     retained = await resolve_registry_retained_generation(connection, candidate, control_schema=control_schema)
@@ -81,6 +85,22 @@ async def _independent_address_origin(connection, candidate, address_source):
         and descriptor["namespace"]["name"] == address_source.schema_name
     )
     return descriptor, await verify_network_address_artifact(connection, descriptor)
+
+
+async def _rotated_saved_origin(connection, candidate):
+    """Name the retained heap of the edition this unfinished build pinned, once unify rotated it.
+
+    A fresh capture refuses a rotated live heap; the saved descriptor still names the pinned rows.
+    """
+    descriptor = _saved_address_artifact(candidate)
+    origin = _json_object(candidate["source_generations"]).get("network_address_origin")
+    if type(descriptor) is not dict or descriptor.get("contract") != CONTRACT or origin is None:
+        return None
+    descriptor = _descriptor(descriptor)
+    if descriptor["descriptor_sha256"] != origin:
+        return None
+    base = await verify_network_address_artifact(connection, descriptor)
+    return None if base == CompactAddressRelation(**descriptor["table"]) else (descriptor, base)
 
 
 async def resolve_compact_address_origin(connection, candidate, source, *, runtime_roles=(), control_schema):
