@@ -113,8 +113,10 @@ def test_facility_and_nested_clinician_memberships():
     assert richer["gender"] == "female"
     assert merge_guardian_resources(richer, person) == merge_guardian_resources(person, richer) == richer
     (conflicting,) = family(normalize_guardian_detail(detail(npi="1999999992")), "Practitioner")
-    with pytest.raises(ValueError, match="guardian_resource_payload_conflict"):
+    with pytest.raises(ValueError, match="guardian_practitioner_npi_conflict"):
         merge_guardian_resources(richer, conflicting)
+    with pytest.raises(ValueError, match="guardian_resource_payload_conflict"):
+        merge_guardian_resources(richer, {**richer, "gender": "male"})
     with pytest.raises(ValueError, match="guardian_resource_payload_conflict"):
         merge_guardian_resources(site, {**site, "address": {"city": "Different Site"}})
 

@@ -582,7 +582,7 @@ async def test_facility_npi_count(capture, monkeypatch):
         }
 
     monkeypatch.setattr(sweep, "normalize_guardian_detail", lambda detail: ())
-    await sweep._capture_details(capture, request, AsyncMock(), AsyncMock())
+    await sweep._DetailQueue(capture, request, AsyncMock(), AsyncMock()).capture_pending()
     assert capture.summary(())["facility_details_with_unattributed_npi"] == 1
     with pytest.raises(ValueError, match="identity_changed"):
         sweep._validated_detail(identity_by_field, {**identity_by_field, "practiceId": "incorrect"})
@@ -928,6 +928,94 @@ async def test_matching_unprojectable_detail_is_retained_while_others_finish(cap
         capture.summary(())
 
 
+def _conflicting_practitioner_bodies():
+    """Return two independently identified people and a roster reusing their source master."""
+    original_map = {**sweep._detail_key(_card("707")), "practiceId": "first"}
+    facility_map = {**original_map, "cardType": "F", "denMastId": "facility", "practiceId": "roster"}
+    direct_map = {**original_map, "denMastId": 707, "practiceId": "second"}
+    independent_map = {**original_map, "denMastId": "independent", "practiceId": "other"}
+    address_map = {
+        "address1": "1 Example Road",
+        "city": "Example City",
+        "state": "PA",
+        "zip": "00001",
+        "networks": "",
+    }
+    original_name_map = {"ddsFirstName": "Alex", "ddsLastName": "Example"}
+    alternate_name_map = {"ddsFirstName": "Robin", "ddsLastName": "Sample"}
+    body_by_key = {
+        canonical_json(original_map): {
+            **original_map,
+            **address_map,
+            **original_name_map,
+            "npi": "1234567893",
+            "gender": "female",
+        },
+        canonical_json(facility_map): {
+            **facility_map,
+            **address_map,
+            "address1": "2 Example Road",
+            "ddsPracticeName": "Example Office",
+            "networks": "Example Network",
+            "providers": [{"denMastId": "707", **alternate_name_map}],
+        },
+        canonical_json(direct_map): {
+            **direct_map,
+            **address_map,
+            **alternate_name_map,
+            "npi": "1999999992",
+            "gender": "male",
+        },
+        canonical_json(independent_map): {**independent_map, **address_map, **original_name_map},
+    }
+    return body_by_key
+
+
+async def test_incompatible_practitioners_remain_received_while_independent_details_finish(capture):
+    """Conflicting name and NPI evidence remains unprojected across capture restarts."""
+    plan = sweep.SearchPlan(None, (), 1, 100, "edition", (), max_concurrency=2)
+    body_by_key = _conflicting_practitioner_bodies()
+    first_key, facility_key, second_key, independent_key = body_by_key
+    capture.enqueue_details([json.loads(key) for key in body_by_key])
+    for key in (first_key, facility_key):
+        capture.reserve("detail", key)
+        capture.retain("detail", key, canonical_json(body_by_key[key]).encode())
+    capture.project(first_key, sweep.normalize_guardian_detail(body_by_key[first_key]))
+    expected_resources = {canonical_json(resource) for resource in capture.iter_resources()}
+    expected_resources.update(
+        canonical_json(resource) for resource in sweep.normalize_guardian_detail(body_by_key[independent_key])
+    )
+    sent_keys = []
+
+    async def request(kind, fields):
+        """Replay exact received bytes and charge only when the wire is still pending."""
+        key = canonical_json(fields)
+        if (raw := capture.lookup(kind, key)) is None:
+            sent_keys.append(key)
+            raw = canonical_json(body_by_key[key]).encode()
+            capture.reserve(kind, key)
+            capture.retain(kind, key, raw)
+        return json.loads(raw)
+
+    for _ in range(2):
+        progress = AsyncMock()
+        with pytest.raises(ValueError, match="guardian_detail_coverage_incomplete"):
+            await sweep.capture_directory(capture, plan, request, AsyncMock(), progress)
+        assert progress.await_args.args[0]["guardian_practitioner_conflicts_held"] == 2
+        assert progress.await_args.args[0]["guardian_details_completed"] == capture.projected_count() == 2
+        assert {canonical_json(resource) for resource in capture.iter_resources()} == expected_resources
+        assert capture.received_detail_batch(100) == sorted([(facility_key,), (second_key,)])
+        assert all(
+            capture.lookup("detail", key) == canonical_json(body_by_key[key]).encode()
+            for key in (facility_key, second_key)
+        )
+        with pytest.raises(ValueError, match="guardian_detail_coverage_incomplete"):
+            capture.summary(())
+    assert independent_key < second_key
+    assert sent_keys == [second_key, independent_key]
+    assert capture.attempt_count() == len(body_by_key)
+
+
 @pytest.mark.parametrize("override", [{"practiceId": "different"}, {"networks": []}, {"providers": [{}]}])
 async def test_identity_or_shape_error_stops_detail_work(capture, override):
     fields = sweep._detail_key(_card())
@@ -943,7 +1031,7 @@ async def test_identity_or_shape_error_stops_detail_work(capture, override):
     capture.enqueue_details([fields, sweep._detail_key(_card("other"))])
     request = AsyncMock(return_value=detail_map)
     with pytest.raises(ValueError, match="identity_changed|detail_text_invalid|nested_provider_shape_invalid"):
-        await sweep._capture_details(capture, request, AsyncMock(), AsyncMock())
+        await sweep._DetailQueue(capture, request, AsyncMock(), AsyncMock()).capture_pending()
     assert request.await_count == 1 and capture.projected_count() == 0
 
 

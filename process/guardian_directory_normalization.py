@@ -8,12 +8,21 @@ from process.provider_directory_projection_fhir_values import is_valid_npi
 from process.vsp_directory_contract import canonical_json
 
 _PLAN_NET = "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/"
+_DENTIST_SYSTEM = "urn:guardian:directory:dentist-id"
 _PRACTICE_SYSTEM = "urn:guardian:directory:practice-id"
 _NPI_SYSTEM = "http://hl7.org/fhir/sid/us-npi"
 
 
 class GuardianDetailDataError(ValueError):
     """A matching detail cannot be projected from its retained field values."""
+
+
+class GuardianPractitionerConflict(ValueError):
+    """A retained observation cannot be assigned to the same practitioner safely."""
+
+    def __init__(self, reason, master):
+        super().__init__(reason)
+        self.master = master
 
 
 def _id(kind, *parts):
@@ -118,7 +127,7 @@ def _practitioner(detail):
     if raw_id is not None and str(raw_id).strip() not in {"", "0", "-1", "No Information Available"}:
         doctor = _source_id(detail, "denMastId")
         identifier = _id("dentist", doctor)
-        identifiers.append({"system": "urn:guardian:directory:dentist-id", "value": doctor})
+        identifiers.append({"system": _DENTIST_SYSTEM, "value": doctor})
     elif npi:
         identifier = f"guardian-npi-{npi}"
     else:
@@ -238,12 +247,19 @@ def merge_guardian_resources(prior, incoming):
     if prior["resourceType"] != "Practitioner":
         raise ValueError("guardian_resource_payload_conflict")
     merged_map = {**prior, **incoming}
-    for key in (prior.keys() & incoming.keys()) - {"identifier", "name"}:
-        if prior[key] != incoming[key]:
-            raise ValueError("guardian_resource_payload_conflict")
     by_system = {}
     for identifier_entry in [*prior["identifier"], *incoming["identifier"]]:
         if identifier_entry["system"] in by_system and identifier_entry != by_system[identifier_entry["system"]]:
+            if (
+                identifier_entry["system"] == _NPI_SYSTEM
+                and _DENTIST_SYSTEM in by_system
+                and is_valid_npi(by_system[_NPI_SYSTEM].get("value"))
+                and is_valid_npi(identifier_entry.get("value"))
+                and by_system[_NPI_SYSTEM]["value"] != identifier_entry["value"]
+            ):
+                raise GuardianPractitionerConflict(
+                    "guardian_practitioner_npi_conflict", by_system[_DENTIST_SYSTEM]["value"]
+                )
             raise ValueError("guardian_resource_payload_conflict")
         by_system[identifier_entry["system"]] = identifier_entry
     merged_map["identifier"] = sorted(
@@ -260,8 +276,13 @@ def merge_guardian_resources(prior, incoming):
                 if longer[: len(shorter)] == shorter:
                     name_map[key] = longer
                     continue
-            raise ValueError("guardian_resource_payload_conflict")
+            raise GuardianPractitionerConflict(
+                "guardian_practitioner_name_conflict", by_system.get(_DENTIST_SYSTEM, {}).get("value")
+            )
         merged_map["name"] = [name_map]
+    for key in (prior.keys() & incoming.keys()) - {"identifier", "name"}:
+        if prior[key] != incoming[key]:
+            raise ValueError("guardian_resource_payload_conflict")
     return merged_map
 
 

@@ -12,7 +12,11 @@ from urllib.parse import urlsplit
 from process.delta_dental_directory_capture import _capture_parallel
 from process.guardian_directory_facility import facility_observation, uses_facility_name, verify_facility
 from process.guardian_directory_geography import JURISDICTIONS, validate_region_coverage
-from process.guardian_directory_normalization import GuardianDetailDataError, normalize_guardian_detail
+from process.guardian_directory_normalization import (
+    GuardianDetailDataError,
+    GuardianPractitionerConflict,
+    normalize_guardian_detail,
+)
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_geometry import GeoTile, distance_miles
 from process.vsp_directory_http import strict_json
@@ -241,43 +245,78 @@ async def _run_limited(items, limit, request, operation):
         continue
 
 
-async def _capture_details(capture, request, cancel_check, progress, limit=1, *, after="", one_batch=False):
-    """Project pending details in bounded key order and return the cursor for the next region."""
-    errors_by_reason = Counter()
+class _DetailQueue:
+    """Project retained and pending details under one acquisition's limits."""
 
-    async def project_detail(row, guarded_request):
+    def __init__(self, capture, request, cancel_check, progress, limit=1):
+        self.capture = capture
+        self.request = request
+        self.cancel_check = cancel_check
+        self.progress = progress
+        self.limit = limit
+        self.completed = capture.projected_count()
+        self.held_masters_by_key = {}
+        self.new_masters = set()
+        self.issues_by_reason = Counter()
+
+    async def _project_detail(self, row, guarded_request):
         """Commit the normalized detail under its unique publisher request key."""
-        await cancel_check()
+        await self.cancel_check()
         key = row[0]
         fields = strict_json(key)
-        bindings = capture.facility_bindings(key) if uses_facility_name(fields) else None
+        bindings = self.capture.facility_bindings(key) if uses_facility_name(fields) else None
         detail = await guarded_request("detail", fields)
         try:
             resources = _validated_detail(fields, detail, bindings)
         except GuardianDetailDataError as error:
-            errors_by_reason[str(error)] += 1
+            self.issues_by_reason[str(error)] += 1
             return
-        capture.project(
-            key,
-            resources,
-            unattributed_facility_npi=fields["cardType"] == "F"
-            and str(detail.get("npi") or "").strip().casefold() not in {"", "no information available"},
+        try:
+            self.capture.project(
+                key,
+                resources,
+                unattributed_facility_npi=fields["cardType"] == "F"
+                and str(detail.get("npi") or "").strip().casefold() not in {"", "no information available"},
+            )
+        except GuardianPractitionerConflict as error:
+            if error.master and error.master not in self.held_masters_by_key.values():
+                self.new_masters.add(error.master)
+            self.held_masters_by_key[key] = error.master
+            return
+        self.held_masters_by_key.pop(key, None)
+        self.completed += 1
+
+    async def run_batch(self, rows, *, recheck=False):
+        """Drain the batch, then consult pending direct evidence for newly encountered conflicts."""
+        if not rows:
+            return
+        self.new_masters.clear()
+        admitted_rows = [row for row in rows if recheck or row[0] not in self.held_masters_by_key]
+        await _run_limited(admitted_rows, self.limit, self.request, self._project_detail)
+        if self.new_masters:
+            priority = self.capture.pending_practitioner_details(self.new_masters, self.limit)
+            await _run_limited(priority, self.limit, self.request, self._project_detail)
+        await self.progress(
+            {
+                "guardian_details_completed": self.completed,
+                "guardian_detail_issues": dict(self.issues_by_reason),
+                "guardian_practitioner_conflicts_held": len(self.held_masters_by_key),
+            }
         )
 
-    batch = capture.detail_batch(after, 100)
-    if not batch and after and one_batch:
-        batch = capture.detail_batch("", 100)
-    completed = capture.projected_count() if batch else 0
-    while batch:
-        prior_issues = errors_by_reason.total()
-        await _run_limited(batch, limit, request, project_detail)
-        after = batch[-1][0]
-        completed += len(batch) - (errors_by_reason.total() - prior_issues)
-        await progress({"guardian_details_completed": completed, "guardian_detail_issues": dict(errors_by_reason)})
-        if one_batch:
-            return after
-        batch = capture.detail_batch(after, 100)
-    return ""
+    async def capture_pending(self, after="", *, one_batch=False):
+        """Retain the ordinary keyset cursor while prioritized work runs independently."""
+        self.issues_by_reason.clear()
+        batch = self.capture.detail_batch(after, 100)
+        if not batch and after and one_batch:
+            batch = self.capture.detail_batch("", 100)
+        while batch:
+            await self.run_batch(batch, recheck=not one_batch)
+            after = batch[-1][0]
+            if one_batch:
+                return after
+            batch = self.capture.detail_batch(after, 100)
+        return ""
 
 
 def _name(card, field):
@@ -383,13 +422,13 @@ async def capture_directory(capture, plan, request, cancel_check, progress):
         await cancel_check()
         await _sweep(capture, region, selector, region.tile, guarded_request, counts_by_outcome)
 
+    details = _DetailQueue(capture, request, cancel_check, progress, plan.max_concurrency)
+    await details.run_batch(capture.received_detail_batch(100))
     detail_cursor = ""
     while True:
         capture.coverage_invalidated = False
         for region in plan.regions:
-            detail_cursor = await _capture_details(
-                capture, request, cancel_check, progress, plan.max_concurrency, after=detail_cursor, one_batch=True
-            )
+            detail_cursor = await details.capture_pending(detail_cursor, one_batch=True)
             await _run_limited(plan.selectors, plan.max_concurrency, request, sweep_selector)
             await progress(
                 {"guardian_search": dict(counts_by_outcome), "jurisdiction": region.state, **capture.progress()}
@@ -397,7 +436,7 @@ async def capture_directory(capture, plan, request, cancel_check, progress):
         await _reconcile_gaps(capture, request, cancel_check, progress, counts_by_outcome, plan.max_concurrency)
         if not capture.coverage_invalidated:
             break
-    await _capture_details(capture, request, cancel_check, progress, plan.max_concurrency)
+    await details.capture_pending()
     if capture.has_gaps():
         raise ValueError("guardian_directory_coverage_incomplete")
     if capture.ambiguous_facility_count():
