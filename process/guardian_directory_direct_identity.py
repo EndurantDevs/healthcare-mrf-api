@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from process.guardian_directory_normalization import (
     _DENTIST_SYSTEM,
+    _MDC_DENTIST_SYSTEM,
     _NPI_SYSTEM,
     GuardianPractitionerConflict,
     _id,
@@ -21,7 +22,8 @@ from process.vsp_directory_http import strict_json
 def _claim(person):
     by_system = {entry["system"]: entry["value"] for entry in person.get("identifier", ())}
     names = person.get("name") or [{}]
-    master, npi = by_system.get(_DENTIST_SYSTEM), by_system.get(_NPI_SYSTEM)
+    master = by_system.get(_MDC_DENTIST_SYSTEM) or by_system.get(_DENTIST_SYSTEM)
+    npi = by_system.get(_NPI_SYSTEM)
     if not (
         master
         and is_valid_npi(npi)
@@ -153,7 +155,7 @@ class DirectPractitionerBindings:
     def check(self, person):
         """A reused master or reserved NPI must always resolve to its exact bound person."""
         by_system = {item["system"]: item["value"] for item in person["identifier"]}
-        master = by_system.get(_DENTIST_SYSTEM)
+        master = by_system.get(_MDC_DENTIST_SYSTEM) or by_system.get(_DENTIST_SYSTEM)
         bound = self.by_npi.get(by_system.get(_NPI_SYSTEM))
         if master in self.masters or bound:
             claim = _claim(person)

@@ -9,6 +9,7 @@ from process.vsp_directory_contract import canonical_json
 
 _PLAN_NET = "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/"
 _DENTIST_SYSTEM = "urn:guardian:directory:dentist-id"
+_MDC_DENTIST_SYSTEM = "urn:guardian:directory:mdc-dentist-id"
 _PRACTICE_SYSTEM = "urn:guardian:directory:practice-id"
 _NPI_SYSTEM = "http://hl7.org/fhir/sid/us-npi"
 
@@ -123,15 +124,21 @@ def _npi_practitioner_id(npi):
     return f"guardian-npi-{npi}"
 
 
-def _practitioner(detail):
+def _plan_family(record):
+    return "MDC" if record.get("planType") == "MDC" else "PPO"
+
+
+def _practitioner(detail, *, plan_family=None):
     npi = detail.get("npi")
     npi = str(npi).strip() if is_valid_npi(npi) else None
     identifiers = []
     raw_id = detail.get("denMastId")
+    family = plan_family or _plan_family(detail)
     if raw_id is not None and str(raw_id).strip() not in {"", "0", "-1", "No Information Available"}:
         doctor = _source_id(detail, "denMastId")
-        identifier = _id("dentist", doctor)
-        identifiers.append({"system": _DENTIST_SYSTEM, "value": doctor})
+        is_mdc = family == "MDC"
+        identifier = _id("mdc-dentist" if is_mdc else "dentist", doctor)
+        identifiers.append({"system": _MDC_DENTIST_SYSTEM if is_mdc else _DENTIST_SYSTEM, "value": doctor})
     elif npi:
         identifier = _npi_practitioner_id(npi)
     else:
@@ -185,6 +192,7 @@ def normalize_guardian_detail(detail, *, facility_practices=None, direct_identit
     if not isinstance(detail, dict) or detail.get("cardType") not in ("P", "F") or "networks" not in detail:
         raise ValueError("guardian_detail_shape_invalid")
     practice = _source_id(detail, "practiceId") if facility_practices is None else None
+    plan_family = _plan_family(detail)
     site = _location(detail, practice)
     is_facility = detail["cardType"] == "F"
     if is_facility:
@@ -198,7 +206,7 @@ def normalize_guardian_detail(detail, *, facility_practices=None, direct_identit
         elif facility_practices is None:
             raise ValueError("guardian_facility_name_missing")
     else:
-        entity_map = _practitioner(detail)
+        entity_map = _practitioner(detail, plan_family=plan_family)
         if direct_identity is not None:
             entity_map = direct_identity(entity_map)
     resources = [site, *_site_resources(entity_map, site, detail)]
@@ -221,7 +229,7 @@ def normalize_guardian_detail(detail, *, facility_practices=None, direct_identit
                 }
             if not is_matching_practice:
                 raise ValueError("guardian_nested_provider_shape_invalid")
-        resources.extend(_site_resources(_practitioner(provider), site, provider))
+        resources.extend(_site_resources(_practitioner(provider, plan_family=plan_family), site, provider))
     return tuple(resources)
 
 
@@ -236,6 +244,38 @@ def _site_resources(entity, site, source):
 
 def _labels(text):
     return sorted({name for item in text.split("~") if (name := item.strip()) and name != "No Information Available"})
+
+
+def _is_same_casefold(left_val, right_val):
+    if isinstance(left_val, str) and isinstance(right_val, str):
+        return left_val.casefold() == right_val.casefold()
+    if isinstance(left_val, list) and isinstance(right_val, list):
+        return [part.casefold() for part in left_val] == [part.casefold() for part in right_val]
+    return False
+
+
+def _merge_practitioner_names(left, right, master):
+    name_map = {**left, **right}
+    for key in left.keys() & right.keys():
+        if left[key] == right[key]:
+            continue
+        if key == "given":
+            shorter, longer = sorted((left[key], right[key]), key=len)
+            if [part.casefold() for part in longer[: len(shorter)]] == [part.casefold() for part in shorter]:
+                name_map[key] = longer
+                continue
+        if _is_same_casefold(left[key], right[key]):
+            name_map[key] = min(left[key], right[key])
+            continue
+        raise GuardianPractitionerConflict("guardian_practitioner_name_conflict", master)
+    return [name_map]
+
+
+def _merge_qualifications(prior, incoming):
+    degrees = sorted(
+        {entry["code"]["text"] for person in (prior, incoming) for entry in person.get("qualification", ())}
+    )
+    return [{"code": {"text": degree}} for degree in degrees]
 
 
 def merge_guardian_resources(prior, incoming):
@@ -255,38 +295,30 @@ def merge_guardian_resources(prior, incoming):
     merged_map = {**prior, **incoming}
     by_system = {}
     for identifier_entry in [*prior["identifier"], *incoming["identifier"]]:
-        if identifier_entry["system"] in by_system and identifier_entry != by_system[identifier_entry["system"]]:
+        system = identifier_entry["system"]
+        if system in by_system and identifier_entry != by_system[system]:
+            dentist_entry = by_system.get(_MDC_DENTIST_SYSTEM) or by_system.get(_DENTIST_SYSTEM)
             if (
-                identifier_entry["system"] == _NPI_SYSTEM
-                and _DENTIST_SYSTEM in by_system
+                system == _NPI_SYSTEM
+                and dentist_entry
                 and is_valid_npi(by_system[_NPI_SYSTEM].get("value"))
                 and is_valid_npi(identifier_entry.get("value"))
                 and by_system[_NPI_SYSTEM]["value"] != identifier_entry["value"]
             ):
-                raise GuardianPractitionerConflict(
-                    "guardian_practitioner_npi_conflict", by_system[_DENTIST_SYSTEM]["value"]
-                )
+                raise GuardianPractitionerConflict("guardian_practitioner_npi_conflict", dentist_entry["value"])
             raise ValueError("guardian_resource_payload_conflict")
-        by_system[identifier_entry["system"]] = identifier_entry
+        by_system[system] = identifier_entry
     merged_map["identifier"] = sorted(
         by_system.values(), key=lambda identifier_entry: identifier_entry["system"] == _NPI_SYSTEM
     )
+    dentist_entry = by_system.get(_MDC_DENTIST_SYSTEM) or by_system.get(_DENTIST_SYSTEM)
     if "name" in prior and "name" in incoming:
-        left, right = prior["name"][0], incoming["name"][0]
-        name_map = {**left, **right}
-        for key in left.keys() & right.keys():
-            if left[key] == right[key]:
-                continue
-            if key == "given":
-                shorter, longer = sorted((left[key], right[key]), key=len)
-                if longer[: len(shorter)] == shorter:
-                    name_map[key] = longer
-                    continue
-            raise GuardianPractitionerConflict(
-                "guardian_practitioner_name_conflict", by_system.get(_DENTIST_SYSTEM, {}).get("value")
-            )
-        merged_map["name"] = [name_map]
-    for key in (prior.keys() & incoming.keys()) - {"identifier", "name"}:
+        merged_map["name"] = _merge_practitioner_names(
+            prior["name"][0], incoming["name"][0], dentist_entry["value"] if dentist_entry else None
+        )
+    if "qualification" in prior and "qualification" in incoming and prior["qualification"] != incoming["qualification"]:
+        merged_map["qualification"] = _merge_qualifications(prior, incoming)
+    for key in (prior.keys() & incoming.keys()) - {"identifier", "name", "qualification"}:
         if prior[key] != incoming[key]:
             raise ValueError("guardian_resource_payload_conflict")
     return merged_map
