@@ -771,6 +771,33 @@ async def _prepare_saved_source_storage(connection, policy, publisher, binding, 
     return binding
 
 
+def _new_source_binding(identity, tables_by_kind, isolated, publisher, payload_format):
+    """Build and validate a fresh loading candidate binding document."""
+    by_name = isinstance(isolated, NamedFHIRSourceStorage)
+    binding_by_field = dict(
+        contract=CONTRACT,
+        identity=identity,
+        phase="loading",
+        ordinal=0,
+        resets={},
+        tables=tables_by_kind,
+        auxiliary=None,
+        relationship_sha256=None,
+    )
+    if isolated is not None:
+        contract = (
+            CMS_ISOLATED_CONTRACT
+            if is_cms_identity(identity)
+            else (NAMED_ISOLATED_CONTRACT if by_name else ISOLATED_CONTRACT)
+        )
+        binding_by_field.update(contract=contract, storage=storage_document(publisher), admission=None)
+    if by_name:
+        if payload_format is not None:
+            binding_by_field.update(contract=NAMED_COMPACT_CONTRACT, payload_format=payload_format)
+        _validate_binding(binding_by_field, identity, phases=("loading",))
+    return binding_by_field
+
+
 async def prepare_generic_source_candidate(database, directory, candidate, *, payload_format=None):
     """Initialize two unindexed private input heaps, or authenticate exact resume."""
     identity = candidate_identity(directory, candidate)
@@ -786,7 +813,8 @@ async def prepare_generic_source_candidate(database, directory, candidate, *, pa
         if payload_format is not None:
             _require(isinstance(isolated, NamedFHIRSourceStorage), "compact_named_source_required")
             compact_storage.require_source_identity(identity, payload_format=payload_format)
-        binding_by_field = await _locked(connection, policy, identity, allow_conversion=True)
+        allowed_phases = ("loading", "prepared") if candidate.reused_from_checkpoint else ("loading",)
+        binding_by_field = await _locked(connection, policy, identity, phases=allowed_phases, allow_conversion=True)
         if binding_by_field is not None:
             return await _prepare_saved_source_storage(connection, policy, publisher, binding_by_field, payload_format)
         old_payload = await connection.fetchval(
@@ -797,38 +825,14 @@ async def prepare_generic_source_candidate(database, directory, candidate, *, pa
         if payload_format is None and getattr(isolated, "payload_format", None) is not None:
             payload_format = isolated.payload_format
             compact_storage.require_source_identity(identity, payload_format=payload_format)
-        by_name = isinstance(isolated, NamedFHIRSourceStorage)
         tables_by_kind = (
             await compact_storage.create_inputs(connection, policy, payload_format=payload_format)
             if payload_format is not None
-            else await _create_source_input_heaps(connection, policy, identity, by_name=by_name)
-        )
-        binding_by_field = dict(
-            contract=CONTRACT,
-            identity=identity,
-            phase="loading",
-            ordinal=0,
-            resets={},
-            tables=tables_by_kind,
-            auxiliary=None,
-            relationship_sha256=None,
-        )
-        if isolated is not None:
-            binding_by_field.update(
-                contract=(
-                    CMS_ISOLATED_CONTRACT
-                    if is_cms_identity(identity)
-                    else NAMED_ISOLATED_CONTRACT
-                    if by_name
-                    else ISOLATED_CONTRACT
-                ),
-                storage=storage_document(publisher),
-                admission=None,
+            else await _create_source_input_heaps(
+                connection, policy, identity, by_name=isinstance(isolated, NamedFHIRSourceStorage)
             )
-        if by_name:
-            if payload_format is not None:
-                binding_by_field.update(contract=NAMED_COMPACT_CONTRACT, payload_format=payload_format)
-            _validate_binding(binding_by_field, identity, phases=("loading",))
+        )
+        binding_by_field = _new_source_binding(identity, tables_by_kind, isolated, publisher, payload_format)
         await _store(connection, policy, identity, None, binding_by_field)
         return binding_by_field
 
@@ -1073,20 +1077,6 @@ def _is_unstarted_named_root(header, binding, identity, expected_counts, manifes
     )
 
 
-def _is_pre_takeover_postal_owner(header, stored_identity, *, is_empty_vsp_failure, has_changed_header_owner):
-    """Recognize an untouched postal acquiring header before validating the stopped retry lineage."""
-    source_ids = stored_identity["metadata"].get("source_ids")
-    return (
-        has_changed_header_owner
-        and not is_empty_vsp_failure
-        and header["status"] == "acquiring"
-        and header["import_run_id"] is not None
-        and len(source_ids or ()) == 1
-        and set(stored_identity["metadata"].get("selected_resources", ()))
-        == set(import_module("process.provider_directory_fhir").UHC_SUPPORTED_RESOURCES)
-    )
-
-
 def _require_transition_candidate_binding(
     header,
     candidate_by_field,
@@ -1098,6 +1088,8 @@ def _require_transition_candidate_binding(
     is_unstarted_named_root,
 ):
     """Enforce candidate identity, scope, and storage invariants before transition."""
+    from process.provider_directory_completion_successor import is_pre_takeover_postal_owner
+
     stored_identity = candidate_by_field["identity"]
     metadata = _json(header["publication_metadata_json"])
     has_identity_metadata = _transition_metadata_matches(
@@ -1107,7 +1099,7 @@ def _require_transition_candidate_binding(
     allow_header_owner = (
         not has_changed_header_owner
         or is_empty_vsp_failure
-        or _is_pre_takeover_postal_owner(
+        or is_pre_takeover_postal_owner(
             header, stored_identity, is_empty_vsp_failure=is_empty_vsp_failure, has_changed_header_owner=True
         )
     )
@@ -1193,6 +1185,20 @@ def _failed_ancestor_run_ids(run_rows, ancestor_run_ids):
     )
 
 
+def _is_pre_takeover_postal_acquisition(directory, run_rows, ancestor_run_ids, failed_ancestor_run_ids, header_owner):
+    from process.provider_directory_completion_successor import is_pre_takeover_postal_acquisition
+
+    return is_pre_takeover_postal_acquisition(
+        directory,
+        run_rows,
+        ancestor_run_ids,
+        failed_ancestor_run_ids,
+        header_owner,
+        has_postal_stop_result=_has_postal_stop_result,
+        is_postal_completion_tail=_is_postal_completion_tail,
+    )
+
+
 async def _verify_transition_run(
     connection,
     catalog_schema,
@@ -1202,7 +1208,7 @@ async def _verify_transition_run(
     has_changed_header_owner,
     is_empty_vsp_failure=False,
     expected_failure_error=None,
-    header_owner_run_id=None,
+    header_owner=(None, "acquiring"),
 ):
     """Require the exact latest stopped run and no active same-root run."""
     root_run_id, failed_run_id = identity_by_field["acquisition_root_run_id"], identity_by_field["failed_run_id"]
@@ -1220,10 +1226,9 @@ async def _verify_transition_run(
     if has_changed_header_owner and is_empty_vsp_failure:
         _verify_rearmed_vsp_child(run_rows, root_run_id)
     elif has_changed_header_owner:
-        _verify_pre_takeover_postal_retry(
-            directory, run_rows, ancestor_run_ids, failed_ancestor_run_ids, header_owner_run_id
+        is_pre_takeover_postal = _is_pre_takeover_postal_acquisition(
+            directory, run_rows, ancestor_run_ids, failed_ancestor_run_ids, header_owner
         )
-        is_pre_takeover_postal = True
     elif is_retained_vsp_failure:
         _require(
             len(run_rows) == len(ancestor_run_ids)
@@ -1240,7 +1245,7 @@ async def _verify_transition_run(
         "lineage_run_ids": sorted(run_ids),
         "ancestor_run_ids": ancestor_run_ids,
         "failed_ancestor_run_ids": failed_ancestor_run_ids,
-        "header_owner_run_id": header_owner_run_id if is_pre_takeover_postal else failed_run_id,
+        "header_owner_run_id": header_owner[0] if is_pre_takeover_postal else failed_run_id,
         "status": run_rows[0]["status"],
         "is_empty_vsp_failure": is_empty_vsp_failure,
         "is_postal_start_failure": is_postal_start_failure,
@@ -1257,30 +1262,6 @@ def _postal_transition_flags(directory, run_rows, ancestor_run_ids, *, is_pre_ta
         return False, True
     is_completion_retry = _is_postal_completion_tail(directory, run_rows, ancestor_run_ids)
     return is_completion_retry, is_completion_retry or _is_stopped_postal_scan(directory, run_rows, ancestor_run_ids)
-
-
-def _verify_pre_takeover_postal_retry(directory, runs, ancestor_ids, failed_ancestor_ids, header_owner_run_id):
-    """Allow transition when a postal retry failed before mutating the header or checkpoints."""
-    leaf = runs[0]
-    endpoint = directory.UHC_PROVIDER_DIRECTORY_BASE
-    parent = next((run for run in runs if run["run_id"] == header_owner_run_id), None)
-    _require(
-        header_owner_run_id is not None
-        and header_owner_run_id == leaf.get("retry_of_run_id")
-        and header_owner_run_id in failed_ancestor_ids
-        and parent is not None
-        and _has_postal_stop_result(directory, parent)
-        and leaf.get("postal_error_code") in ("import_failed", "import_interrupted")
-        and len(runs) == len(ancestor_ids)
-        and all(
-            run["status"] == "failed"
-            and run["finished_at"] is not None
-            and run.get("postal_endpoint_scope") == endpoint
-            and run.get("postal_reset_disabled") is True
-            for run in runs
-        ),
-        "transition_run_changed",
-    )
 
 
 def _transition_pending_resources(run):
@@ -2267,7 +2248,7 @@ async def _verify_stopped_candidate(
     """Check the failed acquisition lineage and candidate contents before changing storage."""
     (
         candidate_by_field,
-        _,
+        header_status,
         is_empty_vsp_failure,
         has_changed_header_owner,
         failure_error,
@@ -2283,7 +2264,7 @@ async def _verify_stopped_candidate(
         has_changed_header_owner=has_changed_header_owner,
         is_empty_vsp_failure=is_empty_vsp_failure,
         expected_failure_error=failure_error,
-        header_owner_run_id=header_owner_run_id,
+        header_owner=(header_owner_run_id, header_status),
     )
     if verified_preflight is not None:
         _validate_transition_preflight(

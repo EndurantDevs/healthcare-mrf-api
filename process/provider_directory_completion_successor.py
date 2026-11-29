@@ -132,3 +132,102 @@ async def require_rest(connection, candidate_by_field, identity, checkpoints, ex
         checkpoints, identity, expected_counts, run_evidence["status"], owner_run_id=owner
     )
     return [], []
+
+
+def is_pre_takeover_postal_owner(header, stored_identity, *, is_empty_vsp_failure, has_changed_header_owner):
+    """Recognize an untouched postal header before validating the stopped retry lineage."""
+    source_ids = stored_identity["metadata"].get("source_ids")
+    return (
+        has_changed_header_owner
+        and not is_empty_vsp_failure
+        and header["status"] in {"acquiring", "failed"}
+        and header["import_run_id"] is not None
+        and len(source_ids or ()) == 1
+        and set(stored_identity["metadata"].get("selected_resources", ()))
+        == set(import_module("process.provider_directory_fhir").UHC_SUPPORTED_RESOURCES)
+    )
+
+
+def _verify_pre_takeover_postal_completion(
+    directory, runs, ancestor_ids, header_owner_run_id, header_status, *, is_postal_completion_tail
+):
+    """Allow transition when postal completion retries failed before mutating the parent header."""
+    _require(
+        header_status in {"acquiring", "failed"}
+        and header_owner_run_id is not None
+        and header_owner_run_id in ancestor_ids
+        and is_postal_completion_tail(directory, runs, ancestor_ids),
+        "transition_run_changed",
+    )
+    run_by_id = {run_record["run_id"]: run_record for run_record in runs}
+    cursor_id = runs[0]["run_id"]
+    has_reached_owner = False
+    while cursor_id is not None and run_by_id[cursor_id].get("has_import_completion") is True:
+        current_run = run_by_id[cursor_id]
+        if cursor_id == header_owner_run_id:
+            has_reached_owner = True
+            break
+        _require(
+            current_run["status"] == "failed"
+            and current_run["finished_at"] is not None
+            and current_run.get("postal_error_code") in ("import_failed", "import_interrupted"),
+            "transition_run_changed",
+        )
+        cursor_id = current_run.get("retry_of_run_id")
+    if cursor_id == header_owner_run_id:
+        has_reached_owner = True
+    parent_run = run_by_id.get(header_owner_run_id)
+    allowed_owner_statuses = {"failed"} if header_status == "failed" else {"failed", "canceled", "cancelled"}
+    _require(
+        has_reached_owner
+        and parent_run is not None
+        and parent_run["finished_at"] is not None
+        and parent_run["status"] in allowed_owner_statuses,
+        "transition_run_changed",
+    )
+
+
+def is_pre_takeover_postal_acquisition(
+    directory,
+    runs,
+    ancestor_ids,
+    failed_ancestor_ids,
+    header_owner,
+    *,
+    has_postal_stop_result,
+    is_postal_completion_tail,
+):
+    """Validate pre-takeover postal acquisition or completion retries; return True for acquisition."""
+    header_owner_run_id, header_status = header_owner
+    leaf = runs[0]
+    if leaf.get("has_import_completion") is True:
+        _verify_pre_takeover_postal_completion(
+            directory,
+            runs,
+            ancestor_ids,
+            header_owner_run_id,
+            header_status,
+            is_postal_completion_tail=is_postal_completion_tail,
+        )
+        return False
+    endpoint = directory.UHC_PROVIDER_DIRECTORY_BASE
+    parent = next((run for run in runs if run["run_id"] == header_owner_run_id), None)
+    _require(
+        header_status == "acquiring"
+        and header_owner_run_id is not None
+        and header_owner_run_id == leaf.get("retry_of_run_id")
+        and header_owner_run_id in failed_ancestor_ids
+        and parent is not None
+        and has_postal_stop_result(directory, parent)
+        and leaf.get("postal_error_code") in ("import_failed", "import_interrupted")
+        and len(runs) == len(ancestor_ids)
+        and all(
+            run["status"] == "failed"
+            and run["finished_at"] is not None
+            and run.get("postal_endpoint_scope") == endpoint
+            and run.get("postal_reset_disabled") is True
+            for run in runs
+        ),
+        "transition_run_changed",
+    )
+    return True

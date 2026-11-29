@@ -773,12 +773,14 @@ async def migrate_source_candidate(database, directory, candidate, *, check_canc
             storage._require_shared_payload_format(publisher, payload_format)
             connection, policy = publisher.connection, publisher.policy
             storage._require_candidate_storage(publisher, directory, identity)
-            binding = await storage._locked(connection, policy, identity, allow_conversion=True)
+            allowed_phases = ("loading", "prepared") if candidate.reused_from_checkpoint else ("loading",)
+            binding = await storage._locked(connection, policy, identity, phases=allowed_phases, allow_conversion=True)
             storage._require(binding is not None, "preparation_required")
             layout.require_source_identity(identity, payload_format=payload_format)
             if binding["contract"] == storage.NAMED_COMPACT_CONTRACT:
                 storage._require(binding["payload_format"] == payload_format, "payload_format_changed")
                 return binding
+            storage._require(binding["phase"] == "loading", "binding_changed")
             binding, pending_cache = await _advance_conversion_step(
                 connection, policy, directory, binding, payload_format, cache
             )
