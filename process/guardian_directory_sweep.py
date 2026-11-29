@@ -24,6 +24,7 @@ from process.vsp_directory_geometry import GeoTile, distance_miles
 from process.vsp_directory_http import strict_json
 
 RADII = (2, 5, 10, 20, 50, 100, 150, 200)
+_UNIT_RADIUS = 1
 _CARD_LIMIT = 150
 _MAX_CONCURRENCY = 64
 _DETAIL_BATCH_SIZE = 500
@@ -231,6 +232,8 @@ def _search_result(result):
     if result["redirect"]:
         return _delegated_destination(result)
     count, cards = result.get("totalResults"), result.get("providers")
+    if count == 0 and "providers" in result and cards is None:
+        cards = []
     if (
         result.get("redirectURL")
         or type(count) is not int
@@ -585,12 +588,13 @@ def _neighbor_centers(center):
             yield _offset(center, distance * math.sin(bearing), distance * math.cos(bearing))
 
 
-def _is_gap_closed(capture, window_parts, count, keys, reason):
+def _is_gap_closed(capture, window_parts, count, keys, reason, *, radius=RADII[0], is_gap_persisted=True):
     scope, bounds = window_parts
     tile = GeoTile(*bounds)
     if reason == "search_cardinality_mismatch":
         if capture.covers_tile(scope, tile.center, _extent(tile)):
-            capture.clear_gap(window_parts)
+            if is_gap_persisted:
+                capture.clear_gap(window_parts)
             return True
         return False
     observed = keys.total()
@@ -603,13 +607,15 @@ def _is_gap_closed(capture, window_parts, count, keys, reason):
         or not capture.has_locations_for_all_keys(scope, keys)
     ):
         if observed == count or distinct_count == count:
-            capture.clear_gap(window_parts)
+            if is_gap_persisted:
+                capture.clear_gap(window_parts)
             return True
         return False
-    if capture.is_count_reconciled(scope, tile.center, RADII[0], keys, count):
-        capture.add_circle(scope, tile.center, (RADII[0] - 0.1) / 1.01)
+    if capture.is_count_reconciled(scope, tile.center, radius, keys, count):
+        capture.add_circle(scope, tile.center, (radius - 0.1) / 1.01)
     if capture.covers_tile(scope, tile.center, _extent(tile)):
-        capture.clear_gap(window_parts)
+        if is_gap_persisted:
+            capture.clear_gap(window_parts)
         return True
     return False
 
@@ -659,6 +665,8 @@ class DenseWindow:
     keys: Counter
     parent_span: float
     reason: str = "unresolved_result_cap"
+    radius: int = RADII[0]
+    is_gap_persisted: bool = True
 
     @property
     def center(self):
@@ -667,7 +675,7 @@ class DenseWindow:
 
     async def probe_detail(self, capture, request, center, filters, *, qualifier=None):
         """Execute one filtered or offset probe and report span, usability, and cap state."""
-        query = search_payload(self.region, center, RADII[0], self.selector, filters)
+        query = search_payload(self.region, center, self.radius, self.selector, filters)
         if qualifier:
             field, name = qualifier
             query["searchParams"][field] = name
@@ -691,19 +699,20 @@ class DenseWindow:
             scope,
             cards,
             center,
-            RADII[0],
+            self.radius,
             admit_positions=is_usable,
             allow_presentation_dupes=is_complete and len(cards) > reported,
         )
         if not is_usable:
-            return RADII[0], False, is_capped, reported
+            return self.radius, False, is_capped, reported
         if center == self.center and (filters or qualifier):
             # Overlapping filters prove at most the largest simultaneous multiplicity for each detail key.
             self.keys |= extra
-            capture.record_gap(self.cells, self.reason, self.total, self.keys, self.parent_span)
+            if self.is_gap_persisted:
+                capture.record_gap(self.cells, self.reason, self.total, self.keys, self.parent_span)
         elif not (filters or qualifier) and is_located and is_complete:
-            capture.add_circle(scope, center, (RADII[0] - 0.1) / 1.01)
-        span = RADII[0] if is_complete else _observed_span(cards, RADII[0])
+            capture.add_circle(scope, center, (self.radius - 0.1) / 1.01)
+        span = self.radius if is_complete else _observed_span(cards, self.radius)
         return span, True, is_capped, reported
 
     async def probe(self, capture, request, center, filters, *, qualifier=None):
@@ -715,12 +724,20 @@ class DenseWindow:
 
     def is_closed(self, capture):
         """Require a trusted covering circle or reconcile the parent's own reported occurrences."""
-        return _is_gap_closed(capture, self.cells, self.total, self.keys, self.reason)
+        return _is_gap_closed(
+            capture,
+            self.cells,
+            self.total,
+            self.keys,
+            self.reason,
+            radius=self.radius,
+            is_gap_persisted=self.is_gap_persisted,
+        )
 
     async def has_covering_neighbor(self, capture, request):
         """Try only centers whose trusted minimum-radius circle can contain the original tile."""
         extent = _extent(self.region.tile)
-        trusted_radius = (RADII[0] - 0.1) / 1.01
+        trusted_radius = (self.radius - 0.1) / 1.01
         step = (trusted_radius - extent) / 2
         if step <= 0:
             return False
@@ -734,20 +751,32 @@ class DenseWindow:
         return False
 
 
-async def _partition_prefix(dense_window, capture, request, field, prefixes, parent_total, depth=1):
+def _unit_subtiles(tile, *, max_splits=2):
+    """Partition a capped minimum-radius tile into sub-tiles small enough for 1-mile coverage."""
+    subtiles = [tile]
+    for _ in range(max_splits):
+        if all(_extent(item) * 1.01 + 0.1 <= _UNIT_RADIUS for item in subtiles):
+            break
+        subtiles = [child for item in subtiles for child in item.split()]
+    return subtiles
+
+
+async def _partition_prefix(dense_window, capture, request, field, prefixes, parent_total, depth=1, *, max_depth=2):
     """Partition a dense center by name prefix, recursing only when the server honors the filter."""
     is_all_uncapped = True
+    reported_total = 0
     for prefix in prefixes:
         _span, is_usable, is_capped, reported = await dense_window.probe_detail(
             capture, request, dense_window.center, {}, qualifier=(field, prefix)
         )
         if dense_window.is_closed(capture):
-            return True, True
+            return True, True, reported_total + reported
         if not is_usable:
-            return False, False
+            return False, False, reported_total
+        reported_total += reported
         if is_capped:
-            if depth < 2 and reported < parent_total:
-                is_sub_closed, is_sub_uncapped = await _partition_prefix(
+            if depth < max_depth and reported < parent_total:
+                is_sub_closed, is_sub_uncapped, sub_reported_total = await _partition_prefix(
                     dense_window,
                     capture,
                     request,
@@ -755,13 +784,14 @@ async def _partition_prefix(dense_window, capture, request, field, prefixes, par
                     tuple(prefix + ch for ch in _ALPHA_PREFIXES),
                     reported,
                     depth + 1,
+                    max_depth=max_depth,
                 )
                 if is_sub_closed:
-                    return True, True
-                is_all_uncapped = is_all_uncapped and is_sub_uncapped
+                    return True, True, reported_total
+                is_all_uncapped = is_all_uncapped and is_sub_uncapped and sub_reported_total == reported
             else:
                 is_all_uncapped = False
-    return False, is_all_uncapped
+    return False, is_all_uncapped, reported_total
 
 
 async def _probe_specialties(dense_window, capture, request, plan_type, specialties_by_plan):
@@ -770,14 +800,104 @@ async def _probe_specialties(dense_window, capture, request, plan_type, specialt
     if specialty_key not in specialties_by_plan:
         specialties_by_plan[specialty_key] = _specialty_names(await request("specialty", {"planType": specialty_key}))
     is_all_uncapped = True
+    reported_total = 0
     for name in specialties_by_plan[specialty_key]:
-        _span, is_usable, is_capped, _reported = await dense_window.probe_detail(
+        _span, is_usable, is_capped, reported = await dense_window.probe_detail(
             capture, request, dense_window.center, {"specialties": [name]}
         )
         is_all_uncapped = is_all_uncapped and is_usable and not is_capped
+        if is_usable:
+            reported_total += reported
         if dense_window.is_closed(capture):
-            return True, True
-    return False, is_all_uncapped
+            return True, True, reported_total
+    return False, is_all_uncapped, reported_total
+
+
+async def _can_reconcile_partitions(capture, dense_window, request, specialties_by_plan):
+    """Reconcile a capped dense window only when uncapped partitions account for its reported total."""
+    plan_type = dense_window.selector[0]
+    is_closed, is_specialties_uncapped, specialty_total = await _probe_specialties(
+        dense_window, capture, request, plan_type, specialties_by_plan
+    )
+    if is_closed:
+        return True
+    if (
+        is_specialties_uncapped
+        and specialty_total >= dense_window.total
+        and len(dense_window.keys) >= dense_window.total
+    ):
+        return True
+    is_closed, is_dentists_uncapped, dentist_total = await _partition_prefix(
+        dense_window, capture, request, "dentistName", _ALPHA_PREFIXES, dense_window.total, max_depth=3
+    )
+    if is_closed:
+        return True
+    if is_dentists_uncapped and dentist_total >= dense_window.total and len(dense_window.keys) >= dense_window.total:
+        return True
+    is_closed, is_offices_uncapped, office_total = await _partition_prefix(
+        dense_window, capture, request, "officeName", _ALNUM_PREFIXES, dense_window.total, max_depth=1
+    )
+    if is_closed:
+        return True
+    has_full_count = len(dense_window.keys) >= dense_window.total
+    has_accounted_total = (
+        is_dentists_uncapped and is_offices_uncapped and dentist_total + office_total >= dense_window.total
+    ) or (is_dentists_uncapped and is_specialties_uncapped and dentist_total + specialty_total >= dense_window.total)
+    return has_full_count and has_accounted_total
+
+
+async def _can_cover_unit_tile(capture, parent_window, sub_tile, request, specialties_by_plan):
+    """Cover one 1-mile sub-tile directly or via filtered partitions at radius 1."""
+    scope = parent_window.cells[0]
+    if capture.covers_tile(scope, sub_tile.center, _extent(sub_tile)):
+        return True
+    region = SearchRegion(parent_window.region.state, parent_window.region.zip_code, sub_tile)
+    query = search_payload(region, sub_tile.center, _UNIT_RADIUS, parent_window.selector, {})
+    page = _search_result(await request("search", query))
+    if isinstance(page, str):
+        capture.record_delegation(query, parent_window.cells, page)
+        return True
+    reported, cards = page
+    distinct_count = len({canonical_json(_detail_key(card)) for card in cards})
+    is_complete = is_complete_search_page(reported, cards, distinct_count, _CARD_LIMIT)
+    is_capped = not is_complete and is_capped_search_page(reported, cards, distinct_count, _CARD_LIMIT)
+    keys, is_located = _observe(
+        capture,
+        scope,
+        cards,
+        sub_tile.center,
+        _UNIT_RADIUS,
+        admit_positions=is_complete or is_capped,
+        allow_presentation_dupes=is_complete and len(cards) > reported,
+    )
+    if is_complete:
+        if is_located:
+            capture.add_circle(scope, sub_tile.center, (_UNIT_RADIUS - 0.1) / 1.01)
+        return True
+    if not is_capped:
+        return False
+    sub_reason = "unresolved_result_cap" if is_located else "direct_only_result_cap"
+    sub_window = DenseWindow(
+        [scope, sub_tile.bounds],
+        region,
+        parent_window.selector,
+        reported,
+        keys,
+        _observed_span(cards, _UNIT_RADIUS),
+        sub_reason,
+        radius=_UNIT_RADIUS,
+        is_gap_persisted=False,
+    )
+    return await _can_reconcile_partitions(capture, sub_window, request, specialties_by_plan)
+
+
+async def _can_cover_with_unit_tiles(capture, dense_window, request, specialties_by_plan):
+    """Try covering a capped 2-mile gap tile with 1-mile sub-tiles before wider 2-mile scans."""
+    for sub_tile in _unit_subtiles(dense_window.region.tile):
+        if not await _can_cover_unit_tile(capture, dense_window, sub_tile, request, specialties_by_plan):
+            return False
+    capture.clear_gap(dense_window.cells)
+    return True
 
 
 async def _can_reconcile_gap(capture, window_parts, count, keys, request, parent_span, reason, specialties_by_plan):
@@ -794,34 +914,14 @@ async def _can_reconcile_gap(capture, window_parts, count, keys, request, parent
     )
     if reason == "search_cardinality_mismatch":
         return await dense_window.has_covering_neighbor(capture, request)
+    if await _can_cover_with_unit_tiles(capture, dense_window, request, specialties_by_plan):
+        return True
     span_by_center = {dense_window.center: parent_span}
     for point in islice(_neighbor_centers(dense_window.center), 0, 8, 2):
         span_by_center[point] = await dense_window.probe(capture, request, point, {})
         if dense_window.is_closed(capture):
             return True
-    is_closed, is_specialties_uncapped = await _probe_specialties(
-        dense_window, capture, request, plan_type, specialties_by_plan
-    )
-    if is_closed:
-        return True
-    is_closed, is_dentists_uncapped = await _partition_prefix(
-        dense_window, capture, request, "dentistName", _ALPHA_PREFIXES, count
-    )
-    if is_closed:
-        return True
-    if is_dentists_uncapped and len(dense_window.keys) >= count:
-        capture.clear_gap(window_parts)
-        return True
-    is_closed, is_offices_uncapped = await _partition_prefix(
-        dense_window, capture, request, "officeName", _ALNUM_PREFIXES, count
-    )
-    if is_closed:
-        return True
-    if (
-        (is_dentists_uncapped and is_offices_uncapped)
-        or (is_dentists_uncapped and is_specialties_uncapped)
-        or len(dense_window.keys) >= count
-    ):
+    if await _can_reconcile_partitions(capture, dense_window, request, specialties_by_plan):
         capture.clear_gap(window_parts)
         return True
     return await _can_close_via_fallback_probes(capture, dense_window, request, span_by_center, scope, count)

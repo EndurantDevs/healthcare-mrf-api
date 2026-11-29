@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Verify plan-family isolation, ELITE deduplication, prefix closure, and retained upgrades."""
 
+import asyncio
 import sqlite3
 from collections import Counter
 from contextlib import asynccontextmanager, closing
@@ -17,6 +18,7 @@ from process.guardian_directory_reconcile import reconcile_retained_edition
 from process.guardian_directory_store import GuardianCapture
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_geometry import GeoTile
+from tests.test_guardian_directory_capture import _card
 from tests.test_guardian_directory_normalization import detail, family
 
 
@@ -279,3 +281,190 @@ async def test_serial_concurrency_retries_transient_statuses_on_another_route(tm
         assert used_proxies == ["https://proxy-1.test", "https://proxy-2.test"]
         assert capture.attempt_count() == 2
         pause.assert_not_awaited()
+
+
+def test_empty_search_allows_null_providers_only_when_zero_results():
+    """Empty non-redirect search pages may serialize providers as null only when the key is present and count is 0."""
+    assert sweep._search_result({"redirect": False, "providers": None, "totalResults": 0}) == (0, [])
+    with pytest.raises(ValueError, match="guardian_search_count_mismatch"):
+        sweep._search_result({"redirect": False, "providers": None, "totalResults": 1})
+    with pytest.raises(ValueError, match="guardian_search_count_mismatch"):
+        sweep._search_result({"redirect": False, "totalResults": 0})
+
+
+async def test_unit_mile_subtiles_close_dense_two_mile_gap(monkeypatch):
+    """A capped two-mile tile closes directly when its one-mile sub-tiles return complete pages."""
+    monkeypatch.setattr(sweep, "_CARD_LIMIT", 2)
+    tile = GeoTile(39.985, 40.015, -80.015, -79.985)
+    selector = ("PPO", "")
+    scope = canonical_json(["PA", "00001", *selector])
+    subtiles = sweep._unit_subtiles(tile)
+    assert len(subtiles) == 4
+    cards_by_center = {
+        sub.center: _card(f"sub-{index}", latitude=sub.center[0], longitude=sub.center[1])
+        for index, sub in enumerate(subtiles)
+    }
+    observed_radius_values = []
+
+    async def request(kind, payload):
+        assert kind == "search"
+        params = payload["searchParams"]
+        observed_radius_values.append(params["miles"])
+        assert params["miles"] == "1"
+        card = cards_by_center[(params["latitude"], params["longitude"])]
+        return {"redirect": False, "providers": [card], "totalResults": 1}
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "example", 100, fresh=True)
+        window_parts = [scope, tile.bounds]
+        capture.record_gap(window_parts, "unresolved_result_cap", 4, Counter(["a", "b"]), 1.5)
+        is_closed = await sweep._can_reconcile_gap(
+            capture,
+            window_parts,
+            4,
+            Counter(["a", "b"]),
+            request,
+            1.5,
+            "unresolved_result_cap",
+            {},
+        )
+        assert is_closed and not capture.has_gaps()
+        assert observed_radius_values == ["1", "1", "1", "1"]
+
+
+async def test_single_denied_proxy_does_not_trigger_global_hold(tmp_path, monkeypatch):
+    """Five simultaneous 403 denials on one proxy rotate cleanly onto a healthy proxy without a global hold."""
+    monkeypatch.setattr(guardian.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(guardian, "_json_body", AsyncMock(return_value=b'{"ok":true}'))
+    plan = SimpleNamespace(root=tmp_path, max_concurrency=6, requests_per_second=500)
+    binding = Mock()
+    binding.cooldown_snapshot.return_value = {"cooldowns": []}
+    bad_route = SimpleNamespace(proxy_id="route-bad", request_options={"proxy": "https://bad.test"})
+    good_route = SimpleNamespace(proxy_id="route-good", request_options={"proxy": "https://good.test"})
+
+    def pick_route(_binding, _url, _cursor=None, exclude_ids=frozenset(), **_kwargs):
+        return good_route if "route-bad" in exclude_ids else bad_route
+
+    monkeypatch.setattr(guardian, "_selection", Mock(side_effect=pick_route))
+    pause = AsyncMock()
+    denied_counts = [0]
+    all_denied_started = asyncio.Event()
+
+    @asynccontextmanager
+    async def reply(_method, _url, **options):
+        if options["proxy"] == "https://bad.test":
+            denied_counts[0] += 1
+            if denied_counts[0] >= guardian._MAX_CONSECUTIVE_AUTH_DENIALS:
+                all_denied_started.set()
+            await all_denied_started.wait()
+            yield SimpleNamespace(status=403, headers={})
+            return
+        await all_denied_started.wait()
+        yield SimpleNamespace(status=200, headers={})
+
+    @asynccontextmanager
+    async def create_http(**options):
+        await options["connector"].close()
+        yield SimpleNamespace(request=reply)
+
+    monkeypatch.setattr(guardian.aiohttp, "ClientSession", create_http)
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "example", 40, fresh=True)
+        async with guardian._requester(plan, capture, binding, AsyncMock(), pause, AsyncMock()) as request:
+            outcomes = await asyncio.gather(*(request("search", {"q": f"req-{idx}"}) for idx in range(6)))
+            assert outcomes == [{"ok": True}] * 6
+        assert denied_counts[0] >= guardian._MAX_CONSECUTIVE_AUTH_DENIALS
+        pause.assert_not_awaited()
+
+
+async def test_recursive_prefix_partition_requires_child_total_accounting(monkeypatch):
+    """A capped prefix stays unresolved when its alphabetic child totals do not account for its total."""
+    monkeypatch.setattr(sweep, "_CARD_LIMIT", 2)
+    tile = GeoTile(39.999, 40.001, -80.001, -79.999)
+    region = sweep.SearchRegion("PA", "00001", tile)
+    selector = ("PPO", "")
+    scope = canonical_json(["PA", "00001", *selector])
+    cards_by_prefix = {
+        "a": [
+            {**_card("a-1", latitude=40.0, longitude=-80.0), "ddsLastName": "ALFA"},
+            {**_card("a-2", latitude=40.0, longitude=-80.0), "ddsLastName": "A SMITH"},
+        ],
+        "al": [
+            {**_card("a-1", latitude=40.0, longitude=-80.0), "ddsLastName": "ALFA"},
+        ],
+    }
+
+    async def request(kind, payload):
+        assert kind == "search"
+        prefix = payload["searchParams"]["dentistName"]
+        if prefix == "a":
+            return {"redirect": False, "providers": cards_by_prefix["a"], "totalResults": 3}
+        matched = cards_by_prefix.get(prefix, [])
+        return {"redirect": False, "providers": matched, "totalResults": len(matched)}
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "example", 200, fresh=True)
+        window_parts = [scope, tile.bounds]
+        dense_window = sweep.DenseWindow(window_parts, region, selector, 4, Counter(), 1.0)
+        is_closed, is_uncapped, _reported_total = await sweep._partition_prefix(
+            dense_window, capture, request, "dentistName", ("a",), 4, max_depth=2
+        )
+        assert not is_closed and not is_uncapped
+
+
+async def test_root_partitions_stay_open_when_unmatched_provider_leaves_total_short(monkeypatch):
+    """Uncapped root prefix and specialty probes do not close a window when reported totals remain short."""
+    monkeypatch.setattr(sweep, "_CARD_LIMIT", 4)
+    tile = GeoTile(39.999, 40.001, -80.001, -79.999)
+    region = sweep.SearchRegion("PA", "00001", tile)
+    selector = ("PPO", "")
+    scope = canonical_json(["PA", "00001", *selector])
+    known_card_map = {
+        **_card("known-1", latitude=40.0, longitude=-80.0),
+        "ddsLastName": "ALFA",
+        "ddsPracticeName": "ALFA CLINIC",
+    }
+
+    async def request(kind, payload):
+        if kind == "specialty":
+            return [{"specialtyId": "1", "specialtyName": "General Dentist"}]
+        params = payload["searchParams"]
+        if payload["filters"].get("specialties") == ["General Dentist"]:
+            return {"redirect": False, "providers": [known_card_map], "totalResults": 1}
+        if params.get("dentistName") == "a" or params.get("officeName") == "a":
+            return {"redirect": False, "providers": [known_card_map], "totalResults": 1}
+        return {"redirect": False, "providers": [], "totalResults": 0}
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "example", 200, fresh=True)
+        window_parts = [scope, tile.bounds]
+        dense_window = sweep.DenseWindow(window_parts, region, selector, 3, Counter(), 1.0)
+        assert not await sweep._can_reconcile_partitions(capture, dense_window, request, {})
+
+
+def test_office_organization_and_middle_initial_merge_cleanly():
+    """Office organizations merge aliases and practitioners expand matching single-letter middle initials."""
+    first_office_map = {
+        "resourceType": "Organization",
+        "id": "guardian-office-synthetic",
+        "name": "Example Dental",
+        "identifier": [{"system": "urn:guardian:directory:practice-id", "value": "555"}],
+    }
+    second_office_map = {
+        **first_office_map,
+        "name": "Example Dental Group",
+    }
+    merged_office = merge_guardian_resources(first_office_map, second_office_map)
+    assert merged_office["name"] == "Example Dental"
+    assert merged_office["alias"] == ["Example Dental Group"]
+
+    short_name = normalize_guardian_detail(
+        detail(denMastId="doctor-7", planType="PPO", ddsFirstName="PAT", ddsMiddleName="A")
+    )
+    long_name = normalize_guardian_detail(
+        detail(denMastId="doctor-7", planType="PPO", ddsFirstName="PAT", ddsMiddleName="ALEX")
+    )
+    short_person = next(item for item in short_name if item["resourceType"] == "Practitioner")
+    long_person = next(item for item in long_name if item["resourceType"] == "Practitioner")
+    merged_person = merge_guardian_resources(short_person, long_person)
+    assert merged_person["name"][0]["given"] == ["PAT", "ALEX"]

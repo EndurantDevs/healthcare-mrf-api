@@ -254,16 +254,25 @@ def _is_same_casefold(left_val, right_val):
     return False
 
 
+def _merged_given_names(left_names, right_names):
+    shorter, longer = sorted((left_names, right_names), key=len)
+    if [part.casefold() for part in longer[: len(shorter)]] == [part.casefold() for part in shorter]:
+        return longer
+    if len(left_names) == len(right_names) == 2 and left_names[0].casefold() == right_names[0].casefold():
+        shorter_middle, longer_middle = sorted((left_names[1], right_names[1]), key=len)
+        if len(shorter_middle) == 1 and longer_middle.casefold().startswith(shorter_middle.casefold()):
+            return [left_names[0], longer_middle]
+    return None
+
+
 def _merge_practitioner_names(left, right, master):
     name_map = {**left, **right}
     for key in left.keys() & right.keys():
         if left[key] == right[key]:
             continue
-        if key == "given":
-            shorter, longer = sorted((left[key], right[key]), key=len)
-            if [part.casefold() for part in longer[: len(shorter)]] == [part.casefold() for part in shorter]:
-                name_map[key] = longer
-                continue
+        if key == "given" and (merged_given := _merged_given_names(left[key], right[key])):
+            name_map[key] = merged_given
+            continue
         if _is_same_casefold(left[key], right[key]):
             name_map[key] = min(left[key], right[key])
             continue
@@ -286,7 +295,7 @@ def merge_guardian_resources(prior, incoming):
         raise ValueError("guardian_resource_payload_conflict")
     if prior["id"].startswith(("guardian-facility-site-", "guardian-facility-office-")):
         return _merge_facility(prior, incoming)
-    if prior["resourceType"] == "Location":
+    if prior["resourceType"] == "Location" or prior["id"].startswith("guardian-office-"):
         return _merge_site(prior, incoming)
     if prior["resourceType"] in {"OrganizationAffiliation", "PractitionerRole"}:
         return _merge_specialties(prior, incoming)

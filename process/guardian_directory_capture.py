@@ -41,7 +41,7 @@ _ENDPOINTS = {
     "specialty": ENDPOINT_SCOPE + "/speciality",
 }
 _MANIFEST = Path("/var/run/provider-directory/guardian-dental/plan.json")
-_MAX_TRANSIENT_ATTEMPTS = 6
+_MAX_TRANSIENT_ATTEMPTS = 10
 _MAX_CONSECUTIVE_AUTH_DENIALS = 5
 _PROGRESS_INTERVAL = 250
 
@@ -170,7 +170,7 @@ class GuardianRequests:
         self.route_ids = set()
         self.active = self.peak = self.joined = 0
         self.transient_retries = 0
-        self.consecutive_auth_denials = 0
+        self.denied_route_ids = set()
         self.failure = None
 
     def stats(self):
@@ -215,7 +215,7 @@ class GuardianRequests:
             return _selection(self.binding, url, cursor, frozenset(), error="guardian_authenticated_proxy_required")
 
     def _adjust_rate_on_success(self):
-        self.consecutive_auth_denials = 0
+        self.denied_route_ids.clear()
         if self.admission.interval > self.base_interval:
             self.admission.interval = max(self.base_interval, self.admission.interval * 0.95)
 
@@ -270,8 +270,8 @@ class GuardianRequests:
         if isinstance(error, _ProxyAccessDenied):
             self.capture.release_transient(kind, key)
             tried_ids.add(route.proxy_id)
-            self.consecutive_auth_denials += 1
-            if self.consecutive_auth_denials >= _MAX_CONSECUTIVE_AUTH_DENIALS or attempt + 1 >= max_attempts:
+            self.denied_route_ids.add(route.proxy_id)
+            if len(self.denied_route_ids) >= _MAX_CONSECUTIVE_AUTH_DENIALS or attempt + 1 >= max_attempts:
                 self.admission.record_hold(None, False)
                 raise SourceProxyUnavailable(None) from None
             self.transient_retries += 1
@@ -287,7 +287,7 @@ class GuardianRequests:
         self.transient_retries += 1
         if isinstance(error, _RetryableProxyFailure) and error.is_rate_limit:
             self._adjust_rate_on_limit()
-        await asyncio.sleep(min(15.0, 0.5 * (2**attempt)))
+        await asyncio.sleep(min(8.0, 0.5 * (2**attempt)))
         return True
 
     async def _send(self, kind, key, fields, url, route):
