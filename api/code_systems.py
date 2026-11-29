@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 INTERNAL_PROCEDURE_CODE_SYSTEM = "HP_PROCEDURE_CODE"
@@ -12,6 +13,9 @@ EXTERNAL_PROCEDURE_CODE_SYSTEMS = {*EQUIVALENT_PROCEDURE_CODE_SYSTEMS, "MS_DRG"}
 PROCEDURE_CODE_SYSTEMS = {*EXTERNAL_PROCEDURE_CODE_SYSTEMS, INTERNAL_PROCEDURE_CODE_SYSTEM}
 RX_CODE_SYSTEMS = {"NDC", "RXNORM", "RXCUI", INTERNAL_RX_CODE_SYSTEM}
 RESTRICTED_TERMINOLOGY_CODE_SYSTEMS = {"SNOMEDCT_US"}
+_CPT_CODE_PATTERN = re.compile(r"^\d{5}$")
+_CDT_CODE_PATTERN = re.compile(r"^D\d{4}$")
+_SIGNED_INT_PATTERN = re.compile(r"^-?\d+$")
 
 CODE_SYSTEM_ALIASES = {
     "CLM_REV_CNTR_CD": "RC",
@@ -41,6 +45,30 @@ def normalize_code_system(raw_system: Any, default: str | None = None) -> str:
 
     system = str(raw_system if raw_system not in (None, "") else (default or "")).strip().upper()
     return CODE_SYSTEM_ALIASES.get(system, system)
+
+
+def reported_procedure_code_system(code: Any) -> str | None:
+    """Return the reported procedure system a code is shaped like: CPT, CDT or HCPCS."""
+
+    code_text = normalize_code(code)
+    if not code_text:
+        return None
+    if _CPT_CODE_PATTERN.fullmatch(code_text):
+        return "CPT"
+    if _CDT_CODE_PATTERN.fullmatch(code_text):
+        return "CDT"
+    return "HCPCS"
+
+
+def default_request_code_system(code: Any, default_system: str) -> str:
+    """Read a bare CPT/HCPCS/CDT-shaped code as that system; signed integers stay internal codes."""
+
+    code_text = normalize_code(code)
+    if default_system != INTERNAL_PROCEDURE_CODE_SYSTEM or not code_text:
+        return default_system
+    if _SIGNED_INT_PATTERN.fullmatch(code_text) and not _CPT_CODE_PATTERN.fullmatch(code_text):
+        return default_system
+    return reported_procedure_code_system(code_text) or default_system
 
 
 def normalize_code(raw_code: Any) -> str:

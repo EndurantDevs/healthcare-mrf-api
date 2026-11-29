@@ -47,6 +47,8 @@ from api.billing_search_cursor_keys import BillingSearchCursorKeyringError
 from api.billing_search_http import serve_billing_search_get
 from api.billing_search_transport_contract import BILLING_SEARCH_TRANSPORT_PATH
 from api.code_systems import INTERNAL_PROCEDURE_CODE_SYSTEM, INTERNAL_RX_CODE_SYSTEM
+from api.code_systems import default_request_code_system as _default_request_code_system
+from api.code_systems import reported_procedure_code_system as _reported_procedure_code_system
 from api.control_auth import require_control_auth
 from api.custom_import_provider_service_sql import (
     ProviderServiceImportQuery,
@@ -369,8 +371,6 @@ _PROCEDURE_AUTOCOMPLETE_STOPWORDS = frozenset({"a", "an", "the", "of", "for", "t
 RX_EXTERNAL_CODE_PRIORITY = ("NDC", "RXNORM")
 MAX_CODE_EXPANSION_HOPS = max(int(os.getenv("HLTHPRT_MAX_CODE_EXPANSION_HOPS", "4")), 1)
 INT_PATTERN = re.compile(r"^-?\d+$")
-FIVE_DIGIT_CODE_PATTERN = re.compile(r"^\d{5}$")
-DENTAL_CODE_PATTERN = re.compile(r"^D\d{4}$")
 PROCEDURE_MATCH_THRESHOLD_DEFAULT = 0.30
 SCORE_VARIANTS_SCOPE_PROVIDER = "provider"
 SCORE_VARIANTS_SCOPE_VALUES = (SCORE_VARIANTS_SCOPE_PROVIDER,)
@@ -431,17 +431,6 @@ PROCEDURE_TAXONOMY_ORTHOPAEDIC_INTENT_TERMS = frozenset(
         "sports",
     }
 )
-
-
-def _reported_procedure_code_system(code: Any) -> str | None:
-    code_text = str(code or "").strip().upper()
-    if not code_text:
-        return None
-    if FIVE_DIGIT_CODE_PATTERN.fullmatch(code_text):
-        return "CPT"
-    if DENTAL_CODE_PATTERN.fullmatch(code_text):
-        return "CDT"
-    return "HCPCS"
 
 
 def _is_env_flag_enabled(*names: str, default: bool = False) -> bool:
@@ -4738,7 +4727,9 @@ async def _resolve_internal_codes_for_request(
     args,
     default_system: str = INTERNAL_CODE_SYSTEM,
 ) -> tuple[list[int], dict[str, Any]]:
-    code_system = _normalize_code_system(args.get("code_system") or default_system)
+    code_system = _normalize_code_system(
+        args.get("code_system") or _default_request_code_system(code_value, default_system)
+    )
     expand_codes = _parse_bool(args.get("expand_codes"), "expand_codes", default=False)
     code_context = await _resolve_code_context(session, code_system, code_value, expand_codes=expand_codes)
     internal_codes = code_context["internal_codes"]
@@ -10476,7 +10467,7 @@ async def _procedure_taxonomy_code_context(
     # Preserve the normal query-parameter semantics before handing the mapping
     # to code-system normalization and crosswalk resolution.
     resolver_arg_map = {key: args.get(key) for key in args.keys()}
-    default_system = _reported_procedure_code_system(code) or INTERNAL_CODE_SYSTEM
+    default_system = _default_request_code_system(code, INTERNAL_CODE_SYSTEM)
     if not resolver_arg_map.get("code_system"):
         resolver_arg_map["code_system"] = default_system
     try:
