@@ -219,36 +219,40 @@ def _batch_ctes(layout, *, has_after=False):
             AND ref.artifact_candidate_id=${index}::uuid
             AND ref.office_bucket=kp.office_bucket""")
     if len(layout.artifacts) == 1:
-        edge_table = compact_identifier(layout.artifacts[0].schema_name) + ".network_office_edge"
-        key_page_body = (
-            f"SELECT edge.location_key,(get_byte(sha256(convert_to(edge.location_key,'UTF8')),0)&63)::integer AS office_bucket "
-            f"FROM ONLY {edge_table} edge WHERE {keyset_predicate} "
-            f"GROUP BY edge.location_key ORDER BY edge.location_key LIMIT {_BATCH_ROWS}"
-        )
+        selected_keys = key_pages[0]
     else:
         key_sql = " UNION ALL ".join(key_pages) or "SELECT NULL::text AS location_key WHERE $1::text IS NULL AND FALSE"
-        key_page_body = (
-            f"SELECT location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket "
-            f"FROM ({key_sql}) selected_keys GROUP BY location_key ORDER BY location_key LIMIT {_BATCH_ROWS}"
-        )
+        selected_keys = f"(SELECT location_key FROM ({key_sql}) union_keys GROUP BY location_key ORDER BY location_key LIMIT {_BATCH_ROWS})"
+    key_page_body = (
+        "SELECT location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket "
+        f"FROM {selected_keys} selected_keys"
+    )
     membership_sql = (
         " UNION ALL ".join(memberships) or "SELECT NULL::text AS location_key,NULL::integer AS network_id WHERE FALSE"
     )
-    offices = f"""SELECT {columns} FROM ONLY {_qualified(layout.base)} a
-      WHERE a.location_key=networks.location_key AND a.row_origin<>'network_custom'"""
-    if layout.custom is not None:
+    base_arm = f"""SELECT {columns} FROM ONLY {_qualified(layout.base)} a
+      WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
+    if layout.custom is None:
+        office_arms = f"({base_arm} OFFSET 0)"
+    else:
         custom = _qualified(layout.custom)
-        offices += f""" AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key)
-          UNION ALL SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=networks.location_key"""
+        office_arms = (
+            f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
+            f"UNION ALL (SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
+        )
     return f"""key_page AS MATERIALIZED (
       {key_page_body}
     ), bounds AS MATERIALIZED (SELECT min(location_key) AS first_key, max(location_key) AS last_key FROM key_page),
-    memberships AS ({membership_sql}), networks AS (
+    key_arr AS MATERIALIZED (
+      SELECT coalesce(array_agg(location_key ORDER BY location_key),'{{}}'::text[]) AS keys FROM key_page
+    ), memberships AS ({membership_sql}), networks AS (
       SELECT location_key,array_agg(DISTINCT network_id ORDER BY network_id) AS canonical_network_ids
       FROM memberships GROUP BY location_key
+    ), addr_page AS (
+      SELECT {columns} FROM key_arr ka CROSS JOIN LATERAL ({office_arms}) a
     ), expected AS MATERIALIZED (
-      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids FROM networks
-      CROSS JOIN LATERAL ({offices} OFFSET 0) a
+      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids
+      FROM networks JOIN addr_page a ON a.location_key=networks.location_key
     )"""
 
 

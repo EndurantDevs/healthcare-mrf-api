@@ -59,6 +59,22 @@ async def test_search_keyset_reuses_direct_range_shape_after_first_batch():
     assert second.args[1:] == ("office-a", UUID(candidate_id))
 
 
+def test_batch_ctes_defers_hash_and_batches_address_keys():
+    first_id, second_id = str(UUID(int=1)), str(UUID(int=2))
+    first_ns, second_ns = "network_candidate_" + UUID(first_id).hex, "network_candidate_" + UUID(second_id).hex
+    layout = CompactNetworkLayout(
+        CompactAddressRelation(second_ns, "network_slice_ref"),
+        CompactAddressRelation("address_source", "entity_address_unified"),
+        (CompactEdgeArtifact(first_id, first_ns), CompactEdgeArtifact(second_id, second_ns)),
+        CompactAddressRelation(second_ns, "entity_address_unified"),
+    )
+    ctes = search._batch_ctes(layout, has_after=True)
+    assert ctes.count("sha256(convert_to(") == 1
+    assert "FROM (SELECT location_key FROM (" in ctes
+    assert ctes.count("a.location_key=ANY(ka.keys)") == 2
+    assert "JOIN addr_page a ON a.location_key=networks.location_key" in ctes
+
+
 @pytest.mark.asyncio
 async def test_search_generic_plan_uses_edge_range_and_exact_address_lookup(search_db):
     db, layout = search_db, search_db.second_layout

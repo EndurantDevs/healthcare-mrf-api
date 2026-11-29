@@ -9,6 +9,19 @@ from process.network_typed_slice_native import build_matched_facts
 from process.registry_typed_office_parity import _KEYS, _has_pair_key_index, _upper_bound
 
 _ORPHAN_KEY_PAGE_ROWS = 100_000
+_BOUND_OFFICE_PREDICATE = "(a.location_key,a.entity_type,a.entity_id)=(b.location_key,b.entity_type,b.entity_id)"
+
+
+def _keyset_office_probe_sql(addresses):
+    """Scan all page location keys in one sorted B-tree pass instead of per-row lateral probes."""
+    if addresses.lstrip().startswith("LATERAL"):
+        if _BOUND_OFFICE_PREDICATE not in addresses:
+            raise ValueError("registry_typed_binding_keyset_office_sql_invalid")
+        return addresses.replace(_BOUND_OFFICE_PREDICATE, "a.location_key=ANY(ka.keys)")
+    return (
+        f"LATERAL (SELECT a.location_key,a.entity_type,a.entity_id FROM {addresses} a "
+        "WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
+    )
 
 
 async def _has_location_key_btree(connection, bindings):
@@ -28,6 +41,7 @@ async def _has_location_key_btree(connection, bindings):
 
 async def _audit_bindings_by_location_key(connection, bindings, addresses):
     """Group aliases in location_key order so address probes are sequential and check 1:1 multiplicity."""
+    keyset_addresses = _keyset_office_probe_sql(addresses)
     statements = [
         await connection.prepare(
             f"""WITH key_page AS MATERIALIZED (
@@ -36,6 +50,8 @@ async def _audit_bindings_by_location_key(connection, bindings, addresses):
               GROUP BY location_key ORDER BY location_key LIMIT {_ORPHAN_KEY_PAGE_ROWS}
             ), bounds AS MATERIALIZED (
               SELECT min(location_key) AS first_key, max(location_key) AS last_key FROM key_page
+            ), key_arr AS MATERIALIZED (
+              SELECT coalesce(array_agg(location_key ORDER BY location_key),'{{}}'::text[]) AS keys FROM key_page
             ), grouped AS (
               SELECT b.location_key,b.entity_type,b.entity_id,count(*)::bigint AS binding_rows
               FROM bounds CROSS JOIN LATERAL (
@@ -44,10 +60,14 @@ async def _audit_bindings_by_location_key(connection, bindings, addresses):
                   AND b.location_key<=bounds.last_key
               ) b
               GROUP BY b.location_key,b.entity_type,b.entity_id
+            ), matched_addresses AS (
+              SELECT a.location_key,a.entity_type,a.entity_id,count(*)::bigint AS matches
+              FROM key_arr ka CROSS JOIN {keyset_addresses} a
+              GROUP BY a.location_key,a.entity_type,a.entity_id
             ), probed AS (
-              SELECT b.binding_rows,(SELECT count(*) FROM {addresses} a WHERE
-                (a.location_key,a.entity_type,a.entity_id)=(b.location_key,b.entity_type,b.entity_id)) AS matches
+              SELECT b.binding_rows,coalesce(m.matches,0)::bigint AS matches
               FROM grouped b
+              LEFT JOIN matched_addresses m USING (location_key,entity_type,entity_id)
             ) SELECT (SELECT last_key FROM bounds) AS last_key,
               coalesce(sum(binding_rows) FILTER(WHERE matches=0),0)::bigint AS orphans,
               coalesce(bool_or(matches>1),false) AS has_duplicates
