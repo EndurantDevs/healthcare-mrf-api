@@ -502,3 +502,124 @@ async def test_import_completion_retry_refuses_invalid_failed_completion_interme
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "failed"
     assert all(method == "GET" for method, _path, _body in calls)
+
+
+def _mark_canceled_completion_intermediate(intermediate_by_field, *, status="canceled", cancel_signal=None):
+    intermediate_by_field["status"] = status
+    intermediate_by_field["source_audit"].pop("resource_fetch_stats", None)
+    intermediate_by_field["cancel_signal"] = (
+        {
+            "redis": True,
+            "arq_cleanup": {"redis": True, "removed": True, "deleted_keys": 3},
+            "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+        }
+        if cancel_signal is None
+        else cancel_signal
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("leaf_status", "cancel_signal"),
+    [
+        (
+            "canceled",
+            {
+                "redis": True,
+                "arq_cleanup": {"redis": True, "removed": True, "deleted_keys": 3},
+                "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+            },
+        ),
+        ("cancelled", {"redis": True, "kubernetes": {"enabled": True, "deleted": 1, "items": []}}),
+    ],
+)
+async def test_import_completion_retry_admits_canceled_completion_intermediate_with_stop_proof(
+    monkeypatch, leaf_status, cancel_signal
+):
+    """Admit retries above a stopped canceled zero-fetch completion intermediate."""
+    active_cooldown_by_field = {"proxy_id": "proxy-07", "retry_not_before": _ACTIVE_RETRY_NOT_BEFORE}
+    lineage_records = _completion_retry_rows(
+        2, failed_completion_count=2, proxied=True, parent_cooldown_entries=(active_cooldown_by_field,)
+    )
+    canceled_intermediate = lineage_records[-2]
+    stopped_parent = lineage_records[-4]
+    _mark_canceled_completion_intermediate(canceled_intermediate, status=leaf_status, cancel_signal=cancel_signal)
+    before = deepcopy(lineage_records)
+    connection, calls, route = configured_launch(monkeypatch, lineage_records)
+    _configure_proxy_route(monkeypatch, lineage_records)
+    launch_response = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert launch_response["status"] == "started"
+    jobs = [body for method, _path, body in calls if method == "POST"]
+    assert len(jobs) == 1
+    assert jobs[0]["spec"]["template"]["spec"]["containers"][0]["image"] == route["image"]
+    cooldowns_by_field = json.loads(_environment(jobs[0])[source.PROXY_COOLDOWNS_ENV]["value"])
+    assert cooldowns_by_field["cooldowns"] == [active_cooldown_by_field]
+    assert lineage_records == before
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, canceled_intermediate["run_id"])
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, stopped_parent["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_import_completion_publication_launch_accepts_canceled_completion_intermediate(monkeypatch):
+    """Preserve publication ancestry when an intermediate completion attempt was canceled."""
+    lineage_records = _completion_retry_rows(2, failed_completion_count=2, proxied=True)
+    _mark_canceled_completion_intermediate(lineage_records[-2])
+    lineage_records[-1]["status"] = "succeeded"
+    connection, _calls, route = configured_launch(monkeypatch, lineage_records)
+    launch = source.FHIRSourcePublicationLaunch(
+        RUN_ID,
+        f"provider_directory_start_{RUN_ID}",
+        IMAGE,
+        root_run_id=lineage_records[0]["run_id"],
+        secret_name=route["secret_name"],
+        source_id=route["source_id"],
+        endpoint_scope=route["endpoint_scope"],
+        retry_of_run_id=lineage_records[-2]["run_id"],
+        attempt_id=f"{RUN_ID}:{'a' * 32}",
+        handoff_sha256="b" * 64,
+    )
+    admitted = await source.require_fhir_source_route_ancestry(connection, launch)
+    assert admitted == launch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drift_kind", "active"),
+    [
+        ("missing_signal", False),
+        ("worker_not_stopped", False),
+        ("redis_false", False),
+        ("identity_mismatch", False),
+        ("nonzero_resource_rows", False),
+        ("nonempty_fetch_stats", False),
+        ("handoff", False),
+        ("none", True),
+    ],
+)
+async def test_import_completion_retry_refuses_unproven_or_active_canceled_completion_intermediate(
+    monkeypatch, drift_kind, active
+):
+    """Fail closed when a canceled completion intermediate lacks stop proof or wrote data."""
+    lineage_records = _completion_retry_rows(2, failed_completion_count=2, proxied=True)
+    intermediate = lineage_records[-2]
+    _mark_canceled_completion_intermediate(intermediate)
+    match drift_kind:
+        case "missing_signal":
+            intermediate["cancel_signal"] = None
+        case "worker_not_stopped":
+            intermediate["cancel_signal"]["kubernetes"]["worker_stopped"] = False
+        case "redis_false":
+            intermediate["cancel_signal"]["redis"] = False
+        case "identity_mismatch":
+            intermediate["cancel_signal"]["arq_cleanup"]["identity_mismatch"] = True
+        case "nonzero_resource_rows":
+            intermediate["source_audit"]["resource_rows"] = {"Practitioner": 1}
+        case "nonempty_fetch_stats":
+            intermediate["source_audit"]["resource_fetch_stats"] = {"Practitioner": {"pages": 1}}
+        case "handoff":
+            intermediate["source_audit"]["source_candidate_handoffs"] = {"pdds_x": {"document": {}}}
+    _connection, calls, _route = configured_launch(monkeypatch, lineage_records, active=active)
+    _configure_proxy_route(monkeypatch, lineage_records)
+    launch_response = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert launch_response["status"] == "failed"
+    assert all(method == "GET" for method, _path, _body in calls)

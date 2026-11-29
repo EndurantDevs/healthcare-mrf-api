@@ -75,44 +75,67 @@ def _has_matching_source_audit(audit, launch, ancestor_by_field, params):
     )
 
 
+def _is_canceled_completion_attempt(intermediate_by_field):
+    """Return whether a canceled completion attempt carries terminalized stop proof."""
+    from process.control_cancel import has_terminalized_active_worker_cancel_signal
+
+    return intermediate_by_field.get("status") in {
+        "canceled",
+        "cancelled",
+    } and has_terminalized_active_worker_cancel_signal(intermediate_by_field.get("cancel_signal"))
+
+
+def _has_zero_fetch_completion_audit(audit_by_field, completion_request, *, is_canceled_completion):
+    """Require zero written rows, no fetch statistics, and no candidate handoffs."""
+    resource_rows_by_type = audit_by_field.get("resource_rows")
+    has_no_fetch_stats = (
+        audit_by_field.get("resource_fetch_stats") in (None, {})
+        if is_canceled_completion
+        else audit_by_field.get("resource_fetch_stats") == {}
+    )
+    return (
+        type(resource_rows_by_type) is dict
+        and resource_rows_by_type.keys() <= completion_request["retained_counts"].keys()
+        and all(type(count) is int and count == 0 for count in resource_rows_by_type.values())
+        and has_no_fetch_stats
+        and not audit_by_field.get("source_candidate_handoffs")
+    )
+
+
 def _failed_completion_intermediate_parent(
-    launch, intermediate_by_field, current_params, expected_run_id, request, request_scope_by_field
+    launch, intermediate_by_field, current_params, expected_run_id, completion_request, request_scope_by_field
 ):
-    """Return the validated parent run id for one failed zero-fetch completion attempt."""
+    """Return the validated parent run id for one stopped zero-fetch completion attempt."""
     from process.import_completion_policy import validate_completion_request
 
-    params = intermediate_by_field.get("params")
-    audit = intermediate_by_field.get("source_audit")
+    params_by_name = intermediate_by_field.get("params")
+    audit_by_field = intermediate_by_field.get("source_audit")
+    is_canceled_completion = _is_canceled_completion_attempt(intermediate_by_field)
     if (
         intermediate_by_field.get("run_id") != expected_run_id
-        or intermediate_by_field.get("status") != "failed"
+        or not (intermediate_by_field.get("status") == "failed" or is_canceled_completion)
         or intermediate_by_field.get("started_at") is None
         or intermediate_by_field.get("finished_at") is None
-        or type(params) is not dict
-        or "rooted_graph" in params
-        or "import_completion" not in params
-        or params.get("allow_retained_pagination_reset") is not False
-        or not _has_same_scope_params(params, current_params, extra_lineage_keys=("import_completion",))
-        or not _has_matching_source_audit(audit, launch, intermediate_by_field, params)
-    ):
-        return None
-    resource_rows_by_type = audit.get("resource_rows")
-    if (
-        type(resource_rows_by_type) is not dict
-        or not (resource_rows_by_type.keys() <= request["retained_counts"].keys())
-        or not all(type(count) is int and count == 0 for count in resource_rows_by_type.values())
-        or audit.get("resource_fetch_stats") != {}
+        or type(params_by_name) is not dict
+        or "rooted_graph" in params_by_name
+        or "import_completion" not in params_by_name
+        or params_by_name.get("allow_retained_pagination_reset") is not False
+        or not _has_same_scope_params(params_by_name, current_params, extra_lineage_keys=("import_completion",))
+        or not _has_matching_source_audit(audit_by_field, launch, intermediate_by_field, params_by_name)
+        or not _has_zero_fetch_completion_audit(
+            audit_by_field, completion_request, is_canceled_completion=is_canceled_completion
+        )
     ):
         return None
     try:
-        historical = validate_completion_request(params["import_completion"])
+        historical = validate_completion_request(params_by_name["import_completion"])
     except ValueError:
         return None
     parent_id = intermediate_by_field.get("retry_of_run_id")
     if (
         type(parent_id) is not str
         or parent_id != historical["retry_of_run_id"]
-        or params.get("retry_of_run_id") != parent_id
+        or params_by_name.get("retry_of_run_id") != parent_id
         or parent_id == expected_run_id
         or {key: field_value for key, field_value in historical.items() if key != "retry_of_run_id"}
         != request_scope_by_field
@@ -121,38 +144,55 @@ def _failed_completion_intermediate_parent(
     return parent_id
 
 
-def _is_import_completion_route_parent(launch, ancestor_by_field, current_params, *, intermediates=()):
-    """Admit a stopped acquisition parent for a validated import-completion chain."""
+def _completion_chain_parent(launch, current_params, intermediates):
+    """Validate one contiguous prefix of zero-fetch completion attempts."""
     from process.import_completion_policy import validate_completion_request
 
-    params = ancestor_by_field["params"]
     raw_request = current_params.get("import_completion")
+    if raw_request is None or current_params.get("allow_retained_pagination_reset") is not False:
+        return None
+    try:
+        completion_request = validate_completion_request(raw_request)
+    except ValueError:
+        return None
+    if (
+        completion_request["acquisition_root_run_id"] != launch.root_run_id
+        or completion_request["retry_of_run_id"] != launch.retry_of_run_id
+    ):
+        return None
+    expected_run_id = launch.retry_of_run_id
+    request_scope_by_field = {
+        key: field_value for key, field_value in completion_request.items() if key != "retry_of_run_id"
+    }
+    for intermediate in intermediates:
+        expected_run_id = _failed_completion_intermediate_parent(
+            launch, intermediate, current_params, expected_run_id, completion_request, request_scope_by_field
+        )
+        if expected_run_id is None:
+            return None
+    return expected_run_id
+
+
+def _is_canceled_completion_intermediate(launch, ancestor_by_field, current_params, *, intermediates=()):
+    """Admit a canceled zero-fetch completion intermediate with stop proof."""
+    return _is_canceled_completion_attempt(ancestor_by_field) and (
+        _completion_chain_parent(launch, current_params, (*intermediates, ancestor_by_field)) is not None
+    )
+
+
+def _is_import_completion_route_parent(launch, ancestor_by_field, current_params, *, intermediates=()):
+    """Admit a stopped acquisition parent for a validated import-completion chain."""
+    params = ancestor_by_field["params"]
     if (
         "rooted_graph" in params
         or "import_completion" in params
-        or raw_request is None
         or ancestor_by_field.get("started_at") is None
         or params.get("allow_retained_pagination_reset") is not False
-        or current_params.get("allow_retained_pagination_reset") is not False
         or not _has_same_scope_params(params, current_params, extra_lineage_keys=("import_completion",))
         or not _has_matching_source_audit(ancestor_by_field.get("source_audit"), launch, ancestor_by_field, params)
     ):
         return False
-    try:
-        request = validate_completion_request(raw_request)
-    except ValueError:
-        return False
-    if request["acquisition_root_run_id"] != launch.root_run_id or request["retry_of_run_id"] != launch.retry_of_run_id:
-        return False
-    expected_run_id = launch.retry_of_run_id
-    request_scope_by_field = {key: field_value for key, field_value in request.items() if key != "retry_of_run_id"}
-    for intermediate in intermediates:
-        expected_run_id = _failed_completion_intermediate_parent(
-            launch, intermediate, current_params, expected_run_id, request, request_scope_by_field
-        )
-        if expected_run_id is None:
-            return False
-    return expected_run_id == ancestor_by_field.get("run_id")
+    return _completion_chain_parent(launch, current_params, intermediates) == ancestor_by_field.get("run_id")
 
 
 def _partition_audit_group(launch, ancestor_by_field, current_params):
@@ -240,7 +280,7 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
     if (
         type(launch) not in (FHIRSourceWorkerLaunch, FHIRSourcePublicationLaunch)
         or ancestor_by_field.get("run_id") == launch.run_id
-        or ancestor_by_field.get("status") != "canceled"
+        or ancestor_by_field.get("status") not in {"canceled", "cancelled"}
         or ancestor_by_field.get("finished_at") is None
         or type(params) is not dict
         or type(current_params) is not dict
@@ -258,6 +298,7 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
     )
     if not (
         _is_import_completion_route_parent(launch, ancestor_by_field, current_params, intermediates=intermediates)
+        or _is_canceled_completion_intermediate(launch, ancestor_by_field, current_params, intermediates=intermediates)
         or has_no_proxy_audit
         and (
             type(launch) is FHIRSourceWorkerLaunch
