@@ -756,7 +756,7 @@ def test_page_sql_guards_search_materialized_ctes_when_unfiltered():
     assert "AND ($7::text IS NOT NULL OR $10::text IS NOT NULL)" in catalog._PAGE_SQL
 
 
-@pytest.mark.parametrize("summary", ["", "company", "plan"])
+@pytest.mark.parametrize("summary", ["", "company", "plan", "rollup"])
 def test_page_sql_reads_filtered_networks_by_index(summary):
     summarized = bool(summary)
     sql, _ = catalog._catalog_page_statement({"schema_name": "sample_metadata"}, None, summary=summary)
@@ -776,12 +776,16 @@ def test_page_sql_reads_filtered_networks_by_index(summary):
     # Text search matches summary keys only when they also hold plan_search.
     assert ("JOIN searched_edges searched" in sql) is (summary != "plan")
     assert ("summary.company_search LIKE $10" in sql) is (summary == "plan")
+    # The roll-up across plans answers plan-free reads in place of the plan-split summary.
+    assert ("registry_fhir_catalog_network_company_rollup" in sql) is (summary == "rollup")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stored", "plan_search", "summary"),
     [
+        ("rollup", None, "rollup"),
+        ("rollup", "Gold Plan", "plan"),
         ("plan", None, "plan"),
         ("plan", "Gold Plan", "plan"),
         ("company", None, "company"),
@@ -803,6 +807,7 @@ async def test_summary_statement_matches_the_stored_summary(page_boundary, store
         sql = connection.fetchrow.call_args.args[0]
         assert ('"sample_metadata".registry_fhir_catalog_network_company' in sql) is bool(summary)
         assert ("summary.plan_search LIKE $8" in sql) is (summary == "plan")
+        assert ("registry_fhir_catalog_network_company_rollup" in sql) is (summary == "rollup")
     lookups = [call for call in connection.fetchval.call_args_list if "to_regclass" in call.args[0]]
     # One lookup per published schema.
     assert len(lookups) == 1

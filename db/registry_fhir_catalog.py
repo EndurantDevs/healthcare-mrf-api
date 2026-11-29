@@ -112,6 +112,8 @@ _TABLE_DEFINITIONS = {
 
 # Derived per (network, edge key) summary; rebuilt for every candidate, never copied between snapshots.
 NETWORK_COMPANY_TABLE = "registry_fhir_catalog_network_company"
+# The summary rolled up across plans: plan-free reads use it instead of scanning every plan variant of a key.
+NETWORK_COMPANY_ROLLUP_TABLE = "registry_fhir_catalog_network_company_rollup"
 
 
 def network_company_sql(namespace, *, trigram_schema="public"):
@@ -156,7 +158,8 @@ def network_company_sql(namespace, *, trigram_schema="public"):
         edge.document_json-'relationship_id'
     ) documents
     GROUP BY metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,
-      company_id,group_id,company_search,plan_search""",
+      company_id,group_id,company_search,plan_search
+    ORDER BY metadata_generation,network_id""",
         f"CREATE INDEX registry_fhir_catalog_network_company_idx ON {table} (metadata_generation,network_id)",
         f"CREATE INDEX registry_fhir_catalog_network_company_id_idx ON {table} (metadata_generation,company_id)",
         f"CREATE INDEX registry_fhir_catalog_network_company_group_idx ON {table} (metadata_generation,group_id)",
@@ -165,6 +168,43 @@ def network_company_sql(namespace, *, trigram_schema="public"):
         f"CREATE INDEX registry_fhir_catalog_network_company_plan_trgm ON {table} "
         f"USING gin (plan_search {trigram_schema}.gin_trgm_ops)",
         f"ANALYZE {table}",
+    ) + _company_rollup_sql(namespace, table, trigram_schema=trigram_schema)
+
+
+def _company_rollup_sql(namespace, table, *, trigram_schema):
+    """Roll the plan-split summary up to company keys; a document carries one plan, so counts and flags just add up."""
+    rollup = f"{namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}"
+    key = "metadata_generation,network_id,source_id,binding_id,source_generation,evidence_generation,company_id,group_id,company_search"
+    return (
+        f"""CREATE TABLE {rollup} (
+      metadata_generation text COLLATE "C" NOT NULL,
+      network_id integer NOT NULL,
+      source_id varchar(128) NOT NULL,
+      binding_id uuid,
+      source_generation text COLLATE "C" NOT NULL,
+      evidence_generation text COLLATE "C",
+      company_id uuid,
+      group_id uuid,
+      company_search text NOT NULL,
+      relationship_count bigint NOT NULL CHECK(relationship_count>0),
+      shared_documents boolean NOT NULL,
+      first_relationship_ids text[] COLLATE "C" NOT NULL
+        CHECK(cardinality(first_relationship_ids) BETWEEN 1 AND {NESTED_LIMIT})
+    )""",
+        # Each plan variant's ids are its smallest, so the smallest of their union are the key's first ids.
+        # Network order keeps each network's rows on few pages for the per-row index scans.
+        f"""INSERT INTO {rollup}
+    SELECT {key},sum(relationship_count) FILTER (WHERE position=1),bool_or(shared_documents),
+      (array_agg(relationship_id ORDER BY relationship_id))[1:{NESTED_LIMIT}]
+    FROM {table} CROSS JOIN LATERAL unnest(first_relationship_ids) WITH ORDINALITY first(relationship_id,position)
+    GROUP BY {key}
+    ORDER BY metadata_generation,network_id""",
+        f"CREATE INDEX registry_fhir_catalog_network_company_rollup_idx ON {rollup} (metadata_generation,network_id)",
+        f"CREATE INDEX registry_fhir_catalog_network_company_rollup_id_idx ON {rollup} (metadata_generation,company_id)",
+        f"CREATE INDEX registry_fhir_catalog_network_company_rollup_group_idx ON {rollup} (metadata_generation,group_id)",
+        f"CREATE INDEX registry_fhir_catalog_network_company_rollup_trgm ON {rollup} "
+        f"USING gin (company_search {trigram_schema}.gin_trgm_ops)",
+        f"ANALYZE {rollup}",
     )
 
 

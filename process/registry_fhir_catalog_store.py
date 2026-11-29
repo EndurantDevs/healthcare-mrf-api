@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 from asyncpg import InsufficientPrivilegeError, InvalidSchemaNameError, UndefinedTableError
 
 from db.plan_release_storage import storage_identifier
-from db.registry_fhir_catalog import NETWORK_COMPANY_TABLE, network_company_sql, table_sql
+from db.registry_fhir_catalog import NETWORK_COMPANY_ROLLUP_TABLE, NETWORK_COMPANY_TABLE, network_company_sql, table_sql
 from process.registry_fhir_catalog_custody import (
     PHYSICAL_TABLES,
     FHIRCatalogTarget,
@@ -339,7 +339,9 @@ async def has_discarded_fhir_catalog_candidate(connection, target, *, loader_rol
     await _unregistered(connection, target, control_schema)
     await connection.execute("DROP TABLE " + heaps)
     # Built at the index step, so an interrupted candidate may not have it yet.
-    await connection.execute(f"DROP TABLE IF EXISTS {namespace}.{NETWORK_COMPANY_TABLE}")
+    await connection.execute(
+        f"DROP TABLE IF EXISTS {namespace}.{NETWORK_COMPANY_TABLE},{namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}"
+    )
     await connection.execute("DROP SCHEMA " + namespace)
     return True
 
@@ -370,6 +372,9 @@ async def create_fhir_catalog_indexes(connection, target, *, loader_role, contro
         )
         for statement in summary:
             await connection.execute(statement)
+        await connection.execute(
+            f"ALTER TABLE {namespace}.{NETWORK_COMPANY_ROLLUP_TABLE} OWNER TO {storage_identifier(loader_role)}"
+        )
     return count
 
 

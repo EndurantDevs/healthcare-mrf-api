@@ -11,7 +11,13 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 
-from db.registry_fhir_catalog import MAX_CORE_BYTES, NETWORK_COMPANY_TABLE, network_company_sql, table_sql
+from db.registry_fhir_catalog import (
+    MAX_CORE_BYTES,
+    NETWORK_COMPANY_ROLLUP_TABLE,
+    NETWORK_COMPANY_TABLE,
+    network_company_sql,
+    table_sql,
+)
 from process import registry_fhir_catalog_read as catalog
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.registry_catalog_policy import RegistryOrganizationVisibility
@@ -166,7 +172,9 @@ async def _source_binding(fixture, network_id, source_id):
 
 async def _summarize(fixture):
     namespace = '"' + fixture.metadata + '"'
-    await fixture.connection.execute(f"DROP TABLE IF EXISTS {namespace}.{NETWORK_COMPANY_TABLE}")
+    await fixture.connection.execute(
+        f"DROP TABLE IF EXISTS {namespace}.{NETWORK_COMPANY_TABLE},{namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}"
+    )
     for statement in network_company_sql(namespace):
         await fixture.connection.execute(statement)
 
@@ -175,7 +183,7 @@ async def _read(fixture, query=None, policy=None, network_id=None, *, control_sc
     """Read through the grouped and the summarized statement and require the same page."""
     await _summarize(fixture)
     pages = []
-    for summary in ("", "plan"):
+    for summary in ("", "plan", "rollup"):
         catalog._NETWORK_COMPANY_SCHEMAS[fixture.metadata] = summary
         async with fixture.connection.transaction(isolation="repeatable_read", readonly=True):
             pages.append(
@@ -526,8 +534,8 @@ async def test_company_projection_covers_every_network_with_batched_reads(catalo
         source_index = (network["network_id"] - 10000) % source_count
         assert network["source_companies"] == fixture.snapshot["source_vector_json"][source_index]["source_companies"]
         assert network["directory_available"] is False
-    # Each page is read once through the grouped and once through the summarized statement.
-    assert len(statements) == 2 * ((network_count + 3 + 99) // 100)
+    # Each page is read through the grouped, the plan summary and the roll-up statement.
+    assert len(statements) == 3 * ((network_count + 3 + 99) // 100)
     filtered_page = await _read(fixture, catalog.FHIRCatalogQuery(company_search="Carrier 07", plan_search="PPO"))
     expected_count = sum(index % source_count == 7 and index % 2 == 0 for index in range(network_count))
     assert filtered_page["total"] == expected_count
@@ -1015,8 +1023,8 @@ async def test_explicit_directory_generation_uses_its_retained_catalog(catalog_d
     assert page["items"] == original["items"]
     with pytest.raises(catalog.RegistryNetworkCatalogError, match="source_changed"):
         await _read(fixture, replace(query, generation_id=11), control_schema=fixture.metadata)
-    # Both statement variants pin the same directory generation; generation 11 is refused before pinning.
-    assert pin.await_args_list == [((fixture.connection, 10, fixture.metadata),)] * 2
+    # Every statement variant pins the same directory generation; generation 11 is refused before pinning.
+    assert pin.await_args_list == [((fixture.connection, 10, fixture.metadata),)] * 3
 
 
 @pytest.mark.asyncio
@@ -1108,8 +1116,30 @@ async def test_summary_lookup_follows_the_stored_columns(catalog_database):
     )
     grouped_pages = [await read(query) for query in queries]
     await _summarize(fixture)
+    assert await lookup() == "rollup"
+    assert [await read(query) for query in queries] == grouped_pages
+    await fixture.connection.execute(f"DROP TABLE {namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}")
     assert await lookup() == "plan"
     await fixture.connection.execute(f"ALTER TABLE {namespace}.{NETWORK_COMPANY_TABLE} DROP COLUMN plan_search")
     assert await lookup() == "company"
     assert [await read(query) for query in queries] == grouped_pages
     assert grouped_pages[1]["total"] > 0 and grouped_pages[2]["total"] > 0
+
+
+@pytest.mark.asyncio
+async def test_rollup_merges_the_plan_variants_of_one_key(catalog_database):
+    """Totals add up and the first ids merge across plan variants, so plan-free reads match the per-edge read."""
+    fixture = catalog_database
+    for ordinal, plan in enumerate("bacaaadefg"):
+        document = relationship_document() | {"relationship_id": f"{ordinal + 16:064x}"}
+        document["plan"] = document["plan"] | {"resource_id": f"plan-{ordinal}", "display_name": "Plan " + plan}
+        await _edge(fixture, 8, document, company_search="carrier rollup")
+    listed = await _read(fixture, catalog.FHIRCatalogQuery(company_search="carrier rollup"))
+    relationships = {network["network_id"]: network["matching_relationships"] for network in listed["items"]}[8]
+    assert relationships["total"] == 10 and relationships["next_offset"] == 5
+    assert [entry["relationship_id"] for entry in relationships["items"]] == [f"{n + 16:064x}" for n in range(5)]
+    rollup_rows = await fixture.connection.fetch(
+        f'SELECT relationship_count FROM "{fixture.metadata}".{NETWORK_COMPANY_ROLLUP_TABLE} '
+        "WHERE network_id=8 AND company_search='carrier rollup'"
+    )
+    assert [row["relationship_count"] for row in rollup_rows] == [10]
