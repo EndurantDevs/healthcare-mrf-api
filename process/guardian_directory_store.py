@@ -1,9 +1,11 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Durably charge origin requests and retain a replayable registry of directory details."""
 
+import hashlib
 import zlib
 from collections import Counter
 
+from process.guardian_directory_direct_identity import DirectPractitionerBindings, initialize_direct_bindings
 from process.guardian_directory_facility import migrate_facilities, register_facilities
 from process.guardian_directory_normalization import merge_guardian_resources
 from process.vsp_directory_contract import canonical_json
@@ -55,6 +57,7 @@ class GuardianCapture:
         if self.db.execute("SELECT scope FROM edition").fetchall() != [(scope,)]:
             raise ValueError("guardian_retained_scope_changed")
         self.db.execute("CREATE TABLE IF NOT EXISTS ambiguous_site_position (id TEXT PRIMARY KEY) WITHOUT ROWID")
+        self._prepare_exchange_tables()
         if not self.db.execute("PRAGMA user_version").fetchone()[0]:
             # Rebuild legacy geographic shortcuts from retained responses under the current rules.
             with self.db:
@@ -67,6 +70,24 @@ class GuardianCapture:
                 migrate_facilities(self.db)
                 self.db.execute("PRAGMA user_version=2")
 
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 3:
+            initialize_direct_bindings(self.db, fresh)
+        self.direct_people = DirectPractitionerBindings(self.db)
+
+    def _prepare_exchange_tables(self):
+        """Open the retained diagnostic and one-use exchange ledgers on fresh or existing captures."""
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS header_rejection (
+                kind TEXT NOT NULL, payload TEXT NOT NULL, request_id TEXT NOT NULL, http_status INTEGER NOT NULL,
+                media_category TEXT NOT NULL, encoding_category TEXT NOT NULL, PRIMARY KEY (kind, payload, request_id)
+            ) WITHOUT ROWID
+        """)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS detail_recovery (
+                payload TEXT PRIMARY KEY, charged_count INTEGER NOT NULL
+            ) WITHOUT ROWID
+        """)
+
     def reserve(self, kind, key):
         """Charge before sending. A lost response must never be silently replayed."""
         with self.db:
@@ -75,13 +96,37 @@ class GuardianCapture:
                 "UPDATE request SET status='sent' WHERE kind=? AND payload=? AND status='pending'", (kind, key)
             ).rowcount:
                 raise ValueError("guardian_request_outcome_unresolved")
+            self._charge(kind)
+
+    def _charge(self, kind):
+        """Increment both counters inside the caller's reservation transaction."""
+        if not self.db.execute("UPDATE edition SET attempts=attempts+1 WHERE attempts < ?", (self.budget,)).rowcount:
+            raise ValueError("guardian_request_budget_exhausted")
+        self.db.execute("INSERT INTO attempts VALUES (?,1) ON CONFLICT(kind) DO UPDATE SET amount=amount+1", (kind,))
+
+    def unresolved_detail_key(self, recovery):
+        """Find the exact retained wire without admitting it."""
+        if self.attempt_count() == recovery.charged_count:
+            for (key,) in self.db.execute(
+                "SELECT payload FROM request WHERE kind='detail' AND status='sent' AND body IS NULL"
+            ):
+                if hashlib.sha256(key.encode()).hexdigest() == recovery.key_sha256:
+                    return key
+        raise ValueError("guardian_detail_recovery_unavailable")
+
+    def reserve_recovery(self, kind, key, recovery):
+        """Consume the selected repeat and charge it atomically without making the original wire pending."""
+        if kind != "detail" or hashlib.sha256(key.encode()).hexdigest() != recovery.key_sha256:
+            raise ValueError("guardian_detail_recovery_unavailable")
+        with self.db:
             if not self.db.execute(
-                "UPDATE edition SET attempts=attempts+1 WHERE attempts < ?", (self.budget,)
+                "INSERT INTO detail_recovery SELECT payload,? FROM request WHERE kind='detail' AND payload=? "
+                "AND status='sent' AND body IS NULL AND (SELECT attempts FROM edition)=? "
+                "ON CONFLICT(payload) DO NOTHING",
+                (recovery.charged_count, key, recovery.charged_count),
             ).rowcount:
-                raise ValueError("guardian_request_budget_exhausted")
-            self.db.execute(
-                "INSERT INTO attempts VALUES (?,1) ON CONFLICT(kind) DO UPDATE SET amount=amount+1", (kind,)
-            )
+                raise ValueError("guardian_detail_recovery_unavailable")
+            self._charge(kind)
 
     def lookup(self, kind, key):
         """Serve retained results before admitting another origin request."""
@@ -101,11 +146,23 @@ class GuardianCapture:
             ).rowcount:
                 raise ValueError("guardian_request_outcome_unresolved")
 
+    def record_header_rejection(self, kind, key, request_id, status, media, encoding):
+        """Associate the client exchange and safe header categories with its outstanding charge."""
+        with self.db:
+            if not self.db.execute(
+                "INSERT INTO header_rejection SELECT kind,payload,?,?,?,? FROM request "
+                "WHERE kind=? AND payload=? AND status='sent' AND body IS NULL",
+                (request_id, status, media, encoding, kind, key),
+            ).rowcount:
+                raise ValueError("guardian_request_outcome_unresolved")
+
     def release_limited(self, kind, key):
         """Only a confirmed, finitely deferred 429 permits repeating the same request."""
         with self.db:
             self.db.execute(
-                "UPDATE request SET status='pending' WHERE kind=? AND payload=? AND status='sent'", (kind, key)
+                "UPDATE request SET status='pending' WHERE kind=? AND payload=? AND status='sent' "
+                "AND NOT EXISTS (SELECT 1 FROM detail_recovery WHERE request.kind='detail' AND payload=request.payload)",
+                (kind, key),
             )
 
     def enqueue_details(self, keys, facility_observations=()):
@@ -170,6 +227,8 @@ class GuardianCapture:
 
     def _merge_resource(self, resource):
         family, identifier, payload = resource["resourceType"], resource["id"], canonical_json(resource)
+        if family == "Practitioner" and self.direct_people.by_npi:
+            self.direct_people.check(resource)
         if self.db.execute("INSERT OR IGNORE INTO resource VALUES (?,?,?)", (family, identifier, payload)).rowcount:
             return
         (prior,) = self.db.execute(

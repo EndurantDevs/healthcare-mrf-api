@@ -33,6 +33,32 @@ class SearchRegion:
 
 
 @dataclass(frozen=True)
+class DetailRecovery:
+    """One operator-selected exchange within an existing acquisition."""
+
+    root_run_id: str
+    key_sha256: str
+    charged_count: int
+
+    @classmethod
+    def from_manifest(cls, entry):
+        """Require a complete, exact reference to a previously charged detail."""
+        if type(entry) is not dict or entry.keys() != {"root_run_id", "key_sha256", "charged_count"}:
+            raise ValueError("guardian_detail_recovery_invalid")
+        root, digest, count = entry["root_run_id"], entry["key_sha256"], entry["charged_count"]
+        if (
+            type(root) is not str
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", root)
+            or type(digest) is not str
+            or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            or type(count) is not int
+            or count < 1
+        ):
+            raise ValueError("guardian_detail_recovery_invalid")
+        return cls(root, digest, count)
+
+
+@dataclass(frozen=True)
 class SearchPlan:
     root: Path
     regions: tuple[SearchRegion, ...]
@@ -41,6 +67,7 @@ class SearchPlan:
     identity: str
     selectors: tuple[tuple[str, str], ...]
     max_concurrency: int = 1
+    recover_unresolved_detail: DetailRecovery | None = None
 
 
 def _region(record):
@@ -79,7 +106,7 @@ def load_plan(path, root):
     if len(raw) > 8 * 1024 * 1024:
         raise ValueError("guardian_manifest_too_large")
     plan = strict_json(raw)
-    if type(plan) is not dict or plan.keys() - {"max_concurrency"} != {
+    if type(plan) is not dict or plan.keys() - {"max_concurrency", "recover_unresolved_detail"} != {
         "regions",
         "selectors",
         "requests_per_second",
@@ -101,7 +128,12 @@ def load_plan(path, root):
     if type(budget) is not int or budget < len(regions) * len(selectors):
         raise ValueError("guardian_request_budget_invalid")
     validate_region_coverage(regions)
-    return SearchPlan(root, regions, rate, budget, canonical_json(plan), selectors, concurrency)
+    recovery = (
+        DetailRecovery.from_manifest(plan.pop("recover_unresolved_detail"))
+        if "recover_unresolved_detail" in plan
+        else None
+    )
+    return SearchPlan(root, regions, rate, budget, canonical_json(plan), selectors, concurrency, recovery)
 
 
 def _extent(tile):
@@ -204,7 +236,7 @@ def _search_result(result):
     return count, cards
 
 
-def _validated_detail(key, detail, bindings=None):
+def _validated_detail(key, detail, bindings=None, direct_bindings=None):
     if type(detail) is not dict:
         raise ValueError("guardian_detail_invalid")
     if bindings is not None:
@@ -217,6 +249,10 @@ def _validated_detail(key, detail, bindings=None):
         key["cardType"] == "F" and detail.get("denMastId") in ("0", "-1")
     ):
         raise ValueError("guardian_detail_identity_changed")
+    if key["cardType"] == "P" and direct_bindings and direct_bindings.by_npi:
+        return normalize_guardian_detail(
+            detail, direct_identity=lambda person: direct_bindings.resolve(key, detail, person)
+        )
     return normalize_guardian_detail(detail)
 
 
@@ -267,17 +303,16 @@ class _DetailQueue:
         bindings = self.capture.facility_bindings(key) if uses_facility_name(fields) else None
         detail = await guarded_request("detail", fields)
         try:
-            resources = _validated_detail(fields, detail, bindings)
-        except GuardianDetailDataError as error:
-            self.issues_by_reason[str(error)] += 1
-            return
-        try:
+            resources = _validated_detail(fields, detail, bindings, self.capture.direct_people)
             self.capture.project(
                 key,
                 resources,
                 unattributed_facility_npi=fields["cardType"] == "F"
                 and str(detail.get("npi") or "").strip().casefold() not in {"", "no information available"},
             )
+        except GuardianDetailDataError as error:
+            self.issues_by_reason[str(error)] += 1
+            return
         except GuardianPractitionerConflict as error:
             if error.master and error.master not in self.held_masters_by_key.values():
                 self.new_masters.add(error.master)
