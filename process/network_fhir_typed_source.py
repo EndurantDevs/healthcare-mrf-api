@@ -30,6 +30,7 @@ from process.network_fhir_typed_contract import (
     graph_document,
     policy_date,
     require,
+    uses_primary_organization_affiliation,
     validate_graph_document,
 )
 from process.network_fhir_typed_sql import (
@@ -43,6 +44,7 @@ from process.network_fhir_typed_sql import (
     PLAN_TIER_CHECKER_PAIR_SQL,
     PLAN_TIER_PAIR_SQL,
     PLAN_TIER_PROJECT_SQL,
+    PRIMARY_ORG_PROJECT_SQL,
     PROJECT_SQL,
 )
 from process.provider_directory_projection_fhir_values import is_valid_npi
@@ -166,7 +168,7 @@ def _page_rows(page, origin, counts, after):
     return wire_rows, after
 
 
-def _call_typed_page_native(native_name, page, origin, counts, after):
+def _call_typed_page_native(native_name, page, origin, counts, after, *, use_primary_org_fallback=False):
     """Run one native typed-page helper and translate contract errors into `TypedFHIRGraphError`."""
     require(type(page) is tuple and 0 < len(page) <= 1000, "page_bounds")
     try:
@@ -178,15 +180,24 @@ def _call_typed_page_native(native_name, page, origin, counts, after):
     if prepare is None:
         return None
     is_completion_v3 = is_completion_v3_origin(origin)
+    copy_flags = (
+        (is_completion_v3, True)
+        if native_name == "prepare_typed_fhir_copy_page" and use_primary_org_fallback
+        else is_completion_v3
+    )
     try:
         prepared = prepare(
             page,
             (origin.dataset_id, origin.source_id),
             (list(counts), list(KINDS)),
             after,
-            is_completion_v3,
+            copy_flags,
             8 * 1024**2,
         )
+    except TypeError as error:
+        if native_name == "prepare_typed_fhir_copy_page" and use_primary_org_fallback and "bool" in str(error):
+            return None
+        raise
     except UnicodeError:
         require(False, "page_bounds")
     except ValueError as error:
@@ -215,9 +226,16 @@ def _call_typed_page_native(native_name, page, origin, counts, after):
     return encoded_output, projected_count, (last_type, last_id)
 
 
-def _prepare_typed_copy_page_fast(page, origin, counts, after):
+def _prepare_typed_copy_page_fast(page, origin, counts, after, *, use_primary_org_fallback=False):
     """Validate a typed page and build binary COPY bytes for `source_cells` in parallel Rust."""
-    return _call_typed_page_native("prepare_typed_fhir_copy_page", page, origin, counts, after)
+    return _call_typed_page_native(
+        "prepare_typed_fhir_copy_page",
+        page,
+        origin,
+        counts,
+        after,
+        use_primary_org_fallback=use_primary_org_fallback,
+    )
 
 
 def _prepare_typed_page_fast(page, origin, counts, after):
@@ -241,10 +259,15 @@ async def _copy_projected_page(connection, stage, copy_bytes, row_count):
     require(copied == "COPY " + str(row_count), "projected_shape")
 
 
-async def _project_page_json(connection, stage, encoded_json, row_count, *, plan_table=None):
+async def _project_page_json(
+    connection, stage, encoded_json, row_count, *, plan_table=None, use_primary_org_fallback=False
+):
     if not row_count:
         return
-    query = PLAN_TIER_PROJECT_SQL if plan_table else PROJECT_SQL
+    require(not (plan_table and use_primary_org_fallback), "source_profile")
+    query = (
+        PLAN_TIER_PROJECT_SQL if plan_table else (PRIMARY_ORG_PROJECT_SQL if use_primary_org_fallback else PROJECT_SQL)
+    )
     inserted = await connection.execute(
         query.format(cells=stage.relation("cells"), plans="pg_temp." + _identifier(plan_table) if plan_table else None),
         encoded_json,
@@ -253,7 +276,7 @@ async def _project_page_json(connection, stage, encoded_json, row_count, *, plan
     require(inserted == "INSERT 0 " + str(row_count), "projected_shape")
 
 
-async def _project_page(connection, stage, rows, *, plan_table=None):
+async def _project_page(connection, stage, rows, *, plan_table=None, use_primary_org_fallback=False):
     if not rows:
         return
     await _project_page_json(
@@ -262,6 +285,7 @@ async def _project_page(connection, stage, rows, *, plan_table=None):
         json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
         len(rows),
         plan_table=plan_table,
+        use_primary_org_fallback=use_primary_org_fallback,
     )
 
 
@@ -323,11 +347,26 @@ def _network_reference_targets(references, base, plan_tiers):
     ]
 
 
-def _raw_projection(resource_row, base, as_of, *, plan_tiers=False):
-    """Independent raw parser: no producer cells, overlay NPI or Source record-id cache is consulted."""
+def _role_subject_ref(kind, raw_payload, *, use_primary_org_fallback=False):
+    if kind == "PractitionerRole":
+        return _text(raw_payload, "practitioner_ref")
+    participating_org = _text(raw_payload, "participating_organization_ref")
+    if not use_primary_org_fallback:
+        return participating_org
+    primary_org = _text(raw_payload, "organization_ref")
+    return participating_org or primary_org
+
+
+def _decode_raw_payload(resource_row):
     source_payload = resource_row["payload_json"]
     raw_payload = json.loads(source_payload if type(source_payload) is str else json.dumps(source_payload))
     require(type(raw_payload) is dict, "raw_payload")
+    return raw_payload
+
+
+def _raw_projection(resource_row, base, as_of, *, plan_tiers=False, use_primary_org_fallback=False):
+    """Independent raw parser: no producer cells, overlay NPI or Source record-id cache is consulted."""
+    raw_payload = _decode_raw_payload(resource_row)
     kind = resource_row["resource_type"]
     is_entity, is_role = (
         kind in {"Organization", "Practitioner"},
@@ -343,9 +382,7 @@ def _raw_projection(resource_row, base, as_of, *, plan_tiers=False):
         active = raw_payload.get("active")
         require(active is None or type(active) is bool, "raw_active")
     if is_role:
-        subject = _text(
-            raw_payload, "practitioner_ref" if kind == "PractitionerRole" else "participating_organization_ref"
-        )
+        subject = _role_subject_ref(kind, raw_payload, use_primary_org_fallback=use_primary_org_fallback)
         networks, locations = _refs(raw_payload, "network_refs"), _refs(raw_payload, "location_refs")
         if plan_tiers:
             from process.network_fhir_plan_tier_graph import semantic_network_references
@@ -384,8 +421,11 @@ def _raw_projection(resource_row, base, as_of, *, plan_tiers=False):
     return cells, checks
 
 
-async def _check_page(connection, stage, rows, base, as_of, *, plan_tiers=False):
-    projected_rows = [_raw_projection(row, base, as_of, plan_tiers=plan_tiers) for row in rows]
+async def _check_page(connection, stage, rows, base, as_of, *, plan_tiers=False, use_primary_org_fallback=False):
+    projected_rows = [
+        _raw_projection(row, base, as_of, plan_tiers=plan_tiers, use_primary_org_fallback=use_primary_org_fallback)
+        for row in rows
+    ]
     if projected_rows:
         for table, records in (
             ("cells", [item[0] for item in projected_rows]),
@@ -399,10 +439,12 @@ async def _check_page(connection, stage, rows, base, as_of, *, plan_tiers=False)
 
 
 async def _consume_page(connection, stage, page, origin, counts, after, options):
-    checker, as_of, plan_tiers, plan_projection = options
+    checker, as_of, plan_tiers, plan_projection, use_primary_org_fallback = options
     stage.require_ready(complete=False)
     if not checker and plan_projection is None:
-        fast_copy = _prepare_typed_copy_page_fast(page, origin, counts, after)
+        fast_copy = _prepare_typed_copy_page_fast(
+            page, origin, counts, after, use_primary_org_fallback=use_primary_org_fallback
+        )
         if fast_copy is not None:
             copy_bytes, projected_count, next_after = fast_copy
             await _copy_projected_page(connection, stage, copy_bytes, projected_count)
@@ -410,7 +452,13 @@ async def _consume_page(connection, stage, page, origin, counts, after, options)
         fast = _prepare_typed_page_fast(page, origin, counts, after)
         if fast is not None:
             projected_json, projected_count, next_after = fast
-            await _project_page_json(connection, stage, projected_json, projected_count)
+            await _project_page_json(
+                connection,
+                stage,
+                projected_json,
+                projected_count,
+                use_primary_org_fallback=use_primary_org_fallback,
+            )
             return next_after
     source_rows, next_after = _page_rows(page, origin, counts, after)
     if plan_projection is not None:
@@ -423,9 +471,16 @@ async def _consume_page(connection, stage, page, origin, counts, after, options)
             origin.source_uri.rstrip("/"),
             as_of,
             **({"plan_tiers": True} if plan_tiers else {}),
+            use_primary_org_fallback=use_primary_org_fallback,
         )
         return next_after
-    await _project_page(connection, stage, source_rows, **({"plan_table": plan_projection.table} if plan_tiers else {}))
+    await _project_page(
+        connection,
+        stage,
+        source_rows,
+        **({"plan_table": plan_projection.table} if plan_tiers else {}),
+        use_primary_org_fallback=use_primary_org_fallback,
+    )
     return next_after
 
 
@@ -459,11 +514,14 @@ async def _drain_prefetch_task(prefetch_task):
 async def _consume_pipelined(iterator, connection, stage, origin, counts, options):
     """Overlap next-page witness fetch/hashing with binary COPY writes after page validation."""
     after, prefetch_task = None, None
+    use_primary_org_fallback = options[4]
     try:
         page = await _next_witness_page(iterator)
         while page is not _STREAM_END:
             stage.require_ready(complete=False)
-            fast_copy = _prepare_typed_copy_page_fast(page, origin, counts, after)
+            fast_copy = _prepare_typed_copy_page_fast(
+                page, origin, counts, after, use_primary_org_fallback=use_primary_org_fallback
+            )
             if fast_copy is not None:
                 copy_bytes, projected_count, next_after = fast_copy
                 prefetch_task = asyncio.create_task(_next_witness_page(iterator))
@@ -481,6 +539,7 @@ async def _consume_pipelined(iterator, connection, stage, origin, counts, option
 
 async def _consume(source_export, connection, stage, profile, reviewed, *, checker, as_of, plan_tiers=False):
     origin = source_origin(reviewed)
+    use_primary_org_fallback = uses_primary_organization_affiliation(origin.source_id)
     counts, after = dict.fromkeys(dict(origin.resource_counts), 0), None
     selection = (
         {"origin": reviewed}
@@ -500,7 +559,7 @@ async def _consume(source_export, connection, stage, profile, reviewed, *, check
         require(export["contract"] == contract and source_origin(export["origin"]) == origin, "source_origin")
         require(callable(export["resources"]), "source_export")
         iterator = export["resources"]()
-        options = (checker, as_of, plan_tiers, plan_projection)
+        options = (checker, as_of, plan_tiers, plan_projection, use_primary_org_fallback)
         try:
             if not checker and plan_projection is None:
                 after = await _consume_pipelined(iterator, connection, stage, origin, counts, options)

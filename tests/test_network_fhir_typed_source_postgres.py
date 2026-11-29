@@ -169,8 +169,56 @@ async def test_strict_subject_reference_and_acceptance_boundaries(monkeypatch):
         actual = await case.writer.fetch(
             "SELECT resource_id,provider_id,reference_rows FROM " + stage.relation("pairs") + " ORDER BY resource_id"
         )
-        assert [tuple(row) for row in actual] == [
+        assert [tuple(pair_row) for pair_row in actual] == [
             ("absolute", "1234567893", 1),
+            ("mixed-locations", "1234567893", 2),
+            ("participant", "1000000004", 1),
+            ("role-office", "1234567893", 1),
+        ]
+        assert stage.document["counts"]["provider_only_roles"] == 1
+
+
+@pytest.mark.parametrize("force_sql_fallback", [False, True])
+async def test_primary_organization_affiliation_fallback_replays_cleanly(monkeypatch, force_sql_fallback):
+    from process import network_fhir_typed_contract as typed_contract
+
+    def _fallback_rows(edition, dataset):
+        resource_rows = _strict_rows(edition, dataset)
+        resource_rows.append(
+            _resource(
+                "OrganizationAffiliation",
+                "empty-participant",
+                {
+                    "participating_organization_ref": "",
+                    "organization_ref": "Organization/provider-org",
+                    "network_refs": ["Organization/network-one"],
+                    "location_refs": ["Location/office-one"],
+                },
+                dataset,
+            )
+        )
+        return resource_rows
+
+    monkeypatch.setattr(source, "_edition_rows", _fallback_rows)
+    monkeypatch.setattr(
+        typed_contract,
+        "PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS",
+        frozenset({source.SOURCE}),
+    )
+    if force_sql_fallback:
+        monkeypatch.setattr(typed, "_prepare_typed_copy_page_fast", lambda *_args, **_kwargs: None)
+    async with (
+        source_witness_case(monkeypatch, named=True) as case,
+        case.writer.transaction(isolation="repeatable_read"),
+        _replayed_graph(case) as stage,
+    ):
+        actual = await case.writer.fetch(
+            "SELECT resource_id,provider_id,reference_rows FROM " + stage.relation("pairs") + " ORDER BY resource_id"
+        )
+        assert [tuple(pair_row) for pair_row in actual] == [
+            ("absolute", "1234567893", 1),
+            ("empty-participant", "1000000004", 1),
+            ("missing-participant", "1000000491", 1),
             ("mixed-locations", "1234567893", 2),
             ("participant", "1000000004", 1),
             ("role-office", "1234567893", 1),

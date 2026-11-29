@@ -258,6 +258,62 @@ def test_prepare_typed_fhir_copy_page_encodes_binary_copy():
     )
 
 
+def _affiliation_witness_entry(resource_id, payload_by_field):
+    return {
+        "dataset_id": "ds-1",
+        "resource_type": "OrganizationAffiliation",
+        "resource_id": resource_id,
+        "payload_hash": "a" * 64,
+        "payload_json": json.dumps(payload_by_field, separators=(",", ":")),
+        "acquired_resource_sha256": None,
+    }
+
+
+def test_prepare_typed_fhir_copy_page_primary_organization_fallback():
+    """Verify OrganizationAffiliation.organization_ref fallback only activates when requested."""
+    native = _native()
+    if not hasattr(native, "prepare_typed_fhir_copy_page"):
+        pytest.skip("prepare_typed_fhir_copy_page not built in active extension")
+    witness_rows = (
+        _affiliation_witness_entry(
+            "aff-1",
+            {
+                "active": True,
+                "organization_ref": "Organization/provider-primary",
+                "participating_organization_ref": None,
+                "network_refs": ["Organization/net-1"],
+                "location_refs": ["Location/loc-1"],
+            },
+        ),
+        _affiliation_witness_entry(
+            "aff-2",
+            {
+                "active": True,
+                "organization_ref": "Organization/parent-org",
+                "participating_organization_ref": "Organization/provider-part",
+                "network_refs": ["Organization/net-1"],
+                "location_refs": ["Location/loc-1"],
+            },
+        ),
+    )
+    kinds = (["OrganizationAffiliation"], ["OrganizationAffiliation"])
+    strict_copy = native.prepare_typed_fhir_copy_page(witness_rows, ("ds-1", "src-1"), kinds, None, False, 65536)
+    fallback_copy = native.prepare_typed_fhir_copy_page(
+        witness_rows, ("ds-1", "src-1"), kinds, None, (False, True), 65536
+    )
+    assert strict_copy is not None and fallback_copy is not None
+    assert b"Organization/provider-primary" not in strict_copy[0]
+    assert b"Organization/provider-primary" in fallback_copy[0]
+    assert b"Organization/provider-part" in fallback_copy[0]
+    assert b"Organization/parent-org" not in fallback_copy[0]
+
+    bad_witness_rows = (_affiliation_witness_entry("aff-bad", {"active": True, "organization_ref": 42}),)
+    assert (
+        native.prepare_typed_fhir_copy_page(bad_witness_rows, ("ds-1", "src-1"), kinds, None, (False, True), 65536)
+        is None
+    )
+
+
 @pytest.mark.parametrize("completion_v3", [False, True])
 def test_validate_and_prepare_typed_fhir_page_match_python_semantics(completion_v3):
     native = _native()

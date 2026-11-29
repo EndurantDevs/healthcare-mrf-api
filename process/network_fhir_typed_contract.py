@@ -7,12 +7,21 @@ from datetime import date
 
 from process.network_address_projection import _identifier
 from process.network_fhir_source_witness_contract import source_origin
+from process.provider_directory_anthem import SOURCE_ID as ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID
 
 POLICY = "fhir-direct-network-office-v3"
 DERIVATION_VERSION = 3
 CONTRACT = "registry-fhir-typed-graph-v3"
 PLAN_TIER_CONTRACT = "registry-fhir-typed-graph-v4"
 PLAN_TIER_NETWORK_POLICY = "uhc-plan-tier-network-v1"
+PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset({ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID})
+
+
+def uses_primary_organization_affiliation(source_id):
+    """Allow OrganizationAffiliation.organization fallback only for verified sources that omit participatingOrganization."""
+    return type(source_id) is str and source_id in PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS
+
+
 KINDS = ("Location", "Organization", "OrganizationAffiliation", "Practitioner", "PractitionerRole")
 ADDRESS_FIELDS = ("first_line", "second_line", "city_name", "state_name", "postal_code", "country_code")
 CELL_COLUMNS = (

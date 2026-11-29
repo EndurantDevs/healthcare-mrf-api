@@ -18,6 +18,7 @@ PRIMARY KEY(resource_type,resource_id,network_source_key,location_resource_id)""
 _TEXT_FIELDS = (
     "practitioner_ref",
     "participating_organization_ref",
+    "organization_ref",
     "period_start",
     "period_end",
     "status",
@@ -50,7 +51,17 @@ def _selected_json(fields):
     return "jsonb_build_object(" + ",".join("'" + key + "',raw->'" + key + "'" for key in fields) + ")"
 
 
-def _project_sql(plan_tiers=False):
+def _affiliation_projection_clauses(role_fields, use_primary_org_fallback):
+    if not use_primary_org_fallback:
+        return "", "p->>'participating_organization_ref'"
+    return (
+        "\n WHEN resource_type='OrganizationAffiliation' THEN " + _selected_json(role_fields + ("organization_ref",)),
+        "COALESCE(NULLIF(p->>'participating_organization_ref',''),p->>'organization_ref')",
+    )
+
+
+def _project_sql(plan_tiers=False, *, use_primary_org_fallback=False):
+    """Build the SQL projection template for one typed FHIR cell capture mode."""
     # The plan pass has already validated the selector and stored its deduplicated references.
     plan_references = ",plan.network_refs AS plan_network_refs" if plan_tiers else ""
     plan_join = (
@@ -60,6 +71,7 @@ def _project_sql(plan_tiers=False):
         else ""
     )
     role_fields = _ROLE_FIELDS + (("network_key_id",) if plan_tiers else ())
+    affiliation_branch, affiliation_subject_sql = _affiliation_projection_clauses(role_fields, use_primary_org_fallback)
     extra_references = (
         "||ARRAY(SELECT ref FROM jsonb_array_elements_text(coalesce(plan_network_refs,'[]'::jsonb)) ref "
         "WHERE NOT coalesce(nullif(p->'network_refs','null'::jsonb),'[]'::jsonb) ? ref) "
@@ -83,6 +95,7 @@ def _project_sql(plan_tiers=False):
         + """
  WHEN resource_type='Location' THEN """
         + _selected_json(("status", *ADDRESS_FIELDS))
+        + affiliation_branch
         + """
  ELSE """
         + _selected_json(role_fields)
@@ -94,7 +107,9 @@ def _project_sql(plan_tiers=False):
         + """ )
 SELECT resource_type,resource_id,payload_hash,p->>'npi',(p->>'active')::boolean,
 CASE WHEN resource_type='PractitionerRole' THEN p->>'practitioner_ref'
- WHEN resource_type='OrganizationAffiliation' THEN p->>'participating_organization_ref' END,
+ WHEN resource_type='OrganizationAffiliation' THEN """
+        + affiliation_subject_sql
+        + """ END,
 ARRAY(SELECT jsonb_array_elements_text(coalesce(nullif(p->'network_refs','null'::jsonb),'[]'::jsonb)))"""
         + extra_references
         + """,
@@ -108,6 +123,7 @@ FROM parsed WHERE """
 
 
 PROJECT_SQL = _project_sql()
+PRIMARY_ORG_PROJECT_SQL = _project_sql(use_primary_org_fallback=True)
 PLAN_TIER_PROJECT_SQL = _project_sql(True)
 
 DATE_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2}))?$"

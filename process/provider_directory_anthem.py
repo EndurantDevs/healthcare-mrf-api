@@ -8,6 +8,7 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 API_BASE = "https://totalview.healthos.elevancehealth.com/resources/unregistered/api/v1/fhir/cms_mandate/mcd"
 TOKEN_URL = "https://totalview.healthos.elevancehealth.com/client.oauth2/unregistered/api/v1/token"
 DOC_URL = "https://www.anthem.com/content/dam/digital/developers-portal/Anthem-IOProviderDirectoryAndFormulary-API-Documentation.pdf"
+SOURCE_ID = "pdfhir_d09f9fa3d4c8e3ecee8c907b"
 RESOURCES = (
     "InsurancePlan",
     "PractitionerRole",

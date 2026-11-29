@@ -25,7 +25,7 @@ def test_registered_source_and_profile_catalog_have_one_exact_endpoint(monkeypat
     entry = next(
         item for item in provider_directory_source_catalog()["items"] if item["entry_id"] == "anthem-provider-directory"
     )
-    assert source_by_field["source_id"] == SOURCE_ID
+    assert source_by_field["source_id"] == SOURCE_ID == importer.anthem.SOURCE_ID
     assert entry["source_ids"] == [SOURCE_ID]
     assert entry["canonical_base"] == source_by_field["canonical_api_base"] == importer.anthem.API_BASE
     assert entry["runnable"] and entry["profile_enabled"]
@@ -38,6 +38,37 @@ def test_registered_source_and_profile_catalog_have_one_exact_endpoint(monkeypat
         source_by_field[field] is None for field in ("is_medicare_advantage", "is_medicaid_mco", "is_chip", "is_qhp")
     )
     assert not importer._is_seed_row_query_match(rows[0], "unrelated payer")
+
+
+def test_anthem_typed_affiliation_primary_organization_fallback():
+    from datetime import date
+
+    from process.network_fhir_typed_contract import uses_primary_organization_affiliation
+    from process.network_fhir_typed_source import _raw_projection
+
+    assert uses_primary_organization_affiliation(SOURCE_ID)
+    assert not uses_primary_organization_affiliation("pdfhir_other")
+    affiliation_by_field = {
+        "resource_type": "OrganizationAffiliation",
+        "resource_id": "aff-1",
+        "payload_hash": "a" * 64,
+        "payload_json": json.dumps(
+            {
+                "active": True,
+                "organization_ref": "Organization/org-primary",
+                "participating_organization_ref": None,
+                "network_refs": ["Organization/net-1"],
+                "location_refs": ["Location/loc-1"],
+            }
+        ),
+        "site_id": None,
+    }
+    strict_cells, strict_checks = _raw_projection(affiliation_by_field, importer.anthem.API_BASE, date(2026, 11, 7))
+    fallback_cells, fallback_checks = _raw_projection(
+        affiliation_by_field, importer.anthem.API_BASE, date(2026, 11, 7), use_primary_org_fallback=True
+    )
+    assert strict_cells[5] is None and strict_checks[3] is None
+    assert fallback_cells[5] == "Organization/org-primary" and fallback_checks[3] == "org-primary"
 
 
 @pytest.mark.parametrize(
