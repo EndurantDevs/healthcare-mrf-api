@@ -494,3 +494,77 @@ async def test_codesets_cancel_stop_probe_uses_exact_worker_identity_for_recorde
     presence.assert_called_once_with(
         {"run_id": RUN_ID, "importer": "code-sets", "status": "canceling", "queue": "arq:CodeSets"}
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_stopped", "redis_ok", "expected_terminalized"),
+    [
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+    ],
+)
+async def test_active_cancel_checks_exact_stop_proof_when_kubernetes_sweep_is_empty(
+    monkeypatch, worker_stopped, redis_ok, expected_terminalized
+):
+    run_by_field = {
+        "run_id": RUN_ID,
+        "importer": "provider-directory-fhir",
+        "status": "running",
+        "metrics": {},
+    }
+    monkeypatch.setattr(control_imports, "_set_cancel_flag", AsyncMock(return_value={"redis": redis_ok}))
+    monkeypatch.setattr(
+        control_imports,
+        "_remove_queued_job",
+        AsyncMock(return_value={"redis": True, "removed": True, "deleted_keys": 3}),
+    )
+    monkeypatch.setattr(
+        control_imports,
+        "_delete_active_worker_jobs",
+        AsyncMock(return_value={"enabled": True, "namespace": "example-ns", "deleted": 0, "items": []}),
+    )
+    stop_probe = AsyncMock(return_value=worker_stopped)
+    monkeypatch.setattr(control_imports, "_is_canceled_worker_stopped", stop_probe)
+
+    signal_by_name = await control_imports._cancel_signal_for_run(
+        run_by_field, run_id=RUN_ID, is_pending_adapter=False, is_queued_arq=False
+    )
+
+    stop_probe.assert_awaited_once_with(run_by_field)
+    assert signal_by_name["kubernetes"]["worker_stopped"] is worker_stopped
+    assert control_imports._has_terminalized_active_worker_cancel_signal(signal_by_name) is expected_terminalized
+
+
+@pytest.mark.parametrize(
+    "cancel_signal",
+    [
+        {"redis": True, "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": False}},
+        {"redis": False, "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True}},
+        {
+            "redis": True,
+            "arq_cleanup": {"identity_mismatch": True},
+            "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+        },
+        {
+            "redis": True,
+            "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True, "error": "k8s error"},
+        },
+        {
+            "redis": True,
+            "kubernetes": {"enabled": True, "deleted": True, "items": [], "worker_stopped": True},
+        },
+        {
+            "redis": True,
+            "kubernetes": {
+                "enabled": True,
+                "deleted": 0,
+                "items": [{"deleted": False, "reason": "active"}],
+                "worker_stopped": True,
+            },
+        },
+    ],
+)
+def test_active_worker_stop_proof_rejects_incomplete_or_conflicting_signals(cancel_signal):
+    assert not control_imports._has_terminalized_active_worker_cancel_signal(cancel_signal)

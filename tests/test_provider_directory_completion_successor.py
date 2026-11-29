@@ -416,3 +416,83 @@ async def test_postal_completion_with_copying_conversion_still_enforces_zero_fet
     transition_receipt = await _transition(case, counts_by_type)
     assert transition_receipt["rows"] == sum(counts_by_type.values())
     assert case.control_reads == [FAILED, completion_one_id, parent_run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("leaf_status", "cancel_signal"),
+    [
+        (
+            "canceled",
+            {
+                "redis": True,
+                "arq_cleanup": {"redis": True, "removed": True, "deleted_keys": 3},
+                "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+            },
+        ),
+        ("cancelled", {"redis": True, "kubernetes": {"enabled": True, "deleted": 1, "items": []}}),
+    ],
+)
+async def test_postal_completion_successor_allows_canceled_completion_leaf_with_stop_proof(
+    case, monkeypatch, leaf_status, cancel_signal
+):
+    counts_by_type, parent_run_id, completion_one_id = _postal_completion_case(
+        case, monkeypatch, parent_status="canceled", completion_hops=2
+    )
+    case.runs[0].update(
+        status=leaf_status,
+        postal_error_code=None,
+        error_message=None,
+        metrics={"resource_rows": {}, "cancel_signal": cancel_signal},
+    )
+    before_checkpoints = deepcopy(case.checkpoints)
+    transition_receipt = await _transition(case, counts_by_type)
+    assert transition_receipt["rows"] == sum(counts_by_type.values())
+    assert case.header["import_run_id"] == FAILED and case.checkpoints == before_checkpoints
+    assert case.control_reads == [FAILED, completion_one_id, parent_run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing-signal",
+        "unstopped-worker",
+        "redis-false",
+        "identity-mismatch",
+        "non-zero-rows",
+        "fetch-evidence",
+        "handoff",
+    ],
+)
+async def test_postal_completion_successor_rejects_unproven_canceled_completion_leaf(case, monkeypatch, damage):
+    counts_by_type, _parent_run_id, _completion_one_id = _postal_completion_case(
+        case, monkeypatch, parent_status="canceled", completion_hops=2
+    )
+    metrics_by_name = {
+        "resource_rows": {},
+        "cancel_signal": {
+            "redis": True,
+            "arq_cleanup": {"redis": True, "removed": True},
+            "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+        },
+    }
+    match damage:
+        case "missing-signal":
+            del metrics_by_name["cancel_signal"]
+        case "unstopped-worker":
+            metrics_by_name["cancel_signal"]["kubernetes"]["worker_stopped"] = False
+        case "redis-false":
+            metrics_by_name["cancel_signal"]["redis"] = False
+        case "identity-mismatch":
+            metrics_by_name["cancel_signal"]["arq_cleanup"]["identity_mismatch"] = True
+        case "non-zero-rows":
+            metrics_by_name["resource_rows"] = {"Location": 1}
+        case "fetch-evidence":
+            metrics_by_name["resource_fetch_stats"] = {"Location": {"requests": 1}}
+        case "handoff":
+            metrics_by_name["source_candidate_handoffs"] = {DATASET: {"document": {}}}
+    case.runs[0].update(status="canceled", postal_error_code=None, error_message=None, metrics=metrics_by_name)
+    with pytest.raises(GenericCandidateError, match="transition_completion_lineage_changed"):
+        await _transition(case, counts_by_type)
+    assert not case.writes

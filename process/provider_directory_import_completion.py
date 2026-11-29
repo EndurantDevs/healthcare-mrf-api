@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from sqlalchemy import text
 
+from process.control_cancel import has_terminalized_active_worker_cancel_signal
 from process.import_completion_policy import (
     completion_receipt,
     validate_completion_receipt,
@@ -140,23 +141,33 @@ def _settled_attempt(directory, candidate, previous_row, run_id):
     return previous, params, metrics_by_key
 
 
-def _failed_completion_parent(previous, params, metrics, request):
+def _failed_completion_parent(previous_run, params_by_name, metrics_by_name, completion_request):
     """Follow only an admitted completion attempt that cannot enter acquisition."""
-    historical = validate_completion_request(params["import_completion"])
-    parent_id = previous.get("retry_of_run_id")
-    rows = metrics.get("resource_rows")
+    historical = validate_completion_request(params_by_name["import_completion"])
+    parent_id = previous_run.get("retry_of_run_id")
+    resource_rows = metrics_by_name.get("resource_rows")
+    is_canceled_completion = previous_run["status"] in {
+        "canceled",
+        "cancelled",
+    } and has_terminalized_active_worker_cancel_signal(metrics_by_name.get("cancel_signal"))
+    has_no_fetch_stats = (
+        metrics_by_name.get("resource_fetch_stats") in (None, {})
+        if is_canceled_completion
+        else metrics_by_name.get("resource_fetch_stats") == {}
+    )
     _require(
-        previous["status"] == "failed"
-        and params.get("allow_retained_pagination_reset") is False
-        and type(rows) is dict
-        and rows.keys() <= request["retained_counts"].keys()
-        and all(type(count) is int and count == 0 for count in rows.values())
-        and metrics.get("resource_fetch_stats") == {}
+        (previous_run["status"] == "failed" or is_canceled_completion)
+        and params_by_name.get("allow_retained_pagination_reset") is False
+        and type(resource_rows) is dict
+        and resource_rows.keys() <= completion_request["retained_counts"].keys()
+        and all(type(count) is int and count == 0 for count in resource_rows.values())
+        and has_no_fetch_stats
+        and not metrics_by_name.get("source_candidate_handoffs")
         and parent_id == historical["retry_of_run_id"]
-        and params.get("retry_of_run_id") == parent_id
-        and parent_id != previous["run_id"]
-        and {key: value for key, value in historical.items() if key != "retry_of_run_id"}
-        == {key: value for key, value in request.items() if key != "retry_of_run_id"},
+        and params_by_name.get("retry_of_run_id") == parent_id
+        and parent_id != previous_run["run_id"]
+        and {key: field_value for key, field_value in historical.items() if key != "retry_of_run_id"}
+        == {key: field_value for key, field_value in completion_request.items() if key != "retry_of_run_id"},
         "completion_ancestor_changed",
     )
     return parent_id

@@ -63,8 +63,10 @@ from process.control_cancel import (
     _cancel_state_by_name,
     cancel_attempt_statement,
     has_committed_code_sets_cancel_reservation,
+    has_terminalized_active_worker_cancel_signal,
     is_queued_code_sets_cancel,
     is_queued_code_sets_cancel_reserved,
+    needs_active_worker_stop_proof,
 )
 from process.control_lifecycle import (
     _SOURCE_PROFILE_IMPORTERS_BY_MODULE,
@@ -4595,6 +4597,11 @@ async def _cancel_signal_for_run(
         queued_signal_by_name["cancel_flag"] = cancel_flag_by_name
         queued_signal_by_name["kubernetes"] = kubernetes_signal_by_name
         return queued_signal_by_name
+    if needs_active_worker_stop_proof(kubernetes_signal_by_name):
+        kubernetes_signal_by_name = {
+            **kubernetes_signal_by_name,
+            "worker_stopped": await _is_canceled_worker_stopped(current_run),
+        }
     return {
         **cancel_flag_by_name,
         "arq_cleanup": queued_signal_by_name,
@@ -4617,23 +4624,7 @@ async def _is_canceled_worker_stopped(run: dict[str, Any]) -> bool:
 
 
 def _has_terminalized_active_worker_cancel_signal(cancel_signal: dict[str, Any]) -> bool:
-    kubernetes = cancel_signal.get("kubernetes") if isinstance(cancel_signal, dict) else None
-    if not isinstance(kubernetes, dict) or not kubernetes.get("enabled"):
-        return False
-    if kubernetes.get("errors"):
-        return False
-    try:
-        deleted = int(kubernetes.get("deleted") or 0)
-    except TypeError, ValueError:
-        deleted = 0
-    if deleted > 0:
-        return True
-    items = kubernetes.get("items")
-    if not isinstance(items, list) or not items:
-        return False
-    return all(
-        isinstance(item, dict) and not item.get("deleted") and item.get("reason") == "terminal" for item in items
-    )
+    return has_terminalized_active_worker_cancel_signal(cancel_signal)
 
 
 def _is_queued_arq_cancel_completed(cancel_signal: dict[str, Any]) -> bool:
