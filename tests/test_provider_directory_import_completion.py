@@ -613,3 +613,57 @@ async def test_postal_retained_completion_fails_closed_without_durable_evidence(
     directory, candidate, request_by_field = _postal_completion_case(**overrides_by_field)
     with pytest.raises(CompletionNotAccepted, match=error_pattern):
         await retained_completion(directory, candidate, request_by_field, retry_of_run_id="example-parent")
+
+
+@pytest.mark.asyncio
+async def test_canceled_finalization_with_stop_proof_uses_the_linked_acquisition_evidence(control_attempts):
+    case = control_attempts
+    case.failed["status"] = "canceled"
+    case.failed["metrics"] = {
+        "resource_rows": {},
+        "cancel_signal": {
+            "redis": True,
+            "arq_cleanup": {"redis": True, "removed": True, "deleted_keys": 3},
+            "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+        },
+    }
+    status, metrics, path = await _attempt_evidence(case)
+    assert status == "failed"
+    assert metrics["resource_fetch_stats"]["Organization"]["pagination_cooldown_retries"] == 4
+    assert path == [case.failed["run_id"], case.acquisition["run_id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    ["worker-not-stopped", "redis-false", "identity-mismatch", "rows-written", "fetch-evidence", "handoff"],
+)
+async def test_canceled_finalization_refuses_missing_stop_proof_or_write_evidence(control_attempts, damage):
+    from process.provider_directory_import_completion import CompletionNotAccepted
+
+    case = control_attempts
+    case.failed["status"] = "canceled"
+    metrics_by_name = {
+        "resource_rows": {},
+        "cancel_signal": {
+            "redis": True,
+            "arq_cleanup": {"redis": True, "removed": True},
+            "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+        },
+    }
+    match damage:
+        case "worker-not-stopped":
+            metrics_by_name["cancel_signal"]["kubernetes"]["worker_stopped"] = False
+        case "redis-false":
+            metrics_by_name["cancel_signal"]["redis"] = False
+        case "identity-mismatch":
+            metrics_by_name["cancel_signal"]["arq_cleanup"]["identity_mismatch"] = True
+        case "rows-written":
+            metrics_by_name["resource_rows"] = {"Organization": 1}
+        case "fetch-evidence":
+            metrics_by_name["resource_fetch_stats"] = {"Organization": {"rows_fetched": 1}}
+        case "handoff":
+            metrics_by_name["source_candidate_handoffs"] = {"example-candidate": {"document": {}}}
+    case.failed["metrics"] = metrics_by_name
+    with pytest.raises(CompletionNotAccepted, match="completion_ancestor_changed"):
+        await _attempt_evidence(case)

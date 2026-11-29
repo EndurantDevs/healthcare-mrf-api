@@ -115,6 +115,60 @@ def _cancel_state_by_name(
     }
 
 
+def _kubernetes_deleted_count(kubernetes: dict[str, Any]) -> int | None:
+    """Parse a non-negative integer Kubernetes deletion count."""
+    raw_deleted = kubernetes.get("deleted")
+    if raw_deleted is None:
+        return 0
+    if isinstance(raw_deleted, bool):
+        return None
+    try:
+        deleted = int(raw_deleted)
+    except TypeError, ValueError:
+        return None
+    return deleted if deleted >= 0 else None
+
+
+def needs_active_worker_stop_proof(kubernetes_signal: Any) -> bool:
+    """Return whether an empty Kubernetes cancel sweep still needs exact stop proof."""
+    return (
+        isinstance(kubernetes_signal, dict)
+        and bool(kubernetes_signal.get("enabled"))
+        and not kubernetes_signal.get("error")
+        and not kubernetes_signal.get("errors")
+        and _kubernetes_deleted_count(kubernetes_signal) == 0
+        and isinstance(kubernetes_signal.get("items"), list)
+        and not kubernetes_signal["items"]
+    )
+
+
+def has_terminalized_active_worker_cancel_signal(cancel_signal: Any) -> bool:
+    """Return whether Kubernetes cancel evidence proves an active worker stopped."""
+    kubernetes = cancel_signal.get("kubernetes") if isinstance(cancel_signal, dict) else None
+    if not isinstance(kubernetes, dict) or not kubernetes.get("enabled"):
+        return False
+    if kubernetes.get("error") or kubernetes.get("errors"):
+        return False
+    deleted = _kubernetes_deleted_count(kubernetes)
+    if deleted is None:
+        return False
+    if deleted > 0:
+        return True
+    items = kubernetes.get("items")
+    if not isinstance(items, list):
+        return False
+    if not items:
+        arq_cleanup = cancel_signal.get("arq_cleanup")
+        return (
+            kubernetes.get("worker_stopped") is True
+            and cancel_signal.get("redis") is True
+            and not (isinstance(arq_cleanup, dict) and arq_cleanup.get("identity_mismatch"))
+        )
+    return all(
+        isinstance(item, dict) and not item.get("deleted") and item.get("reason") == "terminal" for item in items
+    )
+
+
 def is_queued_code_sets_cancel(current):
     """Recognize an unclaimed cancellation that can resume after a signal error."""
     progress = current.get("progress") if isinstance(current.get("progress"), dict) else {}

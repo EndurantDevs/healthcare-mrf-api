@@ -1336,33 +1336,31 @@ def _is_settled_postal_run(run_record, endpoint, *, allowed_statuses=("failed",)
 
 
 def _is_postal_completion_tail(directory, runs, ancestor_ids):
-    """Recognize failed completion retries directly above a stopped postal scan."""
-    endpoint = directory.UHC_PROVIDER_DIRECTORY_BASE
+    """Recognize stopped completion retries directly above a stopped postal scan."""
+    endpoint, stop_statuses = directory.UHC_PROVIDER_DIRECTORY_BASE, ("failed", "canceled", "cancelled")
     leaf = runs[0]
     if leaf.get("postal_endpoint_scope") != endpoint or leaf.get("has_import_completion") is not True:
         return False
     _require(len(runs) == len(ancestor_ids), "transition_run_changed")
     run_by_id = {run_record["run_id"]: run_record for run_record in runs}
-    cursor_id = leaf["run_id"]
-    completion_run_ids = set()
+    cursor_id, completion_run_ids = leaf["run_id"], set()
     while cursor_id is not None and run_by_id[cursor_id].get("has_import_completion") is True:
         current_run = run_by_id[cursor_id]
-        _require(_is_settled_postal_run(current_run, endpoint, require_completion=True), "transition_run_changed")
+        is_settled = _is_settled_postal_run(
+            current_run, endpoint, allowed_statuses=stop_statuses, require_completion=True
+        )
+        _require(is_settled, "transition_run_changed")
         completion_run_ids.add(cursor_id)
         cursor_id = current_run["retry_of_run_id"]
     parent_run = run_by_id.get(cursor_id)
     _require(
         parent_run is not None
-        and _is_settled_postal_run(parent_run, endpoint, allowed_statuses=("failed", "canceled", "cancelled"))
+        and _is_settled_postal_run(parent_run, endpoint, allowed_statuses=stop_statuses)
         and (parent_run["status"] in {"canceled", "cancelled"} or _has_postal_stop_result(directory, parent_run)),
         "transition_run_changed",
     )
-    older_runs = [
-        run_record
-        for run_record in runs
-        if run_record["run_id"] not in completion_run_ids and run_record["run_id"] != cursor_id
-    ]
-    _require(all(_is_settled_postal_run(run_record, endpoint) for run_record in older_runs), "transition_run_changed")
+    older_runs = [run for run in runs if run["run_id"] not in completion_run_ids and run["run_id"] != cursor_id]
+    _require(all(_is_settled_postal_run(run, endpoint) for run in older_runs), "transition_run_changed")
     return True
 
 
@@ -1438,7 +1436,7 @@ def _verify_transition_run_rows(run_rows, run_ids, root_run_id, failed_run_id, s
     _require(
         1 <= len(run_rows) <= 64
         and run_rows[0]["run_id"] == failed_run_id
-        and run_rows[0]["status"] in {"failed", "canceled"}
+        and run_rows[0]["status"] in {"failed", "canceled", "cancelled"}
         and run_rows[0]["finished_at"] is not None
         and (
             run_rows[0]["root_run_id"] == root_run_id
@@ -1914,6 +1912,7 @@ async def _verify_postal_cursors(
         {resource: count for resource, count in expected_counts.items() if resource in ordinary_types},
         run_evidence["status"],
         owner_run_id=owner_run_id,
+        allow_canceled=bool(run_evidence.get("is_postal_completion_retry")),
     )
     return ordinary_types
 
@@ -1983,10 +1982,11 @@ async def _verify_stopped_postal_checkpoints(
 
 
 def _require_rest_transition_checkpoints(
-    checkpoint_rows, identity_by_field, expected_counts, run_status, *, owner_run_id=None
+    checkpoint_rows, identity_by_field, expected_counts, run_status, *, owner_run_id=None, allow_canceled=False
 ):
     """Retain each ordinary scan's existing cursor, owner and exact row census."""
-    _require(run_status == "failed", "transition_run_changed")
+    allowed_statuses = {"failed", "canceled", "cancelled"} if allow_canceled else {"failed"}
+    _require(run_status in allowed_statuses, "transition_run_changed")
     owner_run_id = identity_by_field["failed_run_id"] if owner_run_id is None else owner_run_id
     _require(
         len(checkpoint_rows) == len(expected_counts)
