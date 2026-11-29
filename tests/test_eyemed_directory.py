@@ -517,3 +517,170 @@ def test_search_name_matches_catalog_whitespace():
     ]
     payload = search("1", site()) | {"networkName": " Network  1 "}
     assert list(eyemed._locations(payload, "1", network["name"])) == [site()]
+
+
+def recovery_search(code, site_id):
+    return search(code, {**site(), "locationId": site_id}) | {
+        "message": "",
+        "defaultedNetworkId": None,
+        "networkSetId": "101",
+    }
+
+
+def substituted_search():
+    return recovery_search("2", "other-office") | {"defaultInd": True, "defaultedNetworkId": "2"}
+
+
+async def retain_substitution(plan, *, original=None):
+    """Create the edition layout prior to support for recovery."""
+    path = plan.root / "root" / "capture.sqlite3"
+    path.parent.mkdir()
+    with sqlite3.connect(path) as db:
+        capture = eyemed.EyeMedCapture(db, plan, False)
+        replies = iter([catalog("1", "2"), original or substituted_search(), search("2")])
+
+        async def request(_path, _payload):
+            capture.reserve()
+            return encode(next(replies))
+
+        await capture.reply("", "", request)
+        await capture.reply("1", "00001", request)
+        raw = await capture.reply("2", "00001", request)
+        capture.accept_search(raw, "2", "00001", "Network 2")
+        db.execute("DROP TABLE network_recovery")
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [1, 4])
+async def test_recovery_repeats_only_the_substituted_window(tmp_path, monkeypatch, concurrency):
+    plan = eyemed.SearchPlan(tmp_path, ("00001",), 10, 4, concurrency)
+    path = await retain_substitution(plan)
+    selected = encode(recovery_search("1", "selected-office"))
+    origin = AsyncMock(return_value=selected)
+    monkeypatch.setattr(eyemed, "_selection", lambda *_a, **_k: SimpleNamespace(proxy_id="route"))
+    monkeypatch.setattr(eyemed, "_request", origin)
+    for _ in range(2):
+        proof = await capture_with_transport(plan, Mock(), retained=True)
+        assert proof["origin_requests"] == 4
+        assert proof["recovered_substitutions_by_network"] == {"1": 1}
+        assert proof["site_memberships"] == proof["clinician_site_memberships"] == {"1": 1}
+    origin.assert_awaited_once()
+    assert origin.await_args.args[-2:] == (eyemed.ENDPOINT_SCOPE + "/search", eyemed._payload("1", "00001"))
+    with sqlite3.connect(path) as db:
+        active, done = db.execute("SELECT body,done FROM reply WHERE network='1'").fetchone()
+        original, replacement = db.execute("SELECT original,replacement FROM network_recovery").fetchone()
+        assert done == 1 and active == replacement
+        assert eyemed.zlib.decompress(original) == encode(substituted_search())
+        assert eyemed.zlib.decompress(replacement) == selected
+        (location,) = db.execute("SELECT body FROM resource WHERE family='Location'").fetchone()
+        assert json.loads(location)["identifier"][0]["value"] == "selected-office"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", ["second_default", "unbound_empty", "other_name", "bad_site", "lost_reply", "budget"]
+)
+async def test_failed_recovery_preserves_both_replies_and_stops(tmp_path, monkeypatch, failure):
+    plan = eyemed.SearchPlan(tmp_path, ("00001",), 10, 3 if failure == "budget" else 4, 1)
+    path = await retain_substitution(plan)
+    body = {
+        "second_default": substituted_search(),
+        "unbound_empty": {"messageCode": "PRV002", "message": "", "nextParams": "opaque"},
+        "other_name": recovery_search("1", "selected-office") | {"networkName": "Network 2"},
+        "bad_site": recovery_search("1", "selected-office") | {"preferredLocations": [None]},
+    }.get(failure)
+    origin = AsyncMock(side_effect=ConnectionError() if failure == "lost_reply" else None, return_value=encode(body))
+    monkeypatch.setattr(eyemed, "_selection", lambda *_a, **_k: SimpleNamespace(proxy_id="route"))
+    monkeypatch.setattr(eyemed, "_request", origin)
+    for _ in range(2):
+        with pytest.raises((ValueError, eyemed.SourceProxyError)):
+            await capture_with_transport(plan, Mock(), retained=True)
+    assert origin.await_count == int(failure != "budget")
+    with sqlite3.connect(path) as db:
+        active, done = db.execute("SELECT body,done FROM reply WHERE network='1'").fetchone()
+        assert done == 0 and eyemed.zlib.decompress(active) == encode(substituted_search())
+        assert not db.execute("SELECT id FROM resource WHERE family='Location'").fetchall()
+        assert db.execute("SELECT attempts FROM run").fetchone() == (plan.max_origin_requests,)
+        recovered = db.execute("SELECT original,replacement FROM network_recovery").fetchall()
+        if failure == "budget":
+            assert not recovered
+        else:
+            [(original, replacement)] = recovered
+            assert original == active
+            assert (eyemed.zlib.decompress(replacement) if replacement is not None else None) == (
+                None if failure == "lost_reply" else encode(body)
+            )
+
+
+@pytest.mark.asyncio
+async def test_stored_replacement_is_admitted_after_interruption(tmp_path, monkeypatch):
+    plan = eyemed.SearchPlan(tmp_path, ("00001",), 10, 4)
+    path = await retain_substitution(plan)
+    origin = AsyncMock(return_value=encode(recovery_search("1", "selected-office")))
+    monkeypatch.setattr(eyemed, "_selection", lambda *_a, **_k: SimpleNamespace(proxy_id="route"))
+    monkeypatch.setattr(eyemed, "_request", origin)
+    accept = eyemed.EyeMedCapture.accept_search
+
+    def interrupted(capture, *args, recovery=False):
+        if recovery:
+            raise asyncio.CancelledError
+        return accept(capture, *args)
+
+    with monkeypatch.context() as before_restart:
+        before_restart.setattr(eyemed.EyeMedCapture, "accept_search", interrupted)
+        with pytest.raises(asyncio.CancelledError):
+            await capture_with_transport(plan, Mock(), retained=True)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT done FROM reply WHERE network='1'").fetchone() == (0,)
+    proof = await capture_with_transport(plan, Mock(), retained=True)
+    assert proof["origin_requests"] == 4
+    assert proof["recovered_substitutions_by_network"] == {"1": 1}
+    origin.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"defaultedNetworkId": "1"},
+        {"defaultInd": 1},
+        {"networkName": "Network 1"},
+        {"networkSetId": None},
+        {"preferredLocations": None},
+        {"zipClassSortedLocations": []},
+        {"networkId": "3", "defaultedNetworkId": "3", "networkName": "Network 3"},
+        {"networkId": "1", "defaultedNetworkId": "1", "networkName": "Network 1"},
+    ],
+)
+def test_ambiguous_substitution_is_ineligible(overrides):
+    networks = eyemed._networks(encode(catalog("1", "2")))
+    assert not eyemed._is_network_substitution(substituted_search() | overrides, "1", networks)
+
+
+@pytest.mark.asyncio
+async def test_fresh_substitution_uses_the_same_search_and_honors_destination_hold(tmp_path, monkeypatch):
+    plan = eyemed.SearchPlan(tmp_path, ("00001",), 10, 4)
+    search_requests = []
+    release = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+
+    async def origin(_http, route, admission, binding, _url, payload):
+        if payload is None:
+            return encode(catalog("1", "2"))
+        search_requests.append(payload)
+        if len(search_requests) == 1:
+            return encode(substituted_search())
+        admission.record_hold(release, True)
+        binding.defer(route.proxy_id, release)
+        raise eyemed.SourceProxyUnavailable(release)
+
+    monkeypatch.setattr(eyemed, "_selection", lambda *_a, **_k: SimpleNamespace(proxy_id="route"))
+    monkeypatch.setattr(eyemed, "_request", origin)
+    with pytest.raises(eyemed.SourceProxyUnavailable) as held:
+        await capture_with_transport(plan, Mock())
+    assert held.value.retry_not_before == release
+    with pytest.raises(ValueError, match="recovery_indeterminate"):
+        await capture_with_transport(plan, Mock(), retained=True)
+    assert search_requests == [eyemed._payload("1", "00001")] * 2
+    with sqlite3.connect(tmp_path / "root" / "capture.sqlite3") as db:
+        assert db.execute("SELECT attempts FROM run").fetchone() == (3,)
+        assert db.execute("SELECT network,zip,replacement FROM network_recovery").fetchall() == [("1", "00001", None)]

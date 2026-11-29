@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import zlib
+from collections import deque
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from itertools import product
@@ -152,6 +153,40 @@ def _locations(payload_by_field, code, name):
         yield from items
 
 
+def _is_network_substitution(response, code, networks):
+    if (
+        not isinstance(response, dict)
+        or response.get("messageCode") != "PRV001"
+        or response.get("defaultInd") is not True
+    ):
+        return False
+    other = response.get("networkId")
+    if (
+        not isinstance(other, str)
+        or other == code
+        or other not in networks
+        or response.get("defaultedNetworkId") != other
+        or response.get("networkName") != networks[other]["name"]
+        or response.get("message") != ""
+        or not isinstance(response.get("networkSetId"), str)
+        or not re.fullmatch(r"[0-9]+", response["networkSetId"])
+    ):
+        return False
+    refreshed = response.get("lastRefreshedDate")
+    if refreshed is not None and (type(refreshed) is not str or len(refreshed) > 64):
+        return False
+    location_groups = [response.get(key) for key in LOCATION_ARRAYS]
+    if not all(isinstance(sites, list) for sites in location_groups) or not any(location_groups):
+        return False
+    # A malformed response must still stop before another search is admitted.
+    for sites in location_groups:
+        for site in sites:
+            if not isinstance(site, dict):
+                return False
+            deque(site_resources(site, other), maxlen=0)
+    return True
+
+
 class EyeMedCapture:
     def __init__(self, db, plan, is_retained):
         self.db = db
@@ -174,13 +209,27 @@ class EyeMedCapture:
         if db.execute("SELECT scope FROM run").fetchall() != [(plan.identity(),)]:
             raise ValueError("eyemed_directory_retained_scope_changed")
 
-    def reserve(self):
-        """Charge each attempt against the durable run budget before egress."""
+        db.execute("""CREATE TABLE IF NOT EXISTS network_recovery(
+                      network TEXT, zip TEXT, original BLOB NOT NULL, replacement BLOB,
+                      PRIMARY KEY(network,zip)) WITHOUT ROWID""")
+
+    def reserve(self, recovery=None):
+        """Charge each attempt and reserve any single-use recovery before egress."""
         with self.db:
             if not self.db.execute(
                 "UPDATE run SET attempts=attempts+1 WHERE attempts<?", (self.plan.max_origin_requests,)
             ).rowcount:
                 raise SourceProxyError("eyemed_directory_request_budget_exhausted")
+            if (
+                recovery is not None
+                and self.db.execute(
+                    "INSERT INTO network_recovery(network,zip,original) SELECT network,zip,body FROM reply "
+                    "WHERE network=? AND zip=? AND done=0",
+                    recovery,
+                ).rowcount
+                != 1
+            ):
+                raise ValueError("eyemed_directory_recovery_window_missing")
 
     async def reply(self, code, zip_code, request):
         """Save successful reply bytes before parsing, including unexpected application errors."""
@@ -219,9 +268,22 @@ class EyeMedCapture:
             records(),
         )
 
-    def accept_search(self, raw, code, zip_code, name):
+    def accept_search(self, raw, code, zip_code, name, *, recovery=False):
         """Normalize and admit an entire search in one local transaction."""
         payload_by_field = strict_json(raw)
+        if recovery and not (
+            isinstance(payload_by_field, dict)
+            and payload_by_field.get("messageCode") == "PRV001"
+            and payload_by_field.get("networkId") == code
+            and payload_by_field.get("networkName") == name
+            and payload_by_field.get("message") == ""
+            and isinstance(payload_by_field.get("networkSetId"), str)
+            and re.fullmatch(r"[0-9]+", payload_by_field["networkSetId"])
+            and payload_by_field.get("defaultInd") is False
+            and "defaultedNetworkId" in payload_by_field
+            and payload_by_field["defaultedNetworkId"] is None
+        ):
+            raise ValueError("eyemed_directory_recovery_network_mismatch")
         if (
             isinstance(payload_by_field, dict)
             and payload_by_field.keys() == {"messageCode", "message", "nextParams"}
@@ -249,6 +311,12 @@ class EyeMedCapture:
             refreshed = payload_by_field.get("lastRefreshedDate")
             if refreshed is not None and (type(refreshed) is not str or len(refreshed) > 64):
                 raise ValueError("eyemed_directory_refresh_date_invalid")
+            if recovery:
+                self.db.execute(
+                    "UPDATE reply SET body=(SELECT replacement FROM network_recovery "
+                    "WHERE network=reply.network AND zip=reply.zip) WHERE network=? AND zip=?",
+                    (code, zip_code),
+                )
             status = 4 if payload_by_field["networkId"] is None else 1
             self.db.execute(
                 "UPDATE reply SET done=?,refreshed=? WHERE network=? AND zip=?", (status, refreshed, code, zip_code)
@@ -284,6 +352,35 @@ class EyeMedCapture:
         if self.failure is not None:
             raise RuntimeError("eyemed_directory_capture_stopped")
 
+    async def _accept_window(self, code, zip_code, networks, request):
+        raw = await self.reply(code, zip_code, request)
+        name = networks[code]["name"]
+        try:
+            self.accept_search(raw, code, zip_code, name)
+            return
+        except ValueError:
+            if not _is_network_substitution(strict_json(raw), code, networks):
+                raise
+
+        window = code, zip_code
+        saved = self.db.execute("SELECT replacement FROM network_recovery WHERE network=? AND zip=?", window).fetchone()
+        if saved is None:
+            raw = await request("search", _payload(*window), recovery=window)
+            with self.db:
+                if (
+                    self.db.execute(
+                        "UPDATE network_recovery SET replacement=? WHERE network=? AND zip=? AND replacement IS NULL",
+                        (zlib.compress(raw, level=1), *window),
+                    ).rowcount
+                    != 1
+                ):
+                    raise ValueError("eyemed_directory_recovery_reservation_missing")
+        elif saved[0] is None:
+            raise ValueError("eyemed_directory_recovery_indeterminate")
+        else:
+            raw = zlib.decompress(saved[0])
+        self.accept_search(raw, code, zip_code, name, recovery=True)
+
     async def _collect_windows(self, networks_by_id, request, cancel_check, progress):
         searches = product(self.plan.zip_codes, sorted(networks_by_id))
         windows_by_network = dict.fromkeys(networks_by_id, 0)
@@ -298,8 +395,7 @@ class EyeMedCapture:
                         "SELECT done FROM reply WHERE network=? AND zip=?", (code, zip_code)
                     ).fetchone()
                     if accepted not in {(1,), (2,), (3,), (4,)}:
-                        raw = await self.reply(code, zip_code, request)
-                        self.accept_search(raw, code, zip_code, networks_by_id[code]["name"])
+                        await self._accept_window(code, zip_code, networks_by_id, request)
                     windows_by_network[code] += 1
                     completed = sum(windows_by_network.values())
                     if completed % 100 == 0 or completed == planned:
@@ -359,6 +455,9 @@ class EyeMedCapture:
                 self.db.execute(
                     "SELECT network, count(*) FROM resource WHERE family='PractitionerRole' GROUP BY network"
                 )
+            ),
+            "recovered_substitutions_by_network": dict(
+                self.db.execute("SELECT network,count(*) FROM network_recovery GROUP BY network")
             ),
             "publisher_prv001_null_network_empty_by_network": dict(
                 self.db.execute("SELECT network,count(*) FROM reply WHERE done=4 GROUP BY network")
@@ -441,20 +540,21 @@ class EyeMedTransport:
                 self.active_routes.add(route.proxy_id)
                 return route
 
-    async def request(self, path, payload):
+    async def request(self, path, payload, *, recovery=None):
         """Count each request attempt against the search budget."""
         url = f"{ENDPOINT_SCOPE}/{path}"
         route = await self._available_route(url)
         try:
-            for attempt in range(3):
-                await self.admission.admit(self.capture.reserve)
+            attempts = 1 if recovery is not None else 3
+            for attempt in range(attempts):
+                await self.admission.admit(lambda: self.capture.reserve(recovery))
                 self.in_flight += 1
                 self.capture.peak_in_flight = max(self.capture.peak_in_flight, self.in_flight)
                 self.capture.used_proxy_ids.add(route.proxy_id)
                 try:
                     return await _request(self.session, route, self.admission, self.binding, url, payload)
                 except aiohttp.ClientError, TimeoutError, ConnectionError:
-                    if attempt == 2:
+                    if attempt + 1 == attempts:
                         raise SourceProxyError("eyemed_directory_transport_unavailable") from None
                 finally:
                     self.in_flight -= 1
