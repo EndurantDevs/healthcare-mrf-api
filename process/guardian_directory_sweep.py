@@ -344,6 +344,10 @@ async def _sweep(capture, region, selector, tile, request, counts_by_outcome):
     keys, located = _observe(capture, scope, cards, tile.center, radius, admit_positions=has_consistent_count)
     if not has_consistent_count:
         capture.record_gap(window_parts, "search_cardinality_mismatch", count, keys, _observed_span(cards, radius))
+        if radius > RADII[0] and tile.depth < 24:
+            for child in tile.split():
+                await _sweep(capture, region, selector, child, request, counts_by_outcome)
+            capture.clear_gap(window_parts)
         return
     if len(cards) == count:
         if located:
@@ -437,6 +441,11 @@ def _neighbor_centers(center):
 def _is_gap_closed(capture, window_parts, count, keys, reason):
     scope, bounds = window_parts
     tile = GeoTile(*bounds)
+    if reason == "search_cardinality_mismatch":
+        if capture.covers_tile(scope, tile.center, _extent(tile)):
+            capture.clear_gap(window_parts)
+            return True
+        return False
     observed = keys.total()
     if observed > count:
         return False
@@ -511,6 +520,11 @@ class DenseWindow:
         reported, cards = page
         scope = self.cells[0]
         is_usable = len(cards) == min(reported, _CARD_LIMIT)
+        if self.reason == "search_cardinality_mismatch":
+            is_usable = (
+                reported == len(cards) < _CARD_LIMIT
+                and len({canonical_json(_detail_key(card)) for card in cards}) == reported
+            )
         if qualifier:
             field, name = qualifier
             source_name = "ddsPracticeName" if field == "officeName" else "ddsLastName"
@@ -533,33 +547,51 @@ class DenseWindow:
         """Require a trusted covering circle or reconcile the parent's own reported occurrences."""
         return _is_gap_closed(capture, self.cells, self.total, self.keys, self.reason)
 
+    async def has_covering_neighbor(self, capture, request):
+        """Try only centers whose trusted minimum-radius circle can contain the original tile."""
+        extent = _extent(self.region.tile)
+        trusted_radius = (RADII[0] - 0.1) / 1.01
+        step = (trusted_radius - extent) / 2
+        if step <= 0:
+            return False
+        for east, north in ((step, 0), (-step, 0), (0, step), (0, -step)):
+            point = _offset(self.center, east, north)
+            if point == self.center or distance_miles(*point, *self.center) + extent >= trusted_radius:
+                continue
+            await self.probe(capture, request, point, {})
+            if self.is_closed(capture):
+                return True
+        return False
+
 
 async def _can_reconcile_gap(capture, window_parts, count, keys, request, parent_span, reason):
     scope, bounds = window_parts
     state, location, plan_type, client = strict_json(scope)
     region = SearchRegion(state, location, GeoTile(*bounds))
-    target = DenseWindow(window_parts, region, (plan_type, client), count, keys, parent_span, reason)
-    span_by_center = {target.center: parent_span}
-    for point in islice(_neighbor_centers(target.center), 0, 8, 2):
-        span_by_center[point] = await target.probe(capture, request, point, {})
-        if target.is_closed(capture):
+    dense_window = DenseWindow(window_parts, region, (plan_type, client), count, keys, parent_span, reason)
+    if reason == "search_cardinality_mismatch":
+        return await dense_window.has_covering_neighbor(capture, request)
+    span_by_center = {dense_window.center: parent_span}
+    for point in islice(_neighbor_centers(dense_window.center), 0, 8, 2):
+        span_by_center[point] = await dense_window.probe(capture, request, point, {})
+        if dense_window.is_closed(capture):
             return True
     tried_names = set()
     for _ in range(18):
-        qualifiers = capture.boundary_names(scope, target.center, RADII[0], keys, count)
-        qualifier = next((item for item in qualifiers if item not in tried_names), None)
+        qualifiers = capture.boundary_names(scope, dense_window.center, RADII[0], keys, count)
+        qualifier = next((candidate_name for candidate_name in qualifiers if candidate_name not in tried_names), None)
         if qualifier:
             tried_names.add(qualifier)
-            await target.probe(capture, request, target.center, {}, qualifier=qualifier)
+            await dense_window.probe(capture, request, dense_window.center, {}, qualifier=qualifier)
         else:
-            point = _next_center(target.center, span_by_center)
-            span_by_center[point] = await target.probe(capture, request, point, {})
-        if target.is_closed(capture):
+            point = _next_center(dense_window.center, span_by_center)
+            span_by_center[point] = await dense_window.probe(capture, request, point, {})
+        if dense_window.is_closed(capture):
             return True
     options = await request("specialty", {"planType": "DHMO" if plan_type == "MDC" else "PPO"})
     for name in _specialty_names(options):
-        await target.probe(capture, request, target.center, {"specialties": [name]})
-        if target.is_closed(capture):
+        await dense_window.probe(capture, request, dense_window.center, {"specialties": [name]})
+        if dense_window.is_closed(capture):
             return True
     return False
 

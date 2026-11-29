@@ -4,6 +4,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -47,6 +48,23 @@ def _project(capture, wire_map, reply):
     capture.retain("detail", key, canonical_json(reply).encode())
     capture.project(key, resources)
     return resources
+
+
+@pytest.mark.parametrize("second_practice", ["001", "002"])
+async def test_mismatched_facility_names_retain_both_lookups(second_practice):
+    region = sweep.SearchRegion("PA", "00001", sweep.GeoTile(39.999, 40.001, -80.001, -79.999))
+    rows = [_card(name="Example North"), _card(practice=second_practice, name="Example South")]
+    request = AsyncMock(return_value={"redirect": False, "totalResults": 1, "providers": rows})
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "edition", 10, fresh=True)
+        await sweep._sweep(capture, region, ("PPO", ""), region.tile, request, {})
+        assert capture.has_gaps()
+        assert {json.loads(key)["practiceId"] for (key,) in capture.detail_batch("", 10)} == {
+            "Example North",
+            "Example South",
+        }
+        assert db.execute("SELECT count(*) FROM observation").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM circle").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("plan", ["PPO", "ELITE"])
