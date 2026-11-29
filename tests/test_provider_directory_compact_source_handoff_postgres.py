@@ -48,6 +48,41 @@ async def test_unique_keys_do_not_reconstruct_json_during_divergence_detection()
             assert await driver.fetchval(f"SELECT count(*) FROM {conflicts}") == 0
 
 
+async def test_hash_divergent_repeated_keys_skip_jsonb_reconstruction():
+    async with payload_storage() as (driver, tables):
+        async with driver.transaction():
+            first_resource = resource("repeated")
+            second_resource_by_field = {**resource("repeated"), "payload_hash": "b" * 64}
+            await compact.append_compact_payload_batch(
+                driver, tables, [first_resource], dataset_id="dataset", batch_ordinal=1, format_id=compact.FORMAT
+            )
+            await compact.append_compact_payload_batch(
+                driver,
+                tables,
+                [second_resource_by_field],
+                dataset_id="dataset",
+                batch_ordinal=2,
+                format_id=compact.FORMAT,
+            )
+            # Corrupting block JSON proves Pass 1 resolves hash-divergent keys without expanding JSONB.
+            await driver.execute("UPDATE compact_test.blocks SET bodies='[0]'::jsonb")
+            binding_by_field = {
+                "resets": {},
+                "tables": {
+                    root: {"name": getattr(tables, field)}
+                    for root, field in (
+                        ("resource_aliases", "aliases"),
+                        ("resource_reference_sets", "reference_sets"),
+                        ("resource_body_blocks", "body_blocks"),
+                    )
+                },
+            }
+            conflicts = await compact_completion._conflicting_keys(
+                driver, SimpleNamespace(schema="compact_test"), binding_by_field
+            )
+            assert await driver.fetchval(f"SELECT count(*) FROM {conflicts}") == 1
+
+
 async def test_compact_finalization_uses_native_heap_bounds_and_preserves_views(intake_case):
     case = await _candidate(intake_case, "finalization")
     await _prepare(case, payload_format=compact.FORMAT)
