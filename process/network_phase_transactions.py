@@ -1,0 +1,239 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Restartable top-level transactions for long network builds.
+
+A build commits after each bounded step that reads the address heap, so it never
+holds a lock on the live address tables for longer than that step. Between
+steps the address unify cutover may rename the pinned heap to its retained name;
+the next step resolves the pinned edition again and keeps reading the same rows.
+Only an owner that opted in can be restarted; for any other caller every commit
+request is a no-op and its single transaction is unchanged.
+"""
+
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+import asyncpg
+
+# A cutover retries a NOWAIT lock about once a second; leave it a window longer than that.
+CUTOVER_GAP_SECONDS = 2.0
+# A paged address reader commits about this often, so no transaction holds the address tables long.
+PAGE_COMMIT_SECONDS = 60.0
+# A cutover holds its exclusive lock only for the rename; waiting this long covers a slow one.
+_REPIN_DEADLINE_SECONDS = 120.0
+_REPIN_RETRY_SECONDS = 0.5
+
+
+class NetworkPhaseTransactionError(RuntimeError):
+    """A commit was requested where it would split work that must stay atomic."""
+
+
+@dataclass
+class _Phase:
+    driver: object
+    restart: object
+    started: float
+    held: int = 0
+    commits: int = 0
+    descriptor: dict | None = None
+    relation: object | None = None
+    live_released_at: float | None = None
+
+
+_PHASE: ContextVar[_Phase | None] = ContextVar("network_phase_transaction", default=None)
+
+
+def _now():
+    return asyncio.get_running_loop().time()
+
+
+def _phase(connection):
+    phase = _PHASE.get()
+    return phase if phase is not None and phase.driver is connection else None
+
+
+@contextmanager
+def restartable_phase(driver, restart):
+    """Let commit_phase restart this owner's transaction on the same backend."""
+    token = _PHASE.set(_Phase(driver, restart, _now()))
+    try:
+        yield
+    finally:
+        _PHASE.reset(token)
+
+
+@contextmanager
+def held_phase(connection):
+    """Skip phase commits inside a savepoint or around transaction-scoped temporary tables."""
+    phase = _phase(connection)
+    if phase is not None:
+        phase.held += 1
+    try:
+        yield
+    finally:
+        if phase is not None:
+            phase.held -= 1
+
+
+async def commit_phase(connection, *, after_seconds=0.0):
+    """Commit and begin a fresh transaction, keeping session locks and temporary tables.
+
+    Row and relation locks end, so the next address read resolves the pinned heap again.
+    Does nothing without a restartable owner for this connection, inside a held scope, or
+    before after_seconds have passed since the transaction began.
+    """
+    phase = _phase(connection)
+    if phase is None or phase.held or _now() - phase.started < after_seconds:
+        return
+    is_live_released = phase.relation is not None and phase.relation == _live_relation(phase.descriptor)
+    await phase.restart()
+    phase.started = _now()
+    phase.relation = None
+    phase.live_released_at = phase.started if is_live_released else None
+    phase.commits += 1
+
+
+def _live_relation(descriptor):
+    from process.network_compact_layout import CompactAddressRelation
+
+    return None if descriptor is None else CompactAddressRelation(**descriptor["table"])
+
+
+def pin_phase_address(connection, descriptor):
+    """Remember the build's pinned plain address edition for later steps of this owner."""
+    from process.network_address_artifact import CONTRACT, _descriptor
+
+    phase = _phase(connection)
+    if phase is None or type(descriptor) is not dict or descriptor.get("contract") != CONTRACT:
+        return
+    descriptor = _descriptor(descriptor)
+    if phase.descriptor is not None and phase.descriptor["descriptor_sha256"] != descriptor["descriptor_sha256"]:
+        raise NetworkPhaseTransactionError("network_phase_address_changed")
+    phase.descriptor = descriptor
+
+
+def is_phase_pinned(connection):
+    """Whether this owner pinned an address edition, so its reads follow a rotation across commits."""
+    phase = _phase(connection)
+    return phase is not None and phase.descriptor is not None
+
+
+def phase_address_descriptor(connection, address_source):
+    """Return the pinned descriptor this owner registered for address_source, if any."""
+    phase = _phase(connection)
+    descriptor = None if phase is None else phase.descriptor
+    if (
+        descriptor is None
+        or descriptor["namespace"]["name"] != address_source.schema_name
+        or descriptor["table"]["table_name"] != address_source.table_name
+        or descriptor["generation_id"] != address_source.generation_id
+    ):
+        return None
+    return descriptor
+
+
+async def phase_address_heap(connection, current):
+    """Name the pinned heap for this transaction, locked; current when nothing is pinned."""
+    phase = _phase(connection)
+    if phase is None or phase.descriptor is None:
+        return current
+    if phase.relation is None:
+        if phase.live_released_at is not None:
+            await asyncio.sleep(max(0.0, phase.live_released_at + CUTOVER_GAP_SECONDS - _now()))
+            phase.live_released_at = None
+        phase.relation = await _repin(connection, phase.descriptor)
+    return phase.relation
+
+
+async def _repin(connection, descriptor):
+    from process.network_address_artifact import _AUTHORITY, verify_network_address_artifact
+    from process.network_address_projection import _identifier
+
+    authority = _identifier(descriptor["namespace"]["name"]) + "." + _identifier(_AUTHORITY)
+    deadline = _now() + _REPIN_DEADLINE_SECONDS
+    while True:
+        try:
+            # A refused lock rolls back only this savepoint; the step's transaction stays usable.
+            async with connection.transaction():
+                # Taking a lock applies catalog changes committed since this transaction began, so a
+                # rename by a cutover that ran meanwhile is seen; it also waits out a cutover in progress.
+                await connection.execute(f"LOCK TABLE ONLY {authority} IN ACCESS SHARE MODE")
+                return await verify_network_address_artifact(connection, descriptor)
+        except asyncpg.exceptions.LockNotAvailableError:
+            if _now() >= deadline:
+                raise
+        await asyncio.sleep(_REPIN_RETRY_SECONDS)
+
+
+@asynccontextmanager
+async def phased_transaction(connection, *, isolation="repeatable_read"):
+    """Own a restartable top-level asyncpg transaction."""
+    if connection.is_in_transaction():
+        raise NetworkPhaseTransactionError("network_phase_transaction_nested")
+    transactions = [connection.transaction(isolation=isolation)]
+    await transactions[-1].start()
+
+    async def restart():
+        """Commit the current transaction and begin the next one on the same backend."""
+        await transactions[-1].commit()
+        transactions.append(connection.transaction(isolation=isolation))
+        await transactions[-1].start()
+
+    try:
+        with restartable_phase(connection, restart):
+            yield
+    except BaseException:
+        if connection.is_in_transaction():
+            await transactions[-1].rollback()
+        raise
+    await transactions[-1].commit()
+
+
+async def phase_source_sql(connection, address_source):
+    """Qualified heap a reader of address_source scans now: the pinned edition, live or retained.
+
+    Without a pinned edition for this source the reader keeps its declared name.
+    """
+    from process.network_address_projection import _identifier
+    from process.network_compact_layout import CompactAddressRelation
+
+    relation = CompactAddressRelation(address_source.schema_name, address_source.table_name)
+    if phase_address_descriptor(connection, address_source) is not None:
+        relation = await phase_address_heap(connection, relation)
+    return _identifier(relation.schema_name) + "." + _identifier(relation.table_name)
+
+
+@asynccontextmanager
+async def phase_savepoint(connection):
+    """A savepoint for single-transaction callers; a phased owner commits inside it instead.
+
+    In a phased owner a failure fails the whole owner, whose rollback or retired connection
+    discards the step's session work, so the savepoint would protect nothing.
+    """
+    phase = _phase(connection)
+    if phase is not None and not phase.held:
+        yield
+        return
+    async with connection.transaction():
+        yield
+
+
+# Network generation may use up to four workers; temporary tables cannot use any.
+_BUILD_SETTINGS = (
+    ("work_mem", "256MB"),
+    ("maintenance_work_mem", "1GB"),
+    ("max_parallel_workers_per_gather", "4"),
+    ("max_parallel_maintenance_workers", "4"),
+)
+
+
+async def with_build_settings(connection, statement):
+    """Run one bulk build with transaction-local memory and workers, then restore the session limits."""
+    names = [name for name, _value in _BUILD_SETTINGS]
+    original = await connection.fetch("SELECT name,current_setting(name) AS value FROM unnest($1::text[]) name", names)
+    for name, value in _BUILD_SETTINGS:
+        await connection.execute("SELECT set_config($1,$2,true)", name, value)
+    await connection.execute(statement)
+    for setting in original:
+        await connection.execute("SELECT set_config($1,$2,true)", setting["name"], setting["value"])

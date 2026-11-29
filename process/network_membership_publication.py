@@ -585,9 +585,10 @@ async def _publish_candidate(
         connection, candidate, control_schema=namespace[1:-1], reviewed_source_manifest=reviewed_source
     )
     from process.network_membership_serving_indexes import verify_network_search_indexes
-    from process.network_published_api_pin import published_network_layout
+    from process.network_published_api_pin import pinned_candidate_layout
 
-    layout = published_network_layout(candidate)
+    # After a rotation the recorded base name holds the new edition; check the pinned heap instead.
+    layout = await pinned_candidate_layout(connection, candidate)
     # A compact base heap can live in another schema; check its search indexes before allocating a new head.
     await verify_network_search_indexes(connection, candidate, compact_layout=layout)
     return await _insert_manifest(connection, namespace, candidate, readiness, preparation_roles)

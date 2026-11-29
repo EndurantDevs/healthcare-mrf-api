@@ -204,7 +204,8 @@ async def test_failed_compact_preparation_rolls_back_local_artifacts_and_resumes
         with pytest.raises(RuntimeError, match="synthetic failure after compact copy"):
             await publication._prepare(fixture, candidate_target)
     assert not fixture.execution_connection.is_in_transaction()
-    assert await _state(fixture, candidate_target) == "sealed"
+    # Validation commits before the slices, so a resumed build replays it instead of repeating it.
+    assert await _state(fixture, candidate_target) == "validated"
     for table in ("network_office_edge", "network_slice_ref"):
         assert (
             await fixture.connection.fetchval("SELECT to_regclass($1)", candidate_target.schema_name + "." + table)

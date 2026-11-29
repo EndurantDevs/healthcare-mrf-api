@@ -23,6 +23,7 @@ from process.registry_membership_refresh_queue import (
     RegistryMembershipRefreshAddressProfile,
     _current_heads,
     _require_address,
+    pinned_command_address,
     validated_membership_refresh_request_record,
 )
 from process.registry_network_import_progress import network_publication_step
@@ -204,10 +205,15 @@ async def _finish_refresh(connection, request_scope, inputs, copy_target, writer
         current = await _current_heads(connection, command, _namespace(schema))
         if type(writer_context.membership_refresh_runtime.authorize) is RegistryImportedMembershipAdmission:
             await require_imported_catalog_inputs(connection, command, schema)
-        await _require_address(
-            connection, command, current, writer_context.membership_refresh_runtime.address_profile, schema
-        )
         candidate = await _candidate_scope(connection, copy_target, command, schema)
+        await _require_address(
+            connection,
+            command,
+            current,
+            writer_context.membership_refresh_runtime.address_profile,
+            schema,
+            pinned=await pinned_command_address(connection, command, schema),
+        )
         _require_candidate_recipes(candidate, expected_recipes)
         manifest = await publish_network_candidate(
             connection, copy_target, control_schema=schema, preparation_roles=writer_context.preparation_roles

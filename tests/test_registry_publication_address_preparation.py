@@ -196,7 +196,10 @@ async def test_ptg_preparation_retains_client_scope_driver_and_fresh_budget(monk
 
     @asynccontextmanager
     async def transaction(factory, **options):
-        assert factory is runtime.sessions and options == {"control_schema": runtime.store.control_schema}
+        assert factory is runtime.sessions and options == {
+            "control_schema": runtime.store.control_schema,
+            "phased": True,
+        }
         events.append("begin_snapshot")
         try:
             yield session

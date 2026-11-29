@@ -842,7 +842,8 @@ async def test_source_pin_compares_complete_logical_inputs_and_releases_context(
             events.append("source_release")
 
     @asynccontextmanager
-    async def address():
+    async def address(pinned=None):
+        assert pinned is None
         yield object(), "pin", descriptor_by_field
 
     resources = SimpleNamespace(
@@ -853,7 +854,10 @@ async def test_source_pin_compares_complete_logical_inputs_and_releases_context(
     monkeypatch.setattr(resolver, "_composition", lambda *args: composed)
     monkeypatch.setattr(runtime, "registry_company_approval_transaction", approval)
     monkeypatch.setattr(sources, "pin_registry_membership_refresh_sources", accepted)
-    connection = SimpleNamespace(is_in_transaction=lambda: active, fetchrow=AsyncMock())
+    # No build of this command has saved a pinned edition, so the live edition must match.
+    connection = SimpleNamespace(
+        is_in_transaction=lambda: active, fetchrow=AsyncMock(), fetchval=AsyncMock(return_value=None)
+    )
     if change is None:
         async with resolver.pin_sources(connection, request, None) as composition:
             assert composition is composed and events == ["approval", "source"]

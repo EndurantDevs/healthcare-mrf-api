@@ -744,7 +744,9 @@ async def _stage_mixed_source_recipes(
     legacy_recipes = tuple(
         recipe for recipe in recipes if type(recipe.source_pin) is not PinnedTypedFHIRMembershipSource
     )
-    async with connection.transaction():
+    from process.network_phase_transactions import phase_savepoint
+
+    async with phase_savepoint(connection):
         typed_stage = await typed_stage_reader(
             connection,
             typed_recipes,
@@ -845,6 +847,11 @@ async def _stage_native_provider_recipes(
             verify_native_sources=verify_native_sources,
             **(contribution_options if ordinary_recipes else {"contribution_revision": 2, "inventory": True}),
         )
+        from process.network_phase_transactions import commit_phase, is_phase_pinned
+
+        if is_phase_pinned(connection):
+            # Typed mapping read the pinned heap; native mapping does not, so release it first.
+            await commit_phase(connection)
         return await append_native_provider_stages(
             connection,
             recipes,

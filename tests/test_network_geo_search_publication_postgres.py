@@ -160,9 +160,7 @@ async def test_geo_search_preparation_custody_publication_and_retained_fallback(
             await publication._prepare(fixture, second)
     assert not fixture.execution_connection.is_in_transaction()
     assert await fixture.execution_connection.fetchval("SHOW search_path") == producer_path
-    assert (
-        await fixture.connection.fetchval("SELECT to_regclass($1)", second.schema_name + ".network_geo_search") is None
-    )
+    # The projection commits before its indexes; a resumed build replaces it, and the old generation keeps serving.
     assert (await publication._read(fixture))[0].generation_id == old_manifest.generation_id
 
     await publication._prepare(fixture, second)

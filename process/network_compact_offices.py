@@ -1,7 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Match compact memberships against retained public and current custom offices."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from process.network_address_projection import PinnedAddressSource, _identifier, _projection_columns
 from process.network_compact_layout import CompactAddressRelation
@@ -118,3 +118,38 @@ async def _pin_custom(connection, copy_target, custom, base_table, base_shape, c
         has_carriers,
     ):
         raise CompactOfficeSourceError("Custom contribution contains a public row or key collision")
+
+
+class OfficeRepin:
+    """Commit between bounded pages of a phased owner and follow the pinned heap to its retained name."""
+
+    def __init__(self, connection, office_sources):
+        self.connection = connection
+        self.office_sources = office_sources
+
+    @property
+    def sql(self):
+        """Bound office lookup over the heap this transaction reads."""
+        return compact_bound_office_sql(self.office_sources)
+
+    async def release(self, *, needs_addresses):
+        """Commit after the last address page; re-pin only for a caller that reads addresses again."""
+        from process.network_phase_transactions import commit_phase, phase_address_heap
+
+        await commit_phase(self.connection)
+        if needs_addresses:
+            physical = await phase_address_heap(self.connection, self.office_sources.physical_base)
+            self.office_sources = replace(self.office_sources, physical_base=physical)
+        return self.office_sources
+
+    async def __call__(self):
+        """Return new lookup SQL when the heap was renamed across the commit, otherwise None."""
+        from process.network_phase_transactions import PAGE_COMMIT_SECONDS, commit_phase, phase_address_heap
+
+        await commit_phase(self.connection, after_seconds=PAGE_COMMIT_SECONDS)
+        current = self.office_sources.physical_base
+        physical = await phase_address_heap(self.connection, current)
+        if physical == current:
+            return None
+        self.office_sources = replace(self.office_sources, physical_base=physical)
+        return self.sql

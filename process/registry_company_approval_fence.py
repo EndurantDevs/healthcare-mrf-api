@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from process.network_address_projection import _identifier
+from process.network_phase_transactions import restartable_phase
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 
@@ -107,9 +108,12 @@ async def _company_approval_connection(sessions):
 
 
 @asynccontextmanager
-async def _company_approval_snapshot(sessions, connection, *, control_schema, is_exclusive=False):
-    """Take the native session lock before RR and release after its actual commit."""
-    if type(is_exclusive) is not bool:
+async def _company_approval_snapshot(sessions, connection, *, control_schema, is_exclusive=False, phased=False):
+    """Take the native session lock before RR and release after its actual commit.
+
+    A phased owner may commit between bounded steps with network_phase_transactions.commit_phase.
+    """
+    if type(is_exclusive) is not bool or type(phased) is not bool:
         raise ValueError("registry_ptg_scope_company_fence_unavailable")
     key = _fence_key(control_schema)
     await connection.execution_options(isolation_level="AUTOCOMMIT")
@@ -119,15 +123,40 @@ async def _company_approval_snapshot(sessions, connection, *, control_schema, is
     if acquired is not True:
         raise ValueError("registry_ptg_scope_company_busy")
     await connection.execution_options(isolation_level="REPEATABLE READ")
-    async with sessions(bind=connection) as session, session.begin():
-        # Start the native transaction without taking its first data snapshot.
-        await session.execute(text("SHOW transaction_isolation"))
-        yield session
+    if not phased:
+        async with sessions(bind=connection) as session, session.begin():
+            # Start the native transaction without taking its first data snapshot.
+            await session.execute(text("SHOW transaction_isolation"))
+            yield session
+    else:
+        async with _phased_approval_session(sessions, connection) as session:
+            yield session
     await _release_connection_fence(connection, key, is_exclusive=is_exclusive)
 
 
 @asynccontextmanager
-async def registry_company_approval_transaction(sessions, *, control_schema, is_exclusive=False):
+async def _phased_approval_session(sessions, connection):
+    """Own successive RR transactions on one backend; commit_phase restarts the current one."""
+    async with sessions(bind=connection) as session:
+        await session.execute(text("SHOW transaction_isolation"))
+        driver = (await (await session.connection()).get_raw_connection()).driver_connection
+
+        async def restart():
+            """Commit the fenced snapshot and begin the next one on the same backend."""
+            await session.commit()
+            await session.execute(text("SHOW transaction_isolation"))
+
+        try:
+            with restartable_phase(driver, restart):
+                yield session
+        except BaseException:
+            await session.rollback()
+            raise
+        await session.commit()
+
+
+@asynccontextmanager
+async def registry_company_approval_transaction(sessions, *, control_schema, is_exclusive=False, phased=False):
     """Take a session fence in AUTOCOMMIT, then own a fresh RR approval session.
 
     Failed/cancelled owners retire the retained connection, preventing pooled
@@ -137,6 +166,6 @@ async def registry_company_approval_transaction(sessions, *, control_schema, is_
         raise ValueError("registry_ptg_scope_company_fence_unavailable")
     async with _company_approval_connection(sessions) as connection:
         async with _company_approval_snapshot(
-            sessions, connection, control_schema=control_schema, is_exclusive=is_exclusive
+            sessions, connection, control_schema=control_schema, is_exclusive=is_exclusive, phased=phased
         ) as session:
             yield session

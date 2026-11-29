@@ -120,7 +120,7 @@ async def test_legacy_cleanup_without_registry_stays_available(address_db):
         }
 
 
-async def _open_candidate_controls(connection, control, address_source):
+async def _open_candidate_controls(connection, control, address_source, address_artifact=None):
     """Install the three logical controls with one open candidate admitted before validation."""
     await connection.execute(f'CREATE SCHEMA "{control}"')
     await connection.execute(f"""CREATE TABLE "{control}".network_membership_candidate(
@@ -137,6 +137,8 @@ async def _open_candidate_controls(connection, control, address_source):
     await connection.execute(f'INSERT INTO "{control}".network_serving_control VALUES(1,NULL,0)')
     candidate_id = uuid4()
     report = None if address_source is None else {"address_source": address_source}
+    if address_artifact is not None:
+        report["serving_readiness"] = {"address_artifact": address_artifact}
     await connection.execute(
         f'INSERT INTO "{control}".network_membership_candidate VALUES'
         "($1,$1,$1,$1,$2,'open',$3::jsonb,'[]'::jsonb,$4::jsonb,1,0,0,0,0,false)",
@@ -182,3 +184,20 @@ async def test_open_candidate_protects_only_its_admitted_address_generation(reco
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{control}" CASCADE')
         await connection.close()
+
+
+async def test_unfinished_build_protects_the_retained_heap_of_its_pinned_edition(address_db):
+    connection, descriptor = address_db.admin, address_db.descriptor
+    control = "retention_control_" + uuid4().hex
+    schema = descriptor["namespace"]["name"]
+    address_by_field = {"schema_name": schema, "table_name": "entity_address_unified", "generation_id": "a" * 64}
+    retained = CompactAddressRelation(schema, descriptor["retained_table"]["table_name"])
+    try:
+        await _open_candidate_controls(connection, control, address_by_field, descriptor)
+        # After a rotation the build reads its pinned rows under this name, so retirement must wait for it.
+        await _assert_retirement(connection, control, retained, "artifact_referenced")
+        await _assert_retirement(
+            connection, control, CompactAddressRelation(schema, "entity_address_unified_retained_other"), None
+        )
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{control}" CASCADE')

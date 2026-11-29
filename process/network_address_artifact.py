@@ -387,3 +387,18 @@ async def pinned_address_heap(connection, descriptor, *, presence=None):
     candidates = [relation for relation, is_readable in relation_states if is_readable]
     _require(len(candidates) == 1, "retained_table_unavailable")
     return candidates[0]
+
+
+def pinned_heap_names(descriptor):
+    """Every name one pinned plain edition can carry: live before rotation, retained after it."""
+    if type(descriptor) is not dict or descriptor.get("contract") != CONTRACT:
+        return frozenset()
+    descriptor = _descriptor(descriptor)
+    live = CompactAddressRelation(**descriptor["table"])
+    return frozenset(
+        {
+            live,
+            CompactAddressRelation(**descriptor["retained_table"]),
+            CompactAddressRelation(live.schema_name, _logical_retained_name(live.table_name, descriptor["authority"])),
+        }
+    )

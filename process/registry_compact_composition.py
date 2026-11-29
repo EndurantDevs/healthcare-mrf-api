@@ -45,9 +45,16 @@ async def prepare_compact_composition_source(
         generations_by_source[INDEPENDENT_STORAGE_KEY] = INDEPENDENT_STORAGE
     if source_manifest is not None:
         generations_by_source["retained_network_source"] = source_manifest.manifest_sha256
+    from process.network_phase_transactions import phase_address_descriptor
+
+    # Reuse the edition the build pinned before mapping; a fresh capture refuses it once unify rotated it.
+    pinned = phase_address_descriptor(connection, address_sources.base_source) if independent_storage else None
     descriptor, physical = await resolve_compact_address_origin(
         connection,
-        {"source_generations": generations_by_source, "validation_json": {}},
+        {
+            "source_generations": generations_by_source,
+            "validation_json": {} if pinned is None else {"serving_readiness": {"address_artifact": pinned}},
+        },
         address_sources.base_source,
         runtime_roles=roles,
         control_schema=request.control_schema,

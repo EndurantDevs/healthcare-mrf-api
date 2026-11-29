@@ -1,7 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Pure phase refusals and transaction ownership; no native publication is inferred."""
 
-from contextlib import asynccontextmanager
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -32,24 +31,35 @@ def _phase_context(state):
     events = []
     transaction_state = SimpleNamespace(is_active=False)
 
-    @asynccontextmanager
-    async def transaction(**options):
-        previously_active = transaction_state.is_active
-        transaction_state.is_active = True
-        events.append(("begin", options))
-        try:
-            yield
-        except BaseException:
-            events.append("rollback")
-            raise
-        else:
+    class Transaction:
+        """Model asyncpg's transaction as a context manager and as start/commit/rollback."""
+
+        def __init__(self, options):
+            self.options, self.previously_active = options, False
+
+        async def start(self):
+            self.previously_active, transaction_state.is_active = transaction_state.is_active, True
+            events.append(("begin", self.options))
+
+        async def commit(self):
             events.append("commit")
-        finally:
-            transaction_state.is_active = previously_active
+            transaction_state.is_active = self.previously_active
+
+        async def rollback(self):
+            events.append("rollback")
+            transaction_state.is_active = self.previously_active
+
+        async def __aenter__(self):
+            await self.start()
+            return self
+
+        async def __aexit__(self, error_type, _error, _traceback):
+            await (self.rollback() if error_type else self.commit())
+            return False
 
     connection = SimpleNamespace(
         is_in_transaction=lambda: transaction_state.is_active,
-        transaction=transaction,
+        transaction=lambda **options: Transaction(options),
         fetchrow=AsyncMock(return_value=candidate_by_field),
         fetchval=AsyncMock(return_value=False),
         execute=AsyncMock(),

@@ -148,19 +148,19 @@ async def test_imported_refresh_preserves_unavailable_predecessor_recipes(
     monkeypatch.setattr(recipe_store, "resolve_retained_registry_source_recipes", retained_recipes)
 
     @asynccontextmanager
-    async def address():
-        yield (
-            object(),
-            object(),
-            {"descriptor_sha256": envelope_by_field["command"]["address_artifact_sha256"]},
-        )
+    async def address(pinned=None):
+        assert pinned is None
+        yield object(), object(), {"descriptor_sha256": envelope_by_field["command"]["address_artifact_sha256"]}
 
     resources = SimpleNamespace(address=address, settings=SimpleNamespace(control_schema="registry"))
     resolver = runtime._SourceResolver(resources)
     resolver.prepared_command = membership_refresh_command_sha256(envelope_by_field["command"])
     resolver.prepared_recipes = (prepared,)
     monkeypatch.setattr(resolver, "_composition", lambda pin, recipes, manifest, source_runtime: recipes)
-    connection = SimpleNamespace(is_in_transaction=lambda: state.has_snapshot, transaction=transaction)
+    # No build of this command saved a pinned edition yet.
+    connection = SimpleNamespace(
+        is_in_transaction=lambda: state.has_snapshot, transaction=transaction, fetchval=AsyncMock(return_value=None)
+    )
     async with resolver._pin_imported_sources(connection, envelope_by_field, object()) as recipes:
         assert recipes == (aca, reviewed_ptg) + (() if has_replacement else (previous,)) + (prepared,)
         assert state.has_snapshot == caller_snapshot

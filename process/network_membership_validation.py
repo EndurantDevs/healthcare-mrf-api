@@ -249,22 +249,23 @@ async def _address_accounting(connection, copy_target, candidate, office_sources
     if office_sources is not None and is_typed_candidate(candidate):
         from process.network_typed_membership_accounting import prepare_accounting_work
 
-        prepared_work = await prepare_accounting_work(connection, _identifier(copy_target.schema_name), office_sources)
+        prepared_work = await prepare_accounting_work(
+            connection, _identifier(copy_target.schema_name), office_sources, for_preparation=True
+        )
         return prepared_work[1], prepared_work
     return await _membership_accounting(connection, *relations), None
 
 
 def _carry_prepared_metadata(candidate, report):
     from process.network_compact_address_origin import _saved_address_artifact
-    from process.network_compact_layout import is_independent_network_candidate
 
     retained = _json_object(candidate["validation_json"])
     if type(retained) is dict and "writer_closure" in retained:
         report["writer_closure"] = retained["writer_closure"]
-    if is_independent_network_candidate(candidate):
-        address_artifact = _saved_address_artifact(candidate)
-        if address_artifact is not None:
-            report["serving_readiness"] = {"address_artifact": address_artifact}
+    address_artifact = _saved_address_artifact(candidate)
+    # Retention protects an unfinished build's pinned heap only through this saved descriptor.
+    if address_artifact is not None:
+        report["serving_readiness"] = {"address_artifact": address_artifact}
 
 
 async def _validate_sealed(connection, copy_target, address_source, control_schema, office_sources=None):
@@ -328,27 +329,52 @@ async def _validate_sealed(connection, copy_target, address_source, control_sche
     return report, prepared_work
 
 
-@asynccontextmanager
-async def _validated_candidate(connection, copy_target, source, *, control_schema=None, office_sources=None):
-    """Keep freshly verified typed work inside the validating savepoint."""
+async def validate_network_candidate_work(connection, copy_target, source, *, control_schema=None, office_sources=None):
+    """Validate without a savepoint so a phased owner can commit before slices consume the work.
+
+    The returned work table outlives that commit in the session; its consumer drops it.
+    """
+    _require_validation_inputs(connection, copy_target, source)
+    try:
+        return await _validate_sealed(
+            connection,
+            copy_target,
+            source,
+            control_schema if control_schema is not None else registry_schema(),
+            office_sources,
+        )
+    except NetworkAddressProjectionError as error:
+        raise NetworkMembershipValidationError(str(error)) from error
+
+
+def _require_validation_inputs(connection, copy_target, source):
     if type(copy_target) is not MembershipCopyTarget or type(source) is not PinnedAddressSource:
         raise NetworkMembershipValidationError("Trusted candidate and pinned address source are required")
     if not connection.is_in_transaction():
         raise NetworkMembershipValidationError("Validation requires a caller-owned transaction")
     if source.schema_name == copy_target.schema_name:
         raise NetworkMembershipValidationError("Pinned source must be outside the validation candidate")
+
+
+@asynccontextmanager
+async def _validated_candidate(connection, copy_target, source, *, control_schema=None, office_sources=None):
+    """Keep freshly verified typed work inside the validating savepoint."""
+    from process.network_phase_transactions import held_phase
+
+    _require_validation_inputs(connection, copy_target, source)
     try:
-        async with connection.transaction():
-            report, prepared_work = await _validate_sealed(
-                connection,
-                copy_target,
-                source,
-                control_schema if control_schema is not None else registry_schema(),
-                office_sources,
-            )
-            yield report, prepared_work
-            if prepared_work is not None:
-                await connection.execute(f"DROP TABLE IF EXISTS {prepared_work[0]}")
+        with held_phase(connection):
+            async with connection.transaction():
+                report, prepared_work = await _validate_sealed(
+                    connection,
+                    copy_target,
+                    source,
+                    control_schema if control_schema is not None else registry_schema(),
+                    office_sources,
+                )
+                yield report, prepared_work
+                if prepared_work is not None:
+                    await connection.execute(f"DROP TABLE IF EXISTS {prepared_work[0]}")
     except NetworkAddressProjectionError as error:
         raise NetworkMembershipValidationError(str(error)) from error
 
@@ -447,6 +473,18 @@ async def _validate_full_candidate_data(connection, copy_target, candidate, sche
     return validated
 
 
+@asynccontextmanager
+async def _preservation_hold(connection, preservation):
+    """Preservation keeps transaction-scoped tables through the proof, so it cannot commit early."""
+    from process.network_phase_transactions import held_phase
+
+    if preservation is None:
+        yield
+        return
+    with held_phase(connection):
+        yield
+
+
 async def _final_proof(
     connection, copy_target, candidate, schema, *, inventory_entries=None, source_witness_runtime=None
 ):
@@ -455,8 +493,11 @@ async def _final_proof(
     from process.network_em_provider_inputs import verify_candidate_em_provider_inputs
 
     source_options_by_name = {"source_witness_runtime": source_witness_runtime}
-    async with _preservation_scope(
-        connection, copy_target, candidate, schema, inventory_entries, **source_options_by_name
+    async with (
+        _preservation_scope(
+            connection, copy_target, candidate, schema, inventory_entries, **source_options_by_name
+        ) as preservation,
+        _preservation_hold(connection, preservation),
     ):
         await verify_registry_source_retention_rows(connection, copy_target, candidate)
         if is_compact_candidate(candidate):

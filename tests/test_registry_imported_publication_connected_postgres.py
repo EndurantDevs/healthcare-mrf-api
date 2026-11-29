@@ -559,6 +559,29 @@ async def _assert_paired_rollback(fixture, reader, rollback_manifest, current_ge
         assert (await _api(fixture, fresh))[0] == rollback_manifest
 
 
+def _observe_slice_locks(fixture, monkeypatch):
+    """Record the live address-table locks a build holds when it starts building slices."""
+    from process import network_compact_preparation as preparation
+
+    original, observed = preparation._prepare_slices, []
+
+    async def observe(connection, *arguments, **options):
+        observed.append(
+            await fixture.connection.fetch(
+                "SELECT c.relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation "
+                "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE l.pid=$1 AND n.nspname=$2 "
+                "AND c.relname=ANY($3::text[])",
+                await connection.fetchval("SELECT pg_backend_pid()"),
+                fixture.source.schema_name,
+                ["entity_address_unified", "entity_address_result_generation"],
+            )
+        )
+        return await original(connection, *arguments, **options)
+
+    monkeypatch.setattr(preparation, "_prepare_slices", observe)
+    return observed
+
+
 def _mixed_adapter(context, connection):
     from tests import test_network_fhir_source_witness_publication_postgres as publication
 
@@ -632,11 +655,14 @@ async def test_mixed_sources_publish_native_providers_without_offices(monkeypatc
                 f'GRANT SELECT ON mrf.npi,mrf.npi_taxonomy,mrf.nucc_taxonomy TO "{fixture.roles["reader"]}"'
             )
             monkeypatch.setattr(npi, "_should_include_geo_service_locations", lambda: True)
+            slice_locks = _observe_slice_locks(fixture, monkeypatch)
             async with _native_sealer(fixture, runtime):
                 await _validate_mixed_catalog(fixture, selected)
                 await _retire_mixed_predecessors(
                     fixture, (context.recipe, *native_recipes), runtime, selected, record_property
                 )
+            # The typed build committed its address reads before building slices from the prepared work.
+            assert slice_locks and not any(slice_locks)
         finally:
             await fixture.reader_engine.dispose()
             for schema in reversed(schemas):

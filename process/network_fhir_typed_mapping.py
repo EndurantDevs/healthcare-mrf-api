@@ -14,6 +14,14 @@ from process.network_fhir_source_witness_contract import digest, source_origin
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, PLAN_TIER_CONTRACT, POLICY, require
 from process.network_fhir_typed_sql import PLAN_TIER_PROVIDER_ONLY_SQL, PROVIDER_ONLY_PAGE_SIZE, PROVIDER_ONLY_SQL
 from process.network_membership_candidate_lifecycle import _control_namespace
+from process.network_phase_transactions import (
+    PAGE_COMMIT_SECONDS,
+    commit_phase,
+    is_phase_pinned,
+    phase_address_descriptor,
+    phase_savepoint,
+    phase_source_sql,
+)
 from process.registry_fhir_catalog_sources import (
     fhir_catalog_source_generation,
     validate_fhir_catalog_source_descriptor,
@@ -194,7 +202,7 @@ async def _match_offices(connection, mapping, address_source, matches):
     """Match bounded office pages by approved NPI, address key and full canonical identity."""
     import ptg2_address_canon as native
 
-    address = _identifier(address_source.schema_name) + "." + _identifier(address_source.table_name)
+    address = await phase_source_sql(connection, address_source)
     fields = ",".join("a." + field for field in ADDRESS_FIELDS)
     query = (
         "WITH requested AS MATERIALIZED (SELECT * FROM "
@@ -312,6 +320,11 @@ def _mapping_binding_rows(bindings):
     )
 
 
+def _binding_lifetime(connection):
+    """A pinned build commits between graphs, so its bindings outlive commits until their graph is mapped."""
+    return "" if is_phase_pinned(connection) else " ON COMMIT DROP"
+
+
 async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed):
     from process.registry_imported_catalog_bindings import require_valid_catalog_bindings
 
@@ -320,7 +333,8 @@ async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed):
         await connection.execute(
             "CREATE TEMP TABLE "
             + relation
-            + "(source_key text,source_generation text,network_id integer) ON COMMIT DROP"
+            + "(source_key text,source_generation text,network_id integer)"
+            + _binding_lifetime(connection)
         )
         selected = await connection.fetchrow(
             "WITH "
@@ -350,7 +364,11 @@ async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed):
     require(selected["valid"] is True, "approved_catalog_scope")
     if not typed:
         await connection.execute(
-            "CREATE TEMP TABLE " + relation + " ON COMMIT DROP AS SELECT * FROM " + _mapping_binding_rows(bindings),
+            "CREATE TEMP TABLE "
+            + relation
+            + _binding_lifetime(connection)
+            + " AS SELECT * FROM "
+            + _mapping_binding_rows(bindings),
             *arguments[:-1],
         )
     await connection.execute("CREATE INDEX ON " + relation + "(source_key,source_generation)")
@@ -601,8 +619,13 @@ async def _finish_mapping(connection, prepared, address_source, matches, control
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
     await _match_offices(connection, mapping, address_source, matches)
+    if phase_address_descriptor(connection, address_source) is not None:
+        # Pair and provider mapping read no addresses; a large graph must not hold their locks.
+        await commit_phase(connection)
     totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments)
     await _map_provider_rows(connection, stage, mapping, bindings, arguments)
+    if isinstance(bindings, _PreparedBindingRows) and is_phase_pinned(connection):
+        await connection.execute("DROP TABLE IF EXISTS " + bindings.relation)
     office_counts = await _require_mapping_counts(connection, stage, mapping, totals)
     mapping.metadata = {
         "office_policy": POLICY,
@@ -626,7 +649,7 @@ async def map_typed_graph_batch(
     from process.network_fhir_typed_office_lookup import typed_office_lookup
 
     require(bool(inputs), "mapping_inputs")
-    async with connection.transaction():
+    async with phase_savepoint(connection):
         prepared_mappings = []
         for stage, approval, names in inputs:
             shared_office = (
@@ -656,4 +679,7 @@ async def map_typed_graph_batch(
                     await connection.execute("TRUNCATE " + mapped.relation("offices"))
                 mappings.append(mapped)
                 await network_source_mapped()
+                if phase_address_descriptor(connection, address_source) is not None:
+                    # A pinned build releases the address tables between graphs; the next graph re-resolves them.
+                    await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
         return mappings

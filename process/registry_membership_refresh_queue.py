@@ -55,16 +55,44 @@ async def _has_retained_address(connection, command_by_field, current, control_s
     return True
 
 
-async def _require_address(connection, command_by_field, current, profile, control_schema):
+async def pinned_command_address(connection, command_by_field, control_schema):
+    """Return the edition a build of this command pinned, when one was saved on its candidate.
+
+    The descriptor digest equals the command's, so any candidate carrying it names the same edition.
+    """
+    saved = await connection.fetchval(
+        f"SELECT validation_json#>'{{serving_readiness,address_artifact}}' FROM {_namespace(control_schema)}"
+        ".network_membership_candidate WHERE source_generations->>'network_address_origin'=$1 "
+        "AND validation_json#>>'{serving_readiness,address_artifact,descriptor_sha256}'=$1 LIMIT 1",
+        command_by_field["address_artifact_sha256"],
+    )
+    if saved is None:
+        return None
+    descriptor = address._descriptor(json.loads(saved) if type(saved) is str else saved)
+    if descriptor.get("contract") != address.CONTRACT:
+        return None
+    return descriptor
+
+
+async def _require_address(connection, command_by_field, current, profile, control_schema, pinned=None):
+    """Require the command's edition: live, retained by the head, or pinned by this command's build.
+
+    Unify may rotate the live edition while a build runs; the build then publishes against
+    the retained heap of the edition it pinned.
+    """
     try:
         if await _has_retained_address(connection, command_by_field, current, control_schema):
             return
         authority, _legacy_key = await address._current_authority(connection, profile.schema_name)
         generation = address._digest(authority)
-        source = PinnedAddressSource(profile.schema_name, "entity_address_unified", generation)
-        descriptor = await address.capture_network_address_artifact(
-            connection, source, runtime_roles=profile.runtime_roles
-        )
+        if pinned is not None and pinned["generation_id"] != generation:
+            await address.verify_network_address_artifact(connection, pinned)
+            descriptor = pinned
+        else:
+            source = PinnedAddressSource(profile.schema_name, "entity_address_unified", generation)
+            descriptor = await address.capture_network_address_artifact(
+                connection, source, runtime_roles=profile.runtime_roles
+            )
     except Exception as error:
         raise RegistryMembershipRefreshUnavailable("registry_membership_refresh_address_unavailable") from error
     if descriptor["descriptor_sha256"] != command_by_field["address_artifact_sha256"]:

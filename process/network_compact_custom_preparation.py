@@ -92,6 +92,57 @@ async def _merge_bindings(connection, receipt):
     )
 
 
+def _prepared_office_sources(copy_target, base, receipt, carriers):
+    """Built just now from the same pinned inputs; only a resumed build re-derives and compares them."""
+    has_rows = receipt.custom_pair_count or (carriers is not None and carriers.materialized_address_rows)
+    custom = CompactAddressRelation(copy_target.schema_name, "entity_address_unified") if has_rows else None
+    return CompactOfficeSources(base, custom, carriers=carriers)
+
+
+async def _prepare_custom_receipt(connection, copy_target, candidate, base, scope, source_options):
+    """Prepare direct rows and carriers once and record their receipts on the candidate."""
+    runtime_roles, control_schema, office_authority = scope
+    receipt = await prepare_compact_custom_offices(
+        connection,
+        copy_target,
+        base,
+        approved_revision=candidate["approved_custom_revision"],
+        runtime_roles=runtime_roles,
+        control_schema=control_schema,
+    )
+    receipt = await _merge_bindings(connection, receipt)
+    approved = await pin_retained_approved_membership_source(
+        connection, approved_revision=candidate["approved_custom_revision"], control_schema=control_schema
+    )
+    carriers = None
+    if "custom_membership" in _json_object(candidate["source_generations"]):
+        recipes, _recipe_digest, _inventory = await _candidate_source_recipes(
+            connection, copy_target, candidate, control_schema
+        )
+        carriers = await prepare_compact_address_carriers(
+            connection,
+            copy_target,
+            base,
+            approved,
+            recipes,
+            runtime_roles=runtime_roles,
+            control_schema=control_schema,
+            office_authority=office_authority,
+            **source_options,
+        )
+    await connection.execute(
+        f"UPDATE {_identifier(control_schema)}.network_membership_candidate "
+        "SET validation_json=coalesce(validation_json,'{}'::jsonb)||jsonb_build_object($2::text,$3::jsonb,$4::text,$5::jsonb) "
+        "WHERE candidate_id=$1",
+        UUID(copy_target.candidate_id),
+        CUSTOM_OFFICES_KEY,
+        json.dumps(receipt.as_dict()),
+        CARRIER_OFFICES_KEY,
+        json.dumps(None if carriers is None else carriers.as_dict()),
+    )
+    return receipt, carriers
+
+
 async def prepare_compact_custom_contribution(
     connection, copy_target, candidate, base, *, runtime_roles, control_schema, office_authority=None, **source_options
 ):
@@ -100,44 +151,11 @@ async def prepare_compact_custom_contribution(
     await verify_compact_custom_approval(connection, candidate, control_schema)
     receipt = compact_custom_receipt(candidate)
     if receipt is None:
-        receipt = await prepare_compact_custom_offices(
-            connection,
-            copy_target,
-            base,
-            approved_revision=candidate["approved_custom_revision"],
-            runtime_roles=runtime_roles,
-            control_schema=control_schema,
+        receipt, carriers = await _prepare_custom_receipt(
+            connection, copy_target, candidate, base, (runtime_roles, control_schema, office_authority), source_options
         )
-        receipt = await _merge_bindings(connection, receipt)
-        approved = await pin_retained_approved_membership_source(
-            connection, approved_revision=candidate["approved_custom_revision"], control_schema=control_schema
-        )
-        carriers = None
-        if "custom_membership" in _json_object(candidate["source_generations"]):
-            recipes, _recipe_digest, _inventory = await _candidate_source_recipes(
-                connection, copy_target, candidate, control_schema
-            )
-            carriers = await prepare_compact_address_carriers(
-                connection,
-                copy_target,
-                base,
-                approved,
-                recipes,
-                runtime_roles=runtime_roles,
-                control_schema=control_schema,
-                office_authority=office_authority,
-                **source_options,
-            )
-        await connection.execute(
-            f"UPDATE {_identifier(control_schema)}.network_membership_candidate "
-            "SET validation_json=coalesce(validation_json,'{}'::jsonb)||jsonb_build_object($2::text,$3::jsonb,$4::text,$5::jsonb) "
-            "WHERE candidate_id=$1",
-            UUID(copy_target.candidate_id),
-            CUSTOM_OFFICES_KEY,
-            json.dumps(receipt.as_dict()),
-            CARRIER_OFFICES_KEY,
-            json.dumps(None if carriers is None else carriers.as_dict()),
-        )
+        _require(receipt.base_source == base)
+        return _prepared_office_sources(copy_target, base, receipt, carriers)
     _require(receipt.base_source == base)
     candidate = await connection.fetchrow(
         f"SELECT * FROM {_identifier(control_schema)}.network_membership_candidate WHERE candidate_id=$1",

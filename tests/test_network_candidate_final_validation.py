@@ -302,7 +302,7 @@ async def test_compact_final_checks_slice_data_and_returns_stored_accounting(mon
     events = []
     monkeypatch.setattr(compact, "compact_readiness", lambda *arguments: (events.append("readiness"), {}))
     monkeypatch.setattr(compact, "_scope_report", lambda *arguments: {})
-    monkeypatch.setattr(compact, "published_network_layout", lambda actual: layout)
+    monkeypatch.setattr(compact, "pinned_candidate_layout", AsyncMock(return_value=layout))
     monkeypatch.setattr(
         compact, "verify_compact_slice_contents", AsyncMock(side_effect=lambda *arguments: events.append("slices"))
     )
@@ -328,3 +328,45 @@ async def test_compact_final_checks_slice_data_and_returns_stored_accounting(mon
     assert events == ["readiness", "slices", *(["facts", "refs"] if typed else ["sets"])]
     if typed:
         connection.execute.assert_awaited_once_with("DROP TABLE pg_temp.work")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_unbound", [False, True])
+async def test_current_typed_final_proof_rechecks_bindings_against_every_edge(monkeypatch, is_unbound):
+    """A binding deleted after preparation leaves the reference digest unchanged; parity must catch it."""
+    from process import network_compact_validation as compact
+    from process import network_typed_membership_accounting as accounting
+    from process.network_compact_layout import CompactAddressRelation
+    from process.network_compact_readiness import NetworkCompactReadinessError
+
+    copy_target, candidate = _candidate()
+    candidate.update(accepted_rows=3, expected_rows=3)
+    serving_by_field = {"slice_ref_revision": 2, "slice_ref_sha256": "a" * 64}
+    layout = SimpleNamespace(
+        artifacts=(SimpleNamespace(candidate_id=copy_target.candidate_id),),
+        base=CompactAddressRelation("addresses", "entity_address_unified"),
+        custom=None,
+    )
+    monkeypatch.setattr(compact, "compact_readiness", lambda *arguments: ({}, serving_by_field))
+    monkeypatch.setattr(compact, "_scope_report", lambda *arguments: {})
+    monkeypatch.setattr(compact, "pinned_candidate_layout", AsyncMock(return_value=layout))
+    monkeypatch.setattr(compact, "is_typed_candidate", lambda actual: True)
+    rehash = AsyncMock()
+    monkeypatch.setattr(compact, "verify_compact_slice_contents", rehash)
+    monkeypatch.setattr(compact, "_has_binding_location_index", AsyncMock(return_value=True))
+    monkeypatch.setattr(compact, "compact_slice_ref_digest", AsyncMock(return_value="a" * 64))
+    monkeypatch.setattr(compact, "require_order_index", AsyncMock())
+    monkeypatch.setattr(compact, "require_not_null_keys", AsyncMock())
+    orphans = AsyncMock(return_value=0)
+    monkeypatch.setattr(accounting, "_orphan_bindings", orphans)
+    parity = AsyncMock(return_value=not is_unbound)
+    monkeypatch.setattr(compact, "_typed_memberships_match", parity)
+    connection = SimpleNamespace(fetchval=AsyncMock(return_value=True), execute=AsyncMock())
+    if is_unbound:
+        with pytest.raises(NetworkCompactReadinessError):
+            await compact.verify_compact_final_proof(connection, copy_target, candidate, control_schema="control")
+    else:
+        await compact.verify_compact_final_proof(connection, copy_target, candidate, control_schema="control")
+    orphans.assert_awaited_once()
+    parity.assert_awaited_once()
+    rehash.assert_not_awaited()

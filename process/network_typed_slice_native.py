@@ -4,6 +4,7 @@
 from uuid import UUID
 
 from process.network_address_projection import _identifier
+from process.network_phase_transactions import with_build_settings
 from process.registry_typed_membership_parity import (
     COLUMNS,
     ORDER,
@@ -88,19 +89,52 @@ async def _insert_matched_page(
     await statement.fetch(*arguments)
 
 
+def _work_names(work):
+    """Split a work relation into its optional schema and bare name; a bare name is a session table."""
+    schema, _, name = work.rpartition(".")
+    return (schema or None), name.strip('"')
+
+
+def _sibling(work, suffix):
+    schema, name = _work_names(work)
+    relation = _identifier(name + suffix)
+    return relation if schema is None else schema + "." + relation
+
+
+async def ensure_work_index(connection, work):
+    """Add the unique key that keyset readers page by; one-pass work is grouped and already unique."""
+    _schema, name = _work_names(work)
+    await with_build_settings(
+        connection,
+        f"CREATE UNIQUE INDEX IF NOT EXISTS {_identifier(name + '_key')} ON {work}"
+        "(network_id,office_bucket,location_key) NULLS NOT DISTINCT",
+    )
+
+
 async def build_matched_facts(connection, schema, addresses, work, affected, *, bindings_verified=False):
-    """Count every duplicate once; incremental or unverified passes aggregate one indexed key page at a time."""
+    """Count every duplicate once; incremental or unverified passes aggregate one indexed key page at a time.
+
+    A schema-qualified work relation is an unlogged candidate table built with parallel workers and shared
+    buffers, and it survives phase commits; any leftover of a failed build is replaced. A bare name is a
+    session table. Every consumer drops the work table when done.
+    """
     membership = schema + ".network_membership"
     await require_order_index(connection, membership)
     await require_not_null_keys(connection, membership)
-    locations = _identifier(work.strip('"') + "_locations")
-    await connection.execute(f"""CREATE TEMP TABLE {work}(network_id integer,location_key text COLLATE "C",office_bucket integer,membership_rows bigint NOT NULL,
-      UNIQUE NULLS NOT DISTINCT(network_id,office_bucket,location_key)) ON COMMIT DROP""")
-    await connection.execute(f'CREATE TEMP TABLE {locations}(location_key text COLLATE "C" PRIMARY KEY) ON COMMIT DROP')
+    locations = _sibling(work, "_locations")
+    kind = "TEMP" if _work_names(work)[0] is None else "UNLOGGED"
+    await connection.execute(f"DROP TABLE IF EXISTS {work},{locations}")
     tables = (membership, schema + ".provider_location_binding", addresses, work, locations)
     if affected is None and bindings_verified:
-        await _accumulate_in_one_pass(connection, tables)
+        await _accumulate_in_one_pass(connection, tables, kind)
+        if kind == "TEMP":
+            # Session work is checked by keyset readers, possibly in read-only transactions.
+            await ensure_work_index(connection, work)
     else:
+        await connection.execute(f"""CREATE {kind} TABLE {work}(network_id integer,location_key text COLLATE "C",
+          office_bucket integer,membership_rows bigint NOT NULL)""")
+        await connection.execute(f'CREATE {kind} TABLE {locations}(location_key text COLLATE "C" PRIMARY KEY)')
+        await ensure_work_index(connection, work)
         await _accumulate_page_by_page(connection, tables, affected, bindings_verified)
     accounting_by_field = dict(
         await connection.fetchrow(f"""SELECT COALESCE(sum(membership_rows),0)::bigint AS membership_rows,
@@ -114,18 +148,23 @@ async def build_matched_facts(connection, schema, addresses, work, affected, *, 
     return accounting_by_field
 
 
-async def _accumulate_in_one_pass(connection, tables):
+async def _accumulate_in_one_pass(connection, tables, kind):
     """Group every membership once; verified bindings need no address probe or page boundaries."""
     membership, bindings, _, work, locations = tables
-    # One merge join over the two key-ordered indexes replaces thousands of paged nested-loop probes.
-    await connection.execute(f"""INSERT INTO {work}
-      SELECT m.network_id,b.location_key::text COLLATE "C",
-        (get_byte(sha256(convert_to(b.location_key,'UTF8')),0)&63)::integer,count(*)::bigint
-      FROM {membership} m LEFT JOIN {bindings} b
-        ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id)
-      GROUP BY 1,2,3""")
-    await connection.execute(
-        f"INSERT INTO {locations} SELECT DISTINCT location_key FROM {work} WHERE location_key IS NOT NULL"
+    # Unlike INSERT, CREATE TABLE AS may scan, join and group in parallel; the bucket hashes each grouped key once.
+    await with_build_settings(
+        connection,
+        f"""CREATE {kind} TABLE {work} AS
+      SELECT network_id,location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket,
+        membership_rows
+      FROM (SELECT m.network_id,b.location_key::text COLLATE "C" AS location_key,count(*)::bigint AS membership_rows
+        FROM {membership} m LEFT JOIN {bindings} b
+          ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id)
+        GROUP BY 1,2) grouped""",
+    )
+    await with_build_settings(
+        connection,
+        f"CREATE {kind} TABLE {locations} AS SELECT DISTINCT location_key FROM {work} WHERE location_key IS NOT NULL",
     )
 
 
@@ -188,21 +227,35 @@ async def _ref_metadata_page(connection, work, after):
     )
 
 
+async def _prepare_new_refs(connection, target, work):
+    """Hash every slice of new work; a staged CREATE TABLE AS sorts it in parallel with ample memory."""
+    schema = _identifier(target.schema_name)
+    refs, stage = schema + ".network_slice_ref", schema + ".network_slice_ref_stage"
+    await connection.execute(f"DROP TABLE IF EXISTS {stage}")
+    # The hash definition is unchanged.
+    domain = "'\\x" + _DOMAIN.hex() + "'::bytea"
+    await with_build_settings(
+        connection,
+        f"""CREATE UNLOGGED TABLE {stage} AS
+        SELECT network_id,office_bucket,count(*)::bigint AS row_count,
+          {_content_aggregate("location_key", domain)} AS content_sha256
+        FROM {work} GROUP BY network_id,office_bucket""",
+    )
+    status = await connection.execute(
+        f"""INSERT INTO {refs}(network_id,office_bucket,artifact_candidate_id,slice_id,row_count,content_sha256)
+        SELECT network_id,office_bucket,$1::uuid,gen_random_uuid(),row_count,content_sha256
+        FROM {stage} ORDER BY network_id,office_bucket""",
+        UUID(target.candidate_id),
+    )
+    await connection.execute(f"DROP TABLE {stage}")
+    return int(status.removeprefix("INSERT 0 ")), 0
+
+
 async def prepare_refs(connection, target, work, previous):
     """Hash C-ordered int4-framed keys in PostgreSQL, returning only slice metadata."""
     if previous is None:
-        refs = _identifier(target.schema_name) + ".network_slice_ref"
-        status = await connection.execute(
-            f"""INSERT INTO {refs}(network_id,office_bucket,artifact_candidate_id,slice_id,row_count,content_sha256)
-            SELECT network_id,office_bucket,$1::uuid,gen_random_uuid(),count(*)::bigint,
-              {_content_aggregate("location_key", "$2")}
-            FROM {work}
-            GROUP BY network_id,office_bucket
-            ORDER BY network_id,office_bucket""",
-            UUID(target.candidate_id),
-            _DOMAIN,
-        )
-        return int(status.removeprefix("INSERT 0 ")), 0
+        return await _prepare_new_refs(connection, target, work)
+    await ensure_work_index(connection, work)
     from process.network_membership_slices import _copy_ref_page
 
     after, total, reused = (0, -1), 0, 0

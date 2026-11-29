@@ -215,6 +215,17 @@ async def _carrier_origin_dependencies(connection, carriers, schema):
     return dependencies
 
 
+def _unfinished_address_dependencies(report):
+    """An unfinished build reads its pinned edition under the retained name after unify rotates it."""
+    from process.network_address_artifact import _descriptor, pinned_heap_names
+
+    pinned = (report.get("serving_readiness") or {}).get("address_artifact")
+    if pinned is None:
+        return set()
+    names = {(relation.schema_name, relation.table_name) for relation in pinned_heap_names(pinned)}
+    return names | set(_named_relations(_descriptor(pinned)))
+
+
 async def _candidate_dependencies(connection, candidate, schema, retiring_generations=()):
     """Resolve full named dependency metadata outside the short retirement lock."""
     from process.network_address_artifact import _descriptor
@@ -228,6 +239,8 @@ async def _candidate_dependencies(connection, candidate, schema, retiring_genera
         _require(type(report.get("address_source")) is dict, "references_incomplete")
         address_source = PinnedAddressSource(**report["address_source"])
         dependencies.add((address_source.schema_name, address_source.table_name))
+    if not is_compact_candidate(candidate):
+        dependencies.update(_unfinished_address_dependencies(report))
     if is_compact_candidate(candidate):
         layout = published_network_layout(candidate)
         _require(layout is not None, "references_incomplete")

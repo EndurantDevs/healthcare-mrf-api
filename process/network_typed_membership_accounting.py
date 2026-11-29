@@ -24,6 +24,9 @@ def _keyset_office_probe_sql(addresses):
     )
 
 
+PREPARED_WORK = "network_slice_work"
+
+
 async def _has_location_key_btree(connection, bindings):
     """Check for a ready default-collation btree leading on location_key."""
     return (
@@ -39,10 +42,9 @@ async def _has_location_key_btree(connection, bindings):
     )
 
 
-async def _audit_bindings_by_location_key(connection, bindings, addresses):
-    """Group aliases in location_key order so address probes are sequential and check 1:1 multiplicity."""
+async def _audit_statements(connection, bindings, addresses):
     keyset_addresses = _keyset_office_probe_sql(addresses)
-    statements = [
+    return [
         await connection.prepare(
             f"""WITH key_page AS MATERIALIZED (
               SELECT location_key FROM {bindings}
@@ -75,6 +77,11 @@ async def _audit_bindings_by_location_key(connection, bindings, addresses):
         )
         for has_after in (False, True)
     ]
+
+
+async def _audit_bindings_by_location_key(connection, bindings, addresses, repin=None):
+    """Group aliases in location_key order so address probes are sequential and check 1:1 multiplicity."""
+    statements = await _audit_statements(connection, bindings, addresses)
     after, total_orphans, has_duplicates = None, 0, False
     while True:
         page_summary = await statements[after is not None].fetchrow(after)
@@ -83,14 +90,20 @@ async def _audit_bindings_by_location_key(connection, bindings, addresses):
         total_orphans += page_summary["orphans"]
         has_duplicates = has_duplicates or page_summary["has_duplicates"]
         after = page_summary["last_key"]
+        if repin is not None and (rotated := await repin()) is not None:
+            # A prepared plan would look the old name up again and read the new edition.
+            statements = await _audit_statements(connection, bindings, rotated)
 
 
-async def _orphan_bindings_audit(connection, bindings, addresses):
-    """Check all binding keys, including unused aliases, and report exact 1:1 match safety."""
+async def _orphan_bindings_audit(connection, bindings, addresses, repin=None):
+    """Check all binding keys, including unused aliases, and report exact 1:1 match safety.
+
+    repin, when given, may commit between pages and returns new address SQL after a rotation.
+    """
     if not await _has_pair_key_index(connection, bindings, primary=True):
         raise ValueError("registry_typed_binding_domain_index_required")
     if await _has_location_key_btree(connection, bindings):
-        orphan_count, has_duplicates = await _audit_bindings_by_location_key(connection, bindings, addresses)
+        orphan_count, has_duplicates = await _audit_bindings_by_location_key(connection, bindings, addresses, repin)
         return orphan_count, orphan_count == 0 and not has_duplicates
     after, total = None, 0
     while (upper := await _upper_bound(connection, [f"SELECT {_KEYS} FROM {bindings}"], after)) is not None:
@@ -107,22 +120,37 @@ async def _orphan_bindings_audit(connection, bindings, addresses):
             *((() if after is None else after) + upper),
         )
         after = upper
+        if repin is not None and (rotated := await repin()) is not None:
+            addresses = rotated
     return total, False
 
 
-async def _orphan_bindings(connection, bindings, addresses):
+async def _orphan_bindings(connection, bindings, addresses, repin=None):
     """Check all binding keys, including unused aliases and the last partial page."""
-    orphan_count, _ = await _orphan_bindings_audit(connection, bindings, addresses)
+    orphan_count, _ = await _orphan_bindings_audit(connection, bindings, addresses, repin)
     return orphan_count
 
 
-async def prepare_accounting_work(connection, schema, office_sources):
-    """The caller pins offices and retains this work only in its own transaction."""
-    work = _identifier("network_slice_work_" + uuid4().hex)
-    addresses = compact_bound_office_sql(office_sources)
+async def prepare_accounting_work(connection, schema, office_sources, *, for_preparation=False):
+    """The caller pins offices; its consumer drops the returned work table.
+
+    During preparation the work is an unlogged candidate table that outlives phase commits, and a
+    phased owner may commit between audit pages, which read only immutable data. Elsewhere it is a
+    session table and nothing commits.
+    """
+    from process.network_compact_offices import OfficeRepin
+
+    if for_preparation:
+        work = schema + "." + _identifier(PREPARED_WORK)
+    else:
+        work = _identifier(PREPARED_WORK + "_" + uuid4().hex)
+    repin = OfficeRepin(connection, office_sources) if for_preparation else None
     orphan_bindings, bindings_verified = await _orphan_bindings_audit(
-        connection, schema + ".provider_location_binding", addresses
+        connection, schema + ".provider_location_binding", compact_bound_office_sql(office_sources), repin
     )
+    if repin is not None:
+        office_sources = await repin.release(needs_addresses=not bindings_verified)
+    addresses = compact_bound_office_sql(office_sources)
     counts = await build_matched_facts(connection, schema, addresses, work, None, bindings_verified=bindings_verified)
     counts["projected_locations"] = counts["matched_locations"]
     counts["orphan_bindings"] = orphan_bindings
