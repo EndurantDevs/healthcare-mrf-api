@@ -388,17 +388,63 @@ _PROOF_SHARD_FETCH_ROWS = 5_000
 _PROOF_SHARD_REBUILD_ROWS = 25_000
 
 
-async def _store_rebuilt_proof_shard(connection, proof_table, candidate, chunk_rows, proof_scope_set):
+async def _build_rebuilt_proof_shard(candidate, chunk_rows, *, directory, prepare_row, raw_text_rows):
+    """Build one single-family shard from raw text rows (native) or prepared mappings."""
+    from process import provider_directory_proof_store as proof_store
+    from process.provider_directory_proof_native import ProofTextBuildOptions
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    if not raw_text_rows:
+        return proof_store.build_dataset_proof_shard(
+            chunk_rows,
+            dataset_id=candidate.dataset_id,
+            endpoint_id=candidate.endpoint_id,
+            acquisition_root_run_id=candidate.acquisition_root_run_id,
+            source_ids=candidate.source_ids,
+            resource_hash_contract=candidate.resource_hash_contract,
+        )
+    is_semantic = directory.is_semantic_resource_hash_contract(candidate.resource_hash_contract)
+    if is_semantic and any(resource_row.get("acquired_resource_sha256") is not None for resource_row in chunk_rows):
+        raise RuntimeError("provider_directory_semantic_resource_subset_invalid")
+    expected_as_of = (
+        directory._validated_semantic_projection_as_of(candidate.semantic_projection_as_of) if is_semantic else None
+    )
+    return await drain_operation(
+        asyncio.to_thread(
+            proof_store.build_dataset_proof_shard_from_texts,
+            chunk_rows,
+            dataset_id=candidate.dataset_id,
+            endpoint_id=candidate.endpoint_id,
+            acquisition_root_run_id=candidate.acquisition_root_run_id,
+            source_ids=candidate.source_ids,
+            resource_hash_contract=candidate.resource_hash_contract,
+            fallback_prepare_row=prepare_row,
+            text_options=ProofTextBuildOptions(
+                semantic_projection_as_of=expected_as_of,
+                strip_native_roles=True,
+                verify_non_semantic_hash=True,
+            ),
+        ),
+        preserve_cancellation=True,
+    )
+
+
+async def _store_rebuilt_proof_shard(
+    connection,
+    proof_table,
+    candidate,
+    chunk_rows,
+    proof_scope_set,
+    *,
+    directory=None,
+    prepare_row=None,
+    raw_text_rows=False,
+):
     """Persist and replay-verify one single-family shard built from final rows."""
     from process import provider_directory_proof_store as proof_store
 
-    descriptor_by_field, compressed = proof_store.build_dataset_proof_shard(
-        chunk_rows,
-        dataset_id=candidate.dataset_id,
-        endpoint_id=candidate.endpoint_id,
-        acquisition_root_run_id=candidate.acquisition_root_run_id,
-        source_ids=candidate.source_ids,
-        resource_hash_contract=candidate.resource_hash_contract,
+    descriptor_by_field, compressed = await _build_rebuilt_proof_shard(
+        candidate, chunk_rows, directory=directory, prepare_row=prepare_row, raw_text_rows=raw_text_rows
     )
     if proof_scope_set is not None:
         storage._require(
@@ -438,17 +484,34 @@ async def _rebuild_latest_proof_shards(connection, policy, output_relation, cand
             )
             if not page_records:
                 break
-            for resource_record in page_records:
-                chunk_rows.append(prepare(dict(resource_record)))
+            chunk_rows.extend(dict(resource_record) for resource_record in page_records)
             after_resource_id = page_records[-1]["resource_id"]
             if len(chunk_rows) >= _PROOF_SHARD_REBUILD_ROWS:
-                await _store_rebuilt_proof_shard(connection, proof_table, candidate, chunk_rows, proof_scope_set)
+                await _store_rebuilt_proof_shard(
+                    connection,
+                    proof_table,
+                    candidate,
+                    chunk_rows,
+                    proof_scope_set,
+                    directory=directory,
+                    prepare_row=prepare,
+                    raw_text_rows=True,
+                )
                 chunk_rows = []
             await asyncio.sleep(0)
             if len(page_records) < _PROOF_SHARD_FETCH_ROWS:
                 break
         if chunk_rows:
-            await _store_rebuilt_proof_shard(connection, proof_table, candidate, chunk_rows, proof_scope_set)
+            await _store_rebuilt_proof_shard(
+                connection,
+                proof_table,
+                candidate,
+                chunk_rows,
+                proof_scope_set,
+                directory=directory,
+                prepare_row=prepare,
+                raw_text_rows=True,
+            )
             await asyncio.sleep(0)
 
 
