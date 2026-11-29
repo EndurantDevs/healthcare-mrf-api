@@ -40,29 +40,30 @@ def _has_partition_audit_root(audit, launch, ancestor_by_field, params):
     )
 
 
-def _partition_audit_group(launch, ancestor_by_field, current_params):
-    """Use the retained server audit, never a request-supplied strategy claim."""
-    params = ancestor_by_field["params"]
-    audit = ancestor_by_field.get("source_audit")
+def _has_same_scope_params(params, current_params, *, extra_lineage_keys=()):
+    """Compare immutable acquisition parameters while allowing exact lineage deltas."""
     lineage_keys = {
         "retry_of_run_id",
         "provider_directory_pagination_root_run_id",
         "provider_directory_pagination_attempt",
+        *extra_lineage_keys,
     }
-    if (
-        "rooted_graph" in params
-        or ancestor_by_field.get("started_at") is None
-        or params.get("allow_retained_pagination_reset") is not False
-        or {key: param_value for key, param_value in params.items() if key not in lineage_keys}
-        != {key: param_value for key, param_value in current_params.items() if key not in lineage_keys}
-        or type(audit) is not dict
-        or not _has_partition_audit_root(audit, launch, ancestor_by_field, params)
-        or audit.get("retry_of_run_id") != params.get("retry_of_run_id")
-        or audit.get("source_ids") != [launch.source_id]
-        or audit.get("provider_directory_endpoint_scope") != launch.endpoint_scope
-        or audit.get("provider_directory_endpoint_scope_resolved") != launch.endpoint_scope
-        or any(
-            audit.get(key) is not expected
+    return {key: param_value for key, param_value in params.items() if key not in lineage_keys} == {
+        key: param_value for key, param_value in current_params.items() if key not in lineage_keys
+    }
+
+
+def _has_matching_source_audit(audit, launch, ancestor_by_field, params):
+    """Verify the retained server-held audit matches the immutable source route."""
+    return (
+        type(audit) is dict
+        and _has_partition_audit_root(audit, launch, ancestor_by_field, params)
+        and audit.get("retry_of_run_id") == params.get("retry_of_run_id")
+        and audit.get("source_ids") == [launch.source_id]
+        and audit.get("provider_directory_endpoint_scope") == launch.endpoint_scope
+        and audit.get("provider_directory_endpoint_scope_resolved") == launch.endpoint_scope
+        and all(
+            audit.get(key) is expected
             for key, expected in (
                 ("allow_retained_pagination_reset", False),
                 ("pagination_checkpoints_enabled", True),
@@ -70,7 +71,47 @@ def _partition_audit_group(launch, ancestor_by_field, current_params):
                 ("bulk_export", False),
             )
         )
-        or any(type(audit.get(key)) is not int or audit[key] != 0 for key in ("resource_limit", "page_limit"))
+        and all(type(audit.get(key)) is int and audit[key] == 0 for key in ("resource_limit", "page_limit"))
+    )
+
+
+def _is_import_completion_route_parent(launch, ancestor_by_field, current_params):
+    """Admit a stopped acquisition parent for a validated import-completion child."""
+    from process.import_completion_policy import validate_completion_request
+
+    params = ancestor_by_field["params"]
+    raw_request = current_params.get("import_completion")
+    if (
+        "rooted_graph" in params
+        or "import_completion" in params
+        or raw_request is None
+        or ancestor_by_field.get("started_at") is None
+        or params.get("allow_retained_pagination_reset") is not False
+        or current_params.get("allow_retained_pagination_reset") is not False
+        or launch.retry_of_run_id != ancestor_by_field.get("run_id")
+        or not _has_same_scope_params(params, current_params, extra_lineage_keys=("import_completion",))
+        or not _has_matching_source_audit(ancestor_by_field.get("source_audit"), launch, ancestor_by_field, params)
+    ):
+        return False
+    try:
+        request = validate_completion_request(raw_request)
+    except ValueError:
+        return False
+    return request["acquisition_root_run_id"] == launch.root_run_id and request[
+        "retry_of_run_id"
+    ] == ancestor_by_field.get("run_id")
+
+
+def _partition_audit_group(launch, ancestor_by_field, current_params):
+    """Use the retained server audit, never a request-supplied strategy claim."""
+    params = ancestor_by_field["params"]
+    audit = ancestor_by_field.get("source_audit")
+    if (
+        "rooted_graph" in params
+        or ancestor_by_field.get("started_at") is None
+        or params.get("allow_retained_pagination_reset") is not False
+        or not _has_same_scope_params(params, current_params)
+        or not _has_matching_source_audit(audit, launch, ancestor_by_field, params)
     ):
         return None
     proxy = audit.get("source_http_proxy")
@@ -156,14 +197,20 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
             or params.get("retry_of_run_id") is not None
             or params.get("provider_directory_pagination_root_run_id") not in (None, launch.root_run_id)
         )
-        or ancestor_by_field.get("source_http_proxy_binding") is not None
-        or ancestor_by_field.get("source_http_proxy_cooldowns") is not None
     ):
         return False
+    has_no_proxy_audit = (
+        ancestor_by_field.get("source_http_proxy_binding") is None
+        and ancestor_by_field.get("source_http_proxy_cooldowns") is None
+    )
     if not (
-        type(launch) is FHIRSourceWorkerLaunch
-        and _is_rooted_route_parent(launch, params, current_params)
-        or _is_partition_route_parent(launch, ancestor_by_field, current_params)
+        _is_import_completion_route_parent(launch, ancestor_by_field, current_params)
+        or has_no_proxy_audit
+        and (
+            type(launch) is FHIRSourceWorkerLaunch
+            and _is_rooted_route_parent(launch, params, current_params)
+            or _is_partition_route_parent(launch, ancestor_by_field, current_params)
+        )
     ):
         return False
     await workers.acquire_control_run_worker_action_lock(connection, ancestor_by_field["run_id"])
