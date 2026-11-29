@@ -5,7 +5,8 @@ import asyncio
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
+from uuid import UUID
 
 import pytest
 
@@ -113,3 +114,68 @@ async def test_destination_hold_stops_queued_request_and_keeps_admitted_response
             assert capture.attempt_count() == 2
             raise outcomes[1]
     pause.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("media", "encoding", "categories"),
+    [
+        ("text/html; charset=utf-8", None, ("text/html", "absent")),
+        ("application/json", "gzip", ("application/json", "gzip")),
+        (None, "identity", ("absent", "identity")),
+        ("application/x-example", "x-example", ("other", "other")),
+        ("application/json", "IDENTITY", ("application/json", "noncanonical:identity")),
+        ("application/json", "identity", None),
+    ],
+)
+async def test_rejected_headers_stay_with_the_charged_exchange(tmp_path, media, encoding, categories):
+    """An older capture can retain a new rejection without releasing its charge or storing untrusted headers."""
+    path = tmp_path / "capture.sqlite"
+    query_map = {"q": "example"}
+    key = canonical_json(query_map)
+    with closing(sqlite3.connect(path)) as db:
+        capture = GuardianCapture(db, "example", 10, fresh=True)
+        capture.reserve("search", key)
+        capture.retain("search", key, b"{}")
+        db.execute("DROP TABLE header_rejection")
+
+    header_map = {"ga-request-id": "untrusted-response-value"}
+    if media is not None:
+        header_map["Content-Type"] = media
+    if encoding is not None:
+        header_map["Content-Encoding"] = encoding
+    response = Mock(
+        status=200,
+        headers=header_map,
+        content_type=(media or "application/octet-stream").split(";")[0],
+        content_length=9 * 1024 * 1024,
+    )
+    http = MagicMock()
+    http.request.return_value.__aenter__.return_value = response
+    plan = SimpleNamespace(root=tmp_path, max_concurrency=1, requests_per_second=None)
+    with closing(sqlite3.connect(path)) as db:
+        capture = GuardianCapture(db, "example", 10, fresh=False)
+        assert db.execute("SELECT count(*) FROM header_rejection").fetchone() == (0,)
+        capture.reserve("detail", key)
+        requester = guardian.GuardianRequests(plan, capture, Mock(), AsyncMock(), AsyncMock(), http)
+        reason = "guardian_response_content_invalid" if categories else "guardian_response_too_large"
+        with pytest.raises(guardian.SourceProxyError, match=f"^{reason}$"):
+            await requester._send("detail", key, query_map, "https://example.test", Mock(request_options={}))
+        response.content.iter_chunked.assert_not_called()
+        request_id = http.request.call_args.kwargs["headers"]["ga-request-id"]
+        assert UUID(request_id).version == 4
+
+    with closing(sqlite3.connect(path)) as db:
+        capture = GuardianCapture(db, "example", 10, fresh=False)
+        receipts = db.execute(
+            "SELECT kind,payload,request_id,http_status,media_category,encoding_category FROM header_rejection"
+        )
+        assert receipts.fetchall() == ([("detail", key, request_id, 200, *categories)] if categories else [])
+        assert capture.attempt_count() == 2 and capture.lookup("search", key) == b"{}"
+        assert db.execute("SELECT status,body FROM request WHERE kind='detail' AND payload=?", (key,)).fetchone() == (
+            "sent",
+            None,
+        )
+        with pytest.raises(ValueError, match="guardian_request_outcome_unresolved"):
+            capture.lookup("detail", key)
+        with pytest.raises(ValueError, match="guardian_request_outcome_unresolved"):
+            capture.summary(())

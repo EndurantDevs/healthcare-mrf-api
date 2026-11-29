@@ -119,6 +119,10 @@ def _location(detail, practice):
     return site_map
 
 
+def _npi_practitioner_id(npi):
+    return f"guardian-npi-{npi}"
+
+
 def _practitioner(detail):
     npi = detail.get("npi")
     npi = str(npi).strip() if is_valid_npi(npi) else None
@@ -129,7 +133,7 @@ def _practitioner(detail):
         identifier = _id("dentist", doctor)
         identifiers.append({"system": _DENTIST_SYSTEM, "value": doctor})
     elif npi:
-        identifier = f"guardian-npi-{npi}"
+        identifier = _npi_practitioner_id(npi)
     else:
         raise ValueError("guardian_detail_identity_invalid")
     if npi:
@@ -176,7 +180,7 @@ def _membership(entity, site, network, *, specialty=()):
     return relation_map
 
 
-def normalize_guardian_detail(detail, *, facility_practices=None):
+def normalize_guardian_detail(detail, *, facility_practices=None, direct_identity=None):
     """Emit the scoped clinician/site relationships and separately declared networks."""
     if not isinstance(detail, dict) or detail.get("cardType") not in ("P", "F") or "networks" not in detail:
         raise ValueError("guardian_detail_shape_invalid")
@@ -195,6 +199,8 @@ def normalize_guardian_detail(detail, *, facility_practices=None):
             raise ValueError("guardian_facility_name_missing")
     else:
         entity_map = _practitioner(detail)
+        if direct_identity is not None:
+            entity_map = direct_identity(entity_map)
     resources = [site, *_site_resources(entity_map, site, detail)]
     providers = detail.get("providers")
     if providers is None:

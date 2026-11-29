@@ -40,6 +40,10 @@ _ENDPOINTS = {
 _MANIFEST = Path("/var/run/provider-directory/guardian-dental/plan.json")
 
 
+class GuardianDetailRecoveryRetained(ValueError):
+    """Stop before publication after retaining and validating the selected response."""
+
+
 def _artifact_root():
     configured = Path(os.environ.get("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", ""))
     path = configured.resolve()
@@ -55,7 +59,18 @@ def load_search_plan():
     return load_plan(_MANIFEST, _artifact_root())
 
 
-async def _read_response(response, binding, route, admission, capture, kind, key):
+def _header_category(value, known):
+    """Keep only recognized header values in the retained diagnostic."""
+    if value is None:
+        return "absent"
+    token = value.strip().lower()
+    if token not in known:
+        return "other"
+    return token if value == token else f"noncanonical:{token}"
+
+
+async def _read_response(response, binding, route, admission, capture, request_key, request_id, *, allow_gzip=False):
+    kind, key = request_key
     if response.status in {401, 403, 429, 503}:
         is_transient = response.status in {429, 503}
         boundary = _retry_boundary(response.headers.get("Retry-After")) if is_transient else None
@@ -66,7 +81,22 @@ async def _read_response(response, binding, route, admission, capture, kind, key
         raise SourceProxyUnavailable(boundary)
     if response.status != 200:
         raise SourceProxyError("guardian_response_status_invalid")
-    return await _json_body(response, max_bytes=8 * 1024 * 1024, error_prefix="guardian")
+    try:
+        return await _json_body(response, max_bytes=8 * 1024 * 1024, error_prefix="guardian", allow_gzip=allow_gzip)
+    except SourceProxyError as error:
+        if str(error) == "guardian_response_content_invalid":
+            media = response.content_type if "Content-Type" in response.headers else None
+            capture.record_header_rejection(
+                kind,
+                key,
+                request_id,
+                response.status,
+                _header_category(media, {"application/json", "application/octet-stream", "text/html", "text/plain"}),
+                _header_category(
+                    response.headers.get("Content-Encoding"), {"identity", "gzip", "deflate", "br", "zstd"}
+                ),
+            )
+        raise
 
 
 class GuardianRequests:
@@ -78,6 +108,7 @@ class GuardianRequests:
         self.progress = progress
         self.http = http
         self.admission = FinderAdmission(plan, cancel_check)
+        self.recovery = getattr(plan, "recover_unresolved_detail", None)
         self.limit = plan.max_concurrency
         self.slots = asyncio.Queue()
         for _ in range(self.limit):
@@ -103,8 +134,7 @@ class GuardianRequests:
         if task := self.pending.get(identity):
             self.joined += 1
         else:
-            raw = self.capture.lookup(kind, key)
-            if raw is not None:
+            if self.recovery is None and (raw := self.capture.lookup(kind, key)) is not None:
                 return strict_json(raw)
             task = self.pending[identity] = asyncio.create_task(self._fetch(kind, key, fields))
         return strict_json(await asyncio.shield(task))
@@ -112,7 +142,10 @@ class GuardianRequests:
     def _reserve(self, kind, key):
         if self.failure is not None:
             raise self.failure
-        self.capture.reserve(kind, key)
+        if self.recovery is None:
+            self.capture.reserve(kind, key)
+        else:
+            self.capture.reserve_recovery(kind, key, self.recovery)
 
     async def _fetch(self, kind, key, fields):
         route = await self.slots.get()
@@ -146,6 +179,7 @@ class GuardianRequests:
 
     async def _send(self, kind, key, fields, url, route):
         method, body = ("GET", {"params": fields}) if kind == "specialty" else ("POST", {"json": fields})
+        request_id = str(uuid.uuid4())
         try:
             async with self.http.request(
                 method,
@@ -154,12 +188,21 @@ class GuardianRequests:
                 headers={
                     "Accept": "application/json",
                     "Accept-Encoding": "identity",
-                    "ga-request-id": str(uuid.uuid4()),
+                    "ga-request-id": request_id,
                 },
                 allow_redirects=False,
                 **route.request_options,
             ) as response:
-                return await _read_response(response, self.binding, route, self.admission, self.capture, kind, key)
+                return await _read_response(
+                    response,
+                    self.binding,
+                    route,
+                    self.admission,
+                    self.capture,
+                    (kind, key),
+                    request_id,
+                    allow_gzip=self.recovery is not None,
+                )
         except aiohttp.ClientError, TimeoutError:
             raise SourceProxyError("guardian_request_failed") from None
 
@@ -199,6 +242,9 @@ async def acquire_directory(plan, root_run_id, binding, *, cancel_check, progres
         raise ValueError("guardian_acquisition_root_invalid")
     if binding is None:
         raise SourceProxyError("guardian_authenticated_proxy_required")
+    recovery = getattr(plan, "recover_unresolved_detail", None)
+    if recovery is not None and (not require_retained or root_run_id != recovery.root_run_id):
+        raise ValueError("guardian_detail_recovery_root_invalid")
     root = plan.root
     lock = PTG2ArtifactStore(root).named_lock(SOURCE_ID, "source-acquisition")
     if lock.try_acquire() is None:
@@ -215,11 +261,29 @@ async def acquire_directory(plan, root_run_id, binding, *, cancel_check, progres
                 connection, canonical_json([ADAPTER_ID, plan.identity]), plan.max_origin_requests, fresh=is_fresh
             )
             async with _requester(plan, capture, binding, cancel_check, pause, progress) as request:
+                acquisition = (
+                    _recover_detail(capture, request, recovery)
+                    if recovery is not None
+                    else capture_directory(capture, plan, request, cancel_check, progress)
+                )
                 try:
-                    proof = await capture_directory(capture, plan, request, cancel_check, progress)
+                    proof = await acquisition
                 except Exception:
                     await progress({**capture.progress(), **request.stats()})
                     raise
             yield capture, {**proof, **capture.summary(RESOURCE_TYPES), **request.stats(), "adapter_id": ADAPTER_ID}
     finally:
         lock.release()
+
+
+async def _recover_detail(capture, request, recovery):
+    """Run the selected detail in isolation and stop before the search sweep."""
+    from process.guardian_directory_facility import uses_facility_name
+    from process.guardian_directory_sweep import _validated_detail
+
+    key = capture.unresolved_detail_key(recovery)
+    fields = strict_json(key)
+    bindings = capture.facility_bindings(key) if uses_facility_name(fields) else None
+    detail = await request("detail", fields)
+    _validated_detail(fields, detail, bindings, capture.direct_people)
+    raise GuardianDetailRecoveryRetained("guardian_detail_recovery_retained")

@@ -87,6 +87,26 @@ def test_plan_requires_complete_geography(tmp_path, plan_regions):
             _plan(tmp_path, invalid)
 
 
+def test_recovery_authorization_preserves_the_retained_edition(tmp_path, plan_regions):
+    """The optional one-use instruction never changes the configured search identity."""
+    before = _plan(tmp_path, plan_regions)
+    entry_map = {"root_run_id": "example-root", "key_sha256": "a" * 64, "charged_count": 2}
+    selected = _plan(tmp_path, plan_regions, recover_unresolved_detail=entry_map)
+    assert before.recover_unresolved_detail is None and before.identity == selected.identity
+    assert selected.recover_unresolved_detail == sweep.DetailRecovery(**entry_map)
+    for invalid in (
+        None,
+        {},
+        {**entry_map, "extra": 1},
+        {**entry_map, "root_run_id": "../unsafe"},
+        {**entry_map, "key_sha256": "g" * 64},
+        {**entry_map, "charged_count": True},
+        {**entry_map, "charged_count": 0},
+    ):
+        with pytest.raises(ValueError, match="guardian_detail_recovery_invalid"):
+            _plan(tmp_path, plan_regions, recover_unresolved_detail=invalid)
+
+
 def test_geography_requires_the_interior_of_each_state(tmp_path, plan_regions):
     """A frame containing every corner still leaves the state's interior uncovered."""
     state = "PA"
@@ -535,7 +555,9 @@ async def test_destination_denials_and_retry_after(capture):
         capture.reserve("search", key)
         response = Mock(status=status, headers={"Retry-After": "2"})
         with pytest.raises(acquisition.SourceProxyUnavailable):
-            await acquisition._read_response(response, binding, route, admission, capture, "search", key)
+            await acquisition._read_response(
+                response, binding, route, admission, capture, ("search", key), "00000000-0000-4000-8000-000000000001"
+            )
         if status == 429:
             assert capture.lookup("search", key) is None
         else:
