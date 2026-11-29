@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from process.delta_dental_directory_capture import _capture_parallel
+from process.guardian_directory_facility import facility_observation, uses_facility_name, verify_facility
 from process.guardian_directory_geography import JURISDICTIONS, validate_region_coverage
 from process.guardian_directory_normalization import GuardianDetailDataError, normalize_guardian_detail
 from process.vsp_directory_contract import canonical_json
@@ -199,9 +200,12 @@ def _search_result(result):
     return count, cards
 
 
-def _validated_detail(key, detail):
+def _validated_detail(key, detail, bindings=None):
     if type(detail) is not dict:
         raise ValueError("guardian_detail_invalid")
+    if bindings is not None:
+        practices = verify_facility(key, detail, bindings)
+        return normalize_guardian_detail(detail, facility_practices=practices)
     if any(detail.get(k) != key[k] for k in ("cardType", "practiceId", "planType")):
         raise ValueError("guardian_detail_identity_changed")
     # A facility detail identifies its practice and may replace the search's clinician key with a sentinel.
@@ -246,9 +250,10 @@ async def _capture_details(capture, request, cancel_check, progress, limit=1, *,
         await cancel_check()
         key = row[0]
         fields = strict_json(key)
+        bindings = capture.facility_bindings(key) if uses_facility_name(fields) else None
         detail = await guarded_request("detail", fields)
         try:
-            resources = _validated_detail(fields, detail)
+            resources = _validated_detail(fields, detail, bindings)
         except GuardianDetailDataError as error:
             errors_by_reason[str(error)] += 1
             return
@@ -284,11 +289,15 @@ def _observe(capture, scope, cards, center, radius, *, admit_positions=True):
     """Retain direct identities even when the page cannot support geographic extrapolation."""
     observations_by_key = {}
     fields_by_key = {}
+    facilities = set()
     occurrences = Counter()
     for card in cards:
         fields = _detail_key(card)
         key = canonical_json(fields)
-        fields_by_key[key] = fields
+        if uses_facility_name(fields):
+            facilities.add(facility_observation(card, fields))
+        else:
+            fields_by_key[key] = fields
         occurrences[key] += 1
         position = _check_coordinates(card, center, radius)
         office, dentist = _name(card, "ddsPracticeName"), _name(card, "ddsLastName")
@@ -299,7 +308,7 @@ def _observe(capture, scope, cards, center, radius, *, admit_positions=True):
             office = office if office == prior_office else None
             dentist = dentist if dentist == prior_dentist else None
         observations_by_key[key] = (key, *position, office, dentist)
-    capture.enqueue_details(fields_by_key.values())
+    capture.enqueue_details(fields_by_key.values(), facilities)
     if not admit_positions:
         return occurrences, False
     capture.observe(scope, observations_by_key.values())
@@ -387,6 +396,8 @@ async def capture_directory(capture, plan, request, cancel_check, progress):
     await _capture_details(capture, request, cancel_check, progress, plan.max_concurrency)
     if capture.has_gaps():
         raise ValueError("guardian_directory_coverage_incomplete")
+    if capture.ambiguous_facility_count():
+        raise ValueError("guardian_facility_lookup_coverage_incomplete")
     if capture.detail_batch("", 1):
         raise ValueError("guardian_detail_coverage_incomplete")
     return {

@@ -8,6 +8,7 @@ from process.provider_directory_projection_fhir_values import is_valid_npi
 from process.vsp_directory_contract import canonical_json
 
 _PLAN_NET = "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/"
+_PRACTICE_SYSTEM = "urn:guardian:directory:practice-id"
 _NPI_SYSTEM = "http://hl7.org/fhir/sid/us-npi"
 
 
@@ -75,10 +76,19 @@ def _location(detail, practice):
     }
     if not all(address_map.values()):
         raise ValueError("guardian_detail_address_invalid")
+    if practice is None:
+        master = _source_id(detail, "denMastId")
+        identifiers = [{"system": "urn:guardian:directory:facility-master-id", "value": master}]
+        if detail.get("practiceId") not in (None, "", "0", 0):
+            identifiers.append({"system": _PRACTICE_SYSTEM, "value": _source_id(detail, "practiceId")})
+        site_id = _id("facility-site", master, address_map)
+    else:
+        identifiers = [{"system": _PRACTICE_SYSTEM, "value": practice}]
+        site_id = _id("site", practice, address_map)
     site_map = {
         "resourceType": "Location",
-        "id": _id("site", practice, address_map),
-        "identifier": [{"system": "urn:guardian:directory:practice-id", "value": practice}],
+        "id": site_id,
+        "identifier": identifiers,
         "address": address_map,
     }
     if name := _text(detail, "ddsPracticeName"):
@@ -157,22 +167,23 @@ def _membership(entity, site, network, *, specialty=()):
     return relation_map
 
 
-def normalize_guardian_detail(detail):
+def normalize_guardian_detail(detail, *, facility_practices=None):
     """Emit the scoped clinician/site relationships and separately declared networks."""
     if not isinstance(detail, dict) or detail.get("cardType") not in ("P", "F") or "networks" not in detail:
         raise ValueError("guardian_detail_shape_invalid")
-    practice = _source_id(detail, "practiceId")
+    practice = _source_id(detail, "practiceId") if facility_practices is None else None
     site = _location(detail, practice)
     is_facility = detail["cardType"] == "F"
     if is_facility:
-        if not (name := _text(detail, "ddsPracticeName")):
-            raise ValueError("guardian_facility_name_missing")
         entity_map = {
             "resourceType": "Organization",
-            "id": _id("office", practice),
-            "name": name,
-            "identifier": [{"system": "urn:guardian:directory:practice-id", "value": practice}],
+            "id": _id("facility-office", site["id"]) if facility_practices is not None else _id("office", practice),
+            "identifier": site["identifier"],
         }
+        if name := _text(detail, "ddsPracticeName"):
+            entity_map["name"] = name
+        elif facility_practices is None:
+            raise ValueError("guardian_facility_name_missing")
     else:
         entity_map = _practitioner(detail)
     resources = [site, *_site_resources(entity_map, site, detail)]
@@ -182,10 +193,19 @@ def normalize_guardian_detail(detail):
     if not isinstance(providers, list) or (not is_facility and providers):
         raise ValueError("guardian_nested_provider_shape_invalid")
     for provider in providers:
-        if not isinstance(provider, dict) or (
-            provider.get("practiceId") is not None and _source_id(provider, "practiceId") != practice
-        ):
+        if not isinstance(provider, dict):
             raise ValueError("guardian_nested_provider_shape_invalid")
+        if provider.get("practiceId") is not None:
+            if facility_practices is None:
+                is_matching_practice = _source_id(provider, "practiceId") == practice
+            else:
+                is_matching_practice = type(provider["practiceId"]) in (int, str) and str(provider["practiceId"]) in {
+                    "",
+                    "0",
+                    *facility_practices,
+                }
+            if not is_matching_practice:
+                raise ValueError("guardian_nested_provider_shape_invalid")
         resources.extend(_site_resources(_practitioner(provider), site, provider))
     return tuple(resources)
 
@@ -209,6 +229,8 @@ def merge_guardian_resources(prior, incoming):
         return prior
     if (prior["resourceType"], prior["id"]) != (incoming["resourceType"], incoming["id"]):
         raise ValueError("guardian_resource_payload_conflict")
+    if prior["id"].startswith(("guardian-facility-site-", "guardian-facility-office-")):
+        return _merge_facility(prior, incoming)
     if prior["resourceType"] == "Location":
         return _merge_site(prior, incoming)
     if prior["resourceType"] in {"OrganizationAffiliation", "PractitionerRole"}:
@@ -241,6 +263,19 @@ def merge_guardian_resources(prior, incoming):
             raise ValueError("guardian_resource_payload_conflict")
         merged_map["name"] = [name_map]
     return merged_map
+
+
+def _merge_facility(prior, incoming):
+    """Merge confirmed practice IDs while keeping the facility master and address strict."""
+    sites = []
+    practice_ids = set()
+    for site in (prior, incoming):
+        identifiers = site["identifier"]
+        practice_ids.update(entry["value"] for entry in identifiers if entry["system"] == _PRACTICE_SYSTEM)
+        sites.append({**site, "identifier": [entry for entry in identifiers if entry["system"] != _PRACTICE_SYSTEM]})
+    merged = _merge_site(*sites)
+    merged["identifier"] += [{"system": _PRACTICE_SYSTEM, "value": value} for value in sorted(practice_ids)]
+    return merged
 
 
 def _merge_site(prior, incoming):
