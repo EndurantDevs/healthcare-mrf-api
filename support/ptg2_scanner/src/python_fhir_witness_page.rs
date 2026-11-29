@@ -103,6 +103,12 @@ type ValidatedWitnessResult = (String, String, BTreeMap<String, usize>);
 type PreparedTypedPageResult = (String, usize, String, String, BTreeMap<String, usize>);
 type PreparedTypedCopyResult = (Py<PyBytes>, usize, String, String, BTreeMap<String, usize>);
 
+#[derive(FromPyObject)]
+enum TypedCopyFlags {
+    CompletionOnly(bool),
+    WithPrimaryOrgFallback(bool, bool),
+}
+
 #[pyfunction]
 fn validate_fhir_witness_page(
     py: Python<'_>,
@@ -216,9 +222,13 @@ fn prepare_typed_fhir_copy_page(
     scope: (&str, &str),
     kinds: (Vec<String>, Vec<String>),
     after: Option<(&str, &str)>,
-    completion_v3: bool,
+    flags: TypedCopyFlags,
     max_bytes: usize,
 ) -> PyResult<Option<PreparedTypedCopyResult>> {
+    let (completion_v3, affiliation_primary_org_fallback) = match flags {
+        TypedCopyFlags::CompletionOnly(completion) => (completion, false),
+        TypedCopyFlags::WithPrimaryOrgFallback(completion, fallback) => (completion, fallback),
+    };
     let extracted = match extract_witness_rows(py, rows)? {
         ExtractWitnessRows::Extracted(items) => items,
         ExtractWitnessRows::FallbackRequired => return Ok(None),
@@ -257,6 +267,7 @@ fn prepare_typed_fhir_copy_page(
                     &options,
                     source_id,
                     &project_set,
+                    affiliation_primary_org_fallback,
                 )
             })
         })

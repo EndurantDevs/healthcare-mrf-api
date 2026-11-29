@@ -42,6 +42,7 @@ struct TypedCellFields<'de> {
     active: Option<bool>,
     practitioner_ref: Option<Cow<'de, str>>,
     participating_organization_ref: Option<Cow<'de, str>>,
+    organization_ref: Option<Cow<'de, str>>,
     network_refs: Vec<Cow<'de, str>>,
     location_refs: Vec<Cow<'de, str>>,
     period_start: Option<Cow<'de, str>>,
@@ -225,6 +226,7 @@ fn parse_raw_npi<'de, E: de::Error>(raw: &'de RawValue) -> Result<Option<Cow<'de
 
 struct TypedCellFieldsSeed {
     kind: CellKind,
+    affiliation_primary_org_fallback: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
@@ -236,6 +238,7 @@ impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
     ) -> Result<Self::Value, D::Error> {
         struct FieldsVisitor {
             kind: CellKind,
+            affiliation_primary_org_fallback: bool,
         }
         impl<'de> Visitor<'de> for FieldsVisitor {
             type Value = TypedCellFields<'de>;
@@ -297,6 +300,11 @@ impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
                             fields.participating_organization_ref =
                                 map.next_value_seed(OptTextSeed)?;
                         }
+                        (CellKind::OrganizationAffiliation, "organization_ref")
+                            if self.affiliation_primary_org_fallback =>
+                        {
+                            fields.organization_ref = map.next_value_seed(OptTextSeed)?;
+                        }
                         (
                             CellKind::PractitionerRole | CellKind::OrganizationAffiliation,
                             "network_refs",
@@ -329,7 +337,10 @@ impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
                 Ok(fields)
             }
         }
-        deserializer.deserialize_map(FieldsVisitor { kind: self.kind })
+        deserializer.deserialize_map(FieldsVisitor {
+            kind: self.kind,
+            affiliation_primary_org_fallback: self.affiliation_primary_org_fallback,
+        })
     }
 }
 
@@ -394,11 +405,15 @@ fn write_text_array(items: &[Cow<'_, str>], out: &mut Vec<u8>) -> Result<(), Cel
 fn deserialize_object_fields<'de>(
     raw: &'de str,
     kind: CellKind,
+    affiliation_primary_org_fallback: bool,
 ) -> Result<TypedCellFields<'de>, CellExtractError> {
     let mut deserializer = serde_json::Deserializer::from_str(raw);
-    let fields = TypedCellFieldsSeed { kind }
-        .deserialize(&mut deserializer)
-        .map_err(|_| CellExtractError::Fallback)?;
+    let fields = TypedCellFieldsSeed {
+        kind,
+        affiliation_primary_org_fallback,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|_| CellExtractError::Fallback)?;
     deserializer.end().map_err(|_| CellExtractError::Fallback)?;
     Ok(fields)
 }
@@ -408,10 +423,21 @@ fn encode_cell_fields(
     kind: CellKind,
     site_id: Option<[u8; 16]>,
     fields: &TypedCellFields<'_>,
+    affiliation_primary_org_fallback: bool,
 ) -> Result<Vec<u8>, CellExtractError> {
     let subject_ref = match kind {
         CellKind::PractitionerRole => fields.practitioner_ref.as_deref(),
-        CellKind::OrganizationAffiliation => fields.participating_organization_ref.as_deref(),
+        CellKind::OrganizationAffiliation => {
+            if affiliation_primary_org_fallback {
+                fields
+                    .participating_organization_ref
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .or(fields.organization_ref.as_deref())
+            } else {
+                fields.participating_organization_ref.as_deref()
+            }
+        }
         CellKind::Entity | CellKind::Location => None,
     };
     let mut out = Vec::with_capacity(256);
@@ -437,7 +463,11 @@ fn encode_cell_fields(
     Ok(out)
 }
 
-fn encode_cell_row(row: &WitnessPageRow<'_>, source_id: &str) -> Result<Vec<u8>, CellExtractError> {
+fn encode_cell_row(
+    row: &WitnessPageRow<'_>,
+    source_id: &str,
+    affiliation_primary_org_fallback: bool,
+) -> Result<Vec<u8>, CellExtractError> {
     let kind = match row.resource_type {
         "Organization" | "Practitioner" => CellKind::Entity,
         "Location" => CellKind::Location,
@@ -455,8 +485,14 @@ fn encode_cell_row(row: &WitnessPageRow<'_>, source_id: &str) -> Result<Vec<u8>,
     };
     let trimmed = row.payload_json.trim_start();
     if trimmed.starts_with('{') {
-        let fields = deserialize_object_fields(trimmed, kind)?;
-        return encode_cell_fields(row, kind, site_id, &fields);
+        let fields = deserialize_object_fields(trimmed, kind, affiliation_primary_org_fallback)?;
+        return encode_cell_fields(
+            row,
+            kind,
+            site_id,
+            &fields,
+            affiliation_primary_org_fallback,
+        );
     }
     Err(CellExtractError::Fallback)
 }
@@ -470,6 +506,7 @@ pub fn prepare_typed_page_copy(
     options: &WitnessValidationOptions<'_>,
     source_id: &str,
     project_kinds: &BTreeSet<String>,
+    affiliation_primary_org_fallback: bool,
 ) -> Result<Option<PreparedTypedCopy>, &'static str> {
     let summary = validate_witness_page(rows, options)?;
     let projected: Vec<&WitnessPageRow<'_>> = rows
@@ -483,12 +520,12 @@ pub fn prepare_typed_page_copy(
         if projected.len() >= PARALLEL_THRESHOLD {
             projected
                 .par_iter()
-                .map(|row| encode_cell_row(row, source_id))
+                .map(|row| encode_cell_row(row, source_id, affiliation_primary_org_fallback))
                 .collect()
         } else {
             projected
                 .iter()
-                .map(|row| encode_cell_row(row, source_id))
+                .map(|row| encode_cell_row(row, source_id, affiliation_primary_org_fallback))
                 .collect()
         };
     let mut total_bytes = COPY_HEADER.len() + 2;
@@ -569,7 +606,7 @@ mod tests {
         let project = BTreeSet::from(["Location".to_owned(), "PractitionerRole".to_owned()]);
         let options = sample_options("ds-1", &allowed);
         let (copy_bytes, count, summary) =
-            prepare_typed_page_copy(&rows, &options, "source-one", &project)
+            prepare_typed_page_copy(&rows, &options, "source-one", &project, false)
                 .unwrap()
                 .unwrap();
         assert_eq!(count, 2);
@@ -577,6 +614,84 @@ mod tests {
         assert_eq!(summary.last_id, "role-1");
         assert!(copy_bytes.starts_with(COPY_HEADER));
         assert!(copy_bytes.ends_with(&(-1i16).to_be_bytes()));
+    }
+
+    #[test]
+    fn encodes_primary_organization_fallback_only_when_enabled() {
+        let hash = "a".repeat(64);
+        let allowed = BTreeSet::from(["OrganizationAffiliation".to_owned()]);
+        let project = allowed.clone();
+        let options = sample_options("ds-1", &allowed);
+        let rows = [
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "OrganizationAffiliation",
+                resource_id: "aff-1",
+                payload_hash: &hash,
+                payload_json: "{\"active\":true,\"organization_ref\":\"Organization/org-primary\",\"participating_organization_ref\":null,\"network_refs\":[\"Organization/net-1\"],\"location_refs\":[\"Location/loc-1\"]}",
+                acquired_resource_sha256: None,
+            },
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "OrganizationAffiliation",
+                resource_id: "aff-2",
+                payload_hash: &hash,
+                payload_json: "{\"active\":true,\"organization_ref\":\"Organization/org-parent\",\"participating_organization_ref\":\"Organization/org-part\",\"network_refs\":[\"Organization/net-1\"],\"location_refs\":[\"Location/loc-1\"]}",
+                acquired_resource_sha256: None,
+            },
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "OrganizationAffiliation",
+                resource_id: "aff-3",
+                payload_hash: &hash,
+                payload_json: "{\"active\":true,\"organization_ref\":\"Organization/org-empty-part\",\"participating_organization_ref\":\"\",\"network_refs\":[\"Organization/net-1\"],\"location_refs\":[\"Location/loc-1\"]}",
+                acquired_resource_sha256: None,
+            },
+        ];
+        let (strict_bytes, strict_count, _) =
+            prepare_typed_page_copy(&rows, &options, "source-one", &project, false)
+                .unwrap()
+                .unwrap();
+        let (fallback_bytes, fallback_count, _) =
+            prepare_typed_page_copy(&rows, &options, "source-one", &project, true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(strict_count, 3);
+        assert_eq!(fallback_count, 3);
+        assert!(!strict_bytes
+            .windows(b"Organization/org-primary".len())
+            .any(|w| w == b"Organization/org-primary"));
+        assert!(fallback_bytes
+            .windows(b"Organization/org-primary".len())
+            .any(|w| w == b"Organization/org-primary"));
+        assert!(fallback_bytes
+            .windows(b"Organization/org-part".len())
+            .any(|w| w == b"Organization/org-part"));
+        assert!(!fallback_bytes
+            .windows(b"Organization/org-parent".len())
+            .any(|w| w == b"Organization/org-parent"));
+        assert!(fallback_bytes
+            .windows(b"Organization/org-empty-part".len())
+            .any(|w| w == b"Organization/org-empty-part"));
+
+        let bad_org_rows = [WitnessPageRow {
+            dataset_id: "ds-1",
+            resource_type: "OrganizationAffiliation",
+            resource_id: "aff-bad",
+            payload_hash: &hash,
+            payload_json: "{\"organization_ref\":42}",
+            acquired_resource_sha256: None,
+        }];
+        assert!(
+            prepare_typed_page_copy(&bad_org_rows, &options, "source-one", &project, false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            prepare_typed_page_copy(&bad_org_rows, &options, "source-one", &project, true)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -604,7 +719,7 @@ mod tests {
                 acquired_resource_sha256: None,
             }];
             assert!(
-                prepare_typed_page_copy(&rows, &options, "source-one", &project)
+                prepare_typed_page_copy(&rows, &options, "source-one", &project, false)
                     .unwrap()
                     .is_none(),
                 "expected fallback for {bad_payload}"
@@ -627,7 +742,7 @@ mod tests {
             acquired_resource_sha256: None,
         }];
         assert!(
-            prepare_typed_page_copy(&rows, &options, "source-one", &project)
+            prepare_typed_page_copy(&rows, &options, "source-one", &project, false)
                 .unwrap()
                 .is_none()
         );
