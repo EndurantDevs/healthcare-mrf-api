@@ -6,15 +6,73 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any
 
+from db.plan_release_storage import storage_relation
 from process.provider_directory_proof_native import (
     MAX_NATIVE_PAGE_BYTES,
     native_content_page_verifier,
 )
 from process.provider_directory_resource_hash import is_semantic_resource_hash_contract
+from process.provider_directory_stage2_parallel import (
+    available_sibling_readers,
+    ordered_parallel_source_map,
+)
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 ROLE_KIND = "PractitionerRole"
+_NATIVE_VERIFY_BATCH_SIZE = 5000
+_FALLBACK_VERIFY_BATCH_SIZE = 1000
+_PARALLEL_PROOF_RANGE_ROWS = 50_000
+_PARALLEL_PROOF_SCOPE: ContextVar[tuple[object, tuple[str, str], tuple[str, str] | None] | None] = ContextVar(
+    "provider_directory_parallel_content_proof_scope",
+    default=None,
+)
+
+
+@dataclass(frozen=True)
+class _ProofRunConfig:
+    """Shared parameters for pipelined or parallel content-proof execution."""
+
+    directory: Any
+    dataset_id: str
+    batch_size: int
+    encoder: Any
+    verifier: Any
+    verify_payload_hashes: bool
+    resource_hash_contract: str | None
+    resource_relation: tuple[str, str] | None
+
+
+@dataclass(frozen=True)
+class ParallelContentProofOptions:
+    """Optional multi-connection key-range settings for committed candidate proof reads."""
+
+    database: Any
+    index_relation: tuple[str, str]
+    range_rows: int = _PARALLEL_PROOF_RANGE_ROWS
+
+
+@dataclass(frozen=True)
+class _ParallelRangeSpec:
+    """One disjoint keyset slice inside one resource family."""
+
+    resource_type: str
+    lower_id: str | None
+    upper_id: str | None
+
+
+@contextmanager
+def parallel_content_proof_scope(database, index_relation, resource_relation=None):
+    """Enable multi-connection parallel key-range reads for a committed candidate relation."""
+    token = _PARALLEL_PROOF_SCOPE.set((database, index_relation, resource_relation))
+    try:
+        yield
+    finally:
+        _PARALLEL_PROOF_SCOPE.reset(token)
 
 
 def _native_merged_role_encoder():
@@ -29,10 +87,27 @@ def _native_content_page_verifier():
     return native_content_page_verifier()
 
 
-async def _verified_merged_role_page(directory, resource_rows, encoder, resource_hash_contract):
-    """Check one bounded page of stored semantic roles using the existing native role hash."""
+def _split_bounded_slices(native_rows, byte_sizes):
+    """Partition rows into contiguous slices staying within MAX_NATIVE_PAGE_BYTES."""
+    slices = []
+    start = 0
+    current_bytes = 0
+    for row_index, row_bytes in enumerate(byte_sizes):
+        if row_bytes > MAX_NATIVE_PAGE_BYTES:
+            return None
+        if row_index > start and current_bytes + row_bytes > MAX_NATIVE_PAGE_BYTES:
+            slices.append((start, native_rows[start:row_index]))
+            start = row_index
+            current_bytes = 0
+        current_bytes += row_bytes
+    if start < len(native_rows):
+        slices.append((start, native_rows[start:]))
+    return slices
+
+
+def _prepare_merged_role_slices(resource_rows):
     native_rows = []
-    byte_bound = 0
+    byte_sizes = []
     for resource_row in resource_rows:
         fields_by_name = getattr(resource_row, "_mapping", resource_row)
         stored_json = fields_by_name.get("payload_json_text")
@@ -46,27 +121,14 @@ async def _verified_merged_role_page(directory, resource_rows, encoder, resource
             or len(stored_hash) != 64
         ):
             return None
-        byte_bound += 4 * (len(stored_json) + len(role_id) + len(stored_hash))
-        if byte_bound > MAX_NATIVE_PAGE_BYTES:
-            return None
+        byte_sizes.append(4 * (len(stored_json) + len(role_id) + len(stored_hash)))
         native_rows.append((role_id, stored_hash, stored_json))
-    page_proof = await drain_operation(asyncio.to_thread(encoder, native_rows), preserve_cancellation=True)
-    if page_proof is None:
-        return None
-    encoded_identities, fallback_indices = page_proof
-    for count, index in enumerate(fallback_indices, 1):
-        directory._assert_endpoint_dataset_resource_payload_hash(
-            resource_rows[index], resource_hash_contract=resource_hash_contract
-        )
-        if count % 256 == 0:
-            await asyncio.sleep(0.001)
-    return encoded_identities
+    return _split_bounded_slices(native_rows, byte_sizes)
 
 
-async def _verified_content_page(directory, resource_rows, verifier, resource_hash_contract):
-    """Verify one bounded page of stored JSON-text rows across any family or hash contract."""
+def _prepare_content_page_slices(resource_rows):
     native_rows = []
-    byte_bound = 0
+    byte_sizes = []
     for resource_row in resource_rows:
         fields_by_name = getattr(resource_row, "_mapping", resource_row)
         resource_type = fields_by_name.get("resource_type")
@@ -75,9 +137,7 @@ async def _verified_content_page(directory, resource_rows, verifier, resource_ha
         stored_json = fields_by_name.get("payload_json_text")
         if not all(isinstance(field, str) for field in (resource_type, resource_id, stored_hash, stored_json)):
             return None
-        byte_bound += 4 * (len(resource_type) + len(resource_id) + len(stored_hash) + len(stored_json))
-        if byte_bound > MAX_NATIVE_PAGE_BYTES:
-            return None
+        byte_sizes.append(4 * (len(resource_type) + len(resource_id) + len(stored_hash) + len(stored_json)))
         native_rows.append(
             (
                 resource_type,
@@ -87,17 +147,119 @@ async def _verified_content_page(directory, resource_rows, verifier, resource_ha
                 fields_by_name.get("acquired_resource_sha256") is not None,
             )
         )
+    return _split_bounded_slices(native_rows, byte_sizes)
+
+
+def _run_merged_role_slices(encoder, slices):
+    identity_chunks = []
+    fallback_indices = []
+    for offset, slice_rows in slices:
+        page_proof = encoder(slice_rows)
+        if page_proof is None:
+            return None
+        encoded_identities, slice_fallbacks = page_proof
+        identity_chunks.append(encoded_identities)
+        fallback_indices.extend(offset + fallback_index for fallback_index in slice_fallbacks)
+    return b"\n".join(identity_chunks), fallback_indices
+
+
+def _run_content_page_slices(verifier, slices, resource_hash_contract):
+    family_runs = []
+    fallback_indices = []
+    for offset, slice_rows in slices:
+        slice_runs, slice_fallbacks = verifier(slice_rows, resource_hash_contract)
+        family_runs.extend(slice_runs)
+        fallback_indices.extend(offset + fallback_index for fallback_index in slice_fallbacks)
+    return family_runs, fallback_indices
+
+
+async def _run_fallback_assertions(directory, resource_rows, fallback_indices, resource_hash_contract):
+    for assertion_count, fallback_index in enumerate(fallback_indices, 1):
+        directory._assert_endpoint_dataset_resource_payload_hash(
+            resource_rows[fallback_index], resource_hash_contract=resource_hash_contract
+        )
+        if assertion_count % 256 == 0:
+            await asyncio.sleep(0.001)
+
+
+async def _verified_merged_role_page(directory, resource_rows, encoder, resource_hash_contract):
+    """Check one bounded page of stored semantic roles using the existing native role hash."""
+    slices = _prepare_merged_role_slices(resource_rows)
+    if slices is None:
+        return None
+    page_proof = await drain_operation(
+        asyncio.to_thread(_run_merged_role_slices, encoder, slices), preserve_cancellation=True
+    )
+    if page_proof is None:
+        return None
+    encoded_identities, fallback_indices = page_proof
+    await _run_fallback_assertions(directory, resource_rows, fallback_indices, resource_hash_contract)
+    return encoded_identities
+
+
+async def _verified_content_page(directory, resource_rows, verifier, resource_hash_contract):
+    """Verify one bounded page of stored JSON-text rows across any family or hash contract."""
+    slices = _prepare_content_page_slices(resource_rows)
+    if slices is None:
+        return None
     family_runs, fallback_indices = await drain_operation(
-        asyncio.to_thread(verifier, native_rows, resource_hash_contract),
+        asyncio.to_thread(_run_content_page_slices, verifier, slices, resource_hash_contract),
         preserve_cancellation=True,
     )
-    for count, index in enumerate(fallback_indices, 1):
-        directory._assert_endpoint_dataset_resource_payload_hash(
-            resource_rows[index], resource_hash_contract=resource_hash_contract
-        )
-        if count % 256 == 0:
-            await asyncio.sleep(0.001)
+    await _run_fallback_assertions(directory, resource_rows, fallback_indices, resource_hash_contract)
     return family_runs
+
+
+def _prepare_native_offload(resource_rows, encoder, verifier):
+    """Synchronously check whether a page can offload to Rust without touching Python mocks."""
+    if encoder is not None:
+        role_slices = _prepare_merged_role_slices(resource_rows)
+        if role_slices is not None:
+            return ("role", role_slices)
+    if verifier is not None:
+        content_slices = _prepare_content_page_slices(resource_rows)
+        if content_slices is not None:
+            return ("content", content_slices)
+    return None
+
+
+async def _run_prepared_offload(prepared, row_count, encoder, verifier, resource_hash_contract):
+    offload_mode, slices = prepared
+    if offload_mode == "role":
+        role_proof = await drain_operation(
+            asyncio.to_thread(_run_merged_role_slices, encoder, slices),
+            preserve_cancellation=True,
+        )
+        if role_proof is not None:
+            encoded_identities, fallback_indices = role_proof
+            return [(ROLE_KIND, encoded_identities, row_count)], fallback_indices
+        return None
+    return await drain_operation(
+        asyncio.to_thread(_run_content_page_slices, verifier, slices, resource_hash_contract),
+        preserve_cancellation=True,
+    )
+
+
+async def _verify_page_offload(resource_rows, config: _ProofRunConfig):
+    """Run Rust verification in a worker thread without touching the DB connection."""
+    prepared = _prepare_native_offload(resource_rows, config.encoder, config.verifier)
+    if prepared is None:
+        return None
+    offload_output = await _run_prepared_offload(
+        prepared, len(resource_rows), config.encoder, config.verifier, config.resource_hash_contract
+    )
+    if offload_output is not None or prepared[0] != "role" or config.verifier is None:
+        return offload_output
+    content_slices = _prepare_content_page_slices(resource_rows)
+    if content_slices is None:
+        return None
+    return await _run_prepared_offload(
+        ("content", content_slices),
+        len(resource_rows),
+        config.encoder,
+        config.verifier,
+        config.resource_hash_contract,
+    )
 
 
 class _ContentDigests:
@@ -123,20 +285,7 @@ class _ContentDigests:
         self.counts_by_type[resource_type] = family_count + count
 
 
-async def _fold_content_page(
-    directory, digests, resource_rows, encoder, verifier, verify_payload_hashes, resource_hash_contract
-):
-    if encoder is not None:
-        encoded_roles = await _verified_merged_role_page(directory, resource_rows, encoder, resource_hash_contract)
-        if encoded_roles is not None:
-            digests.add_identities(ROLE_KIND, encoded_roles, len(resource_rows))
-            return
-    if verifier is not None:
-        family_runs = await _verified_content_page(directory, resource_rows, verifier, resource_hash_contract)
-        if family_runs is not None:
-            for resource_type, encoded_identities, count in family_runs:
-                digests.add_identities(resource_type, encoded_identities, count)
-            return
+async def _fold_python_rows(directory, digests, resource_rows, verify_payload_hashes, resource_hash_contract):
     for resource_row in resource_rows:
         if verify_payload_hashes:
             directory._assert_endpoint_dataset_resource_payload_hash(
@@ -148,6 +297,296 @@ async def _fold_content_page(
             await asyncio.sleep(0.001)
 
 
+async def _fold_content_page(digests, resource_rows, config: _ProofRunConfig):
+    if config.encoder is not None:
+        encoded_roles = await _verified_merged_role_page(
+            config.directory, resource_rows, config.encoder, config.resource_hash_contract
+        )
+        if encoded_roles is not None:
+            digests.add_identities(ROLE_KIND, encoded_roles, len(resource_rows))
+            return
+    if config.verifier is not None:
+        family_runs = await _verified_content_page(
+            config.directory, resource_rows, config.verifier, config.resource_hash_contract
+        )
+        if family_runs is not None:
+            for resource_type, encoded_identities, count in family_runs:
+                digests.add_identities(resource_type, encoded_identities, count)
+            return
+    await _fold_python_rows(
+        config.directory,
+        digests,
+        resource_rows,
+        config.verify_payload_hashes,
+        config.resource_hash_contract,
+    )
+
+
+def _range_page_sql(relation, *, include_payload_json, has_lower, has_upper):
+    payload_projection = (
+        ", CAST(payload_json AS text) AS payload_json_text, acquired_resource_sha256" if include_payload_json else ""
+    )
+    clauses = ["dataset_id=$1", 'resource_type COLLATE "C"=$2::text COLLATE "C"']
+    param_index = 3
+    if has_lower:
+        clauses.append(f'resource_id COLLATE "C">${param_index}::text COLLATE "C"')
+        param_index += 1
+    if has_upper:
+        clauses.append(f'resource_id COLLATE "C"<=${param_index}::text COLLATE "C"')
+        param_index += 1
+    return (
+        f"SELECT resource_type,resource_id,payload_hash{payload_projection} FROM {relation} WHERE "
+        + " AND ".join(clauses)
+        + f' ORDER BY resource_id COLLATE "C" LIMIT ${param_index}'
+    )
+
+
+async def _discover_content_proof_ranges(driver, index_relation_sql, dataset_id, range_rows):
+    """Partition active rows into exact COLLATE C ranges using index-only boundary scans."""
+    family_rows = await driver.fetch(
+        f'SELECT DISTINCT resource_type COLLATE "C" AS resource_type FROM {index_relation_sql} '
+        "WHERE dataset_id=$1 AND resource_type NOT LIKE 'LU:%:pass:%' "
+        "ORDER BY 1",
+        dataset_id,
+    )
+    boundary_sql = (
+        "WITH numbered AS ("
+        'SELECT resource_id,row_number() OVER (ORDER BY resource_id COLLATE "C") AS rn '
+        f'FROM {index_relation_sql} WHERE dataset_id=$1 AND resource_type COLLATE "C"=$2::text COLLATE "C") '
+        "SELECT resource_id FROM numbered WHERE rn % $3 = 0 ORDER BY rn"
+    )
+    ranges = []
+    for family_row in family_rows:
+        resource_type = family_row["resource_type"]
+        boundaries = await driver.fetch(boundary_sql, dataset_id, resource_type, range_rows)
+        lower_id = None
+        for boundary in boundaries:
+            upper_id = boundary["resource_id"]
+            ranges.append(_ParallelRangeSpec(resource_type, lower_id, upper_id))
+            lower_id = upper_id
+        ranges.append(_ParallelRangeSpec(resource_type, lower_id, None))
+    return ranges
+
+
+async def _encode_python_page_runs(page_rows, config: _ProofRunConfig):
+    """Verify and encode one fallback page into compact identity runs so raw payloads are freed."""
+    family_runs = []
+    current_family = None
+    current_identities = []
+    for row_index, resource_row in enumerate(page_rows, 1):
+        if config.verify_payload_hashes:
+            config.directory._assert_endpoint_dataset_resource_payload_hash(
+                resource_row, resource_hash_contract=config.resource_hash_contract
+            )
+        identity = config.directory._endpoint_dataset_hash_identity(resource_row)
+        encoded_identity = config.directory._stable_identity_json(identity).encode("utf-8")
+        if identity[0] != current_family:
+            if current_identities:
+                family_runs.append((current_family, b"\n".join(current_identities), len(current_identities)))
+            current_family = identity[0]
+            current_identities = [encoded_identity]
+        else:
+            current_identities.append(encoded_identity)
+        if row_index % 256 == 0:
+            await asyncio.sleep(0.001)
+    if current_identities:
+        family_runs.append((current_family, b"\n".join(current_identities), len(current_identities)))
+    return family_runs
+
+
+async def _encode_driver_page(page_rows, config: _ProofRunConfig):
+    """Verify one driver-fetched page in Rust or Python and return compact identity runs only."""
+    if config.verify_payload_hashes and (config.encoder is not None or config.verifier is not None):
+        offloaded = await _verify_page_offload(page_rows, config)
+        if offloaded is not None:
+            page_runs, page_fallbacks = offloaded
+            await _run_fallback_assertions(config.directory, page_rows, page_fallbacks, config.resource_hash_contract)
+            return page_runs
+    return await _encode_python_page_runs(page_rows, config)
+
+
+async def _verify_content_range_on_driver(
+    driver, relation_sql, range_spec: _ParallelRangeSpec, config: _ProofRunConfig
+):
+    """Stream one disjoint key range on one reader connection and return verified identity runs."""
+    first_sql = _range_page_sql(
+        relation_sql,
+        include_payload_json=config.verify_payload_hashes,
+        has_lower=range_spec.lower_id is not None,
+        has_upper=range_spec.upper_id is not None,
+    )
+    next_sql = _range_page_sql(
+        relation_sql,
+        include_payload_json=config.verify_payload_hashes,
+        has_lower=True,
+        has_upper=range_spec.upper_id is not None,
+    )
+    cursor_id = range_spec.lower_id
+    is_first_page = True
+    range_runs = []
+    while True:
+        query_args = [config.dataset_id, range_spec.resource_type]
+        if cursor_id is not None:
+            query_args.append(cursor_id)
+        if range_spec.upper_id is not None:
+            query_args.append(range_spec.upper_id)
+        query_args.append(config.batch_size)
+        page_records = await driver.fetch(first_sql if is_first_page else next_sql, *query_args)
+        is_first_page = False
+        if not page_records:
+            break
+        cursor_id = page_records[-1]["resource_id"]
+        page_rows = [dict(page_record) for page_record in page_records]
+        range_runs.extend(await _encode_driver_page(page_rows, config))
+        if len(page_records) < config.batch_size:
+            break
+    return range_runs
+
+
+def _fold_range_runs(digests, range_runs):
+    """Fold one ordered range's verified identity runs into the running dataset digests."""
+    for family, encoded_identities, count in range_runs:
+        digests.add_identities(family, encoded_identities, count)
+
+
+async def _has_completed_parallel_content_proof(
+    digests,
+    parallel_database,
+    index_relation,
+    config: _ProofRunConfig,
+    *,
+    range_rows: int,
+) -> bool:
+    """Verify disjoint key ranges in parallel and fold their results in exact order."""
+    from process import provider_directory_generic_source_policy as policy_scope
+
+    primary_driver = policy_scope.bound_publisher().connection
+    if config.resource_relation is None:
+        return False
+    index_sql = storage_relation(*index_relation)
+    relation_sql = storage_relation(*config.resource_relation)
+    ranges = await _discover_content_proof_ranges(primary_driver, index_sql, config.dataset_id, range_rows)
+    if len(ranges) <= 1:
+        return False
+
+    async def _run_range(driver, _proxy, range_spec):
+        return await _verify_content_range_on_driver(driver, relation_sql, range_spec, config)
+
+    async with ordered_parallel_source_map(
+        parallel_database,
+        primary_driver,
+        None,
+        ranges,
+        _run_range,
+        include_primary=True,
+    ) as range_results:
+        async for _slot_index, range_runs in range_results:
+            _fold_range_runs(digests, range_runs)
+    return True
+
+
+def _resolve_parallel_proof_config(resource_relation, parallel_options: ParallelContentProofOptions | None):
+    parallel_database = parallel_options.database if parallel_options is not None else None
+    parallel_index_relation = parallel_options.index_relation if parallel_options is not None else None
+    range_rows = parallel_options.range_rows if parallel_options is not None else _PARALLEL_PROOF_RANGE_ROWS
+    scoped = _PARALLEL_PROOF_SCOPE.get()
+    if parallel_database is None and scoped is not None:
+        parallel_database, parallel_index_relation, scoped_resource_relation = scoped
+        if resource_relation is None:
+            resource_relation = scoped_resource_relation
+    if parallel_database is None or parallel_index_relation is None or resource_relation is None:
+        return None
+    if available_sibling_readers(parallel_database, include_primary=True) < 1:
+        return None
+    return parallel_database, parallel_index_relation, resource_relation, max(1, int(range_rows))
+
+
+async def _fetch_content_page(connection, config: _ProofRunConfig, after_type, after_id):
+    page_kwargs = {"resource_relation": config.resource_relation} if config.resource_relation is not None else {}
+    return await config.directory._endpoint_dataset_content_page(
+        connection,
+        config.dataset_id,
+        config.batch_size,
+        after_type,
+        after_id,
+        include_payload_json=config.verify_payload_hashes,
+        **page_kwargs,
+    )
+
+
+async def _fold_offloaded_or_python(digests, resource_rows, offloaded, config: _ProofRunConfig):
+    if offloaded is None:
+        await _fold_python_rows(
+            config.directory,
+            digests,
+            resource_rows,
+            config.verify_payload_hashes,
+            config.resource_hash_contract,
+        )
+        return
+    family_runs, fallback_indices = offloaded
+    await _run_fallback_assertions(config.directory, resource_rows, fallback_indices, config.resource_hash_contract)
+    for family, encoded_identities, count in family_runs:
+        digests.add_identities(family, encoded_identities, count)
+
+
+async def _run_pipelined_content_proof(connection, digests, config: _ProofRunConfig):
+    """Overlap native Rust page verification with the next single-connection DB fetch."""
+    resource_rows = await _fetch_content_page(connection, config, None, None)
+    while resource_rows:
+        has_more = len(resource_rows) >= config.batch_size
+        after_type, after_id, _ = config.directory._endpoint_dataset_hash_identity(resource_rows[-1])
+        prepared = (
+            _prepare_native_offload(resource_rows, config.encoder, config.verifier)
+            if config.verify_payload_hashes
+            else None
+        )
+        if prepared is not None and has_more:
+            verify_task = asyncio.create_task(_verify_page_offload(resource_rows, config))
+            try:
+                next_rows = await _fetch_content_page(connection, config, after_type, after_id)
+                offloaded = await verify_task
+            except BaseException:
+                if not verify_task.done():
+                    verify_task.cancel()
+                await asyncio.gather(verify_task, return_exceptions=True)
+                raise
+            await _fold_offloaded_or_python(digests, resource_rows, offloaded, config)
+            resource_rows = next_rows
+            continue
+        await _fold_content_page(digests, resource_rows, config)
+        if not has_more:
+            break
+        resource_rows = await _fetch_content_page(connection, config, after_type, after_id)
+
+
+def _proof_run_configs(directory, dataset_id, verify_payload_hashes, resource_hash_contract, resource_relation):
+    configured_batch = max(1, directory.ENDPOINT_DATASET_HASH_BATCH_SIZE)
+    batch_size = min(configured_batch, _FALLBACK_VERIFY_BATCH_SIZE) if verify_payload_hashes else configured_batch
+    verifier = _native_content_page_verifier() if verify_payload_hashes else None
+    encoder = (
+        _native_merged_role_encoder()
+        if verify_payload_hashes and is_semantic_resource_hash_contract(resource_hash_contract)
+        else None
+    )
+    parallel_batch = (
+        min(configured_batch, _NATIVE_VERIFY_BATCH_SIZE)
+        if verify_payload_hashes and verifier is not None
+        else batch_size
+    )
+    pipelined = _ProofRunConfig(
+        directory,
+        dataset_id,
+        batch_size,
+        encoder,
+        verifier,
+        verify_payload_hashes,
+        resource_hash_contract,
+        resource_relation,
+    )
+    return pipelined, parallel_batch
+
+
 async def endpoint_dataset_content_proof(
     directory,
     connection,
@@ -157,35 +596,32 @@ async def endpoint_dataset_content_proof(
     verify_payload_hashes,
     resource_hash_contract,
     resource_relation,
+    parallel_options: ParallelContentProofOptions | None = None,
 ):
     """Hash a complete dataset and each resource family in stable keyset order."""
     digests = _ContentDigests(resource_types)
-    after_resource_type = after_resource_id = None
-    batch_size = max(1, directory.ENDPOINT_DATASET_HASH_BATCH_SIZE)
-    encoder = verifier = None
-    if verify_payload_hashes:
-        batch_size = min(batch_size, 1000)
-        verifier = _native_content_page_verifier()
-        if is_semantic_resource_hash_contract(resource_hash_contract):
-            encoder = _native_merged_role_encoder()
-    while True:
-        resource_rows = await directory._endpoint_dataset_content_page(
-            connection,
+    pipelined_run, parallel_batch = _proof_run_configs(
+        directory, dataset_id, verify_payload_hashes, resource_hash_contract, resource_relation
+    )
+    parallel_config = _resolve_parallel_proof_config(resource_relation, parallel_options)
+    has_completed_parallel = False
+    if parallel_config is not None:
+        resolved_db, resolved_index, resolved_resource, range_rows = parallel_config
+        parallel_run = _ProofRunConfig(
+            directory,
             dataset_id,
-            batch_size,
-            after_resource_type,
-            after_resource_id,
-            include_payload_json=verify_payload_hashes,
-            **({"resource_relation": resource_relation} if resource_relation is not None else {}),
+            parallel_batch,
+            pipelined_run.encoder,
+            pipelined_run.verifier,
+            verify_payload_hashes,
+            resource_hash_contract,
+            resolved_resource,
         )
-        if not resource_rows:
-            break
-        await _fold_content_page(
-            directory, digests, resource_rows, encoder, verifier, verify_payload_hashes, resource_hash_contract
+        has_completed_parallel = await _has_completed_parallel_content_proof(
+            digests, resolved_db, resolved_index, parallel_run, range_rows=range_rows
         )
-        after_resource_type, after_resource_id, _ = directory._endpoint_dataset_hash_identity(resource_rows[-1])
-        if len(resource_rows) < batch_size:
-            break
+    if not has_completed_parallel:
+        await _run_pipelined_content_proof(connection, digests, pipelined_run)
     return directory._completed_endpoint_dataset_content_proof(
         digests.dataset_hash, digests.resource_count, digests.hashers_by_type, digests.counts_by_type
     )

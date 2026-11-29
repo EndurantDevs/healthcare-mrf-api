@@ -15,8 +15,30 @@ from process import provider_directory_generic_source_completion as completion
 from process import provider_directory_generic_source_policy as policy_scope
 from process import provider_directory_generic_source_storage as storage
 from process.native_copy_cleanup import cleanup_interrupted_copy
+from process.provider_directory_stage2_parallel import run_source_reader_tasks
 
 _LOGGER = logging.getLogger(__name__)
+_SHARED_BODY_VALIDATION_MAX_PAGES = 2048
+_V1_ALIAS_POINTER_COLUMNS = (
+    "block_ordinal",
+    "body_ordinal",
+    "service_set_hash",
+    "service_field_state",
+    "npi_text",
+)
+_V2_ALIAS_POINTER_COLUMNS = (
+    "block_ordinal",
+    "body_ordinal",
+    "shared_block_ordinal",
+    "shared_body_ordinal",
+    "service_set_id",
+    "service_field_state",
+    "network_set_id",
+    "network_field_state",
+    "url_prefix_token_id",
+    "url_restore_mask",
+    "npi_text",
+)
 
 
 def _output_tables(policy, binding):
@@ -189,7 +211,7 @@ async def _write_overrides(connection, policy, binding, resource_rows, *, sessio
         if (resource["resource_type"], resource["resource_id"]) not in reused_keys
     ]
     if not resource_rows:
-        return
+        return 0
     ordinal = await connection.fetchval("SELECT nextval(pg_get_serial_sequence($1,'batch_ordinal'))", aliases)
     storage._require(type(ordinal) is int and binding["ordinal"] < ordinal < 2**63 - 1, "ordinal_exhausted")
     await storage._append_compact_resources(
@@ -199,6 +221,7 @@ async def _write_overrides(connection, policy, binding, resource_rows, *, sessio
         resource_rows,
         ordinal,
     )
+    return len(resource_rows)
 
 
 def _expected_bodies(rows, dataset_id, tables):
@@ -252,7 +275,7 @@ async def _reusable_aliases(connection, policy, binding, rows):
 
 
 async def _store_changed_resources(connection, policy, binding, rows, *, session):
-    pending, charge = [], candidate_rows.COPY_FRAME_BYTES
+    pending, charge, appended_count = [], candidate_rows.COPY_FRAME_BYTES, 0
     async for resource in rows:
         values = tuple(
             storage._encoded(resource[name]) if name == "payload_json" else resource[name]
@@ -260,12 +283,15 @@ async def _store_changed_resources(connection, policy, binding, rows, *, session
         )
         size = candidate_rows.copy_record_bytes(values)
         if pending and (len(pending) == candidate_rows.COPY_MAX_ROWS or charge + size > candidate_rows.COPY_MAX_BYTES):
-            await _write_overrides(connection, policy, binding, pending, session=session)
+            written = await _write_overrides(connection, policy, binding, pending, session=session)
+            appended_count += int(written or 0)
             pending, charge = [], candidate_rows.COPY_FRAME_BYTES
         pending.append(resource)
         charge += size
     if pending:
-        await _write_overrides(connection, policy, binding, pending, session=session)
+        written = await _write_overrides(connection, policy, binding, pending, session=session)
+        appended_count += int(written or 0)
+    return appended_count
 
 
 async def _finish_indexes(connection, policy, binding):
@@ -310,11 +336,79 @@ def _all_aliases_sql(policy, binding):
     )
 
 
+async def _validate_observation_ordinals(connection, tables, binding, dataset_id):
+    aliases = tables.relation("aliases")
+    max_ordinal = await connection.fetchval(
+        f"SELECT coalesce(max(batch_ordinal),0) FROM {aliases} WHERE dataset_id=$1",
+        dataset_id,
+    )
+    storage._require(max_ordinal == binding["ordinal"], "compact_observation_ordinals_changed")
+    invalid_ordinals = await connection.fetchval(
+        f"SELECT count(*)>0 FROM (SELECT batch_ordinal FROM {aliases} GROUP BY batch_ordinal "
+        "HAVING min(row_ordinal)<>0 OR max(row_ordinal)<>count(*)-1) bad"
+    )
+    storage._require(not invalid_ordinals, "compact_observation_ordinals_changed")
+
+
+async def _has_verified_output_alias_lineage(connection, policy, binding):
+    """Verify reused output aliases against input aliases in one pass to avoid double scanning."""
+    if "resource_output_aliases" not in binding["tables"]:
+        return False, False
+    raw_aliases_relation = storage_relation(policy.schema, binding["tables"]["resource_aliases"]["name"])
+    output_tables = _output_tables(policy, binding)
+    output_relation = output_tables.relation("aliases")
+    pointer_columns = _V2_ALIAS_POINTER_COLUMNS if output_tables.is_v2 else _V1_ALIAS_POINTER_COLUMNS
+    all_columns = (*output_tables.alias_columns, "npi_text")
+    pointer_a = ",".join("a." + name for name in pointer_columns)
+    pointer_o = ",".join("o." + name for name in pointer_columns)
+    all_a = ",".join("a." + name for name in all_columns)
+    all_o = ",".join("o." + name for name in all_columns)
+    dataset_id = binding["identity"]["dataset_id"]
+    lineage_counts = await connection.fetchrow(
+        "SELECT count(*) FILTER (WHERE a.dataset_id IS NULL) AS unmatched, "
+        "count(*) FILTER (WHERE o.dataset_id<>$1 OR o.resource_type='' "
+        "OR o.resource_id='' OR o.payload_hash!~'^[0-9a-f]{64}$' "
+        "OR (o.acquired_resource_sha256 IS NOT NULL AND o.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
+        f"OR (a.dataset_id IS NOT NULL AND ROW({pointer_o}) IS DISTINCT FROM ROW({pointer_a}))) AS alias_invalid, "
+        f"count(*) FILTER (WHERE a.dataset_id IS NULL OR ROW({all_o}) IS DISTINCT FROM ROW({all_a})) "
+        f"AS selected_invalid FROM {output_relation} o LEFT JOIN {raw_aliases_relation} a "
+        "ON (a.dataset_id,a.batch_ordinal,a.row_ordinal)=(o.dataset_id,o.batch_ordinal,o.row_ordinal) "
+        "WHERE o.batch_ordinal<=$2",
+        dataset_id,
+        binding["ordinal"],
+    )
+    if lineage_counts is None or lineage_counts["alias_invalid"] != 0 or lineage_counts["unmatched"] != 0:
+        return False, False
+    return True, lineage_counts["selected_invalid"] == 0
+
+
+async def _validation_aliases_sql(connection, policy, binding):
+    """Scan raw aliases plus only post-ordinal overrides when output aliases already match raw."""
+    source = storage_relation(policy.schema, binding["tables"]["resource_aliases"]["name"])
+    if "resource_output_aliases" not in binding["tables"]:
+        return f"SELECT * FROM {source}"
+    output = storage_relation(policy.schema, binding["tables"]["resource_output_aliases"]["name"])
+    has_overrides = await connection.fetchval(
+        f"SELECT EXISTS(SELECT 1 FROM {output} WHERE batch_ordinal>$1)",
+        binding["ordinal"],
+    )
+    if has_overrides:
+        return f"SELECT * FROM {source} UNION ALL SELECT * FROM {output} WHERE batch_ordinal>{int(binding['ordinal'])}"
+    return f"SELECT * FROM {source}"
+
+
 async def _validate_aliases(connection, tables, alias_sql, dataset_id):
-    shared_join, _ = compact._body_read_sql(tables)
-    if shared_join:
-        shared_join = "LEFT " + shared_join
-    shared_invalid = " OR d.body_hash IS NULL" if tables.shared_bodies is not None else ""
+    if tables.shared_bodies is not None:
+        shared_join = (
+            "LEFT JOIN (SELECT dataset_id,body_hash,payload->>'npi' AS expected_npi "
+            f"FROM {tables.relation('shared_bodies')}) d ON {compact._SHARED_BODY_MATCH}"
+        )
+        npi_expression = "d.expected_npi"
+        shared_invalid = " OR d.body_hash IS NULL"
+    else:
+        shared_join = ""
+        npi_expression = compact._npi_expression_sql(tables)
+        shared_invalid = ""
     invalid = await connection.fetchval(
         f"WITH aliases AS ({alias_sql}) SELECT count(*)>0 FROM aliases a "
         f"LEFT JOIN {tables.relation('body_blocks')} b "
@@ -327,7 +421,7 @@ async def _validate_aliases(connection, tables, alias_sql, dataset_id):
         "OR b.dataset_id IS NULL OR a.body_ordinal>=jsonb_array_length(b.bodies) "
         "OR jsonb_typeof(b.bodies->a.body_ordinal) NOT IN('object','string') "
         "OR (a.service_field_state=2 AND s.set_hash IS NULL) "
-        f"OR a.npi_text IS DISTINCT FROM {compact._npi_expression_sql(tables)}{shared_invalid}",
+        f"OR a.npi_text IS DISTINCT FROM {npi_expression}{shared_invalid}",
         dataset_id,
     )
     storage._require(not invalid, "compact_alias_changed")
@@ -335,11 +429,14 @@ async def _validate_aliases(connection, tables, alias_sql, dataset_id):
 
 async def _validate_blocks(connection, tables, alias_sql, dataset_id):
     invalid = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}),uses AS (SELECT dataset_id,batch_ordinal,block_ordinal,"
-        "count(DISTINCT body_ordinal) AS used FROM aliases GROUP BY dataset_id,batch_ordinal,block_ordinal) "
-        f"SELECT EXISTS(SELECT FROM {tables.relation('body_blocks')} b LEFT JOIN uses u "
+        f"WITH aliases AS ({alias_sql}),"
+        "distinct_slots AS (SELECT dataset_id,batch_ordinal,block_ordinal,body_ordinal FROM aliases "
+        "GROUP BY dataset_id,batch_ordinal,block_ordinal,body_ordinal),"
+        "uses AS (SELECT dataset_id,batch_ordinal,block_ordinal,count(*) AS used "
+        "FROM distinct_slots GROUP BY dataset_id,batch_ordinal,block_ordinal) "
+        f"SELECT count(*)>0 FROM {tables.relation('body_blocks')} b LEFT JOIN uses u "
         "USING(dataset_id,batch_ordinal,block_ordinal) WHERE b.dataset_id<>$1 "
-        "OR u.used IS DISTINCT FROM jsonb_array_length(b.bodies)::bigint)",
+        "OR u.used IS DISTINCT FROM jsonb_array_length(b.bodies)::bigint",
         dataset_id,
     )
     storage._require(not invalid, "compact_block_changed")
@@ -352,14 +449,15 @@ async def _validate_reference_sets(connection, tables, alias_sql, dataset_id):
         "WITH ORDINALITY e(reference,ordinal) ORDER BY e.ordinal) ELSE s.fallback_refs END"
     )
     invalid = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}),uses AS (SELECT DISTINCT dataset_id,service_set_hash FROM aliases "
-        f"WHERE service_set_hash IS NOT NULL) SELECT EXISTS(SELECT FROM {tables.relation('reference_sets')} s "
+        f"WITH aliases AS ({alias_sql}),uses AS (SELECT dataset_id,service_set_hash FROM aliases "
+        "WHERE service_set_hash IS NOT NULL GROUP BY dataset_id,service_set_hash) "
+        f"SELECT count(*)>0 FROM {tables.relation('reference_sets')} s "
         "LEFT JOIN uses u ON (u.dataset_id,u.service_set_hash)=(s.dataset_id,s.set_hash) "
         "WHERE s.dataset_id<>$1 OR u.service_set_hash IS NULL "
         "OR coalesce(array_ndims(s.canonical_refs),1)<>1 OR coalesce(array_ndims(s.fallback_refs),1)<>1 "
         "OR array_position(s.canonical_refs,NULL) IS NOT NULL OR array_position(s.fallback_refs,NULL) IS NOT NULL "
         "OR s.set_hash<>sha256(convert_to('['||coalesce((SELECT string_agg(to_json(e.reference)::text,',' "
-        f"ORDER BY e.ordinal) FROM unnest({references}) WITH ORDINALITY e(reference,ordinal)),'')||']','UTF8')))",
+        f"ORDER BY e.ordinal) FROM unnest({references}) WITH ORDINALITY e(reference,ordinal)),'')||']','UTF8'))",
         dataset_id,
     )
     storage._require(not invalid, "compact_reference_changed")
@@ -368,13 +466,36 @@ async def _validate_reference_sets(connection, tables, alias_sql, dataset_id):
 _SHARED_BODY_VALIDATION_CHUNK_ROWS = 10000
 
 
-def _shared_body_validation_chunk_sql(tokens, shared):
-    """Validate one bounded PK keyset chunk in RAM without an EXISTS nested-loop spill."""
+def _tid_page_ranges(total_pages, pages_per_chunk):
+    """Split a heap into exhaustive, disjoint ctid page intervals."""
+    if total_pages <= pages_per_chunk:
+        return [(None, None)]
+    cutoffs = list(range(pages_per_chunk, total_pages, pages_per_chunk))
+    ranges = [(None, cutoffs[0])]
+    ranges.extend((cutoffs[index], cutoffs[index + 1]) for index in range(len(cutoffs) - 1))
+    ranges.append((cutoffs[-1], None))
+    return ranges
+
+
+def _tid_range_predicate(lower_page, upper_page, start_param):
+    clauses, params = [], []
+    param_index = start_param
+    if lower_page is not None:
+        clauses.append(f"ctid>=${param_index}::text::tid")
+        params.append(f"({lower_page},0)")
+        param_index += 1
+    if upper_page is not None:
+        clauses.append(f"ctid<${param_index}::text::tid")
+        params.append(f"({upper_page},0)")
+    return (" AND " + " AND ".join(clauses)) if clauses else "", params
+
+
+def _shared_body_tid_chunk_sql(tokens, shared, tid_predicate):
+    """Validate one sequential Tid Range Scan chunk in RAM without random B-tree I/O."""
     return (
-        f"WITH chunk AS MATERIALIZED ("
-        f"SELECT body_hash,payload,network_field_state,network_token_ids FROM {shared} "
-        "WHERE dataset_id=$1 AND ($2::bytea IS NULL OR body_hash>$2::bytea) "
-        "ORDER BY body_hash LIMIT $3), "
+        "WITH chunk AS MATERIALIZED ("
+        f"SELECT dataset_id,body_hash,payload,network_field_state,network_token_ids FROM {shared} "
+        f"WHERE true{tid_predicate}), "
         "distinct_lists AS MATERIALIZED ("
         "SELECT DISTINCT network_token_ids FROM chunk WHERE network_field_state=2), "
         "needed_tokens AS ("
@@ -388,7 +509,7 @@ def _shared_body_validation_chunk_sql(tokens, shared):
         "convert_to('['||coalesce(string_agg(ref::text,',' ORDER BY ordinal),'')||']','UTF8') AS net_bytes "
         "FROM (SELECT e.ordinal,tm.refs->(e.token_id::text) AS ref "
         "FROM unnest(l.network_token_ids) WITH ORDINALITY e(token_id,ordinal)) looked_up) enc) "
-        "SELECT count(*) FILTER (WHERE "
+        "SELECT count(*) FILTER (WHERE d.dataset_id<>$1 OR "
         "(d.network_field_state=0 AND d.body_hash<>sha256(convert_to(d.payload::text,'UTF8'))) "
         "OR (d.network_field_state=1 AND d.body_hash<>sha256(convert_to(d.payload::text,'UTF8')||decode('01','hex'))) "
         "OR (d.network_field_state=2 AND ("
@@ -396,46 +517,79 @@ def _shared_body_validation_chunk_sql(tokens, shared):
         "OR array_position(d.network_token_ids,NULL) IS NOT NULL "
         "OR le.matched IS DISTINCT FROM cardinality(d.network_token_ids) "
         "OR d.body_hash<>sha256(convert_to(d.payload::text,'UTF8')||decode('02','hex')||le.net_bytes)))) "
-        "AS invalid_count,max(d.body_hash) AS last_hash,count(*) AS chunk_rows "
+        "AS invalid_count "
         "FROM chunk d LEFT JOIN list_encoded le "
         "ON d.network_field_state=2 AND le.network_token_ids=d.network_token_ids"
     )
 
 
-async def _validate_shared_bodies(connection, tables, dataset_id):
-    if tables.shared_bodies is None:
-        return
-    if tables.reference_tokens is None:
-        is_invalid_body = await connection.fetchval(
-            f"SELECT EXISTS(SELECT FROM {tables.relation('shared_bodies')} WHERE dataset_id<>$1 "
-            "OR body_hash<>sha256(convert_to(payload::text,'UTF8')))",
+async def _shared_body_page_ranges(connection, shared):
+    total_pages = await connection.fetchval(
+        "SELECT (pg_relation_size($1::regclass) / current_setting('block_size')::bigint)::bigint",
+        shared,
+    )
+    pages_per_chunk = max(1, min(_SHARED_BODY_VALIDATION_MAX_PAGES, _SHARED_BODY_VALIDATION_CHUNK_ROWS // 10 or 1))
+    return _tid_page_ranges(int(total_pages or 0), pages_per_chunk)
+
+
+async def _has_foreign_dataset(connection, relation, dataset_id):
+    """Verify every row belongs to dataset_id using O(1) PK min/max index probes."""
+    return bool(
+        await connection.fetchval(
+            f"SELECT coalesce(min(dataset_id)<>$1 OR max(dataset_id)<>$1,false) FROM {relation}",
             dataset_id,
         )
-        storage._require(not is_invalid_body, "compact_shared_body_changed")
+    )
+
+
+async def _validate_shared_bodies(connection, tables, dataset_id, *, database=None, allow_parallel=False):
+    if tables.shared_bodies is None:
+        return
+    shared = tables.relation("shared_bodies")
+    storage._require(not await _has_foreign_dataset(connection, shared, dataset_id), "compact_shared_body_changed")
+    page_ranges = await _shared_body_page_ranges(connection, shared)
+    worker_database = database if allow_parallel else None
+    if tables.reference_tokens is None:
+
+        async def _check_plain_range(worker_connection, page_range):
+            tid_predicate, params = _tid_range_predicate(page_range[0], page_range[1], 2)
+            invalid_count = await worker_connection.fetchval(
+                f"SELECT count(*) FROM {shared} WHERE true{tid_predicate} "
+                "AND (dataset_id<>$1 OR body_hash<>sha256(convert_to(payload::text,'UTF8')))",
+                dataset_id,
+                *params,
+            )
+            storage._require(invalid_count == 0, "compact_shared_body_changed")
+
+        await run_source_reader_tasks(
+            worker_database, connection, page_ranges, _check_plain_range, include_primary=True
+        )
         return
     tokens = tables.relation("reference_tokens")
-    shared = tables.relation("shared_bodies")
-    has_foreign_dataset = await connection.fetchval(
-        f"SELECT EXISTS(SELECT FROM {tokens} WHERE dataset_id<>$1) "
-        f"OR EXISTS(SELECT FROM {shared} WHERE dataset_id<>$1)",
-        dataset_id,
+    storage._require(not await _has_foreign_dataset(connection, tokens, dataset_id), "compact_shared_body_changed")
+
+    async def _check_tokenized_range(worker_connection, page_range):
+        tid_predicate, params = _tid_range_predicate(page_range[0], page_range[1], 2)
+        chunk_sql = _shared_body_tid_chunk_sql(tokens, shared, tid_predicate)
+        invalid_count = await worker_connection.fetchval(chunk_sql, dataset_id, *params)
+        storage._require(invalid_count == 0, "compact_shared_body_changed")
+
+    await run_source_reader_tasks(
+        worker_database, connection, page_ranges, _check_tokenized_range, include_primary=True
     )
-    storage._require(not has_foreign_dataset, "compact_shared_body_changed")
-    chunk_sql = _shared_body_validation_chunk_sql(tokens, shared)
-    after_hash = None
-    while True:
-        chunk_check = await connection.fetchrow(chunk_sql, dataset_id, after_hash, _SHARED_BODY_VALIDATION_CHUNK_ROWS)
-        storage._require(chunk_check is not None and chunk_check["invalid_count"] == 0, "compact_shared_body_changed")
-        if chunk_check["chunk_rows"] < _SHARED_BODY_VALIDATION_CHUNK_ROWS:
-            break
-        after_hash = chunk_check["last_hash"]
 
 
-async def validate_storage(connection, policy, binding):
+async def _validate_storage_internal(connection, policy, binding, *, database=None, has_appended_in_tx=False):
     """Exhaustively check logical identity, block coverage, ordered sets and NPI data."""
     tables = layout.payload_tables(policy, binding["tables"])
-    alias_sql = _all_aliases_sql(policy, binding)
     dataset_id = binding["identity"]["dataset_id"]
+    is_lineage_verified, is_selected_verified = await _has_verified_output_alias_lineage(connection, policy, binding)
+    alias_sql = (
+        await _validation_aliases_sql(connection, policy, binding)
+        if is_lineage_verified
+        else _all_aliases_sql(policy, binding)
+    )
+    can_parallelize = database is not None and not has_appended_in_tx
     if tables.is_v2:
         from process.provider_directory_compact_v2 import validate_v2_storage
 
@@ -444,32 +598,70 @@ async def validate_storage(connection, policy, binding):
         await _validate_aliases(connection, tables, alias_sql, dataset_id)
         await _validate_blocks(connection, tables, alias_sql, dataset_id)
         await _validate_reference_sets(connection, tables, alias_sql, dataset_id)
-        await _validate_shared_bodies(connection, tables, dataset_id)
-    invalid = await connection.fetchval(
-        f"SELECT coalesce(max(batch_ordinal),0)<>$1 OR EXISTS(SELECT FROM {tables.relation('aliases')} "
-        "GROUP BY batch_ordinal HAVING min(row_ordinal)<>0 OR max(row_ordinal)<>count(*)-1) "
-        f"FROM {tables.relation('aliases')}",
-        binding["ordinal"],
-    )
-    storage._require(not invalid, "compact_observation_ordinals_changed")
+        await _validate_shared_bodies(
+            connection,
+            tables,
+            dataset_id,
+            database=database,
+            allow_parallel=can_parallelize,
+        )
+    await _validate_observation_ordinals(connection, tables, binding, dataset_id)
     witness = storage_relation(policy.schema, binding["tables"]["witness_input"]["name"])
     storage._require(
         not await connection.fetchval(f"SELECT EXISTS(SELECT FROM {witness})"), "compact_witness_unsupported"
     )
+    return 1 if is_selected_verified else 0
 
 
-async def _validate_output_keys(connection, policy, binding):
-    source = storage_relation(policy.schema, binding["tables"]["resource_aliases"]["name"])
-    output = _output_tables(policy, binding).relation("aliases")
-    invalid = await connection.fetchval(
-        f"WITH expected AS (SELECT DISTINCT resource_type,resource_id FROM {source} "
-        + completion._active_where("resource_input")
-        + f"),actual AS (SELECT resource_type,resource_id FROM {output}) SELECT EXISTS("
-        "SELECT FROM ((SELECT * FROM expected EXCEPT SELECT * FROM actual) UNION ALL "
-        "(SELECT * FROM actual EXCEPT SELECT * FROM expected)) differences)",
-        *completion._active_arguments(binding),
+async def validate_storage(connection, policy, binding):
+    """Exhaustively check logical identity, block coverage, ordered sets and NPI data."""
+    await _validate_storage_internal(connection, policy, binding)
+
+
+_DEFAULT_VALIDATE_STORAGE = validate_storage
+
+
+async def _call_validate_storage(connection, policy, binding, *, database=None, has_appended_in_tx=False):
+    if validate_storage is _DEFAULT_VALIDATE_STORAGE:
+        return await _validate_storage_internal(
+            connection, policy, binding, database=database, has_appended_in_tx=has_appended_in_tx
+        )
+    await validate_storage(connection, policy, binding)
+    return 0
+
+
+async def _validate_output_keys(connection, policy, binding, *, selected_verified=False):
+    raw_aliases_relation = storage_relation(policy.schema, binding["tables"]["resource_aliases"]["name"])
+    output_relation = _output_tables(policy, binding).relation("aliases")
+    dataset_id = binding["identity"]["dataset_id"]
+    active_args = completion._active_arguments(binding)
+    active_alias_where = (
+        "a.batch_ordinal>greatest($2::bigint,coalesce(($3::jsonb->>a.resource_type)::bigint,0)) "
+        "AND a.resource_type NOT LIKE 'LU:%:pass:%'"
     )
-    storage._require(not invalid, "compact_resource_keys_changed")
+    missing_in_output = await connection.fetchval(
+        f"SELECT count(*)>0 FROM {raw_aliases_relation} a WHERE {active_alias_where} AND NOT EXISTS("
+        f"SELECT 1 FROM {output_relation} o WHERE o.dataset_id=$1 "
+        "AND o.resource_type=a.resource_type AND o.resource_id=a.resource_id)",
+        dataset_id,
+        *active_args,
+    )
+    storage._require(not missing_in_output, "compact_resource_keys_changed")
+    output_filter = (
+        "(o.batch_ordinal>$4 OR NOT ("
+        "o.batch_ordinal>greatest($2::bigint,coalesce(($3::jsonb->>o.resource_type)::bigint,0)) "
+        "AND o.resource_type NOT LIKE 'LU:%:pass:%')) AND "
+        if selected_verified
+        else ""
+    )
+    extra_args = (dataset_id, *active_args, binding["ordinal"]) if selected_verified else (dataset_id, *active_args)
+    extra_in_output = await connection.fetchval(
+        f"SELECT count(*)>0 FROM {output_relation} o WHERE {output_filter}NOT EXISTS("
+        f"SELECT 1 FROM {raw_aliases_relation} a WHERE a.dataset_id=$1 AND {active_alias_where} "
+        "AND a.resource_type=o.resource_type AND a.resource_id=o.resource_id)",
+        *extra_args,
+    )
+    storage._require(not extra_in_output, "compact_resource_keys_changed")
 
 
 async def _validate_selected_aliases(connection, policy, binding):
@@ -488,15 +680,16 @@ async def _validate_selected_aliases(connection, policy, binding):
     storage._require(not invalid, "compact_selected_observation_changed")
 
 
-async def validate_output_structure(connection, policy, binding):
+async def validate_output_structure(connection, policy, binding, *, selected_verified=False):
     """Check the complete final key set and metadata for reused observations."""
-    await _validate_output_keys(connection, policy, binding)
-    await _validate_selected_aliases(connection, policy, binding)
+    await _validate_output_keys(connection, policy, binding, selected_verified=selected_verified)
+    if not selected_verified:
+        await _validate_selected_aliases(connection, policy, binding)
 
 
-async def validate_output(connection, policy, binding, candidate, directory):
+async def validate_output(connection, policy, binding, candidate, directory, *, selected_verified=False):
     """Validate every small result or a repeatable logical-key sample of a large one."""
-    await validate_output_structure(connection, policy, binding)
+    await validate_output_structure(connection, policy, binding, selected_verified=selected_verified)
     tables = _output_tables(policy, binding)
     population = await connection.fetchval(f"SELECT count(*) FROM {tables.relation('aliases')}")
     identity_by_field = {
@@ -518,28 +711,42 @@ async def validate_output(connection, policy, binding, candidate, directory):
     _LOGGER.info("compact_completion_validation population=%s sampled=%s seed=%s", population, sampled, seed)
 
 
-async def complete(publisher, previous, candidate, directory):
+async def complete(publisher, previous, candidate, directory, *, database=None, rebuild_proof_shards=True):
     """Finish a closed native-ID projection without making a second payload heap."""
     connection, policy = publisher.connection, publisher.policy
+    uses_latest_postal = completion._uses_latest_observation_merge(directory, candidate)
     if previous["phase"] == "prepared":
-        await validate_storage(connection, policy, previous)
-        await validate_output(connection, policy, previous, candidate, directory)
+        verified_flag = await _call_validate_storage(connection, policy, previous, database=database)
+        await validate_output(connection, policy, previous, candidate, directory, selected_verified=bool(verified_flag))
+        if uses_latest_postal and rebuild_proof_shards:
+            await completion._rebuild_latest_proof_shards(
+                connection,
+                policy,
+                storage_relation(policy.schema, previous["tables"][storage.RESOURCE]["name"]),
+                candidate,
+                directory,
+            )
         return previous
     tables_by_root = await _prepare_relations(connection, policy, previous)
     binding_by_field = {**previous, "phase": "prepared", "tables": tables_by_root}
     await _select_latest_aliases(connection, policy, previous, tables_by_root)
-    uses_latest_postal = completion._uses_latest_observation_merge(directory, candidate)
+    appended_override_count = 0
     if not uses_latest_postal:
         conflicts = await _conflicting_keys(connection, policy, previous)
         changed = _changed_resources(connection, policy, previous, candidate, directory, conflicts)
-        await _store_changed_resources(
+        appended_override_count = await _store_changed_resources(
             connection, policy, binding_by_field, changed, session=policy_scope.source_copy_session()
         )
         await connection.execute(f"DROP TABLE {conflicts}")
     await _finish_indexes(connection, policy, binding_by_field)
-    await validate_storage(connection, policy, binding_by_field)
-    await validate_output(connection, policy, binding_by_field, candidate, directory)
-    if uses_latest_postal:
+    has_appended_in_tx = not isinstance(appended_override_count, int) or appended_override_count > 0
+    verified_flag = await _call_validate_storage(
+        connection, policy, binding_by_field, database=database, has_appended_in_tx=has_appended_in_tx
+    )
+    await validate_output(
+        connection, policy, binding_by_field, candidate, directory, selected_verified=bool(verified_flag)
+    )
+    if uses_latest_postal and rebuild_proof_shards:
         await completion._rebuild_latest_proof_shards(
             connection,
             policy,

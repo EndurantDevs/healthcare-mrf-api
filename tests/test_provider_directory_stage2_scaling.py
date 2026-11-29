@@ -1,0 +1,505 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Unit tests for Stage 2 SQL range partitioning, pipelining, and parallel reader helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import threading
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from importlib import import_module
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from db.connection import Database
+from process import provider_directory_compact_source_completion as compact_completion
+from process import provider_directory_content_proof as content_proof
+from process import provider_directory_generic_source_adapters as adapters
+from process import provider_directory_generic_source_completion as generic_completion
+from process import provider_directory_generic_source_policy as policy_scope
+from process import provider_directory_generic_source_storage as storage
+from process import provider_directory_stage2_parallel as stage2_parallel
+
+
+@dataclass
+class _SessionCounter:
+    open_sessions: int = 0
+    next_worker_id: int = 0
+
+
+def _prepared_transition_document_by_field():
+    identity_by_field = {
+        "dataset_id": "ds-1",
+        "endpoint_id": "ep-1",
+        "acquisition_root_run_id": "run-1",
+        "metadata": {
+            "source_ids": ["src-1"],
+            "selected_resources": ["Location"],
+            "expected_resources": ["Location"],
+            "resource_hash_contract": "semantic_content_v4",
+        },
+    }
+    prefix = "pdgs_" + "a" * 32
+    prepared_tables_by_kind = {
+        "resource_input": {"schema": "source_schema", "name": f"{prefix}_ri"},
+        "witness_input": {"schema": "source_schema", "name": f"{prefix}_wi"},
+        "resource_aliases": {"schema": "source_schema", "name": f"{prefix}_ra"},
+        "resource_reference_sets": {"schema": "source_schema", "name": f"{prefix}_rs"},
+        "resource_body_blocks": {"schema": "source_schema", "name": f"{prefix}_rb"},
+        "resource_shared_bodies": {"schema": "source_schema", "name": f"{prefix}_sb"},
+        "resource_reference_tokens": {"schema": "source_schema", "name": f"{prefix}_rt"},
+        "resource_output_aliases": {"schema": "source_schema", "name": f"{prefix}_oa"},
+        storage.RESOURCE: {"schema": "source_schema", "name": f"{prefix}_r"},
+        **{
+            root: {"schema": "source_schema", "name": f"{prefix}_{storage._SUFFIXES[root]}"}
+            for root in storage.RELATIONS[1:]
+        },
+    }
+    return {
+        "contract": storage.NAMED_COMPACT_CONTRACT,
+        "phase": "prepared",
+        "payload_format": "provider-directory-shared-bodies-v1",
+        "identity": identity_by_field,
+        "storage": {"catalog_schema": "catalog", "storage_schema": "source_schema"},
+        "ordinal": 3,
+        "resets": {},
+        "relationship_sha256": None,
+        "auxiliary": None,
+        "admission": None,
+        "tables": prepared_tables_by_kind,
+    }
+
+
+def _fake_location_pages():
+    return [
+        [
+            {
+                "resource_type": "Location",
+                "resource_id": f"loc-{page_num}-{row_num}",
+                "payload_hash": "a" * 64,
+                "payload_json_text": "{}",
+                "acquired_resource_sha256": None,
+            }
+            for row_num in range(2)
+        ]
+        for page_num in range(3)
+    ]
+
+
+def test_tid_page_ranges_cover_every_heap_page_without_gaps():
+    assert compact_completion._tid_page_ranges(0, 10) == [(None, None)]
+    assert compact_completion._tid_page_ranges(5, 10) == [(None, None)]
+    assert compact_completion._tid_page_ranges(10, 10) == [(None, None)]
+    assert compact_completion._tid_page_ranges(11, 5) == [(None, 5), (5, 10), (10, None)]
+    assert compact_completion._tid_page_ranges(10, 5) == [(None, 5), (5, None)]
+
+
+def test_tid_range_predicate_builds_clean_tid_bounds():
+    assert compact_completion._tid_range_predicate(None, None, 2) == ("", [])
+    assert compact_completion._tid_range_predicate(None, 5, 2) == (" AND ctid<$2::text::tid", ["(5,0)"])
+    assert compact_completion._tid_range_predicate(5, 10, 2) == (
+        " AND ctid>=$2::text::tid AND ctid<$3::text::tid",
+        ["(5,0)", "(10,0)"],
+    )
+    assert compact_completion._tid_range_predicate(10, None, 2) == (" AND ctid>=$2::text::tid", ["(10,0)"])
+
+
+def test_proof_shard_page_sql_uses_collate_c_and_avoids_null_or():
+    first_sql = generic_completion._proof_shard_page_sql('"s"."r"', "resource_id", has_lower=False, has_upper=False)
+    bounded_sql = generic_completion._proof_shard_page_sql('"s"."r"', "resource_id", has_lower=True, has_upper=True)
+    assert 'resource_type COLLATE "C"=$2::text COLLATE "C"' in first_sql
+    assert "IS NULL OR" not in first_sql
+    assert 'resource_id COLLATE "C">$3::text COLLATE "C"' in bounded_sql
+    assert 'resource_id COLLATE "C"<=$4::text COLLATE "C"' in bounded_sql
+    assert "LIMIT $5" in bounded_sql
+
+
+@pytest.mark.asyncio
+async def test_native_content_page_sub_slices_when_total_bytes_exceed_limit(monkeypatch):
+    monkeypatch.setattr(content_proof, "MAX_NATIVE_PAGE_BYTES", 500)
+    slice_calls = []
+
+    def fake_verifier(native_rows, contract):
+        slice_calls.append((len(native_rows), contract))
+        runs = [
+            (resource_type, f'["{resource_type}","{resource_id}","{payload_hash}"]'.encode(), 1)
+            for resource_type, resource_id, payload_hash, _payload, _is_subset in native_rows
+        ]
+        return runs, []
+
+    resource_rows = [
+        {
+            "resource_type": "Organization",
+            "resource_id": f"org-{row_num}",
+            "payload_hash": "a" * 64,
+            "payload_json_text": '{"name":"' + ("x" * 20) + '"}',
+            "acquired_resource_sha256": None,
+        }
+        for row_num in range(4)
+    ]
+    directory = SimpleNamespace(_assert_endpoint_dataset_resource_payload_hash=lambda *args, **kwargs: None)
+    runs = await content_proof._verified_content_page(directory, resource_rows, fake_verifier, "semantic_content_v4")
+    assert runs is not None
+    assert len(slice_calls) > 1
+    assert sum(count for _, _, count in runs) == 4
+
+
+@pytest.mark.asyncio
+async def test_pipelined_content_proof_overlaps_fetch_with_verify(monkeypatch):
+    """Overlap native page verification with the next single-connection DB fetch."""
+    observed_batch_sizes = []
+    pages = _fake_location_pages()
+    page_cursors = [0]
+    loop = asyncio.get_running_loop()
+    verify0_entered = asyncio.Event()
+    fetch1_entered = threading.Event()
+
+    async def fake_fetch_page(_conn, _dataset_id, batch_size, after_type, after_id, **_kwargs):
+        observed_batch_sizes.append(batch_size)
+        page_num = page_cursors[0]
+        if page_num == 1:
+            fetch1_entered.set()
+            await asyncio.wait_for(verify0_entered.wait(), timeout=2.0)
+        if page_num >= len(pages):
+            return []
+        page_cursors[0] += 1
+        return pages[page_num]
+
+    def fake_verifier(native_rows, _contract):
+        if native_rows[0][1] == "loc-0-0":
+            loop.call_soon_threadsafe(verify0_entered.set)
+            assert fetch1_entered.wait(2.0), "expected fetch of page 1 to overlap verification of page 0"
+        runs = [(row[0], f'["{row[0]}","{row[1]}","{row[2]}"]'.encode(), 1) for row in native_rows]
+        return runs, []
+
+    monkeypatch.setattr(content_proof, "_native_content_page_verifier", lambda: fake_verifier)
+    monkeypatch.setattr(content_proof, "_native_merged_role_encoder", lambda: None)
+    directory = SimpleNamespace(
+        ENDPOINT_DATASET_HASH_BATCH_SIZE=2,
+        _endpoint_dataset_content_page=fake_fetch_page,
+        _endpoint_dataset_hash_identity=lambda row: (row["resource_type"], row["resource_id"], row["payload_hash"]),
+        _stable_identity_json=lambda identity: f'["{identity[0]}","{identity[1]}","{identity[2]}"]',
+        _completed_endpoint_dataset_content_proof=lambda h, c, _by_t, cnt_t: (h.hexdigest(), c, dict(cnt_t)),
+    )
+    digest, row_count, counts_by_type = await content_proof.endpoint_dataset_content_proof(
+        directory,
+        None,
+        "ds-1",
+        ("Location",),
+        verify_payload_hashes=True,
+        resource_hash_contract="semantic_content_v4",
+        resource_relation=None,
+    )
+    assert row_count == 6 and counts_by_type == {"Location": 6} and len(digest) == 64
+    assert observed_batch_sizes == [2, 2, 2, 2]
+    assert verify0_entered.is_set() and fetch1_entered.is_set()
+
+
+@pytest.mark.asyncio
+async def test_pipelined_content_proof_retrieves_verify_error_on_fetch_failure(monkeypatch):
+    """Retrieve an already-failed verify task cleanly when the overlapping next fetch fails."""
+    pages = _fake_location_pages()
+    fetch_counts = [0]
+    verify_failed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def fake_fetch_page(_conn, _dataset_id, _batch_size, _after_type, _after_id, **_kwargs):
+        fetch_counts[0] += 1
+        if fetch_counts[0] == 1:
+            return pages[0]
+        await asyncio.wait_for(verify_failed.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        raise ConnectionError("db_fetch_boom")
+
+    async def failing_offload(_rows, _config):
+        verify_failed.set()
+        raise RuntimeError("verify_boom")
+
+    monkeypatch.setattr(content_proof, "_native_content_page_verifier", lambda: lambda *_a: ([], []))
+    monkeypatch.setattr(content_proof, "_native_merged_role_encoder", lambda: None)
+    monkeypatch.setattr(content_proof, "_verify_page_offload", failing_offload)
+    unhandled_errors = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _lp, ctx: unhandled_errors.append(ctx))
+    try:
+        directory = SimpleNamespace(
+            ENDPOINT_DATASET_HASH_BATCH_SIZE=2,
+            _endpoint_dataset_content_page=fake_fetch_page,
+            _endpoint_dataset_hash_identity=lambda row: (row["resource_type"], row["resource_id"], row["payload_hash"]),
+            _stable_identity_json=lambda identity: f'["{identity[0]}","{identity[1]}","{identity[2]}"]',
+            _completed_endpoint_dataset_content_proof=lambda h, c, _by_t, cnt_t: (h.hexdigest(), c, dict(cnt_t)),
+        )
+        with pytest.raises(ConnectionError, match="db_fetch_boom"):
+            await content_proof.endpoint_dataset_content_proof(
+                directory,
+                None,
+                "ds-1",
+                ("Location",),
+                verify_payload_hashes=True,
+                resource_hash_contract="semantic_content_v4",
+                resource_relation=None,
+            )
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+    assert unhandled_errors == []
+
+
+@pytest.mark.asyncio
+async def test_verify_content_range_python_fallback_returns_compact_runs_only():
+    """Verify fallback range rows page-by-page without retaining raw JSON payloads across pages."""
+    pages = _fake_location_pages()
+    verified_ids = []
+    page_indices = [0]
+
+    async def fake_fetch(_sql, *_args):
+        idx = page_indices[0]
+        page_indices[0] += 1
+        return pages[idx] if idx < len(pages) else []
+
+    directory = SimpleNamespace(
+        _assert_endpoint_dataset_resource_payload_hash=lambda row, **_kw: verified_ids.append(row["resource_id"]),
+        _endpoint_dataset_hash_identity=lambda row: (row["resource_type"], row["resource_id"], row["payload_hash"]),
+        _stable_identity_json=lambda identity: f'["{identity[0]}","{identity[1]}","{identity[2]}"]',
+    )
+    config = content_proof._ProofRunConfig(
+        directory=directory,
+        dataset_id="ds-1",
+        batch_size=2,
+        encoder=None,
+        verifier=None,
+        verify_payload_hashes=True,
+        resource_hash_contract="semantic_content_v4",
+        resource_relation=("source_schema", "pdgs_x_r"),
+    )
+    driver = SimpleNamespace(fetch=fake_fetch)
+    runs = await content_proof._verify_content_range_on_driver(
+        driver,
+        '"source_schema"."pdgs_x_r"',
+        content_proof._ParallelRangeSpec("Location", None, None),
+        config,
+    )
+    assert len(verified_ids) == 6
+    assert all(
+        isinstance(family, str) and isinstance(encoded, bytes) and isinstance(count, int)
+        for family, encoded, count in runs
+    )
+    assert all(b"payload_json" not in encoded and b"resourceType" not in encoded for _, encoded, _ in runs)
+    assert sum(count for _, _, count in runs) == 6
+
+
+def test_available_sibling_readers_respects_pool_headroom_and_env(monkeypatch):
+    database = Database()
+    database.engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 5, checkedout=lambda: 2, _max_overflow=0))
+    factory: Any = SimpleNamespace(transaction=lambda *_a, **_kw: None)
+    token = policy_scope._FACTORY.set(factory)
+    try:
+        monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "8")
+        assert stage2_parallel.available_sibling_readers(database, include_primary=True) == 2
+        monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "1")
+        assert stage2_parallel.available_sibling_readers(database, include_primary=True) == 0
+        monkeypatch.delenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", raising=False)
+        assert stage2_parallel.available_sibling_readers(database, include_primary=True) == 2
+    finally:
+        policy_scope._FACTORY.reset(token)
+
+
+def _fake_source_tx_factory(counter: _SessionCounter):
+    @asynccontextmanager
+    async def fake_source_tx(_db, *, isolation="repeatable read"):
+        assert isolation == "repeatable read"
+        counter.next_worker_id += 1
+        worker_id = f"sibling-{counter.next_worker_id}"
+        counter.open_sessions += 1
+        publisher: Any = SimpleNamespace(connection=worker_id)
+        token = policy_scope._PUBLISHER.set(publisher)
+        try:
+            yield SimpleNamespace(worker_id=worker_id)
+        finally:
+            policy_scope._PUBLISHER.reset(token)
+            counter.open_sessions -= 1
+
+    return fake_source_tx
+
+
+@pytest.mark.asyncio
+async def test_ordered_parallel_source_map_preserves_order_and_cleans_up_on_error(monkeypatch):
+    """Verify exact index ordering and zero leaked worker sessions on failure."""
+    database = Database()
+    database.engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 8, checkedout=lambda: 1, _max_overflow=0))
+    counter = _SessionCounter()
+    monkeypatch.setattr(policy_scope, "source_transaction", _fake_source_tx_factory(counter))
+    factory: Any = SimpleNamespace(transaction=lambda *_a, **_kw: None)
+    token = policy_scope._FACTORY.set(factory)
+    try:
+        seen_drivers = set()
+
+        async def run_slice(driver, _proxy, slice_num):
+            seen_drivers.add(driver)
+            await asyncio.sleep(0.01 * (5 - (slice_num % 5)))
+            return slice_num * 10
+
+        async with stage2_parallel.ordered_parallel_source_map(
+            database, "primary", None, list(range(8)), run_slice, include_primary=True, max_workers=3
+        ) as ordered_stream:
+            ordered_pairs = [(slot_num, worker_output) async for slot_num, worker_output in ordered_stream]
+        assert ordered_pairs == [(slot_num, slot_num * 10) for slot_num in range(8)]
+        assert "primary" in seen_drivers and len(seen_drivers) >= 2 and counter.open_sessions == 0
+
+        async def fail_slice(_driver, _proxy, slice_num):
+            if slice_num == 2:
+                raise ValueError("boom_in_worker")
+            await asyncio.sleep(0.05)
+            return slice_num
+
+        with pytest.raises(ValueError, match="boom_in_worker"):
+            async with stage2_parallel.ordered_parallel_source_map(
+                database, "primary", None, list(range(6)), fail_slice, include_primary=True, max_workers=3
+            ) as failing_stream:
+                collected_entries = [entry async for entry in failing_stream]
+                assert collected_entries is not None
+        assert counter.open_sessions == 0
+    finally:
+        policy_scope._FACTORY.reset(token)
+
+
+def test_transition_candidate_document_accepts_prepared_phase_only():
+    old_storage_by_field = {"catalog_schema": "catalog", "storage_schema": "source_schema", "producer": "old"}
+    new_storage_by_field = {"catalog_schema": "catalog", "storage_schema": "source_schema", "producer": "new"}
+    prepared_doc_by_field = _prepared_transition_document_by_field()
+    _raw, projected = storage._transition_candidate_document(
+        prepared_doc_by_field, old_storage_by_field, new_storage_by_field
+    )
+    assert projected["phase"] == "prepared"
+    frozen_doc_by_field = {**prepared_doc_by_field, "phase": "ready_for_freeze"}
+    with pytest.raises(ValueError, match="binding_changed"):
+        storage._transition_candidate_document(frozen_doc_by_field, old_storage_by_field, new_storage_by_field)
+
+
+def _wire_split_tx_mocks(monkeypatch, directory, database, trace_events):
+    binding_by_field = {
+        "phase": "prepared",
+        "tables": {
+            storage.RESOURCE: {"schema": "source_schema", "name": "pdgs_x_r"},
+            "resource_output_aliases": {"schema": "source_schema", "name": "pdgs_x_oa"},
+        },
+    }
+    publisher = SimpleNamespace(connection=object(), policy=SimpleNamespace(schema="source_schema"))
+
+    @asynccontextmanager
+    async def fake_source_tx(_db, *, isolation="read committed"):
+        trace_events.append(("tx_begin", isolation))
+        yield SimpleNamespace()
+        trace_events.append(("tx_commit", isolation))
+
+    @asynccontextmanager
+    async def fake_relation_scope(_db, _dir, _cand):
+        trace_events.append(("relation_scope",))
+        yield publisher, binding_by_field
+
+    @asynccontextmanager
+    async def fake_acquire():
+        yield SimpleNamespace()
+
+    async def fake_complete(_db, _dir, _cand, *, rebuild_proof_shards=True):
+        trace_events.append(("complete", rebuild_proof_shards))
+        return binding_by_field
+
+    async def fake_rebuild(_pub, _bind, _cand, _dir, *, database=None, allow_parallel=False):
+        trace_events.append(("rebuild", database is not None, allow_parallel))
+
+    async def fake_persist(_conn, _cand, _diag):
+        scoped = content_proof._PARALLEL_PROOF_SCOPE.get()
+        trace_events.append(("persist", scoped is not None, scoped[1] if scoped else None))
+        return (
+            "prev",
+            SimpleNamespace(dataset_hash="a" * 64, resource_count=2),
+            {},
+            directory.ENDPOINT_DATASET_VALIDATED,
+            [],
+        )
+
+    monkeypatch.setattr(directory, "db", database)
+    monkeypatch.setattr(database, "acquire", fake_acquire)
+    monkeypatch.setattr(policy_scope, "source_transaction", fake_source_tx)
+    monkeypatch.setattr(adapters, "require_source_transaction", lambda **_kw: None)
+    monkeypatch.setattr(storage, "generic_source_relation_scope", fake_relation_scope)
+    monkeypatch.setattr(generic_completion, "complete_generic_source_candidate", fake_complete)
+    monkeypatch.setattr(generic_completion, "rebuild_latest_proof_shards_for_binding", fake_rebuild)
+    monkeypatch.setattr(generic_completion, "attach_generic_source_candidate", AsyncMock(return_value=None))
+    monkeypatch.setattr(directory, "_persist_endpoint_dataset_validation", fake_persist)
+
+
+@pytest.mark.asyncio
+async def test_validate_endpoint_dataset_candidate_splits_tx_for_parallel_readers(monkeypatch):
+    """Commit prepared output in Tx 1 before parallel proof rebuild and content proof in Tx 2."""
+    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "2")
+    directory = import_module("process.provider_directory_fhir")
+    database = Database()
+    database.engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 6, checkedout=lambda: 0, _max_overflow=0))
+    trace_events = []
+    _wire_split_tx_mocks(monkeypatch, directory, database, trace_events)
+    factory: Any = SimpleNamespace(transaction=lambda *_a, **_kw: None)
+    token = policy_scope._FACTORY.set(factory)
+    try:
+        candidate: Any = SimpleNamespace(dataset_id="ds-split", verification_role=None)
+        summary_by_field = await directory._validate_endpoint_dataset_candidate(candidate, {})
+    finally:
+        policy_scope._FACTORY.reset(token)
+    assert summary_by_field["validated"] is True
+    assert trace_events == [
+        ("tx_begin", "repeatable read"),
+        ("complete", False),
+        ("tx_commit", "repeatable read"),
+        ("tx_begin", "repeatable read"),
+        ("relation_scope",),
+        ("rebuild", True, True),
+        ("persist", True, ("source_schema", "pdgs_x_oa")),
+        ("tx_commit", "repeatable read"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contract", [storage.NAMED_COMPACT_CONTRACT, storage.NAMED_ISOLATED_CONTRACT])
+@pytest.mark.parametrize("rebuild_proof_shards", [True, False])
+async def test_prepared_postal_retry_rebuilds_deferred_proof_shards(monkeypatch, contract, rebuild_proof_shards):
+    """Single-tx retries of prepared postal candidates rebuild deferred proof shards before validation."""
+    prepared_binding_by_field = {
+        "contract": contract,
+        "phase": "prepared",
+        "identity": {"dataset_id": "ds-retry"},
+        "tables": {storage.RESOURCE: {"schema": "source_schema", "name": "pdgs_retry_r"}},
+    }
+    publisher = SimpleNamespace(connection=SimpleNamespace(), policy=SimpleNamespace(schema="source_schema"))
+
+    @asynccontextmanager
+    async def fake_owner_tx(_db):
+        yield publisher
+
+    rebuild_mock = AsyncMock()
+    monkeypatch.setattr(generic_completion, "source_owner_transaction", fake_owner_tx)
+    monkeypatch.setattr(storage, "candidate_identity", lambda *_a: {"dataset_id": "ds-retry"})
+    monkeypatch.setattr(storage, "_require_candidate_storage", lambda *_a: None)
+    monkeypatch.setattr(storage, "_locked", AsyncMock(return_value=prepared_binding_by_field))
+    monkeypatch.setattr(storage, "_verify_tables", AsyncMock())
+    monkeypatch.setattr(generic_completion, "_uses_latest_observation_merge", lambda *_a: True)
+    monkeypatch.setattr(generic_completion, "_rebuild_latest_proof_shards", rebuild_mock)
+    monkeypatch.setattr(compact_completion, "validate_storage", AsyncMock())
+    monkeypatch.setattr(compact_completion, "validate_output", AsyncMock())
+
+    completed_binding = await generic_completion.complete_generic_source_candidate(
+        object(),
+        SimpleNamespace(),
+        SimpleNamespace(dataset_id="ds-retry"),
+        rebuild_proof_shards=rebuild_proof_shards,
+    )
+    assert completed_binding == prepared_binding_by_field
+    if rebuild_proof_shards:
+        rebuild_mock.assert_awaited_once()
+    else:
+        rebuild_mock.assert_not_awaited()
