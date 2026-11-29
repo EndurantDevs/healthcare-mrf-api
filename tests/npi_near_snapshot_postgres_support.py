@@ -18,11 +18,12 @@ from api.endpoint import npi
 from db.connection import ConnectionProxy, current_session
 from db.models import EntityAddressUnified, NPIData, NPIDataTaxonomy, NUCCTaxonomy
 from tests.provider_profile_snapshot_postgres_support import grant_profile_reader, snapshot_database
+from tests.zcta_fixture_support import fixture_zcta5
 
 
 @asynccontextmanager
 async def near_database(monkeypatch):
-    async with snapshot_database(monkeypatch, populated=False) as (database, schema):
+    async with snapshot_database(monkeypatch, populated=False) as (database, schema), fixture_zcta5(database.engine):
         monkeypatch.setenv("HLTHPRT_API_READER_ENABLED", "false")
         monkeypatch.setenv("HLTHPRT_ADDRESS_SERVING_SOURCE", "entity_address_unified")
         tables_by_name = {}

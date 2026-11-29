@@ -147,6 +147,24 @@ def test_native_zip_page_keeps_exact_postal_fallback_with_zip_prefilter():
     assert prefilter not in build_native_nearby_sql(replace(nearby, extra_clause=""))
 
 
+def test_mail_only_zips_are_excluded_from_every_nearby_read():
+    precision = npi._exact_geo_precision_clause("mrf.entity_address_unified")
+    nearby = replace(_nearby(taxonomy=True), geo_precision_clause=precision)
+    live = replace(nearby, search_table_sql=None)
+    cursor_clause = "\n AND a.cursor_distance_meters > :cursor"
+    zcta_filter = "a.zip5 IN (SELECT zcta.zcta5ce FROM tiger.zcta5 AS zcta)"
+    sql_texts = (
+        build_native_nearby_sql(nearby, use_search_page=True),
+        build_native_nearby_sql(live),
+        build_native_nearby_sql(live, cursor_clause=cursor_clause),
+        build_native_nearby_count_sql(nearby),
+        build_native_nearby_count_sql(live),
+        build_nearby_page_edge_sql(live),
+    )
+    assert all(zcta_filter in sql for sql in sql_texts)
+    assert npi._exact_geo_precision_clause("mrf.npi_address") == ""
+
+
 def test_nearby_query_prefers_the_network_projection(monkeypatch):
     typed = replace(_PROJECTION, has_entity_type_code=True)
     assert nearby_search_fields("(network projection)", typed) == {"search_table_sql": "(network projection)"}

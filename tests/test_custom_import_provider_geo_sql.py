@@ -29,6 +29,7 @@ from process.custom_import.read_core import PreparedNpiEntityRelation, ReadOrder
 from tests.custom_import_postgres_support import transaction_session
 from tests.network_read_execution_support import with_read_session
 from tests.test_custom_import_provider_list import _scoped_import_context
+from tests.zcta_fixture_support import create_nearby_references
 
 _FIRST_ADDRESS_KEY = "00000000-0000-0000-0000-000000000001"
 _SECOND_ADDRESS_KEY = "00000000-0000-0000-0000-000000000002"
@@ -523,12 +524,14 @@ async def _seed_geo_tables(session, *, address_table_sql: str = "mrf.npi_address
         )
     )
     await session.execute(text("CREATE SCHEMA mrf"))
+    await create_nearby_references(session)
     await session.execute(
         text("CREATE TABLE mrf.npi (npi bigint PRIMARY KEY, provider_first_name text DEFAULT 'Synthetic')")
     )
     is_unified = address_table_sql.endswith(".entity_address_unified")
     extra_columns = (
-        ", location_key text NOT NULL, address_sources text[] NOT NULL, address_precision text DEFAULT 'rooftop'"
+        ", location_key text NOT NULL, address_sources text[] NOT NULL, address_precision text DEFAULT 'rooftop', "
+        "zip5 text"
         if is_unified
         else ""
     )
@@ -794,6 +797,42 @@ async def _read_postgres_geo_page(
 
 def _provider_identities(page_body: Mapping[str, Any]) -> list[tuple[int, str]]:
     return [(provider["npi"], provider["address_key"]) for provider in page_body["items"]]
+
+
+@pytest.mark.asyncio
+async def test_postgres_imported_geo_drops_mail_only_and_city_zip_rows(monkeypatch):
+    """A lockbox ZIP without a ZCTA and a ZIP-centroid point leave the imported page and total."""
+    address_table_sql = "mrf.entity_address_unified"
+    async with transaction_session() as session:
+        try:
+            await session.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
+        except DBAPIError:
+            pytest.skip("PostGIS is unavailable for the native geo execution proof")
+        await _seed_geo_tables(session, address_table_sql=address_table_sql)
+        await session.execute(text(f"UPDATE {address_table_sql} SET zip5 = '60601'"))
+        await session.execute(text(f"UPDATE {address_table_sql} SET zip5 = '60686' WHERE npi = 1000000001"))
+        await session.execute(
+            text(f"UPDATE {address_table_sql} SET address_precision = 'city_zip' WHERE npi = 1000000002")
+        )
+        monkeypatch.setattr(provider_list_sql, "ConnectionProxy", _PostgresGeoProxy)
+        monkeypatch.setattr(
+            npi_module,
+            "_address_serving_table_sql",
+            partial(_legacy_address_table, address_table_sql=address_table_sql),
+        )
+        monkeypatch.setattr(npi_module, "_plan_release_npi_scope", _empty_plan_scope)
+        first_body = await _read_postgres_geo_page(session, "asc")
+        second_body = await _read_postgres_geo_page(
+            session, "asc", cursor_anchor=tuple(first_body["_custom_import_next_anchor"])
+        )
+
+    assert first_body["total_count"] == second_body["total_count"] == 4
+    assert {*_provider_identities(first_body), *_provider_identities(second_body)} == {
+        (1000000004, _FOURTH_ADDRESS_KEY),
+        (1000000003, _THIRD_ADDRESS_KEY),
+        (1000000003, _FIFTH_ADDRESS_KEY),
+        (1000000005, _FIFTH_ADDRESS_KEY),
+    }
 
 
 @pytest.mark.asyncio

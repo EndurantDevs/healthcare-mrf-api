@@ -22,7 +22,7 @@ def _install_near_connection(monkeypatch, check, state):
     class Connection:
         async def all(self, statement, **_parameters):
             sql = str(statement)
-            if "from tiger.zcta5" in sql.lower():
+            if "zcta5.intptlat" in sql.lower():
                 check("zip")
                 state.zip_statements.append(statement)
                 return [state.zip_record]

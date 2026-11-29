@@ -46,6 +46,7 @@ from tests.test_network_provider_routes_postgres import inflight_provider_http
 from tests.test_network_serving_routes_postgres import _reader_engine, _request_reader_database
 from tests.test_network_serving_schema_postgres import serving_schema as serving_schema
 from tests.test_registry_approval_store_postgres import _actor, _approve, _command, _create, _draft
+from tests.zcta_fixture_support import fixture_zcta5
 
 pytestmark = pytest.mark.asyncio
 _NPI = {"a": "1000000491", "b": "1000000491", "c": "1000000004"}
@@ -202,6 +203,7 @@ async def admitted_nearby_app(serving_schema, monkeypatch):
     async with AsyncExitStack() as stack:
         fixture = await stack.enter_async_context(asynccontextmanager(custom_db.__wrapped__)(serving_schema))
         connection, schema, source_engine = fixture.connection, fixture.control_schema, fixture.engine
+        await stack.enter_async_context(fixture_zcta5(connection))
         fixture.observer = connection
         fixture.additional_schemas = []
         fixture.sites = {letter: uuid4() for letter in _NPI}

@@ -16,6 +16,7 @@ from tests.test_network_catalog_routes import v2_envelope
 from tests.test_provider_directory_cms_resource_batch_postgres import cms_resource_template as cms_resource_template
 from tests.test_provider_profile_network_facts_postgres import published_profile_source as published_profile_source
 from tests.test_registry_provider_profile_transport_postgres import profile_transport as profile_transport
+from tests.zcta_fixture_support import fixture_zcta5
 
 pytestmark = pytest.mark.asyncio
 _PATH = "/api/v1/registry/serving/providers/collection"
@@ -65,7 +66,8 @@ async def collection_transport(profile_transport, monkeypatch):
     context.writer_statements.clear()
     context.statements.clear()
     context.transactions.clear()
-    yield SimpleNamespace(context=context, requests=requests, pins=pins, sentinel=sentinel)
+    async with fixture_zcta5(context.fixture.connection):
+        yield SimpleNamespace(context=context, requests=requests, pins=pins, sentinel=sentinel)
 
 
 def _query(kind):

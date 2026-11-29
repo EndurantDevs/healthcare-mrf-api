@@ -18,6 +18,12 @@ from api.provider_geo_search import nearest_first_pages
 from api.provider_list_sql import _address_zip5_filter, _provider_list_connection, _provider_list_parameters
 from db.tiger_models import Zip_zcta5
 
+# Lockbox and PO-box-only ZIPs have no Census ZCTA; their points are mail drops, not practice locations.
+EXACT_GEO_PRECISION_CLAUSE = (
+    "\n                          AND COALESCE(a.address_precision, '') <> 'city_zip'"
+    "\n                          AND (a.zip5 IS NULL OR a.zip5 IN "
+    f"(SELECT zcta.zcta5ce FROM {Zip_zcta5.__table__.fullname} AS zcta))"
+)
 _IMPORT_RELATION = "custom_import_provider_relation"
 _NATIVE_GEO_RELATION = "native_eligible_geo"
 _PAGE_LIMIT_PARAMETER = "__custom_import_geo_page_limit"
@@ -1017,6 +1023,7 @@ def _statement(sql: str, import_context: ProviderImportQuery):
 
 
 __all__ = (
+    "EXACT_GEO_PRECISION_CLAUSE",
     "ImportedGeoQuery",
     "ImportedGeoStatements",
     "NearbySqlQuery",
