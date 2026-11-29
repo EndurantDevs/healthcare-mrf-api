@@ -8,9 +8,51 @@ from collections import Counter
 from process.guardian_directory_direct_identity import DirectPractitionerBindings, initialize_direct_bindings
 from process.guardian_directory_facility import migrate_facilities, register_facilities
 from process.guardian_directory_normalization import merge_guardian_resources
+from process.guardian_directory_reconcile import elite_counterpart_key, has_local_elite_network
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_geometry import distance_miles
 from process.vsp_directory_http import strict_json
+
+
+def _selector_set(entries):
+    if not isinstance(entries, list) or not entries:
+        return None
+    return {(entry["planType"], entry.get("clientType", "")) for entry in entries}
+
+
+def _is_compatible_scope(stored, incoming):
+    """Allow resuming a retained capture with tuned pacing or a subset of verified selectors."""
+    if stored == incoming:
+        return True
+    try:
+        stored_parts = strict_json(stored)
+        incoming_parts = strict_json(incoming)
+        if not (isinstance(stored_parts, list) and isinstance(incoming_parts, list)):
+            return False
+        if len(stored_parts) != 2 or len(incoming_parts) != 2 or stored_parts[0] != incoming_parts[0]:
+            return False
+        stored_plan = strict_json(stored_parts[1])
+        incoming_plan = strict_json(incoming_parts[1])
+        if not (isinstance(stored_plan, dict) and isinstance(incoming_plan, dict)):
+            return False
+        if stored_plan.get("regions") != incoming_plan.get("regions"):
+            return False
+        stored_selectors = _selector_set(stored_plan.get("selectors"))
+        incoming_selectors = _selector_set(incoming_plan.get("selectors"))
+    except KeyError, TypeError, ValueError:
+        return False
+    return bool(stored_selectors and incoming_selectors and incoming_selectors <= stored_selectors)
+
+
+def _configure_file_connection(connection):
+    """Enable WAL and bounded write caching on file-backed SQLite captures."""
+    databases = connection.execute("PRAGMA database_list").fetchall()
+    if not databases or not databases[0][2]:
+        return
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute("PRAGMA busy_timeout=10000")
+    connection.execute("PRAGMA cache_size=-65536")
 
 
 class GuardianCapture:
@@ -20,6 +62,7 @@ class GuardianCapture:
         self.db = connection
         self.budget = budget
         self.coverage_invalidated = False
+        _configure_file_connection(self.db)
         if fresh:
             self.db.executescript("""
                 BEGIN IMMEDIATE;
@@ -54,7 +97,8 @@ class GuardianCapture:
             """)
             with self.db:
                 self.db.execute("INSERT INTO edition VALUES (?, 0)", (scope,))
-        if self.db.execute("SELECT scope FROM edition").fetchall() != [(scope,)]:
+        stored_scopes = self.db.execute("SELECT scope FROM edition").fetchall()
+        if len(stored_scopes) != 1 or not _is_compatible_scope(stored_scopes[0][0], scope):
             raise ValueError("guardian_retained_scope_changed")
         self.db.execute("CREATE TABLE IF NOT EXISTS ambiguous_site_position (id TEXT PRIMARY KEY) WITHOUT ROWID")
         self._prepare_exchange_tables()
@@ -165,6 +209,45 @@ class GuardianCapture:
                 (kind, key),
             )
 
+    def release_transient(self, kind, key):
+        """Return a failed transport or gateway attempt to pending without discarding its charge."""
+        with self.db:
+            self.db.execute(
+                "UPDATE request SET status='pending' WHERE kind=? AND payload=? AND status='sent' AND body IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM detail_recovery WHERE request.kind='detail' AND payload=request.payload)",
+                (kind, key),
+            )
+
+    def release_interrupted_sends(self):
+        """Recover orphaned in-flight rows from an interrupted worker before resuming normal capture."""
+        with self.db:
+            self.db.execute(
+                "UPDATE request SET status='pending' WHERE status='sent' AND body IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM detail_recovery WHERE request.kind='detail' AND payload=request.payload)"
+            )
+
+    def supersede_covered_elite_detail(self, fields, detail):
+        """Skip a redundant ELITE detail lookup once the PPO detail explicitly proves Local Elite."""
+        counterpart = elite_counterpart_key(fields)
+        if counterpart is None or not has_local_elite_network(detail):
+            return
+        with self.db:
+            self.db.execute(
+                "UPDATE request SET status='superseded' WHERE kind='detail' AND payload=? "
+                "AND status='pending' AND body IS NULL",
+                (counterpart,),
+            )
+
+    def pending_detail_batch(self, after, limit, *, elite_only=False):
+        """Read indexed pending details, draining PPO and MDC before remaining ELITE entries."""
+        comparator = "=" if elite_only else "!="
+        return self.db.execute(
+            "SELECT payload FROM request WHERE kind='detail' AND status='pending' AND payload>? "
+            f"AND COALESCE(json_extract(payload,'$.planType'),'') {comparator} 'ELITE' "
+            "ORDER BY payload LIMIT ?",
+            (after, limit),
+        ).fetchall()
+
     def enqueue_details(self, keys, facility_observations=()):
         """Deduplicate exact publisher detail keys across all search modes."""
         with self.db:
@@ -271,7 +354,7 @@ class GuardianCapture:
             )
             if conflicts:
                 # A previously credited position may have closed a window earlier in this sweep.
-                self.db.execute("DELETE FROM circle WHERE scope=?", (scope,))
+                self.db.execute("DELETE FROM circle WHERE scope IN (?,?)", (scope, self.circle_scope(scope)))
                 self.coverage_invalidated = True
 
     def has_locations_for_all_keys(self, scope, keys):
@@ -324,21 +407,34 @@ class GuardianCapture:
             return ()
         return sorted(candidates, key=lambda item: (-candidates[item], item[0] != "officeName", item[1]))
 
+    @staticmethod
+    def circle_scope(scope):
+        """Reuse complete coverage circles across regions sharing one state and search selector."""
+        try:
+            parts = strict_json(scope)
+        except ValueError:
+            return scope
+        if isinstance(parts, list) and len(parts) == 4 and all(isinstance(part, str) for part in parts):
+            return canonical_json([parts[0], "", parts[2], parts[3]])
+        return scope
+
     def add_circle(self, scope, center, radius):
         """Record the maximum independently reconciled radius at this center."""
+        circle_key = self.circle_scope(scope)
         with self.db:
             self.db.execute(
                 "INSERT INTO circle VALUES (?,?,?,?) ON CONFLICT(scope,lat,lon) DO UPDATE "
                 "SET radius=MAX(radius,excluded.radius)",
-                (scope, *center, radius),
+                (circle_key, *center, radius),
             )
 
     def covers_tile(self, scope, center, extent):
         """A prior complete circle covers a new rectangle only if its farthest corner also fits."""
         lat, lon = center
+        circle_key = self.circle_scope(scope)
         rows = self.db.execute(
             "SELECT lat,lon,radius FROM circle WHERE scope=? AND lat BETWEEN ? AND ? AND radius>=?",
-            (scope, lat - 3, lat + 3, extent),
+            (circle_key, lat - 3, lat + 3, extent),
         )
         return any(distance_miles(lat, lon, a, b) + extent < radius for a, b, radius in rows)
 

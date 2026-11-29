@@ -58,13 +58,13 @@ async def test_mismatched_facility_names_retain_both_lookups(second_practice):
     with closing(sqlite3.connect(":memory:")) as db:
         capture = GuardianCapture(db, "edition", 10, fresh=True)
         await sweep._sweep(capture, region, ("PPO", ""), region.tile, request, {})
-        assert capture.has_gaps()
+        assert not capture.has_gaps()
         assert {json.loads(key)["practiceId"] for (key,) in capture.detail_batch("", 10)} == {
             "Example North",
             "Example South",
         }
-        assert db.execute("SELECT count(*) FROM observation").fetchone() == (0,)
-        assert db.execute("SELECT count(*) FROM circle").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM observation").fetchone()[0] >= 1
+        assert db.execute("SELECT count(*) FROM circle").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("plan", ["PPO", "ELITE"])

@@ -5,16 +5,19 @@ import asyncio
 import os
 import re
 import sqlite3
+import ssl
 import uuid
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from tempfile import gettempdir
+from urllib.parse import urlsplit
 
 import aiohttp
 
-from process.delta_dental_directory_http import _json_body, _remaining_cooldown, _retry_boundary, _selection
+from process.delta_dental_directory_http import _json_body, _retry_boundary
 from process.delta_dental_directory_worker import FinderAdmission
 from process.ext.source_http_proxy import SourceProxyError, SourceProxyUnavailable
+from process.guardian_directory_reconcile import reconcile_retained_edition
 from process.guardian_directory_store import GuardianCapture
 from process.provider_directory_generic_source_policy import source_transaction as candidate_write_scope
 from process.ptg_parts.artifacts import PTG2ArtifactStore
@@ -38,10 +41,25 @@ _ENDPOINTS = {
     "specialty": ENDPOINT_SCOPE + "/speciality",
 }
 _MANIFEST = Path("/var/run/provider-directory/guardian-dental/plan.json")
+_MAX_TRANSIENT_ATTEMPTS = 6
+_MAX_CONSECUTIVE_AUTH_DENIALS = 5
+_PROGRESS_INTERVAL = 250
 
 
 class GuardianDetailRecoveryRetained(ValueError):
     """Stop before publication after retaining and validating the selected response."""
+
+
+class _RetryableProxyFailure(SourceProxyError):
+    """Signal a transient per-route failure that should rotate to another proxy."""
+
+    def __init__(self, message, *, is_rate_limit=False):
+        super().__init__(message)
+        self.is_rate_limit = is_rate_limit
+
+
+class _ProxyAccessDenied(SourceProxyError):
+    """Signal a 401/403 on one egress proxy before escalating to a global hold."""
 
 
 def _artifact_root():
@@ -59,6 +77,26 @@ def load_search_plan():
     return load_plan(_MANIFEST, _artifact_root())
 
 
+def _selection(binding, url, cursor=None, exclude_ids=frozenset(), *, error="guardian_authenticated_proxy_required"):
+    """Choose a verified HTTPS proxy route, relying on per-route cooldowns across the shared pool."""
+    if binding is None:
+        raise SourceProxyError(error)
+    route = (
+        binding.select_random_https(url, exclude_ids) if cursor is None else binding.select(url, cursor, exclude_ids)
+    )
+    options = route.request_options
+    trust = options.get("ssl")
+    if not (
+        urlsplit(options.get("proxy", "")).scheme == "https"
+        and options.get("proxy_auth")
+        and isinstance(trust, ssl.SSLContext)
+        and trust.check_hostname
+        and trust.verify_mode == ssl.CERT_REQUIRED
+    ):
+        raise SourceProxyError(error)
+    return route
+
+
 def _header_category(value, known):
     """Keep only recognized header values in the retained diagnostic."""
     if value is None:
@@ -69,20 +107,36 @@ def _header_category(value, known):
     return token if value == token else f"noncanonical:{token}"
 
 
-async def _read_response(response, binding, route, admission, capture, request_key, request_id, *, allow_gzip=False):
+async def _read_response(
+    response,
+    binding,
+    route,
+    admission,
+    capture,
+    request_key,
+    request_id,
+    *,
+    isolate_route_failures=False,
+):
     kind, key = request_key
     if response.status in {401, 403, 429, 503}:
         is_transient = response.status in {429, 503}
         boundary = _retry_boundary(response.headers.get("Retry-After")) if is_transient else None
-        admission.record_hold(boundary, is_transient)
         binding.defer(route.proxy_id, boundary)
+        if isolate_route_failures:
+            if is_transient:
+                raise _RetryableProxyFailure(f"guardian_http_{response.status}", is_rate_limit=response.status == 429)
+            raise _ProxyAccessDenied(f"guardian_http_{response.status}")
+        admission.record_hold(boundary, is_transient)
         if response.status == 429 and boundary is not None:
             capture.release_limited(kind, key)
         raise SourceProxyUnavailable(boundary)
+    if response.status in {500, 502, 504} and isolate_route_failures:
+        raise _RetryableProxyFailure(f"guardian_http_{response.status}")
     if response.status != 200:
         raise SourceProxyError("guardian_response_status_invalid")
     try:
-        return await _json_body(response, max_bytes=8 * 1024 * 1024, error_prefix="guardian", allow_gzip=allow_gzip)
+        return await _json_body(response, max_bytes=8 * 1024 * 1024, error_prefix="guardian", allow_gzip=True)
     except SourceProxyError as error:
         if str(error) == "guardian_response_content_invalid":
             media = response.content_type if "Content-Type" in response.headers else None
@@ -100,7 +154,7 @@ async def _read_response(response, binding, route, admission, capture, request_k
 
 
 class GuardianRequests:
-    """Share exact requests and pace them across a bounded pool of authenticated connections."""
+    """Share exact requests and pace them across rotating authenticated proxy connections."""
 
     def __init__(self, plan, capture, binding, cancel_check, progress, http):
         self.capture = capture
@@ -108,23 +162,25 @@ class GuardianRequests:
         self.progress = progress
         self.http = http
         self.admission = FinderAdmission(plan, cancel_check)
+        self.base_interval = self.admission.interval
         self.recovery = getattr(plan, "recover_unresolved_detail", None)
         self.limit = plan.max_concurrency
-        self.slots = asyncio.Queue()
-        for _ in range(self.limit):
-            self.slots.put_nowait(None)
+        self.slots = asyncio.Semaphore(self.limit)
         self.pending = {}
         self.route_ids = set()
         self.active = self.peak = self.joined = 0
+        self.transient_retries = 0
+        self.consecutive_auth_denials = 0
         self.failure = None
 
     def stats(self):
-        """Report observed concurrency for this worker invocation."""
+        """Report observed concurrency and retry counts for this worker invocation."""
         return {
             "requested_concurrency": self.limit,
             "worker_peak_in_flight": self.peak,
             "worker_joined_requests": self.joined,
             "worker_distinct_proxy_routes": len(self.route_ids),
+            "worker_transient_retries": self.transient_retries,
         }
 
     async def __call__(self, kind, fields):
@@ -147,39 +203,98 @@ class GuardianRequests:
         else:
             self.capture.reserve_recovery(kind, key, self.recovery)
 
-    async def _fetch(self, kind, key, fields):
-        route = await self.slots.get()
+    def _choose_route(self, url, tried_ids):
+        cursor = SOURCE_ID if self.limit == 1 else None
         try:
-            await self.admission.check_egress()
-            url = _ENDPOINTS[kind]
-            if self.limit == 1 or route is None:
-                cursor = SOURCE_ID if self.limit == 1 else None
-                route = _selection(self.binding, url, cursor, error="guardian_authenticated_proxy_required")
-            else:
-                _remaining_cooldown(self.binding)
-            await self.admission.admit(lambda: self._reserve(kind, key))
-            self.route_ids.add(route.proxy_id)
-            self.active += 1
-            self.peak = max(self.peak, self.active)
-            try:
-                raw = await self._send(kind, key, fields, url, route)
-            finally:
-                self.active -= 1
-            self.capture.retain(kind, key, raw)
-            if self.capture.attempt_count() % 100 == 0:
-                await self.progress({**self.capture.progress(), **self.stats()})
-            return raw
-        except Exception as error:
-            if self.failure is None:
-                self.failure = error
-            raise
+            return _selection(
+                self.binding, url, cursor, frozenset(tried_ids), error="guardian_authenticated_proxy_required"
+            )
+        except SourceProxyUnavailable:
+            if not tried_ids:
+                raise
+            return _selection(self.binding, url, cursor, frozenset(), error="guardian_authenticated_proxy_required")
+
+    def _adjust_rate_on_success(self):
+        self.consecutive_auth_denials = 0
+        if self.admission.interval > self.base_interval:
+            self.admission.interval = max(self.base_interval, self.admission.interval * 0.95)
+
+    def _adjust_rate_on_limit(self):
+        floor = max(self.base_interval, 0.05)
+        self.admission.interval = min(1.0, max(floor * 2, self.admission.interval * 1.5))
+
+    async def _attempt_once(self, kind, key, fields, url, route):
+        await self.admission.admit(lambda: self._reserve(kind, key))
+        self.route_ids.add(route.proxy_id)
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        try:
+            return await self._send(kind, key, fields, url, route)
         finally:
-            self.slots.put_nowait(route)
-            del self.pending[kind, key]
+            self.active -= 1
+
+    async def _fetch_with_retries(self, kind, key, fields, url, max_attempts):
+        tried_ids = set()
+        for attempt in range(max_attempts):
+            await self.admission.check_egress()
+            route = self._choose_route(url, tried_ids)
+            try:
+                return await self._attempt_once(kind, key, fields, url, route)
+            except (_RetryableProxyFailure, _ProxyAccessDenied, SourceProxyError) as error:
+                if not await self._should_retry(error, kind, key, route, attempt, max_attempts, tried_ids):
+                    raise
+        raise SourceProxyError("guardian_request_failed")
+
+    async def _fetch(self, kind, key, fields):
+        url = _ENDPOINTS[kind]
+        max_attempts = 1 if self.recovery is not None else _MAX_TRANSIENT_ATTEMPTS
+        async with self.slots:
+            try:
+                raw = await self._fetch_with_retries(kind, key, fields, url, max_attempts)
+                self._adjust_rate_on_success()
+                self.capture.retain(kind, key, raw)
+                if self.capture.attempt_count() % _PROGRESS_INTERVAL == 0:
+                    await self.progress({**self.capture.progress(), **self.stats()})
+                return raw
+            except Exception as error:
+                if self.failure is None:
+                    self.failure = error
+                raise
+            finally:
+                del self.pending[kind, key]
+
+    async def _should_retry(self, error, kind, key, route, attempt, max_attempts, tried_ids):
+        """Release transient failures for proxy rotation while preserving fatal access holds."""
+        if self.recovery is not None:
+            return False
+        if isinstance(error, _ProxyAccessDenied):
+            self.capture.release_transient(kind, key)
+            tried_ids.add(route.proxy_id)
+            self.consecutive_auth_denials += 1
+            if self.consecutive_auth_denials >= _MAX_CONSECUTIVE_AUTH_DENIALS or attempt + 1 >= max_attempts:
+                self.admission.record_hold(None, False)
+                raise SourceProxyUnavailable(None) from None
+            self.transient_retries += 1
+            await asyncio.sleep(min(4.0, 0.5 * (attempt + 1)))
+            return True
+        is_retryable_message = str(error) in {"guardian_request_failed", "guardian_response_content_invalid"}
+        if not (isinstance(error, _RetryableProxyFailure) or is_retryable_message):
+            return False
+        self.capture.release_transient(kind, key)
+        if attempt + 1 >= max_attempts:
+            return False
+        tried_ids.add(route.proxy_id)
+        self.transient_retries += 1
+        if isinstance(error, _RetryableProxyFailure) and error.is_rate_limit:
+            self._adjust_rate_on_limit()
+        await asyncio.sleep(min(15.0, 0.5 * (2**attempt)))
+        return True
 
     async def _send(self, kind, key, fields, url, route):
         method, body = ("GET", {"params": fields}) if kind == "specialty" else ("POST", {"json": fields})
         request_id = str(uuid.uuid4())
+        accept_encoding = "identity" if self.recovery is not None else "gzip, identity"
+        is_isolated = self.recovery is None
         try:
             async with self.http.request(
                 method,
@@ -187,7 +302,7 @@ class GuardianRequests:
                 **body,
                 headers={
                     "Accept": "application/json",
-                    "Accept-Encoding": "identity",
+                    "Accept-Encoding": accept_encoding,
                     "ga-request-id": request_id,
                 },
                 allow_redirects=False,
@@ -201,7 +316,7 @@ class GuardianRequests:
                     self.capture,
                     (kind, key),
                     request_id,
-                    allow_gzip=self.recovery is not None,
+                    isolate_route_failures=is_isolated,
                 )
         except aiohttp.ClientError, TimeoutError:
             raise SourceProxyError("guardian_request_failed") from None
@@ -215,7 +330,7 @@ class GuardianRequests:
 @asynccontextmanager
 async def _requester(plan, capture, binding, cancel_check, pause, progress):
     async with aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(limit=plan.max_concurrency),
+        connector=aiohttp.TCPConnector(limit=max(2, plan.max_concurrency * 2), limit_per_host=0),
         cookie_jar=aiohttp.DummyCookieJar(),
         trust_env=False,
         auto_decompress=False,
@@ -260,6 +375,8 @@ async def acquire_directory(plan, root_run_id, binding, *, cancel_check, progres
             capture = GuardianCapture(
                 connection, canonical_json([ADAPTER_ID, plan.identity]), plan.max_origin_requests, fresh=is_fresh
             )
+            if recovery is None and not is_fresh:
+                reconcile_retained_edition(capture, plan.selectors)
             async with _requester(plan, capture, binding, cancel_check, pause, progress) as request:
                 acquisition = (
                     _recover_detail(capture, request, recovery)

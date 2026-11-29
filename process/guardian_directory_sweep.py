@@ -3,9 +3,10 @@
 
 import math
 import re
+import string
 from collections import Counter
 from dataclasses import dataclass
-from itertools import batched, islice
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,12 +18,17 @@ from process.guardian_directory_normalization import (
     GuardianPractitionerConflict,
     normalize_guardian_detail,
 )
+from process.guardian_directory_reconcile import is_capped_search_page, is_complete_search_page
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_geometry import GeoTile, distance_miles
 from process.vsp_directory_http import strict_json
 
 RADII = (2, 5, 10, 20, 50, 100, 150, 200)
 _CARD_LIMIT = 150
+_MAX_CONCURRENCY = 64
+_DETAIL_BATCH_SIZE = 500
+_ALPHA_PREFIXES = tuple(string.ascii_lowercase)
+_ALNUM_PREFIXES = tuple(string.ascii_lowercase + string.digits)
 
 
 @dataclass(frozen=True)
@@ -114,7 +120,7 @@ def load_plan(path, root):
     }:
         raise ValueError("guardian_manifest_invalid")
     concurrency = plan.get("max_concurrency", 1)
-    if type(concurrency) is not int or not 1 <= concurrency <= 8:
+    if type(concurrency) is not int or not 1 <= concurrency <= _MAX_CONCURRENCY:
         raise ValueError("guardian_request_concurrency_invalid")
     rate, budget, region_entries = plan["requests_per_second"], plan["max_origin_requests"], plan["regions"]
     if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
@@ -295,10 +301,10 @@ class _DetailQueue:
         self.new_masters = set()
         self.issues_by_reason = Counter()
 
-    async def _project_detail(self, row, guarded_request):
+    async def _project_detail(self, detail_row, guarded_request):
         """Commit the normalized detail under its unique publisher request key."""
         await self.cancel_check()
-        key = row[0]
+        key = detail_row[0]
         fields = strict_json(key)
         bindings = self.capture.facility_bindings(key) if uses_facility_name(fields) else None
         detail = await guarded_request("detail", fields)
@@ -318,15 +324,16 @@ class _DetailQueue:
                 self.new_masters.add(error.master)
             self.held_masters_by_key[key] = error.master
             return
+        self.capture.supersede_covered_elite_detail(fields, detail)
         self.held_masters_by_key.pop(key, None)
         self.completed += 1
 
-    async def run_batch(self, rows, *, recheck=False):
+    async def run_batch(self, batch_rows, *, recheck=False):
         """Drain the batch, then consult pending direct evidence for newly encountered conflicts."""
-        if not rows:
+        if not batch_rows:
             return
         self.new_masters.clear()
-        admitted_rows = [row for row in rows if recheck or row[0] not in self.held_masters_by_key]
+        admitted_rows = [entry for entry in batch_rows if recheck or entry[0] not in self.held_masters_by_key]
         await _run_limited(admitted_rows, self.limit, self.request, self._project_detail)
         if self.new_masters:
             priority = self.capture.pending_practitioner_details(self.new_masters, self.limit)
@@ -339,18 +346,39 @@ class _DetailQueue:
             }
         )
 
-    async def capture_pending(self, after="", *, one_batch=False):
-        """Retain the ordinary keyset cursor while prioritized work runs independently."""
-        self.issues_by_reason.clear()
-        batch = self.capture.detail_batch(after, 100)
-        if not batch and after and one_batch:
-            batch = self.capture.detail_batch("", 100)
+    async def _drain_received(self):
+        """Project already-retained detail bodies before issuing pending lookups."""
+        received = self.capture.received_detail_batch(_DETAIL_BATCH_SIZE)
+        while received:
+            await self.run_batch(received, recheck=True)
+            next_received = self.capture.received_detail_batch(_DETAIL_BATCH_SIZE)
+            if next_received == received:
+                break
+            received = next_received
+
+    async def _drain_pending_tier(self, *, elite_only):
+        """Drain pending details in keyset order for one plan priority tier."""
+        cursor = ""
+        batch = self.capture.pending_detail_batch(cursor, _DETAIL_BATCH_SIZE, elite_only=elite_only)
         while batch:
-            await self.run_batch(batch, recheck=not one_batch)
-            after = batch[-1][0]
-            if one_batch:
-                return after
+            await self.run_batch(batch, recheck=False)
+            cursor = batch[-1][0]
+            batch = self.capture.pending_detail_batch(cursor, _DETAIL_BATCH_SIZE, elite_only=elite_only)
+
+    async def capture_pending(self, after="", *, one_batch=False):
+        """Drain received details, then PPO/MDC details, then any remaining uncovered ELITE details."""
+        self.issues_by_reason.clear()
+        if one_batch:
             batch = self.capture.detail_batch(after, 100)
+            if not batch and after:
+                batch = self.capture.detail_batch("", 100)
+            if batch:
+                await self.run_batch(batch, recheck=False)
+                return batch[-1][0]
+            return ""
+        await self._drain_received()
+        await self._drain_pending_tier(elite_only=False)
+        await self._drain_pending_tier(elite_only=True)
         return ""
 
 
@@ -359,7 +387,7 @@ def _name(card, field):
     return text if type(text) is str and 3 <= len(text) <= 200 and text.isprintable() else None
 
 
-def _observe(capture, scope, cards, center, radius, *, admit_positions=True):
+def _observe(capture, scope, cards, center, radius, *, admit_positions=True, allow_presentation_dupes=False):
     """Retain direct identities even when the page cannot support geographic extrapolation."""
     observations_by_key = {}
     fields_by_key = {}
@@ -386,7 +414,8 @@ def _observe(capture, scope, cards, center, radius, *, admit_positions=True):
     if not admit_positions:
         return occurrences, False
     capture.observe(scope, observations_by_key.values())
-    return occurrences, len(occurrences) == len(cards) and capture.has_locations_for_all_keys(scope, occurrences)
+    has_unique_rows = allow_presentation_dupes or len(occurrences) == len(cards)
+    return occurrences, has_unique_rows and capture.has_locations_for_all_keys(scope, occurrences)
 
 
 def _observed_span(cards, radius):
@@ -394,6 +423,19 @@ def _observed_span(cards, radius):
     distances = (card.get("distance") for card in cards)
     valid_distances = (d for d in distances if type(d) in (int, float) and 0 <= d <= radius)
     return max(valid_distances, default=radius)
+
+
+@dataclass(frozen=True)
+class _TileOutcome:
+    region: SearchRegion
+    selector: tuple[str, str]
+    tile: GeoTile
+    radius: int
+    window_parts: list
+    count: int
+    cards: list
+    keys: Counter
+    is_located: bool
 
 
 async def _sweep(capture, region, selector, tile, request, counts_by_outcome):
@@ -414,36 +456,58 @@ async def _sweep(capture, region, selector, tile, request, counts_by_outcome):
         capture.record_delegation(query, window_parts, search_page)
         return
     count, cards = search_page
-    has_consistent_count = len(cards) == min(count, _CARD_LIMIT)
-    keys, located = _observe(capture, scope, cards, tile.center, radius, admit_positions=has_consistent_count)
-    if not has_consistent_count:
+    distinct_count = len({canonical_json(_detail_key(card)) for card in cards})
+    is_complete = is_complete_search_page(count, cards, distinct_count, _CARD_LIMIT)
+    is_capped = not is_complete and is_capped_search_page(count, cards, distinct_count, _CARD_LIMIT)
+    is_presentation_dup = is_complete and len(cards) > count
+    keys, is_located = _observe(
+        capture,
+        scope,
+        cards,
+        tile.center,
+        radius,
+        admit_positions=is_complete or is_capped,
+        allow_presentation_dupes=is_presentation_dup,
+    )
+    if is_complete:
+        if is_located:
+            capture.add_circle(scope, tile.center, (radius - 0.1) / 1.01)
+        return
+    if not is_capped:
         capture.record_gap(window_parts, "search_cardinality_mismatch", count, keys, _observed_span(cards, radius))
         if radius > RADII[0] and tile.depth < 24:
             for child in tile.split():
                 await _sweep(capture, region, selector, child, request, counts_by_outcome)
             capture.clear_gap(window_parts)
         return
-    if len(cards) == count:
-        if located:
-            capture.add_circle(scope, tile.center, (radius - 0.1) / 1.01)
-        return
+    outcome = _TileOutcome(region, selector, tile, radius, window_parts, count, cards, keys, is_located)
+    await _handle_capped_tile(capture, outcome, request, counts_by_outcome)
+
+
+async def _handle_capped_tile(capture, outcome, request, counts_by_outcome):
+    """Reconcile or subdivide a search tile that reached the publisher's page limit."""
+    scope = outcome.window_parts[0]
     counts_by_outcome["capped"] += 1
-    if located and capture.is_count_reconciled(scope, tile.center, radius, keys, count):
-        capture.add_circle(scope, tile.center, (radius - 0.1) / 1.01)
+    if outcome.is_located and capture.is_count_reconciled(
+        scope, outcome.tile.center, outcome.radius, outcome.keys, outcome.count
+    ):
+        capture.add_circle(scope, outcome.tile.center, (outcome.radius - 0.1) / 1.01)
         counts_by_outcome["reconciled_to_total"] += 1
         return
-    if radius == RADII[0] or tile.depth == 24:
-        reason = "unresolved_result_cap" if located else "direct_only_result_cap"
-        capture.record_gap(window_parts, reason, count, keys, _observed_span(cards, radius))
+    if outcome.radius == RADII[0] or outcome.tile.depth == 24:
+        reason = "unresolved_result_cap" if outcome.is_located else "direct_only_result_cap"
+        capture.record_gap(
+            outcome.window_parts, reason, outcome.count, outcome.keys, _observed_span(outcome.cards, outcome.radius)
+        )
         return
-    for child in tile.split():
-        await _sweep(capture, region, selector, child, request, counts_by_outcome)
+    for child in outcome.tile.split():
+        await _sweep(capture, outcome.region, outcome.selector, child, request, counts_by_outcome)
         if (
-            located
-            and capture.has_locations_for_all_keys(scope, keys)
-            and capture.is_count_reconciled(scope, tile.center, radius, keys, count)
+            outcome.is_located
+            and capture.has_locations_for_all_keys(scope, outcome.keys)
+            and capture.is_count_reconciled(scope, outcome.tile.center, outcome.radius, outcome.keys, outcome.count)
         ):
-            capture.add_circle(scope, tile.center, (radius - 0.1) / 1.01)
+            capture.add_circle(scope, outcome.tile.center, (outcome.radius - 0.1) / 1.01)
             counts_by_outcome["reconciled_to_total"] += 1
             break
 
@@ -451,23 +515,32 @@ async def _sweep(capture, region, selector, tile, request, counts_by_outcome):
 async def capture_directory(capture, plan, request, cancel_check, progress):
     """Acquire selected scopes and known details before deciding whether the edition can be published."""
     counts_by_outcome = {"capped": 0, "covered_by_prior_circle": 0, "reconciled_to_total": 0}
+    work_pairs = [(region, selector) for region in plan.regions for selector in plan.selectors]
+    pair_counts = Counter()
 
-    async def sweep_selector(selector, guarded_request):
-        """Keep all dependent tiles for this region and selector in order."""
+    async def sweep_pair(pair, guarded_request):
+        """Sweep one region and selector pair while keeping its tile subdivisions ordered."""
+        region, selector = pair
         await cancel_check()
         await _sweep(capture, region, selector, region.tile, guarded_request, counts_by_outcome)
+        pair_counts["completed"] += 1
+        if pair_counts["completed"] % 10 == 0 or pair_counts["completed"] == len(work_pairs):
+            await progress(
+                {
+                    "guardian_search": dict(counts_by_outcome),
+                    "guardian_pairs_completed": pair_counts["completed"],
+                    "guardian_pairs_total": len(work_pairs),
+                    "jurisdiction": region.state,
+                    **capture.progress(),
+                }
+            )
 
     details = _DetailQueue(capture, request, cancel_check, progress, plan.max_concurrency)
-    await details.run_batch(capture.received_detail_batch(100))
-    detail_cursor = ""
+    await details.run_batch(capture.received_detail_batch(_DETAIL_BATCH_SIZE))
     while True:
         capture.coverage_invalidated = False
-        for region in plan.regions:
-            detail_cursor = await details.capture_pending(detail_cursor, one_batch=True)
-            await _run_limited(plan.selectors, plan.max_concurrency, request, sweep_selector)
-            await progress(
-                {"guardian_search": dict(counts_by_outcome), "jurisdiction": region.state, **capture.progress()}
-            )
+        pair_counts["completed"] = 0
+        await _run_limited(work_pairs, plan.max_concurrency, request, sweep_pair)
         await _reconcile_gaps(capture, request, cancel_check, progress, counts_by_outcome, plan.max_concurrency)
         if not capture.coverage_invalidated:
             break
@@ -485,7 +558,7 @@ async def capture_directory(capture, plan, request, cancel_check, progress):
         "search_selector_count": len(plan.selectors),
         "coverage": counts_by_outcome,
         "requested_concurrency": plan.max_concurrency,
-        "search_worker_limit": min(plan.max_concurrency, len(plan.selectors)),
+        "search_worker_limit": min(plan.max_concurrency, len(work_pairs)) if work_pairs else 0,
         "detail_worker_limit": plan.max_concurrency,
     }
 
@@ -521,14 +594,15 @@ def _is_gap_closed(capture, window_parts, count, keys, reason):
             return True
         return False
     observed = keys.total()
-    if observed > count:
+    distinct_count = len(keys)
+    if observed > count and distinct_count > count:
         return False
     if (
-        observed != len(keys)
+        observed != distinct_count
         or reason == "direct_only_result_cap"
         or not capture.has_locations_for_all_keys(scope, keys)
     ):
-        if observed == count:
+        if observed == count or distinct_count == count:
             capture.clear_gap(window_parts)
             return True
         return False
@@ -566,6 +640,16 @@ def _next_center(center, spans):
     )[1]
 
 
+def _is_qualifier_match(card, field, name):
+    if not isinstance(card, dict):
+        return False
+    needle = name.casefold()
+    if field == "officeName":
+        return needle in str(card.get("ddsPracticeName") or "").casefold()
+    haystack = f"{card.get('ddsLastName') or ''} {card.get('ddsFirstName') or ''}".casefold()
+    return needle in haystack
+
+
 @dataclass
 class DenseWindow:
     cells: list
@@ -581,8 +665,8 @@ class DenseWindow:
         """Return the original publisher census center."""
         return self.region.tile.center
 
-    async def probe(self, capture, request, center, filters, *, qualifier=None):
-        """Admit concrete returned card identities and preserve the original geographic scope."""
+    async def probe_detail(self, capture, request, center, filters, *, qualifier=None):
+        """Execute one filtered or offset probe and report span, usability, and cap state."""
         query = search_payload(self.region, center, RADII[0], self.selector, filters)
         if qualifier:
             field, name = qualifier
@@ -590,32 +674,44 @@ class DenseWindow:
         page = _search_result(await request("search", query))
         if isinstance(page, str):
             capture.record_delegation(query, self.cells, page)
-            return 0.0
+            return 0.0, True, False, 0
         reported, cards = page
         scope = self.cells[0]
-        is_usable = len(cards) == min(reported, _CARD_LIMIT)
+        distinct_count = len({canonical_json(_detail_key(card)) for card in cards})
+        is_complete = is_complete_search_page(reported, cards, distinct_count, _CARD_LIMIT)
+        is_capped = not is_complete and is_capped_search_page(reported, cards, distinct_count, _CARD_LIMIT)
+        is_usable = is_complete or is_capped
         if self.reason == "search_cardinality_mismatch":
-            is_usable = (
-                reported == len(cards) < _CARD_LIMIT
-                and len({canonical_json(_detail_key(card)) for card in cards}) == reported
-            )
+            is_usable = reported == len(cards) < _CARD_LIMIT and distinct_count == reported
         if qualifier:
             field, name = qualifier
-            source_name = "ddsPracticeName" if field == "officeName" else "ddsLastName"
-            is_usable = is_usable and all(
-                isinstance(card, dict) and name.casefold() in str(card.get(source_name) or "").casefold()
-                for card in cards
-            )
-        extra, located = _observe(capture, scope, cards, center, RADII[0], admit_positions=is_usable)
+            is_usable = is_usable and all(_is_qualifier_match(card, field, name) for card in cards)
+        extra, is_located = _observe(
+            capture,
+            scope,
+            cards,
+            center,
+            RADII[0],
+            admit_positions=is_usable,
+            allow_presentation_dupes=is_complete and len(cards) > reported,
+        )
         if not is_usable:
-            return RADII[0]
+            return RADII[0], False, is_capped, reported
         if center == self.center and (filters or qualifier):
             # Overlapping filters prove at most the largest simultaneous multiplicity for each detail key.
             self.keys |= extra
             capture.record_gap(self.cells, self.reason, self.total, self.keys, self.parent_span)
-        elif not (filters or qualifier) and located and len(cards) == reported:
+        elif not (filters or qualifier) and is_located and is_complete:
             capture.add_circle(scope, center, (RADII[0] - 0.1) / 1.01)
-        return RADII[0] if len(cards) == reported else _observed_span(cards, RADII[0])
+        span = RADII[0] if is_complete else _observed_span(cards, RADII[0])
+        return span, True, is_capped, reported
+
+    async def probe(self, capture, request, center, filters, *, qualifier=None):
+        """Admit concrete returned card identities and preserve the original geographic scope."""
+        span, _usable, _capped, _reported = await self.probe_detail(
+            capture, request, center, filters, qualifier=qualifier
+        )
+        return span
 
     def is_closed(self, capture):
         """Require a trusted covering circle or reconcile the parent's own reported occurrences."""
@@ -638,11 +734,64 @@ class DenseWindow:
         return False
 
 
-async def _can_reconcile_gap(capture, window_parts, count, keys, request, parent_span, reason):
+async def _partition_prefix(dense_window, capture, request, field, prefixes, parent_total, depth=1):
+    """Partition a dense center by name prefix, recursing only when the server honors the filter."""
+    is_all_uncapped = True
+    for prefix in prefixes:
+        _span, is_usable, is_capped, reported = await dense_window.probe_detail(
+            capture, request, dense_window.center, {}, qualifier=(field, prefix)
+        )
+        if dense_window.is_closed(capture):
+            return True, True
+        if not is_usable:
+            return False, False
+        if is_capped:
+            if depth < 2 and reported < parent_total:
+                is_sub_closed, is_sub_uncapped = await _partition_prefix(
+                    dense_window,
+                    capture,
+                    request,
+                    field,
+                    tuple(prefix + ch for ch in _ALPHA_PREFIXES),
+                    reported,
+                    depth + 1,
+                )
+                if is_sub_closed:
+                    return True, True
+                is_all_uncapped = is_all_uncapped and is_sub_uncapped
+            else:
+                is_all_uncapped = False
+    return False, is_all_uncapped
+
+
+async def _probe_specialties(dense_window, capture, request, plan_type, specialties_by_plan):
+    """Probe each configured specialty filter at the dense center and report whether every filter was uncapped."""
+    specialty_key = "DHMO" if plan_type == "MDC" else "PPO"
+    if specialty_key not in specialties_by_plan:
+        specialties_by_plan[specialty_key] = _specialty_names(await request("specialty", {"planType": specialty_key}))
+    is_all_uncapped = True
+    for name in specialties_by_plan[specialty_key]:
+        _span, is_usable, is_capped, _reported = await dense_window.probe_detail(
+            capture, request, dense_window.center, {"specialties": [name]}
+        )
+        is_all_uncapped = is_all_uncapped and is_usable and not is_capped
+        if dense_window.is_closed(capture):
+            return True, True
+    return False, is_all_uncapped
+
+
+async def _can_reconcile_gap(capture, window_parts, count, keys, request, parent_span, reason, specialties_by_plan):
     scope, bounds = window_parts
     state, location, plan_type, client = strict_json(scope)
-    region = SearchRegion(state, location, GeoTile(*bounds))
-    dense_window = DenseWindow(window_parts, region, (plan_type, client), count, keys, parent_span, reason)
+    dense_window = DenseWindow(
+        window_parts,
+        SearchRegion(state, location, GeoTile(*bounds)),
+        (plan_type, client),
+        count,
+        keys,
+        parent_span,
+        reason,
+    )
     if reason == "search_cardinality_mismatch":
         return await dense_window.has_covering_neighbor(capture, request)
     span_by_center = {dense_window.center: parent_span}
@@ -650,9 +799,39 @@ async def _can_reconcile_gap(capture, window_parts, count, keys, request, parent
         span_by_center[point] = await dense_window.probe(capture, request, point, {})
         if dense_window.is_closed(capture):
             return True
+    is_closed, is_specialties_uncapped = await _probe_specialties(
+        dense_window, capture, request, plan_type, specialties_by_plan
+    )
+    if is_closed:
+        return True
+    is_closed, is_dentists_uncapped = await _partition_prefix(
+        dense_window, capture, request, "dentistName", _ALPHA_PREFIXES, count
+    )
+    if is_closed:
+        return True
+    if is_dentists_uncapped and len(dense_window.keys) >= count:
+        capture.clear_gap(window_parts)
+        return True
+    is_closed, is_offices_uncapped = await _partition_prefix(
+        dense_window, capture, request, "officeName", _ALNUM_PREFIXES, count
+    )
+    if is_closed:
+        return True
+    if (
+        (is_dentists_uncapped and is_offices_uncapped)
+        or (is_dentists_uncapped and is_specialties_uncapped)
+        or len(dense_window.keys) >= count
+    ):
+        capture.clear_gap(window_parts)
+        return True
+    return await _can_close_via_fallback_probes(capture, dense_window, request, span_by_center, scope, count)
+
+
+async def _can_close_via_fallback_probes(capture, dense_window, request, span_by_center, scope, count):
+    """Probe remaining boundary names and uncovered offsets when prefix filtering is unavailable."""
     tried_names = set()
     for _ in range(18):
-        qualifiers = capture.boundary_names(scope, dense_window.center, RADII[0], keys, count)
+        qualifiers = capture.boundary_names(scope, dense_window.center, RADII[0], dense_window.keys, count)
         qualifier = next((candidate_name for candidate_name in qualifiers if candidate_name not in tried_names), None)
         if qualifier:
             tried_names.add(qualifier)
@@ -662,30 +841,27 @@ async def _can_reconcile_gap(capture, window_parts, count, keys, request, parent
             span_by_center[point] = await dense_window.probe(capture, request, point, {})
         if dense_window.is_closed(capture):
             return True
-    options = await request("specialty", {"planType": "DHMO" if plan_type == "MDC" else "PPO"})
-    for name in _specialty_names(options):
-        await dense_window.probe(capture, request, dense_window.center, {"specialties": [name]})
-        if dense_window.is_closed(capture):
-            return True
     return False
 
 
 async def _reconcile_gaps(capture, request, cancel_check, progress, counts_by_outcome, limit=1):
-    """Use neighboring retained evidence first, then refine only independent outstanding scopes."""
+    """Use neighboring retained evidence first, then refine outstanding dense windows in parallel."""
+    specialties_by_plan = {}
 
-    async def reconcile_scope(scope, guarded_request):
-        """Finish neighboring cells in one scope before starting competing refinements."""
-        for window_parts, count, keys, parent_span, reason in capture.gap_batches(scope):
-            await cancel_check()
-            is_resolved = _is_gap_closed(capture, window_parts, count, keys, reason)
-            if not is_resolved and refine:
-                is_resolved = await _can_reconcile_gap(
-                    capture, window_parts, count, keys, guarded_request, parent_span, reason
-                )
-            if is_resolved:
-                counts_by_outcome["reconciled_to_total"] += 1
+    async def reconcile_one(gap_entry, guarded_request):
+        """Close one outstanding gap from retained observations or targeted refinement probes."""
+        window_parts, count, keys, parent_span, reason = gap_entry
+        await cancel_check()
+        is_resolved = _is_gap_closed(capture, window_parts, count, keys, reason)
+        if not is_resolved and refine:
+            is_resolved = await _can_reconcile_gap(
+                capture, window_parts, count, keys, guarded_request, parent_span, reason, specialties_by_plan
+            )
+        if is_resolved:
+            counts_by_outcome["reconciled_to_total"] += 1
 
     for refine in (False, True, False):
-        for group in batched(capture.gap_scopes(), 32):
-            await _run_limited(group, limit, request, reconcile_scope)
+        open_gaps = [entry for scope in capture.gap_scopes() for entry in capture.gap_batches(scope)]
+        if open_gaps:
+            await _run_limited(open_gaps, limit, request, reconcile_one)
         await progress({"guardian_search": dict(counts_by_outcome), **capture.progress()})

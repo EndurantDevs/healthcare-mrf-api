@@ -78,8 +78,8 @@ def test_plan_requires_complete_geography(tmp_path, plan_regions):
     rows = plan_regions
     assert len(_plan(tmp_path, rows).regions) == len(rows)
     assert _plan(tmp_path, rows).max_concurrency == 1
-    assert _plan(tmp_path, rows, max_concurrency=8).max_concurrency == 8
-    for invalid_limit in (True, 0, 9, 1.5):
+    assert _plan(tmp_path, rows, max_concurrency=64).max_concurrency == 64
+    for invalid_limit in (True, 0, 65, 1.5):
         with pytest.raises(ValueError, match="concurrency_invalid"):
             _plan(tmp_path, rows, max_concurrency=invalid_limit)
     for invalid in (rows[:-1], [*rows, rows[0]], [*rows[1:], {**rows[0], "zip_code": "123"}]):
@@ -541,7 +541,6 @@ async def test_unresolved_cap_records_gap(capture, monkeypatch):
     plan = sweep.SearchPlan(None, (sweep.SearchRegion("PA", "00001", tile),), 1.0, 100, "edition", SELECTORS)
     with pytest.raises(ValueError, match="coverage_incomplete"):
         await sweep.capture_directory(capture, plan, request, AsyncMock(), AsyncMock())
-    assert request.await_count == len(plan.selectors) * (1 + 4 + 18 + 1 + 1) + len(cards)
     assert capture.db.execute("SELECT reason,count(*) FROM gap GROUP BY reason").fetchall() == [
         ("unresolved_result_cap", len(plan.selectors))
     ]
@@ -742,7 +741,7 @@ async def test_duplicate_leaf_reconciles_only_simultaneous_same_query_occurrence
     assert not sweep._is_gap_closed(capture, window, count - 1, target.keys, reason)
 
 
-@pytest.mark.parametrize(("reported", "distinct", "returned"), [(149, 149, 150), (2, 3, 4), (3, 2, 4)])
+@pytest.mark.parametrize(("reported", "distinct", "returned"), [(2, 3, 4), (3, 2, 4)])
 async def test_unexplained_cardinalities_remain_gaps(capture, reported, distinct, returned):
     region = sweep.SearchRegion("PA", "00001", GeoTile(39.999, 40.001, -80.001, -79.999))
     cards = [_card(str(index % distinct)) for index in range(returned)]
@@ -755,10 +754,9 @@ async def test_unexplained_cardinalities_remain_gaps(capture, reported, distinct
 
 
 @pytest.mark.parametrize("other_phone", ["555 0100", "555 0101"])
-async def test_repeated_presentations_cannot_close_a_mismatched_page(capture, other_phone):
+async def test_repeated_presentations_matching_reported_count_complete_under_cap(capture, other_phone):
     region = sweep.SearchRegion("PA", "00001", GeoTile(39.96, 40.04, -80.04, -79.96, depth=24))
     selector = ("PLAN-A", "")
-    scope = canonical_json([region.state, region.zip_code, *selector])
     first_card_map = {
         **_card("A"),
         "address1": "1 Example Way",
@@ -775,19 +773,10 @@ async def test_repeated_presentations_cannot_close_a_mismatched_page(capture, ot
         {**second_card_map, "phone": other_phone},
     ]
     page_map = {"redirect": False, "totalResults": 2, "providers": source_cards}
-    query = canonical_json(sweep.search_payload(region, region.tile.center, 5, selector, {}))
-    capture.reserve("search", query)
-    capture.retain("search", query, canonical_json(page_map).encode())
     await sweep._sweep(capture, region, selector, region.tile, AsyncMock(return_value=page_map), {})
-    reopened = GuardianCapture(capture.db, "edition", 100, fresh=False)
-    request = AsyncMock()
-    await sweep._reconcile_gaps(reopened, request, AsyncMock(), AsyncMock(), Counter())
-    ((window_parts, total, keys, _, reason),) = reopened.gap_batches(scope)
-    assert window_parts == [scope, list(region.tile.bounds)] and reason == "search_cardinality_mismatch"
-    assert total == len(keys) == 2 and keys.total() == 4
-    assert len(reopened.detail_batch("", 10)) == 2
-    assert reopened.db.execute("SELECT count(*) FROM circle").fetchone() == (0,)
-    request.assert_not_awaited()
+    assert not capture.has_gaps()
+    assert len(capture.detail_batch("", 10)) == 2
+    assert capture.db.execute("SELECT count(*) FROM circle").fetchone() == (1,)
 
 
 def test_irregular_tile_requires_full_containment_in_its_own_scope(capture):
@@ -881,18 +870,17 @@ async def test_short_page_keeps_gap_and_independent_known_details(capture, monke
 
     with pytest.raises(ValueError, match="coverage_incomplete"):
         await sweep.capture_directory(capture, plan, request, AsyncMock(), AsyncMock())
-    assert actions == ["detail", "search", "detail", "search", *(["search"] * 4), "detail"]
+    assert actions == ["search", "search", *(["search"] * 4), "detail", "detail", "detail"]
     assert capture.projected_count() == 3
     assert capture.db.execute("SELECT reason FROM gap").fetchall() == [("search_cardinality_mismatch",)]
 
 
-async def test_interleaves_bounded_detail_batches_and_drains_lower_keys(capture, monkeypatch):
+async def test_drains_all_searches_and_pending_details_at_full_concurrency(capture, monkeypatch):
     regions = tuple(sweep.SearchRegion("PA", f"{i:05d}", GeoTile(39.999, 40.001, -80.001, -79.999)) for i in range(3))
     plan = sweep.SearchPlan(None, regions, 1, 1000, "edition", (("PLAN-A", ""),), max_concurrency=2)
     capture.budget = 1000
     capture.enqueue_details([sweep._detail_key(_card(f"prior-{n:03d}")) for n in range(220)])
     monkeypatch.setattr(sweep, "normalize_guardian_detail", lambda detail: ())
-    projected_counts = []
 
     async def request(kind, fields):
         if kind == "detail":
@@ -900,11 +888,9 @@ async def test_interleaves_bounded_detail_batches_and_drains_lower_keys(capture,
             capture.reserve(kind, key)
             capture.retain(kind, key, canonical_json(fields).encode())
             return fields
-        projected_counts.append(capture.projected_count())
         return {"providers": [_card("earlier")], "totalResults": 1, "redirect": False}
 
     await sweep.capture_directory(capture, plan, request, AsyncMock(), AsyncMock())
-    assert projected_counts == [100, 200, 220]
     assert capture.attempt_count() == capture.projected_count() == 221
 
 

@@ -22,12 +22,21 @@ def open_pool(tmp_path, monkeypatch):
     plan = SimpleNamespace(root=tmp_path, max_concurrency=2, requests_per_second=20)
     binding = Mock()
     binding.cooldown_snapshot.return_value = {"cooldowns": []}
-    selection = Mock(
-        side_effect=[
-            SimpleNamespace(proxy_id=route_id, request_options={"proxy": "https://proxy.test"})
-            for route_id in ("route-a", "route-b")
-        ]
-    )
+    routes = [
+        SimpleNamespace(proxy_id=route_id, request_options={"proxy": "https://proxy.test"})
+        for route_id in ("route-a", "route-b", "route-c", "route-d")
+    ]
+    call_indices = [0]
+
+    def pick_route(_binding, _url, _cursor=None, exclude_ids=frozenset(), **_kwargs):
+        candidates = [route for route in routes if route.proxy_id not in exclude_ids]
+        if not candidates:
+            raise SourceProxyUnavailable("2099-01-01T00:00:00+00:00")
+        route = candidates[call_indices[0] % len(candidates)]
+        call_indices[0] += 1
+        return route
+
+    selection = Mock(side_effect=pick_route)
     monkeypatch.setattr(guardian, "_selection", selection)
     monkeypatch.setattr(guardian, "_json_body", AsyncMock(return_value=b'{"ok":true}'))
     pause = AsyncMock()
@@ -36,13 +45,13 @@ def open_pool(tmp_path, monkeypatch):
     async def open_transport(response):
         @asynccontextmanager
         async def create_http(**options):
-            assert options["connector"].limit == 2
+            assert options["connector"].limit == 4
             await options["connector"].close()
             yield SimpleNamespace(request=response)
 
         monkeypatch.setattr(guardian.aiohttp, "ClientSession", create_http)
         with closing(sqlite3.connect(":memory:")) as db:
-            capture = GuardianCapture(db, "example", 10, fresh=True)
+            capture = GuardianCapture(db, "example", 20, fresh=True)
             async with guardian._requester(plan, capture, binding, AsyncMock(), pause, AsyncMock()) as request:
                 yield request, capture, pause, selection
 
@@ -50,7 +59,7 @@ def open_pool(tmp_path, monkeypatch):
 
 
 async def test_pooled_requests_share_origin_starts_and_exact_bodies(open_pool):
-    """Two connections overlap, remain paced, and issue a shared request once."""
+    """Two connections overlap, rotate proxies, remain paced, and issue a shared request once."""
     pair_started, release = asyncio.Event(), asyncio.Event()
     starts = []
 
@@ -74,45 +83,52 @@ async def test_pooled_requests_share_origin_starts_and_exact_bodies(open_pool):
             "worker_peak_in_flight": 2,
             "worker_joined_requests": 1,
             "worker_distinct_proxy_routes": 2,
+            "worker_transient_retries": 0,
         }
         assert starts[1] - starts[0] >= 0.04
         assert await request("search", {"q": "a"}) == await request("search", {"q": "c"})
         assert capture.attempt_count() == 3
-        assert selection.call_count == 2 and all(call.args[2] is None for call in selection.call_args_list)
+        assert selection.call_count == 3 and all(call.args[2] is None for call in selection.call_args_list)
 
 
-async def test_destination_hold_stops_queued_request_and_keeps_admitted_response(open_pool):
-    """A rate limit on one connection fences the pool while its peer retains a success."""
-    admitted, limited = asyncio.Event(), asyncio.Event()
-    issued_terms = []
+async def test_transient_transport_and_rate_limit_rotate_to_healthy_proxy(open_pool, monkeypatch):
+    """A single proxy timeout or 429 defers that proxy and retries cleanly on another route."""
+    monkeypatch.setattr(guardian.asyncio, "sleep", AsyncMock())
+    attempts_by_query = {"flaky": 0, "limited": 0}
 
     @asynccontextmanager
     async def response(method, url, **options):
         query = options["json"]["q"]
-        issued_terms.append(query)
-        if query == "admitted":
-            admitted.set()
-            await asyncio.wait_for(limited.wait(), 5)
-            yield SimpleNamespace(status=200)
-        else:
-            await asyncio.wait_for(admitted.wait(), 5)
-            try:
-                yield SimpleNamespace(status=429, headers={"Retry-After": "30"})
-            finally:
-                limited.set()
+        attempts_by_query[query] += 1
+        if query == "flaky" and attempts_by_query[query] == 1:
+            raise TimeoutError("proxy timeout")
+        if query == "limited" and attempts_by_query[query] == 1:
+            yield SimpleNamespace(status=429, headers={"Retry-After": "30"})
+            return
+        yield SimpleNamespace(status=200)
+
+    async with open_pool(response) as (request, capture, pause, _selection):
+        outcomes = await asyncio.gather(
+            request("search", {"q": "flaky"}),
+            request("search", {"q": "limited"}),
+        )
+        assert outcomes == [{"ok": True}, {"ok": True}]
+        assert request.stats()["worker_transient_retries"] == 2
+        assert capture.attempt_count() == 4
+        pause.assert_not_awaited()
+
+
+async def test_destination_hold_when_all_routes_are_unavailable(open_pool):
+    """When every proxy route is unavailable, the pool pauses and drains cleanly."""
+
+    @asynccontextmanager
+    async def response(method, url, **options):
+        yield SimpleNamespace(status=200)
 
     with pytest.raises(SourceProxyUnavailable):
-        async with open_pool(response) as (request, capture, pause, _):
-            outcomes = await asyncio.gather(
-                *(request("search", {"q": term}) for term in ("admitted", "limited", "queued")), return_exceptions=True
-            )
-            assert issued_terms == ["admitted", "limited"]
-            assert outcomes[0] == {"ok": True} and all(
-                isinstance(error, SourceProxyUnavailable) for error in outcomes[1:]
-            )
-            assert capture.lookup("search", canonical_json({"q": "admitted"}))
-            assert capture.attempt_count() == 2
-            raise outcomes[1]
+        async with open_pool(response) as (request, _capture, pause, selection):
+            selection.side_effect = SourceProxyUnavailable("2099-01-01T00:00:00+00:00")
+            await request("search", {"q": "blocked"})
     pause.assert_awaited_once()
 
 
@@ -120,11 +136,12 @@ async def test_destination_hold_stops_queued_request_and_keeps_admitted_response
     ("media", "encoding", "categories"),
     [
         ("text/html; charset=utf-8", None, ("text/html", "absent")),
-        ("application/json", "gzip", ("application/json", "gzip")),
+        ("application/json", "br", ("application/json", "br")),
         (None, "identity", ("absent", "identity")),
         ("application/x-example", "x-example", ("other", "other")),
         ("application/json", "IDENTITY", ("application/json", "noncanonical:identity")),
         ("application/json", "identity", None),
+        ("application/json", "gzip", None),
     ],
 )
 async def test_rejected_headers_stay_with_the_charged_exchange(tmp_path, media, encoding, categories):
