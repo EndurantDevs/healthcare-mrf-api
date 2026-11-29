@@ -503,3 +503,55 @@ async def test_prepared_postal_retry_rebuilds_deferred_proof_shards(monkeypatch,
         rebuild_mock.assert_awaited_once()
     else:
         rebuild_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stage2_parallel_readers_use_dedicated_readonly_pool_when_available(monkeypatch):
+    """Use factory.readonly_transaction and its full reader pool without choking on a 2-slot mutation pool."""
+    database = Database()
+    database.engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 5, checkedout=lambda: 0, _max_overflow=0))
+    transaction_engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 2, checkedout=lambda: 1, _max_overflow=0))
+    readonly_opens = []
+
+    @asynccontextmanager
+    async def fake_readonly_tx(_db, *, isolation="repeatable read"):
+        assert isolation == "repeatable read"
+        worker_id = f"ro-{len(readonly_opens) + 1}"
+        readonly_opens.append(worker_id)
+        publisher: Any = SimpleNamespace(connection=worker_id, transaction_isolation=isolation)
+        token = policy_scope._PUBLISHER.set(publisher)
+        try:
+            yield SimpleNamespace(worker_id=worker_id)
+        finally:
+            policy_scope._PUBLISHER.reset(token)
+
+    @asynccontextmanager
+    async def fake_owner_tx(_db):
+        yield policy_scope.bound_publisher()
+
+    factory: Any = SimpleNamespace(
+        transaction=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected mutation pool checkout")),
+        readonly_transaction=fake_readonly_tx,
+        readonly_pool_size=4,
+        _engines={"transaction": transaction_engine},
+    )
+    monkeypatch.setattr(policy_scope, "source_owner_transaction", fake_owner_tx)
+    monkeypatch.setattr(database, "_transaction_binding", lambda: SimpleNamespace(session=SimpleNamespace()))
+    token = policy_scope._FACTORY.set(factory)
+    try:
+        assert stage2_parallel.available_sibling_readers(database, include_primary=False) == 4
+        assert stage2_parallel.available_sibling_readers(database, include_primary=True) == 3
+
+        async def worker_fn(driver, _proxy, slot_num):
+            await asyncio.sleep(0.01)
+            return f"{driver}:{slot_num}"
+
+        async with stage2_parallel.ordered_parallel_source_map(
+            database, "primary", None, [0, 1, 2, 3], worker_fn, include_primary=False
+        ) as stream:
+            outputs = [slot_pair async for slot_pair in stream]
+        assert [idx for idx, _ in outputs] == [0, 1, 2, 3]
+        assert len(readonly_opens) == 4
+        assert all(worker_tag.startswith("ro-") for _, worker_tag in outputs)
+    finally:
+        policy_scope._FACTORY.reset(token)

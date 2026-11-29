@@ -50,6 +50,19 @@ def _engine_pool_headroom(engine: Any, *, reserve: int) -> int | None:
     return max(0, total_capacity - int(checkedout_fn()) - max(0, reserve))
 
 
+def _readonly_pool_headroom(factory: Any) -> int | None:
+    if not callable(getattr(factory, "readonly_transaction", None)):
+        return None
+    factory_engines = getattr(factory, "_engines", None)
+    readonly_engine = factory_engines.get("readonly") if isinstance(factory_engines, dict) else None
+    if readonly_engine is not None:
+        headroom = _engine_pool_headroom(readonly_engine, reserve=0)
+        if headroom is not None:
+            return headroom
+    pool_size = getattr(factory, "readonly_pool_size", None)
+    return max(0, pool_size) if type(pool_size) is int else None
+
+
 def available_sibling_readers(
     database: Any,
     *,
@@ -67,12 +80,18 @@ def available_sibling_readers(
     desired_extra = max(0, target_workers - (1 if include_primary else 0))
     if desired_extra == 0:
         return 0
+    readonly_headroom = _readonly_pool_headroom(factory)
+    if readonly_headroom is not None:
+        return min(desired_extra, readonly_headroom)
+    factory_engines = getattr(factory, "_engines", None)
+    transaction_engine = factory_engines.get("transaction") if isinstance(factory_engines, dict) else None
     headrooms: list[int] = []
     for candidate_engine in (
         getattr(database, "engine", None),
         getattr(factory, "engine", None),
         getattr(factory, "publisher_engine", None),
         getattr(factory, "_engine", None),
+        transaction_engine,
     ):
         if candidate_engine is None:
             continue
@@ -82,6 +101,18 @@ def available_sibling_readers(
     if headrooms:
         return min(desired_extra, min(headrooms))
     return desired_extra
+
+
+@asynccontextmanager
+async def _sibling_reader_transaction(database: Any) -> AsyncIterator[Any]:
+    """Open an isolated repeatable-read source transaction on the dedicated reader pool when available."""
+    factory = policy_scope._FACTORY.get()
+    if factory is not None and callable(getattr(factory, "readonly_transaction", None)):
+        async with policy_scope.source_readonly_transaction(database, isolation="repeatable read") as session:
+            yield session
+        return
+    async with policy_scope.source_transaction(database, isolation="repeatable read") as session:
+        yield session
 
 
 def _isolated_reader_context() -> contextvars.Context:
@@ -143,7 +174,7 @@ class _ReaderPoolRunner(Generic[_WorkT, _OutputT]):
 
     async def run_sibling(self) -> None:
         """Open one isolated repeatable-read source transaction and drain slices."""
-        async with policy_scope.source_transaction(self.database, isolation="repeatable read"):
+        async with _sibling_reader_transaction(self.database):
             connection = policy_scope.bound_publisher().connection
             await self.run_on_connection(connection)
 
@@ -230,7 +261,7 @@ class _OrderedMapRunner(Generic[_WorkT, _OutputT]):
     async def run_sibling(self) -> None:
         """Open one isolated repeatable-read connection for range execution."""
         try:
-            async with policy_scope.source_transaction(self.database, isolation="repeatable read") as session:
+            async with _sibling_reader_transaction(self.database) as session:
                 driver = policy_scope.bound_publisher().connection
                 proxy = ConnectionProxy(self.database, session, None)
                 await self.run_loop(driver, proxy)

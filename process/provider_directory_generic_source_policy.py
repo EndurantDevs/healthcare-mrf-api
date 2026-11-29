@@ -268,6 +268,31 @@ async def source_transaction(database, *, isolation="read committed", is_batch_l
 
 
 @asynccontextmanager
+async def source_readonly_transaction(database, *, isolation="repeatable read"):
+    """Open a read-only source transaction on the dedicated reader pool when available."""
+    _require(isolation in {"read committed", "repeatable read", "serializable"}, "isolation_required")
+    if _PUBLISHER.get() is not None:
+        publisher = bound_publisher()
+        _require_isolation(publisher, isolation)
+        async with source_owner_transaction(database):
+            yield database._transaction_binding().session
+        return
+    factory = _FACTORY.get()
+    _require(factory is not None, "publisher_connection_required")
+    opener = getattr(factory, "readonly_transaction", None)
+    transaction_scope = (
+        opener(database, isolation=isolation)
+        if callable(opener)
+        else factory.transaction(database, isolation=isolation)
+    )
+    async with transaction_scope:
+        publisher = bound_publisher()
+        _require_isolation(publisher, isolation)
+        async with source_owner_transaction(database):
+            yield database._transaction_binding().session
+
+
+@asynccontextmanager
 async def source_checkpoint_guard(database):
     """Borrow only a trusted session-lock owner and its short original transactions."""
     _require(isinstance(database, Database), "checkpoint_guard_database_required")

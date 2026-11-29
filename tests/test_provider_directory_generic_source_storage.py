@@ -316,6 +316,40 @@ async def test_named_candidate_resumes_after_committing_a_batch(harness, monkeyp
     capture.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reused_from_checkpoint", [True, False])
+async def test_prepare_candidate_admits_prepared_phase_only_for_checkpoint_resume(
+    harness, monkeypatch, reused_from_checkpoint
+):
+    from process import provider_directory_generic_source_policy as policy
+    from tests.test_provider_directory_generic_source_policy import _named_factory
+
+    factory = _named_factory()
+    database, completion, _savepoints, _capture = _named_candidate_context(
+        harness, monkeypatch, factory, "example-source"
+    )
+    verify_roles = AsyncMock()
+    async with _bind_named_publisher(harness, factory, verify_roles):
+        await storage.prepare_generic_source_candidate(database, harness.directory, harness.candidate)
+        await storage.append_generic_source_batch(database, harness.directory, harness.candidate, _rows(1))
+        monkeypatch.setattr(completion, "_complete_payloads", AsyncMock())
+        prepared = await completion.complete_generic_source_candidate(database, harness.directory, harness.candidate)
+    assert prepared["phase"] == "prepared"
+    harness.candidate.reused_from_checkpoint = reused_from_checkpoint
+
+    async with _bind_named_publisher(harness, _named_factory(), verify_roles):
+        if not reused_from_checkpoint:
+            with pytest.raises(GenericCandidateError, match="binding_changed"):
+                await storage.prepare_generic_source_candidate(database, harness.directory, harness.candidate)
+            return
+        resumed = await storage.prepare_generic_source_candidate(database, harness.directory, harness.candidate)
+        assert resumed == prepared
+        with pytest.raises(GenericCandidateError, match="binding_changed"):
+            await storage.append_generic_source_batch(database, harness.directory, harness.candidate, _rows(1))
+        with pytest.raises(GenericCandidateError, match="binding_changed"):
+            await storage.reset_generic_source_family(database, harness.directory, harness.candidate)
+
+
 def _without_candidate_storage(harness, monkeypatch, found=()):
     """Start from an unprepared candidate; `found` marks the existence checks that find a row."""
     from process import provider_directory_generic_source_completion as completion

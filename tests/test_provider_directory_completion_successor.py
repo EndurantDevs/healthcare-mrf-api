@@ -496,3 +496,88 @@ async def test_postal_completion_successor_rejects_unproven_canceled_completion_
     with pytest.raises(GenericCandidateError, match="transition_completion_lineage_changed"):
         await _transition(case, counts_by_type)
     assert not case.writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_status", ["failed", "acquiring"])
+async def test_postal_completion_successor_allows_pre_takeover_completion_retry_on_prepared_header(
+    case, monkeypatch, header_status
+):
+    from process import provider_directory_generic_source_storage as storage
+
+    counts_by_type, parent_run_id, completion_one_id = _postal_completion_case(
+        case, monkeypatch, parent_status="canceled", completion_hops=2
+    )
+    prepared_tables_by_kind = dict(case.header["candidate_storage_json"]["tables"])
+    prefix = prepared_tables_by_kind["resource_input"]["name"].removesuffix("_ri")
+    for root in storage.RELATIONS:
+        prepared_tables_by_kind[root] = {
+            "schema": case.policy.schema,
+            "name": f"{prefix}_{storage._SUFFIXES[root]}",
+        }
+    case.header["candidate_storage_json"]["phase"] = "prepared"
+    case.header["candidate_storage_json"]["tables"] = prepared_tables_by_kind
+    case.allowed_tables.update(table["name"] for table in prepared_tables_by_kind.values())
+    case.header["status"] = header_status
+    case.header["import_run_id"] = completion_one_id
+    if header_status == "failed":
+        case.header["publication_metadata_json"]["error"] = "worker task was cancelled"
+    case.runs[0]["error_message"] = "provider_directory_generic_source_binding_changed"
+
+    before_checkpoints = deepcopy(case.checkpoints)
+    transition_receipt = await _transition(case, counts_by_type)
+    assert transition_receipt["rows"] == sum(counts_by_type.values())
+    assert case.header["import_run_id"] == completion_one_id
+    assert case.header["status"] == header_status
+    assert case.header["candidate_storage_json"]["phase"] == "prepared"
+    assert case.checkpoints == before_checkpoints
+    assert case.control_reads == [FAILED, completion_one_id, parent_run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    ["unrelated-header-owner", "failed-header-canceled-owner", "leaf-canceled-without-takeover", "non-zero-rows"],
+)
+async def test_postal_completion_successor_rejects_invalid_pre_takeover_completion_owner(case, monkeypatch, damage):
+    counts_by_type, _parent_run_id, completion_one_id = _postal_completion_case(
+        case, monkeypatch, parent_status="canceled", completion_hops=2
+    )
+    case.header["status"] = "failed"
+    case.header["import_run_id"] = completion_one_id
+    match damage:
+        case "unrelated-header-owner":
+            case.header["import_run_id"] = "run_" + "f" * 32
+        case "failed-header-canceled-owner":
+            case.runs[1].update(
+                status="canceled",
+                postal_error_code=None,
+                error_message=None,
+                metrics={
+                    "resource_rows": {},
+                    "cancel_signal": {
+                        "redis": True,
+                        "arq_cleanup": {"redis": True, "removed": True},
+                        "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+                    },
+                },
+            )
+        case "leaf-canceled-without-takeover":
+            case.runs[0].update(
+                status="canceled",
+                postal_error_code=None,
+                error_message=None,
+                metrics={
+                    "resource_rows": {},
+                    "cancel_signal": {
+                        "redis": True,
+                        "arq_cleanup": {"redis": True, "removed": True},
+                        "kubernetes": {"enabled": True, "deleted": 0, "items": [], "worker_stopped": True},
+                    },
+                },
+            )
+        case "non-zero-rows":
+            case.runs[0]["metrics"] = {"audit": {"resource_rows": {"Location": 1}, "resource_fetch_stats": {}}}
+    with pytest.raises(GenericCandidateError, match="transition_run_changed|transition_completion_lineage_changed"):
+        await _transition(case, counts_by_type)
+    assert not case.writes

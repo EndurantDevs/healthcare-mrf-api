@@ -341,3 +341,65 @@ async def test_conversion_disposal_keeps_the_other_payload_inventory(phase):
         ]
     else:
         assert statements == ['DROP TABLE "candidate"."legacy_rows"', 'DROP TABLE "candidate"."legacy_witness"']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reused", "contract", "expected_error"),
+    [
+        (True, storage.NAMED_COMPACT_CONTRACT, None),
+        (False, storage.NAMED_COMPACT_CONTRACT, "binding_changed"),
+        (True, storage.NAMED_ISOLATED_CONTRACT, "binding_changed"),
+    ],
+)
+async def test_migrate_source_candidate_handles_prepared_phase_only_for_matching_compact_resume(
+    monkeypatch, reused, contract, expected_error
+):
+    from process.provider_directory_source_storage_binding import SharedBodyFHIRSourceStorage
+
+    binding_by_field = {
+        "contract": contract,
+        "phase": "prepared",
+        "payload_format": compact.SHARED_BODY_FORMAT,
+    }
+    storage_binding = SharedBodyFHIRSourceStorage(
+        catalog_schema="catalog",
+        storage_schema="source_schema",
+    )
+    publisher = SimpleNamespace(
+        connection=object(),
+        policy=SimpleNamespace(schema="source_schema"),
+        storage_binding=storage_binding,
+    )
+    candidate = SimpleNamespace(reused_from_checkpoint=reused)
+
+    @asynccontextmanager
+    async def transaction(_database):
+        yield
+
+    async def locked(_connection, _policy, _identity, *, phases=("loading",), allow_conversion=False):
+        assert allow_conversion is True
+        if binding_by_field["phase"] not in phases:
+            raise storage.GenericCandidateError("provider_directory_generic_source_binding_changed")
+        return binding_by_field
+
+    monkeypatch.setattr(storage, "candidate_identity", lambda *_args: {"metadata": {"source_ids": ["source-a"]}})
+    monkeypatch.setattr(migration.policy_scope, "source_transaction", transaction)
+    monkeypatch.setattr(migration.policy_scope, "bound_publisher", lambda: publisher)
+    monkeypatch.setattr(storage, "_require_candidate_storage", lambda *_args: storage_binding)
+    monkeypatch.setattr(storage, "_locked", locked)
+    monkeypatch.setattr(migration.layout, "require_source_identity", lambda *_args, **_kwargs: None)
+    advance_mock = AsyncMock()
+    monkeypatch.setattr(migration, "_advance_conversion_step", advance_mock)
+
+    if expected_error is not None:
+        with pytest.raises(storage.GenericCandidateError, match=expected_error):
+            await migration.migrate_source_candidate(
+                object(), SimpleNamespace(), candidate, payload_format=compact.SHARED_BODY_FORMAT
+            )
+    else:
+        returned = await migration.migrate_source_candidate(
+            object(), SimpleNamespace(), candidate, payload_format=compact.SHARED_BODY_FORMAT
+        )
+        assert returned is binding_by_field
+    advance_mock.assert_not_awaited()
