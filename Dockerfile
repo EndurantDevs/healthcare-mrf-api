@@ -199,6 +199,7 @@ USER nobody:nogroup
 
 RUN /opt/venv/bin/python -B -c "import inspect; import ptg2_address_canon as native; from process.custom_import import scalar_digest; encoder = getattr(native, 'custom_import_scalar_frames_v1', None); assert inspect.isbuiltin(encoder); assert scalar_digest.native_encoder() is encoder"
 RUN /opt/venv/bin/python -B -c "import inspect; import ptg2_address_canon as native; from process import provider_directory_rows_native as rows_native; assert inspect.isbuiltin(native.prepare_provider_directory_row_lines_v1); assert rows_native.has_native_row_lines('PractitionerRole')"
+RUN /opt/venv/bin/python -B -c "import inspect; import ptg2_address_canon as native; from process import provider_directory_proof_native as proof_native; assert inspect.isbuiltin(native.verify_provider_directory_content_page_v1); assert inspect.isbuiltin(native.build_provider_directory_proof_records_v1); assert inspect.isbuiltin(native.build_provider_directory_proof_records_from_text_v1); assert proof_native.has_native_proof_verifier()"
 
 EXPOSE 8080
 CMD ["/usr/local/bin/start_api.sh"]

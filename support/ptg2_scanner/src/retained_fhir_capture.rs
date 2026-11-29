@@ -399,7 +399,7 @@ fn cancelled(flag: Option<&AtomicBool>, row: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-fn python_whitespace(character: char) -> bool {
+pub(crate) fn python_whitespace(character: char) -> bool {
     character.is_whitespace() || matches!(character, '\u{001c}'..='\u{001f}')
 }
 

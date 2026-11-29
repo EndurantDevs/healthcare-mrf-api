@@ -418,15 +418,64 @@ pub(crate) fn stored_merged_role_hash(id: &str, json: &str) -> Result<Option<Str
     let Value::Object(payload) = value::decode_json(json)? else {
         return Ok(None);
     };
+    Ok(stored_merged_role_components_for_fields(id, &payload)?.map(|(_, _, composed)| composed))
+}
+
+fn row_value_from_serde(value: &serde_json::Value) -> Result<Value, Unsupported> {
+    match value {
+        serde_json::Value::Null => Ok(Value::Null),
+        serde_json::Value::Bool(flag) => Ok(Value::Bool(*flag)),
+        serde_json::Value::Number(number) => {
+            let text = number.as_str();
+            if text.contains(['.', 'e', 'E']) {
+                return Err(unsupported("float_value"));
+            }
+            Ok(Value::Int(if text == "-0" {
+                "0".to_owned()
+            } else {
+                text.to_owned()
+            }))
+        }
+        serde_json::Value::String(text) => Ok(Value::Str(text.clone())),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(row_value_from_serde)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::List),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(key, item)| Ok((key.clone(), row_value_from_serde(item)?)))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Object),
+    }
+}
+
+fn stored_merged_role_components_for_fields(
+    id: &str,
+    payload: &Fields,
+) -> Result<Option<(String, Vec<String>, String)>, Unsupported> {
     if payload.iter().any(|(name, _)| name == "merged_role_repeat") {
         return Err(unsupported("merged_role_repeat"));
     }
-    if !matches!(get(&payload, "resource_id"), Value::Str(role_id) if role_id == id)
-        || merged_role_id(&payload)? != id
+    if !matches!(get(payload, "resource_id"), Value::Str(role_id) if role_id == id)
+        || merged_role_id(payload)? != id
     {
         return Ok(None);
     }
-    Ok(Some(merged_role_components(&payload)?.1))
+    let (entry_hashes, composed) = merged_role_components(payload)?;
+    Ok(Some((id.to_owned(), entry_hashes, composed)))
+}
+
+/// Compute `(base_hash, entry_hashes, composed_hash)` for a parsed full merged role map.
+pub(crate) fn stored_merged_role_components_from_json(
+    id: &str,
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<(String, Vec<String>, String)>, Unsupported> {
+    let fields: Fields = payload
+        .iter()
+        .map(|(key, item)| Ok((key.clone(), row_value_from_serde(item)?)))
+        .collect::<Result<Vec<_>, Unsupported>>()?;
+    stored_merged_role_components_for_fields(id, &fields)
 }
 
 /// Validate stored merged roles, leaving ambiguous rows to the reference validator.

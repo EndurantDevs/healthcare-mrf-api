@@ -335,7 +335,7 @@ fn unsupported_python_cases_request_atomic_reference_fallback() {
         ),
         (
             "Organization",
-            json!({"resource_id":"item-1", "name":"Café", "aliases":[], "name_variants":["Café"]}),
+            json!({"resource_id":"item-1", "name":"Café", "aliases":["Élan"], "name_variants":["Café", "Élan"]}),
             "unsupported_unicode_semantics",
         ),
     ];

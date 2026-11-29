@@ -40,6 +40,7 @@ mod npi_identifier;
 pub mod output;
 pub mod progress;
 pub mod provider_directory_projection;
+pub mod provider_directory_proof;
 pub mod provider_directory_rows;
 pub mod provider_graph_v4;
 pub mod rate_schedule_observe;
@@ -134,6 +135,7 @@ mod python_api {
     include!("python_registry.rs");
     include!("python_entity_address_rows.rs");
     include!("python_provider_directory_rows.rs");
+    include!("python_provider_directory_proof.rs");
     include!("python_address_batch.rs");
     include!("python_retained_fhir_capture.rs");
     include!("python_fhir_witness_page.rs");
@@ -773,6 +775,7 @@ mod python_api {
             verify_provider_directory_merged_role_page_v1,
             m
         )?)?;
+        register_provider_directory_proof(m)?;
         m.add_function(wrap_pyfunction!(encode_retained_fhir_capture_batch, m)?)?;
         m.add_function(wrap_pyfunction!(encode_retained_fhir_capture_rows, m)?)?;
         m.add_function(wrap_pyfunction!(
@@ -828,6 +831,7 @@ mod python_api {
 
         include!("python_hospital_price_tests.rs");
         include!("python_registry_tests.rs");
+        include!("python_provider_directory_proof_tests.rs");
 
         #[test]
         fn python_network_validation_sampler_registration_and_bounds() {

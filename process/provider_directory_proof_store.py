@@ -338,6 +338,32 @@ def _single_resource_count_map(
     return resource_count_by_type
 
 
+def _try_native_proof_shard(
+    dataset_rows: Iterable[Mapping[str, Any]],
+    cleaned_lineage: tuple[str, str, str, list[str]],
+    resource_hash_contract: str,
+) -> tuple[tuple[dict[str, Any], bytes] | None, Iterable[Mapping[str, Any]]]:
+    """Use the compiled Rust proof-record builder when available, returning materialized rows otherwise."""
+    from process.provider_directory_proof_native import (
+        build_proof_records_native,
+        compress_proof_shard_summary,
+        native_proof_records_builder,
+    )
+
+    if native_proof_records_builder() is None:
+        return None, dataset_rows
+    materialized_rows = list(dataset_rows)
+    summary = build_proof_records_native(
+        materialized_rows,
+        resource_hash_contract,
+        lambda dataset_row: _proof_record(dataset_row, resource_hash_contract),
+        ProviderDirectoryProofStoreError,
+    )
+    if summary is None:
+        return None, materialized_rows
+    return compress_proof_shard_summary(summary, cleaned_lineage, _json_hash), materialized_rows
+
+
 def build_dataset_proof_shard(
     dataset_rows: Iterable[Mapping[str, Any]],
     *,
@@ -351,39 +377,67 @@ def build_dataset_proof_shard(
 
     if resource_hash_contract not in RESOURCE_HASH_CONTRACTS:
         raise ProviderDirectoryProofStoreError("provider directory proof hash contract is invalid")
-
-    (
-        cleaned_dataset_id,
-        cleaned_endpoint_id,
-        cleaned_root_run_id,
-        cleaned_source_ids,
-    ) = _proof_shard_lineage(
-        dataset_id,
-        endpoint_id,
-        acquisition_root_run_id,
-        source_ids,
-    )
-    record_lines = _framed_records(
-        dataset_rows,
-        resource_hash_contract=resource_hash_contract,
-    )
+    cleaned_lineage = _proof_shard_lineage(dataset_id, endpoint_id, acquisition_root_run_id, source_ids)
+    native_shard, dataset_rows = _try_native_proof_shard(dataset_rows, cleaned_lineage, resource_hash_contract)
+    if native_shard is not None:
+        return native_shard
+    cleaned_dataset_id, cleaned_endpoint_id, cleaned_root_run_id, cleaned_source_ids = cleaned_lineage
+    record_lines = _framed_records(dataset_rows, resource_hash_contract=resource_hash_contract)
     if not record_lines:
         raise ProviderDirectoryProofStoreError("provider directory proof shard is empty")
     uncompressed = b"\n".join(record_lines) + b"\n"
     compressed = zlib.compress(uncompressed, level=1)
-    input_sha256 = hashlib.sha256(uncompressed).hexdigest()
-    artifact_sha256 = hashlib.sha256(compressed).hexdigest()
     descriptor_by_field = _proof_shard_descriptor(
         record_lines,
         cleaned_dataset_id=cleaned_dataset_id,
         cleaned_endpoint_id=cleaned_endpoint_id,
         cleaned_root_run_id=cleaned_root_run_id,
         cleaned_source_ids=cleaned_source_ids,
-        input_sha256=input_sha256,
-        artifact_sha256=artifact_sha256,
+        input_sha256=hashlib.sha256(uncompressed).hexdigest(),
+        artifact_sha256=hashlib.sha256(compressed).hexdigest(),
         artifact_byte_count=len(compressed),
     )
     return descriptor_by_field, compressed
+
+
+def build_dataset_proof_shard_from_texts(
+    dataset_rows: list[Mapping[str, Any]],
+    *,
+    dataset_id: str,
+    endpoint_id: str,
+    acquisition_root_run_id: str,
+    source_ids: Iterable[str],
+    resource_hash_contract: str,
+    fallback_prepare_row: Any,
+    text_options: Any = None,
+) -> tuple[dict[str, Any], bytes]:
+    """Build one shard directly from raw stored JSON-text rows with native acceleration."""
+    if resource_hash_contract not in RESOURCE_HASH_CONTRACTS:
+        raise ProviderDirectoryProofStoreError("provider directory proof hash contract is invalid")
+    cleaned_lineage = _proof_shard_lineage(dataset_id, endpoint_id, acquisition_root_run_id, source_ids)
+    from process.provider_directory_proof_native import (
+        build_proof_records_from_text_native,
+        compress_proof_shard_summary,
+    )
+
+    summary = build_proof_records_from_text_native(
+        dataset_rows,
+        resource_hash_contract,
+        lambda dataset_row: _proof_record(fallback_prepare_row(dataset_row), resource_hash_contract),
+        ProviderDirectoryProofStoreError,
+        options=text_options,
+    )
+    if summary is not None:
+        return compress_proof_shard_summary(summary, cleaned_lineage, _json_hash)
+    prepared_rows = [fallback_prepare_row(dataset_row) for dataset_row in dataset_rows]
+    return build_dataset_proof_shard(
+        prepared_rows,
+        dataset_id=dataset_id,
+        endpoint_id=endpoint_id,
+        acquisition_root_run_id=acquisition_root_run_id,
+        source_ids=source_ids,
+        resource_hash_contract=resource_hash_contract,
+    )
 
 
 def _proof_shard_descriptor(
