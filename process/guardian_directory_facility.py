@@ -69,6 +69,25 @@ def migrate_facilities(db):
     )
 
 
+def _matched_practices(bindings, returned_address):
+    exact_practices = {
+        str(strict_json(card)["practiceId"]) for card, address in bindings if address == returned_address
+    }
+    if exact_practices:
+        return exact_practices
+    returned_parts = strict_json(returned_address)
+    if len(returned_parts) != 6 or returned_parts[1] != "":
+        return set()
+    matched_bindings = [
+        (card, address)
+        for card, address in bindings
+        if len(parts := strict_json(address)) == 6 and parts[0] == returned_parts[0] and parts[2:] == returned_parts[2:]
+    ]
+    if len({address for _, address in matched_bindings}) != 1:
+        return set()
+    return {str(strict_json(card)["practiceId"]) for card, _ in matched_bindings}
+
+
 def verify_facility(fields, detail, bindings):
     """Require the returned identity and full office address to match the observed lookup."""
     master = detail.get("denMastId")
@@ -81,7 +100,7 @@ def verify_facility(fields, detail, bindings):
     if fields.get("practiceId") and detail.get("ddsPracticeName") != fields["practiceId"]:
         raise ValueError("guardian_detail_identity_changed")
     returned_address = _address(detail)
-    practices = {str(strict_json(card)["practiceId"]) for card, address in bindings if address == returned_address}
+    practices = _matched_practices(bindings, returned_address)
     practice = detail.get("practiceId")
     if not practices or (
         practice is not None and (type(practice) not in (int, str) or str(practice) not in {"", "0", *practices})

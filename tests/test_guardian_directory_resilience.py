@@ -468,3 +468,49 @@ def test_office_organization_and_middle_initial_merge_cleanly():
     long_person = next(item for item in long_name if item["resourceType"] == "Practitioner")
     merged_person = merge_guardian_resources(short_person, long_person)
     assert merged_person["name"][0]["given"] == ["PAT", "ALEX"]
+
+
+async def test_finder_admission_coalesces_subsecond_rate_writes_and_flushes(tmp_path, monkeypatch):
+    """High-rate admissions avoid per-request rate-file fsyncs while preserving cross-run pacing."""
+    from process import delta_dental_directory_worker as dd_worker
+
+    writes = []
+    real_write = dd_worker._write_destination_state
+
+    def record_write(root, name, value):
+        writes.append((name, list(value)))
+        real_write(root, name, value)
+
+    monkeypatch.setattr(dd_worker, "_write_destination_state", record_write)
+    clock_values = [1000.0]
+    monkeypatch.setattr(dd_worker, "time", lambda: clock_values[0])
+
+    plan = SimpleNamespace(root=tmp_path, requests_per_second=1000.0)
+    admission = dd_worker.FinderAdmission(plan, AsyncMock())
+    reserved_steps = []
+    for step in range(5):
+        clock_values[0] = 1000.0 + step * 0.01
+        await admission.admit(lambda step=step: reserved_steps.append(step))
+
+    assert reserved_steps == [0, 1, 2, 3, 4]
+    assert len(writes) == 1 and writes[0] == (dd_worker._RATE_NAME, [1000.0, 0.001])
+
+    admission.interval = 0.05
+    clock_values[0] = 1000.05
+    await admission.admit(lambda: reserved_steps.append(5))
+    assert len(writes) == 2 and writes[1] == (dd_worker._RATE_NAME, [1000.05, 0.05])
+
+    clock_values[0] = 1000.20
+    await admission.admit(lambda: reserved_steps.append(6))
+    assert len(writes) == 2
+
+    admission.flush_rate()
+    assert len(writes) == 3 and writes[2] == (dd_worker._RATE_NAME, [1000.20, 0.05])
+    admission.flush_rate()
+    assert len(writes) == 3
+
+    clock_values[0] = 999.50
+    await admission.admit(lambda: reserved_steps.append(7))
+    assert len(writes) == 3
+    admission.flush_rate()
+    assert len(writes) == 4 and writes[3] == (dd_worker._RATE_NAME, [999.50, 0.05])

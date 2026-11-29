@@ -8,7 +8,7 @@ import re
 import sqlite3
 import zlib
 from collections import deque
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass
 from itertools import product
 from math import isfinite
@@ -580,6 +580,9 @@ async def _collect(capture, binding, cancel_check, progress, pause):
             if isinstance(failure, SourceProxyUnavailable):
                 await pause(failure.retry_not_before, binding.cooldown_snapshot())
             raise
+        finally:
+            with suppress(OSError):
+                transport.admission.flush_rate()
 
 
 @asynccontextmanager
