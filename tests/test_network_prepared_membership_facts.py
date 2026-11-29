@@ -10,7 +10,7 @@ from process import network_typed_membership_accounting as accounting
 from process import network_typed_slice_native as native
 from process.network_address_projection import PinnedAddressSource
 from process.network_compact_layout import CompactAddressRelation
-from process.network_compact_offices import CompactOfficeSources
+from process.network_compact_offices import CompactOfficeSources, compact_bound_office_sql
 
 
 def _complete_counts():
@@ -88,6 +88,24 @@ async def test_orphan_binding_validation_requires_primary_domain_index(monkeypat
         await accounting._orphan_bindings(connection, '"bindings"', '"addresses"')
     index.assert_awaited_once_with(connection, '"bindings"', primary=True)
     page.assert_not_awaited()
+
+
+def test_keyset_office_probe_rewrites_arms():
+    offices = CompactOfficeSources(
+        PinnedAddressSource("retained_offices", "addresses", "a" * 64),
+        custom=CompactAddressRelation("candidate", "entity_address_unified"),
+    )
+    bound_sql = compact_bound_office_sql(offices)
+    keyset_sql = accounting._keyset_office_probe_sql(bound_sql)
+    assert keyset_sql.count("a.location_key=ANY(ka.keys)") == 2
+    assert accounting._BOUND_OFFICE_PREDICATE not in keyset_sql
+    plain_sql = accounting._keyset_office_probe_sql('"retained_offices"."addresses"')
+    assert plain_sql == (
+        'LATERAL (SELECT a.location_key,a.entity_type,a.entity_id FROM "retained_offices"."addresses" a '
+        "WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
+    )
+    with pytest.raises(ValueError, match="registry_typed_binding_keyset_office_sql_invalid"):
+        accounting._keyset_office_probe_sql("LATERAL (SELECT 1)")
 
 
 @pytest.mark.asyncio
