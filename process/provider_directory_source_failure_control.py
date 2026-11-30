@@ -30,9 +30,34 @@ def retry_locator(checkpoint):
 
 
 def is_failed_locator_capture_retry(existing_by_field, checkpoint):
-    """Select only a stopped locator candidate belonging to the immediate parent."""
-    return retry_locator(checkpoint) is not None and empty_capture_retry_matches(
-        existing_by_field, checkpoint, checkpoint.retry_of_run_id, "failed"
+    """Select only a stopped unpublished locator candidate belonging to the immediate parent."""
+    return bool(
+        retry_locator(checkpoint) is not None
+        and checkpoint.owner_run_id not in (checkpoint.retry_of_run_id, checkpoint.acquisition_root_run_id)
+        and existing_by_field.get("acquisition_root_run_id") == checkpoint.acquisition_root_run_id
+        and existing_by_field.get("import_run_id") == checkpoint.retry_of_run_id
+        and existing_by_field.get("status") == "failed"
+        and existing_by_field.get("is_current") is False
+        and type(existing_by_field.get("resource_count")) is int
+        and existing_by_field.get("resource_count") >= 0
+        and all(
+            existing_by_field.get(field) is None
+            for field in (
+                "published_at",
+                "validated_at",
+                "dataset_hash",
+                "completion_proof_json",
+                "completion_proof_sha256",
+            )
+        )
+    )
+
+
+def _requires_failed_locator_reclaim(existing_by_field):
+    binding = storage._json(existing_by_field.get("candidate_storage_json"))
+    return bool(
+        (existing_by_field.get("resource_count") or 0) > 0
+        or (type(binding) is dict and (binding.get("phase") == "prepared" or (binding.get("ordinal") or 0) > 0))
     )
 
 
@@ -40,7 +65,8 @@ def allows_initial_nomi_capture(existing_by_field, checkpoint):
     """Recognize the original worker's artifact failure before origin access."""
     metadata = existing_by_field.get("publication_metadata_json")
     return (
-        is_failed_locator_capture_retry(existing_by_field, checkpoint)
+        retry_locator(checkpoint) is not None
+        and empty_capture_retry_matches(existing_by_field, checkpoint, checkpoint.retry_of_run_id, "failed")
         and checkpoint.retry_of_run_id == checkpoint.acquisition_root_run_id
         and isinstance(metadata, dict)
         and is_artifact_tmp_permission_failure(metadata.get("error"), checkpoint.source_ids[0])
@@ -98,8 +124,14 @@ async def orphan_candidate_status(directory, existing_by_field, candidate):
             or allows_initial_nomi_capture(existing_by_field, checkpoint) != checkpoint.allow_initial_nomi_capture
             or candidate.selected_resources != adapter.RESOURCE_TYPES
             or candidate.expected_resources != adapter.RESOURCE_TYPES
-            or not await storage.has_empty_named_root_storage(directory, candidate, existing_by_field)
         ):
+            raise RuntimeError("provider_directory_endpoint_dataset_candidate_stale")
+        storage_proof = (
+            storage.has_reclaimable_failed_locator_storage
+            if _requires_failed_locator_reclaim(existing_by_field)
+            else storage.has_empty_named_root_storage
+        )
+        if not await storage_proof(directory, candidate, existing_by_field):
             raise RuntimeError("provider_directory_endpoint_dataset_candidate_stale")
         return directory.ENDPOINT_DATASET_FAILED, True
     if is_retained_vsp_capture_retry(candidate):
@@ -131,6 +163,12 @@ async def has_verified_empty_orphan(directory, existing_by_field, candidate):
         return False
     status, has_empty_isolated_storage = await orphan_candidate_status(directory, existing_by_field, candidate)
     directory._assert_empty_orphan_candidate_identity(existing_by_field, candidate, expected_status=status)
+    if (
+        has_empty_isolated_storage
+        and retry_locator(candidate.checkpoint_context) is not None
+        and _requires_failed_locator_reclaim(existing_by_field)
+    ):
+        await storage.reclaim_failed_locator_storage(directory, candidate)
     return has_empty_isolated_storage
 
 

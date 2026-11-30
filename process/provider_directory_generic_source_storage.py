@@ -2172,6 +2172,101 @@ async def has_empty_named_root_storage(directory, candidate, header):
     return True
 
 
+def _is_unpublished_failed_locator_header(header_by_field, candidate):
+    checkpoint = candidate.checkpoint_context
+    return bool(
+        header_by_field is not None
+        and checkpoint is not None
+        and header_by_field["endpoint_id"] == candidate.endpoint_id
+        and header_by_field["acquisition_root_run_id"] == candidate.acquisition_root_run_id
+        and header_by_field["import_run_id"] == checkpoint.retry_of_run_id
+        and header_by_field["status"] == "failed"
+        and header_by_field["is_current"] is False
+        and all(
+            header_by_field[field] is None
+            for field in (
+                "published_at",
+                "validated_at",
+                "dataset_hash",
+                "completion_proof_json",
+                "completion_proof_sha256",
+            )
+        )
+    )
+
+
+async def has_reclaimable_failed_locator_storage(directory, candidate, header):
+    """Prove a failed unpublished locator candidate holds only isolated private storage."""
+    binding = _json(header["candidate_storage_json"])
+    if type(binding) is not dict or binding.get("contract") != NAMED_ISOLATED_CONTRACT:
+        return False
+    identity = candidate_identity(directory, candidate)
+    if named_source_resources(identity["metadata"]["source_ids"]) is not None:
+        return False
+    async with source_owner_transaction(directory.db) as publisher:
+        connection, policy = publisher.connection, publisher.policy
+        _require_candidate_storage(publisher, directory, identity)
+        _validate_binding(binding, identity, phases=("loading", "prepared"))
+        await _verify_tables(connection, policy, binding)
+        has_checkpoints = await connection.fetchval(
+            f"SELECT EXISTS(SELECT FROM {storage_relation(policy.schema, 'provider_directory_pagination_checkpoint')} "
+            "WHERE acquisition_root_run_id=$1 OR dataset_id=$2)",
+            candidate.acquisition_root_run_id,
+            candidate.dataset_id,
+        )
+        has_shared_rows = await connection.fetchval(
+            f"SELECT EXISTS(SELECT FROM {storage_relation(policy.schema, RESOURCE)} WHERE dataset_id=$1)",
+            candidate.dataset_id,
+        )
+        _require(has_checkpoints is False and has_shared_rows is False, "transition_candidate_changed")
+    return True
+
+
+async def reclaim_failed_locator_storage(directory, candidate):
+    """Drop failed unpublished locator private heaps and allocate fresh loading heaps."""
+    identity = candidate_identity(directory, candidate)
+    _require(named_source_resources(identity["metadata"]["source_ids"]) is None, "locator_reclaim_scope_invalid")
+    async with source_owner_transaction(directory.db) as publisher:
+        connection, policy = publisher.connection, publisher.policy
+        isolated = _require_candidate_storage(publisher, directory, identity)
+        _require(isinstance(isolated, NamedFHIRSourceStorage), "locator_reclaim_named_storage_required")
+        header_relation = storage_relation(policy.schema, HEADER)
+        header_by_field = await connection.fetchrow(
+            f"SELECT endpoint_id,acquisition_root_run_id,import_run_id,status,is_current,"
+            f"published_at,validated_at,dataset_hash,completion_proof_json,completion_proof_sha256,"
+            f"candidate_storage_json FROM {header_relation} WHERE dataset_id=$1 FOR UPDATE",
+            candidate.dataset_id,
+        )
+        _require(_is_unpublished_failed_locator_header(header_by_field, candidate), "locator_reclaim_state_changed")
+        previous = _binding_json(header_by_field["candidate_storage_json"], policy.schema)
+        _require(
+            type(previous) is dict and previous.get("contract") == NAMED_ISOLATED_CONTRACT,
+            "locator_reclaim_contract_invalid",
+        )
+        _validate_binding(previous, identity, phases=("loading", "prepared"))
+        await _verify_tables(connection, policy, previous)
+        reclaim_tables = list(previous["tables"].values())
+        auxiliary = previous.get("auxiliary")
+        if auxiliary is not None:
+            reclaim_tables.extend(auxiliary["tables"].values())
+        for table in reclaim_tables:
+            await connection.execute(f"DROP TABLE {storage_relation(policy.schema, table['name'])}")
+        await connection.execute(
+            f"DELETE FROM {storage_relation(policy.schema, 'provider_directory_dataset_proof_shard')} "
+            "WHERE dataset_id=$1",
+            candidate.dataset_id,
+        )
+        fresh_tables = await _create_source_input_heaps(connection, policy, identity, by_name=True)
+        fresh_binding = _new_source_binding(identity, fresh_tables, isolated, publisher, None)
+        await _store(connection, policy, identity, previous, fresh_binding)
+        updated = await connection.execute(
+            f"UPDATE {header_relation} SET resource_count=0 WHERE dataset_id=$1 AND status='failed' AND NOT is_current",
+            candidate.dataset_id,
+        )
+        _require(updated == "UPDATE 1", "locator_reclaim_header_changed")
+        return fresh_binding
+
+
 async def _verify_transition_witness(connection, policy, candidate_by_field, dataset_id, require_empty):
     witness_relation = storage_relation(policy.schema, candidate_by_field["tables"]["witness_input"]["name"])
     check = f"SELECT NOT EXISTS(SELECT FROM {witness_relation} WHERE dataset_id<>$1)"

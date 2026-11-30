@@ -7,6 +7,7 @@ from process.guardian_directory_facility import uses_facility_name
 from process.guardian_directory_normalization import (
     GuardianDetailDataError,
     GuardianPractitionerConflict,
+    _id,
     _labels,
     _text,
 )
@@ -15,6 +16,8 @@ from process.vsp_directory_geometry import GeoTile
 from process.vsp_directory_http import strict_json
 
 _CARD_LIMIT = 150
+_LEGACY_FACILITY_OFFICE_PREFIX = "guardian-facility-office-"
+_FACILITY_OFFICE_PREFIX = "guardian-fac-office-"
 
 
 def _site_identity(card):
@@ -264,6 +267,86 @@ def _supersede_projected_elite_details(capture):
             )
 
 
+def _single_reference_id(entries, prefix):
+    if not (isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)):
+        raise ValueError("guardian_resource_payload_conflict")
+    reference = entries[0].get("reference")
+    if not isinstance(reference, str) or not reference.startswith(prefix):
+        raise ValueError("guardian_resource_payload_conflict")
+    return reference.removeprefix(prefix)
+
+
+def _rewritten_facility_affiliation(old_id, raw_payload):
+    """Rewrite one retained facility affiliation to the 60-character facility-office organization ID."""
+    resource = strict_json(raw_payload)
+    part_org = resource.get("participatingOrganization")
+    reference = part_org.get("reference") if isinstance(part_org, dict) else None
+    if not isinstance(reference, str) or not reference.startswith("Organization/" + _LEGACY_FACILITY_OFFICE_PREFIX):
+        return None
+    old_org_id = reference.removeprefix("Organization/")
+    new_org_id = _FACILITY_OFFICE_PREFIX + old_org_id.removeprefix(_LEGACY_FACILITY_OFFICE_PREFIX)
+    site_id = _single_reference_id(resource.get("location"), "Location/")
+    networks = resource.get("network")
+    network_id = None if networks is None else _single_reference_id(networks, "Organization/")
+    if old_id != _id("aff", old_org_id, site_id, network_id):
+        raise ValueError("guardian_resource_payload_conflict")
+    new_aff_id = _id("aff", new_org_id, site_id, network_id)
+    updated_map = {
+        **resource,
+        "id": new_aff_id,
+        "participatingOrganization": {"reference": "Organization/" + new_org_id},
+    }
+    return old_id, updated_map
+
+
+def _rewritten_facility_organization(old_id, raw_payload):
+    resource = strict_json(raw_payload)
+    if resource.get("id") != old_id:
+        raise ValueError("guardian_resource_payload_conflict")
+    new_id = _FACILITY_OFFICE_PREFIX + old_id.removeprefix(_LEGACY_FACILITY_OFFICE_PREFIX)
+    if len(new_id) > 64:
+        raise ValueError("guardian_resource_id_too_long")
+    return old_id, {**resource, "id": new_id}
+
+
+def _migrate_facility_office_ids(capture):
+    """Shorten retained 65-character facility-office IDs to valid FHIR logical IDs atomically."""
+    if capture.db.execute("PRAGMA user_version").fetchone()[0] >= 5:
+        return
+    org_entries = capture.db.execute(
+        "SELECT id,payload FROM resource WHERE family='Organization' AND id LIKE ?",
+        (_LEGACY_FACILITY_OFFICE_PREFIX + "%",),
+    ).fetchall()
+    aff_entries = capture.db.execute(
+        "SELECT id,payload FROM resource WHERE family='OrganizationAffiliation' AND payload LIKE ?",
+        ("%Organization/" + _LEGACY_FACILITY_OFFICE_PREFIX + "%",),
+    ).fetchall()
+    if not org_entries and not aff_entries:
+        with capture.db:
+            capture.db.execute("PRAGMA user_version=5")
+        return
+    rewritten_orgs = [_rewritten_facility_organization(old_id, raw) for old_id, raw in org_entries]
+    rewritten_affs = [
+        rewritten_entry
+        for old_id, raw in aff_entries
+        if (rewritten_entry := _rewritten_facility_affiliation(old_id, raw)) is not None
+    ]
+    capture.db.execute("SAVEPOINT guardian_v5_facility_office_ids")
+    try:
+        for family, entries in (("Organization", rewritten_orgs), ("OrganizationAffiliation", rewritten_affs)):
+            for old_id, _updated in entries:
+                capture.db.execute("DELETE FROM resource WHERE family=? AND id=?", (family, old_id))
+            for _old_id, updated in entries:
+                capture._merge_resource(updated)
+        capture.db.execute("PRAGMA user_version=5")
+    except BaseException:
+        capture.db.execute("ROLLBACK TO SAVEPOINT guardian_v5_facility_office_ids")
+        capture.db.execute("RELEASE SAVEPOINT guardian_v5_facility_office_ids")
+        raise
+    capture.db.execute("RELEASE SAVEPOINT guardian_v5_facility_office_ids")
+    capture.db.commit()
+
+
 def reconcile_retained_edition(capture, active_selectors=()):
     """Upgrade an existing capture cleanly without repeating completed origin requests."""
     capture.release_interrupted_sends()
@@ -271,4 +354,5 @@ def reconcile_retained_edition(capture, active_selectors=()):
     _prune_inactive_selector_gaps(capture, active_selectors)
     _reconcile_cardinality_gaps(capture)
     _reproject_retained_details(capture)
+    _migrate_facility_office_ids(capture)
     _supersede_projected_elite_details(capture)
