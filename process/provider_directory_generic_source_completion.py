@@ -387,7 +387,7 @@ async def _reduce_payloads_python(connection, policy, previous, candidate, direc
 
 
 _PROOF_SHARD_FETCH_ROWS = 5_000
-_PROOF_SHARD_REBUILD_ROWS = 25_000
+_PROOF_SHARD_REBUILD_ROWS = 5_000
 
 
 async def _build_rebuilt_proof_shard(candidate, chunk_rows, *, directory, prepare_row, raw_text_rows):
@@ -501,6 +501,8 @@ class _ShardRebuildConfig:
     resource_scope: list[str]
     proof_scope_set: set[str] | None
     prepare_row: Any
+    compact_reader: Any = None
+    max_in_flight: int | None = None
 
 
 @dataclass
@@ -533,55 +535,6 @@ class _PendingShardBuild:
         await asyncio.gather(in_flight, return_exceptions=True)
 
 
-async def _fetch_proof_shard_range_rows(
-    connection, output_relation, columns, dataset_id, resource_type, lower_id, upper_id
-):
-    """Fetch one exact shard range in bounded keyset pages using COLLATE C index scans."""
-    cursor_id = lower_id
-    chunk_rows = []
-    first_sql = _proof_shard_page_sql(
-        output_relation, columns, has_lower=lower_id is not None, has_upper=upper_id is not None
-    )
-    next_sql = _proof_shard_page_sql(output_relation, columns, has_lower=True, has_upper=upper_id is not None)
-    is_first_page = True
-    while True:
-        query_args = [dataset_id, resource_type]
-        if cursor_id is not None:
-            query_args.append(cursor_id)
-        if upper_id is not None:
-            query_args.append(upper_id)
-        query_args.append(_PROOF_SHARD_FETCH_ROWS)
-        page_records = await connection.fetch(first_sql if is_first_page else next_sql, *query_args)
-        is_first_page = False
-        if not page_records:
-            break
-        chunk_rows.extend(dict(resource_record) for resource_record in page_records)
-        cursor_id = page_records[-1]["resource_id"]
-        if len(page_records) < _PROOF_SHARD_FETCH_ROWS:
-            break
-    return chunk_rows
-
-
-async def _discover_proof_shard_ranges(connection, index_relation, dataset_id, resource_scope):
-    """Compute exact row_number() shard boundaries so parallel output is byte-identical."""
-    boundary_sql = (
-        "WITH numbered AS ("
-        'SELECT resource_id,row_number() OVER (ORDER BY resource_id COLLATE "C") AS rn '
-        f'FROM {index_relation} WHERE dataset_id=$1 AND resource_type COLLATE "C"=$2::text COLLATE "C") '
-        "SELECT resource_id FROM numbered WHERE rn % $3 = 0 ORDER BY rn"
-    )
-    ranges = []
-    for resource_type in resource_scope:
-        boundary_rows = await connection.fetch(boundary_sql, dataset_id, resource_type, _PROOF_SHARD_REBUILD_ROWS)
-        lower_id = None
-        for row in boundary_rows:
-            upper_id = row["resource_id"]
-            ranges.append((resource_type, lower_id, upper_id))
-            lower_id = upper_id
-        ranges.append((resource_type, lower_id, None))
-    return ranges
-
-
 async def _enqueue_pipelined_shard(connection, pending: _PendingShardBuild, shard_rows, config: _ShardRebuildConfig):
     await pending.flush(connection, config)
     pending.task = asyncio.create_task(
@@ -601,20 +554,34 @@ async def _rebuild_family_shards_pipelined(
     after_resource_id = None
     chunk_rows = []
     while True:
-        page_sql = first_sql if after_resource_id is None else next_sql
-        page_records = await connection.fetch(
-            page_sql, config.candidate.dataset_id, resource_type, after_resource_id, _PROOF_SHARD_FETCH_ROWS
-        )
-        if not page_records:
-            break
-        chunk_rows.extend(dict(resource_record) for resource_record in page_records)
-        after_resource_id = page_records[-1]["resource_id"]
+        if config.compact_reader is not None:
+            page_rows, after_resource_id, raw_count = await config.compact_reader.fetch_range_page(
+                connection,
+                resource_type,
+                after_resource_id,
+                None,
+                _PROOF_SHARD_FETCH_ROWS,
+                payload_key="payload_json",
+            )
+            if raw_count == 0:
+                break
+            chunk_rows.extend(page_rows)
+        else:
+            page_sql = first_sql if after_resource_id is None else next_sql
+            page_records = await connection.fetch(
+                page_sql, config.candidate.dataset_id, resource_type, after_resource_id, _PROOF_SHARD_FETCH_ROWS
+            )
+            raw_count = len(page_records)
+            if raw_count == 0:
+                break
+            chunk_rows.extend(dict(resource_record) for resource_record in page_records)
+            after_resource_id = page_records[-1]["resource_id"]
         while len(chunk_rows) >= _PROOF_SHARD_REBUILD_ROWS:
             shard_rows = chunk_rows[:_PROOF_SHARD_REBUILD_ROWS]
             chunk_rows = chunk_rows[_PROOF_SHARD_REBUILD_ROWS:]
             await _enqueue_pipelined_shard(connection, pending, shard_rows, config)
         await asyncio.sleep(0)
-        if len(page_records) < _PROOF_SHARD_FETCH_ROWS:
+        if raw_count < _PROOF_SHARD_FETCH_ROWS:
             break
     if chunk_rows:
         await _enqueue_pipelined_shard(connection, pending, chunk_rows, config)
@@ -639,18 +606,16 @@ async def _rebuild_latest_proof_shards_pipelined(connection, config: _ShardRebui
 
 async def _rebuild_latest_proof_shards_parallel(connection, database, ranges, config: _ShardRebuildConfig):
     """Build exact-boundary shards concurrently across sibling read connections."""
+    from process.provider_directory_compact_reader import fetch_proof_shard_range_rows
     from process.provider_directory_stage2_parallel import ordered_parallel_source_map
 
     async def _build_range_shard(driver, _proxy, shard_range):
-        resource_type, lower_id, upper_id = shard_range
-        chunk_rows = await _fetch_proof_shard_range_rows(
+        chunk_rows = await fetch_proof_shard_range_rows(
             driver,
-            config.output_relation,
-            config.columns,
-            config.candidate.dataset_id,
-            resource_type,
-            lower_id,
-            upper_id,
+            config,
+            shard_range,
+            fetch_rows=_PROOF_SHARD_FETCH_ROWS,
+            page_sql_builder=_proof_shard_page_sql,
         )
         if not chunk_rows:
             return None
@@ -669,6 +634,7 @@ async def _rebuild_latest_proof_shards_parallel(connection, database, ranges, co
         ranges,
         _build_range_shard,
         include_primary=False,
+        max_in_flight=config.max_in_flight,
     ) as built_shards:
         async for _slot_index, built_shard in built_shards:
             if built_shard is None:
@@ -697,6 +663,7 @@ async def _rebuild_latest_proof_shards(
 ):
     """Replace multi-day raw shards with conflict-free shards over the final rows."""
     from process import provider_directory_proof_store as proof_store
+    from process.provider_directory_compact_reader import active_shard_rebuild_reader, discover_family_ranges
     from process.provider_directory_stage2_parallel import available_sibling_readers
 
     storage._require(bool(candidate.acquisition_root_run_id), "proof_rebuild_root_required")
@@ -706,6 +673,15 @@ async def _rebuild_latest_proof_shards(
     resource_scope = sorted(set(candidate.proof_resource_scope or candidate.selected_resources))
     proof_scope_set = set(candidate.proof_resource_scope) if candidate.proof_resource_scope is not None else None
     columns = ",".join(storage_identifier(name) for name in RESOURCE_COLUMNS)
+    sibling_readers = (
+        available_sibling_readers(database, include_primary=False) if allow_parallel and database is not None else 0
+    )
+    active_reader = active_shard_rebuild_reader()
+    compact_reader = (
+        active_reader
+        if active_reader is not None and active_reader.is_matching_target(candidate.dataset_id, None)
+        else None
+    )
     config = _ShardRebuildConfig(
         proof_table,
         output_relation,
@@ -715,13 +691,16 @@ async def _rebuild_latest_proof_shards(
         resource_scope,
         proof_scope_set,
         prepare_row,
-    )
-    sibling_readers = (
-        available_sibling_readers(database, include_primary=False) if allow_parallel and database is not None else 0
+        compact_reader=compact_reader,
+        max_in_flight=sibling_readers or None,
     )
     if sibling_readers >= 1:
-        ranges = await _discover_proof_shard_ranges(
-            connection, index_relation or output_relation, candidate.dataset_id, resource_scope
+        ranges = await discover_family_ranges(
+            connection,
+            index_relation or output_relation,
+            candidate.dataset_id,
+            resource_scope,
+            _PROOF_SHARD_REBUILD_ROWS,
         )
         if len(ranges) > 1:
             await _rebuild_latest_proof_shards_parallel(connection, database, ranges, config)
@@ -737,8 +716,15 @@ async def rebuild_latest_proof_shards_for_binding(
     *,
     database=None,
     allow_parallel=False,
+    compact_reader=...,
 ):
     """Rebuild postal proof shards over a prepared candidate relation."""
+    from process.provider_directory_compact_reader import (
+        UNSET_COMPACT_READER,
+        compact_shard_rebuild_scope,
+        load_compact_resource_reader,
+    )
+
     if not _uses_latest_observation_merge(directory, candidate):
         return
     policy = publisher.policy
@@ -747,16 +733,22 @@ async def rebuild_latest_proof_shards_for_binding(
     index_relation = (
         storage_relation(policy.schema, alias_table["name"]) if alias_table is not None else output_relation
     )
-    await _rebuild_latest_proof_shards(
-        publisher.connection,
-        policy,
-        output_relation,
-        candidate,
-        directory,
-        database=database,
-        index_relation=index_relation,
-        allow_parallel=allow_parallel,
+    resolved_reader = (
+        await load_compact_resource_reader(publisher.connection, policy.schema, binding_by_field, candidate.dataset_id)
+        if compact_reader in (..., UNSET_COMPACT_READER)
+        else compact_reader
     )
+    with compact_shard_rebuild_scope(resolved_reader):
+        await _rebuild_latest_proof_shards(
+            publisher.connection,
+            policy,
+            output_relation,
+            candidate,
+            directory,
+            database=database,
+            index_relation=index_relation,
+            allow_parallel=allow_parallel,
+        )
 
 
 async def _complete_payloads(
@@ -1274,6 +1266,8 @@ async def _frozen_handoff_header(connection, policy, document):
 
 
 async def _frozen_content_proof(connection, directory, policy, document, header):
+    """Verify frozen proof shards against direct dataset content before publication."""
+    from process.provider_directory_compact_reader import run_frozen_direct_content_proof
     from process.provider_directory_proof_store import (
         PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
         PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
@@ -1310,14 +1304,8 @@ async def _frozen_content_proof(connection, directory, policy, document, header)
         ),
     )
     storage._require(stored.metadata == metadata.get(PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY), "proof_changed")
-    coordinates = (policy.schema, document["tables"][storage.RESOURCE]["name"])
-    direct = await directory._endpoint_dataset_content_proof(
-        reader,
-        identity["dataset_id"],
-        scope or resources,
-        verify_payload_hashes=True,
-        resource_hash_contract=contract,
-        resource_relation=coordinates,
+    direct, coordinates = await run_frozen_direct_content_proof(
+        reader, directory, policy, document, scope_resources=scope or resources, contract=contract
     )
     for field in ("dataset_hash", "resource_count", "resource_hashes", "resource_counts"):
         storage._require(getattr(direct, field) == getattr(stored, field), "content_proof_changed")

@@ -318,3 +318,153 @@ async def test_lineage_tamper_preserves_selected_observation_error(intake_case, 
     )
     with pytest.raises(ValueError, match="compact_selected_observation_changed"):
         await _complete(case)
+
+
+async def _setup_compact_reader_case(intake_case, monkeypatch, payload_format: str):
+    """Prepare a multi-family compact candidate with URL provenance for reader parity proofs."""
+    suffix = "v2" if payload_format == compact_v2.COMPACT_V2_FORMAT else "v1"
+    case = await _candidate(intake_case, f"stage2_compact_reader_{suffix}")
+    case.directory.anthem = directory.anthem
+    case.directory._stable_source_id = directory._stable_source_id
+    case.directory._last_updated_partition_fingerprint_resource_type = (
+        directory._last_updated_partition_fingerprint_resource_type
+    )
+    case.directory._validated_semantic_projection_as_of = directory._validated_semantic_projection_as_of
+    storage_cls = (
+        CompactV2FHIRSourceStorage if payload_format == compact_v2.COMPACT_V2_FORMAT else SharedBodyFHIRSourceStorage
+    )
+    monkeypatch.setattr(case.factory, "storage_binding", storage_cls(**asdict(case.factory.storage_binding)))
+    await _prepare(case)
+    for batch_num in range(6):
+        batch_by_family = _multi_family_batch(batch_num)
+        role_url = f"https://example.test/fhir/PractitionerRole/{batch_by_family['PractitionerRole']['resource_id']}"
+        batch_by_family["PractitionerRole"]["resource_url"] = role_url
+        batch_by_family["PractitionerRole"]["fhir_self_url"] = role_url
+        await _append(case, batch_by_family)
+    await _migrate(case, payload_format=payload_format)
+    return case, await _complete(case)
+
+
+async def _assert_compact_reader_plans_skip_rt(connection, dataset_id: str, rt_name: str, reader):
+    range_plan = "\n".join(
+        plan_row[0]
+        for plan_row in await connection.fetch(
+            "EXPLAIN " + reader.range_page_sql(has_lower=False, has_upper=False),
+            dataset_id,
+            "PractitionerRole",
+            10,
+        )
+    )
+    dataset_plan = "\n".join(
+        plan_row[0]
+        for plan_row in await connection.fetch("EXPLAIN " + reader.dataset_page_sql(has_cursor=False), dataset_id, 10)
+    )
+    assert rt_name not in range_plan and rt_name not in dataset_plan
+
+
+async def _assert_compact_reader_content_proof_parity(case, prepared, candidate, reader):
+    resource_coords = ("source_schema", prepared["tables"][storage.RESOURCE]["name"])
+    alias_coords = ("source_schema", prepared["tables"]["resource_output_aliases"]["name"])
+    view_proof = await _run_direct_content_proof(case, candidate, resource_coords, alias_coords, is_parallel=False)
+    async with source.source_transaction(case.database, isolation="repeatable read"):
+        with content_proof.parallel_content_proof_scope(
+            case.database, alias_coords, resource_coords, compact_reader=reader
+        ):
+            async with case.database.acquire() as proxy:
+                par_compact_proof = await content_proof.endpoint_dataset_content_proof(
+                    directory,
+                    proxy,
+                    candidate.dataset_id,
+                    candidate.selected_resources,
+                    verify_payload_hashes=True,
+                    resource_hash_contract=candidate.resource_hash_contract,
+                    resource_relation=resource_coords,
+                )
+        with content_proof.compact_content_proof_scope(reader):
+            frozen_reader = completion._FrozenSourceRows(source.bound_publisher().connection)
+            pipelined_compact_proof = await content_proof.endpoint_dataset_content_proof(
+                directory,
+                frozen_reader,
+                candidate.dataset_id,
+                candidate.selected_resources,
+                verify_payload_hashes=True,
+                resource_hash_contract=candidate.resource_hash_contract,
+                resource_relation=resource_coords,
+            )
+    for checked_proof in (par_compact_proof, pipelined_compact_proof):
+        assert checked_proof.dataset_hash == view_proof.dataset_hash
+        assert checked_proof.resource_count == view_proof.resource_count
+        assert checked_proof.resource_hashes == view_proof.resource_hashes
+        assert checked_proof.resource_counts == view_proof.resource_counts
+
+
+async def _assert_compact_reader_shard_parity(case, prepared, candidate, monkeypatch):
+    from process import provider_directory_compact_reader as compact_reader
+
+    view_shards = await _rebuild_and_read_shards(
+        case,
+        storage_relation("source_schema", prepared["tables"][storage.RESOURCE]["name"]),
+        storage_relation("source_schema", prepared["tables"]["resource_output_aliases"]["name"]),
+        candidate,
+        allow_parallel=False,
+    )
+    compact_range_calls: list[int] = []
+    original_fetch_range = compact_reader.CompactResourceReader.fetch_range_page
+
+    async def tracked_fetch_range(self, *args, **kwargs):
+        compact_range_calls.append(1)
+        return await original_fetch_range(self, *args, **kwargs)
+
+    monkeypatch.setattr(completion, "_uses_latest_observation_merge", lambda *_args: True)
+    monkeypatch.setattr(compact_reader.CompactResourceReader, "fetch_range_page", tracked_fetch_range)
+    async with source.source_transaction(case.database, isolation="repeatable read"):
+        publisher = source.bound_publisher()
+        await publisher.connection.execute(
+            f"DELETE FROM source_schema.{PROVIDER_DIRECTORY_PROOF_SHARD_TABLE} WHERE dataset_id=$1",
+            candidate.dataset_id,
+        )
+        await completion.rebuild_latest_proof_shards_for_binding(
+            publisher, prepared, candidate, case.directory, database=case.database, allow_parallel=True
+        )
+        compact_shards = [
+            tuple(shard_row)
+            for shard_row in await publisher.connection.fetch(
+                f"SELECT shard_id,resource_count,first_identity_json::text,last_identity_json::text,"
+                f"input_sha256,artifact_sha256,artifact_byte_count,resource_counts_json::text,payload_bytes "
+                f"FROM source_schema.{PROVIDER_DIRECTORY_PROOF_SHARD_TABLE} "
+                'WHERE dataset_id=$1 ORDER BY first_identity_json::text COLLATE "C",shard_id',
+                candidate.dataset_id,
+            )
+        ]
+    assert len(compact_range_calls) > 0
+    assert compact_shards == view_shards
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload_format", [compact.SHARED_BODY_FORMAT, compact_v2.COMPACT_V2_FORMAT])
+async def test_compact_reader_matches_view_and_avoids_rt_joins(intake_case, monkeypatch, payload_format):
+    """Compact in-memory token reader matches view outputs identically for v1 and v2 without _rt SQL joins."""
+    from process import provider_directory_compact_reader as compact_reader
+
+    await _ensure_proof_shard_table(intake_case.connection)
+    case, prepared = await _setup_compact_reader_case(intake_case, monkeypatch, payload_format)
+    reader = await compact_reader.load_compact_resource_reader(
+        case.connection, "source_schema", prepared, case.candidate.dataset_id
+    )
+    assert reader is not None
+    await _assert_compact_reader_plans_skip_rt(
+        case.connection, case.candidate.dataset_id, prepared["tables"]["resource_reference_tokens"]["name"], reader
+    )
+    candidate = SimpleNamespace(
+        **vars(case.candidate),
+        source_ids=list(case.metadata["source_ids"]),
+        proof_resource_scope=tuple(sorted(case.candidate.selected_resources)),
+    )
+    monkeypatch.setattr(completion, "_PROOF_SHARD_REBUILD_ROWS", 3)
+    monkeypatch.setattr(completion, "_PROOF_SHARD_FETCH_ROWS", 2)
+    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "4")
+    monkeypatch.setattr(directory, "ENDPOINT_DATASET_HASH_BATCH_SIZE", 2)
+
+    await _assert_compact_reader_shard_parity(case, prepared, candidate, monkeypatch)
+    await _assert_compact_reader_content_proof_parity(case, prepared, candidate, reader)
+    assert case.database.engine.pool.checkedout() == 0

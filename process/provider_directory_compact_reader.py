@@ -1,0 +1,492 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+
+"""Fast compact-storage reader resolving reference tokens in memory instead of SQL LATERAL joins."""
+
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+try:
+    import orjson
+except ImportError:
+    orjson = None
+
+from db.plan_release_storage import storage_relation
+from process import provider_directory_compact_payload as compact_payload
+from process import provider_directory_compact_source_storage as compact_layout
+from process import provider_directory_generic_source_storage as generic_storage
+
+MAX_IN_MEMORY_REFERENCE_TOKENS = 2_000_000
+UNSET_COMPACT_READER = object()
+_SHARD_REBUILD_READER: ContextVar[Any | None] = ContextVar(
+    "provider_directory_shard_rebuild_compact_reader", default=None
+)
+
+
+@contextmanager
+def compact_shard_rebuild_scope(compact_reader: Any):
+    """Bind an active CompactResourceReader for the enclosed proof-shard rebuild."""
+    token = _SHARD_REBUILD_READER.set(compact_reader)
+    try:
+        yield
+    finally:
+        _SHARD_REBUILD_READER.reset(token)
+
+
+def active_shard_rebuild_reader() -> Any | None:
+    """Return the CompactResourceReader bound to the active proof-shard rebuild, if any."""
+    return _SHARD_REBUILD_READER.get()
+
+
+_REQUIRED_TABLE_ROOTS = (
+    generic_storage.RESOURCE,
+    "resource_output_aliases",
+    "resource_body_blocks",
+    "resource_reference_sets",
+    compact_layout.SHARED_BODY_ROOT,
+    compact_layout.REFERENCE_TOKENS_ROOT,
+)
+
+
+def _encode_json_value(value: Any) -> str:
+    if orjson is not None:
+        return orjson.dumps(value).decode()
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _splice_json_objects(left_text: str, right_text: str) -> str:
+    if right_text == "{}":
+        return left_text
+    if left_text == "{}":
+        return right_text
+    return f"{left_text[:-1]},{right_text[1:]}"
+
+
+def _encode_token_list(token_ids: list[int] | None, token_json_by_id: Mapping[int, str]) -> str | None:
+    if token_ids is None:
+        return None
+    try:
+        encoded_items = ",".join(map(token_json_by_id.__getitem__, token_ids))
+    except KeyError:
+        return None
+    return f"[{encoded_items}]"
+
+
+def _has_appended_token_field(
+    parts: list[str],
+    field_name: str,
+    field_state: int,
+    token_ids: list[int] | None,
+    token_json_by_id: Mapping[int, str],
+) -> bool:
+    if field_state == 0:
+        return True
+    if field_state == 1:
+        parts.append(f'"{field_name}":null')
+        return True
+    encoded = _encode_token_list(token_ids, token_json_by_id)
+    if encoded is None:
+        return False
+    parts.append(f'"{field_name}":{encoded}')
+    return True
+
+
+def _encode_v1_service_refs(canonical_refs: list[Any] | None, fallback_refs: list[str] | None) -> str:
+    if canonical_refs is not None:
+        formatted_refs = [
+            f"HealthcareService/{ref.hex}" if hasattr(ref, "hex") else f"HealthcareService/{str(ref).replace('-', '')}"
+            for ref in canonical_refs
+        ]
+        return _encode_json_value(formatted_refs)
+    return _encode_json_value(fallback_refs)
+
+
+@dataclass(frozen=True)
+class CompactResourceReader:
+    """Read compact prepared outputs without per-row SQL reference-token lookups."""
+
+    schema_name: str
+    resource_name: str
+    dataset_id: str
+    is_v2: bool
+    output_aliases: str
+    body_blocks: str
+    shared_bodies: str
+    reference_sets: str
+    token_json_by_id: Mapping[int, str]
+    token_text_by_id: Mapping[int, str] | None = None
+
+    def is_matching_target(self, dataset_id: str, resource_relation: tuple[str, str] | None) -> bool:
+        """Report whether this reader targets the requested dataset and output relation."""
+        if self.dataset_id != dataset_id:
+            return False
+        return resource_relation is None or resource_relation == (self.schema_name, self.resource_name)
+
+    def _query_skeleton(self) -> tuple[str, str]:
+        if self.is_v2:
+            select_from = (
+                "SELECT a.dataset_id,a.resource_type,a.resource_id,a.payload_hash,"
+                "a.acquired_resource_sha256,a.restore_resource_id,a.url_prefix_token_id,"
+                "a.url_restore_mask,a.service_field_state,a.network_field_state,"
+                "sb.bodies[a.shared_body_ordinal + 1] AS payload_text,"
+                "CASE WHEN a.block_ordinal<0 THEN '{}' ELSE pb.bodies[a.body_ordinal + 1] END AS provenance_json,"
+                "ss.token_ids AS service_token_ids,ns.token_ids AS network_token_ids "
+                f"FROM {self.output_aliases} a "
+                f"JOIN {self.shared_bodies} sb "
+                "ON (sb.dataset_id,sb.shared_block_ordinal)=(a.dataset_id,a.shared_block_ordinal) "
+                f"LEFT JOIN {self.body_blocks} pb "
+                "ON a.block_ordinal>=0 AND (pb.dataset_id,pb.batch_ordinal,pb.block_ordinal)"
+                "=(a.dataset_id,a.batch_ordinal,a.block_ordinal) "
+                f"LEFT JOIN {self.reference_sets} ss "
+                "ON a.service_field_state=2 AND (ss.dataset_id,ss.set_id)=(a.dataset_id,a.service_set_id) "
+                f"LEFT JOIN {self.reference_sets} ns "
+                "ON a.network_field_state=2 AND (ns.dataset_id,ns.set_id)=(a.dataset_id,a.network_set_id)"
+            )
+            integrity_where = (
+                "sb.bodies[a.shared_body_ordinal + 1] IS NOT NULL "
+                "AND (a.block_ordinal<0 OR (pb.block_ordinal IS NOT NULL "
+                "AND pb.bodies[a.body_ordinal + 1] IS NOT NULL)) "
+                "AND (a.url_restore_mask=0 OR a.url_prefix_token_id IS NOT NULL) "
+                "AND (a.service_field_state<>2 OR (ss.set_id IS NOT NULL "
+                "AND array_position(ss.token_ids,NULL) IS NULL)) "
+                "AND (a.network_field_state<>2 OR (ns.set_id IS NOT NULL "
+                "AND array_position(ns.token_ids,NULL) IS NULL))"
+            )
+            return select_from, integrity_where
+        select_from = (
+            "SELECT a.dataset_id,a.resource_type,a.resource_id,a.payload_hash,"
+            "a.acquired_resource_sha256,a.restore_resource_id,a.service_field_state,"
+            "(b.bodies->a.body_ordinal)->>'provenance_json' AS provenance_json,"
+            "d.payload::text AS payload_text,d.network_field_state,d.network_token_ids,"
+            "s.canonical_refs,s.fallback_refs "
+            f"FROM {self.output_aliases} a "
+            f"JOIN {self.body_blocks} b "
+            "ON (b.dataset_id,b.batch_ordinal,b.block_ordinal)=(a.dataset_id,a.batch_ordinal,a.block_ordinal) "
+            f"LEFT JOIN {self.reference_sets} s "
+            "ON (s.dataset_id,s.set_hash)=(a.dataset_id,a.service_set_hash) "
+            f"JOIN {self.shared_bodies} d "
+            "ON d.dataset_id=a.dataset_id "
+            "AND d.body_hash=decode((b.bodies->a.body_ordinal)->>'body_hash','hex')"
+        )
+        integrity_where = (
+            "d.payload IS NOT NULL "
+            "AND ((b.bodies->a.body_ordinal)->>'provenance_json') IS NOT NULL "
+            "AND (a.service_field_state<>2 OR s.set_hash IS NOT NULL) "
+            "AND (d.network_field_state<>2 OR (d.network_token_ids IS NOT NULL "
+            "AND array_position(d.network_token_ids,NULL) IS NULL))"
+        )
+        return select_from, integrity_where
+
+    def range_page_sql(self, *, has_lower: bool, has_upper: bool) -> str:
+        """Build one single-family COLLATE C keyset page query."""
+        select_from, integrity_where = self._query_skeleton()
+        clauses = ["a.dataset_id=$1", 'a.resource_type COLLATE "C"=$2::text COLLATE "C"']
+        param_index = 3
+        if has_lower:
+            clauses.append(f'a.resource_id COLLATE "C">${param_index}::text COLLATE "C"')
+            param_index += 1
+        if has_upper:
+            clauses.append(f'a.resource_id COLLATE "C"<=${param_index}::text COLLATE "C"')
+            param_index += 1
+        clauses.append(integrity_where)
+        return (
+            f"{select_from} WHERE "
+            + " AND ".join(clauses)
+            + f' ORDER BY a.resource_id COLLATE "C" LIMIT ${param_index}'
+        )
+
+    def dataset_page_sql(self, *, has_cursor: bool) -> str:
+        """Build one full-dataset ordered keyset page query matching _endpoint_dataset_hash_page_sql."""
+        select_from, integrity_where = self._query_skeleton()
+        clauses = ["a.dataset_id=$1", "a.resource_type NOT LIKE 'LU:%:pass:%'"]
+        param_index = 2
+        if has_cursor:
+            clauses.append(
+                f'(a.resource_type COLLATE "C",a.resource_id COLLATE "C")>'
+                f'(${param_index}::text COLLATE "C",${param_index + 1}::text COLLATE "C")'
+            )
+            param_index += 2
+        clauses.append(integrity_where)
+        return (
+            f"{select_from} WHERE "
+            + " AND ".join(clauses)
+            + f' ORDER BY a.resource_type COLLATE "C",a.resource_id COLLATE "C" LIMIT ${param_index}'
+        )
+
+    def _v2_addition_parts(self, raw_record: Mapping[str, Any]) -> list[str] | None:
+        parts: list[str] = []
+        resource_id = raw_record["resource_id"]
+        if raw_record["restore_resource_id"]:
+            parts.append(f'"resource_id":{_encode_json_value(resource_id)}')
+        url_mask = raw_record["url_restore_mask"]
+        if url_mask:
+            prefix = (self.token_text_by_id or {}).get(raw_record["url_prefix_token_id"])
+            if prefix is None:
+                return None
+            encoded_url = _encode_json_value(f"{prefix}/{raw_record['resource_type']}/{resource_id}")
+            if url_mask & 1:
+                parts.append(f'"resource_url":{encoded_url}')
+            if url_mask & 2:
+                parts.append(f'"fhir_self_url":{encoded_url}')
+        is_service_ok = _has_appended_token_field(
+            parts,
+            "healthcare_service_refs",
+            raw_record["service_field_state"],
+            raw_record["service_token_ids"],
+            self.token_json_by_id,
+        )
+        is_network_ok = is_service_ok and _has_appended_token_field(
+            parts,
+            "network_refs",
+            raw_record["network_field_state"],
+            raw_record["network_token_ids"],
+            self.token_json_by_id,
+        )
+        return parts if is_network_ok else None
+
+    def _v1_addition_parts(self, raw_record: Mapping[str, Any]) -> list[str] | None:
+        parts: list[str] = []
+        if raw_record["restore_resource_id"]:
+            parts.append(f'"resource_id":{_encode_json_value(raw_record["resource_id"])}')
+        service_state = raw_record["service_field_state"]
+        if service_state == 1:
+            parts.append('"healthcare_service_refs":null')
+        elif service_state == 2:
+            encoded_services = _encode_v1_service_refs(raw_record["canonical_refs"], raw_record["fallback_refs"])
+            parts.append(f'"healthcare_service_refs":{encoded_services}')
+        is_network_ok = _has_appended_token_field(
+            parts,
+            "network_refs",
+            raw_record["network_field_state"],
+            raw_record["network_token_ids"],
+            self.token_json_by_id,
+        )
+        return parts if is_network_ok else None
+
+    def assemble_row(self, raw_record: Mapping[str, Any], *, payload_key: str) -> dict[str, Any] | None:
+        """Assemble one resource row identically to the compact output view."""
+        parts = self._v2_addition_parts(raw_record) if self.is_v2 else self._v1_addition_parts(raw_record)
+        if parts is None:
+            return None
+        body_text = _splice_json_objects(raw_record["payload_text"], raw_record["provenance_json"])
+        payload_text = _splice_json_objects(body_text, "{" + ",".join(parts) + "}") if parts else body_text
+        return {
+            "dataset_id": raw_record["dataset_id"],
+            "resource_type": raw_record["resource_type"],
+            "resource_id": raw_record["resource_id"],
+            "payload_hash": raw_record["payload_hash"],
+            "acquired_resource_sha256": raw_record["acquired_resource_sha256"],
+            payload_key: payload_text,
+        }
+
+    def assemble_batch(self, raw_records: list[Any], *, payload_key: str) -> list[dict[str, Any]]:
+        """Assemble a batch of compact SQL rows into view-equivalent resource mappings."""
+        materialized_rows: list[dict[str, Any]] = []
+        for raw_record in raw_records:
+            assembled_row = self.assemble_row(raw_record, payload_key=payload_key)
+            if assembled_row is not None:
+                materialized_rows.append(assembled_row)
+        return materialized_rows
+
+    async def fetch_range_page(
+        self,
+        driver: Any,
+        resource_type: str,
+        lower_id: str | None,
+        upper_id: str | None,
+        limit: int,
+        *,
+        payload_key: str,
+    ) -> tuple[list[dict[str, Any]], str | None, int]:
+        """Fetch and assemble one bounded single-family keyset page."""
+        query = self.range_page_sql(has_lower=lower_id is not None, has_upper=upper_id is not None)
+        query_args: list[Any] = [self.dataset_id, resource_type]
+        if lower_id is not None:
+            query_args.append(lower_id)
+        if upper_id is not None:
+            query_args.append(upper_id)
+        query_args.append(limit)
+        raw_records = await driver.fetch(query, *query_args)
+        if not raw_records:
+            return [], None, 0
+        next_cursor_id = raw_records[-1]["resource_id"]
+        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor_id, len(raw_records)
+
+    async def fetch_dataset_page(
+        self,
+        driver: Any,
+        after_type: str | None,
+        after_id: str | None,
+        limit: int,
+        *,
+        payload_key: str,
+    ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, int]:
+        """Fetch and assemble one bounded full-dataset ordered keyset page."""
+        has_cursor = after_type is not None
+        query = self.dataset_page_sql(has_cursor=has_cursor)
+        query_args: list[Any] = [self.dataset_id]
+        if has_cursor:
+            query_args.extend((after_type, after_id))
+        query_args.append(limit)
+        raw_records = await driver.fetch(query, *query_args)
+        if not raw_records:
+            return [], None, 0
+        last_raw = raw_records[-1]
+        next_cursor = (last_raw["resource_type"], last_raw["resource_id"])
+        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor, len(raw_records)
+
+
+async def load_compact_resource_reader(
+    connection: Any,
+    schema_name: str,
+    binding_by_field: Mapping[str, Any] | None,
+    dataset_id: str,
+    *,
+    max_tokens: int = MAX_IN_MEMORY_REFERENCE_TOKENS,
+) -> CompactResourceReader | None:
+    """Load an in-memory reference-token map when a prepared compact layout qualifies."""
+    if not isinstance(binding_by_field, Mapping) or not hasattr(connection, "fetch"):
+        return None
+    payload_format = binding_by_field.get("payload_format")
+    if payload_format not in (compact_payload.SHARED_BODY_FORMAT, compact_payload.COMPACT_V2_FORMAT):
+        return None
+    tables_by_root = binding_by_field.get("tables")
+    if not isinstance(tables_by_root, Mapping) or not all(root in tables_by_root for root in _REQUIRED_TABLE_ROOTS):
+        return None
+    tokens_relation = storage_relation(schema_name, tables_by_root[compact_layout.REFERENCE_TOKENS_ROOT]["name"])
+    token_rows = await connection.fetch(
+        f"SELECT token_id,reference_text FROM {tokens_relation} WHERE dataset_id=$1 ORDER BY token_id LIMIT $2",
+        dataset_id,
+        max_tokens + 1,
+    )
+    if len(token_rows) > max_tokens:
+        return None
+    is_v2 = payload_format == compact_payload.COMPACT_V2_FORMAT
+    token_json_by_id = {
+        token_row["token_id"]: _encode_json_value(token_row["reference_text"]) for token_row in token_rows
+    }
+    token_text_by_id = (
+        {token_row["token_id"]: token_row["reference_text"] for token_row in token_rows} if is_v2 else None
+    )
+    return CompactResourceReader(
+        schema_name=schema_name,
+        resource_name=tables_by_root[generic_storage.RESOURCE]["name"],
+        dataset_id=dataset_id,
+        is_v2=is_v2,
+        output_aliases=storage_relation(schema_name, tables_by_root["resource_output_aliases"]["name"]),
+        body_blocks=storage_relation(schema_name, tables_by_root["resource_body_blocks"]["name"]),
+        shared_bodies=storage_relation(schema_name, tables_by_root[compact_layout.SHARED_BODY_ROOT]["name"]),
+        reference_sets=storage_relation(schema_name, tables_by_root["resource_reference_sets"]["name"]),
+        token_json_by_id=token_json_by_id,
+        token_text_by_id=token_text_by_id,
+    )
+
+
+async def discover_family_ranges(
+    connection: Any,
+    index_relation: str,
+    dataset_id: str,
+    resource_scope: list[str],
+    shard_rows: int,
+) -> list[tuple[str, str | None, str | None]]:
+    """Compute exact row_number() shard boundaries so parallel output is byte-identical."""
+    boundary_sql = (
+        "WITH numbered AS ("
+        'SELECT resource_id,row_number() OVER (ORDER BY resource_id COLLATE "C") AS rn '
+        f'FROM {index_relation} WHERE dataset_id=$1 AND resource_type COLLATE "C"=$2::text COLLATE "C") '
+        "SELECT resource_id FROM numbered WHERE rn % $3 = 0 ORDER BY rn"
+    )
+    ranges: list[tuple[str, str | None, str | None]] = []
+    for resource_type in resource_scope:
+        boundary_rows = await connection.fetch(boundary_sql, dataset_id, resource_type, shard_rows)
+        lower_id: str | None = None
+        for row in boundary_rows:
+            upper_id = row["resource_id"]
+            ranges.append((resource_type, lower_id, upper_id))
+            lower_id = upper_id
+        ranges.append((resource_type, lower_id, None))
+    return ranges
+
+
+async def fetch_proof_shard_range_rows(
+    driver: Any,
+    config: Any,
+    shard_range: tuple[str, str | None, str | None],
+    *,
+    fetch_rows: int,
+    page_sql_builder: Any,
+) -> list[dict[str, Any]]:
+    """Fetch one exact shard range via compact token expansion or the output view."""
+    resource_type, lower_id, upper_id = shard_range
+    cursor_id = lower_id
+    chunk_rows: list[dict[str, Any]] = []
+    compact_reader = config.compact_reader
+    if compact_reader is not None:
+        while True:
+            page_rows, next_cursor_id, raw_count = await compact_reader.fetch_range_page(
+                driver,
+                resource_type,
+                cursor_id,
+                upper_id,
+                fetch_rows,
+                payload_key="payload_json",
+            )
+            if raw_count == 0:
+                break
+            chunk_rows.extend(page_rows)
+            cursor_id = next_cursor_id
+            if raw_count < fetch_rows or (upper_id is not None and cursor_id is not None and cursor_id >= upper_id):
+                break
+        return chunk_rows
+    first_sql = page_sql_builder(
+        config.output_relation, config.columns, has_lower=lower_id is not None, has_upper=upper_id is not None
+    )
+    next_sql = page_sql_builder(config.output_relation, config.columns, has_lower=True, has_upper=upper_id is not None)
+    is_first_page = True
+    while True:
+        query_args: list[Any] = [config.candidate.dataset_id, resource_type]
+        if cursor_id is not None:
+            query_args.append(cursor_id)
+        if upper_id is not None:
+            query_args.append(upper_id)
+        query_args.append(fetch_rows)
+        page_records = await driver.fetch(first_sql if is_first_page else next_sql, *query_args)
+        is_first_page = False
+        if not page_records:
+            break
+        chunk_rows.extend(dict(resource_record) for resource_record in page_records)
+        cursor_id = page_records[-1]["resource_id"]
+        if len(page_records) < fetch_rows or (upper_id is not None and cursor_id >= upper_id):
+            break
+    return chunk_rows
+
+
+async def run_frozen_direct_content_proof(
+    reader: Any,
+    directory: Any,
+    policy: Any,
+    document: Mapping[str, Any],
+    *,
+    scope_resources: tuple[str, ...],
+    contract: str | None,
+) -> tuple[Any, tuple[str, str]]:
+    """Run direct frozen-candidate content proof with compact token expansion when eligible."""
+    from process.provider_directory_content_proof import compact_content_proof_scope
+
+    dataset_id = document["identity"]["dataset_id"]
+    coordinates = (policy.schema, document["tables"][generic_storage.RESOURCE]["name"])
+    compact_reader = await load_compact_resource_reader(reader.connection, policy.schema, document, dataset_id)
+    with compact_content_proof_scope(compact_reader):
+        direct = await directory._endpoint_dataset_content_proof(
+            reader,
+            dataset_id,
+            scope_resources,
+            verify_payload_hashes=True,
+            resource_hash_contract=contract,
+            resource_relation=coordinates,
+        )
+    return direct, coordinates

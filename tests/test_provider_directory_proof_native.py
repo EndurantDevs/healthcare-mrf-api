@@ -483,3 +483,119 @@ def test_native_proof_shard_from_texts_rejects_projection_date_mismatch():
             fallback_prepare_row=_text_proof_prepare(CONTRACTS[3], "2026-11-21"),
             text_options=text_options,
         )
+
+
+def _fake_native_text_builder(call_sizes, *, partial_ids=()):
+    prepare = _text_proof_prepare(CONTRACTS[3], "2026-11-21")
+
+    def builder(text_tuples, contract, _projection_as_of, _strip_roles, _verify_non_semantic):
+        call_sizes.append(len(text_tuples))
+        encoded_entries = []
+        fallback_indices = []
+        for idx, (rt, rid, ph, stored_json) in enumerate(text_tuples):
+            if rid in partial_ids:
+                fallback_indices.append(idx)
+                continue
+            prepared = prepare(
+                {"resource_type": rt, "resource_id": rid, "payload_hash": ph, "payload_json": stored_json}
+            )
+            record = proof_store._proof_record(prepared, contract)
+            encoded_entries.append((idx, record[0], record[1], record[2], proof_native._stable_record_bytes(record)))
+        if fallback_indices:
+            return ("partial", encoded_entries, fallback_indices)
+        ordered = sorted(encoded_entries, key=lambda entry: (entry[1], entry[2]))
+        uncompressed = b"\n".join(entry[4] for entry in ordered) + b"\n"
+        return (
+            "complete",
+            uncompressed,
+            proof_native.hashlib.sha256(uncompressed).hexdigest(),
+            len(ordered),
+            ordered[0][1],
+            [ordered[0][1], ordered[0][2], ordered[0][3]],
+            [ordered[-1][1], ordered[-1][2], ordered[-1][3]],
+        )
+
+    return builder
+
+
+def _ordered_practitioner_text_rows(count: int):
+    return [
+        _text_row_from_stored(
+            _contract_row(
+                "Practitioner",
+                f"prac-{idx:02d}",
+                _practitioner_payload(f"prac-{idx:02d}", age_as_of="2026-11-21"),
+                CONTRACTS[3],
+            )
+        )
+        for idx in range(count)
+    ]
+
+
+def _text_sub_batch_options(monkeypatch, sample_row):
+    single_row_bound = 4 * (
+        len(sample_row["resource_type"])
+        + len(sample_row["resource_id"])
+        + len(sample_row["payload_hash"])
+        + len(sample_row["payload_json"])
+    )
+    monkeypatch.setattr(proof_native, "MAX_NATIVE_PAGE_BYTES", single_row_bound * 2)
+    return {
+        **_shard_lineage_by_name(CONTRACTS[3]),
+        "fallback_prepare_row": _text_proof_prepare(CONTRACTS[3], "2026-11-21"),
+        "text_options": proof_native.ProofTextBuildOptions(
+            semantic_projection_as_of="2026-11-21",
+            strip_native_roles=True,
+            verify_non_semantic_hash=True,
+        ),
+    }
+
+
+def test_native_proof_shard_from_texts_sub_batches_and_preserves_parity(monkeypatch):
+    """Split oversized ordered text shards into Rust sub-batches matching Python output byte-for-byte."""
+    ordered_rows = _ordered_practitioner_text_rows(5)
+    options_by_name = _text_sub_batch_options(monkeypatch, ordered_rows[0])
+    monkeypatch.setattr(proof_native, "native_proof_records_from_text_builder", lambda: None)
+    py_desc, py_bytes = proof_store.build_dataset_proof_shard_from_texts(ordered_rows, **options_by_name)
+
+    call_sizes: list[int] = []
+    monkeypatch.setattr(
+        proof_native,
+        "native_proof_records_from_text_builder",
+        lambda: _fake_native_text_builder(call_sizes, partial_ids=("prac-03",)),
+    )
+    native_desc, native_bytes = proof_store.build_dataset_proof_shard_from_texts(ordered_rows, **options_by_name)
+    assert len(call_sizes) == 3
+    assert sum(call_sizes) == 5
+    assert native_desc == py_desc
+    assert native_bytes == py_bytes
+
+
+def test_native_proof_shard_from_texts_sub_batches_handle_unsorted_and_errors(monkeypatch):
+    """Fall back safely for oversized unsorted text shards and propagate later sub-batch errors."""
+    ordered_rows = _ordered_practitioner_text_rows(4)
+    options_by_name = _text_sub_batch_options(monkeypatch, ordered_rows[0])
+    monkeypatch.setattr(
+        proof_native,
+        "native_proof_records_from_text_builder",
+        lambda: _fake_native_text_builder([], partial_ids=("prac-05",)),
+    )
+    unsorted_summary = proof_native.build_proof_records_from_text_native(
+        list(reversed(ordered_rows)),
+        CONTRACTS[3],
+        lambda row: proof_store._proof_record(_text_proof_prepare(CONTRACTS[3], "2026-11-21")(row), CONTRACTS[3]),
+        proof_store.ProviderDirectoryProofStoreError,
+        options=options_by_name["text_options"],
+    )
+    assert unsorted_summary is None
+
+    bad_last_rows = [
+        *ordered_rows,
+        _text_row_from_stored(
+            _contract_row(
+                "Practitioner", "prac-05", _practitioner_payload("prac-05", age_as_of="2026-11-20"), CONTRACTS[3]
+            )
+        ),
+    ]
+    with pytest.raises(ValueError, match="semantic_projection_as_of_mismatch"):
+        proof_store.build_dataset_proof_shard_from_texts(bad_last_rows, **options_by_name)

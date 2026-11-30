@@ -377,6 +377,7 @@ async def _validate_with_committed_prepared_checkpoint(
     """Commit prepared output first so Tx 2 can stream proofs across parallel readers."""
     from process import provider_directory_generic_source_adapters as adapters
     from process import provider_directory_generic_source_storage as source_storage
+    from process.provider_directory_compact_reader import load_compact_resource_reader
     from process.provider_directory_content_proof import parallel_content_proof_scope
     from process.provider_directory_generic_source_completion import (
         attach_generic_source_candidate,
@@ -394,6 +395,12 @@ async def _validate_with_committed_prepared_checkpoint(
             publisher,
             binding_by_field,
         ):
+            compact_reader = await load_compact_resource_reader(
+                publisher.connection,
+                publisher.policy.schema,
+                binding_by_field,
+                candidate.dataset_id,
+            )
             await rebuild_latest_proof_shards_for_binding(
                 publisher,
                 binding_by_field,
@@ -401,6 +408,7 @@ async def _validate_with_committed_prepared_checkpoint(
                 directory_module,
                 database=database,
                 allow_parallel=True,
+                compact_reader=compact_reader,
             )
             resource_table = binding_by_field["tables"][source_storage.RESOURCE]
             resource_relation = (resource_table["schema"], resource_table["name"])
@@ -408,7 +416,9 @@ async def _validate_with_committed_prepared_checkpoint(
             index_relation = (
                 (alias_table["schema"], alias_table["name"]) if alias_table is not None else resource_relation
             )
-            with parallel_content_proof_scope(database, index_relation, resource_relation):
+            with parallel_content_proof_scope(
+                database, index_relation, resource_relation, compact_reader=compact_reader
+            ):
                 async with database.acquire() as connection:
                     validation_outcome = await directory_module._persist_endpoint_dataset_validation(
                         connection, candidate, diagnostics_by_family
