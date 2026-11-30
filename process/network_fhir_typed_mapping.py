@@ -2,22 +2,34 @@
 """Map independently verified typed graph rows through approved bindings and pinned offices."""
 
 import asyncio
+import importlib
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import date
 from uuid import UUID, uuid4
 
+import asyncpg
+
 from process.network_address_projection import _identifier
 from process.network_approved_source_bindings import APPROVED_NETWORK_BINDINGS_SQL
 from process.network_fhir_source_witness_contract import digest, source_origin
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, PLAN_TIER_CONTRACT, POLICY, require
-from process.network_fhir_typed_sql import PLAN_TIER_PROVIDER_ONLY_SQL, PROVIDER_ONLY_PAGE_SIZE, PROVIDER_ONLY_SQL
+from process.network_fhir_typed_office_lookup import (
+    VerifiedOfficeMatches,
+    _relation_block_count,
+    copy_from_query_to_consumer,
+)
+from process.network_fhir_typed_sql import (
+    PLAN_TIER_SET_PROVIDER_ONLY_SQL,
+    SET_PROVIDER_ONLY_SQL,
+)
 from process.network_membership_candidate_lifecycle import _control_namespace
 from process.network_phase_transactions import (
     PAGE_COMMIT_SECONDS,
     commit_phase,
     is_phase_pinned,
+    optional_build_settings_scope,
     phase_address_descriptor,
     phase_savepoint,
     phase_source_sql,
@@ -31,9 +43,21 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 
 MEMBER_COLUMNS = ("network_id", "provider_system", "provider_id", "location_id", "evidence_id")
 BINDING_COLUMNS = ("provider_system", "provider_id", "location_id", "location_key", "entity_type", "entity_id")
+_OFFICE_COLUMNS = ("provider_id", "location_id", "address_key", "canonical_identity")
 _PAIR_KEYS = ("resource_type", "resource_id", "network_source_key", "location_resource_id")
 _PAIR_PAGE_SIZE = 50_000
+_PAIR_TID_CHUNK_BLOCKS = 32_768
 _OFFICE_PAGE_BYTES = 8 * 1024**2
+
+
+def _native_mapping_class(class_name):
+    try:
+        native_module = importlib.import_module("ptg2_address_canon")
+    except ImportError:
+        return None
+    return getattr(native_module, class_name, None)
+
+
 _MAPPING_DDL = {
     "provider_only": "network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,evidence_id text NOT NULL,PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)",
     "offices": "provider_id text NOT NULL,location_id uuid NOT NULL,address_key uuid NOT NULL,canonical_identity text NOT NULL,PRIMARY KEY(provider_id,location_id)",
@@ -136,38 +160,117 @@ def require_catalog_graph_scope(stage, coordinates, descriptor):
     return fhir_catalog_source_generation(descriptor)
 
 
+async def _approved_office_keys(connection, approved):
+    if isinstance(approved, _PreparedBindingRows):
+        if approved.count == 0:
+            return []
+        return await connection.fetchval(
+            f"SELECT coalesce(array_agg(DISTINCT source_key),ARRAY[]::text[]) FROM {approved.relation}"
+        )
+    return list(dict.fromkeys(approved))
+
+
+async def _office_inputs_native(connection, stage, mapping, approved_keys, collector_cls):
+    """Stream one parallel Hash-Joined office projection through Rust collision checks and binary COPY."""
+    offices = mapping.relation("offices")
+    collector = collector_cls()
+    if await connection.fetchval(f"SELECT EXISTS(SELECT FROM {offices})"):
+        await copy_from_query_to_consumer(
+            connection,
+            f"SELECT provider_id::text,location_id::uuid,address_key::uuid,canonical_identity::text FROM {offices}",
+            consume=collector.feed_existing_copy_bytes,
+        )
+        collector.finish_existing()
+    else:
+        collector.mark_existing_empty()
+
+    candidate_query = (
+        "SELECT p.provider_id::text,p.location_id::uuid,p.address_key::uuid,p.canonical_identity::text "
+        f"FROM {stage.relation('pairs')} p "
+        'JOIN (SELECT DISTINCT k COLLATE "C" AS source_key FROM unnest($1::text[]) AS t(k)) ak '
+        'ON (p.network_source_key COLLATE "C")=ak.source_key '
+        "GROUP BY p.provider_id,p.location_id,p.address_key,p.canonical_identity"
+    )
+
+    async with optional_build_settings_scope(connection):
+        await copy_from_query_to_consumer(
+            connection,
+            candidate_query,
+            approved_keys,
+            consume=collector.feed_candidate_copy_bytes,
+        )
+    try:
+        copy_bytes, new_count = await drain_operation(
+            asyncio.to_thread(collector.finish_copy_bytes), preserve_cancellation=True
+        )
+    except ValueError as error:
+        if str(error) == "office_collision":
+            require(False, "office_collision")
+        raise
+    if new_count:
+        copied = await drain_operation(
+            connection.copy_to_table(
+                mapping.table_names["offices"],
+                schema_name="pg_temp",
+                columns=_OFFICE_COLUMNS,
+                source=memoryview(copy_bytes),
+                format="binary",
+            ),
+            preserve_cancellation=True,
+        )
+        require(copied == "COPY " + str(new_count), "office_copy_counts")
+
+
+async def _office_inputs_sql(connection, stage, mapping, approved):
+    """Fallback SQL path using a hash-joined distinct key set instead of an unhashed array subplan."""
+    if isinstance(approved, _PreparedBindingRows):
+        if approved.count == 0:
+            return
+        approved_subquery = f'(SELECT DISTINCT source_key COLLATE "C" AS source_key FROM {approved.relation})'
+        arguments = ()
+    else:
+        approved_keys = list(dict.fromkeys(approved))
+        if not approved_keys:
+            return
+        approved_subquery = '(SELECT DISTINCT k COLLATE "C" AS source_key FROM unnest($1::text[]) AS t(k))'
+        arguments = (approved_keys,)
+    pairs = (
+        f'{stage.relation("pairs")} p JOIN {approved_subquery} ak ON (p.network_source_key COLLATE "C")=ak.source_key'
+    )
+    offices = mapping.relation("offices")
+    async with optional_build_settings_scope(connection):
+        require(
+            await connection.fetchval(
+                f"""SELECT NOT EXISTS(SELECT FROM (
+                  SELECT p.provider_id,p.location_id,
+                    min(p.address_key::text) AS address_min,max(p.address_key::text) AS address_max,
+                    min(p.canonical_identity) AS identity_min,max(p.canonical_identity) AS identity_max
+                  FROM {pairs} GROUP BY p.provider_id,p.location_id
+                ) g LEFT JOIN {offices} o USING(provider_id,location_id)
+                WHERE g.address_min<>g.address_max OR g.identity_min<>g.identity_max
+                  OR o.address_key::text<>g.address_min OR o.canonical_identity<>g.identity_min)""",
+                *arguments,
+            ),
+            "office_collision",
+        )
+        await connection.execute(
+            f"INSERT INTO {offices} (provider_id,location_id,address_key,canonical_identity) "
+            f"SELECT DISTINCT p.provider_id,p.location_id,p.address_key,p.canonical_identity FROM {pairs} "
+            "ON CONFLICT DO NOTHING",
+            *arguments,
+        )
+
+
 async def _office_inputs(connection, stage, mapping, approved):
     """Group the approved pairs once per office, reject any office with two addresses, then add new offices."""
-    if isinstance(approved, _PreparedBindingRows):
-        # A one-time key array keeps the pair scan and its partial aggregates on parallel workers.
-        keys_sql = f"(SELECT array_agg(source_key) FROM {approved.relation})::text[]"
-        parameters = ()
-    else:
-        keys_sql = "$1::text[]"
-        parameters = (approved,)
-    # "C" keeps the filter off the pair primary key, so most of a graph is scanned in parallel, not probed.
-    pairs = f'{stage.relation("pairs")} p WHERE (p.network_source_key COLLATE "C")=ANY({keys_sql})'
-    offices = mapping.relation("offices")
-    # Workers aggregate the pairs; only the grouped offices meet offices added by earlier graphs.
-    require(
-        await connection.fetchval(
-            f"""SELECT NOT EXISTS(SELECT FROM (
-              SELECT provider_id,location_id,
-                min(address_key::text) AS address_min,max(address_key::text) AS address_max,
-                min(canonical_identity) AS identity_min,max(canonical_identity) AS identity_max
-              FROM {pairs} GROUP BY provider_id,location_id
-            ) g LEFT JOIN {offices} o USING(provider_id,location_id)
-            WHERE g.address_min<>g.address_max OR g.identity_min<>g.identity_max
-              OR o.address_key::text<>g.address_min OR o.canonical_identity<>g.identity_min)""",
-            *parameters,
-        ),
-        "office_collision",
-    )
-    await connection.execute(
-        f"INSERT INTO {offices} (provider_id,location_id,address_key,canonical_identity) "
-        f"SELECT DISTINCT provider_id,location_id,address_key,canonical_identity FROM {pairs} ON CONFLICT DO NOTHING",
-        *parameters,
-    )
+    collector_cls = _native_mapping_class("TypedOfficeInputCollector")
+    if collector_cls is not None and isinstance(connection, asyncpg.Connection):
+        approved_keys = await _approved_office_keys(connection, approved)
+        if not approved_keys:
+            return
+        await _office_inputs_native(connection, stage, mapping, approved_keys, collector_cls)
+        return
+    await _office_inputs_sql(connection, stage, mapping, approved)
 
 
 def _single_office_matches(office_rows):
@@ -198,8 +301,25 @@ def _accepted_office_rows(matched_rows, canonical):
     return accepted_rows
 
 
+async def _match_verified_offices(connection, mapping, matches):
+    """Join one graph's offices against batch-verified unique address matches."""
+    async with optional_build_settings_scope(connection):
+        await connection.execute(
+            f"INSERT INTO {mapping.relation('bindings')}({','.join(BINDING_COLUMNS)}) "
+            "SELECT 'npi',o.provider_id,o.location_id,vm.location_key,'npi',o.provider_id "
+            f"FROM {mapping.relation('offices')} o "
+            f"JOIN {matches.relation} vm "
+            "ON vm.provider_id=o.provider_id AND vm.address_key=o.address_key "
+            "AND vm.canonical_identity=o.canonical_identity "
+            "ORDER BY o.provider_id,o.location_id"
+        )
+
+
 async def _match_offices(connection, mapping, address_source, matches):
     """Match bounded office pages by approved NPI, address key and full canonical identity."""
+    if isinstance(matches, VerifiedOfficeMatches):
+        await _match_verified_offices(connection, mapping, matches)
+        return
     import ptg2_address_canon as native
 
     address = await phase_source_sql(connection, address_source)
@@ -376,8 +496,135 @@ async def _prepare_mapping_bindings(connection, bindings, arguments, *, typed):
     return _PreparedBindingRows(relation, selected["binding_count"]), (arguments[-1],)
 
 
+async def _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pair_mapper):
+    """Load graph-scoped approved network bindings and matched office keys into Rust."""
+    generation = arguments[-1]
+
+    if isinstance(bindings, _PreparedBindingRows):
+        if bindings.count > 0:
+            await copy_from_query_to_consumer(
+                connection,
+                f"SELECT source_key::text,network_id::integer FROM {bindings.relation} WHERE source_generation=$1::text",
+                generation,
+                consume=pair_mapper.feed_approved_copy_bytes,
+            )
+            pair_mapper.finish_approved()
+    else:
+        original = await connection.fetchval("SHOW enable_nestloop")
+        await connection.execute("SET LOCAL enable_nestloop=off")
+        generation_param = f"${len(arguments)}::text"
+        await copy_from_query_to_consumer(
+            connection,
+            "SELECT source_key::text,network_id::integer FROM "
+            + _mapping_binding_rows(bindings)
+            + f" b WHERE b.source_generation={generation_param}",
+            *arguments,
+            consume=pair_mapper.feed_approved_copy_bytes,
+        )
+        await connection.execute("SELECT set_config('enable_nestloop',$1,true)", original)
+        pair_mapper.finish_approved()
+
+    await copy_from_query_to_consumer(
+        connection,
+        f"SELECT provider_id::text,location_id::uuid FROM {mapping.relation('bindings')} WHERE provider_system='npi'",
+        consume=pair_mapper.feed_office_bindings_copy_bytes,
+    )
+    pair_mapper.finish_office_bindings()
+
+
+async def _unmatched_pair_totals(connection, stage, pair_mapper):
+    """Count pairs in parallel PostgreSQL when a graph produces zero mapped memberships."""
+    async with optional_build_settings_scope(connection):
+        if pair_mapper.approved_count() == 0:
+            summary = await connection.fetchrow(
+                f"SELECT count(*)::bigint AS unapproved_pair_rows,"
+                f"coalesce(sum(reference_rows),0)::bigint AS unapproved_reference_rows FROM {stage.relation('pairs')}"
+            )
+            return {
+                "mapped_pair_rows": 0,
+                "mapped_reference_rows": 0,
+                "unapproved_pair_rows": int(summary["unapproved_pair_rows"]),
+                "unapproved_reference_rows": int(summary["unapproved_reference_rows"]),
+                "unmatched_office_pair_rows": 0,
+                "unmatched_office_reference_rows": 0,
+            }
+        summary = await connection.fetchrow(
+            f"""SELECT
+              count(*) FILTER(WHERE ak.source_key IS NULL)::bigint AS unapproved_pair_rows,
+              coalesce(sum(p.reference_rows) FILTER(WHERE ak.source_key IS NULL),0)::bigint AS unapproved_reference_rows,
+              count(*) FILTER(WHERE ak.source_key IS NOT NULL)::bigint AS unmatched_office_pair_rows,
+              coalesce(sum(p.reference_rows) FILTER(WHERE ak.source_key IS NOT NULL),0)::bigint AS unmatched_office_reference_rows
+            FROM {stage.relation("pairs")} p
+            LEFT JOIN (SELECT DISTINCT k COLLATE "C" AS source_key FROM unnest($1::text[]) AS t(k)) ak
+              ON (p.network_source_key COLLATE "C")=ak.source_key""",
+            pair_mapper.approved_keys(),
+        )
+    return {
+        "mapped_pair_rows": 0,
+        "mapped_reference_rows": 0,
+        **{counter_name: int(counter_value) for counter_name, counter_value in dict(summary).items()},
+    }
+
+
+async def _map_pair_rows_native(connection, stage, mapping, bindings, arguments, mapper_cls):
+    """Stream source_pairs in bounded Tid Range chunks through Rust rayon hashing into pg_temp memberships."""
+    pair_mapper = mapper_cls(arguments[-1])
+    await _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pair_mapper)
+    if pair_mapper.approved_count() == 0 or (
+        pair_mapper.office_binding_count() == 0 and not pair_mapper.has_duplicate_approved()
+    ):
+        return await _unmatched_pair_totals(connection, stage, pair_mapper)
+
+    pairs_relation = stage.relation("pairs")
+    total_blocks = await _relation_block_count(connection, pairs_relation)
+    ranges = (
+        [(None, None)]
+        if total_blocks <= _PAIR_TID_CHUNK_BLOCKS
+        else [
+            (start, None if start + _PAIR_TID_CHUNK_BLOCKS >= total_blocks else start + _PAIR_TID_CHUNK_BLOCKS)
+            for start in range(0, total_blocks, _PAIR_TID_CHUNK_BLOCKS)
+        ]
+    )
+    select_columns = (
+        "network_source_key::text,provider_system::text,provider_id::text,location_id::uuid,"
+        "resource_type::text,resource_id::text,location_resource_id::text,evidence_basis::text,reference_rows::bigint"
+    )
+    for start_block, end_block in ranges:
+        if start_block is None:
+            tid_filter = ""
+        elif end_block is None:
+            tid_filter = f" WHERE ctid>='({start_block},0)'::tid"
+        else:
+            tid_filter = f" WHERE ctid>='({start_block},0)'::tid AND ctid<'({end_block},0)'::tid"
+        pair_mapper.reset_chunk()
+        await copy_from_query_to_consumer(
+            connection,
+            f"SELECT {select_columns} FROM {pairs_relation}{tid_filter}",
+            consume=pair_mapper.feed_pairs_copy_bytes,
+        )
+        copy_bytes, mapped_count = await drain_operation(
+            asyncio.to_thread(pair_mapper.finish_chunk_copy_bytes), preserve_cancellation=True
+        )
+        if mapped_count:
+            copied = await drain_operation(
+                connection.copy_to_table(
+                    mapping.table_names["memberships"],
+                    schema_name="pg_temp",
+                    columns=MEMBER_COLUMNS,
+                    source=memoryview(copy_bytes),
+                    format="binary",
+                ),
+                preserve_cancellation=True,
+            )
+            require(copied == "COPY " + str(mapped_count), "mapping_counts")
+    return pair_mapper.totals()
+
+
 async def _map_pair_rows(connection, stage, mapping, bindings, arguments):
     async with connection.transaction():
+        mapper_cls = _native_mapping_class("TypedPairMapper")
+        if mapper_cls is not None and isinstance(connection, asyncpg.Connection):
+            return await _map_pair_rows_native(connection, stage, mapping, bindings, arguments, mapper_cls)
         if isinstance(bindings, _PreparedBindingRows):
             return await _map_pair_pages(connection, stage, mapping, bindings, arguments)
         # Inline approval queries benefit from a hash join. The savepoint restores this setting on failure.
@@ -460,39 +707,36 @@ async def _map_pair_pages(connection, stage, mapping, bindings, arguments):
 
 async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
     origin = source_origin(stage.document["origin"])
-    provider_sql = (
-        PLAN_TIER_PROVIDER_ONLY_SQL if stage.document["contract"] == PLAN_TIER_CONTRACT else PROVIDER_ONLY_SQL
-    ).replace("{cells}", stage.relation("cells"))
-    # Source parameters follow the mapping generation and any live approval coordinates.
-    generation_parameter = "$" + str(len(arguments)) + "::text"
-    provider_sql = re.sub(r"\$(\d+)", lambda match: "$" + str(int(match[1]) + len(arguments)), provider_sql)
-    for resource_type in ("OrganizationAffiliation", "PractitionerRole"):
-        after = (resource_type, "")
-        while upper := await connection.fetchrow(
-            "SELECT resource_type,resource_id FROM (SELECT resource_type,resource_id FROM "
-            + stage.relation("cells")
-            + f" WHERE resource_type=$1 AND resource_id>$2 ORDER BY resource_id LIMIT {PROVIDER_ONLY_PAGE_SIZE}) page "
-            "ORDER BY resource_id DESC LIMIT 1",
-            *after,
-        ):
-            last_keys = tuple(upper)
-            await connection.execute(
-                "INSERT INTO "
-                + mapping.relation("provider_only")
-                + " SELECT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
-                + generation_parameter
-                + ",p.resource_type,p.resource_id,p.network_source_key)::text,'UTF8')),'hex') FROM ("
-                + provider_sql
-                + ") p JOIN "
-                + _mapping_binding_rows(bindings)
-                + " b ON b.source_key=p.network_source_key ON CONFLICT DO NOTHING",
-                *arguments,
-                origin.source_uri.rstrip("/"),
-                date.fromisoformat(stage.document["membership_as_of"]),
-                *after,
-                *last_keys,
-            )
-            after = last_keys
+    cells_relation = stage.relation("cells")
+    async with optional_build_settings_scope(connection):
+        has_provider_only = await connection.fetchval(
+            f"SELECT EXISTS(SELECT 1 FROM {cells_relation} "
+            "WHERE resource_type IN ('PractitionerRole','OrganizationAffiliation') "
+            "AND active IS DISTINCT FROM false AND cardinality(location_refs)=0 AND cardinality(network_refs)>0)"
+        )
+        if not has_provider_only:
+            return
+        provider_sql = (
+            PLAN_TIER_SET_PROVIDER_ONLY_SQL
+            if stage.document["contract"] == PLAN_TIER_CONTRACT
+            else SET_PROVIDER_ONLY_SQL
+        ).replace("{cells}", cells_relation)
+        generation_parameter = "$" + str(len(arguments)) + "::text"
+        provider_sql = re.sub(r"\$(\d+)", lambda match: "$" + str(int(match[1]) + len(arguments)), provider_sql)
+        await connection.execute(
+            "INSERT INTO "
+            + mapping.relation("provider_only")
+            + " SELECT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
+            + generation_parameter
+            + ",p.resource_type,p.resource_id,p.network_source_key)::text,'UTF8')),'hex') FROM ("
+            + provider_sql
+            + ") p JOIN "
+            + _mapping_binding_rows(bindings)
+            + " b ON b.source_key=p.network_source_key ON CONFLICT DO NOTHING",
+            *arguments,
+            origin.source_uri.rstrip("/"),
+            date.fromisoformat(stage.document["membership_as_of"]),
+        )
 
 
 async def _require_mapping_counts(connection, stage, mapping, totals):
@@ -619,7 +863,10 @@ async def _finish_mapping(connection, prepared, address_source, matches, control
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
     await _match_offices(connection, mapping, address_source, matches)
-    if phase_address_descriptor(connection, address_source) is not None:
+    if (
+        not isinstance(matches, VerifiedOfficeMatches)
+        and phase_address_descriptor(connection, address_source) is not None
+    ):
         # Pair and provider mapping read no addresses; a large graph must not hold their locks.
         await commit_phase(connection)
     totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments)
@@ -671,6 +918,12 @@ async def map_typed_graph_batch(
         async with typed_office_lookup(
             connection, office_names, address_source, owned_workspace=has_membership_stage
         ) as matches:
+            if (
+                isinstance(matches, VerifiedOfficeMatches)
+                and phase_address_descriptor(connection, address_source) is not None
+            ):
+                # Batch verification already finished reading the address heap; release its locks before per-graph work.
+                await commit_phase(connection)
             mappings = []
             for selected in prepared_mappings:
                 mapped = await _finish_mapping(connection, selected, address_source, matches, control_schema)
@@ -679,7 +932,10 @@ async def map_typed_graph_batch(
                     await connection.execute("TRUNCATE " + mapped.relation("offices"))
                 mappings.append(mapped)
                 await network_source_mapped()
-                if phase_address_descriptor(connection, address_source) is not None:
+                if (
+                    not isinstance(matches, VerifiedOfficeMatches)
+                    and phase_address_descriptor(connection, address_source) is not None
+                ):
                     # A pinned build releases the address tables between graphs; the next graph re-resolves them.
                     await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
         return mappings

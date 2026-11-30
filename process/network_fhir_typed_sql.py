@@ -423,6 +423,58 @@ def _plan_tier_networks(query):
 PLAN_TIER_PAIR_SQL = _plan_tier_networks(PAIR_SQL)
 PLAN_TIER_PROVIDER_ONLY_SQL = _plan_tier_networks(PROVIDER_ONLY_SQL)
 
+
+def _set_provider_only_sql(*, plan_tiers=False):
+    """Build single-pass set-based SQL for provider-only roles, filtering empty locations first."""
+    subject_ref_expr = reference_sql("r.subject_ref")
+    raw_ref_expr = reference_sql("raw.ref")
+    plan_tier_arm = (
+        "\nUNION\n"
+        "SELECT en.raw_ref AS network_source_key,en.provider_id,en.resource_type,en.resource_id\n"
+        "FROM expanded_networks en\n"
+        "WHERE en.raw_ref ~ '^UHCPlanTier/[0-9a-f]{64}$'"
+        if plan_tiers
+        else ""
+    )
+    return (
+        "WITH provider_only_roles AS MATERIALIZED (\n"
+        " SELECT r.resource_type,r.resource_id,r.npi,r.network_refs,\n"
+        " (" + _PARENT_KIND + ') COLLATE "C" AS subject_kind,\n'
+        " split_part(" + subject_ref_expr + ", '/', 2) COLLATE \"C\" AS subject_id,\n"
+        " " + subject_ref_expr + " AS normalized_subject_ref\n"
+        " FROM {cells} r\n"
+        " WHERE r.resource_type IN ('PractitionerRole','OrganizationAffiliation')\n"
+        " AND r.active IS DISTINCT FROM false\n"
+        " AND r.subject_ref IS NOT NULL\n"
+        " AND cardinality(r.location_refs)=0\n"
+        " AND cardinality(r.network_refs)>0\n"
+        " AND " + _ROLE_SCOPE + "\n),\n"
+        "matched_subjects AS MATERIALIZED (\n"
+        " SELECT r.resource_type,r.resource_id,p.npi AS provider_id,r.network_refs\n"
+        " FROM provider_only_roles r\n"
+        " JOIN {cells} p ON p.resource_type=r.subject_kind AND p.resource_id=r.subject_id\n"
+        " AND r.normalized_subject_ref=p.resource_type||'/'||p.resource_id\n"
+        " WHERE p.active IS DISTINCT FROM false AND (r.npi IS NULL OR r.npi=p.npi) AND " + _NPI + "\n),\n"
+        "expanded_networks AS (\n"
+        " SELECT DISTINCT ms.resource_type,ms.resource_id,ms.provider_id,\n"
+        " " + raw_ref_expr + ' COLLATE "C" AS normalized_ref,raw.ref AS raw_ref\n'
+        " FROM matched_subjects ms\n"
+        " CROSS JOIN LATERAL unnest(ms.network_refs) raw(ref)\n"
+        "),\n"
+        "active_networks AS (\n"
+        " SELECT resource_id FROM {cells}\n"
+        " WHERE resource_type='Organization' AND active IS DISTINCT FROM false\n"
+        ")\n"
+        "SELECT DISTINCT net.resource_id AS network_source_key,en.provider_id,en.resource_type,en.resource_id\n"
+        "FROM expanded_networks en\n"
+        "JOIN active_networks net ON net.resource_id=split_part(en.normalized_ref,'/',2)\n"
+        " AND en.normalized_ref='Organization/'||net.resource_id" + plan_tier_arm
+    )
+
+
+SET_PROVIDER_ONLY_SQL = _set_provider_only_sql()
+PLAN_TIER_SET_PROVIDER_ONLY_SQL = _set_provider_only_sql(plan_tiers=True)
+
 _CHECKER_NETWORK = """JOIN LATERAL (SELECT * FROM {cells} net WHERE net.resource_type='Organization' AND net.resource_id=ni.id OFFSET 0) net ON true
 JOIN LATERAL (SELECT * FROM {checks} nx WHERE (nx.resource_type,nx.resource_id)=(net.resource_type,net.resource_id) OFFSET 0) nx ON true"""
 _CHECKER_PLAN_TIER_NETWORK = """JOIN LATERAL (

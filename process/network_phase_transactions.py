@@ -265,3 +265,17 @@ async def with_build_settings(connection, statement, *, extra_settings=()):
     """Run one bulk build with transaction-local memory and workers, then restore the session limits."""
     async with build_settings_scope(connection, extra_settings=extra_settings):
         return await connection.execute(statement)
+
+
+@asynccontextmanager
+async def optional_build_settings_scope(connection, *, extra_settings=()):
+    """Apply build settings on live PostgreSQL connections and skip lightweight test doubles."""
+    if not (
+        isinstance(connection, asyncpg.Connection)
+        and hasattr(connection, "is_in_transaction")
+        and connection.is_in_transaction()
+    ):
+        yield
+        return
+    async with build_settings_scope(connection, extra_settings=extra_settings):
+        yield

@@ -178,8 +178,11 @@ def typed_capture_catalog_generation(document):
 
 async def _content_rows(connection, stage):
     """Count rows per graph table in one set-based SQL query without copying rows."""
+    from process.network_phase_transactions import optional_build_settings_scope
+
     selects = ",".join(f"(SELECT count(*)::bigint FROM {stage.relation(kind)}) AS {kind}" for kind in TABLES)
-    counts_summary = await connection.fetchrow("SELECT " + selects)
+    async with optional_build_settings_scope(connection):
+        counts_summary = await connection.fetchrow("SELECT " + selects)
     return {kind: int(counts_summary[kind]) for kind in TABLES}
 
 
