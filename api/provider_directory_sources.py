@@ -16,6 +16,7 @@ from api.provider_directory_rooted_fhir_publication import (
 from api.provider_directory_source_worker import has_fresh_source_route, is_delta_route_available
 from process import ameritas_directory_integration as ameritas_directory
 from process import beam_directory_integration as beam_directory
+from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
@@ -200,6 +201,12 @@ def _append_locator_sources(catalog_items):
             "ameritas",
             "Ameritas Dental",
             "Dental network directory. Membership comes from network flags on provider-location records.",
+        ),
+        (
+            davis_vision_directory,
+            "davis-vision",
+            "Davis Vision",
+            "Vision network directory. Membership comes from panel codes on provider-location records.",
         ),
     ):
         if has_fresh_source_route(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):
