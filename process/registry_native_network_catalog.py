@@ -8,6 +8,7 @@ from datetime import datetime
 from uuid import UUID, uuid5
 
 from db.plan_release_storage import storage_identifier
+from process.mrf_network_identity import legacy_network_key
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_fhir_source_witness_contract import digest
 
@@ -71,8 +72,54 @@ def validate_native_catalog_descriptor(descriptor):
     return descriptor
 
 
+def _validated_aca_definition(definition):
+    issuer = definition["issuer_id"]
+    year = definition["plan_year"]
+    tier = definition["network_tier"]
+    checksum = definition["checksum_network"]
+    plan_id = definition.get("plan_id")
+    if (
+        type(issuer) is not str
+        or re.fullmatch(r"[1-9][0-9]{4}", issuer) is None
+        or type(year) is not int
+        or not 2010 <= year <= 2100
+        or type(tier) is not str
+        or not tier.strip()
+        or type(checksum) is not int
+        or not -(2**31) <= checksum < 2**31
+        or type(plan_id) is not str
+        or not plan_id.strip()
+    ):
+        raise ValueError("registry_native_catalog_aca_invalid")
+    return issuer, year, tier, checksum, plan_id
+
+
+def _aca_network_definitions(definitions):
+    definitions_by_key = {}
+    tiers_by_checksum = {}
+    checksums_by_plan_tier = {}
+    for definition in definitions:
+        issuer, year, tier, checksum, plan_id = _validated_aca_definition(definition)
+        if tiers_by_checksum.setdefault((issuer, year, checksum), tier) != tier:
+            raise ValueError("registry_native_catalog_aca_ambiguous")
+        if checksums_by_plan_tier.setdefault((issuer, year, tier, plan_id), checksum) != checksum:
+            raise ValueError("registry_native_catalog_aca_ambiguous")
+        identity = (
+            (issuer, year, tier)
+            if checksum == legacy_network_key(tier, int(issuer), year)
+            else (issuer, year, tier, checksum)
+        )
+        key = "ACATier/" + digest(identity)
+        label = definition.get("issuer_name") or "Issuer " + issuer
+        definition_by_field = definitions_by_key.setdefault(
+            key, {"display_name": f"{label} {year} {tier}"[:512], "plans": [], "checksum": checksum}
+        )
+        definition_by_field["plans"].append(definition)
+    return definitions_by_key
+
+
 def native_network_definitions(descriptor):
-    """Group ACA plans only by their proved issuer/year/tier; a PTG source graph is one provider set."""
+    """Group ACA plans by their proved issuer/year/tier and network key; a PTG source graph is one provider set."""
     source_document = descriptor["input"]
     if source_document["source_system"] == "ptg":
         if (
@@ -91,36 +138,7 @@ def native_network_definitions(descriptor):
                 "plans": definition["plans"],
             }
         }
-    definitions_by_key, tiers_by_checksum = {}, {}
-    for definition in source_document["definitions"]:
-        issuer = definition["issuer_id"]
-        year = definition["plan_year"]
-        tier = definition["network_tier"]
-        checksum = definition["checksum_network"]
-        if (
-            type(issuer) is not str
-            or re.fullmatch(r"[1-9][0-9]{4}", issuer) is None
-            or type(year) is not int
-            or not 2010 <= year <= 2100
-            or type(tier) is not str
-            or not tier.strip()
-            or type(checksum) is not int
-            or not -(2**31) <= checksum < 2**31
-        ):
-            raise ValueError("registry_native_catalog_aca_invalid")
-        identity = issuer, year, tier
-        previous = tiers_by_checksum.setdefault((issuer, year, checksum), tier)
-        if previous != tier:
-            raise ValueError("registry_native_catalog_aca_ambiguous")
-        key = "ACATier/" + digest(identity)
-        label = definition.get("issuer_name") or "Issuer " + issuer
-        definition_by_field = definitions_by_key.setdefault(
-            key, {"display_name": f"{label} {year} {tier}"[:512], "plans": [], "checksum": checksum}
-        )
-        if definition_by_field["checksum"] != checksum:
-            raise ValueError("registry_native_catalog_aca_ambiguous")
-        definition_by_field["plans"].append(definition)
-    return definitions_by_key
+    return _aca_network_definitions(source_document["definitions"])
 
 
 def _allocation_key(descriptor, source_key):

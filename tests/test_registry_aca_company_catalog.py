@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 
 from process import registry_aca_company_catalog as companies
+from process.mrf_network_identity import legacy_network_key
 from process.network_fhir_source_witness_contract import digest
 from process.registry_imported_source_inventory import ImportedSourceInventory
 from process.registry_native_network_catalog import (
@@ -133,10 +134,46 @@ def test_native_catalog_refuses_malformed_definitions(source_factory, changes, e
         native_catalog_descriptor(source)
 
 
-def test_native_catalog_refuses_conflicting_tier_checksums():
+def test_native_catalog_splits_tier_networks_by_provider_list_checksum():
+    aca_source = native_aca_source()
+    (first_plan,) = aca_source["definitions"]
+    legacy_checksum = legacy_network_key("Preferred", 10001, 2027)
+    legacy_network = "ACATier/" + digest(("10001", 2027, "Preferred"))
+    first_split_network = "ACATier/" + digest(("10001", 2027, "Preferred", 23))
+    second_split_network = "ACATier/" + digest(("10001", 2027, "Preferred", 24))
+
+    legacy_plan = first_plan | {"checksum_network": legacy_checksum}
+    unsplit_descriptor = native_catalog_descriptor(
+        aca_source | {"definitions": [legacy_plan, legacy_plan | {"plan_id": "10001NY0000002"}]}
+    )
+    assert list(native_network_definitions(unsplit_descriptor)) == [legacy_network]
+
+    mixed_descriptor = native_catalog_descriptor(
+        aca_source | {"definitions": [legacy_plan, first_plan | {"plan_id": "10001NY0000002", "checksum_network": 24}]}
+    )
+    assert set(native_network_definitions(mixed_descriptor)) == {legacy_network, second_split_network}
+
+    split_descriptor = native_catalog_descriptor(
+        aca_source | {"definitions": [first_plan, first_plan | {"plan_id": "10001NY0000002", "checksum_network": 24}]}
+    )
+    split_definitions = native_network_definitions(split_descriptor)
+    assert set(split_definitions) == {first_split_network, second_split_network}
+    assert {
+        network_key: [plan["plan_id"] for plan in definition["plans"]]
+        for network_key, definition in split_definitions.items()
+    } == {first_split_network: ["10001NY0000001"], second_split_network: ["10001NY0000002"]}
+
+    # Dropping sibling checksum 24 must keep checksum 23 on its exact checksum-specific identity.
+    single_remaining_descriptor = native_catalog_descriptor(
+        aca_source | {"edition_id": "edition-two", "definitions": [first_plan]}
+    )
+    assert list(native_network_definitions(single_remaining_descriptor)) == [first_split_network]
+
+
+def test_native_catalog_refuses_conflicting_plan_tier_checksums():
     source = native_aca_source()
     (first_plan,) = source["definitions"]
-    source["definitions"].append(first_plan | {"plan_id": "10001NY0000002", "checksum_network": 24})
+    source["definitions"].append(first_plan | {"checksum_network": 24})
     with pytest.raises(ValueError, match="registry_native_catalog_aca_ambiguous"):
         native_catalog_descriptor(source)
 
