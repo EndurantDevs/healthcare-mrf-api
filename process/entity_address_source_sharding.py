@@ -1,0 +1,354 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+
+"""Shard NPI-backed source queries and build partial replacement SQL fragments."""
+
+from __future__ import annotations
+
+from process import entity_address_partial_projection as partial_projection
+
+
+def live_source_filter_sql(native, db_schema: str, alias: str, *, source_ids=None) -> str:
+    """Filter live unified-address rows to selected Provider Directory endpoint siblings."""
+    if not source_ids:
+        return ""
+    selected_source_ids = native._string_array_literal(list(source_ids))
+    return f"""
+       AND COALESCE(CARDINALITY({alias}.source_record_ids), 0) > 0
+       AND EXISTS (
+            SELECT 1
+              FROM unnest({alias}.source_record_ids) AS pd_rid(rid)
+              JOIN {db_schema}.provider_directory_source AS sibling_source
+                ON sibling_source.source_id = split_part(pd_rid.rid, ':', 3)
+             WHERE pd_rid.rid LIKE 'provider_directory_fhir:%'
+               AND NULLIF(split_part(pd_rid.rid, ':', 3), '') IS NOT NULL
+               AND split_part(pd_rid.rid, ':', 3) = ANY(ARRAY(
+                    SELECT matched_sibling.source_id
+                      FROM {db_schema}.provider_directory_source AS selected_source
+                      JOIN {db_schema}.provider_directory_source AS matched_sibling
+                        ON selected_source.endpoint_id = matched_sibling.endpoint_id
+                     WHERE selected_source.source_id = ANY({selected_source_ids})
+                       AND matched_sibling.endpoint_id IS NOT NULL
+               ))
+               AND sibling_source.endpoint_id IS NOT NULL
+               AND EXISTS (
+                    SELECT 1
+                      FROM {db_schema}.provider_directory_source AS selected_source
+                     WHERE selected_source.source_id = ANY({selected_source_ids})
+                       AND selected_source.endpoint_id = sibling_source.endpoint_id
+               )
+       )"""
+
+
+def _affected_live_location_branches_sql(
+    native,
+    db_schema: str,
+    live_table: str,
+    replacement_lookup_table: str,
+) -> str:
+    """Build the four UNION ALL branches for affected live and replacement locations."""
+    live_npi_expr = native._entity_address_row_npi_expr("live")
+    group_match = native._entity_address_evidence_group_match_sql("affected", "live")
+    return f"""SELECT live.location_key::varchar AS location_key
+              FROM {db_schema}.{live_table} AS live
+              JOIN affected_npis AS affected_npi
+                ON live.npi = affected_npi.entity_npi
+             WHERE live.location_key IS NOT NULL
+            UNION ALL
+            SELECT live.location_key::varchar AS location_key
+              FROM {db_schema}.{live_table} AS live
+              JOIN affected_npis AS affected_npi
+                ON live.npi IS NULL
+               AND affected_npi.entity_npi = {live_npi_expr}
+             WHERE live.npi IS NULL
+               AND live.entity_type = 'npi'
+               AND live.location_key IS NOT NULL
+            UNION ALL
+            SELECT live.location_key::varchar AS location_key
+              FROM {db_schema}.{live_table} AS live
+             WHERE live.location_key IS NOT NULL
+               AND EXISTS (SELECT 1 FROM affected_unknown_groups LIMIT 1)
+               AND EXISTS (
+                    SELECT 1
+                      FROM affected_unknown_groups AS affected
+                     WHERE {group_match}
+               )
+            UNION ALL
+            SELECT replacement.location_key::varchar AS location_key
+              FROM {db_schema}.{replacement_lookup_table} AS replacement
+             WHERE replacement.location_key IS NOT NULL"""
+
+
+def prepare_affected_live_locations_sql(
+    native,
+    db_schema: str,
+    *,
+    live_table: str,
+    affected_group_table: str,
+    replacement_lookup_table: str,
+    affected_location_table: str,
+) -> str:
+    """Materialize distinct live and staged location keys touched by a partial refresh."""
+    npi_relation = partial_projection.context_npi_relation(affected_group_table)
+    if npi_relation is not None:
+        affected_npis_sql = f"SELECT npi AS entity_npi FROM {npi_relation} WHERE npi IS NOT NULL"
+    else:
+        affected_npis_sql = (
+            f"SELECT DISTINCT affected.entity_npi FROM {db_schema}.{affected_group_table} AS affected "
+            "WHERE affected.entity_npi IS NOT NULL"
+        )
+    branches_sql = _affected_live_location_branches_sql(native, db_schema, live_table, replacement_lookup_table)
+    return f"""
+    CREATE UNLOGGED TABLE {db_schema}.{affected_location_table} AS
+    WITH affected_npis AS MATERIALIZED (
+        {affected_npis_sql}
+    ), affected_unknown_groups AS MATERIALIZED (
+        SELECT affected.*
+          FROM {db_schema}.{affected_group_table} AS affected
+         WHERE affected.entity_npi IS NULL
+    )
+    SELECT DISTINCT affected_location.location_key::varchar AS location_key
+      FROM (
+            {branches_sql}
+          ) AS affected_location
+     WHERE affected_location.location_key IS NOT NULL;
+    """
+
+
+def source_shard_specs(
+    native,
+    db_schema: str,
+    npi_address_ranges: list[tuple[int, int]],
+    mrf_address_ranges: list[tuple[int, int]],
+    doctor_address_ranges: list[tuple[int, int]],
+    enrollment_ranges: list[tuple[int, int]],
+    cms_npd_ranges: list[tuple[int, int]] | None = None,
+) -> list[tuple[str, str, str, str, list[tuple[int, int]]]]:
+    """Return table, provenance, predicate, alias, and range shard specs."""
+    doctors_table = native.candidate_preparation.table_name("doctor_clinician_address")
+    return [
+        (
+            f"FROM {db_schema}.npi_address AS a",
+            "'nppes'::varchar AS address_source",
+            "WHERE a.npi IS NOT NULL",
+            "a",
+            npi_address_ranges,
+        ),
+        (
+            f"FROM {db_schema}.mrf_address AS a",
+            "'mrf'::varchar AS address_source",
+            "WHERE a.npi IS NOT NULL",
+            "a",
+            mrf_address_ranges,
+        ),
+        (
+            f"FROM {db_schema}.{doctors_table} AS d",
+            "'cms_doctors'::varchar AS address_source",
+            "WHERE d.npi IS NOT NULL",
+            "d",
+            doctor_address_ranges,
+        ),
+        (
+            f"FROM {db_schema}.provider_enrollment_ffs AS f",
+            "'provider_enrollment_ffs'::varchar AS address_source",
+            "WHERE f.npi IS NOT NULL",
+            "f",
+            enrollment_ranges,
+        ),
+        (
+            f"FROM {db_schema}.provider_enrollment_ffs_address AS fa",
+            "'provider_enrollment_ffs_address'::varchar AS address_source",
+            "WHERE f.npi IS NOT NULL",
+            "f",
+            enrollment_ranges,
+        ),
+        (
+            f"FROM {db_schema}.cms_npd_address AS c",
+            "'cms_npd'::varchar AS address_source",
+            "WHERE c.npi IS NOT NULL",
+            "c",
+            cms_npd_ranges or [],
+        ),
+    ]
+
+
+def _narrow_prefiltered_group_range(select_sql: str, low: int, high: int) -> str:
+    """Push shard NPI bounds into fallback affected_npi group subqueries."""
+    group_marker = "WHERE entity_npi IS NOT NULL"
+    if group_marker not in select_sql:
+        return select_sql
+    return select_sql.replace(
+        group_marker,
+        f"{group_marker}\n                      AND entity_npi >= {low}\n                      AND entity_npi < {high}",
+        1,
+    )
+
+
+def expand_source_shards(
+    select_sql: str,
+    shard_specs: list[tuple[str, str, str, str, list[tuple[int, int]]]],
+    overlay_ranges: list[tuple[int, int]] | None = None,
+) -> list[str]:
+    """Expand one eligible source query into its bounded NPI ranges."""
+    if (
+        overlay_ranges
+        and "FROM current_overlay AS overlay" in select_sql
+        and "'provider_directory_fhir'::varchar AS address_source" in select_sql
+    ):
+        return partial_projection.expand_overlay_shards(select_sql, overlay_ranges)
+    for table_marker, source_marker, where_marker, alias, ranges in shard_specs:
+        if table_marker not in select_sql or source_marker not in select_sql:
+            continue
+        if not ranges or where_marker not in select_sql:
+            return [select_sql]
+        return [
+            _narrow_prefiltered_group_range(
+                select_sql.replace(
+                    where_marker,
+                    f"{where_marker}\n               AND {alias}.npi >= {low}\n               AND {alias}.npi < {high}",
+                    1,
+                ),
+                low,
+                high,
+            )
+            for low, high in ranges
+        ]
+    return [select_sql]
+
+
+async def _partial_source_shards(
+    native,
+    db_schema: str,
+    source_selects: list[str],
+    available_relation_map: dict[str, bool],
+    *,
+    source_table_shards: int,
+    affected_group_table: str | None,
+) -> list[str]:
+    """Shard partial-refresh source queries across the affected NPI range."""
+    if not affected_group_table:
+        return source_selects
+    partial_ranges = await native._npi_table_ranges(
+        db_schema,
+        affected_group_table,
+        source_table_shards,
+        column_name="entity_npi",
+        use_override=False,
+    )
+    if not partial_ranges:
+        return source_selects
+    has_overlay_shard_support = partial_projection.is_cached_source_sql("\n".join(source_selects)) or (
+        available_relation_map.get("provider_directory_address_overlay", False)
+        and await partial_projection._has_npi_index(native, db_schema)
+    )
+    return native._shard_source_selects(
+        db_schema,
+        source_selects,
+        npi_address_ranges=partial_ranges,
+        mrf_address_ranges=partial_ranges,
+        doctor_clinician_address_ranges=partial_ranges,
+        provider_enrollment_ffs_ranges=partial_ranges,
+        cms_npd_address_ranges=partial_ranges,
+        provider_directory_overlay_ranges=partial_ranges if has_overlay_shard_support else [],
+    )
+
+
+async def _optional_npi_ranges(
+    native,
+    db_schema: str,
+    table_name: str,
+    source_table_shards: int,
+    *,
+    is_enabled: bool,
+) -> list[tuple[int, int]]:
+    """Compute NPI shard bounds only when the underlying source relation is available."""
+    if not is_enabled:
+        return []
+    return await native._npi_table_ranges(db_schema, table_name, source_table_shards)
+
+
+async def _full_source_shards(
+    native,
+    db_schema: str,
+    source_selects: list[str],
+    available_relation_map: dict[str, bool],
+    *,
+    source_table_shards: int,
+) -> list[str]:
+    """Shard full-refresh NPI-backed source queries across each table's NPI bounds."""
+    has_overlay_index = available_relation_map.get(
+        "provider_directory_address_overlay", False
+    ) and await partial_projection._has_npi_index(native, db_schema)
+    return native._shard_source_selects(
+        db_schema,
+        source_selects,
+        npi_address_ranges=await _optional_npi_ranges(
+            native,
+            db_schema,
+            "npi_address",
+            source_table_shards,
+            is_enabled=available_relation_map.get("npi_address", False),
+        ),
+        mrf_address_ranges=await _optional_npi_ranges(
+            native,
+            db_schema,
+            "mrf_address",
+            source_table_shards,
+            is_enabled=available_relation_map.get("mrf_address", False),
+        ),
+        doctor_clinician_address_ranges=await _optional_npi_ranges(
+            native,
+            db_schema,
+            "doctor_clinician_address",
+            source_table_shards,
+            is_enabled=available_relation_map.get("doctor_clinician_address", False),
+        ),
+        provider_enrollment_ffs_ranges=await _optional_npi_ranges(
+            native,
+            db_schema,
+            "provider_enrollment_ffs",
+            source_table_shards,
+            is_enabled=available_relation_map.get("provider_enrollment_ffs", False),
+        ),
+        cms_npd_address_ranges=await _optional_npi_ranges(
+            native,
+            db_schema,
+            "cms_npd_address",
+            source_table_shards,
+            is_enabled=available_relation_map.get("cms_npd_address", False),
+        ),
+        provider_directory_overlay_ranges=await _optional_npi_ranges(
+            native, db_schema, "provider_directory_address_overlay", source_table_shards, is_enabled=has_overlay_index
+        ),
+    )
+
+
+async def maybe_shard_source_selects(
+    native,
+    db_schema: str,
+    source_selects: list[str],
+    available_relation_map: dict[str, bool],
+    *,
+    source_table_shards: int,
+    test_limit_per_source: int | None,
+    partial_source_refresh: bool,
+    affected_group_table: str | None,
+) -> list[str]:
+    """Shard NPI-backed source queries for both full and partial Provider Directory builds."""
+    if source_table_shards <= 1 or test_limit_per_source:
+        return source_selects
+    if partial_source_refresh:
+        return await _partial_source_shards(
+            native,
+            db_schema,
+            source_selects,
+            available_relation_map,
+            source_table_shards=source_table_shards,
+            affected_group_table=affected_group_table,
+        )
+    return await _full_source_shards(
+        native,
+        db_schema,
+        source_selects,
+        available_relation_map,
+        source_table_shards=source_table_shards,
+    )

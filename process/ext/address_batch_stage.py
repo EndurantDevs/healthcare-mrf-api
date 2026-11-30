@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 
 from db.plan_release_storage import storage_identifier, storage_relation
@@ -100,7 +99,7 @@ def _page_end(headers):
 
 
 async def _write_native_page(database, table, start, end):
-    rows = list(
+    page_rows = list(
         await database.all(
             f"SELECT row_id,{','.join(ADDRESS_FIELDS)} FROM {table} "
             "WHERE row_id>:start AND row_id<=:end ORDER BY row_id",
@@ -108,20 +107,28 @@ async def _write_native_page(database, table, start, end):
             end=end,
         )
     )
-    prepared = await drain_operation(
-        asyncio.to_thread(address_batch.prepare_address_batch, [tuple(row[1:]) for row in rows]),
+    prepared_json = await drain_operation(
+        asyncio.to_thread(
+            address_batch.prepare_address_batch_json,
+            [tuple(page_row[1:]) for page_row in page_rows],
+            is_deduplicated=True,
+        ),
         preserve_cancellation=True,
     )
-    if prepared is None:
+    if prepared_json is None:
         return
-    accepted_rows = [(row[0], value) for row, value in zip(rows, prepared, strict=True) if value is not None]
+    accepted_rows = [
+        (page_row[0], encoded_fields)
+        for page_row, encoded_fields in zip(page_rows, prepared_json, strict=True)
+        if encoded_fields is not None
+    ]
     if accepted_rows:
         await database.status(
             f"UPDATE {table} t SET native_fields=CAST(p.fields AS jsonb) FROM "
             "unnest(CAST(:row_ids AS bigint[]),CAST(:native_fields AS text[])) p(row_id,fields) "
             "WHERE t.row_id=p.row_id",
-            row_ids=[row[0] for row in accepted_rows],
-            native_fields=[json.dumps(row[1], ensure_ascii=False, separators=(",", ":")) for row in accepted_rows],
+            row_ids=[accepted_row[0] for accepted_row in accepted_rows],
+            native_fields=[accepted_row[1] for accepted_row in accepted_rows],
         )
 
 

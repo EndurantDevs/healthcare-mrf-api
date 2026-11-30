@@ -335,21 +335,50 @@ fn retains_unicode_text_and_marks_only_affected_components_for_sql() {
 
 #[test]
 fn emits_exact_binary_copy_types_and_preserves_signed_ordinal_bytes() {
-    let rows = [(1, [None; 13]), (i64::MAX, [Some("\t\\N\n"); 13])];
+    let unicode_contact = [
+        Some(" Éxample "),
+        Some(" "),
+        Some(" "),
+        Some("v1"),
+        Some(" 12 Main St. "),
+        None,
+        Some(" New York "),
+        Some(" ny "),
+        Some("10001-1234"),
+        Some(" "),
+        Some(" None "),
+        Some("312.555.0102 x009"),
+        Some("\t"),
+    ];
+    let rows = [
+        (1, [None; 13]),
+        (2, unicode_contact),
+        (i64::MAX, [Some("\t\\N\n"); 13]),
+    ];
     let prepared = prepare_entity_address_rows(&input(&rows)).unwrap();
-    assert_eq!(prepared.row_count, 2);
+    assert_eq!(prepared.row_count, 3);
     let mut reader = CopyReader {
         input: &prepared.copy_bytes,
         offset: COPY_HEADER.len(),
     };
-    for ordinal in [1i64, i64::MAX] {
+    for (ordinal, raw_fields) in rows {
+        let expected = prepare_fields(raw_fields);
         assert_eq!(reader.take(2).unwrap(), &OUTPUT_WIDTH.to_be_bytes());
         assert_eq!(reader.field().unwrap().unwrap(), ordinal.to_be_bytes());
-        for _ in 0..24 {
-            reader.field().unwrap();
+        for expected_field in &expected.text {
+            assert_eq!(
+                reader.field().unwrap(),
+                expected_field.as_deref().map(str::as_bytes)
+            );
         }
-        assert_eq!(reader.field().unwrap(), Some([1u8].as_slice()));
-        assert_eq!(reader.field().unwrap(), Some([1u8].as_slice()));
+        assert_eq!(
+            reader.field().unwrap(),
+            Some([u8::from(expected.case_safe)].as_slice())
+        );
+        assert_eq!(
+            reader.field().unwrap(),
+            Some([u8::from(expected.contact_safe)].as_slice())
+        );
     }
     assert_eq!(reader.take(2).unwrap(), &(-1i16).to_be_bytes());
     assert_eq!(reader.offset, prepared.copy_bytes.len());

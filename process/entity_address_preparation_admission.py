@@ -283,7 +283,9 @@ async def create_stage_sql(db_schema, name, statement, *, row_scratch=None, **ph
 
     async def create(_session):
         """Keep admitted scratch unlogged until the complete family passes promotion."""
-        await native.db.status(re.sub(r"^(\s*CREATE\s+)TABLE\b", r"\1UNLOGGED TABLE", statement, count=1))
+        await native.db.status(
+            re.sub(r"^(\s*CREATE\s+)(?:UNLOGGED\s+)?TABLE\b", r"\1UNLOGGED TABLE", statement, count=1)
+        )
 
     await _finish_owned_operation(lambda: _create_owned_relation(db_schema, name, create, row_scratch, row_state))
 

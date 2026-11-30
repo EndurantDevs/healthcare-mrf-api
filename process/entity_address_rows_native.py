@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 CONTRACT = "entity_address_rows.v1"
-MAX_ROWS = 5_000
-MAX_INPUT_BYTES = 8 * 1024 * 1024
-MAX_COPY_BYTES = 16 * 1024 * 1024
+MAX_ROWS = 50_000
+MAX_INPUT_BYTES = 16 * 1024 * 1024
+MAX_COPY_BYTES = 32 * 1024 * 1024
 MAX_FIELD_BYTES = 1024 * 1024
 TEXT_COLUMNS = (
     "entity_name",

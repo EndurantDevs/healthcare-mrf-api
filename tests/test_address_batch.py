@@ -99,3 +99,67 @@ def test_field_and_batch_bytes_are_bounded(monkeypatch):
     monkeypatch.setattr(address_batch, "MAX_INPUT_BYTES", 7)
     with pytest.raises(ValueError, match="batch exceeds"):
         address_batch.prepare_address_batch([("éé", "abcd", None, None, None, None)])
+
+
+def test_json_batch_empty_and_overridden_prepare_delegate(monkeypatch):
+    monkeypatch.setattr(address_batch.address_fast, "_fast_module", lambda: pytest.fail("unexpected module lookup"))
+    assert address_batch.prepare_address_batch_json([]) == []
+
+    monkeypatch.setattr(address_batch, "prepare_address_batch", lambda rows: None)
+    assert address_batch.prepare_address_batch_json([ROW]) is None
+
+    monkeypatch.setattr(
+        address_batch,
+        "prepare_address_batch",
+        lambda rows: [_result(formatted_address="10 Main St, Boston, MA 02101"), None],
+    )
+    encoded = address_batch.prepare_address_batch_json([ROW, (None,) * 6])
+    assert encoded is not None and encoded[1] is None
+    assert '"formatted_address":"10 Main St, Boston, MA 02101"' in encoded[0]
+
+
+def test_json_batch_falls_back_when_fast_json_symbol_missing(monkeypatch):
+    _native(monkeypatch, lambda rows: [_result(city_norm="BOSTON")])
+    encoded = address_batch.prepare_address_batch_json([ROW])
+    assert encoded is not None and '"city_norm":"BOSTON"' in encoded[0]
+
+    monkeypatch.setattr(address_batch.address_fast, "_fast_module", lambda: None)
+    assert address_batch.prepare_address_batch_json([ROW]) is None
+
+
+def test_json_batch_deduplicates_or_passes_through_and_guards_errors(monkeypatch):
+    other = (None, None, "Boston", "MA", "02101", "US")
+    calls = []
+
+    def prepare_json(rows):
+        calls.append(list(rows))
+        return ['{"formatted_address":"10 Main St"}', None]
+
+    monkeypatch.setattr(
+        address_batch.address_fast,
+        "_fast_module",
+        lambda: SimpleNamespace(prepare_address_batch_json=prepare_json),
+    )
+    deduped_out = address_batch.prepare_address_batch_json([ROW, other], is_deduplicated=True)
+    assert deduped_out == ['{"formatted_address":"10 Main St"}', None]
+    expanded_out = address_batch.prepare_address_batch_json([ROW, other, ROW], is_deduplicated=False)
+    assert expanded_out == ['{"formatted_address":"10 Main St"}', None, '{"formatted_address":"10 Main St"}']
+    assert calls == [[ROW, other], [ROW, other]]
+
+    for invalid_output in ([], ["[]"], [123], (None,)):
+        monkeypatch.setattr(
+            address_batch.address_fast,
+            "_fast_module",
+            lambda out=invalid_output: SimpleNamespace(prepare_address_batch_json=lambda rows: out),
+        )
+        assert address_batch.prepare_address_batch_json([ROW]) is None
+
+    def fail_json(rows):
+        raise RuntimeError("json failure")
+
+    monkeypatch.setattr(
+        address_batch.address_fast,
+        "_fast_module",
+        lambda: SimpleNamespace(prepare_address_batch_json=fail_json),
+    )
+    assert address_batch.prepare_address_batch_json([ROW]) is None

@@ -4,15 +4,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterable, Sequence
 from typing import Any
 
 from process.ext import address_fast
 
-MAX_ROWS = 5_000
+MAX_ROWS = 25_000
 # Payload bytes; MAX_ROWS separately bounds fixed-width container overhead.
-MAX_INPUT_BYTES = 8 * 1024 * 1024
+MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_FIELD_BYTES = 1024 * 1024
 RESULT_FIELDS = frozenset(
     {
@@ -46,34 +47,46 @@ def is_native_available() -> bool:
     return callable(getattr(address_fast._fast_module(), "prepare_address_batch", None))
 
 
-def _bounded_rows(rows: Iterable[Sequence[Any]]) -> list[address_fast.AddressRow]:
+def _utf8_byte_length(field_text: str) -> int:
+    return len(field_text) if field_text.isascii() else len(field_text.encode("utf-8"))
+
+
+def _bounded_rows(address_rows: Iterable[Sequence[Any]]) -> list[address_fast.AddressRow]:
     prepared_rows = []
     input_bytes = 0
-    for row in rows:
+    for address_row in address_rows:
         if len(prepared_rows) == MAX_ROWS:
             raise ValueError("Address preparation batch exceeds row limit")
-        values = address_fast._row_tuple(row)
-        lengths = [len(value.encode("utf-8")) for value in values if value is not None]
+        normalized_tuple = address_fast._row_tuple(address_row)
+        lengths = [_utf8_byte_length(field_text) for field_text in normalized_tuple if field_text is not None]
         if any(length > MAX_FIELD_BYTES for length in lengths):
             raise ValueError("Address preparation field exceeds byte limit")
         input_bytes += sum(lengths)
         if input_bytes > MAX_INPUT_BYTES:
             raise ValueError("Address preparation batch exceeds byte limit")
-        prepared_rows.append(values)
+        prepared_rows.append(normalized_tuple)
     return prepared_rows
 
 
-def _is_valid_result(result: Any, expected_rows: int) -> bool:
+def _is_valid_result(batch_output: Any, expected_rows: int) -> bool:
     return (
-        type(result) is list
-        and len(result) == expected_rows
+        type(batch_output) is list
+        and len(batch_output) == expected_rows
         and all(
-            row is None
-            or type(row) is dict
-            and row.keys() == RESULT_FIELDS
-            and all(value is None or type(value) is str for value in row.values())
-            for row in result
+            entry is None
+            or type(entry) is dict
+            and entry.keys() == RESULT_FIELDS
+            and all(field_val is None or type(field_val) is str for field_val in entry.values())
+            for entry in batch_output
         )
+    )
+
+
+def _is_valid_json_result(batch_output: Any, expected_rows: int) -> bool:
+    return (
+        type(batch_output) is list
+        and len(batch_output) == expected_rows
+        and all(entry is None or type(entry) is str and entry.startswith("{") for entry in batch_output)
     )
 
 
@@ -87,12 +100,58 @@ def prepare_address_batch(rows: Iterable[Sequence[Any]]) -> list[dict[str, str |
         return None
     unique_rows = list(dict.fromkeys(prepared_rows))
     try:
-        result = native(unique_rows)
+        batch_output = native(unique_rows)
     except Exception:
         logger.warning("Native address preparation failed; retaining SQL fallback")
         return None
-    if not _is_valid_result(result, len(unique_rows)):
+    if not _is_valid_result(batch_output, len(unique_rows)):
         logger.warning("Native address preparation output differs; retaining SQL fallback")
         return None
-    by_input = dict(zip(unique_rows, result, strict=True))
-    return [None if by_input[row] is None else by_input[row].copy() for row in prepared_rows]
+    output_by_input = dict(zip(unique_rows, batch_output, strict=True))
+    return [
+        None if output_by_input[address_row] is None else output_by_input[address_row].copy()
+        for address_row in prepared_rows
+    ]
+
+
+_DEFAULT_PREPARE_ADDRESS_BATCH = prepare_address_batch
+
+
+def prepare_address_batch_json(
+    address_rows: Iterable[Sequence[Any]], *, is_deduplicated: bool = False
+) -> list[str | None] | None:
+    """Serialize prepared tuples directly in Rust unless prepare_address_batch is overridden."""
+    if prepare_address_batch is not _DEFAULT_PREPARE_ADDRESS_BATCH:
+        prepared_dicts = prepare_address_batch(address_rows)
+        if prepared_dicts is None:
+            return None
+        return [
+            None if entry is None else json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+            for entry in prepared_dicts
+        ]
+    prepared_rows = _bounded_rows(address_rows)
+    if not prepared_rows:
+        return []
+    fast_module = address_fast._fast_module()
+    native_json = getattr(fast_module, "prepare_address_batch_json", None)
+    if not callable(native_json):
+        prepared_dicts = prepare_address_batch(prepared_rows)
+        if prepared_dicts is None:
+            return None
+        return [
+            None if entry is None else json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+            for entry in prepared_dicts
+        ]
+    unique_rows = prepared_rows if is_deduplicated else list(dict.fromkeys(prepared_rows))
+    try:
+        encoded_rows = native_json(unique_rows)
+    except Exception:
+        logger.warning("Native JSON address preparation failed; retaining SQL fallback")
+        return None
+    if not _is_valid_json_result(encoded_rows, len(unique_rows)):
+        logger.warning("Native JSON address preparation output differs; retaining SQL fallback")
+        return None
+    if is_deduplicated:
+        return encoded_rows
+    encoded_by_input = dict(zip(unique_rows, encoded_rows, strict=True))
+    return [encoded_by_input[address_row] for address_row in prepared_rows]
