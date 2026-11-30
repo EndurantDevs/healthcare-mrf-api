@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
-from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 
@@ -16,6 +17,7 @@ from process.beam_directory_contract import (
     ADAPTER_ID,
     ENDPOINT_SCOPE,
     ENTRY_ID,
+    MAX_PROXY_CONCURRENCY,
     MAX_RADIUS,
     MAX_UNGEOCODABLE_ZIPS,
     MIN_RADIUS,
@@ -207,26 +209,99 @@ async def _fetch_or_replay(store, http_client, url, accumulator):
     return decoded, provenance["http_status"]
 
 
+def _client_max_concurrency(http_client) -> int:
+    return max(1, int(getattr(http_client, "max_concurrency", 1)))
+
+
+def _client_pipeline_concurrency(http_client) -> int:
+    return max(1, int(getattr(http_client, "pipeline_concurrency", _client_max_concurrency(http_client))))
+
+
+def _client_transport_snapshot(http_client):
+    snapshot_fn = getattr(http_client, "transport_snapshot", None)
+    return snapshot_fn() if callable(snapshot_fn) else None
+
+
+async def _fetch_many_or_replay(url_targets, store, http_client, accumulator, cancel_check):
+    """Resolve independent (request_target, url) pairs concurrently while preserving input order."""
+    if len(url_targets) <= 1 or _client_max_concurrency(http_client) <= 1:
+        resolved_responses = []
+        for request_target, url in url_targets:
+            await cancel_check()
+            decoded, status = await _fetch_or_replay(store, http_client, url, accumulator)
+            resolved_responses.append((request_target, decoded, status))
+        return resolved_responses
+    resolved_by_index = {}
+    pending_fetches = []
+    for index, (request_target, url) in enumerate(url_targets):
+        cached = store.lookup(url)
+        if cached is not None:
+            accumulator.cached_requests += 1
+            decoded, metadata = cached
+            resolved_by_index[index] = (request_target, decoded, metadata["http_status"])
+        else:
+            pending_fetches.append((index, request_target, url))
+    gate = asyncio.Semaphore(_client_max_concurrency(http_client))
+
+    async def _fetch_one(index, request_target, url):
+        async with gate:
+            await cancel_check()
+            decoded, raw, provenance = await http_client.get_json(url)
+            store.retain(raw, provenance)
+            accumulator.origin_requests += 1
+            return index, request_target, decoded, provenance["http_status"]
+
+    tasks = [
+        asyncio.create_task(_fetch_one(index, request_target, url)) for index, request_target, url in pending_fetches
+    ]
+    try:
+        for index, request_target, decoded, status in await asyncio.gather(*tasks):
+            resolved_by_index[index] = (request_target, decoded, status)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return [resolved_by_index[index] for index in range(len(url_targets))]
+
+
 async def _resolve_r1_splits(
     zip_code, store, http_client, accumulator, cancel_check, *, split_radius=MIN_RADIUS, required_radius=0.0
 ):
     """Split a capped single-ZIP query recursively along server filter dimensions."""
     accumulator.r1_split_zips += 1
-    queue = deque(next_split_queries(zip_code, {}, radius=split_radius))
-    while queue:
+    split_queries = list(next_split_queries(zip_code, {}, radius=split_radius))
+    while split_queries:
         await cancel_check()
-        target_zip, radius, filters = queue.popleft()
-        url = search_url(target_zip, radius, filters)
-        decoded, status = await _fetch_or_replay(store, http_client, url, accumulator)
-        accumulator.r1_split_queries += 1
-        require(status == 200, "beam_r1_split_status_invalid")
-        page = parse_search_response(decoded)
-        accumulator.record_page(page, query_zip=target_zip)
-        d_max = 0.0 if page.max_distance is None else page.max_distance
-        if page.is_capped and (d_max == 0.0 or d_max < required_radius):
-            if d_max > 0.0 and radius > MIN_RADIUS and len(filters) >= len(SPLIT_FILTER_ORDER):
-                continue
-            queue.extend(next_split_queries(target_zip, filters, radius=radius))
+        url_targets = [
+            (split_query, search_url(split_query[0], split_query[1], split_query[2])) for split_query in split_queries
+        ]
+        fetched_responses = await _fetch_many_or_replay(url_targets, store, http_client, accumulator, cancel_check)
+        next_queries = []
+        for (target_zip, radius, filters), decoded, status in fetched_responses:
+            accumulator.r1_split_queries += 1
+            require(status == 200, "beam_r1_split_status_invalid")
+            page = parse_search_response(decoded)
+            accumulator.record_page(page, query_zip=target_zip)
+            d_max = 0.0 if page.max_distance is None else page.max_distance
+            if page.is_capped and (d_max == 0.0 or d_max < required_radius):
+                if d_max > 0.0 and radius > MIN_RADIUS and len(filters) >= len(SPLIT_FILTER_ORDER):
+                    continue
+                next_queries.extend(next_split_queries(target_zip, filters, radius=radius))
+        split_queries = next_queries
+
+
+def _count_unseen_page_access_points(page, accumulator) -> int:
+    unseen = 0
+    for practice in page.practices:
+        distance = float(practice["attributes"]["distance_away"])
+        if page.is_capped and (page.max_distance is None or distance >= page.max_distance):
+            continue
+        for practice_id, ap_id in accumulator.active_pairs_for_practice(practice):
+            if ap_id not in accumulator.access_points.get(practice_id, {}):
+                unseen += 1
+    return unseen
 
 
 async def _verify_off_plan_completeness(
@@ -235,59 +310,61 @@ async def _verify_off_plan_completeness(
     """Probe deterministic off-plan ZCTAs at r=1 and require zero unseen active access points."""
     if verification_count <= 0:
         return {"checked_zips": 0, "missed_zips": [], "unseen_access_points": 0}
-    candidates = select_verification_zips(
-        points,
-        planner.queried,
-        count=min(len(points), verification_count + 25),
-        excluded_zips=planner.unqueryable,
+    candidates = list(
+        select_verification_zips(
+            points,
+            planner.queried,
+            count=min(len(points), verification_count + 25),
+            excluded_zips=planner.unqueryable,
+        )
     )
     checked = 0
     missed_zips = []
     unseen_count = 0
-    for zip_code in candidates:
-        if checked >= verification_count:
-            break
-        await cancel_check()
-        url = search_url(zip_code, MIN_RADIUS)
-        decoded, status = await _fetch_or_replay(store, http_client, url, accumulator)
-        if is_ungeocodable_response(status, decoded):
-            continue
-        page = parse_search_response(decoded)
-        accumulator.record_same_zip_distances(page, zip_code)
-        checked += 1
-        zip_missed = 0
-        for practice in page.practices:
-            distance = float(practice["attributes"]["distance_away"])
-            if page.is_capped and (page.max_distance is None or distance >= page.max_distance):
+    cursor = 0
+    while checked < verification_count and cursor < len(candidates):
+        needed = verification_count - checked
+        batch_zips = candidates[cursor : cursor + needed]
+        cursor += len(batch_zips)
+        url_items = [(zip_code, search_url(zip_code, MIN_RADIUS)) for zip_code in batch_zips]
+        for zip_code, decoded, status in await _fetch_many_or_replay(
+            url_items, store, http_client, accumulator, cancel_check
+        ):
+            if checked >= verification_count:
+                break
+            if is_ungeocodable_response(status, decoded):
                 continue
-            for practice_id, ap_id in accumulator.active_pairs_for_practice(practice):
-                if ap_id not in accumulator.access_points.get(practice_id, {}):
-                    zip_missed += 1
-                    unseen_count += 1
-        if zip_missed > 0:
-            missed_zips.append(zip_code)
+            page = parse_search_response(decoded)
+            accumulator.record_same_zip_distances(page, zip_code)
+            checked += 1
+            zip_missed = _count_unseen_page_access_points(page, accumulator)
+            unseen_count += zip_missed
+            if zip_missed > 0:
+                missed_zips.append(zip_code)
     require(unseen_count == 0, "beam_off_plan_completeness_failed")
     return {"checked_zips": checked, "missed_zips": missed_zips, "unseen_access_points": unseen_count}
 
 
-async def _report_progress(callback, *, phase, planner, accumulator):
+async def _report_progress(callback, *, phase, planner, accumulator, http_client=None):
     if callback is None:
         return
     total_zctas = len(planner.points)
     covered_zctas = total_zctas - len(planner.uncovered)
-    await callback(
-        {
-            "phase": phase,
-            "total_zctas": total_zctas,
-            "covered_zctas": covered_zctas,
-            "uncovered_zctas": len(planner.uncovered),
-            "cover_queries": accumulator.cover_queries,
-            "origin_requests": accumulator.origin_requests,
-            "cached_requests": accumulator.cached_requests,
-            "capped_queries": accumulator.capped_queries,
-            "practices_observed": len(accumulator.practices),
-        }
-    )
+    transport = _client_transport_snapshot(http_client) if http_client is not None else None
+    progress_map = {
+        "phase": phase,
+        "total_zctas": total_zctas,
+        "covered_zctas": covered_zctas,
+        "uncovered_zctas": len(planner.uncovered),
+        "cover_queries": accumulator.cover_queries,
+        "origin_requests": accumulator.origin_requests,
+        "cached_requests": accumulator.cached_requests,
+        "capped_queries": accumulator.capped_queries,
+        "practices_observed": len(accumulator.practices),
+    }
+    if transport is not None:
+        progress_map["transport"] = transport
+    await callback(progress_map)
 
 
 def _require_complete_coverage(planner, accumulator):
@@ -325,7 +402,7 @@ async def _resolve_max_radius_incomplete(planner, store, http_client, accumulato
             planner.certify_max_radius_fallback(zip_code)
 
 
-def _finalize_capture(store, bundle, planner, accumulator, verification):
+def _finalize_capture(store, bundle, planner, accumulator, verification, *, transport=None):
     _require_complete_coverage(planner, accumulator)
     outputs_by_family = {}
     for family in sorted(RESOURCE_TYPES):
@@ -357,6 +434,7 @@ def _finalize_capture(store, bundle, planner, accumulator, verification):
         "network_counts": bundle.network_counts,
         "normalization_stats": bundle.stats,
         "off_plan_verification": verification,
+        **({"transport": transport} if transport is not None else {}),
     }
     manifest_base_map = {
         "capture_id": store.capture_id,
@@ -372,50 +450,135 @@ def _finalize_capture(store, bundle, planner, accumulator, verification):
     return CompletedBeamCapture(path=store.path, manifest=manifest_map, capture_id=store.capture_id)
 
 
+@dataclass(frozen=True)
+class _CoverRuntime:
+    """Shared state for sequential and pipelined cover-loop response application."""
+
+    planner: BeamCoverPlanner
+    store: BeamCaptureStore
+    http_client: Any
+    accumulator: _BeamCaptureAccumulator
+    progress_callback: Any
+    cancel_check: Any
+
+
+async def _apply_cover_response(runtime: _CoverRuntime, zip_code, radius, decoded, status):
+    planner = runtime.planner
+    accumulator = runtime.accumulator
+    accumulator.cover_queries += 1
+    if is_ungeocodable_response(status, decoded):
+        planner.mark_ungeocodable(zip_code)
+        accumulator.ungeocodable_zips.append(zip_code)
+        require(len(accumulator.ungeocodable_zips) <= MAX_UNGEOCODABLE_ZIPS, "beam_ungeocodable_limit_exceeded")
+    else:
+        page = parse_search_response(decoded)
+        if page.is_capped:
+            accumulator.capped_queries += 1
+        accumulator.record_page(page, query_zip=zip_code)
+        _newly_covered, needs_r1_split = planner.apply_result(zip_code, radius, page)
+        if needs_r1_split:
+            origin = planner.by_zip[zip_code]
+            is_over_max = required_self_radius(origin) > MAX_RADIUS
+            split_radius = (
+                MIN_RADIUS if is_over_max else min(MAX_RADIUS, max(MIN_RADIUS, math.ceil(origin.extent_miles)))
+            )
+            await _resolve_r1_splits(
+                zip_code,
+                runtime.store,
+                runtime.http_client,
+                accumulator,
+                runtime.cancel_check,
+                split_radius=split_radius,
+                required_radius=0.0 if is_over_max else required_self_radius(origin),
+            )
+            if is_over_max:
+                planner.max_radius_incomplete.add(zip_code)
+            else:
+                planner.mark_covered(zip_code)
+    if accumulator.cover_queries % _PROGRESS_INTERVAL == 0:
+        await _report_progress(
+            runtime.progress_callback,
+            phase="cover",
+            planner=planner,
+            accumulator=accumulator,
+            http_client=runtime.http_client,
+        )
+
+
+async def _fill_cover_pipeline(runtime: _CoverRuntime, in_flight_by_task, in_flight_radius_by_zip):
+    while len(in_flight_by_task) < _client_pipeline_concurrency(runtime.http_client):
+        step = runtime.planner.next_independent_query(in_flight_radius_by_zip)
+        if step is None:
+            return
+        zip_code, radius = step
+        url = search_url(zip_code, radius)
+        cached = runtime.store.lookup(url)
+        if cached is not None:
+            runtime.accumulator.cached_requests += 1
+            decoded, metadata = cached
+            await _apply_cover_response(runtime, zip_code, radius, decoded, metadata["http_status"])
+            continue
+        in_flight_radius_by_zip[zip_code] = radius
+        in_flight_by_task[asyncio.create_task(runtime.http_client.get_json(url))] = (zip_code, radius)
+
+
+async def _run_cover_loop_concurrent(runtime: _CoverRuntime):
+    in_flight_by_task: dict[asyncio.Task, tuple[str, int]] = {}
+    in_flight_radius_by_zip: dict[str, int] = {}
+    try:
+        while True:
+            await runtime.cancel_check()
+            await _fill_cover_pipeline(runtime, in_flight_by_task, in_flight_radius_by_zip)
+            if not in_flight_by_task:
+                break
+            done_tasks, _pending_tasks = await asyncio.wait(in_flight_by_task, return_when=asyncio.FIRST_COMPLETED)
+            for completed_task in sorted(done_tasks, key=lambda task: in_flight_by_task[task]):
+                zip_code, radius = in_flight_by_task.pop(completed_task)
+                in_flight_radius_by_zip.pop(zip_code, None)
+                decoded, raw, provenance = completed_task.result()
+                runtime.store.retain(raw, provenance)
+                runtime.accumulator.origin_requests += 1
+                await _apply_cover_response(runtime, zip_code, radius, decoded, provenance["http_status"])
+    finally:
+        if in_flight_by_task:
+            for pending_task in in_flight_by_task:
+                if not pending_task.done():
+                    pending_task.cancel()
+            await asyncio.gather(*in_flight_by_task, return_exceptions=True)
+
+
 async def _run_cover_loop(planner, store, http_client, accumulator, *, progress_callback, cancel_check):
+    runtime = _CoverRuntime(
+        planner=planner,
+        store=store,
+        http_client=http_client,
+        accumulator=accumulator,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+    if _client_max_concurrency(http_client) > 1:
+        await _run_cover_loop_concurrent(runtime)
+        return
     while (step := planner.next_query()) is not None:
         await cancel_check()
         zip_code, radius = step
         url = search_url(zip_code, radius)
         decoded, status = await _fetch_or_replay(store, http_client, url, accumulator)
-        accumulator.cover_queries += 1
-        if is_ungeocodable_response(status, decoded):
-            planner.mark_ungeocodable(zip_code)
-            accumulator.ungeocodable_zips.append(zip_code)
-            require(len(accumulator.ungeocodable_zips) <= MAX_UNGEOCODABLE_ZIPS, "beam_ungeocodable_limit_exceeded")
-        else:
-            page = parse_search_response(decoded)
-            if page.is_capped:
-                accumulator.capped_queries += 1
-            accumulator.record_page(page, query_zip=zip_code)
-            _newly_covered, needs_r1_split = planner.apply_result(zip_code, radius, page)
-            if needs_r1_split:
-                origin = planner.by_zip[zip_code]
-                is_over_max = required_self_radius(origin) > MAX_RADIUS
-                split_radius = (
-                    MIN_RADIUS if is_over_max else min(MAX_RADIUS, max(MIN_RADIUS, math.ceil(origin.extent_miles)))
-                )
-                await _resolve_r1_splits(
-                    zip_code,
-                    store,
-                    http_client,
-                    accumulator,
-                    cancel_check,
-                    split_radius=split_radius,
-                    required_radius=0.0 if is_over_max else required_self_radius(origin),
-                )
-                if is_over_max:
-                    planner.max_radius_incomplete.add(zip_code)
-                else:
-                    planner.mark_covered(zip_code)
-        if accumulator.cover_queries % _PROGRESS_INTERVAL == 0:
-            await _report_progress(progress_callback, phase="cover", planner=planner, accumulator=accumulator)
+        await _apply_cover_response(runtime, zip_code, radius, decoded, status)
 
 
-async def _wait_existing_pause(store, http_client):
+async def _wait_existing_pause(store, http_client, proxy_binding=None):
     pause_state = store.pause_state()
     if pause_state is None:
         return
+    cooldowns = pause_state.get("cooldowns")
+    if (
+        proxy_binding is not None
+        and isinstance(cooldowns, dict)
+        and callable(getattr(proxy_binding, "restore_cooldowns", None))
+        and cooldowns.get("pool_revision") == getattr(proxy_binding, "pool_revision", None)
+    ):
+        proxy_binding.restore_cooldowns(cooldowns)
     remaining = (datetime.fromisoformat(pause_state["not_before"]) - datetime.now(UTC)).total_seconds()
     if remaining > 0:
         await http_client.wait(remaining)
@@ -436,7 +599,11 @@ async def _collect_with_session(zcta_points, store, proxy_binding, options, prog
     planner = BeamCoverPlanner(zcta_points)
     accumulator = _BeamCaptureAccumulator()
     is_session_owned = options.session is None
-    client_session = aiohttp.ClientSession() if is_session_owned else options.session
+    if is_session_owned:
+        connector = aiohttp.TCPConnector(limit=max(4, MAX_PROXY_CONCURRENCY * 2), limit_per_host=0)
+        client_session = aiohttp.ClientSession(connector=connector)
+    else:
+        client_session = options.session
     try:
         http_client = options.http_client_factory(
             client_session,
@@ -444,7 +611,7 @@ async def _collect_with_session(zcta_points, store, proxy_binding, options, prog
             pause=store.pause,
             cancel_check=check_cancel,
         )
-        await _wait_existing_pause(store, http_client)
+        await _wait_existing_pause(store, http_client, proxy_binding)
         await _run_cover_loop(
             planner,
             store,
@@ -461,7 +628,9 @@ async def _collect_with_session(zcta_points, store, proxy_binding, options, prog
             cancel_check=check_cancel,
         )
         _require_complete_coverage(planner, accumulator)
-        await _report_progress(progress_callback, phase="verify", planner=planner, accumulator=accumulator)
+        await _report_progress(
+            progress_callback, phase="verify", planner=planner, accumulator=accumulator, http_client=http_client
+        )
         verification = await _verify_off_plan_completeness(
             zcta_points,
             planner,
@@ -472,10 +641,11 @@ async def _collect_with_session(zcta_points, store, proxy_binding, options, prog
             cancel_check=check_cancel,
         )
         _require_complete_coverage(planner, accumulator)
+        transport = _client_transport_snapshot(http_client)
     finally:
         if is_session_owned:
             await client_session.close()
-    return planner, accumulator, verification
+    return planner, accumulator, verification, transport
 
 
 async def capture_beam_directory(
@@ -507,7 +677,7 @@ async def capture_beam_directory(
         completed = store.load_complete()
         if completed is not None:
             return CompletedBeamCapture(path=store.path, manifest=completed, capture_id=store.capture_id)
-        planner, accumulator, verification = await _collect_with_session(
+        planner, accumulator, verification, transport = await _collect_with_session(
             zcta_points, store, proxy_binding, resolved, progress_callback, check_cancel
         )
         require(bool(accumulator.practices), "beam_capture_empty")
@@ -519,6 +689,6 @@ async def capture_beam_directory(
             and bundle.counts_by_family["PractitionerRole"] > 0,
             "beam_capture_empty",
         )
-        return _finalize_capture(store, bundle, planner, accumulator, verification)
+        return _finalize_capture(store, bundle, planner, accumulator, verification, transport=transport)
     finally:
         store.release()

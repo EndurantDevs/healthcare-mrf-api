@@ -258,6 +258,52 @@ class BeamCoverPlanner:
             heapq.heappush(self._heap, (-actual, zip_code))
         return None
 
+    def _is_spatially_independent(self, zip_code, radius, in_flight_radius_by_zip):
+        if zip_code in in_flight_radius_by_zip:
+            return False
+        point = self.by_zip[zip_code]
+        for other_zip, other_radius in in_flight_radius_by_zip.items():
+            other = self.by_zip[other_zip]
+            min_separation = (
+                radius + other_radius + point.extent_miles + other.extent_miles + CERTIFICATION_PADDING_MILES
+            )
+            if distance_miles(point.latitude, point.longitude, other.latitude, other.longitude) <= min_separation:
+                return False
+        return True
+
+    def next_independent_query(self, in_flight_radius_by_zip, *, max_scan=256):
+        """Select the highest-gain uncovered query whose disk cannot overlap any in-flight query."""
+        if not in_flight_radius_by_zip:
+            return self.next_query()
+        deferred_entries = []
+        selected = None
+        scanned = 0
+        try:
+            while self._heap and scanned < max_scan:
+                neg_cached, zip_code = heapq.heappop(self._heap)
+                if (
+                    zip_code not in self.uncovered
+                    or zip_code in self.unqueryable
+                    or zip_code in self.max_radius_incomplete
+                ):
+                    continue
+                actual = self._gain(zip_code)
+                if actual == 0:
+                    continue
+                if actual != -neg_cached:
+                    heapq.heappush(self._heap, (-actual, zip_code))
+                    continue
+                scanned += 1
+                radius = self.r_est[zip_code]
+                if self._is_spatially_independent(zip_code, radius, in_flight_radius_by_zip):
+                    selected = (zip_code, radius)
+                    break
+                deferred_entries.append((-actual, zip_code))
+        finally:
+            for deferred_entry in deferred_entries:
+                heapq.heappush(self._heap, deferred_entry)
+        return selected
+
     def mark_ungeocodable(self, zip_code):
         """Remove an unmapped ZIP from future query selection without certifying neighbors."""
         self.unqueryable.add(zip_code)
