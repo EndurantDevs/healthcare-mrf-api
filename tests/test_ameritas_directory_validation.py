@@ -165,10 +165,10 @@ def _ambiguous_npi_fixture():
     """Populate a synthetic reference index with cross-surname and multi-NPI collisions."""
     cand_dmd_by_field = {
         "npi": VALID_NPI_ONE,
-        "l1": "DOE",
-        "f1": "JANE",
-        "m1": "",
-        "sex": "F",
+        "provider_last_name": "DOE",
+        "provider_first_name": "JANE",
+        "provider_middle_name": "",
+        "provider_sex_code": "F",
         "cred": "D.M.D.",
         "tax": [],
     }
@@ -178,15 +178,22 @@ def _ambiguous_npi_fixture():
     ref_index = npi_mod.empty_reference_index()
     ref_index["publisher_meta_by_npi"][VALID_NPI_ONE] = (1, {"DOE", "JANE"})
     ref_index["cands_by_state_last"]["TX", "ALPHA"].append(
-        {**cand_dmd_by_field, "npi": VALID_NPI_TWO, "l1": "ALPHA", "f1": "KIM"}
+        {**cand_dmd_by_field, "npi": VALID_NPI_TWO, "provider_last_name": "ALPHA", "provider_first_name": "KIM"}
     )
     ref_index["cands_by_state_last"]["TX", "BETA"].append(
-        {**cand_dmd_by_field, "npi": VALID_NPI_TWO, "l1": "ALPHA", "f1": "KIM", "l2": "BETA", "f2": "KIM"}
+        {
+            **cand_dmd_by_field,
+            "npi": VALID_NPI_TWO,
+            "provider_last_name": "ALPHA",
+            "provider_first_name": "KIM",
+            "provider_other_last_name": "BETA",
+            "provider_other_first_name": "KIM",
+        }
     )
     ref_index["cands_by_pk"][pk_amb].extend(
         [
-            {**cand_dmd_by_field, "npi": VALID_NPI_ONE, "l1": "GAMMA", "f1": "LEE"},
-            {**cand_dmd_by_field, "npi": VALID_NPI_TWO, "l1": "GAMMA", "f1": "LEE"},
+            {**cand_dmd_by_field, "npi": VALID_NPI_ONE, "provider_last_name": "GAMMA", "provider_first_name": "LEE"},
+            {**cand_dmd_by_field, "npi": VALID_NPI_TWO, "provider_last_name": "GAMMA", "provider_first_name": "LEE"},
         ]
     )
     for last_tok, given_tok, ph_list, zp_list in [
@@ -199,8 +206,8 @@ def _ambiguous_npi_fixture():
                 {
                     **cand_dmd_by_field,
                     "npi": npi_val,
-                    "l1": last_tok,
-                    "f1": given_tok,
+                    "provider_last_name": last_tok,
+                    "provider_first_name": given_tok,
                     "phones": ph_list,
                     "zips": zp_list,
                 }
@@ -220,6 +227,7 @@ async def test_npi_resolution_remaining_branches(monkeypatch):
     cand_md_by_field = {**cand_dmd_by_field, "cred": "MD"}
     assert npi_mod._is_dental_candidate(cand_dmd_by_field) and not npi_mod._is_dental_candidate(cand_md_by_field)
     assert not npi_mod.is_exact_clinician_match("DOE", ["JANE"], cand_dmd_by_field, "M")
+    assert npi_mod.is_exact_clinician_match("GLEN", ["ASTER"], {"l2": "Glen", "f1": "Aster", "sex": "F"}, "F")
 
     out_by_ain = {
         ain: (npi, tier)

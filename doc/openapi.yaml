@@ -3442,6 +3442,17 @@ paths:
           schema:
             type: string
           description: Phone number; punctuation is ignored.
+        - name: clinician_name
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 160}
+          description: |
+            Filter individual clinicians by their NPPES legal or alternate name. Use
+            `Last, First Middle` for compound surnames, or `First Middle Last` for
+            simple surnames. Supply a locator. At an exact address or premise,
+            spelling, compound-name, initial and middle-name rules also apply.
+            Phone and geographic searches require compatible full names. Stronger
+            name matches appear first, with the usual locator ranking within a rule.
         - name: entity_type_code
           in: query
           schema:
@@ -3513,6 +3524,11 @@ paths:
                         With `include_sources=true`, `mrf_sources` and
                         `mrf_source_count` describe only this candidate's
                         selected address.
+                      properties:
+                        clinician_name_match:
+                          type: string
+                          enum: [exact, mid_mismatch, compound_last, relaxed_first, surname_typo]
+                          description: Name evidence for this candidate when a clinician name was supplied.
                   total:
                     type: integer
                   query:
