@@ -131,3 +131,199 @@ async def test_stage2_prepare_precedes_candidate_copy(monkeypatch):
     assert events == [("acquire", "root-1", False), "prepare", "write_scope", "copy"]
     assert summary[0] == [ameritas.SOURCE_ID] and summary[2] == counts_by_family
     copied_db.close()
+
+
+def _stopped_locator_fixture(*, status="acquiring", header_run_id="run_attempt_2"):
+    """Build synthetic locator checkpoint and candidate header fixtures for crash recovery tests."""
+    checkpoint = SimpleNamespace(
+        source_ids=(ameritas.SOURCE_ID,),
+        canonical_api_base=ameritas.ENDPOINT_SCOPE,
+        acquisition_root_run_id="run_root_1",
+        retry_of_run_id="run_attempt_3",
+        owner_run_id="run_attempt_4",
+        dataset_id="pdds_test_candidate",
+    )
+    binding_by_field = {
+        "contract": "generic-source-detached-by-name-v1",
+        "phase": "loading",
+        "ordinal": 0,
+        "resets": {"*": 0},
+        "relationship_sha256": None,
+        "admission": None,
+        "auxiliary": None,
+        "storage": {"catalog_schema": "mrf", "storage_schema": "fhir_synthetic_v1"},
+        "tables": {
+            "resource_input": {"schema": "fhir_synthetic_v1", "name": "pdgs_test_ri"},
+            "witness_input": {"schema": "fhir_synthetic_v1", "name": "pdgs_test_wi"},
+        },
+        "identity": {
+            "dataset_id": "pdds_test_candidate",
+            "endpoint_id": "ep_test",
+            "acquisition_root_run_id": "run_root_1",
+            "metadata": {"source_ids": [ameritas.SOURCE_ID]},
+        },
+    }
+    header_by_field = {
+        "dataset_id": "pdds_test_candidate",
+        "endpoint_id": "ep_test",
+        "acquisition_root_run_id": "run_root_1",
+        "import_run_id": header_run_id,
+        "status": status,
+        "is_current": False,
+        "resource_count": 0,
+        "published_at": None,
+        "validated_at": None,
+        "dataset_hash": None,
+        "completion_proof_json": None,
+        "completion_proof_sha256": None,
+        "candidate_storage_json": binding_by_field,
+        "publication_metadata_json": {"resource_hash_contract": "semantic_content_v4"},
+    }
+    return checkpoint, header_by_field
+
+
+def _fake_session_factory(session_obj):
+    """Wrap an async session mock in an async context manager matching SQLAlchemy session_factory."""
+
+    @asynccontextmanager
+    async def open_session():
+        yield session_obj
+
+    return open_session
+
+
+def _prior_lineage_rows(*, active=False, broken_chain=False):
+    """Build synthetic mrf.import_run rows for root-lineage verification tests."""
+    return [
+        {
+            "run_id": "run_attempt_4",
+            "status": "running",
+            "finished_at": None,
+            "retry_of_run_id": "run_attempt_3",
+            "source_ids": [ameritas.SOURCE_ID],
+        },
+        {
+            "run_id": "run_attempt_3",
+            "status": "running" if active else "failed",
+            "finished_at": None if active else "2026-11-30T01:00:00Z",
+            "retry_of_run_id": "missing_parent" if broken_chain else "run_attempt_2",
+            "source_ids": [ameritas.SOURCE_ID],
+        },
+        {
+            "run_id": "run_attempt_2",
+            "status": "failed",
+            "finished_at": "2026-11-30T00:30:00Z",
+            "retry_of_run_id": "run_root_1",
+            "source_ids": [ameritas.SOURCE_ID],
+        },
+        {
+            "run_id": "run_root_1",
+            "status": "failed",
+            "finished_at": "2026-11-30T00:10:00Z",
+            "retry_of_run_id": None,
+            "source_ids": [ameritas.SOURCE_ID],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_stopped_locator_candidate_guards(monkeypatch):
+    """Reject reconciliation when lineage is missing, active, broken, or unrelated."""
+    from contextlib import nullcontext
+
+    from process import provider_directory_source_failure_control as failure_ctrl
+
+    checkpoint, header_by_field = _stopped_locator_fixture()
+    assert await failure_ctrl.reconcile_stopped_locator_candidate(directory, {}, "ds", "ep_test", checkpoint) == {}
+    ready_by_field = {**header_by_field, "status": "failed", "import_run_id": "run_attempt_3"}
+    assert (
+        await failure_ctrl.reconcile_stopped_locator_candidate(
+            directory, ready_by_field, "pdds_test_candidate", "ep_test", checkpoint
+        )
+        is ready_by_field
+    )
+
+    no_sf_dir = SimpleNamespace(db=SimpleNamespace(session_factory=None), _clean_text=directory._clean_text)
+    assert (
+        await failure_ctrl.reconcile_stopped_locator_candidate(
+            no_sf_dir, header_by_field, "pdds_test_candidate", "ep_test", checkpoint
+        )
+        is header_by_field
+    )
+
+    fake_sess = SimpleNamespace(begin=lambda: nullcontext(), execute=AsyncMock())
+    fake_dir = SimpleNamespace(
+        db=SimpleNamespace(session_factory=_fake_session_factory(fake_sess)),
+        _schema=lambda: "mrf",
+        _clean_text=directory._clean_text,
+    )
+    monkeypatch.setattr("process.provider_directory_projection_stage._copy_driver", AsyncMock(return_value=object()))
+    for run_rows in (_prior_lineage_rows(active=True), _prior_lineage_rows(broken_chain=True)):
+        monkeypatch.setattr(failure_ctrl.storage, "_read_transition_runs", AsyncMock(return_value=run_rows))
+        assert (
+            await failure_ctrl.reconcile_stopped_locator_candidate(
+                fake_dir, header_by_field, "pdds_test_candidate", "ep_test", checkpoint
+            )
+            is header_by_field
+        )
+    monkeypatch.setattr(failure_ctrl.storage, "_read_transition_runs", AsyncMock(return_value=_prior_lineage_rows()))
+    alien_by_field = {**header_by_field, "import_run_id": "run_other"}
+    assert (
+        await failure_ctrl.reconcile_stopped_locator_candidate(
+            fake_dir, alien_by_field, "pdds_test_candidate", "ep_test", checkpoint
+        )
+        is alien_by_field
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_stopped_locator_candidate_reclaims_crashed_ancestor(monkeypatch):
+    """Transition an interrupted ancestor locator header to failed so retry selection succeeds."""
+    from contextlib import nullcontext
+
+    from process import provider_directory_source_failure_control as failure_ctrl
+
+    checkpoint, header_by_field = _stopped_locator_fixture()
+    reconciled_by_field = {**header_by_field, "status": "failed", "import_run_id": "run_attempt_3"}
+    fake_sess = SimpleNamespace(begin=lambda: nullcontext(), execute=AsyncMock())
+    monkeypatch.setattr(directory.db, "session_factory", _fake_session_factory(fake_sess))
+    monkeypatch.setattr("process.provider_directory_projection_stage._copy_driver", AsyncMock(return_value=object()))
+    monkeypatch.setattr(failure_ctrl.storage, "_read_transition_runs", AsyncMock(return_value=_prior_lineage_rows()))
+    monkeypatch.setattr(failure_ctrl, "source_transaction", lambda _db: nullcontext())
+    monkeypatch.setattr(failure_ctrl, "require_storage_schema", lambda *_args: None)
+    monkeypatch.setattr(failure_ctrl.storage, "_validate_binding", lambda *_a, **_k: None)
+    monkeypatch.setattr(failure_ctrl.storage, "_verify_tables", AsyncMock())
+    monkeypatch.setattr(failure_ctrl, "_committed_resource_count", AsyncMock(return_value=0))
+
+    conn_missing = SimpleNamespace(fetchrow=AsyncMock(return_value=None))
+    pub_missing = SimpleNamespace(connection=conn_missing, policy=SimpleNamespace(schema="fhir_synthetic_v1"))
+    monkeypatch.setattr(failure_ctrl, "bound_publisher", lambda: pub_missing)
+    assert (
+        await failure_ctrl.reconcile_stopped_locator_candidate(
+            directory, header_by_field, "pdds_test_candidate", "ep_test", checkpoint
+        )
+        is header_by_field
+    )
+
+    conn_ok = SimpleNamespace(
+        fetchrow=AsyncMock(return_value=header_by_field),
+        execute=AsyncMock(return_value="UPDATE 1"),
+    )
+    pub_ok = SimpleNamespace(connection=conn_ok, policy=SimpleNamespace(schema="fhir_synthetic_v1"))
+    monkeypatch.setattr(failure_ctrl, "bound_publisher", lambda: pub_ok)
+    monkeypatch.setattr(directory, "_endpoint_dataset_state", AsyncMock(return_value=reconciled_by_field))
+    monkeypatch.setattr(directory, "_checkpoint_candidate_dataset_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(directory, "_previous_endpoint_dataset_id", AsyncMock(return_value=None))
+    profile = directory.EndpointDatasetVerificationProfile(is_twin_root_required=False)
+    selected = await directory._select_resumable_endpoint_dataset_candidate(
+        header_by_field,
+        "pdds_test_candidate",
+        "ep_test",
+        ameritas.RESOURCE_TYPES,
+        "run_root_1",
+        "run_attempt_3",
+        checkpoint,
+        profile,
+    )
+    assert selected.repair_empty_orphan is True
+    conn_ok.execute.assert_awaited_once()
