@@ -29,14 +29,14 @@ def retry_locator(checkpoint):
     return None
 
 
-def is_failed_locator_capture_retry(existing_by_field, checkpoint):
-    """Select only a stopped unpublished locator candidate belonging to the immediate parent."""
+def _is_unpublished_locator_header(existing_by_field, checkpoint, statuses):
     return bool(
         retry_locator(checkpoint) is not None
         and checkpoint.owner_run_id not in (checkpoint.retry_of_run_id, checkpoint.acquisition_root_run_id)
         and existing_by_field.get("acquisition_root_run_id") == checkpoint.acquisition_root_run_id
-        and existing_by_field.get("import_run_id") == checkpoint.retry_of_run_id
-        and existing_by_field.get("status") == "failed"
+        and bool(existing_by_field.get("import_run_id"))
+        and existing_by_field.get("import_run_id") != checkpoint.owner_run_id
+        and existing_by_field.get("status") in statuses
         and existing_by_field.get("is_current") is False
         and type(existing_by_field.get("resource_count")) is int
         and existing_by_field.get("resource_count") >= 0
@@ -51,6 +51,124 @@ def is_failed_locator_capture_retry(existing_by_field, checkpoint):
             )
         )
     )
+
+
+def is_failed_locator_capture_retry(existing_by_field, checkpoint):
+    """Select only a stopped unpublished locator candidate belonging to the immediate parent."""
+    return (
+        _is_unpublished_locator_header(existing_by_field, checkpoint, ("failed",))
+        and existing_by_field.get("import_run_id") == checkpoint.retry_of_run_id
+    )
+
+
+async def _read_failed_locator_ancestors(directory, checkpoint):
+    """Return verified failed ancestor run IDs when no sibling run in the root is active."""
+    from sqlalchemy import text
+
+    from process.provider_directory_projection_stage import _copy_driver
+
+    session_factory = getattr(directory.db, "session_factory", None)
+    if not callable(session_factory):
+        return ()
+    async with session_factory() as session, session.begin():
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        reader = await _copy_driver(session)
+        run_rows = await storage._read_transition_runs(reader, directory._schema(), checkpoint.acquisition_root_run_id)
+    prior_rows = [row for row in run_rows if row["run_id"] != checkpoint.owner_run_id]
+    is_settled_failed = bool(prior_rows) and all(
+        row["status"] == "failed"
+        and row["finished_at"] is not None
+        and storage._json(row["source_ids"]) == list(checkpoint.source_ids)
+        for row in prior_rows
+    )
+    if not is_settled_failed:
+        return ()
+    try:
+        return storage._transition_run_ancestors(
+            prior_rows, checkpoint.acquisition_root_run_id, checkpoint.retry_of_run_id
+        )
+    except ValueError, RuntimeError, storage.GenericCandidateError:
+        return ()
+
+
+async def _validated_stopped_locator_binding(connection, policy, raw_binding, dataset_id, endpoint_id, root_run_id):
+    binding = storage._binding_json(raw_binding, policy.schema)
+    identity_by_field = binding.get("identity") if type(binding) is dict else None
+    storage._require(
+        type(binding) is dict
+        and binding.get("contract") == storage.NAMED_ISOLATED_CONTRACT
+        and type(identity_by_field) is dict
+        and identity_by_field.get("dataset_id") == dataset_id
+        and identity_by_field.get("endpoint_id") == endpoint_id
+        and identity_by_field.get("acquisition_root_run_id") == root_run_id,
+        "locator_reconcile_contract_invalid",
+    )
+    storage._validate_binding(binding, identity_by_field, phases=("loading", "prepared"))
+    await storage._verify_tables(connection, policy, binding)
+    return await _committed_resource_count(connection, policy, binding)
+
+
+async def _has_marked_stopped_locator_header(directory, dataset_id, endpoint_id, checkpoint, ancestor_run_ids):
+    """Transition an interrupted unpublished locator header to failed on the verified parent."""
+    async with source_transaction(directory.db):
+        publisher = bound_publisher()
+        connection, policy = publisher.connection, publisher.policy
+        require_storage_schema(publisher, directory._schema())
+        header = storage_relation(policy.schema, storage.HEADER)
+        previous = await connection.fetchrow(
+            f"SELECT endpoint_id,acquisition_root_run_id,import_run_id,status,is_current,resource_count,"
+            f"published_at,validated_at,dataset_hash,completion_proof_json,completion_proof_sha256,"
+            f"candidate_storage_json FROM {header} WHERE dataset_id=$1 FOR UPDATE",
+            dataset_id,
+        )
+        if (
+            previous is None
+            or previous["endpoint_id"] != endpoint_id
+            or previous["import_run_id"] not in ancestor_run_ids
+            or not _is_unpublished_locator_header(dict(previous), checkpoint, ("acquiring", "failed"))
+        ):
+            return False
+        resource_count = await _validated_stopped_locator_binding(
+            connection,
+            policy,
+            previous["candidate_storage_json"],
+            dataset_id,
+            endpoint_id,
+            checkpoint.acquisition_root_run_id,
+        )
+        updated = await connection.execute(
+            f"UPDATE {header} SET status='failed',import_run_id=$2,resource_count=$3 "
+            "WHERE dataset_id=$1 AND endpoint_id=$4 AND acquisition_root_run_id=$5 "
+            "AND import_run_id=$6 AND status=$7 AND NOT is_current "
+            "AND published_at IS NULL AND validated_at IS NULL AND dataset_hash IS NULL "
+            "AND completion_proof_json IS NULL AND completion_proof_sha256 IS NULL",
+            dataset_id,
+            checkpoint.retry_of_run_id,
+            resource_count,
+            endpoint_id,
+            checkpoint.acquisition_root_run_id,
+            previous["import_run_id"],
+            previous["status"],
+        )
+        storage._require(updated == "UPDATE 1", "locator_reconcile_header_changed")
+        return True
+
+
+async def reconcile_stopped_locator_candidate(directory, existing_by_field, dataset_id, endpoint_id, checkpoint):
+    """Reconcile an interrupted unpublished locator header after proving all prior root runs failed."""
+    if (
+        not existing_by_field
+        or directory._clean_text(existing_by_field.get("endpoint_id")) != endpoint_id
+        or not _is_unpublished_locator_header(existing_by_field, checkpoint, ("acquiring", "failed"))
+        or is_failed_locator_capture_retry(existing_by_field, checkpoint)
+    ):
+        return existing_by_field
+    ancestor_run_ids = await _read_failed_locator_ancestors(directory, checkpoint)
+    if existing_by_field.get("import_run_id") not in ancestor_run_ids:
+        return existing_by_field
+    if await _has_marked_stopped_locator_header(directory, dataset_id, endpoint_id, checkpoint, ancestor_run_ids):
+        return await directory._endpoint_dataset_state(dataset_id)
+    return existing_by_field
 
 
 def _requires_failed_locator_reclaim(existing_by_field):

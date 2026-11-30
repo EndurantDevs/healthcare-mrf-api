@@ -58969,15 +58969,17 @@ async def _select_resumable_endpoint_dataset_candidate(
     verification_profile: EndpointDatasetVerificationProfile,
 ) -> EndpointDatasetCandidateSelection:
     """Return a lineage-proven active candidate or create a fresh selection."""
-    from process.provider_directory_source_failure_control import capture_retry_flags
-
-    checkpoint_dataset_id = await _checkpoint_candidate_dataset_id(
-        checkpoint_context,
-        endpoint_id,
-        selected_resources,
+    from process.provider_directory_source_failure_control import (
+        capture_retry_flags,
+        reconcile_stopped_locator_candidate,
     )
+
+    checkpoint_dataset_id = await _checkpoint_candidate_dataset_id(checkpoint_context, endpoint_id, selected_resources)
     if checkpoint_dataset_id and checkpoint_dataset_id != dataset_id:
         raise RuntimeError("provider_directory_endpoint_dataset_lineage_mismatch")
+    existing_dataset_map = await reconcile_stopped_locator_candidate(
+        sys.modules[__name__], existing_dataset_map, dataset_id, endpoint_id, checkpoint_context
+    )
     should_repair_empty_orphan = _should_repair_empty_endpoint_dataset_orphan(
         existing_dataset_map,
         endpoint_id,
@@ -58988,15 +58990,8 @@ async def _select_resumable_endpoint_dataset_candidate(
     )
     if retry_of_run_id and checkpoint_context and not checkpoint_dataset_id and not should_repair_empty_orphan:
         raise RuntimeError("provider_directory_endpoint_dataset_retry_unverified")
-    previous_dataset_id = await _previous_endpoint_dataset_id(
-        existing_dataset_map,
-        endpoint_id,
-        dataset_id,
-    )
-    verification_fields_by_name = _resumable_candidate_verification_fields(
-        existing_dataset_map,
-        verification_profile,
-    )
+    previous_dataset_id = await _previous_endpoint_dataset_id(existing_dataset_map, endpoint_id, dataset_id)
+    verification_fields_by_name = _resumable_candidate_verification_fields(existing_dataset_map, verification_profile)
     return EndpointDatasetCandidateSelection(
         dataset_id=dataset_id,
         acquisition_root_run_id=acquisition_root_run_id,
