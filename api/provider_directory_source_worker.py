@@ -745,8 +745,12 @@ def _require_selected_directory_route(params, route, policy):
         for adapter in LOCATOR_ADAPTERS:
             if adapter.is_explicit_selection(params.get("source_ids")):
                 adapter.require_task(params, test_mode=bool(params.get("test_mode")))
-                if route is None or not policy.use_proxy(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):
-                    raise ValueError(f"{adapter.capture.PREFIX}_worker_proxy_route_required")
+                requires_proxy = getattr(adapter, "REQUIRES_PROXY", True)
+                if route is None or (
+                    requires_proxy and not policy.use_proxy(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE)
+                ):
+                    suffix = "worker_proxy_route_required" if requires_proxy else "worker_route_required"
+                    raise ValueError(f"{adapter.capture.PREFIX}_{suffix}")
 
 
 def admit_fhir_source_worker_launch(admitted_run):
