@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Durably retain Ameritas finder exchanges, coverage proofs, NPI bindings, and FHIR resources."""
 
+import json
 import math
 import zlib
 from collections import Counter
@@ -29,6 +30,7 @@ def _configure_sqlite_connection(connection):
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute("PRAGMA busy_timeout=10000")
     connection.execute("PRAGMA cache_size=-65536")
+    connection.execute("PRAGMA mmap_size=2147483648")
 
 
 def _is_compatible_scope(stored_scope, incoming_scope):
@@ -138,6 +140,10 @@ class AmeritasCapture:
     def __init__(self, connection, scope, budget, *, is_fresh):
         self.db = connection
         self.budget = budget
+        self._npi_by_ain = None
+        self._npi_tier_counts = None
+        self._resources = None
+        self._resource_counts = None
         _configure_sqlite_connection(self.db)
         if is_fresh:
             _create_schema(self.db, scope)
@@ -146,6 +152,7 @@ class AmeritasCapture:
             raise ValueError("ameritas_directory_retained_scope_changed")
         if not is_fresh:
             self.release_interrupted_sends()
+        self._circles_by_scope = _load_circles_by_scope(self.db)
 
     def set_last_updated(self, last_updated):
         """Freeze the publisher lastUpdatedDate across the acquisition root."""
@@ -306,11 +313,15 @@ class AmeritasCapture:
         """Record a verified complete search circle and retire same-scope covered child gaps."""
         if radius <= 0:
             return
+        pt = (float(center[0]), float(center[1]))
+        rad = float(radius)
+        scope_map = self._circles_by_scope.setdefault(scope, {})
+        scope_map[pt] = max(scope_map.get(pt, 0.0), rad)
         with self.db:
             self.db.execute(
                 "INSERT INTO circle VALUES (?, ?, ?, ?) ON CONFLICT(scope, lat, lon) DO UPDATE "
                 "SET radius=MAX(radius, excluded.radius)",
-                (scope, center[0], center[1], radius),
+                (scope, pt[0], pt[1], rad),
             )
             retired_windows = [
                 (window_text,)
@@ -322,15 +333,33 @@ class AmeritasCapture:
 
     def covers_tile(self, scope, center, extent):
         """Return True when an existing complete circle in scope strictly covers the tile extent."""
+        scope_map = self._circles_by_scope.get(scope)
+        if not scope_map:
+            return False
         lat_center, lon_center = center
-        cursor = self.db.execute(
-            "SELECT lat, lon, radius FROM circle WHERE scope=? AND lat BETWEEN ? AND ? AND radius>=?",
-            (scope, lat_center - 4.0, lat_center + 4.0, extent),
-        )
         return any(
-            distance_miles(lat_center, lon_center, c_lat, c_lon) + extent < c_radius
-            for c_lat, c_lon, c_radius in cursor
+            c_radius >= extent
+            and abs(c_lat - lat_center) <= 4.0
+            and distance_miles(lat_center, lon_center, c_lat, c_lon) + extent < c_radius
+            for (c_lat, c_lon), c_radius in scope_map.items()
         )
+
+    def is_tile_subtree_covered(self, scope, tile, extent_fn, max_depth=20):
+        """Return True when retained circles cover tile directly or via split sub-tiles."""
+        scope_map = self._circles_by_scope.get(scope)
+        if not scope_map:
+            return False
+        t_lat, t_lon = tile.center
+        t_ext = extent_fn(tile)
+        lat_pad = t_ext / 68.0 + 4.0
+        candidates = [
+            (c_lat, c_lon, c_rad)
+            for (c_lat, c_lon), c_rad in scope_map.items()
+            if abs(c_lat - t_lat) <= lat_pad and distance_miles(t_lat, t_lon, c_lat, c_lon) < t_ext + c_rad
+        ]
+        if not candidates:
+            return False
+        return _is_subtree_covered(tile, t_ext, candidates, extent_fn, max_depth)
 
     def record_gap(self, window, scope, reason, reported):
         """Record an unresolved capped window so incomplete captures cannot publish."""
@@ -352,44 +381,54 @@ class AmeritasCapture:
     def iter_provider_rows(self):
         """Yield canonical deduplicated provider rows in deterministic AIN order."""
         for (payload_text,) in self.db.execute("SELECT payload FROM provider_row ORDER BY ain"):
-            yield strict_json(payload_text)
+            yield json.loads(payload_text)
 
     def provider_row_count(self):
         """Return total unique provider-at-office AINs captured."""
         return self.db.execute("SELECT count(*) FROM provider_row").fetchone()[0]
 
     def store_npi_resolutions(self, resolution_rows):
-        """Persist deterministic NPI bindings and tier attributions."""
-        with self.db:
-            self.db.execute("DELETE FROM npi_resolution")
-            self.db.executemany("INSERT INTO npi_resolution VALUES (?, ?, ?)", resolution_rows)
+        """Stage deterministic NPI bindings and tier attributions in memory."""
+        rows = list(resolution_rows)
+        self._npi_by_ain = {ain: npi for ain, npi, _tier in rows if npi is not None}
+        self._npi_tier_counts = dict(sorted(Counter(tier for _ain, _npi, tier in rows).items()))
 
     def npi_lookup_map(self):
         """Return resolved NPI by AIN."""
+        if self._npi_by_ain is not None:
+            return dict(self._npi_by_ain)
         return {ain: npi for ain, npi in self.db.execute("SELECT ain, npi FROM npi_resolution WHERE npi IS NOT NULL")}
 
     def npi_tier_counts(self):
         """Summarize per-tier NPI resolution counts."""
+        if self._npi_tier_counts is not None:
+            return dict(self._npi_tier_counts)
         counts = Counter(dict(self.db.execute("SELECT tier, count(*) FROM npi_resolution GROUP BY tier")))
         return dict(sorted(counts.items()))
 
     def store_resources(self, resources):
-        """Replace projected FHIR resources atomically after Stage 2 NPI resolution."""
-        with self.db:
-            self.db.execute("DELETE FROM resource")
-            self.db.executemany(
-                "INSERT INTO resource VALUES (?, ?, ?)",
-                ((res["resourceType"], res["id"], canonical_json(res)) for res in resources),
-            )
+        """Stage projected FHIR resources in canonical family and ID order in memory."""
+        ordered = sorted(
+            ({key: val for key, val in sorted(res.items())} for res in resources),
+            key=lambda res: (res["resourceType"], res["id"]),
+        )
+        self._resources = ordered
+        self._resource_counts = Counter(res["resourceType"] for res in ordered)
 
     def iter_resources(self):
         """Yield normalized FHIR resources in canonical family and ID order."""
+        if self._resources is not None:
+            yield from self._resources
+            return
         for (payload_text,) in self.db.execute("SELECT payload FROM resource ORDER BY family, id"):
-            yield strict_json(payload_text)
+            yield json.loads(payload_text)
 
     def resource_counts(self, families):
         """Return projected row counts for every expected M5 resource family."""
         counts_by_family = dict.fromkeys(families, 0)
+        if self._resource_counts is not None:
+            counts_by_family.update(self._resource_counts)
+            return counts_by_family
         counts_by_family.update(self.db.execute("SELECT family, count(*) FROM resource GROUP BY family"))
         return counts_by_family
 
@@ -444,6 +483,37 @@ def _valid_row_coords(entry_by_field):
     if not (-90.0 <= lat_val <= 90.0 and -180.0 <= lon_val <= 180.0) or (lat_val == 0.0 and lon_val == 0.0):
         return None
     return lat_val, lon_val
+
+
+def _load_circles_by_scope(connection):
+    circles_by_scope = {}
+    for scope, lat_val, lon_val, radius in connection.execute("SELECT scope, lat, lon, radius FROM circle"):
+        scope_map = circles_by_scope.setdefault(scope, {})
+        pt = (float(lat_val), float(lon_val))
+        scope_map[pt] = max(scope_map.get(pt, 0.0), float(radius))
+    return circles_by_scope
+
+
+def _is_subtree_covered(tile, t_ext, candidates, extent_fn, max_depth):
+    t_lat, t_lon = tile.center
+    if any(
+        c_rad >= t_ext and distance_miles(t_lat, t_lon, c_lat, c_lon) + t_ext < c_rad
+        for c_lat, c_lon, c_rad in candidates
+    ):
+        return True
+    if tile.depth >= max_depth or t_ext <= 0.35:
+        return False
+    for child in tile.split():
+        ch_lat, ch_lon = child.center
+        ch_ext = extent_fn(child)
+        sub_cands = [
+            (c_lat, c_lon, c_rad)
+            for c_lat, c_lon, c_rad in candidates
+            if distance_miles(ch_lat, ch_lon, c_lat, c_lon) < ch_ext + c_rad
+        ]
+        if not sub_cands or not _is_subtree_covered(child, ch_ext, sub_cands, extent_fn, max_depth):
+            return False
+    return True
 
 
 def _coord_or_none(raw_coord):

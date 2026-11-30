@@ -24,6 +24,15 @@ _DENTAL_EXACT_TAXONOMIES = frozenset({"204E00000X"})
 _TOLL_FREE_PREFIXES = frozenset({"800", "888", "877", "866", "855", "844", "833"})
 _ADDRESS_BATCH_SIZE = 2000
 _NPI_BATCH_SIZE = 2000
+_ACTIVE_TYPE1_DENTAL_SQL = (
+    "n.entity_type_code = 1 "
+    "AND (n.npi_deactivation_date IS NULL OR "
+    "(n.npi_reactivation_date IS NOT NULL AND n.npi_reactivation_date >= n.npi_deactivation_date)) "
+    "AND (EXISTS (SELECT 1 FROM unnest(n.search_taxonomy_codes) tc "
+    "WHERE tc LIKE '122%' OR tc LIKE '124Q%' OR tc LIKE '126%' OR tc = '204E00000X') "
+    "OR regexp_replace(upper(coalesce(n.provider_credential_text, '')), '\\.', '', 'g') "
+    "~ '(^|[^A-Z0-9])(DDS|DMD)($|[^A-Z0-9])')"
+)
 
 
 def clean_name_tokens(raw_text):
@@ -267,21 +276,52 @@ async def load_reference_index_from_db(directory, provider_entries, keys_by_offi
             return index_by_kind
         has_alias = await driver.fetchval("SELECT to_regclass($1) IS NOT NULL", f"{schema}.address_alias_v1")
         await _query_publisher_npis(driver, schema, provider_entries, index_by_kind, cancel_check)
-        await _query_address_candidates(driver, schema, has_alias, keys_by_office, index_by_kind, cancel_check)
-        await _query_state_dental_candidates(driver, schema, provider_entries, index_by_kind, cancel_check)
+        pub_meta = index_by_kind["publisher_meta_by_npi"]
+        non_pub_entries = [
+            entry
+            for entry in provider_entries
+            if not _is_publisher_npi_acceptable(
+                clean_field_text(entry, "npi"), clean_field_text(entry, "name"), pub_meta
+            )
+        ]
+        if not non_pub_entries:
+            return index_by_kind
+        dental_by_npi = await _load_active_dental_clinicians(driver, schema, cancel_check)
+        if not dental_by_npi:
+            return index_by_kind
+        await _query_address_candidates(
+            driver, schema, has_alias, non_pub_entries, keys_by_office, dental_by_npi, index_by_kind, cancel_check
+        )
+        await _query_state_dental_candidates(
+            driver, schema, non_pub_entries, keys_by_office, dental_by_npi, index_by_kind, cancel_check
+        )
     return index_by_kind
 
 
+async def _load_active_dental_clinicians(driver, schema, cancel_check):
+    npi_rel = storage_relation(schema, "npi")
+    await cancel_check()
+    rows = await driver.fetch(
+        f"SELECT n.npi::text AS npi, "
+        f"n.provider_last_name AS l1, n.provider_first_name AS f1, n.provider_middle_name AS m1, "
+        f"n.provider_other_last_name AS l2, n.provider_other_first_name AS f2, n.provider_other_middle_name AS m2, "
+        f"n.provider_sex_code AS sex "
+        f"FROM {npi_rel} n "
+        f"WHERE {_ACTIVE_TYPE1_DENTAL_SQL}"
+    )
+    return {rec["npi"]: dict(rec) for rec in rows}
+
+
 async def _query_publisher_npis(driver, schema, provider_entries, index_by_kind, cancel_check):
-    pub_npis = sorted({npi for entry in provider_entries if is_valid_npi(npi := clean_field_text(entry, "npi"))})
+    pub_npis = sorted({int(npi) for entry in provider_entries if is_valid_npi(npi := clean_field_text(entry, "npi"))})
     npi_rel = storage_relation(schema, "npi")
     for batch in batched(pub_npis, _NPI_BATCH_SIZE):
         await cancel_check()
         fetched = await driver.fetch(
-            f"SELECT npi::text, coalesce(entity_type_code, 0)::int AS et, "
+            f"SELECT npi::text AS npi, coalesce(entity_type_code, 0)::int AS et, "
             f"provider_last_name AS l1, provider_first_name AS f1, "
             f"provider_other_last_name AS l2, provider_other_first_name AS f2 "
-            f"FROM {npi_rel} WHERE npi = ANY($1::text[])",
+            f"FROM {npi_rel} WHERE npi = ANY($1::bigint[])",
             list(batch),
         )
         for rec in fetched:
@@ -294,12 +334,22 @@ async def _query_publisher_npis(driver, schema, provider_entries, index_by_kind,
             index_by_kind["publisher_meta_by_npi"][rec["npi"]] = (rec["et"], toks)
 
 
-async def _query_address_candidates(driver, schema, has_alias, keys_by_office, index_by_kind, cancel_check):
-    all_aks = sorted({ak for ak, _ in keys_by_office.values() if ak})
-    all_pks = sorted({pk for _, pk in keys_by_office.values() if pk})
-    if has_alias and all_aks:
+def _has_tier1a_decision(entry_by_field, am_last, am_given, keys_by_office, index_by_kind):
+    am_sex = clean_field_text(entry_by_field, "gender").upper()
+    addr_key, _ = keys_by_office[_office_key_tuple(entry_by_field)]
+    ak_cands = list(index_by_kind["cands_by_ak"].get(addr_key, ())) if addr_key else []
+    if addr_key and addr_key in index_by_kind["alias_by_ak"]:
+        ak_cands.extend(index_by_kind["cands_by_ak"].get(index_by_kind["alias_by_ak"][addr_key], ()))
+    return any(is_exact_clinician_match(am_last, am_given, cand, am_sex) for cand in ak_cands)
+
+
+async def _query_address_candidates(
+    driver, schema, has_alias, non_pub_entries, keys_by_office, dental_by_npi, index_by_kind, cancel_check
+):
+    needed_aks = sorted({ak for entry in non_pub_entries if (ak := keys_by_office[_office_key_tuple(entry)][0])})
+    if has_alias and needed_aks:
         alias_rel = storage_relation(schema, "address_alias_v1")
-        for batch in batched(all_aks, _ADDRESS_BATCH_SIZE):
+        for batch in batched(needed_aks, _ADDRESS_BATCH_SIZE):
             await cancel_check()
             alias_rows = await driver.fetch(
                 f"SELECT source_address_key::text AS src, target_address_key::text AS tgt "
@@ -308,113 +358,114 @@ async def _query_address_candidates(driver, schema, has_alias, keys_by_office, i
             )
             for rec in alias_rows:
                 index_by_kind["alias_by_ak"][rec["src"]] = rec["tgt"]
-    expanded_aks = sorted(set(all_aks) | set(index_by_kind["alias_by_ak"].values()))
-    await _fetch_unified_by_column(driver, schema, "address_key", expanded_aks, index_by_kind, cancel_check)
-    await _fetch_unified_by_column(driver, schema, "premise_key", all_pks, index_by_kind, cancel_check)
+    expanded_aks = sorted(set(needed_aks) | set(index_by_kind["alias_by_ak"].values()))
+    await _fetch_unified_keys(
+        driver, schema, "address_key", expanded_aks, dental_by_npi, index_by_kind["cands_by_ak"], cancel_check
+    )
+    needed_pks = sorted(
+        {
+            pk
+            for entry in non_pub_entries
+            if (pk := keys_by_office[_office_key_tuple(entry)][1])
+            and not _has_tier1a_decision(
+                entry, *parse_clinician_name(clean_field_text(entry, "name")), keys_by_office, index_by_kind
+            )
+        }
+    )
+    await _fetch_unified_keys(
+        driver, schema, "premise_key", needed_pks, dental_by_npi, index_by_kind["cands_by_pk"], cancel_check
+    )
 
 
-async def _fetch_unified_by_column(driver, schema, column, key_values, index_by_kind, cancel_check):
+async def _fetch_unified_keys(driver, schema, column, key_values, dental_by_npi, target_by_key, cancel_check):
     if not key_values:
         return
     unified_rel = storage_relation(schema, "entity_address_unified")
-    npi_rel = storage_relation(schema, "npi")
     col_ident = storage_identifier(column)
-    seen_ak_pairs = set()
-    seen_pk_pairs = set()
+    seen_pairs = set()
     sql = (
-        f"SELECT DISTINCT u.address_key::text AS ak, u.premise_key::text AS pk, u.npi::text AS npi, "
-        f"n.provider_last_name AS l1, n.provider_first_name AS f1, n.provider_middle_name AS m1, "
-        f"n.provider_other_last_name AS l2, n.provider_other_first_name AS f2, n.provider_other_middle_name AS m2, "
-        f"n.provider_sex_code AS sex, n.provider_credential_text AS cred, n.search_taxonomy_codes AS tax "
-        f"FROM {unified_rel} u JOIN {npi_rel} n ON n.npi = u.npi "
-        f"WHERE u.{col_ident} = ANY($1::uuid[]) AND u.npi IS NOT NULL AND n.entity_type_code = 1 "
-        f"AND (n.npi_deactivation_date IS NULL OR "
-        f"(n.npi_reactivation_date IS NOT NULL AND n.npi_reactivation_date >= n.npi_deactivation_date))"
+        f"SELECT DISTINCT u.{col_ident}::text AS k, u.npi::text AS npi "
+        f"FROM {unified_rel} u "
+        f"WHERE u.{col_ident} = ANY($1::uuid[]) AND u.npi IS NOT NULL"
     )
     for batch in batched(key_values, _ADDRESS_BATCH_SIZE):
         await cancel_check()
         for rec in await driver.fetch(sql, list(batch)):
-            cand_by_field = dict(rec)
-            if not _is_dental_candidate(cand_by_field):
-                continue
-            if column == "address_key" and cand_by_field["ak"]:
-                pair = (cand_by_field["ak"], cand_by_field["npi"])
-                if pair not in seen_ak_pairs:
-                    seen_ak_pairs.add(pair)
-                    index_by_kind["cands_by_ak"][cand_by_field["ak"]].append(cand_by_field)
-            if column == "premise_key" and cand_by_field["pk"]:
-                pair = (cand_by_field["pk"], cand_by_field["npi"])
-                if pair not in seen_pk_pairs:
-                    seen_pk_pairs.add(pair)
-                    index_by_kind["cands_by_pk"][cand_by_field["pk"]].append(cand_by_field)
+            cand_by_field = dental_by_npi.get(rec["npi"])
+            key_val = rec["k"]
+            if cand_by_field is not None and key_val:
+                pair = (key_val, rec["npi"])
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    target_by_key[key_val].append(cand_by_field)
 
 
-def _sql_normalized_surname(column_expr):
-    return (
-        "array_to_string(ARRAY("
-        f"SELECT tok FROM regexp_split_to_table(regexp_replace(upper(coalesce({column_expr}, '')), "
-        "'[^A-Z0-9\\s]', ' ', 'g'), '\\s+') AS tok "
-        "WHERE tok <> '' AND NOT (tok = ANY($3::text[]))"
-        "), '')"
-    )
+def _has_tier1_decision(entry_by_field, am_last, am_given, keys_by_office, index_by_kind):
+    if _has_tier1a_decision(entry_by_field, am_last, am_given, keys_by_office, index_by_kind):
+        return True
+    am_sex = clean_field_text(entry_by_field, "gender").upper()
+    _, prem_key = keys_by_office[_office_key_tuple(entry_by_field)]
+    pk_cands = index_by_kind["cands_by_pk"].get(prem_key, ()) if prem_key else ()
+    return any(is_exact_clinician_match(am_last, am_given, cand, am_sex) for cand in pk_cands)
 
 
-def _surnames_needed_by_state(provider_entries, publisher_meta_by_npi):
+def _surnames_needed_by_state(non_pub_entries, keys_by_office, index_by_kind):
     surnames_by_state = defaultdict(set)
-    for entry in provider_entries:
-        raw_npi = clean_field_text(entry, "npi")
-        raw_name = clean_field_text(entry, "name")
-        if _is_publisher_npi_acceptable(raw_npi, raw_name, publisher_meta_by_npi):
-            continue
+    for entry in non_pub_entries:
         state = clean_field_text(entry, "stdState").upper()
-        am_last, _ = parse_clinician_name(raw_name)
-        if state and am_last:
-            surnames_by_state[state].add(am_last)
+        am_last, am_given = parse_clinician_name(clean_field_text(entry, "name"))
+        if not state or not am_last:
+            continue
+        if _has_tier1_decision(entry, am_last, am_given, keys_by_office, index_by_kind):
+            continue
+        surnames_by_state[state].add(am_last)
     return surnames_by_state
 
 
-def _append_state_candidate_rows(state, wanted_surnames, fetched_rows, seen_keys, index_by_kind):
-    for rec in fetched_rows:
-        cand_by_field = dict(rec)
-        for lk in ("l1", "l2"):
-            surname = "".join(clean_name_tokens(cand_by_field.get(lk)))
-            key = (state, surname, cand_by_field["npi"])
-            if surname in wanted_surnames and key not in seen_keys:
-                seen_keys.add(key)
-                index_by_kind["cands_by_state_last"][state, surname].append(cand_by_field)
+def _matching_dental_clinicians(dental_by_npi, wanted_surnames):
+    clinicians_by_npi = {}
+    for npi, cand_by_field in dental_by_npi.items():
+        surnames = sorted(
+            {
+                surname
+                for lk in ("l1", "l2")
+                if (surname := "".join(clean_name_tokens(cand_by_field.get(lk)))) in wanted_surnames
+            }
+        )
+        if surnames:
+            clinicians_by_npi[npi] = (cand_by_field, surnames)
+    return clinicians_by_npi
 
 
-async def _query_state_dental_candidates(driver, schema, provider_entries, index_by_kind, cancel_check):
-    surnames_by_state = _surnames_needed_by_state(provider_entries, index_by_kind["publisher_meta_by_npi"])
+async def _query_state_dental_candidates(
+    driver, schema, non_pub_entries, keys_by_office, dental_by_npi, index_by_kind, cancel_check
+):
+    surnames_by_state = _surnames_needed_by_state(non_pub_entries, keys_by_office, index_by_kind)
     if not surnames_by_state:
         return
+    wanted_surnames = set().union(*surnames_by_state.values())
+    clinicians_by_npi = _matching_dental_clinicians(dental_by_npi, wanted_surnames)
+    if not clinicians_by_npi:
+        return
     unified_rel = storage_relation(schema, "entity_address_unified")
-    npi_rel = storage_relation(schema, "npi")
-    norm_l1 = _sql_normalized_surname("n.provider_last_name")
-    norm_l2 = _sql_normalized_surname("n.provider_other_last_name")
-    strip_titles = sorted(_STRIP_TITLES)
-    sql = (
-        f"SELECT n.npi::text AS npi, "
-        f"n.provider_last_name AS l1, n.provider_first_name AS f1, n.provider_middle_name AS m1, "
-        f"n.provider_other_last_name AS l2, n.provider_other_first_name AS f2, n.provider_other_middle_name AS m2, "
-        f"n.provider_sex_code AS sex, "
+    loc_sql = (
+        f"SELECT u.npi::text AS npi, upper(btrim(u.state_code)) AS st, "
         f"array_agg(DISTINCT u.zip5) FILTER (WHERE u.zip5 IS NOT NULL) AS zips, "
         f"array_agg(DISTINCT right(regexp_replace(coalesce(u.phone_number, ''), '\\D', '', 'g'), 10)) "
         f"FILTER (WHERE length(regexp_replace(coalesce(u.phone_number, ''), '\\D', '', 'g')) >= 10) AS phones "
-        f"FROM {unified_rel} u JOIN {npi_rel} n ON n.npi = u.npi "
-        f"WHERE u.state_code = $1 AND u.npi IS NOT NULL AND n.entity_type_code = 1 "
-        f"AND (n.npi_deactivation_date IS NULL OR "
-        f"(n.npi_reactivation_date IS NOT NULL AND n.npi_reactivation_date >= n.npi_deactivation_date)) "
-        f"AND EXISTS (SELECT 1 FROM unnest(n.search_taxonomy_codes) tc "
-        f"WHERE tc LIKE '122%' OR tc LIKE '124Q%' OR tc LIKE '126%' OR tc = '204E00000X') "
-        f"AND ({norm_l1} = ANY($2::text[]) OR {norm_l2} = ANY($2::text[])) "
-        f"GROUP BY n.npi, n.provider_last_name, n.provider_first_name, n.provider_middle_name, "
-        f"n.provider_other_last_name, n.provider_other_first_name, n.provider_other_middle_name, n.provider_sex_code"
+        f"FROM {unified_rel} u "
+        f"WHERE u.npi = ANY($1::bigint[]) AND u.state_code IS NOT NULL "
+        f"GROUP BY u.npi, upper(btrim(u.state_code))"
     )
-    seen_keys = set()
-    for state in sorted(surnames_by_state):
-        wanted_surnames = surnames_by_state[state]
-        for surname_batch in batched(sorted(wanted_surnames), _ADDRESS_BATCH_SIZE):
-            await cancel_check()
-            fetched_rows = await driver.fetch(sql, state, list(surname_batch), strip_titles)
-            _append_state_candidate_rows(state, wanted_surnames, fetched_rows, seen_keys, index_by_kind)
+    npi_ints = sorted(int(npi) for npi in clinicians_by_npi)
+    for batch in batched(npi_ints, _NPI_BATCH_SIZE):
+        await cancel_check()
+        for loc_rec in await driver.fetch(loc_sql, list(batch)):
+            state_surnames = surnames_by_state.get(loc_rec["st"])
+            if not state_surnames:
+                continue
+            base_cand, cand_surnames = clinicians_by_npi[loc_rec["npi"]]
+            enriched_by_field = {**base_cand, "zips": loc_rec["zips"], "phones": loc_rec["phones"]}
+            for surname in cand_surnames:
+                if surname in state_surnames:
+                    index_by_kind["cands_by_state_last"][loc_rec["st"], surname].append(enriched_by_field)
