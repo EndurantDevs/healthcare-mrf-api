@@ -218,3 +218,27 @@ def test_self_credit_requires_effective_radius_to_cover_origin_extent():
     assert covered_short == set()
     assert needs_split_short is True
     assert "10314" in planner.uncovered
+
+
+def test_next_independent_query_skips_overlapping_disks_and_picks_disjoint_regions():
+    """Never dispatch two overlapping ZCTA queries concurrently while picking distant regions cleanly."""
+    points = (
+        ZctaPoint("02903", 41.8240, -71.4128, 1.5),
+        ZctaPoint("02904", 41.8550, -71.4300, 1.5),
+        ZctaPoint("90001", 33.9731, -118.2479, 1.5),
+    )
+    planner = BeamCoverPlanner(points)
+    first = planner.next_independent_query({})
+    assert first is not None
+    first_zip, first_radius = first
+    assert first_zip in {"02903", "02904"}
+
+    second = planner.next_independent_query({first_zip: first_radius})
+    assert second is not None
+    assert second[0] == "90001"
+
+    # Only the overlapping RI neighbor remains; it must wait until first_zip completes.
+    assert planner.next_independent_query({first_zip: first_radius, "90001": second[1]}) is None
+    # Heap entries deferred during scan must remain intact for sequential selection.
+    remaining_zip, _ = planner.next_independent_query({"90001": second[1]})
+    assert remaining_zip in {"02903", "02904"} - {first_zip}

@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ssl
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from process.beam_directory_capture import BeamCaptureOptions, capture_beam_directory
 from process.beam_directory_contract import MAX_ACCESS_POINTS, BeamDirectoryError
+from process.beam_directory_http import BeamHTTP
 from process.beam_directory_planner import ZctaPoint
+from process.ext.source_http_proxy import SourceProxySelection
 
 
 class _StubBeamHTTP:
@@ -224,3 +227,113 @@ async def test_capture_certifies_max_radius_zcta_via_verified_zip_centroid_fallb
     assert capture.proof["zip_centroid_fallback_zips_count"] == 1
     assert capture.proof["same_zip_zero_distance_count"] == 1
     assert capture.proof["same_zip_nonzero_distance_count"] == 0
+
+
+class _FakeMultiProxy:
+    pool_revision = "test-pool-v1"
+
+    def __init__(self):
+        self._ssl = ssl.create_default_context()
+
+    def select(self, _url, cursor_key, exclude_ids=frozenset()):
+        pid = f"proxy-{abs(hash(cursor_key)) % 4 + 1}"
+        return SourceProxySelection(pid, {"proxy": f"http://{pid}.example:3128", "ssl": self._ssl})
+
+    def defer(self, _proxy_id, _boundary):
+        return None
+
+    def cooldown_snapshot(self):
+        return {
+            "version": 1,
+            "pool_revision": self.pool_revision,
+            "origin": "https://api.beambenefits.com",
+            "cooldowns": [],
+        }
+
+
+class _FakeStreamContent:
+    def __init__(self, raw):
+        self._raw = raw
+
+    async def iter_chunked(self, size):
+        for offset in range(0, len(self._raw), size):
+            yield self._raw[offset : offset + size]
+
+
+class _FakeStreamResponse:
+    def __init__(self, url, status, raw):
+        self.url = url
+        self.status = status
+        self.headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+        self.content = _FakeStreamContent(raw)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class _DispatchSession:
+    def __init__(self, handler, counts):
+        self._handler = handler
+        self._counts = counts
+
+    def request(self, _method, url, **_kwargs):
+        self._counts["origin"] += 1
+        parsed = urlsplit(url)
+        query_by_name = {key: vals[0] for key, vals in parse_qs(parsed.query).items()}
+        status, payload = self._handler(query_by_name)
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        return _FakeStreamResponse(url, status, raw)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_proxy_capture_covers_disjoint_regions_and_replays_zero_origin(tmp_path):
+    """Pipelined spatially-independent proxy capture produces complete proof and zero-origin retry replay."""
+    multi_region_points = (
+        ZctaPoint("02903", 41.8240, -71.4128, 1.5),
+        ZctaPoint("02904", 41.8550, -71.4300, 1.5),
+        ZctaPoint("90001", 33.9731, -118.2479, 1.5),
+        ZctaPoint("60601", 41.8853, -87.6219, 1.5),
+    )
+    practices_by_zip = {
+        "02903": _practice("1" * 64, 0.0, "02903", "1000000101", 8, "DenteMax"),
+        "02904": _practice("2" * 64, 0.0, "02904", "1000000102", 9, "DBP"),
+        "90001": _practice("3" * 64, 0.0, "90001", "1000000103", 1, "Connection Dental"),
+        "60601": _practice("4" * 64, 0.0, "60601", "1000000104", 10, "Careington"),
+    }
+
+    def handler(query_by_name):
+        z = query_by_name["physical_address_zip"]
+        if z in {"02903", "02904"}:
+            return 200, {"meta": {"total_practices": 2}, "data": [practices_by_zip["02903"], practices_by_zip["02904"]]}
+        return 200, {"meta": {"total_practices": 1}, "data": [practices_by_zip[z]]}
+
+    async def no_sleep(_seconds):
+        return None
+
+    counts_by_kind = {"origin": 0}
+    options = BeamCaptureOptions(
+        artifact_root=tmp_path,
+        points=multi_region_points,
+        session=_DispatchSession(handler, counts_by_kind),
+        http_client_factory=lambda sess, bind, **kw: BeamHTTP(sess, bind, min_interval=0.0, sleep=no_sleep, **kw),
+        verification_count=2,
+    )
+    capture = await capture_beam_directory(
+        root_run_id="run_beam_concurrent", proxy_binding=_FakeMultiProxy(), options=options
+    )
+    assert capture.proof["uncovered_queryable_zips_count"] == 0
+    assert capture.proof["off_plan_verification"]["unseen_access_points"] == 0
+    assert capture.proof["transport"]["capacity"] >= 4
+    assert capture.proof["transport"]["max_rps"] <= 32.0
+    assert counts_by_kind["origin"] <= 5
+
+    # Reopening completed root makes zero origin calls.
+    before = counts_by_kind["origin"]
+    replayed = await capture_beam_directory(
+        root_run_id="run_beam_concurrent", proxy_binding=_FakeMultiProxy(), require_retained=True, options=options
+    )
+    assert replayed.capture_id == capture.capture_id
+    assert counts_by_kind["origin"] == before
