@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import importlib
 
-from process.beam_directory_contract import RESOURCE_TYPES, SOURCE_ID, TRANSPORT
+import pytest
+
+from process.beam_directory_contract import RESOURCE_TYPES, SOURCE_ID, TRANSPORT, BeamDirectoryError
 from process.beam_directory_normalization import normalize_beam_practices
 
 directory = importlib.import_module("process.provider_directory_fhir")
@@ -144,3 +146,67 @@ def test_normalized_resources_parse_through_fhir_parser():
                 and resource["practitioner"]["reference"] == "Practitioner/beam-npi-1000000004"
             ):
                 assert len(parsed["accepting_patients"]) == 2
+
+
+def _partial_address_inputs():
+    practice_no_city = "b" * 64
+    practice_zip_only = "c" * 64
+    practices_by_id = {
+        practice_no_city: {
+            "practice_name": "Cedar Ridge Dental",
+            "address": {"line_1": "410 Pine St", "line_2": "", "city": "", "state": "CO", "zip": "80027"},
+        },
+        practice_zip_only: {
+            "practice_name": "Valley Family Dental",
+            "address": {"line_1": "900 Oak Blvd", "city": "", "state": "", "zip": "84048", "lat": "0.0", "lng": "0.0"},
+        },
+    }
+    access_points_by_practice = {
+        practice_no_city: {
+            "ap-partial-1": _ap("ap-partial-1", npi="1000000046", name=("Alex", "Rivera"), network=(8, "DenteMax")),
+        },
+        practice_zip_only: {
+            "ap-partial-2": _ap("ap-partial-2", npi="1000000053", name=("Casey", "Morgan"), network=(9, "DBP")),
+        },
+    }
+    return practice_no_city, practice_zip_only, practices_by_id, access_points_by_practice
+
+
+def test_normalize_accepts_partial_practice_addresses():
+    """Verify partial practice addresses with street or postal fields normalize and parse cleanly."""
+    practice_no_city, practice_zip_only, practices_by_id, access_points_by_practice = _partial_address_inputs()
+    bundle = normalize_beam_practices(practices_by_id, access_points_by_practice)
+    locations_by_practice = {loc["identifier"][0]["value"]: loc for loc in bundle.resources_by_family["Location"]}
+    assert locations_by_practice[practice_no_city]["address"] == {
+        "line": ["410 Pine St"],
+        "state": "CO",
+        "postalCode": "80027",
+    }
+    assert locations_by_practice[practice_zip_only]["address"] == {"line": ["900 Oak Blvd"], "postalCode": "84048"}
+    assert "position" not in locations_by_practice[practice_zip_only]
+
+    acquisition = directory.FHIRAcquisitionContext(fetch_mode=TRANSPORT)
+    for location in bundle.resources_by_family["Location"]:
+        model, parsed = directory.parse_fhir_resource(
+            SOURCE_ID,
+            location,
+            resource_url=f"urn:beam:normalized:Location:{location['id']}",
+            acquisition=acquisition,
+            run_id="run_unit_beam_partial",
+        )
+        assert model is not None
+        assert parsed["resource_id"] == location["id"]
+
+
+def test_normalize_rejects_empty_practice_address():
+    """Verify practice records with no meaningful address fields are rejected."""
+    empty_practice = "d" * 64
+    with pytest.raises(BeamDirectoryError, match="beam_normalization_address_invalid"):
+        normalize_beam_practices(
+            {empty_practice: {"practice_name": "No Address Clinic", "address": {"city": "", "state": "", "zip": ""}}},
+            {
+                empty_practice: {
+                    "ap-empty": _ap("ap-empty", npi="1000000061", name=("Sam", "Patel"), network=(8, "DenteMax"))
+                }
+            },
+        )
