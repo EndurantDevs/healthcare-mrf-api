@@ -5,6 +5,7 @@ import json
 import math
 import zlib
 from collections import Counter
+from itertools import batched
 
 from process.ameritas_directory_normalization import (
     NETWORK_FLAG_FIELDS,
@@ -30,7 +31,6 @@ def _configure_sqlite_connection(connection):
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute("PRAGMA busy_timeout=10000")
     connection.execute("PRAGMA cache_size=-65536")
-    connection.execute("PRAGMA mmap_size=2147483648")
 
 
 def _is_compatible_scope(stored_scope, incoming_scope):
@@ -407,18 +407,15 @@ class AmeritasCapture:
         return dict(sorted(counts.items()))
 
     def store_resources(self, resources):
-        """Stage projected FHIR resources in canonical family and ID order in memory."""
-        ordered = sorted(
-            ({key: val for key, val in sorted(res.items())} for res in resources),
-            key=lambda res: (res["resourceType"], res["id"]),
-        )
-        self._resources = ordered
-        self._resource_counts = Counter(res["resourceType"] for res in ordered)
+        """Stage projected FHIR resources in compressed canonical blocks in memory."""
+        self._resources, self._resource_counts = _pack_resource_blocks(resources)
 
     def iter_resources(self):
         """Yield normalized FHIR resources in canonical family and ID order."""
         if self._resources is not None:
-            yield from self._resources
+            for compressed_block in self._resources:
+                for line_text in zlib.decompress(compressed_block).decode().split("\n"):
+                    yield json.loads(line_text)
             return
         for (payload_text,) in self.db.execute("SELECT payload FROM resource ORDER BY family, id"):
             yield json.loads(payload_text)
@@ -483,6 +480,51 @@ def _valid_row_coords(entry_by_field):
     if not (-90.0 <= lat_val <= 90.0 and -180.0 <= lon_val <= 180.0) or (lat_val == 0.0 and lon_val == 0.0):
         return None
     return lat_val, lon_val
+
+
+def _compress_lines(lines):
+    return zlib.compress("\n".join(lines).encode(), level=1)
+
+
+def _pack_resource_blocks(resources):
+    """Serialize and zlib-compress FHIR resources in sorted 512-item JSONL chunks."""
+    counts_by_family = Counter()
+    blocks = []
+    pending_items = []
+    prev_key = None
+    iterator = iter(resources)
+    for res_by_field in iterator:
+        key = (res_by_field["resourceType"], res_by_field["id"])
+        counts_by_family[key[0]] += 1
+        line_text = canonical_json(res_by_field)
+        if prev_key is not None and key < prev_key:
+            return _repack_unsorted_blocks(blocks, pending_items, (key, line_text), iterator, counts_by_family)
+        prev_key = key
+        pending_items.append((key, line_text))
+        if len(pending_items) >= 512:
+            blocks.append(_compress_lines(line for _item_key, line in pending_items))
+            pending_items.clear()
+    if pending_items:
+        blocks.append(_compress_lines(line for _item_key, line in pending_items))
+    return blocks, counts_by_family
+
+
+def _repack_unsorted_blocks(prior_blocks, pending_items, current_item, remaining_iter, counts_by_family):
+    """Fallback sort and repack when an arbitrary caller supplies unsorted resources."""
+    all_items = []
+    for compressed_block in prior_blocks:
+        for line_text in zlib.decompress(compressed_block).decode().split("\n"):
+            parsed_by_field = strict_json(line_text)
+            all_items.append(((parsed_by_field["resourceType"], parsed_by_field["id"]), line_text))
+    all_items.extend(pending_items)
+    all_items.append(current_item)
+    for res_by_field in remaining_iter:
+        key = (res_by_field["resourceType"], res_by_field["id"])
+        counts_by_family[key[0]] += 1
+        all_items.append((key, canonical_json(res_by_field)))
+    all_items.sort(key=lambda pair: pair[0])
+    sorted_blocks = [_compress_lines(line for _item_key, line in chunk) for chunk in batched(all_items, 512)]
+    return sorted_blocks, counts_by_family
 
 
 def _load_circles_by_scope(connection):

@@ -363,6 +363,20 @@ def test_in_memory_and_sqlite_staging_fallbacks(tmp_path):
         cap.store_npi_resolutions([("0001", NPI_B, "tier_1a_address_key"), ("0002", None, "unmatched")])
         assert cap.npi_lookup_map() == {"0001": NPI_B}
         assert cap.npi_tier_counts() == {"tier_1a_address_key": 1, "unmatched": 1}
-        cap.store_resources([{"resourceType": "Location", "id": "loc-1"}])
-        assert list(cap.iter_resources()) == [{"id": "loc-1", "resourceType": "Location"}]
-        assert cap.resource_counts(("Organization", "Location")) == {"Organization": 0, "Location": 1}
+        cap.store_resources([{"resourceType": "Location", "id": f"loc-{idx:04d}"} for idx in range(512)])
+        assert cap.resource_counts(("Organization", "Location")) == {"Organization": 0, "Location": 512}
+        unsorted_resources = [
+            *(
+                {"resourceType": "Location", "id": f"loc-{idx:04d}", "address": {"state": "TX", "postalCode": "78701"}}
+                for idx in range(1, 514)
+            ),
+            {"resourceType": "Location", "id": "loc-0000", "address": {"state": "CA", "postalCode": "90001"}},
+            {"resourceType": "Organization", "id": "org-1", "identifier": [{"system": "urn:test", "value": "1"}]},
+        ]
+        cap.store_resources(unsorted_resources)
+        replayed_resources = list(cap.iter_resources())
+        expected_resources = sorted(
+            unsorted_resources, key=lambda res_by_field: (res_by_field["resourceType"], res_by_field["id"])
+        )
+        assert replayed_resources == expected_resources
+        assert cap.resource_counts(("Organization", "Location")) == {"Organization": 1, "Location": 514}
