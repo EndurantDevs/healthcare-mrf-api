@@ -19,7 +19,7 @@ from process.network_fhir_typed_contract import (
     validate_graph_document,
 )
 from process.network_fhir_typed_source import (
-    _DDL,
+    _UNINDEXED_DDL,
     bind_typed_graph_stage,
     produce_typed_source_graph,
     verify_typed_source_graph,
@@ -211,19 +211,15 @@ class TypedGraphCaptureOptions:
 
 
 async def _create_typed_capture_stage(writer, schema):
-    """Create the graph tables and address index inside the caller's transaction."""
+    """Create unindexed graph tables inside the caller's transaction; indexes build after bulk loads."""
     await writer.execute("CREATE SCHEMA " + _identifier(schema))
     for kind, name in TABLES.items():
-        await writer.execute("CREATE TABLE " + _identifier(schema) + "." + _identifier(name) + "(" + _DDL[kind] + ")")
-    await writer.execute(
-        "CREATE INDEX ON " + _identifier(schema) + "." + _identifier(TABLES["addresses"]) + "(address_key)"
-    )
-    return await bind_typed_graph_stage(writer, schema_name=schema, table_names=TABLES)
-
-
-async def _analyze_typed_capture_stage(writer, schema):
-    for name in TABLES.values():
-        await writer.execute("ANALYZE " + _identifier(schema) + "." + _identifier(name))
+        await writer.execute(
+            "CREATE TABLE " + _identifier(schema) + "." + _identifier(name) + "(" + _UNINDEXED_DDL[kind] + ")"
+        )
+    stage = await bind_typed_graph_stage(writer, schema_name=schema, table_names=TABLES)
+    stage.deferred_indexes.update(TABLES)
+    return stage
 
 
 async def capture_typed_source_graph(
@@ -249,7 +245,6 @@ async def capture_typed_source_graph(
             reviewed_origin=reviewed_origin,
             membership_as_of=membership_as_of,
         )
-        await _analyze_typed_capture_stage(writer, schema)
         await freeze_fhir_source_snapshot(
             writer, schema, namespace_owner=owner, reader_roles=readers, application_roles=readers
         )

@@ -3,17 +3,19 @@
 
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, CELL_COLUMNS
 
-CELL_DDL = """resource_type text COLLATE "C" NOT NULL,resource_id text COLLATE "C" NOT NULL,
+CELL_UNINDEXED_DDL = """resource_type text COLLATE "C" NOT NULL,resource_id text COLLATE "C" NOT NULL,
 payload_sha256 text NOT NULL,npi text,active boolean,subject_ref text,network_refs text[] NOT NULL,
 location_refs text[] NOT NULL,period_start text,period_end text,location_status text,
-first_line text,second_line text,city_name text,state_name text,postal_code text,country_code text,site_id uuid,
-PRIMARY KEY(resource_type,resource_id)"""
+first_line text,second_line text,city_name text,state_name text,postal_code text,country_code text,site_id uuid"""
+CELL_DDL = CELL_UNINDEXED_DDL + ",\nPRIMARY KEY(resource_type,resource_id)"
+ADDRESS_UNINDEXED_DDL = """raw_key text NOT NULL,first_line text,second_line text,city_name text,state_name text,
+postal_code text,country_code text,address_key uuid NOT NULL,canonical_identity text NOT NULL"""
 ADDRESS_DDL = """raw_key text PRIMARY KEY,first_line text,second_line text,city_name text,state_name text,
 postal_code text,country_code text,address_key uuid NOT NULL,canonical_identity text NOT NULL"""
-PAIR_DDL = """network_source_key text NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,
+PAIR_UNINDEXED_DDL = """network_source_key text NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,
 location_id uuid NOT NULL,address_key uuid NOT NULL,canonical_identity text NOT NULL,resource_type text NOT NULL,
-resource_id text NOT NULL,location_resource_id text NOT NULL,evidence_basis text NOT NULL,reference_rows bigint NOT NULL,
-PRIMARY KEY(resource_type,resource_id,network_source_key,location_resource_id)"""
+resource_id text NOT NULL,location_resource_id text NOT NULL,evidence_basis text NOT NULL,reference_rows bigint NOT NULL"""
+PAIR_DDL = PAIR_UNINDEXED_DDL + ",\nPRIMARY KEY(resource_type,resource_id,network_source_key,location_resource_id)"
 
 _TEXT_FIELDS = (
     "practitioner_ref",
@@ -194,6 +196,125 @@ _NETWORK_LOOKUP = (
     + " AND net.active IS DISTINCT FROM false OFFSET 0) net ON true"
 )
 PAIR_ROLE_PAGE_SIZE = 8192
+PAIR_BULK_ROLE_PAGE_SIZE = 65536
+SUBJECT_LOOKUP_DDL = (
+    'resource_type text COLLATE "C" NOT NULL,resource_id text COLLATE "C" NOT NULL,'
+    "npi text NOT NULL,PRIMARY KEY(resource_type,resource_id)"
+)
+SUBJECT_LOOKUP_INSERT_SQL = (
+    "INSERT INTO {subjects}(resource_type,resource_id,npi) "
+    "SELECT p.resource_type,p.resource_id,p.npi FROM {cells} p "
+    "WHERE p.resource_type IN ('Practitioner','Organization') "
+    "AND p.active IS DISTINCT FROM false AND " + _NPI
+)
+NETWORK_LOOKUP_DDL = 'resource_id text COLLATE "C" PRIMARY KEY'
+NETWORK_LOOKUP_INSERT_SQL = (
+    "INSERT INTO {networks}(resource_id) "
+    "SELECT resource_id FROM {cells} "
+    "WHERE resource_type='Organization' AND active IS DISTINCT FROM false"
+)
+LOCATION_LOOKUP_DDL = (
+    'resource_id text COLLATE "C" PRIMARY KEY,site_id uuid,address_key uuid NOT NULL,canonical_identity text NOT NULL'
+)
+LOCATION_LOOKUP_INSERT_SQL = (
+    "INSERT INTO {locations}(resource_id,site_id,address_key,canonical_identity) "
+    "SELECT l.resource_id,l.site_id,a.address_key,a.canonical_identity "
+    "FROM {cells} l JOIN {addresses} a ON " + _ADDRESS_JOIN + " "
+    "WHERE l.resource_type='Location' AND l.location_status IS DISTINCT FROM 'inactive' "
+    "AND a.canonical_identity LIKE '%|street'"
+)
+
+
+def _producer_role_cte_sql():
+    """Render bounded role-page and subject-match CTEs for producer pair extraction."""
+    subject_ref_expr = reference_sql("r.subject_ref")
+    return (
+        """WITH role_page AS MATERIALIZED (
+ SELECT r.resource_type,r.resource_id,r.npi,r.network_refs,r.location_refs,
+ ("""
+        + _PARENT_KIND
+        + """) COLLATE "C" AS subject_kind,
+ split_part("""
+        + subject_ref_expr
+        + """, '/', 2) COLLATE "C" AS subject_id,
+ """
+        + subject_ref_expr
+        + """ AS normalized_subject_ref
+ FROM {cells} r
+ WHERE r.resource_type IN ('PractitionerRole','OrganizationAffiliation')
+ AND r.resource_type=$3::text AND r.resource_type=$5::text
+ AND r.resource_id>$4::text AND r.resource_id<=$6::text
+ AND r.active IS DISTINCT FROM false
+ AND r.subject_ref IS NOT NULL
+ AND cardinality(r.network_refs)>0
+ AND cardinality(r.location_refs)>0
+ AND """
+        + _ROLE_SCOPE
+        + """
+), matched_roles AS MATERIALIZED (
+ SELECT r.resource_type,r.resource_id,p.npi,r.network_refs,r.location_refs
+ FROM role_page r
+ JOIN {subjects} p ON p.resource_type=r.subject_kind AND p.resource_id=r.subject_id
+ AND r.normalized_subject_ref=p.resource_type||'/'||p.resource_id
+ WHERE r.npi IS NULL OR r.npi=p.npi
+)
+"""
+    )
+
+
+def _producer_pair_sql(*, plan_tiers=False):
+    """Build set-based role-to-office pair SQL joining pre-materialized subject, network, and location lookups."""
+    raw_ref_expr = reference_sql("raw.ref")
+    org_filter = " WHERE NOT (raw.ref ~ '^UHCPlanTier/[0-9a-f]{64}$')" if plan_tiers else ""
+    network_union = (
+        " UNION ALL SELECT raw.ref,count(*)::bigint AS multiplicity"
+        " FROM unnest(mr.network_refs) raw(ref)"
+        " WHERE raw.ref ~ '^UHCPlanTier/[0-9a-f]{64}$' GROUP BY 1"
+        if plan_tiers
+        else ""
+    )
+    return (
+        _producer_role_cte_sql()
+        + """SELECT nr.resource_id,'npi'::text,mr.npi,lr.site_id,lr.address_key,lr.canonical_identity,
+mr.resource_type,mr.resource_id,lr.resource_id,
+CASE WHEN mr.resource_type='OrganizationAffiliation' THEN 'affiliation_network_participant_location'
+ ELSE 'role_network_direct_location' END,nr.multiplicity*lr.multiplicity
+FROM matched_roles mr
+JOIN LATERAL (
+ SELECT matched_net.resource_id,sum(matched_net.multiplicity)::bigint AS multiplicity
+ FROM (
+  SELECT net.resource_id,org_refs.multiplicity
+  FROM (
+   SELECT """
+        + raw_ref_expr
+        + """ COLLATE "C" AS ref,count(*)::bigint AS multiplicity
+   FROM unnest(mr.network_refs) raw(ref)"""
+        + org_filter
+        + """ GROUP BY 1
+  ) org_refs
+  JOIN {networks} net ON net.resource_id=split_part(org_refs.ref,'/',2)
+  AND org_refs.ref='Organization/'||net.resource_id"""
+        + network_union
+        + """
+ ) matched_net
+ GROUP BY matched_net.resource_id
+) nr ON true
+JOIN LATERAL (
+ SELECT l.resource_id,l.site_id,l.address_key,l.canonical_identity,loc_refs.multiplicity
+ FROM (
+  SELECT """
+        + raw_ref_expr
+        + """ COLLATE "C" AS ref,count(*)::bigint AS multiplicity
+  FROM unnest(mr.location_refs) raw(ref) GROUP BY 1
+ ) loc_refs
+ JOIN {locations} l ON l.resource_id=split_part(loc_refs.ref,'/',2)
+ AND loc_refs.ref='Location/'||l.resource_id
+) lr ON true"""
+    )
+
+
+PRODUCER_PAIR_SQL = _producer_pair_sql()
+PRODUCER_PLAN_TIER_PAIR_SQL = _producer_pair_sql(plan_tiers=True)
 
 
 def _role_page_sql(first_parameter, limit=128):

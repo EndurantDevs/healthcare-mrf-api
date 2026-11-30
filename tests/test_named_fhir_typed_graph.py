@@ -420,3 +420,166 @@ async def test_load_typed_graph_capture_accepts_legacy_digest_via_row_counts():
     )
     with pytest.raises(TypedFHIRGraphError, match="content_changed"):
         await load_typed_graph_capture(mismatch_connection, legacy_capture_by_field, expected_anchor=anchor)
+
+
+async def test_finalize_stage_table_builds_deferred_indexes_once():
+    from process.network_fhir_typed_contract import TypedFHIRGraphStage
+    from process.network_fhir_typed_source import _finalize_stage_table
+
+    executed_statements = []
+
+    async def record_sql(statement):
+        executed_statements.append(statement)
+
+    connection = SimpleNamespace(execute=AsyncMock(side_effect=record_sql))
+    stage = TypedFHIRGraphStage(
+        {"cells": "source_cells", "addresses": "source_addresses", "pairs": "source_pairs"},
+        schema_name="capture_example",
+        deferred_indexes={"cells", "addresses", "pairs"},
+    )
+    for table_kind in ("cells", "addresses", "pairs"):
+        await _finalize_stage_table(connection, stage, table_kind)
+    assert stage.deferred_indexes == set()
+    assert executed_statements == [
+        'ALTER TABLE "capture_example"."source_cells" ADD PRIMARY KEY(resource_type,resource_id)',
+        'ANALYZE "capture_example"."source_cells"',
+        'ALTER TABLE "capture_example"."source_addresses" ADD PRIMARY KEY(raw_key)',
+        'CREATE INDEX ON "capture_example"."source_addresses"(address_key)',
+        'ANALYZE "capture_example"."source_addresses"',
+        'ALTER TABLE "capture_example"."source_pairs" '
+        "ADD PRIMARY KEY(resource_type,resource_id,network_source_key,location_resource_id)",
+        'ANALYZE "capture_example"."source_pairs"',
+    ]
+    statement_count_before_repeat = len(executed_statements)
+    await _finalize_stage_table(connection, stage, "cells")
+    assert executed_statements[statement_count_before_repeat:] == ['ANALYZE "capture_example"."source_cells"']
+
+
+def _distinct_canonical_mock_connection(failure_mode, address_by_field):
+    savepoint = SimpleNamespace(start=AsyncMock(), commit=AsyncMock(), rollback=AsyncMock())
+    if failure_mode == "oversized":
+        paged_responses = [[{"page_count": 1, "page_bytes": 9 * 1024**2}]] * 16
+    elif failure_mode == "page_timeout":
+        paged_responses = [RuntimeError("statement_timeout")]
+    else:
+        paged_responses = [
+            [{"page_count": 2, "page_bytes": 9 * 1024**2}],
+            [{"seq": 1, "raw_key": "blank", "page_count": 1, "page_bytes": 64, **address_by_field}],
+            [{"seq": 2, "raw_key": "addr-a", "page_count": 1, "page_bytes": 64, **address_by_field}],
+            [{"seq": 3, "raw_key": "addr-b", "page_count": 1, "page_bytes": 64, **address_by_field}],
+            [{"page_count": 0, "page_bytes": 0}],
+        ]
+    fetchval_outcomes = [failure_mode == "raw_collision", failure_mode == "canonical_collision"]
+    return SimpleNamespace(
+        savepoint=savepoint,
+        transaction=lambda: savepoint,
+        execute=AsyncMock(),
+        fetchval=AsyncMock(side_effect=fetchval_outcomes),
+        fetch=AsyncMock(side_effect=paged_responses),
+        copy_records_to_table=AsyncMock(return_value="COPY 1"),
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    [None, "oversized", "raw_collision", "canonical_collision", "page_timeout"],
+)
+async def test_canonicalize_distinct_enforces_bounds_and_collision_guards(monkeypatch, failure_mode):
+    """Verify distinct-address canonicalization halving, savepoint rollback, and SQL collision guards."""
+    import sys
+    from uuid import UUID
+
+    from process.network_fhir_typed_contract import ADDRESS_FIELDS, TypedFHIRGraphStage
+    from process.network_fhir_typed_source import _CANONICAL_DISTINCT_PAGE_LIMIT, _canonicalize
+
+    shared_key = str(UUID(int=7))
+    batch_outputs = [
+        [{"address_key": None, "identity_key": None}],
+        [{"address_key": shared_key, "identity_key": "first-street|street"}],
+        [{"address_key": shared_key, "identity_key": "first-street|street"}],
+    ]
+    monkeypatch.setitem(
+        sys.modules,
+        "ptg2_address_canon",
+        SimpleNamespace(canonicalize_address_keys_batch=lambda _batch: batch_outputs.pop(0)),
+    )
+    connection = _distinct_canonical_mock_connection(failure_mode, dict.fromkeys(ADDRESS_FIELDS))
+    stage = TypedFHIRGraphStage({"cells": "cells", "addresses": "addresses"})
+    if failure_mode == "page_timeout":
+        with pytest.raises(RuntimeError, match="statement_timeout"):
+            await _canonicalize(connection, stage)
+        connection.savepoint.rollback.assert_awaited_once()
+        assert not any("DROP TABLE" in call.args[0] for call in connection.execute.await_args_list)
+        return
+    if failure_mode is not None:
+        expected_match_by_mode = {
+            "oversized": "canonical_bounds",
+            "raw_collision": "raw_address_collision",
+            "canonical_collision": "canonical_collision",
+        }
+        with pytest.raises(TypedFHIRGraphError, match=expected_match_by_mode[failure_mode]):
+            await _canonicalize(connection, stage)
+        if failure_mode != "canonical_collision":
+            connection.savepoint.rollback.assert_awaited_once()
+            assert not any("DROP TABLE" in call.args[0] for call in connection.execute.await_args_list)
+        return
+    await _canonicalize(connection, stage)
+    requested_pages = [call.args[1:] for call in connection.fetch.await_args_list]
+    assert requested_pages == [
+        (0, _CANONICAL_DISTINCT_PAGE_LIMIT),
+        (0, _CANONICAL_DISTINCT_PAGE_LIMIT // 2),
+        (1, _CANONICAL_DISTINCT_PAGE_LIMIT),
+        (2, _CANONICAL_DISTINCT_PAGE_LIMIT),
+        (3, _CANONICAL_DISTINCT_PAGE_LIMIT),
+    ]
+    assert connection.copy_records_to_table.await_count == 2
+    assert "min(canonical_identity)<>max(canonical_identity)" in connection.fetchval.await_args_list[-1].args[0]
+    assert "DROP TABLE IF EXISTS pg_temp." in connection.execute.await_args_list[-1].args[0]
+    connection.savepoint.commit.assert_awaited_once()
+
+
+@pytest.mark.parametrize("fail_insert", [False, True])
+async def test_produce_pairs_scales_bulk_page_limit_and_cleans_lookup_tables(fail_insert):
+    from datetime import date
+
+    from process.network_fhir_typed_contract import TypedFHIRGraphStage
+    from process.network_fhir_typed_source import _produce_pairs
+    from process.network_fhir_typed_sql import PAIR_BULK_ROLE_PAGE_SIZE, PAIR_ROLE_PAGE_SIZE
+
+    savepoint = SimpleNamespace(start=AsyncMock(), commit=AsyncMock(), rollback=AsyncMock())
+    boundaries = iter(["aff-1", None, "role-1", "role-2", "role-3", None])
+    boundary_calls = []
+
+    async def next_boundary(_query, kind, after, page_limit):
+        boundary_calls.append((kind, after, page_limit))
+        return next(boundaries)
+
+    async def run_execute(statement, *_args):
+        if fail_insert and statement.startswith("INSERT INTO " + stage.relation("pairs") + " "):
+            raise RuntimeError("pair_statement_timeout")
+
+    connection = SimpleNamespace(
+        transaction=lambda: savepoint,
+        execute=AsyncMock(side_effect=run_execute),
+        fetchval=AsyncMock(side_effect=next_boundary),
+    )
+    stage = TypedFHIRGraphStage({"cells": "cells", "addresses": "addresses", "pairs": "pairs"})
+    origin = SimpleNamespace(source_uri="https://fhir.example.test/r4/")
+    if fail_insert:
+        with pytest.raises(RuntimeError, match="pair_statement_timeout"):
+            await _produce_pairs(connection, stage, origin, date(2026, 10, 1))
+        savepoint.rollback.assert_awaited_once()
+        assert not any("DROP TABLE" in call.args[0] for call in connection.execute.await_args_list)
+        return
+    await _produce_pairs(connection, stage, origin, date(2026, 10, 1))
+    assert boundary_calls == [
+        ("OrganizationAffiliation", "", PAIR_ROLE_PAGE_SIZE),
+        ("OrganizationAffiliation", "aff-1", PAIR_ROLE_PAGE_SIZE),
+        ("PractitionerRole", "", PAIR_ROLE_PAGE_SIZE),
+        ("PractitionerRole", "role-1", PAIR_ROLE_PAGE_SIZE),
+        ("PractitionerRole", "role-2", PAIR_BULK_ROLE_PAGE_SIZE),
+        ("PractitionerRole", "role-3", PAIR_BULK_ROLE_PAGE_SIZE),
+    ]
+    drop_statements = [call.args[0] for call in connection.execute.await_args_list[-3:]]
+    assert all(statement.startswith("DROP TABLE IF EXISTS pg_temp.") for statement in drop_statements)
+    savepoint.commit.assert_awaited_once()
