@@ -862,11 +862,11 @@ async def test_canonicalization_bounds_pages_and_reuses_exact_existing_addresses
     stage = SimpleNamespace(relation=lambda kind: "pg_temp." + kind, names={"addresses": "addresses"})
     if oversized:
         with pytest.raises(TypedFHIRGraphError, match="canonical_bounds"):
-            await _canonicalize(connection, stage)
+            await _canonicalize(connection, stage, checker=True)
         assert connection.fetch.await_count == 12
         assert connection.fetch.await_args.args[-1] == 1
     else:
-        await _canonicalize(connection, stage)
+        await _canonicalize(connection, stage, checker=True)
         page_calls = [call.args[-2:] for call in connection.fetch.await_args_list if "page_bytes" in call.args[0]]
         assert page_calls == [
             ("", 4000),

@@ -2,7 +2,7 @@
 """Versioned graph accounting and named temporary workspaces."""
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date
 
 from process.network_address_projection import _identifier
@@ -132,6 +132,7 @@ class TypedFHIRGraphStage:
     document: dict | None = None
     active: bool = True
     checked: bool = False
+    deferred_indexes: set[str] = field(default_factory=set)
 
     def relation(self, kind):
         """Render one declared graph table using validated SQL identifiers."""

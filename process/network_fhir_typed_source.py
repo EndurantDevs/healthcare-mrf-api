@@ -35,17 +35,27 @@ from process.network_fhir_typed_contract import (
 )
 from process.network_fhir_typed_sql import (
     ADDRESS_DDL,
+    ADDRESS_UNINDEXED_DDL,
     CELL_DDL,
+    CELL_UNINDEXED_DDL,
     CHECKER_DDL,
     CHECKER_PAIR_SQL,
+    LOCATION_LOOKUP_DDL,
+    LOCATION_LOOKUP_INSERT_SQL,
+    NETWORK_LOOKUP_DDL,
+    NETWORK_LOOKUP_INSERT_SQL,
+    PAIR_BULK_ROLE_PAGE_SIZE,
     PAIR_DDL,
     PAIR_ROLE_PAGE_SIZE,
-    PAIR_SQL,
+    PAIR_UNINDEXED_DDL,
     PLAN_TIER_CHECKER_PAIR_SQL,
-    PLAN_TIER_PAIR_SQL,
     PLAN_TIER_PROJECT_SQL,
     PRIMARY_ORG_PROJECT_SQL,
+    PRODUCER_PAIR_SQL,
+    PRODUCER_PLAN_TIER_PAIR_SQL,
     PROJECT_SQL,
+    SUBJECT_LOOKUP_DDL,
+    SUBJECT_LOOKUP_INSERT_SQL,
 )
 from process.provider_directory_projection_fhir_values import is_valid_npi
 from process.registry_fhir_catalog_extraction import SOURCE_RESOURCE_ID
@@ -65,6 +75,16 @@ _DDL = {
     "pairs": PAIR_DDL,
     "checks": CHECKER_DDL,
     "plans": PLAN_EVIDENCE_DDL,
+}
+_UNINDEXED_DDL = {
+    "cells": CELL_UNINDEXED_DDL,
+    "addresses": ADDRESS_UNINDEXED_DDL,
+    "pairs": PAIR_UNINDEXED_DDL,
+}
+_STAGE_PRIMARY_KEYS = {
+    "cells": "resource_type,resource_id",
+    "addresses": "raw_key",
+    "pairs": "resource_type,resource_id,network_source_key,location_resource_id",
 }
 _DATE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2}))?"
@@ -605,7 +625,7 @@ async def _canonical_address_records(connection, stage, address_rows, fields):
     if not pending_by_key:
         return None
     address_values = list(pending_by_key.values())
-    canonicalizer = getattr(native, "canonicalize_address_keys_batch", native.canonicalize_batch)
+    canonicalizer = getattr(native, "canonicalize_address_keys_batch", None) or native.canonicalize_batch
     canonical = await drain_operation(asyncio.to_thread(canonicalizer, address_values), preserve_cancellation=True)
     require(len(canonical) == len(pending_by_key), "canonical_count")
     address_records = _valid_canonical_address_records(pending_by_key, canonical)
@@ -631,11 +651,160 @@ async def _canonical_address_records(connection, stage, address_rows, fields):
 
 
 _CANONICAL_PAGE_LIMIT = 4000
+_CANONICAL_DISTINCT_PAGE_LIMIT = 32768
 _CANONICAL_MAX_BYTES = 8 * 1024**2
 
 
-async def _canonicalize(connection, stage):
+async def _finalize_stage_table(connection, stage, kind):
+    """Build any deferred primary key or secondary index after bulk load, then analyze."""
+    relation = stage.relation(kind)
+    has_deferred_index = kind in stage.deferred_indexes
+    if has_deferred_index:
+        await connection.execute("ALTER TABLE " + relation + " ADD PRIMARY KEY(" + _STAGE_PRIMARY_KEYS[kind] + ")")
+        if kind == "addresses":
+            await connection.execute("CREATE INDEX ON " + relation + "(address_key)")
+        stage.deferred_indexes.discard(kind)
+    if has_deferred_index or kind != "pairs":
+        await connection.execute("ANALYZE " + relation)
+
+
+@asynccontextmanager
+async def _temp_tables_savepoint(connection, table_names):
+    """Own temporary helper tables inside a savepoint so aborted queries roll back cleanly."""
+    transaction = connection.transaction() if hasattr(connection, "transaction") else None
+    if transaction is not None:
+        await drain_operation(transaction.start(), preserve_cancellation=True)
+    try:
+        yield
+        for table_name in reversed(tuple(table_names)):
+            await drain_operation(
+                connection.execute("DROP TABLE IF EXISTS pg_temp." + _identifier(table_name)),
+                preserve_cancellation=True,
+            )
+        if transaction is not None:
+            await drain_operation(transaction.commit(), preserve_cancellation=True)
+    except BaseException:
+        if transaction is not None:
+            try:
+                await drain_operation(transaction.rollback(), preserve_cancellation=False)
+            except BaseException:
+                if hasattr(connection, "terminate"):
+                    connection.terminate()
+        else:
+            for table_name in reversed(tuple(table_names)):
+                await drain_operation(
+                    connection.execute("DROP TABLE IF EXISTS pg_temp." + _identifier(table_name)),
+                    preserve_cancellation=True,
+                )
+        raise
+
+
+@asynccontextmanager
+async def _distinct_location_addresses_table(connection, stage):
+    """Materialize distinct Location address tuples and verify raw SHA-256 uniqueness once in SQL."""
+    fields = ",".join(ADDRESS_FIELDS)
+    prefixed_fields = ",".join("distinct_addr." + field for field in ADDRESS_FIELDS)
+    table_name = "fhir_typed_raw_addr_" + uuid4().hex
+    relation = "pg_temp." + _identifier(table_name)
+    ddl_fields = ",".join(field + " text" for field in ADDRESS_FIELDS)
+    async with _temp_tables_savepoint(connection, (table_name,)):
+        await connection.execute(
+            "CREATE TEMP TABLE "
+            + _identifier(table_name)
+            + '(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,raw_key text COLLATE "C" NOT NULL,'
+            + ddl_fields
+            + ") ON COMMIT DROP"
+        )
+        await connection.execute(
+            "INSERT INTO "
+            + relation
+            + "(raw_key,"
+            + fields
+            + ") SELECT "
+            + _raw_key("distinct_addr.")
+            + ","
+            + prefixed_fields
+            + " FROM (SELECT DISTINCT "
+            + fields
+            + " FROM "
+            + stage.relation("cells")
+            + " WHERE resource_type='Location') distinct_addr ORDER BY 1"
+        )
+        has_collision = await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM " + relation + " GROUP BY raw_key HAVING count(*)>1)"
+        )
+        require(not has_collision, "raw_address_collision")
+        yield relation
+
+
+async def _canonicalize_distinct_batch(batch_rows):
+    """Canonicalize one bounded batch of distinct raw Location address tuples."""
+    import ptg2_address_canon as native
+
+    pending_by_key = {
+        address_row["raw_key"]: tuple(address_row[field] for field in ADDRESS_FIELDS) for address_row in batch_rows
+    }
+    canonicalizer = getattr(native, "canonicalize_address_keys_batch", None) or native.canonicalize_batch
+    canonical_batch = await drain_operation(
+        asyncio.to_thread(canonicalizer, list(pending_by_key.values())),
+        preserve_cancellation=True,
+    )
+    require(len(canonical_batch) == len(pending_by_key), "canonical_count")
+    return _valid_canonical_address_records(pending_by_key, canonical_batch)
+
+
+async def _canonicalize_distinct(connection, stage):
+    """Canonicalize deduplicated Location address tuples in bounded bulk batches."""
+    fields = ",".join(ADDRESS_FIELDS)
+    async with _distinct_location_addresses_table(connection, stage) as raw_relation:
+        bounded_query = (
+            "WITH page AS MATERIALIZED (SELECT seq,raw_key,"
+            + fields
+            + " FROM "
+            + raw_relation
+            + " WHERE seq>$1 ORDER BY seq LIMIT $2), bounds AS MATERIALIZED ("
+            + "SELECT count(*)::integer AS page_count,"
+            + "coalesce(sum(octet_length(record_send(page))),0)::bigint AS page_bytes FROM page"
+            + ") SELECT page_count,page_bytes,page.* FROM bounds LEFT JOIN LATERAL ("
+            + f"SELECT * FROM page WHERE page_bytes<={_CANONICAL_MAX_BYTES} OFFSET 0"
+            + ") page ON true ORDER BY page.seq"
+        )
+        after_seq, limit = 0, _CANONICAL_DISTINCT_PAGE_LIMIT
+        while True:
+            address_rows = await connection.fetch(bounded_query, after_seq, limit)
+            page_count, page_bytes = address_rows[0]["page_count"], address_rows[0]["page_bytes"]
+            if page_count == 0:
+                break
+            if page_bytes > _CANONICAL_MAX_BYTES:
+                require(limit > 1, "canonical_bounds")
+                limit = max(1, limit // 2)
+                continue
+            after_seq = address_rows[-1]["seq"]
+            if limit < _CANONICAL_DISTINCT_PAGE_LIMIT and page_bytes <= (_CANONICAL_MAX_BYTES * 3) // 8:
+                limit = min(_CANONICAL_DISTINCT_PAGE_LIMIT, limit * 2)
+            address_records = await _canonicalize_distinct_batch(address_rows)
+            if not address_records:
+                continue
+            copied = await drain_operation(
+                connection.copy_records_to_table(
+                    stage.names["addresses"], schema_name=stage.schema_name, records=address_records
+                ),
+                preserve_cancellation=True,
+            )
+            require(copied == "COPY " + str(len(address_records)), "canonical_copy")
+    has_identity_collision = await connection.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM "
+        + stage.relation("addresses")
+        + " GROUP BY address_key HAVING min(canonical_identity)<>max(canonical_identity))"
+    )
+    require(not has_identity_collision, "canonical_collision")
+
+
+async def _canonicalize(connection, stage, *, checker=False):
     """Canonicalize bounded location pages while refusing raw-key and full-identity collisions."""
+    if not checker:
+        await _canonicalize_distinct(connection, stage)
+        return
 
     fields = ",".join(ADDRESS_FIELDS)
     page_select = (
@@ -682,13 +851,73 @@ async def _canonicalize(connection, stage):
         require(copied == "COPY " + str(len(address_records)), "canonical_copy")
 
 
-async def _pairs(connection, stage, origin, as_of, *, checker=False, plan_tiers=False):
-    query = (
-        (PLAN_TIER_CHECKER_PAIR_SQL if checker else PLAN_TIER_PAIR_SQL)
-        if plan_tiers
-        else (CHECKER_PAIR_SQL if checker else PAIR_SQL)
+def _bind_sql_relations(sql_template, relation_by_kind):
+    for kind, relation in relation_by_kind.items():
+        placeholder = "{" + kind + "}"
+        if placeholder in sql_template:
+            sql_template = sql_template.replace(placeholder, relation)
+    return sql_template
+
+
+@asynccontextmanager
+async def _pair_lookup_tables(connection, stage):
+    """Materialize indexed subject, network, and street-location lookup tables once per graph."""
+    suffix = uuid4().hex
+    lookup_name_by_kind = {
+        "subjects": "fhir_typed_subjects_" + suffix,
+        "networks": "fhir_typed_networks_" + suffix,
+        "locations": "fhir_typed_locations_" + suffix,
+    }
+    lookup_relation_by_kind = {kind: "pg_temp." + _identifier(name) for kind, name in lookup_name_by_kind.items()}
+    stage_and_lookup_by_kind = {
+        "cells": stage.relation("cells"),
+        "addresses": stage.relation("addresses"),
+        **lookup_relation_by_kind,
+    }
+    lookup_specs = (
+        ("subjects", SUBJECT_LOOKUP_DDL, SUBJECT_LOOKUP_INSERT_SQL),
+        ("networks", NETWORK_LOOKUP_DDL, NETWORK_LOOKUP_INSERT_SQL),
+        ("locations", LOCATION_LOOKUP_DDL, LOCATION_LOOKUP_INSERT_SQL),
     )
-    arguments = () if checker else (origin.source_uri.rstrip("/"), as_of)
+    async with _temp_tables_savepoint(connection, tuple(lookup_name_by_kind.values())):
+        for kind, ddl, insert_sql in lookup_specs:
+            await connection.execute(
+                "CREATE TEMP TABLE " + _identifier(lookup_name_by_kind[kind]) + "(" + ddl + ") ON COMMIT DROP"
+            )
+            await connection.execute(_bind_sql_relations(insert_sql, stage_and_lookup_by_kind))
+            await connection.execute("ANALYZE " + lookup_relation_by_kind[kind])
+        yield lookup_relation_by_kind
+
+
+async def _produce_pairs(connection, stage, origin, as_of, *, plan_tiers=False):
+    """Populate `source_pairs` in bounded role pages against pre-materialized lookup tables."""
+    template = PRODUCER_PLAN_TIER_PAIR_SQL if plan_tiers else PRODUCER_PAIR_SQL
+    arguments = (origin.source_uri.rstrip("/"), as_of)
+    boundary = (
+        "SELECT max(resource_id) FROM (SELECT resource_id FROM "
+        + stage.relation("cells")
+        + " WHERE resource_type=$1 AND resource_id>$2 ORDER BY resource_id LIMIT $3) page"
+    )
+    async with _pair_lookup_tables(connection, stage) as lookup_relation_by_kind:
+        query = _bind_sql_relations(template, {"cells": stage.relation("cells"), **lookup_relation_by_kind})
+        insert = "INSERT INTO " + stage.relation("pairs") + " " + query
+        for resource_type in ("OrganizationAffiliation", "PractitionerRole"):
+            after, page_index = "", 0
+            while True:
+                page_limit = PAIR_ROLE_PAGE_SIZE if page_index < 2 else PAIR_BULK_ROLE_PAGE_SIZE
+                last_id = await connection.fetchval(boundary, resource_type, after, page_limit)
+                if last_id is None:
+                    break
+                await connection.execute(insert, *arguments, resource_type, after, resource_type, last_id)
+                after = last_id
+                page_index += 1
+
+
+async def _pairs(connection, stage, origin, as_of, *, checker=False, plan_tiers=False):
+    if not checker:
+        await _produce_pairs(connection, stage, origin, as_of, plan_tiers=plan_tiers)
+        return
+    query = PLAN_TIER_CHECKER_PAIR_SQL if plan_tiers else CHECKER_PAIR_SQL
     for name in ("cells", "addresses", "checks"):
         if "{" + name + "}" in query:
             query = query.replace("{" + name + "}", stage.relation(name))
@@ -701,7 +930,7 @@ async def _pairs(connection, stage, origin, as_of, *, checker=False, plan_tiers=
     for resource_type in ("OrganizationAffiliation", "PractitionerRole"):
         after = ""
         while (last_id := await connection.fetchval(boundary, resource_type, after)) is not None:
-            await connection.execute(insert, *arguments, resource_type, after, resource_type, last_id)
+            await connection.execute(insert, resource_type, after, resource_type, last_id)
             after = last_id
 
 
@@ -751,7 +980,7 @@ async def _verify_in_replay(source_export, connection, stage, replay, source_pro
     await _same_rows(
         connection, stage.relation("cells"), replay.relation("cells"), CELL_COLUMNS, ("resource_type", "resource_id")
     )
-    await _canonicalize(connection, replay)
+    await _canonicalize(connection, replay, checker=True)
     await _same_rows(
         connection,
         stage.relation("addresses"),
@@ -817,16 +1046,17 @@ async def _counts(connection, stage, total):
     pair_counts = await connection.fetchrow(
         "SELECT count(*)::bigint rows,coalesce(sum(reference_rows),0)::bigint refs FROM " + stage.relation("pairs")
     )
+    cell_counts = await connection.fetchrow(
+        "SELECT count(*)::bigint AS projected_rows,"
+        "count(*) FILTER (WHERE resource_type IN ('PractitionerRole','OrganizationAffiliation') "
+        "AND cardinality(network_refs)=0)::bigint AS provider_only_roles FROM " + stage.relation("cells")
+    )
     return {
         "source_rows": total,
-        "projected_rows": await connection.fetchval("SELECT count(*) FROM " + stage.relation("cells")),
+        "projected_rows": cell_counts["projected_rows"],
         "pair_rows": pair_counts["rows"],
         "reference_rows": pair_counts["refs"],
-        "provider_only_roles": await connection.fetchval(
-            "SELECT count(*) FROM "
-            + stage.relation("cells")
-            + " WHERE resource_type IN ('PractitionerRole','OrganizationAffiliation') AND cardinality(network_refs)=0"
-        ),
+        "provider_only_roles": cell_counts["provider_only_roles"],
     }
 
 
@@ -851,10 +1081,11 @@ async def produce_typed_source_graph(
         as_of=as_of,
         plan_tiers=has_plan_tiers,
     )
-    await connection.execute("ANALYZE " + stage.relation("cells"))
+    await _finalize_stage_table(connection, stage, "cells")
     await _canonicalize(connection, stage)
-    await connection.execute("ANALYZE " + stage.relation("addresses"))
+    await _finalize_stage_table(connection, stage, "addresses")
     await _pairs(connection, stage, origin, as_of, **({"plan_tiers": True} if has_plan_tiers else {}))
+    await _finalize_stage_table(connection, stage, "pairs")
     counts = await _counts(connection, stage, total)
     stage.document = graph_document(reviewed_origin, membership_as_of, counts, plan_tiers=has_plan_tiers)
     return stage.document
