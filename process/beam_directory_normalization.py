@@ -114,13 +114,14 @@ def _build_location(practice_id, practice_attrs):
     address = practice_attrs.get("address")
     require(isinstance(address, dict), "beam_normalization_address_invalid")
     lines = [part for key in ("line_1", "line_2") if (part := _text(address, key))]
-    city = _text(address, "city")
-    state = _text(address, "state")
-    postal = _text(address, "zip")
-    require(bool(city and state and postal), "beam_normalization_address_invalid")
-    address_map = {"city": city, "state": state, "postalCode": postal}
+    address_map = {
+        fhir_key: field_text
+        for source_key, fhir_key in (("city", "city"), ("state", "state"), ("zip", "postalCode"))
+        if (field_text := _text(address, source_key))
+    }
     if lines:
         address_map["line"] = lines
+    require(bool(address_map), "beam_normalization_address_invalid")
     location_map = {
         "resourceType": "Location",
         "id": _location_id(practice_id),
