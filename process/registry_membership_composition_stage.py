@@ -114,14 +114,22 @@ async def build_registry_source_retention(connection, source_stage, command_stag
     """Account for all source observations before applying approved removals."""
     if type(command_stage) is not RegistryMembershipCommandStage or not connection.is_in_transaction():
         raise RegistrySourceRetentionError("registry_composition_command_stage_invalid")
-    source = _stage_projection(_source_stage_relation(source_stage), stage=source_stage)
-    removals = _relation(command_stage.remove_table)
-    counts = await connection.fetchrow(f"""SELECT count(*) AS source_rows,
-        count(removed.network_id) AS suppressed_source_rows,
-        (SELECT count(*) FROM {_relation(command_stage.add_table)}) AS add_rows,
-        (SELECT count(*) FROM {removals}) AS remove_rows
-      FROM ({source}) staged
-      LEFT JOIN {removals} removed USING(network_id,provider_system,provider_id,location_id)""")
+    from process.network_phase_transactions import optional_build_settings_scope
+
+    staged_projection = _stage_projection(_source_stage_relation(source_stage), stage=source_stage)
+    removals, additions = _relation(command_stage.remove_table), _relation(command_stage.add_table)
+    suppressed_sql = "0::bigint" if command_stage.remove_rows == 0 else "count(removed.network_id)"
+    join_sql = (
+        ""
+        if command_stage.remove_rows == 0
+        else f" LEFT JOIN {removals} removed USING(network_id,provider_system,provider_id,location_id)"
+    )
+    async with optional_build_settings_scope(connection):
+        counts = await connection.fetchrow(f"""SELECT count(*) AS source_rows,
+            {suppressed_sql} AS suppressed_source_rows,
+            (SELECT count(*) FROM {additions}) AS add_rows,
+            (SELECT count(*) FROM {removals}) AS remove_rows
+          FROM ({staged_projection}) staged{join_sql}""")
     if (counts["source_rows"], counts["add_rows"], counts["remove_rows"]) != (
         source_stage.membership_rows,
         command_stage.add_rows,

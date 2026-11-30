@@ -1,0 +1,294 @@
+// Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+
+use super::*;
+use crate::address_canon::canonicalize_address;
+use crate::network_membership_codec::COPY_HEADER;
+
+fn write_opt_field(out: &mut Vec<u8>, value: Option<&[u8]>) {
+    match value {
+        Some(bytes) => write_field(out, bytes),
+        None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+    }
+}
+
+fn encode_office_stream(rows: &[(&str, [u8; 16], [u8; 16], &str)]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for (prov, loc, addr, ident) in rows {
+        out.extend_from_slice(&4i16.to_be_bytes());
+        write_field(&mut out, prov.as_bytes());
+        write_field(&mut out, loc);
+        write_field(&mut out, addr);
+        write_field(&mut out, ident.as_bytes());
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+#[test]
+fn jsonb_text_array_escapes_control_chars_and_preserves_utf8() {
+    let mut out = Vec::new();
+    write_pg_jsonb_text_array(
+        &mut out,
+        &[
+            b"simple",
+            b"a\"b\\c/d",
+            b"\x08\x0c\n\r\t\x01\x1f",
+            "caf\u{00e9}".as_bytes(),
+        ],
+    );
+    assert_eq!(
+        std::str::from_utf8(&out).unwrap(),
+        "[\"simple\", \"a\\\"b\\\\c/d\", \"\\b\\f\\n\\r\\t\\u0001\\u001f\", \"caf\u{00e9}\"]"
+    );
+}
+
+#[test]
+fn office_collector_deduplicates_sorts_and_rejects_collisions_across_chunk_splits() {
+    let u1 = [1u8; 16];
+    let u2 = [2u8; 16];
+    let a1 = [10u8; 16];
+    let a2 = [20u8; 16];
+    let existing = encode_office_stream(&[("1234567893", u1, a1, "ident-a")]);
+    let candidates = encode_office_stream(&[
+        ("1999999984", u2, a2, "ident-b"),
+        ("1234567893", u1, a1, "ident-a"),
+        ("1000000004", u1, a1, "ident-c"),
+    ]);
+
+    let mut collector = TypedOfficeInputCollector::new_inner();
+    for chunk in existing.chunks(3) {
+        collector.feed_existing_inner(chunk).unwrap();
+    }
+    collector.finish_existing_inner().unwrap();
+    for chunk in candidates.chunks(5) {
+        collector.feed_candidate_inner(chunk).unwrap();
+    }
+    let (encoded, count) = collector.finish_copy_bytes_inner().unwrap();
+    assert_eq!(count, 2);
+    assert!(encoded.starts_with(COPY_HEADER));
+    // Sorted by (provider_id, location_id): 1000000004 precedes 1999999984.
+    let pos_first = encoded
+        .windows(10)
+        .position(|w| w == b"1000000004")
+        .unwrap();
+    let pos_second = encoded
+        .windows(10)
+        .position(|w| w == b"1999999984")
+        .unwrap();
+    assert!(pos_first < pos_second);
+
+    // Collision against existing row rejects on finish without disrupting COPY stream framing.
+    let mut colliding = TypedOfficeInputCollector::new_inner();
+    colliding.feed_existing_inner(&existing).unwrap();
+    colliding.finish_existing_inner().unwrap();
+    let bad = encode_office_stream(&[("1234567893", u1, a2, "ident-a")]);
+    colliding.feed_candidate_inner(&bad).unwrap();
+    assert_eq!(
+        colliding.finish_copy_bytes_inner().unwrap_err(),
+        "office_collision"
+    );
+}
+
+#[test]
+fn office_verifier_handles_unique_ambiguous_and_mismatch_in_both_modes() {
+    let canonical = canonicalize_address(
+        Some("123 Example St"),
+        None,
+        Some("Boston"),
+        Some("MA"),
+        Some("02110"),
+        Some("US"),
+    );
+    let addr_uuid = parse_uuid_str(canonical.address_key.as_deref().unwrap()).unwrap();
+    let other_uuid = [7u8; 16];
+
+    // Page mode: unique good, ambiguous pair, wrong-address-key row.
+    let mut page = Vec::from(COPY_HEADER);
+    for (prov, akey, lkey, line1) in [
+        ("1234567893", addr_uuid, "loc-good", Some("123 Example St")),
+        ("1999999984", addr_uuid, "loc-amb-1", Some("123 Example St")),
+        ("1999999984", addr_uuid, "loc-amb-2", Some("123 Example St")),
+        ("1000000004", other_uuid, "loc-bad", Some("123 Example St")),
+    ] {
+        page.extend_from_slice(&9i16.to_be_bytes());
+        write_field(&mut page, prov.as_bytes());
+        write_field(&mut page, &akey);
+        write_field(&mut page, lkey.as_bytes());
+        write_opt_field(&mut page, line1.map(str::as_bytes));
+        write_opt_field(&mut page, None);
+        write_opt_field(&mut page, Some(b"Boston"));
+        write_opt_field(&mut page, Some(b"MA"));
+        write_opt_field(&mut page, Some(b"02110"));
+        write_opt_field(&mut page, Some(b"US"));
+    }
+    page.extend_from_slice(&(-1i16).to_be_bytes());
+
+    let mut verifier = TypedOfficeMatchVerifier::new_inner();
+    for chunk in page.chunks(7) {
+        verifier.feed_page_inner(chunk).unwrap();
+    }
+    let (encoded, accepted, raw) = verifier.finish_page_copy_bytes_inner().unwrap();
+    assert_eq!((accepted, raw), (1, 4));
+    assert!(encoded.windows(8).any(|w| w == b"loc-good"));
+
+    // Scan mode: same rows split across two chunks.
+    let mut req = Vec::from(COPY_HEADER);
+    for (prov, akey) in [
+        ("1234567893", addr_uuid),
+        ("1999999984", addr_uuid),
+        ("1000000004", other_uuid),
+    ] {
+        req.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut req, prov.as_bytes());
+        write_field(&mut req, &akey);
+    }
+    req.extend_from_slice(&(-1i16).to_be_bytes());
+    verifier.feed_requested_inner(&req).unwrap();
+    verifier.finish_requested_inner().unwrap();
+
+    let make_scan_chunk = |rows: &[(&str, i64, [u8; 16], &str)]| {
+        let mut buf = Vec::from(COPY_HEADER);
+        for (prov, npi, akey, lkey) in rows {
+            buf.extend_from_slice(&10i16.to_be_bytes());
+            write_field(&mut buf, prov.as_bytes());
+            write_field(&mut buf, &npi.to_be_bytes());
+            write_field(&mut buf, akey);
+            write_field(&mut buf, lkey.as_bytes());
+            write_opt_field(&mut buf, Some(b"123 Example St"));
+            write_opt_field(&mut buf, None);
+            write_opt_field(&mut buf, Some(b"Boston"));
+            write_opt_field(&mut buf, Some(b"MA"));
+            write_opt_field(&mut buf, Some(b"02110"));
+            write_opt_field(&mut buf, Some(b"US"));
+        }
+        buf.extend_from_slice(&(-1i16).to_be_bytes());
+        buf
+    };
+    let chunk1 = make_scan_chunk(&[
+        ("1234567893", 1234567893, addr_uuid, "loc-good"),
+        ("1999999984", 1999999984, addr_uuid, "loc-amb-1"),
+        ("unrelated", 1234567893, addr_uuid, "loc-ignored"),
+    ]);
+    let chunk2 = make_scan_chunk(&[
+        ("1999999984", 1999999984, addr_uuid, "loc-amb-2"),
+        ("1000000004", 1000000004, other_uuid, "loc-bad"),
+    ]);
+    verifier.reset_scan_chunk_inner().unwrap();
+    verifier.feed_address_scan_inner(&chunk1).unwrap();
+    verifier.finish_scan_chunk_inner().unwrap();
+    verifier.reset_scan_chunk_inner().unwrap();
+    verifier.feed_address_scan_inner(&chunk2).unwrap();
+    verifier.finish_scan_chunk_inner().unwrap();
+
+    let (scan_encoded, scan_accepted) = verifier.finish_scan_copy_bytes_inner().unwrap();
+    assert_eq!(scan_accepted, 1);
+    assert_eq!(scan_encoded, encoded);
+}
+
+#[test]
+fn review_guards_hash_full_tuple_sticky_copy_errors_and_phase_order() {
+    use std::hash::{Hash, Hasher};
+
+    // Xxh3Hasher retains earlier fields when hashing (provider_id, address_key).
+    let shared_uuid = [9u8; 16];
+    let mut h1 = Xxh3Hasher::default();
+    (b"1234567893".as_slice(), shared_uuid).hash(&mut h1);
+    let mut h2 = Xxh3Hasher::default();
+    (b"1999999984".as_slice(), shared_uuid).hash(&mut h2);
+    assert_ne!(h1.finish(), h2.finish());
+
+    // Sticky COPY error after trailing byte prevents finalization until reset.
+    let mut page_with_trailing = Vec::from(COPY_HEADER);
+    page_with_trailing.extend_from_slice(&(-1i16).to_be_bytes());
+    page_with_trailing.push(0x42);
+    let mut verifier = TypedOfficeMatchVerifier::new_inner();
+    assert!(verifier.feed_page_inner(&page_with_trailing).is_err());
+    assert!(verifier.finish_page_copy_bytes_inner().is_err());
+    verifier.reset_page_inner();
+    let empty_stream = [COPY_HEADER, &(-1i16).to_be_bytes()].concat();
+    verifier.feed_page_inner(&empty_stream).unwrap();
+    assert_eq!(verifier.finish_page_copy_bytes_inner().unwrap().1, 0);
+
+    // Collector rejects candidates before existing phase completes, and supports mark_existing_empty.
+    let mut collector = TypedOfficeInputCollector::new_inner();
+    let cand = encode_office_stream(&[("1234567893", [1u8; 16], [2u8; 16], "ident")]);
+    assert!(collector.feed_candidate_inner(&cand).is_err());
+    collector.mark_existing_empty_inner().unwrap();
+    assert!(collector.feed_existing_inner(&empty_stream).is_err());
+    collector.feed_candidate_inner(&cand).unwrap();
+    assert_eq!(collector.finish_copy_bytes_inner().unwrap().1, 1);
+
+    // Scan finalizer rejects incomplete requested or scan streams.
+    let mut incomplete_verifier = TypedOfficeMatchVerifier::new_inner();
+    assert!(incomplete_verifier.finish_scan_copy_bytes_inner().is_err());
+    incomplete_verifier
+        .feed_requested_inner(&empty_stream)
+        .unwrap();
+    incomplete_verifier.finish_requested_inner().unwrap();
+    incomplete_verifier.reset_scan_chunk_inner().unwrap();
+    incomplete_verifier
+        .feed_address_scan_inner(COPY_HEADER)
+        .unwrap();
+    assert!(incomplete_verifier.finish_scan_copy_bytes_inner().is_err());
+    assert!(incomplete_verifier.reset_scan_chunk_inner().is_err());
+}
+
+#[test]
+fn pair_mapper_maps_counts_and_duplicates_identically() {
+    let loc_match = [3u8; 16];
+    let loc_miss = [4u8; 16];
+
+    let mut mapper = TypedPairMapper::new_inner("gen-1".to_owned());
+    let mut approved = Vec::from(COPY_HEADER);
+    for (key, net_id) in [("net-a", 10i32), ("net-dup", 20i32), ("net-dup", 21i32)] {
+        approved.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut approved, key.as_bytes());
+        write_field(&mut approved, &net_id.to_be_bytes());
+    }
+    approved.extend_from_slice(&(-1i16).to_be_bytes());
+    mapper.feed_approved_inner(&approved).unwrap();
+    mapper.finish_approved_inner().unwrap();
+    assert!(mapper.has_duplicate_approved);
+
+    let mut offices = Vec::from(COPY_HEADER);
+    offices.extend_from_slice(&2i16.to_be_bytes());
+    write_field(&mut offices, b"1234567893");
+    write_field(&mut offices, &loc_match);
+    offices.extend_from_slice(&(-1i16).to_be_bytes());
+    mapper.feed_offices_inner(&offices).unwrap();
+    mapper.finish_offices_inner().unwrap();
+
+    let mut pairs = Vec::from(COPY_HEADER);
+    for (net_key, loc, refs) in [
+        ("net-a", loc_match, 3i64),
+        ("net-dup", loc_match, 2i64),
+        ("net-a", loc_miss, 5i64),
+        ("net-unapproved", loc_match, 7i64),
+    ] {
+        pairs.extend_from_slice(&9i16.to_be_bytes());
+        write_field(&mut pairs, net_key.as_bytes());
+        write_field(&mut pairs, b"npi");
+        write_field(&mut pairs, b"1234567893");
+        write_field(&mut pairs, &loc);
+        write_field(&mut pairs, b"PractitionerRole");
+        write_field(&mut pairs, b"role-1");
+        write_field(&mut pairs, b"loc-1");
+        write_field(&mut pairs, b"direct");
+        write_field(&mut pairs, &refs.to_be_bytes());
+    }
+    pairs.extend_from_slice(&(-1i16).to_be_bytes());
+    mapper.reset_chunk_inner();
+    for chunk in pairs.chunks(11) {
+        mapper.feed_pairs_inner(chunk).unwrap();
+    }
+    let (out, mapped) = mapper.finish_chunk_copy_bytes_inner().unwrap();
+    assert_eq!(mapped, 3);
+    assert!(out.starts_with(COPY_HEADER));
+    assert_eq!(mapper.offices.len(), 1);
+    assert_eq!(mapper.totals.mapped_pair_rows, 3);
+    assert_eq!(mapper.totals.mapped_reference_rows, 7);
+    assert_eq!(mapper.totals.unapproved_pair_rows, 1);
+    assert_eq!(mapper.totals.unapproved_reference_rows, 7);
+    assert_eq!(mapper.totals.unmatched_office_pair_rows, 1);
+    assert_eq!(mapper.totals.unmatched_office_reference_rows, 5);
+}

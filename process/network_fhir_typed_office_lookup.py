@@ -1,20 +1,67 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Bounded address lookup shared by one independently prepared mapping batch."""
 
-from contextlib import asynccontextmanager, nullcontext
+import asyncio
+import importlib
+from contextlib import asynccontextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from uuid import UUID
 
+import asyncpg
+
 from process.network_address_projection import _identifier
-from process.network_fhir_typed_contract import require
+from process.network_fhir_typed_contract import ADDRESS_FIELDS, require
 from process.network_phase_transactions import (
     PAGE_COMMIT_SECONDS,
     commit_phase,
+    optional_build_settings_scope,
     phase_address_descriptor,
     phase_savepoint,
     phase_source_sql,
 )
+from process.uhc_flex_practitioner_async_safety import drain_operation
 
-_REQUEST_PAGE_ROWS = 20000
+_REQUEST_PAGE_ROWS = 100_000
+_ADDRESS_SCAN_THRESHOLD = 1_000_000
+_ADDRESS_SCAN_CHUNK_BLOCKS = 262_144
+_ADDRESS_SCAN_PARTITION_ROWS = 4_000_000
+_VERIFIED_COLUMNS = ("provider_id", "address_key", "location_key", "canonical_identity")
+
+
+@dataclass(frozen=True)
+class VerifiedOfficeMatches:
+    """Batch-verified unique office matches keyed by (provider_id, address_key)."""
+
+    relation: str
+
+
+async def copy_from_query_to_consumer(connection, query, *arguments, consume):
+    """Stream one binary COPY query into a native consumer without aborting asyncpg mid-stream."""
+    captured_errors = []
+
+    async def write_packet(packet):
+        """Forward one binary COPY chunk, deferring any consumer error until the stream drains."""
+        if captured_errors:
+            return
+        try:
+            consume(packet)
+        except Exception as error:
+            captured_errors.append(error)
+
+    await drain_operation(
+        connection.copy_from_query(query, *arguments, output=write_packet, format="binary"),
+        preserve_cancellation=True,
+    )
+    if captured_errors:
+        raise captured_errors[0]
+
+
+def _native_office_verifier_cls():
+    try:
+        native_module = importlib.import_module("ptg2_address_canon")
+    except ImportError:
+        return None
+    return getattr(native_module, "TypedOfficeMatchVerifier", None)
 
 
 def office_lookup_names(office_name):
@@ -34,10 +81,17 @@ async def create_office_lookup_tables(connection, office_name):
 
 
 async def _requested_keys(connection, offices, requested):
-    for relation in offices:
+    if not offices:
+        return
+    arms = " UNION ALL ".join(
+        f"SELECT provider_id,address_key FROM {relation} WHERE (provider_id,location_id)>($1::text,$2::uuid)"
+        for relation in offices
+    )
+    async with optional_build_settings_scope(connection):
         await connection.execute(
-            f"INSERT INTO {requested} SELECT provider_id,address_key FROM {relation} "
-            "WHERE (provider_id,location_id)>($1::text,$2::uuid) ON CONFLICT DO NOTHING",
+            f"INSERT INTO {requested}(provider_id,address_key) "
+            f"SELECT DISTINCT provider_id,address_key FROM ({arms}) combined_offices "
+            "ORDER BY provider_id,address_key ON CONFLICT DO NOTHING",
             "",
             UUID(int=0),
         )
@@ -49,40 +103,232 @@ async def _address_matches(connection, address_source, requested, matches):
     A phased build commits between pages and reads the pinned heap under its current name.
     """
     after = "", UUID(int=0)
-    while True:
-        address = await phase_source_sql(connection, address_source)
-        page = await connection.fetchrow(
-            f"""WITH page AS MATERIALIZED (
-                SELECT provider_id,address_key FROM {requested}
-                WHERE (provider_id,address_key)>($1::text,$2::uuid)
-                ORDER BY provider_id,address_key LIMIT {_REQUEST_PAGE_ROWS}
-            ), inserted AS (
-                INSERT INTO {matches}
-                SELECT page.provider_id,page.address_key,a.location_key FROM page
-                JOIN LATERAL (SELECT location_key FROM {address} a
-                    WHERE a.address_key=page.address_key AND a.npi=page.provider_id::bigint
-                        AND a.entity_type='npi' AND a.entity_id=page.provider_id
-                        AND a.type='practice' AND a.address_precision='street' AND a.inferred_npi IS NULL
-                    LIMIT 2) a ON true
-                RETURNING 1
-            ) SELECT scanned,last.provider_id AS last_provider,last.address_key AS last_address,
-                (SELECT count(*) FROM inserted) AS matched
-            FROM (SELECT count(*) AS scanned FROM page) totals
-            LEFT JOIN LATERAL (SELECT provider_id,address_key FROM page
-                ORDER BY provider_id DESC,address_key DESC LIMIT 1) last ON true""",
-            *after,
-        )
-        require(0 <= page["scanned"] <= _REQUEST_PAGE_ROWS and page["matched"] >= 0, "office_lookup_counts")
-        if not page["scanned"]:
-            require(page["last_provider"] is None and page["last_address"] is None, "office_lookup_cursor")
-            return
-        following = page["last_provider"], page["last_address"]
+    async with optional_build_settings_scope(connection, extra_settings=(("enable_memoize", "off"),)):
+        while True:
+            address = await phase_source_sql(connection, address_source)
+            page = await connection.fetchrow(
+                f"""WITH page AS MATERIALIZED (
+                    SELECT provider_id,address_key FROM {requested}
+                    WHERE (provider_id,address_key)>($1::text,$2::uuid)
+                    ORDER BY provider_id,address_key LIMIT {_REQUEST_PAGE_ROWS}
+                ), inserted AS (
+                    INSERT INTO {matches}
+                    SELECT page.provider_id,page.address_key,a.location_key FROM page
+                    JOIN LATERAL (SELECT location_key FROM {address} a
+                        WHERE a.address_key=page.address_key AND a.npi=page.provider_id::bigint
+                            AND a.entity_type='npi' AND a.entity_id=page.provider_id
+                            AND a.type='practice' AND a.address_precision='street' AND a.inferred_npi IS NULL
+                        LIMIT 2) a ON true
+                    RETURNING 1
+                ) SELECT scanned,last.provider_id AS last_provider,last.address_key AS last_address,
+                    (SELECT count(*) FROM inserted) AS matched
+                FROM (SELECT count(*) AS scanned FROM page) totals
+                LEFT JOIN LATERAL (SELECT provider_id,address_key FROM page
+                    ORDER BY provider_id DESC,address_key DESC LIMIT 1) last ON true""",
+                *after,
+            )
+            require(0 <= page["scanned"] <= _REQUEST_PAGE_ROWS and page["matched"] >= 0, "office_lookup_counts")
+            if not page["scanned"]:
+                require(page["last_provider"] is None and page["last_address"] is None, "office_lookup_cursor")
+                return
+            following = page["last_provider"], page["last_address"]
+            require(
+                type(following[0]) is str and isinstance(following[1], UUID) and following > after,
+                "office_lookup_cursor",
+            )
+            after = following
+            if phase_address_descriptor(connection, address_source) is not None:
+                await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
+
+
+async def _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_count):
+    if not accepted_count:
+        return
+    copied = await drain_operation(
+        connection.copy_to_table(
+            verified_name,
+            schema_name="pg_temp",
+            columns=_VERIFIED_COLUMNS,
+            source=memoryview(copy_bytes),
+            format="binary",
+        ),
+        preserve_cancellation=True,
+    )
+    require(copied == "COPY " + str(accepted_count), "office_lookup_counts")
+
+
+async def _next_requested_page_bound(connection, requested, after, *, page_rows=None):
+    """Return the upper (provider_id, address_key) bound for the next keyset page, or None when done."""
+    limit_rows = _REQUEST_PAGE_ROWS if page_rows is None else page_rows
+    page_bounds = await connection.fetchrow(
+        f"""WITH page AS MATERIALIZED (
+            SELECT provider_id,address_key FROM {requested}
+            WHERE (provider_id,address_key)>($1::text,$2::uuid)
+            ORDER BY provider_id,address_key LIMIT {limit_rows}
+        ) SELECT (SELECT count(*) FROM page) AS scanned,
+            last.provider_id AS last_provider,last.address_key AS last_address
+        FROM (SELECT 1) anchor
+        LEFT JOIN LATERAL (SELECT provider_id,address_key FROM page
+            ORDER BY provider_id DESC,address_key DESC LIMIT 1) last ON true""",
+        *after,
+    )
+    require(0 <= page_bounds["scanned"] <= limit_rows, "office_lookup_counts")
+    if not page_bounds["scanned"]:
         require(
-            type(following[0]) is str and isinstance(following[1], UUID) and following > after, "office_lookup_cursor"
+            page_bounds["last_provider"] is None and page_bounds["last_address"] is None,
+            "office_lookup_cursor",
         )
+        return None
+    following = page_bounds["last_provider"], page_bounds["last_address"]
+    require(
+        type(following[0]) is str and isinstance(following[1], UUID) and following > after,
+        "office_lookup_cursor",
+    )
+    return following
+
+
+async def _verified_address_matches_paged(connection, address_source, requested, verified_name, verifier):
+    """Fetch bounded keyset pages with address fields and canonicalize unique matches in Rust."""
+    address_cols = ",".join(f"a.{field}::text" for field in ADDRESS_FIELDS)
+    after = "", UUID(int=0)
+    async with optional_build_settings_scope(connection, extra_settings=(("enable_memoize", "off"),)):
+        while (following := await _next_requested_page_bound(connection, requested, after)) is not None:
+            address = await phase_source_sql(connection, address_source)
+            verifier.reset_page()
+            page_query = (
+                f"SELECT page.provider_id::text,page.address_key::uuid,a.location_key::text,{address_cols} "
+                f"FROM (SELECT provider_id,address_key FROM {requested} "
+                "WHERE (provider_id,address_key)>($1::text,$2::uuid) "
+                "AND (provider_id,address_key)<=($3::text,$4::uuid)) page "
+                f"JOIN LATERAL (SELECT location_key,{','.join(ADDRESS_FIELDS)} FROM {address} a "
+                "WHERE a.address_key=page.address_key AND a.npi=page.provider_id::bigint "
+                "AND a.entity_type='npi' AND a.entity_id=page.provider_id "
+                "AND a.type='practice' AND a.address_precision='street' AND a.inferred_npi IS NULL "
+                "LIMIT 2) a ON true"
+            )
+            await copy_from_query_to_consumer(
+                connection, page_query, *after, *following, consume=verifier.feed_page_copy_bytes
+            )
+            copy_bytes, accepted_count, _raw_count = await drain_operation(
+                asyncio.to_thread(verifier.finish_page_copy_bytes), preserve_cancellation=True
+            )
+            await _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_count)
+            after = following
+            if phase_address_descriptor(connection, address_source) is not None:
+                await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
+
+
+async def _relation_block_count(connection, relation):
+    metrics = await connection.fetchrow(
+        "SELECT pg_relation_size($1::regclass)::bigint AS rel_bytes,current_setting('block_size')::bigint AS block_size",
+        relation,
+    )
+    rel_bytes, block_size = int(metrics["rel_bytes"]), int(metrics["block_size"])
+    return (rel_bytes + block_size - 1) // block_size if rel_bytes > 0 else 0
+
+
+async def _scan_address_partition(connection, address_source, ranges, address_cols, verifier):
+    """Stream all Tid Range chunks of the address heap through one bounded requested-key partition."""
+    async with optional_build_settings_scope(connection):
+        for start_block, end_block in ranges:
+            address = await phase_source_sql(connection, address_source)
+            if start_block is None:
+                tid_clause = ""
+            elif end_block is None:
+                tid_clause = f"a.ctid>='({start_block},0)'::tid AND "
+            else:
+                tid_clause = f"a.ctid>='({start_block},0)'::tid AND a.ctid<'({end_block},0)'::tid AND "
+            scan_query = (
+                f"SELECT a.entity_id::text,a.npi::bigint,a.address_key::uuid,a.location_key::text,{address_cols} "
+                f"FROM {address} a WHERE {tid_clause}"
+                "a.entity_type='npi' AND a.type='practice' AND a.address_precision='street' "
+                "AND a.inferred_npi IS NULL AND a.address_key IS NOT NULL AND a.npi IS NOT NULL"
+            )
+            verifier.reset_scan_chunk()
+            await copy_from_query_to_consumer(connection, scan_query, consume=verifier.feed_address_scan_copy_bytes)
+            await drain_operation(asyncio.to_thread(verifier.finish_scan_chunk), preserve_cancellation=True)
+            if phase_address_descriptor(connection, address_source) is not None:
+                await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
+
+
+async def _verified_address_matches_scan(connection, address_source, requested, verified_name, verifier_cls):
+    """Scan a large address heap in bounded Tid Range chunks across bounded requested-key partitions."""
+    address_cols = ",".join(f"a.{field}::text" for field in ADDRESS_FIELDS)
+    initial_address = await phase_source_sql(connection, address_source)
+    total_blocks = await _relation_block_count(connection, initial_address)
+    ranges = (
+        [(None, None)]
+        if total_blocks <= _ADDRESS_SCAN_CHUNK_BLOCKS
+        else [
+            (start, None if start + _ADDRESS_SCAN_CHUNK_BLOCKS >= total_blocks else start + _ADDRESS_SCAN_CHUNK_BLOCKS)
+            for start in range(0, total_blocks, _ADDRESS_SCAN_CHUNK_BLOCKS)
+        ]
+    )
+    after = "", UUID(int=0)
+    while (
+        following := await _next_requested_page_bound(
+            connection, requested, after, page_rows=_ADDRESS_SCAN_PARTITION_ROWS
+        )
+    ) is not None:
+        verifier = verifier_cls()
+        await copy_from_query_to_consumer(
+            connection,
+            f"SELECT provider_id::text,address_key::uuid FROM {requested} "
+            "WHERE (provider_id,address_key)>($1::text,$2::uuid) AND (provider_id,address_key)<=($3::text,$4::uuid)",
+            *after,
+            *following,
+            consume=verifier.feed_requested_copy_bytes,
+        )
+        verifier.finish_requested()
+        await _scan_address_partition(connection, address_source, ranges, address_cols, verifier)
+        copy_bytes, accepted_count = await drain_operation(
+            asyncio.to_thread(verifier.finish_scan_copy_bytes), preserve_cancellation=True
+        )
+        await _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_count)
         after = following
-        if phase_address_descriptor(connection, address_source) is not None:
-            await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
+
+
+async def _can_use_verified_lookup(connection, owned_workspace):
+    if not owned_workspace or not isinstance(connection, asyncpg.Connection):
+        return False
+    if _native_office_verifier_cls() is None:
+        return False
+    return await connection.fetchval("SHOW transaction_read_only") != "on"
+
+
+@asynccontextmanager
+async def _verified_office_lookup(connection, office_names, address_source, requested, matches):
+    verified_name = office_names[0] + "_verified"
+    verified_relation = "pg_temp." + _identifier(verified_name)
+    verifier_cls = _native_office_verifier_cls()
+    await connection.execute(
+        f"CREATE TEMP TABLE {_identifier(verified_name)}"
+        "(provider_id text NOT NULL,address_key uuid NOT NULL,location_key text NOT NULL,"
+        "canonical_identity text NOT NULL,PRIMARY KEY(provider_id,address_key))"
+    )
+    has_failed = False
+    try:
+        requested_count = await connection.fetchval(f"SELECT count(*)::bigint FROM {requested}")
+        if requested_count >= _ADDRESS_SCAN_THRESHOLD:
+            await _verified_address_matches_scan(connection, address_source, requested, verified_name, verifier_cls)
+        elif requested_count > 0:
+            await _verified_address_matches_paged(connection, address_source, requested, verified_name, verifier_cls())
+        await connection.execute(f"ANALYZE {verified_relation}")
+        yield VerifiedOfficeMatches(verified_relation)
+        await connection.execute(f"TRUNCATE {matches},{requested}")
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        if has_failed:
+            with suppress(asyncpg.PostgresError):
+                await drain_operation(
+                    connection.execute(f"DROP TABLE IF EXISTS {verified_relation}"), preserve_cancellation=True
+                )
+        else:
+            await drain_operation(
+                connection.execute(f"DROP TABLE IF EXISTS {verified_relation}"), preserve_cancellation=True
+            )
 
 
 @asynccontextmanager
@@ -101,6 +347,12 @@ async def typed_office_lookup(connection, office_names, address_source, *, owned
         )
         await _requested_keys(connection, offices, requested)
         await connection.execute(f"ANALYZE {requested}")
+        if await _can_use_verified_lookup(connection, owned_workspace):
+            async with _verified_office_lookup(
+                connection, office_names, address_source, requested, matches
+            ) as verified:
+                yield verified
+            return
         await _address_matches(connection, address_source, requested, matches)
         await connection.execute(f"ANALYZE {matches}")
         yield matches

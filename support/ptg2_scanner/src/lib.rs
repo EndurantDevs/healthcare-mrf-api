@@ -23,6 +23,7 @@ pub mod dedupe;
 pub mod entity_address_rows;
 pub mod fhir_network_identity;
 pub mod fhir_typed_copy;
+pub mod fhir_typed_mapping;
 pub mod fhir_witness_page;
 pub mod hashing;
 pub mod hospital_mrf;
@@ -826,6 +827,9 @@ mod python_api {
             custom_import_verified_scalar_frames_v1,
             m
         )?)?;
+        m.add_class::<crate::fhir_typed_mapping::TypedOfficeInputCollector>()?;
+        m.add_class::<crate::fhir_typed_mapping::TypedOfficeMatchVerifier>()?;
+        m.add_class::<crate::fhir_typed_mapping::TypedPairMapper>()?;
         Ok(())
     }
 
@@ -996,6 +1000,9 @@ mod python_api {
                     .hasattr("hospital_price_decode_service_block")
                     .unwrap());
                 assert!(module.hasattr("hospital_price_decode_fact_block").unwrap());
+                assert!(module.hasattr("TypedOfficeInputCollector").unwrap());
+                assert!(module.hasattr("TypedOfficeMatchVerifier").unwrap());
+                assert!(module.hasattr("TypedPairMapper").unwrap());
                 let empty_locations = module
                     .getattr("canonicalize_location_batch")
                     .unwrap()
