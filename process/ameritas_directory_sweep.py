@@ -382,10 +382,10 @@ async def _reconcile_unit_window(
 
 async def _sweep_tile(capture, region, api_network, tile, request, counts_by_outcome):
     scope = canonical_json([region.state, api_network])
-    extent = _extent(tile)
-    if capture.covers_tile(scope, tile.center, extent):
+    if capture.is_tile_subtree_covered(scope, tile, _extent):
         counts_by_outcome["covered_by_prior_circle"] += 1
         return
+    extent = _extent(tile)
     radius = next((miles for miles in RADII if miles >= extent * 1.01 + 0.05), None)
     if radius is None:
         for child in tile.split():
