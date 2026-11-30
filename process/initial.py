@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path, PurePath
@@ -56,6 +57,7 @@ from process.ext.address_canon import (
     source_enabled,
     stamp_address_keys,
 )
+from process.ext.address_fast import canonicalize_batch as canonicalize_address_batch
 from process.ext.archive import unzip
 from process.ext.contact_canon import canonicalize_batch as canonicalize_contact_batch
 from process.ext.utils import (
@@ -1163,17 +1165,21 @@ def _mrf_rows_for_normalized_address(
     network_tiers,
     shared_evidence_value_by_field,
     include_address_rows,
+    *,
+    computed_address_key=None,
+    has_computed_address_key=False,
 ):
     """Build aggregate and evidence rows for one normalized address."""
     normalized_address = _apply_marketplace_contact_fields(normalized_address, canonical_contact)
-    computed_address_key = address_key_v1(
-        normalized_address["first_line"],
-        normalized_address["second_line"],
-        normalized_address["city_name"],
-        normalized_address["state_name"],
-        normalized_address["postal_code"],
-        normalized_address["country_code"] or "US",
-    )
+    if not has_computed_address_key:
+        computed_address_key = address_key_v1(
+            normalized_address["first_line"],
+            normalized_address["second_line"],
+            normalized_address["city_name"],
+            normalized_address["state_name"],
+            normalized_address["postal_code"],
+            normalized_address["country_code"] or "US",
+        )
     evidence_value_by_field = {
         **shared_evidence_value_by_field,
         "address_key": computed_address_key,
@@ -1198,6 +1204,24 @@ def _mrf_rows_for_normalized_address(
     return address_row_entry, evidence_rows_by_checksum
 
 
+def _canonicalize_mrf_address_keys(normalized_addresses):
+    """Compute canonical address UUID keys in one Rust batch for normalized MRF addresses."""
+    if not normalized_addresses:
+        return []
+    canonical_entries = canonicalize_address_batch(
+        (
+            normalized["first_line"],
+            normalized["second_line"],
+            normalized["city_name"],
+            normalized["state_name"],
+            normalized["postal_code"],
+            normalized["country_code"] or "US",
+        )
+        for normalized in normalized_addresses
+    )
+    return [uuid.UUID(entry["address_key"]) if entry["address_key"] else None for entry in canonical_entries]
+
+
 def _build_mrf_address_rows(
     provider_record,
     network_tiers,
@@ -1214,8 +1238,6 @@ def _build_mrf_address_rows(
         return [], []
 
     issuer_lookup = issuer_lookup or {}
-    npi = int(provider_record["npi"])
-    address_type = "practice"
     addresses_by_key = {}
     evidence_by_checksum = {}
     try:
@@ -1229,23 +1251,28 @@ def _build_mrf_address_rows(
     canonical_contacts = canonicalize_contact_batch(
         _marketplace_contact_row(normalized) for normalized in normalized_addresses
     )
+    computed_keys = _canonicalize_mrf_address_keys(normalized_addresses)
 
     shared_evidence_value_by_field = {
-        "npi": npi,
-        "address_type": address_type,
+        "npi": int(provider_record["npi"]),
+        "address_type": "practice",
         "import_id": import_id,
         "import_date": import_date_value,
         "source_url": source_url,
         "last_updated_on": last_updated_on,
         "issuer_lookup": issuer_lookup,
     }
-    for normalized_address, canonical_contact in zip(normalized_addresses, canonical_contacts):
+    for normalized_address, canonical_contact, computed_key in zip(
+        normalized_addresses, canonical_contacts, computed_keys, strict=True
+    ):
         address_row_entry, address_evidence_rows_by_checksum = _mrf_rows_for_normalized_address(
             normalized_address,
             canonical_contact,
             network_tiers,
             shared_evidence_value_by_field,
             include_address_rows,
+            computed_address_key=computed_key,
+            has_computed_address_key=True,
         )
         evidence_by_checksum.update(address_evidence_rows_by_checksum)
         if address_row_entry:

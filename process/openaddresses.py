@@ -25,6 +25,7 @@ import ijson
 from arq import create_pool
 
 from db.models import OpenAddressesGeocode, OpenAddressesZipRecovery, db
+from process import openaddresses_native
 from process.control_cancel import raise_if_cancelled
 from process.ext import address_canon
 from process.ext.address_fast import canonicalize_batch as canonicalize_address_batch
@@ -2060,6 +2061,29 @@ async def _zip_restore_candidate_counts(
     return candidate_counts_by_bucket
 
 
+async def _execute_zip_restore_bucket(
+    semaphore: asyncio.Semaphore,
+    *,
+    schema: str,
+    stage_table: str,
+    recovery_table: str,
+    insert_sql: str,
+    bucket: int,
+) -> tuple[int, int]:
+    """Restore one deterministic recovery bucket via Rust keying or SQL fallback."""
+    async with semaphore:
+        native_inserted = await openaddresses_native.restore_zip_bucket(
+            db,
+            schema=schema,
+            stage_table=stage_table,
+            recovery_table=recovery_table,
+            bucket=bucket,
+        )
+        if native_inserted is not None:
+            return bucket, native_inserted
+        return bucket, _status_count(await db.status(insert_sql, restore_bucket=bucket))
+
+
 async def _run_zip_restore_buckets(
     *,
     schema: str,
@@ -2073,10 +2097,8 @@ async def _run_zip_restore_buckets(
     buckets = sorted(candidate_counts_by_bucket)
     total_shards = len(buckets)
     total_candidates = sum(candidate_counts_by_bucket.values())
-    restored = 0
-    completed = 0
-    concurrency = max(1, min(int(concurrency or 1), total_shards))
-    semaphore = asyncio.Semaphore(concurrency)
+    restored = completed = 0
+    semaphore = asyncio.Semaphore(max(1, min(int(concurrency or 1), total_shards)))
     progress_lock = asyncio.Lock()
     insert_sql = _openaddresses_zip_restore_insert_sql(schema, stage_table, recovery_table)
     _emit_zip_restore_progress(
@@ -2087,14 +2109,19 @@ async def _run_zip_restore_buckets(
         label="planned ZIP restore shards",
         run_id=run_id,
     )
-
-    async def run_bucket(bucket: int) -> tuple[int, int]:
-        """Restore one deterministic recovery bucket."""
-        async with semaphore:
-            inserted = _status_count(await db.status(insert_sql, restore_bucket=bucket))
-            return bucket, inserted
-
-    tasks = [asyncio.create_task(run_bucket(bucket)) for bucket in buckets]
+    tasks = [
+        asyncio.create_task(
+            _execute_zip_restore_bucket(
+                semaphore,
+                schema=schema,
+                stage_table=stage_table,
+                recovery_table=recovery_table,
+                insert_sql=insert_sql,
+                bucket=bucket,
+            )
+        )
+        for bucket in buckets
+    ]
     try:
         for finished in asyncio.as_completed(tasks):
             bucket, inserted = await finished
@@ -2688,12 +2715,6 @@ async def refresh_archive_geocodes_from_openaddresses(
     await db.status("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
 
     archive = _qtable(schema, archive_table)
-    archive_components = _archive_match_components_cte(
-        schema,
-        archive_table,
-        state_code=state_code,
-        zip_prefix=zip_prefix,
-    )
     source_table_ref = _qtable(schema, source_table)
     qschema = _quote_ident(schema)
     query_params_by_name = {
@@ -2709,20 +2730,45 @@ async def refresh_archive_geocodes_from_openaddresses(
         ),
         "relaxed_margin": _env_float("HLTHPRT_OPENADDRESSES_RELAXED_MARGIN", DEFAULT_RELAXED_MARGIN),
     }
+    shard_filter_params_by_name: dict[str, Any] = {}
     if state_code:
         query_params_by_name["backfill_state_code"] = state_code
+        shard_filter_params_by_name["backfill_state_code"] = state_code
     if zip_prefix:
-        query_params_by_name["backfill_zip_lower"] = _zip_prefix_lower_bound(zip_prefix)
+        zip_lower = _zip_prefix_lower_bound(zip_prefix)
+        query_params_by_name["backfill_zip_lower"] = zip_lower
+        shard_filter_params_by_name["backfill_zip_lower"] = zip_lower
         zip_upper = _zip_prefix_upper_bound(zip_prefix)
         if zip_upper:
             query_params_by_name["backfill_zip_upper"] = zip_upper
+            shard_filter_params_by_name["backfill_zip_upper"] = zip_upper
 
-    city_exact_updates = 0
-    broad_exact_updates = 0
-    if "exact" in match_modes:
-        city_exact_updates = _status_count(
-            await db.status(
-                f"""
+    shard_filter = _backfill_shard_filter(state_code=state_code, zip_prefix=zip_prefix)
+    async with openaddresses_native.staged_backfill_missing(
+        db,
+        schema=schema,
+        archive_table=archive_table,
+        shard_filter=shard_filter,
+        filter_params_by_name=shard_filter_params_by_name,
+    ) as staged_missing:
+        if staged_missing == "":
+            return OpenAddressesBackfillStats(exact_updates=0, fuzzy_updates=0, relaxed_updates=0)
+        archive_components = (
+            staged_missing
+            if staged_missing is not None
+            else _archive_match_components_cte(
+                schema,
+                archive_table,
+                state_code=state_code,
+                zip_prefix=zip_prefix,
+            )
+        )
+        city_exact_updates = 0
+        broad_exact_updates = 0
+        if "exact" in match_modes:
+            city_exact_updates = _status_count(
+                await db.status(
+                    f"""
             WITH missing AS ({archive_components}),
             winners AS (
                 SELECT
@@ -2767,13 +2813,13 @@ async def refresh_archive_geocodes_from_openaddresses(
                AND archive.lat IS NULL
                AND archive.long IS NULL;
             """,
-                **query_params_by_name,
+                    **query_params_by_name,
+                )
             )
-        )
 
-        broad_exact_updates = _status_count(
-            await db.status(
-                f"""
+            broad_exact_updates = _status_count(
+                await db.status(
+                    f"""
             WITH missing AS ({archive_components}),
             winners AS (
                 SELECT
@@ -2816,16 +2862,16 @@ async def refresh_archive_geocodes_from_openaddresses(
                AND archive.lat IS NULL
                AND archive.long IS NULL;
             """,
-                **query_params_by_name,
+                    **query_params_by_name,
+                )
             )
-        )
-    exact_updates = city_exact_updates + broad_exact_updates
+        exact_updates = city_exact_updates + broad_exact_updates
 
-    fuzzy_updates = 0
-    if "fuzzy" in match_modes:
-        fuzzy_updates = _status_count(
-            await db.status(
-                f"""
+        fuzzy_updates = 0
+        if "fuzzy" in match_modes:
+            fuzzy_updates = _status_count(
+                await db.status(
+                    f"""
             WITH missing AS ({archive_components}),
             scored AS (
                 SELECT
@@ -2890,15 +2936,15 @@ async def refresh_archive_geocodes_from_openaddresses(
                AND archive.lat IS NULL
                AND archive.long IS NULL;
             """,
-                **query_params_by_name,
+                    **query_params_by_name,
+                )
             )
-        )
 
-    relaxed_updates = 0
-    if "relaxed" in match_modes:
-        relaxed_updates = _status_count(
-            await db.status(
-                f"""
+        relaxed_updates = 0
+        if "relaxed" in match_modes:
+            relaxed_updates = _status_count(
+                await db.status(
+                    f"""
             WITH missing AS ({archive_components}),
             scored AS (
                 SELECT
@@ -2965,9 +3011,9 @@ async def refresh_archive_geocodes_from_openaddresses(
                AND archive.lat IS NULL
                AND archive.long IS NULL;
             """,
-                **query_params_by_name,
+                    **query_params_by_name,
+                )
             )
-        )
     return OpenAddressesBackfillStats(
         exact_updates=exact_updates,
         fuzzy_updates=fuzzy_updates,

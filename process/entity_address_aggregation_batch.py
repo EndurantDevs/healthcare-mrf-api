@@ -143,9 +143,24 @@ async def _run_counted_insert(sql, statement, phase_options):
     started = time.monotonic()
     _emit_packet_progress(sql, phase_options)
     if sql.db._transaction_binding() is not None:
-        async with sql.entity_address_tuned_transaction(
-            sql.db, sql._entity_address_sql_settings(), sql._sql_literal, sql.logger
-        ):
+        if batch._is_admitted_scope():
+            async with sql.entity_address_tuned_transaction(
+                sql.db,
+                sql._entity_address_sql_settings(),
+                sql._sql_literal,
+                sql.logger,
+                **sql.preparation_admission._admitted_temp_options(),
+            ):
+                await sql.preparation_admission.verify_sql_settings(sql.db)
+                inserted_rows, pending_rows = await _insert_packet(sql, statement)
+        else:
+            async with sql.entity_address_tuned_transaction(
+                sql.db, sql._entity_address_sql_settings(), sql._sql_literal, sql.logger
+            ):
+                inserted_rows, pending_rows = await _insert_packet(sql, statement)
+    elif batch._is_admitted_scope():
+        async with sql.preparation_admission.native_transaction():
+            await sql._apply_entity_address_transaction_settings()
             inserted_rows, pending_rows = await _insert_packet(sql, statement)
     else:
         async with sql.db.transaction():
@@ -307,7 +322,7 @@ async def materialize(sql, schema, stage_table, raw_table, options, phase_option
 
 async def materialize_direct(sql, schema, stage_table, select_sql, build_sql, phase_options):
     """Complete composed direct tuples using only its current TEMP transaction."""
-    if batch._TABLE.get() is None or not batch._can_stage():
+    if batch._TABLE.get() is None or not batch._can_stage() or batch._is_admitted_scope():
         return await sql._run_sql_phase(build_sql(select_sql, native_prepared=True), **phase_options)
     inserted, pending = await _run_counted_insert(
         sql, build_sql(select_sql, native_prepared=True, defer_labels=True), phase_options

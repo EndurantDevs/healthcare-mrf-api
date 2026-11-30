@@ -223,3 +223,18 @@ async def test_only_accepted_native_results_are_stored(monkeypatch, prepared):
     else:
         assert database.statements[0][1]["row_ids"] == [1]
         assert json.loads(database.statements[0][1]["native_fields"][0]) == {"address_key": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_bytes,expect_lookup_index", [(128, True), (2001, False)])
+async def test_populate_existing_stage_btree_lookup_avoids_hash_and_oversized_btree(
+    monkeypatch, max_bytes, expect_lookup_index
+):
+    _skip_population(monkeypatch)
+    database = _Database()
+    database.all.return_value = [(max_bytes,)]
+    await stage.populate_existing_stage(database, '"data"."stage"', "SELECT inputs", {}, None, btree_lookup=True)
+    statements = [sql for sql, _parameters in database.statements]
+    assert not any("USING hash" in sql for sql in statements)
+    assert ('CREATE INDEX ON "data"."stage" (lookup_key)' in statements) is expect_lookup_index
+    assert statements[-1] == 'ANALYZE "data"."stage"'

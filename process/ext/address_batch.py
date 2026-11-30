@@ -90,6 +90,20 @@ def _is_valid_json_result(batch_output: Any, expected_rows: int) -> bool:
     )
 
 
+def _is_valid_formatted_result(batch_output: Any, expected_rows: int) -> bool:
+    return (
+        type(batch_output) is list
+        and len(batch_output) == expected_rows
+        and all(
+            type(entry) is tuple
+            and len(entry) == 2
+            and type(entry[0]) is bool
+            and (entry[1] is None or (entry[0] and type(entry[1]) is str))
+            for entry in batch_output
+        )
+    )
+
+
 def prepare_address_batch(rows: Iterable[Sequence[Any]]) -> list[dict[str, str | None] | None] | None:
     """Prepare each distinct tuple once; None retains the caller's SQL calculation."""
     prepared_rows = _bounded_rows(rows)
@@ -155,3 +169,31 @@ def prepare_address_batch_json(
         return encoded_rows
     encoded_by_input = dict(zip(unique_rows, encoded_rows, strict=True))
     return [encoded_by_input[address_row] for address_row in prepared_rows]
+
+
+def format_address_batch(
+    address_rows: Iterable[Sequence[Any]], *, is_deduplicated: bool = False
+) -> list[tuple[bool, str | None]] | None:
+    """Render display labels directly in Rust, returning (is_accepted, label) per tuple."""
+    prepared_rows = _bounded_rows(address_rows)
+    if not prepared_rows:
+        return []
+    native_format = getattr(address_fast._fast_module(), "format_address_batch", None)
+    if not callable(native_format):
+        prepared_dicts = prepare_address_batch(prepared_rows)
+        if prepared_dicts is None:
+            return None
+        return [(entry is not None, None if entry is None else entry["formatted_address"]) for entry in prepared_dicts]
+    unique_rows = prepared_rows if is_deduplicated else list(dict.fromkeys(prepared_rows))
+    try:
+        formatted_rows = native_format(unique_rows)
+    except Exception:
+        logger.warning("Native address formatting failed; retaining fallback")
+        return None
+    if not _is_valid_formatted_result(formatted_rows, len(unique_rows)):
+        logger.warning("Native address formatting output differs; retaining fallback")
+        return None
+    if is_deduplicated:
+        return formatted_rows
+    formatted_by_input = dict(zip(unique_rows, formatted_rows, strict=True))
+    return [formatted_by_input[address_row] for address_row in prepared_rows]

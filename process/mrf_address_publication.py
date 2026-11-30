@@ -13,9 +13,12 @@ from sqlalchemy.types import SchemaType
 from db.models import AddressArchiveV2
 from process import entity_address_snapshot_receipt as catalog_identity
 from process.entity_address_snapshot_receipt import _projected_row_identity
+from process.ext import address_fast
 from process.ext.address_canon import CURRENT_ADDRESS_IDENTITY_VERSION, address_key_v1, archive_table_name
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE, ADDRESS_FORMAT_VERSION
 from process.reference_family_result_generation import RELATION_NAMES_BY_IMPORTER
+
+_DEFAULT_ADDRESS_KEY_V1 = address_key_v1
 
 STAGE_TABLE = "mrf_canonical_address"
 REFERENCES = ("mrf_address", "mrf_address_evidence")
@@ -837,6 +840,14 @@ async def capture_address_content(session, schema, qualified, *, native_set=Fals
     return address_content_map
 
 
+async def _count_unkeyable_batch(pending_rows):
+    """Count NULL-key rows in Rust batches while honoring address_key_v1 overrides."""
+    if address_key_v1 is not _DEFAULT_ADDRESS_KEY_V1:
+        return sum(address_key_v1(*address_row) is None for address_row in pending_rows)
+    canonical_entries = await asyncio.to_thread(address_fast.canonicalize_batch, pending_rows)
+    return sum(entry["address_key"] is None for entry in canonical_entries)
+
+
 async def _count_unkeyable_null_addresses(session, table, expected_nulls):
     """Classify only NULL-key exceptions with trusted application code, never schema helpers."""
     from process.network_cms_registry_address_capture import native_driver
@@ -847,14 +858,20 @@ async def _count_unkeyable_null_addresses(session, table, expected_nulls):
         "SELECT setting::bigint FROM pg_catalog.pg_settings WHERE name='statement_timeout'"
     )
     nulls = unkeyable = 0
+    pending_rows = []
     async with asyncio.timeout(milliseconds / 1000 if milliseconds else 5):
-        async for row in driver.cursor(
+        async for address_row in driver.cursor(
             f"SELECT first_line,second_line,city_name,state_name,postal_code,country_code "
             f"FROM {table} WHERE address_key IS NULL",
             prefetch=512,
         ):
             nulls += 1
-            unkeyable += address_key_v1(*row) is None
+            pending_rows.append(tuple(address_row))
+            if len(pending_rows) >= 512:
+                unkeyable += await _count_unkeyable_batch(pending_rows)
+                pending_rows.clear()
+        if pending_rows:
+            unkeyable += await _count_unkeyable_batch(pending_rows)
     if nulls != expected_nulls:
         raise RuntimeError("MRF raw address accounting changed")
     return unkeyable

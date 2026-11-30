@@ -42,6 +42,79 @@ def test_python_normalization_preserves_strict_encoding_and_rejects_mismatch():
         addresses.normalized_record(_raw(key=uuid4()))
 
 
+def test_batch_normalization_matches_single_record_and_rejects_mismatch():
+    assert addresses.normalize_address_batch([]) == []
+    key = _key("100 OAK ST")
+    sample_rows = [
+        _raw(" 100 OAK ST ", key),
+        {
+            **_raw("200 MAIN AVE"),
+            "rn": 2,
+            "source_ctid": "(0,2)",
+            "second_line": " STE 4B ",
+            "postal_code": "19000-1234",
+        },
+        {
+            **_raw(""),
+            "rn": 3,
+            "source_ctid": "(0,3)",
+            "city_name": None,
+            "state_name": None,
+            "postal_code": None,
+        },
+    ]
+    assert addresses.normalize_address_batch(sample_rows) == [
+        addresses.normalized_record(sample_row) for sample_row in sample_rows
+    ]
+    with pytest.raises(RuntimeError):
+        addresses.normalize_address_batch([_raw(key=uuid4())])
+
+
+def test_format_address_batch_matches_python_with_non_ascii_and_fallback(monkeypatch):
+    sample_rows = [
+        {
+            "address_key": uuid4(),
+            "first_line": "100 OAK ST",
+            "second_line": "STE 200",
+            "city_name": "EXAMPLE",
+            "state_name": "PA",
+            "postal_code": "19000",
+            "country_code": "US",
+        },
+        {
+            "address_key": uuid4(),
+            "first_line": "10 CAFÉ RD",
+            "second_line": None,
+            "city_name": "EXAMPLE",
+            "state_name": "PA",
+            "postal_code": "19000",
+            "country_code": "US",
+        },
+        {
+            "address_key": uuid4(),
+            "first_line": None,
+            "second_line": None,
+            "city_name": None,
+            "state_name": None,
+            "postal_code": None,
+            "country_code": "US",
+        },
+    ]
+    expected_entries = [
+        (
+            sample_row["address_key"],
+            addresses.render_formatted_address_v2(
+                *(sample_row[name] for name in addresses._DISPLAY),
+                sample_row["country_code"],
+            ),
+        )
+        for sample_row in sample_rows
+    ]
+    assert addresses._format_address_batch(sample_rows) == expected_entries
+    monkeypatch.setattr(addresses.address_batch, "is_native_available", lambda: False)
+    assert addresses._format_address_batch(sample_rows) == expected_entries
+
+
 def _witness():
     input_map = {
         name: asdict(NpiInputRelation("example_inputs", name, i + 1, i + 20)) for i, name in enumerate(witnesses.INPUTS)

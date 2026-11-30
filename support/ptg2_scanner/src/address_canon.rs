@@ -1,6 +1,7 @@
 //! Address-canonical materialization helpers.
 
 use crate::copy_format::write_copy_text_fields;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -1274,13 +1275,34 @@ fn canonicalize_copy_line<W: Write>(writer: &mut W, line: &str) -> io::Result<()
 
 pub fn canonicalize_copy_file(input_path: &Path, output_path: &Path) -> io::Result<()> {
     let input = BufReader::new(File::open(input_path)?);
-    let output = File::create(output_path)?;
-    let mut writer = BufWriter::new(output);
+    let mut writer = BufWriter::with_capacity(256 * 1024, File::create(output_path)?);
+    let mut chunk = Vec::with_capacity(16_384);
     for line in input.lines() {
-        let line = line?;
-        canonicalize_copy_line(&mut writer, &line)?;
+        chunk.push(line?);
+        if chunk.len() == 16_384 {
+            flush_canonicalize_copy_chunk(&mut writer, &chunk)?;
+            chunk.clear();
+        }
+    }
+    if !chunk.is_empty() {
+        flush_canonicalize_copy_chunk(&mut writer, &chunk)?;
     }
     writer.flush()
+}
+
+fn flush_canonicalize_copy_chunk<W: Write>(writer: &mut W, lines: &[String]) -> io::Result<()> {
+    let encoded: Vec<Vec<u8>> = lines
+        .par_iter()
+        .map(|line| {
+            let mut buffer = Vec::with_capacity(256);
+            canonicalize_copy_line(&mut buffer, line)?;
+            Ok(buffer)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    for row in encoded {
+        writer.write_all(&row)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

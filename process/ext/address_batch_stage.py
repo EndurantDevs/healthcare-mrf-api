@@ -57,16 +57,21 @@ def _is_permission_denied(error):
     return False
 
 
-async def _has_created_stage(database, table, temporary):
+def stage_ddl_sql(table: str, *, temporary: bool) -> str:
+    """Build DDL for a bounded distinct-input native address cache."""
     columns = ",".join(f'{field} text COLLATE "C"' for field in ADDRESS_FIELDS)
     kind = "TEMP" if temporary else "UNLOGGED"
     commit = " ON COMMIT DROP" if temporary else ""
+    return (
+        f"CREATE {kind} TABLE {table} (row_id bigint NOT NULL,{columns},"
+        f'lookup_key text COLLATE "C" NOT NULL,native_fields jsonb){commit}'
+    )
+
+
+async def _has_created_stage(database, table, temporary):
     try:
         async with database.transaction():
-            await database.status(
-                f"CREATE {kind} TABLE {table} (row_id bigint NOT NULL,{columns},"
-                f'lookup_key text COLLATE "C" NOT NULL,native_fields jsonb){commit}'
-            )
+            await database.status(stage_ddl_sql(table, temporary=temporary))
     except Exception as error:
         if temporary and _is_permission_denied(error):
             return False
@@ -158,15 +163,34 @@ async def _fill_native_pages(database, table, cancel_check):
         cursor = headers[0][0] if end is None else end
 
 
+async def populate_existing_stage(
+    database,
+    table,
+    source_sql,
+    parameters,
+    cancel_check,
+    *,
+    btree_lookup: bool = False,
+) -> None:
+    """Populate, index, and analyze an already-created native address cache."""
+    await _insert_inputs(database, table, source_sql, parameters)
+    await _fill_native_pages(database, table, cancel_check)
+    if btree_lookup:
+        max_rows = await database.all(f"SELECT COALESCE(max(octet_length(lookup_key)), 0) FROM {table}")
+        max_lookup_bytes = int(max_rows[0][0] or 0) if max_rows else 0
+        if max_lookup_bytes <= 2000:
+            await database.status(f"CREATE INDEX ON {table} (lookup_key)")
+    else:
+        await database.status(f"CREATE INDEX ON {table} USING hash(lookup_key)")
+    await database.status(f"ANALYZE {table}")
+
+
 async def _has_prepared_stage(database, table, source_sql, parameters, cancel_check, temporary):
     if not await _has_supported_case(database, source_sql, parameters):
         return False
     if not await _has_created_stage(database, table, temporary):
         return False
-    await _insert_inputs(database, table, source_sql, parameters)
-    await _fill_native_pages(database, table, cancel_check)
-    await database.status(f"CREATE INDEX ON {table} USING hash(lookup_key)")
-    await database.status(f"ANALYZE {table}")
+    await populate_existing_stage(database, table, source_sql, parameters, cancel_check)
     return True
 
 
