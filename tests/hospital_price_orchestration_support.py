@@ -13,9 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from process.control_cancel import ImportCancelledError
 from process.ptg_parts.artifacts import PTG2ArtifactStore as _FileArtifactStore
 from process.ptg_parts.canonical import canonicalize_url
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,8 +85,9 @@ def configure_incomplete_import(
     monkeypatch.setattr(orchestrator, "_resolve_attempts", resolve)
     monkeypatch.setattr(orchestrator, "_progress", lambda *_args: None)
     monkeypatch.setattr(
-        orchestrator, "_resource_limits",
-        lambda *_args: (1, 1, 1, 1, 1024, 4096, 2048, 1),
+        orchestrator,
+        "_resource_limits",
+        lambda *_args: contextlib.nullcontext((1, 1, 1, 1, 1024, 4096, 2048, 1)),
     )
     monkeypatch.setattr(orchestrator, "_stream_sources", pipeline)
 
@@ -116,7 +117,8 @@ def _replacement_modules(noop: Any, lease_context: Any) -> dict[str, types.Modul
     return {
         "db.models": _module("db.models", db=SimpleNamespace()),
         "process.control_cancel": _module(
-            "process.control_cancel", ImportCancelledError=RuntimeError,
+            "process.control_cancel",
+            ImportCancelledError=ImportCancelledError,
             raise_if_cancelled=noop,
         ),
         "process.ext.utils": _module("process.ext.utils", ensure_database=noop),
@@ -127,27 +129,23 @@ def _replacement_modules(noop: Any, lease_context: Any) -> dict[str, types.Modul
         "process.hospital_price_acquisition": _acquisition_module(noop),
         "process.hospital_price_native": _module(
             "process.hospital_price_native",
-            HOSPITAL_MRF_MAX_DECOMPRESSED_BYTES_ENV=(
-                "HLTHPRT_HOSPITAL_MRF_MAX_DECOMPRESSED_BYTES"
-            ),
+            HOSPITAL_MRF_MAX_DECOMPRESSED_BYTES_ENV=("HLTHPRT_HOSPITAL_MRF_MAX_DECOMPRESSED_BYTES"),
             detect_hospital_mrf_format=lambda _path, _max_bytes=None: "json",
             hospital_price_version_id=lambda digest: digest,
         ),
         "process.hospital_price_store": _module(
-            "process.hospital_price_store", admit_attempts=noop,
-            fail_attempts=noop, has_existing_version=noop, publish_existing=noop,
-            rebind_attempt_sources=noop, renew_attempt_leases=noop,
+            "process.hospital_price_store",
+            admit_attempts=noop,
+            fail_attempts=noop,
+            has_existing_version=noop,
+            publish_existing=noop,
+            rebind_attempt_sources=noop,
+            renew_attempt_leases=noop,
             stage_content=noop,
         ),
-        "process.live_progress": _module(
-            "process.live_progress", enqueue_live_progress=lambda **_kwargs: None
-        ),
-        "process.ptg_parts.artifacts": _module(
-            "process.ptg_parts.artifacts", PTG2ArtifactStore=ArtifactStore
-        ),
-        "process.ptg_parts.db_tables": _module(
-            "process.ptg_parts.db_tables", _quote_ident=lambda value: value
-        ),
+        "process.live_progress": _module("process.live_progress", enqueue_live_progress=lambda **_kwargs: None),
+        "process.ptg_parts.artifacts": _module("process.ptg_parts.artifacts", PTG2ArtifactStore=ArtifactStore),
+        "process.ptg_parts.db_tables": _module("process.ptg_parts.db_tables", _quote_ident=lambda value: value),
         "process.ptg_parts.input_artifact_retention": _module(
             "process.ptg_parts.input_artifact_retention",
             artifact_lease_context=lease_context,
@@ -168,28 +166,20 @@ def orchestrator_module() -> Any:
         yield object()
 
     replacements_by_name = _replacement_modules(noop, lease_context)
-    replacements_by_name[
-        "process.ptg_parts.input_artifact_retention"
-    ].guard_artifact_lease = guard
+    replacements_by_name["process.ptg_parts.input_artifact_retention"].guard_artifact_lease = guard
     orchestrator_name = "hospital_prices_orchestration_test"
     runtime_name = "process.hospital_price_runtime"
     replaced_names = (orchestrator_name, runtime_name, *replacements_by_name)
-    prior_module_by_name = {
-        module_name: sys.modules.get(module_name) for module_name in replaced_names
-    }
+    prior_module_by_name = {module_name: sys.modules.get(module_name) for module_name in replaced_names}
     for module_name in replaced_names:
         sys.modules.pop(module_name, None)
     sys.modules.update(replacements_by_name)
-    runtime_spec = importlib.util.spec_from_file_location(
-        runtime_name, ROOT / "process/hospital_price_runtime.py"
-    )
+    runtime_spec = importlib.util.spec_from_file_location(runtime_name, ROOT / "process/hospital_price_runtime.py")
     assert runtime_spec is not None and runtime_spec.loader is not None
     runtime_module = importlib.util.module_from_spec(runtime_spec)
     sys.modules[runtime_name] = runtime_module
     runtime_spec.loader.exec_module(runtime_module)
-    orchestrator_spec = importlib.util.spec_from_file_location(
-        orchestrator_name, ROOT / "process/hospital_prices.py"
-    )
+    orchestrator_spec = importlib.util.spec_from_file_location(orchestrator_name, ROOT / "process/hospital_prices.py")
     assert orchestrator_spec is not None and orchestrator_spec.loader is not None
     orchestrator = importlib.util.module_from_spec(orchestrator_spec)
     sys.modules[orchestrator_name] = orchestrator

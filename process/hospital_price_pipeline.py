@@ -42,21 +42,16 @@ async def refreshed_locator_candidates(
             "name": attempt.hospital_name,
             "cms_hpt_url": locator_url,
             "locator_mrf_url": selector,
-            **(
-                {"locator_name": attempt.locator_name}
-                if attempt.locator_name is not None
-                else {}
-            ),
+            **({"locator_name": attempt.locator_name} if attempt.locator_name is not None else {}),
         }
         for attempt in locator_attempts
     )
     locator_result = await operations.fetch_locator((locator_url, hospitals), store)
     matching_records = tuple(
-        locator_record for locator_record in (locator_result.records or ())
+        locator_record
+        for locator_record in (locator_result.records or ())
         if locator_record.mrf_url not in prior_urls
-        and hospital_mrf_selector(
-            locator_record.mrf_url, allow_credentials=True
-        ) == selector
+        and hospital_mrf_selector(locator_record.mrf_url, allow_credentials=True) == selector
     )
     if not matching_records:
         return {}
@@ -83,14 +78,16 @@ async def _queue_download(downloads: asyncio.Queue[Any], downloaded_source: Any)
         await acknowledgement
 
     await downloads.put((downloaded_source, acknowledgement))
-    await drain_operation(
-        _wait_for_acknowledgement(), preserve_cancellation=True
-    )
+    await drain_operation(_wait_for_acknowledgement(), preserve_cancellation=True)
 
 
 async def download_worker(
-    source_jobs: asyncio.Queue[Any], downloads: asyncio.Queue[Any],
-    store: Any, owner: str, max_raw_bytes: int, required_free_bytes: int,
+    source_jobs: asyncio.Queue[Any],
+    downloads: asyncio.Queue[Any],
+    store: Any,
+    owner: str,
+    max_raw_bytes: int,
+    required_free_bytes: int,
     operations: SimpleNamespace,
 ) -> None:
     """Download sources while retaining each private lease through consumption."""
@@ -99,32 +96,32 @@ async def download_worker(
         source_job = await source_jobs.get()
         if source_job is None:
             return
-        with tempfile.TemporaryDirectory(
-            prefix=operations.source_prefix, dir=store.tmp_dir
-        ) as source_root:
+        with operations.artifact_cleanup() as resources:
+            source_root = resources.enter_context(
+                tempfile.TemporaryDirectory(prefix=operations.source_prefix, dir=store.tmp_dir)
+            )
             source_store = operations.store_factory(source_root)
-            with operations.artifact_lease_context(
-                owner=owner, store=source_store
-            ) as lease:
+            with operations.artifact_lease_context(owner=owner, store=source_store) as lease:
+
+                async def _download(job, **kwargs):
+                    async with operations.disk_write(store, required_free_bytes):
+                        result = await operations.download_source(job, source_store, max_raw_bytes, **kwargs)
+                        if result.raw is not None:
+                            resources.enter_context(
+                                operations.account_artifact(result.raw, getattr(result.raw, "byte_count", 0))
+                            )
+                        return result
+
                 async def _download_and_wait() -> None:
                     async with operations.resource_slot(store):
-                        operations.require_disk_capacity(store, required_free_bytes)
-                        downloaded_source = await operations.download_source(
-                            source_job, source_store, max_raw_bytes
-                        )
-                        if (
-                            downloaded_source.raw is None
-                            and downloaded_source.auth_refresh_required
-                        ):
-                            refreshed_job = await operations.refreshed_source_job(
-                                source_job, source_store
-                            )
+                        downloaded_source = await _download(source_job)
+                        if downloaded_source.raw is None and downloaded_source.auth_refresh_required:
+                            refreshed_job = await operations.refreshed_source_job(source_job, source_store)
                             if refreshed_job is not None:
-                                refreshed_attempt_ids = {
-                                    attempt.attempt_id for attempt in refreshed_job[1]
-                                }
+                                refreshed_attempt_ids = {attempt.attempt_id for attempt in refreshed_job[1]}
                                 unresolved_attempts = tuple(
-                                    attempt for attempt in downloaded_source.attempts
+                                    attempt
+                                    for attempt in downloaded_source.attempts
                                     if attempt.attempt_id not in refreshed_attempt_ids
                                 )
                                 if unresolved_attempts:
@@ -136,15 +133,10 @@ async def download_worker(
                                             auth_refresh_required=False,
                                         ),
                                     )
-                                downloaded_source = await operations.download_source(
-                                    refreshed_job, source_store, max_raw_bytes,
-                                    exact_url_only=True,
-                                )
+                                downloaded_source = await _download(refreshed_job, exact_url_only=True)
                         await _queue_download(downloads, downloaded_source)
 
-                await operations.guard_artifact_lease(
-                    lease, _download_and_wait()
-                )
+                await operations.guard_artifact_lease(lease, _download_and_wait())
 
 
 def _acknowledge(acknowledgement: asyncio.Future[None]) -> None:
@@ -174,21 +166,21 @@ async def _load_download(
     digest = downloaded_source.raw.raw_sha256
     try:
         error_code, error_detail = await operations.content_ingest_error(
-            ctx, task, store, downloaded_source.raw,
-            locks_by_digest, errors_by_digest,
+            ctx,
+            task,
+            store,
+            downloaded_source.raw,
+            locks_by_digest,
+            errors_by_digest,
             parser_limits,
         )
     finally:
         await operations.cleanup_transient_source(store, downloaded_source.raw)
     _acknowledge(acknowledgement)
     if error_code:
-        failed = await operations.fail_attempts(
-            downloaded_source.attempts, error_code, error_detail
-        )
+        failed = await operations.fail_attempts(downloaded_source.attempts, error_code, error_detail)
         return 0, 0, 0, failed
-    return await operations.publish_download(
-        ctx, task, downloaded_source, operations.version_id(digest)
-    )
+    return await operations.publish_download(ctx, task, downloaded_source, operations.version_id(digest))
 
 
 async def load_worker(
@@ -212,16 +204,23 @@ async def load_worker(
         downloaded_source, acknowledgement = queued_download
         try:
             outcome = await _load_download(
-                ctx, task, store, downloaded_source, acknowledgement,
-                content_pipeline, parser_limits, operations,
+                ctx,
+                task,
+                store,
+                downloaded_source,
+                acknowledgement,
+                content_pipeline,
+                parser_limits,
+                operations,
             )
-            for metric_name, increment in zip(
-                ("published", "superseded", "unchanged", "failed"), outcome
-            ):
+            for metric_name, increment in zip(("published", "superseded", "unchanged", "failed"), outcome):
                 metrics_by_name[metric_name] += increment
             metrics_by_name["processed"] += len(downloaded_source.attempts)
             operations.progress(
-                run_id, "load", progress_base + metrics_by_name["processed"], total,
+                run_id,
+                "load",
+                progress_base + metrics_by_name["processed"],
+                total,
                 "validating and publishing hospital prices",
             )
         finally:
@@ -255,7 +254,8 @@ def acknowledge_queued_downloads(downloads: asyncio.Queue[Any]) -> None:
 
 
 def _source_job_queue(
-    attempts_by_url: dict[str, list[Any]], fetch_count: int,
+    attempts_by_url: dict[str, list[Any]],
+    fetch_count: int,
 ) -> asyncio.Queue[Any]:
     source_jobs: asyncio.Queue[Any] = asyncio.Queue()
     for url, attempts in ordered_source_jobs(attempts_by_url):
@@ -266,7 +266,8 @@ def _source_job_queue(
 
 
 async def _join_pipeline(
-    closer: asyncio.Task[Any], load_tasks: Sequence[asyncio.Task[Any]],
+    closer: asyncio.Task[Any],
+    load_tasks: Sequence[asyncio.Task[Any]],
 ) -> None:
     await asyncio.gather(closer, *load_tasks)
 
@@ -286,30 +287,36 @@ async def stream_sources(
     fetch_count, load_count = concurrency
     max_raw, max_decompressed, max_output, required_free = resource_context[1:]
     source_jobs = _source_job_queue(attempts_by_url, fetch_count)
-    downloads: asyncio.Queue[Any] = asyncio.Queue(
-        maxsize=max(fetch_count, 2 * load_count)
-    )
+    downloads: asyncio.Queue[Any] = asyncio.Queue(maxsize=max(fetch_count, 2 * load_count))
     metrics_by_name = {
-        "processed": 0, "published": 0, "superseded": 0,
-        "unchanged": 0, "failed": 0,
+        "processed": 0,
+        "published": 0,
+        "superseded": 0,
+        "unchanged": 0,
+        "failed": 0,
     }
     content_pipeline = ({}, {}, metrics_by_name)
     download_tasks = [
-        asyncio.create_task(operations.download_worker(
-            source_jobs, downloads, store, resource_context[0], max_raw, required_free
-        ))
+        asyncio.create_task(
+            operations.download_worker(source_jobs, downloads, store, resource_context[0], max_raw, required_free)
+        )
         for _unused in range(fetch_count)
     ]
     load_tasks = [
-        asyncio.create_task(operations.load_worker(
-            ctx, task, store, downloads, content_pipeline, progress_context,
-            (max_decompressed, max_output, required_free),
-        ))
+        asyncio.create_task(
+            operations.load_worker(
+                ctx,
+                task,
+                store,
+                downloads,
+                content_pipeline,
+                progress_context,
+                (max_decompressed, max_output, required_free),
+            )
+        )
         for _unused in range(load_count)
     ]
-    closer = asyncio.create_task(close_downloads(
-        download_tasks, downloads, load_count
-    ))
+    closer = asyncio.create_task(close_downloads(download_tasks, downloads, load_count))
     join_task = asyncio.create_task(_join_pipeline(closer, load_tasks))
     try:
         await asyncio.shield(join_task)
@@ -319,8 +326,6 @@ async def stream_sources(
             if not owned_task.done() and owned_task.cancelling() == 0:
                 owned_task.cancel()
         acknowledge_queued_downloads(downloads)
-        await operations.cancel_and_drain(
-            owned_tasks, wait_for=(join_task,), preserve_cancellation=False
-        )
+        await operations.cancel_and_drain(owned_tasks, wait_for=(join_task,), preserve_cancellation=False)
         raise
     return {**metrics_by_name, "contents": len(content_pipeline[1])}

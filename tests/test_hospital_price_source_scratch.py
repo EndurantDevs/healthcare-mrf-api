@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,6 +13,8 @@ import pytest
 from process import hospital_price_scratch as scratch
 from tests.hospital_price_orchestration_support import (
     ArtifactStore as _ArtifactStore,
+)
+from tests.hospital_price_orchestration_support import (
     orchestrator_module as _orchestrator_module,
 )
 
@@ -38,9 +41,7 @@ def test_source_cleanup_rejects_non_regular_file(tmp_path):
     raw_path.mkdir(parents=True)
 
     with pytest.raises(RuntimeError, match="regular non-symlink"):
-        scratch.unlink_transient_source(
-            _ArtifactStore(tmp_path), SimpleNamespace(raw_path=str(raw_path))
-        )
+        scratch.unlink_transient_source(_ArtifactStore(tmp_path), SimpleNamespace(raw_path=str(raw_path)))
 
     assert raw_path.is_dir()
 
@@ -54,9 +55,7 @@ def test_source_cleanup_rejects_symlink(tmp_path):
     source_link.symlink_to(target)
 
     with pytest.raises(RuntimeError, match="regular non-symlink"):
-        orchestrator._unlink_transient_source(
-            _ArtifactStore(tmp_path), SimpleNamespace(raw_path=str(source_link))
-        )
+        orchestrator._unlink_transient_source(_ArtifactStore(tmp_path), SimpleNamespace(raw_path=str(source_link)))
 
     assert source_link.is_symlink()
     assert target.read_bytes() == b"{}"
@@ -75,9 +74,7 @@ def test_source_cleanup_uses_anchored_directory_unlink(tmp_path, monkeypatch):
         unlink(path, dir_fd=dir_fd)
 
     monkeypatch.setattr(orchestrator.os, "unlink", anchored_unlink)
-    orchestrator._unlink_transient_source(
-        _ArtifactStore(tmp_path), SimpleNamespace(raw_path=str(raw_path))
-    )
+    orchestrator._unlink_transient_source(_ArtifactStore(tmp_path), SimpleNamespace(raw_path=str(raw_path)))
 
     assert not raw_path.exists()
     assert len(calls) == 1
@@ -86,9 +83,7 @@ def test_source_cleanup_uses_anchored_directory_unlink(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_import_preserves_another_runs_active_source_root(
-    tmp_path, monkeypatch
-):
+async def test_import_preserves_another_runs_active_source_root(tmp_path, monkeypatch):
     orchestrator = _orchestrator_module()
     active_root = tmp_path / "hospital-mrf-source-active-run"
     (active_root / "raw").mkdir(parents=True)
@@ -104,14 +99,13 @@ async def test_import_preserves_another_runs_active_source_root(
     monkeypatch.setattr(orchestrator, "sync_registry", sync_registry)
     monkeypatch.setattr(orchestrator, "_progress", lambda *_args: None)
     monkeypatch.setattr(
-        orchestrator, "_resource_limits",
-        lambda *_args: (1, 1, 1, 1, 1024, 4096, 2048, 1),
+        orchestrator,
+        "_resource_limits",
+        lambda *_args: nullcontext((1, 1, 1, 1, 1024, 4096, 2048, 1)),
     )
 
     with pytest.raises(RuntimeError, match="stop after scratch check"):
-        await orchestrator._run_import(
-            {}, {}, (), _ArtifactStore(tmp_path), [], "hospital-prices:test", 300
-        )
+        await orchestrator._run_import({}, {}, (), _ArtifactStore(tmp_path), [], "hospital-prices:test", 300)
 
     assert active_root.is_dir()
     assert sentinel.read_bytes() == b"preserve"
