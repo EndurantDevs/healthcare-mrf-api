@@ -179,7 +179,18 @@ class GuardianCapture:
             return None
         if row[0] in ("sent", "superseded"):
             raise ValueError("guardian_request_outcome_unresolved")
+        if row[0] == "absent":
+            return b""
         return zlib.decompress(row[1])
+
+    def mark_absent_detail(self, key):
+        """Record a detail confirmed empty by repeated zero-byte 200 responses."""
+        with self.db:
+            if not self.db.execute(
+                "UPDATE request SET status='absent',body=NULL WHERE kind='detail' AND payload=? AND status='sent'",
+                (key,),
+            ).rowcount:
+                raise ValueError("guardian_request_outcome_unresolved")
 
     def retain(self, kind, key, raw):
         """Persist the received bytes before validating or projecting their contents."""
@@ -272,8 +283,8 @@ class GuardianCapture:
     def detail_batch(self, after, limit):
         """Use keyset order so retained progress needs no unbounded in-memory identifier set."""
         return self.db.execute(
-            "SELECT payload FROM request WHERE kind='detail' AND payload>? AND status NOT IN ('projected','superseded') "
-            "ORDER BY payload LIMIT ?",
+            "SELECT payload FROM request WHERE kind='detail' AND payload>? "
+            "AND status NOT IN ('projected','superseded','absent') ORDER BY payload LIMIT ?",
             (after, limit),
         ).fetchall()
 
@@ -503,6 +514,9 @@ class GuardianCapture:
             "superseded_facility_requests": self.db.execute(
                 "SELECT count(*) FROM request WHERE status='superseded'"
             ).fetchone()[0],
+            "absent_detail_requests": self.db.execute(
+                "SELECT count(*) FROM request WHERE kind='detail' AND status='absent'"
+            ).fetchone()[0],
             "delegated_windows": self.db.execute("SELECT count(*) FROM delegation").fetchone()[0],
         }
 
@@ -520,7 +534,7 @@ class GuardianCapture:
         if self.db.execute("SELECT 1 FROM request WHERE status IN ('pending','sent') LIMIT 1").fetchone():
             raise ValueError("guardian_request_outcome_unresolved")
         if self.db.execute(
-            "SELECT 1 FROM request WHERE kind='detail' AND status NOT IN ('projected','superseded') LIMIT 1"
+            "SELECT 1 FROM request WHERE kind='detail' AND status NOT IN ('projected','superseded','absent') LIMIT 1"
         ).fetchone():
             raise ValueError("guardian_detail_coverage_incomplete")
         counts = dict.fromkeys(families, 0)

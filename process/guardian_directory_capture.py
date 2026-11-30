@@ -43,6 +43,8 @@ _ENDPOINTS = {
 _MANIFEST = Path("/var/run/provider-directory/guardian-dental/plan.json")
 _MAX_TRANSIENT_ATTEMPTS = 10
 _MAX_CONSECUTIVE_AUTH_DENIALS = 5
+_EMPTY_DETAIL_CONFIRMATIONS = 3
+_MAX_CONSECUTIVE_EMPTY_DETAILS = 50
 _PROGRESS_INTERVAL = 250
 
 
@@ -60,6 +62,10 @@ class _RetryableProxyFailure(SourceProxyError):
 
 class _ProxyAccessDenied(SourceProxyError):
     """Signal a 401/403 on one egress proxy before escalating to a global hold."""
+
+
+class _EmptyDetailResponse(SourceProxyError):
+    """Signal an HTTP 200 zero-byte detail reply with no media headers."""
 
 
 def _artifact_root():
@@ -107,6 +113,17 @@ def _header_category(value, known):
     return token if value == token else f"noncanonical:{token}"
 
 
+def _is_empty_detail_response(kind, response):
+    if kind != "detail" or response.status != 200:
+        return False
+    header_map = {str(name).lower(): str(header_value).strip() for name, header_value in response.headers.items()}
+    return (
+        "content-type" not in header_map
+        and "content-encoding" not in header_map
+        and header_map.get("content-length") == "0"
+    )
+
+
 async def _read_response(
     response,
     binding,
@@ -150,6 +167,8 @@ async def _read_response(
                     response.headers.get("Content-Encoding"), {"identity", "gzip", "deflate", "br", "zstd"}
                 ),
             )
+            if isolate_route_failures and _is_empty_detail_response(kind, response) and await response.read() == b"":
+                raise _EmptyDetailResponse("guardian_response_content_invalid") from None
         raise
 
 
@@ -171,6 +190,7 @@ class GuardianRequests:
         self.active = self.peak = self.joined = 0
         self.transient_retries = 0
         self.denied_route_ids = set()
+        self.consecutive_empty_details = 0
         self.failure = None
 
     def stats(self):
@@ -191,9 +211,10 @@ class GuardianRequests:
             self.joined += 1
         else:
             if self.recovery is None and (raw := self.capture.lookup(kind, key)) is not None:
-                return strict_json(raw)
+                return None if kind == "detail" and raw == b"" else strict_json(raw)
             task = self.pending[identity] = asyncio.create_task(self._fetch(kind, key, fields))
-        return strict_json(await asyncio.shield(task))
+        raw = await asyncio.shield(task)
+        return None if kind == "detail" and raw == b"" else strict_json(raw)
 
     def _reserve(self, kind, key):
         if self.failure is not None:
@@ -235,11 +256,22 @@ class GuardianRequests:
 
     async def _fetch_with_retries(self, kind, key, fields, url, max_attempts):
         tried_ids = set()
+        empty_route_ids = set()
         for attempt in range(max_attempts):
             await self.admission.check_egress()
             route = self._choose_route(url, tried_ids)
             try:
                 return await self._attempt_once(kind, key, fields, url, route)
+            except _EmptyDetailResponse as error:
+                empty_route_ids.add(route.proxy_id)
+                if len(empty_route_ids) >= _EMPTY_DETAIL_CONFIRMATIONS:
+                    self.consecutive_empty_details += 1
+                    if self.consecutive_empty_details >= _MAX_CONSECUTIVE_EMPTY_DETAILS:
+                        self.capture.release_transient(kind, key)
+                        raise SourceProxyError("guardian_response_content_invalid") from None
+                    return None
+                if not await self._should_retry(error, kind, key, route, attempt, max_attempts, tried_ids):
+                    raise
             except (_RetryableProxyFailure, _ProxyAccessDenied, SourceProxyError) as error:
                 if not await self._should_retry(error, kind, key, route, attempt, max_attempts, tried_ids):
                     raise
@@ -251,6 +283,13 @@ class GuardianRequests:
         async with self.slots:
             try:
                 raw = await self._fetch_with_retries(kind, key, fields, url, max_attempts)
+                if raw is None:
+                    self.capture.mark_absent_detail(key)
+                    if self.capture.attempt_count() % _PROGRESS_INTERVAL == 0:
+                        await self.progress({**self.capture.progress(), **self.stats()})
+                    return b""
+                if kind == "detail":
+                    self.consecutive_empty_details = 0
                 self._adjust_rate_on_success()
                 self.capture.retain(kind, key, raw)
                 if self.capture.attempt_count() % _PROGRESS_INTERVAL == 0:

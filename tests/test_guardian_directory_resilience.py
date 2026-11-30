@@ -514,3 +514,161 @@ async def test_finder_admission_coalesces_subsecond_rate_writes_and_flushes(tmp_
     assert len(writes) == 3
     admission.flush_rate()
     assert len(writes) == 4 and writes[3] == (dd_worker._RATE_NAME, [999.50, 0.05])
+
+
+def _empty_200_response():
+    return SimpleNamespace(
+        status=200,
+        headers={"Content-Length": "0"},
+        content_type="application/octet-stream",
+        content_length=0,
+        read=AsyncMock(return_value=b""),
+        content=SimpleNamespace(iter_chunked=Mock()),
+    )
+
+
+def _json_200_response(raw_bytes):
+    async def chunks(_size):
+        yield raw_bytes
+
+    return SimpleNamespace(
+        status=200,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        content_type="application/json",
+        content_length=len(raw_bytes),
+        read=AsyncMock(return_value=raw_bytes),
+        content=SimpleNamespace(iter_chunked=chunks),
+    )
+
+
+def _install_rotating_routes(monkeypatch, route_count):
+    routes = [
+        SimpleNamespace(proxy_id=f"route-{index}", request_options={"proxy": f"https://proxy-{index}.test"})
+        for index in range(route_count)
+    ]
+    route_indices = [0]
+
+    def pick_route(_binding, _url, _cursor=None, exclude_ids=frozenset(), **_kwargs):
+        candidates = [route for route in routes if route.proxy_id not in exclude_ids]
+        if not candidates:
+            raise guardian.SourceProxyUnavailable(None)
+        picked = candidates[route_indices[0] % len(candidates)]
+        route_indices[0] += 1
+        return picked
+
+    monkeypatch.setattr(guardian, "_selection", Mock(side_effect=pick_route))
+
+
+async def test_repeated_empty_200_detail_marks_absent_while_transient_blip_recovers(tmp_path, monkeypatch):
+    """Transient empty-200 replies retry to recovery while repeated empty-200 details mark absent."""
+    monkeypatch.setattr(guardian.asyncio, "sleep", AsyncMock())
+    _install_rotating_routes(monkeypatch, 4)
+    plan = SimpleNamespace(root=tmp_path, max_concurrency=2, requests_per_second=500)
+    binding = Mock(cooldown_snapshot=Mock(return_value={"cooldowns": []}))
+    blip_body = canonical_json(detail(denMastId="doctor-blip", planType="PPO", practiceId="P1")).encode()
+    attempts_by_master = {"doctor-blip": 0, "doctor-gone": 0}
+
+    @asynccontextmanager
+    async def reply(_method, url, **options):
+        if url.endswith("/providersearch"):
+            yield _empty_200_response()
+            return
+        master = options["json"]["denMastId"]
+        attempts_by_master[master] += 1
+        if master == "doctor-blip" and attempts_by_master[master] >= 2:
+            yield _json_200_response(blip_body)
+            return
+        yield _empty_200_response()
+
+    @asynccontextmanager
+    async def create_http(**options):
+        await options["connector"].close()
+        yield SimpleNamespace(request=reply)
+
+    monkeypatch.setattr(guardian.aiohttp, "ClientSession", create_http)
+    blip_fields_map = {"cardType": "P", "denMastId": "doctor-blip", "planType": "PPO", "practiceId": "P1"}
+    gone_fields_map = {"cardType": "P", "denMastId": "doctor-gone", "planType": "PPO", "practiceId": "P1"}
+    gone_key = canonical_json(gone_fields_map)
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "example", 50, fresh=True)
+        capture.enqueue_details([blip_fields_map, gone_fields_map])
+        async with guardian._requester(plan, capture, binding, AsyncMock(), AsyncMock(), AsyncMock()) as request:
+            queue = sweep._DetailQueue(capture, request, AsyncMock(), AsyncMock(), limit=2)
+            await queue.capture_pending()
+            assert await request("detail", gone_fields_map) is None
+            summary_map = capture.summary(guardian.RESOURCE_TYPES)
+            assert summary_map["absent_detail_requests"] == 1
+            assert summary_map["resource_counts"]["Practitioner"] == 1
+            with pytest.raises(guardian.SourceProxyError, match="^guardian_response_content_invalid$"):
+                await request("search", {"q": "must-not-mark-absent"})
+
+        assert attempts_by_master == {"doctor-blip": 2, "doctor-gone": guardian._EMPTY_DETAIL_CONFIRMATIONS}
+        assert capture.lookup("detail", gone_key) == b""
+        assert capture.detail_batch("", 10) == []
+        assert db.execute("SELECT count(*) FROM header_rejection WHERE payload=?", (gone_key,)).fetchone() == (
+            guardian._EMPTY_DETAIL_CONFIRMATIONS,
+        )
+
+
+async def test_consecutive_empty_200_details_trip_outage_breaker(tmp_path, monkeypatch):
+    """Sustained empty-200 detail responses across distinct records abort rather than dropping records."""
+    monkeypatch.setattr(guardian.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(guardian, "_MAX_CONSECUTIVE_EMPTY_DETAILS", 2)
+    _install_rotating_routes(monkeypatch, 3)
+    plan = SimpleNamespace(root=tmp_path, max_concurrency=1, requests_per_second=500)
+    binding = Mock(cooldown_snapshot=Mock(return_value={"cooldowns": []}))
+
+    @asynccontextmanager
+    async def reply(_method, _url, **_options):
+        yield _empty_200_response()
+
+    @asynccontextmanager
+    async def create_http(**options):
+        await options["connector"].close()
+        yield SimpleNamespace(request=reply)
+
+    monkeypatch.setattr(guardian.aiohttp, "ClientSession", create_http)
+    first_fields_map = {"cardType": "P", "denMastId": "doctor-1", "planType": "PPO", "practiceId": "P1"}
+    second_fields_map = {"cardType": "P", "denMastId": "doctor-2", "planType": "PPO", "practiceId": "P1"}
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "example", 50, fresh=True)
+        capture.enqueue_details([first_fields_map, second_fields_map])
+        with pytest.raises(guardian.SourceProxyError, match="^guardian_response_content_invalid$"):
+            async with guardian._requester(plan, capture, binding, AsyncMock(), AsyncMock(), AsyncMock()) as request:
+                assert await request("detail", first_fields_map) is None
+                await request("detail", second_fields_map)
+        assert db.execute(
+            "SELECT status FROM request WHERE kind='detail' AND payload=?", (canonical_json(second_fields_map),)
+        ).fetchone() == ("pending",)
+
+
+async def test_empty_200_detail_fails_closed_without_three_distinct_routes(tmp_path, monkeypatch):
+    """Fewer than three distinct proxy routes cannot confirm an empty-200 detail as absent."""
+    monkeypatch.setattr(guardian.asyncio, "sleep", AsyncMock())
+    _install_rotating_routes(monkeypatch, 2)
+    plan = SimpleNamespace(root=tmp_path, max_concurrency=1, requests_per_second=500)
+    binding = Mock(cooldown_snapshot=Mock(return_value={"cooldowns": []}))
+
+    @asynccontextmanager
+    async def reply(_method, _url, **_options):
+        yield _empty_200_response()
+
+    @asynccontextmanager
+    async def create_http(**options):
+        await options["connector"].close()
+        yield SimpleNamespace(request=reply)
+
+    monkeypatch.setattr(guardian.aiohttp, "ClientSession", create_http)
+    fields_map = {"cardType": "P", "denMastId": "doctor-small-pool", "planType": "PPO", "practiceId": "P1"}
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        capture = GuardianCapture(db, "example", 50, fresh=True)
+        capture.enqueue_details([fields_map])
+        with pytest.raises(guardian.SourceProxyError, match="^guardian_response_content_invalid$"):
+            async with guardian._requester(plan, capture, binding, AsyncMock(), AsyncMock(), AsyncMock()) as request:
+                await request("detail", fields_map)
+        assert db.execute(
+            "SELECT status FROM request WHERE kind='detail' AND payload=?", (canonical_json(fields_map),)
+        ).fetchone() == ("pending",)

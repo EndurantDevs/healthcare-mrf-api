@@ -311,6 +311,8 @@ class _DetailQueue:
         fields = strict_json(key)
         bindings = self.capture.facility_bindings(key) if uses_facility_name(fields) else None
         detail = await guarded_request("detail", fields)
+        if detail is None:
+            return
         try:
             resources = _validated_detail(fields, detail, bindings, self.capture.direct_people)
             self.capture.project(
