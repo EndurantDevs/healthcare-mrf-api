@@ -43,23 +43,21 @@ async def _assert_pinned_publication_blocks_writes(engine, sessions, schema):
 async def _assert_relevant_address_changes_require_republication(database, schema, admit, key):
     """Reject changed, invalid, or missing MRF canonical-address contributions."""
 
-    for table_name in ("mrf_address", "mrf_address_evidence", "address_archive_v2"):
+    for table_name in ("mrf_address", "mrf_address_evidence"):
         async with database.transaction() as connection:
             await connection.execute(
                 text(f"UPDATE \"{schema}\".{table_name} SET value='changed' WHERE address_key=:key"), {"key": key}
             )
-        is_tracked_source = table_name != "address_archive_v2"
-        with pytest.raises(RuntimeError, match="generation differs" if is_tracked_source else "content differs"):
+        with pytest.raises(RuntimeError, match="generation differs"):
             await admit()
         async with database.transaction() as connection:
             await connection.execute(
                 text(f"UPDATE \"{schema}\".{table_name} SET value='original' WHERE address_key=:key"), {"key": key}
             )
-        if is_tracked_source:
-            # Restoring bytes does not erase a committed source revision.
-            with pytest.raises(RuntimeError, match="generation differs"):
-                await admit()
-            await _complete_address_publication(database, schema)
+        # Restoring bytes does not erase a committed source revision.
+        with pytest.raises(RuntimeError, match="generation differs"):
+            await admit()
+        await _complete_address_publication(database, schema)
         await admit()
     for assignment in ("source_bits=0", "merged_into=address_key"):
         async with database.transaction() as connection:
@@ -119,14 +117,27 @@ async def _create_address_publication_schema(engine, schema, key):
     async with engine.begin() as connection:
         await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
         for name in dict.fromkeys(name for tables in generation.RELATION_NAMES_BY_IMPORTER.values() for name in tables):
-            await connection.execute(text(f'CREATE TABLE "{schema}"."{name}" (value text, address_key uuid)'))
+            columns = (
+                "value text, address_key uuid, first_line text, second_line text, "
+                "city_name text, state_name text, postal_code text, country_code text"
+                if name in address.REFERENCES
+                else "value text, address_key uuid"
+            )
+            await connection.execute(text(f'CREATE TABLE "{schema}"."{name}" ({columns})'))
         await connection.execute(text(f'CREATE TABLE "{schema}".plan_search_summary (value text)'))
         await connection.execute(
             text(f'''CREATE TABLE "{schema}".address_archive_v2 (
             address_key uuid PRIMARY KEY, merged_into uuid, source_bits integer, value text)''')
         )
         for name in ("mrf_address", "mrf_address_evidence"):
-            await connection.execute(text(f"INSERT INTO \"{schema}\".{name} VALUES ('original', :key)"), {"key": key})
+            await connection.execute(
+                text(
+                    f'INSERT INTO "{schema}".{name} '
+                    "(value, address_key, first_line, second_line, city_name, state_name, postal_code, country_code) "
+                    "VALUES ('original', :key, '10 Main St', NULL, 'Austin', 'TX', '78701', 'US')"
+                ),
+                {"key": key},
+            )
         await _run_migration(connection, _REFERENCE_MIGRATION_PATH, "upgrade")
         await _run_migration(connection, _MRF_MIGRATION_PATH, "upgrade")
         await _run_migration(connection, _MIGRATION, "upgrade")
@@ -192,8 +203,7 @@ async def test_native_accounting_retains_invalid_raw_rows_and_refuses_every_keya
         await _create_address_publication_schema(engine, schema, key)
         await _seed_raw_accounting_exceptions(engine, schema, key)
         await _complete_address_publication(database, schema)
-        with pytest.raises(RuntimeError, match="coverage is incomplete"):
-            await _require_completed_address_publication(sessions, schema)
+        await _require_completed_address_publication(sessions, schema)
         await _assert_accounted_publication(sessions, schema)
         await _assert_accounting_cancellation(monkeypatch, sessions, schema)
         await _assert_keyable_nulls_refused(sessions, schema)
@@ -211,13 +221,6 @@ async def _seed_raw_accounting_exceptions(engine, schema, key):
         )
         for name in address.REFERENCES:
             table = receipt.qualified(schema, name)
-            for column in ("first_line", "second_line", "city_name", "state_name", "postal_code", "country_code"):
-                await connection.execute(text(f'ALTER TABLE {table} ADD COLUMN "{column}" text'))
-            await connection.execute(
-                text(
-                    f"UPDATE {table} SET first_line='10 Main St',city_name='Austin',state_name='TX',postal_code='78701',country_code='US'"
-                )
-            )
             await connection.execute(
                 text(
                     f"INSERT INTO {table} (value,first_line,city_name,state_name,postal_code,country_code) VALUES "
@@ -235,6 +238,8 @@ async def _assert_accounted_publication(sessions, schema):
         await lock_publication_family(session, schema, receipt.qualified)
         completed = await receipt.require_completed_publication(session, schema, native_set=True)
         coverage = completed["native_address_coverage"]
+        assert completed["address_content"] == coverage
+        assert coverage["contract"] == address.ADDRESS_COVERAGE_CONTRACT
         for name in address.REFERENCES:
             assert coverage["tables"][name] == {
                 "rows": 3,
@@ -243,8 +248,7 @@ async def _assert_accounted_publication(sessions, schema):
                 "keyable_null": 0,
                 "uncovered_nonnull": 0,
             }
-            assert completed["address_content"]["tables"][name]["uncovered"] == 2
-            assert len(completed["address_content"]["tables"][name]["sha256"]) == 64
+            assert "sha256" not in completed["address_content"]["tables"][name]
         await address.validate_canonical_closure(session, "mrf", schema, receipt.qualified, address_coverage=coverage)
         with pytest.raises(RuntimeError, match="closure is incomplete"):
             await address.validate_canonical_closure(session, "mrf", schema, receipt.qualified)

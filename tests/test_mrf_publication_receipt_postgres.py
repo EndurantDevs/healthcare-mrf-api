@@ -418,7 +418,12 @@ async def _create_receipt_schema(engine, schema):
         assert 180000 <= int(await connection.scalar(text("SHOW server_version_num"))) < 190000
         await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
         for name in dict.fromkeys(name for tables in generation.RELATION_NAMES_BY_IMPORTER.values() for name in tables):
-            await connection.execute(text(f'CREATE TABLE "{schema}"."{name}" (value integer)'))
+            columns = (
+                "value integer, address_key uuid"
+                if name in ("mrf_address", "mrf_address_evidence")
+                else "value integer"
+            )
+            await connection.execute(text(f'CREATE TABLE "{schema}"."{name}" ({columns})'))
         await connection.execute(text(f'CREATE TABLE "{schema}".plan_search_summary (value integer)'))
         await connection.execute(text(f'INSERT INTO "{schema}".plan_search_summary VALUES (1)'))
         await _run_migration(connection, _REFERENCE_MIGRATION_PATH, "upgrade")
@@ -834,11 +839,12 @@ async def _assert_summary_hash_concurrency(fixture, session, capture):
         await reader.execute(text("SET LOCAL lock_timeout='100ms'"))
         assert await reader.scalar(text(f'SELECT count(*) FROM "{schema}".plan_search_summary')) == 3
         assert await reader.scalar(text(f'SELECT state FROM "{schema}".{receipt.TABLE}')) == "pending"
-        # Keep the genuine reader's ACCESS SHARE lock for the entire real content hash.
-        content = await capture(session, schema, receipt.qualified)
+        # Keep the genuine reader's ACCESS SHARE lock for the entire address coverage verification.
+        content = await capture(session, schema, receipt.qualified, native_set=True)
         assert await reader.scalar(text(f'SELECT count(*) FROM "{schema}".plan_search_summary')) == 3
+    assert content["contract"] == receipt.ADDRESS_COVERAGE_CONTRACT
     assert content["archive_oid"] and all(
-        table_counts["uncovered"] == 0 and len(table_counts["sha256"]) == 64
+        table_counts["keyable_null"] == 0 and table_counts["uncovered_nonnull"] == 0
         for table_counts in content["tables"].values()
     )
     assert {name: table_counts["rows"] for name, table_counts in content["tables"].items()} == {
@@ -912,8 +918,8 @@ async def test_summary_hash_precedes_live_lock_and_receipt_swaps_atomically(serv
         publish_indexes = plan_summary._publish_summary_index_names
         observed_by_name = {}
 
-        async def checked_hash(session, schema_name, qualified):
-            assert schema_name == schema and qualified is receipt.qualified
+        async def checked_hash(session, schema_name, qualified, *, native_set=False):
+            assert schema_name == schema and qualified is receipt.qualified and native_set is True
             observed_by_name["content"] = await _assert_summary_hash_concurrency(fixture, session, capture)
             return observed_by_name["content"]
 
