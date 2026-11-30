@@ -32,7 +32,27 @@ def _publication(monkeypatch):
         authority.ReferenceFamilyServingGeneration(str(UUID(int=2)), 3, datetime(2026, 1, 1, tzinfo=timezone.utc)),
         authority.declared_reference_family_relations("mrf", "synthetic"),
     )
-    address_content_map = {"archive_oid": 12, "tables": {"mrf_address": {"uncovered": 0}}}
+    address_content_map = {
+        "contract": address.ADDRESS_COVERAGE_CONTRACT,
+        "archive_name": "address_archive_v2",
+        "archive_oid": 12,
+        "tables": {
+            "mrf_address": {
+                "rows": 1,
+                "covered": 1,
+                "unkeyable_null": 0,
+                "keyable_null": 0,
+                "uncovered_nonnull": 0,
+            },
+            "mrf_address_evidence": {
+                "rows": 1,
+                "covered": 1,
+                "unkeyable_null": 0,
+                "keyable_null": 0,
+                "uncovered_nonnull": 0,
+            },
+        },
+    }
     publication_row_map = {
         "contract_version": 1,
         "state": "complete",
@@ -236,4 +256,34 @@ async def test_completed_receipt_preserves_raw_generation_edition(monkeypatch, e
     assert row == before
     receipt.current_reference_family_relation_oids.assert_awaited_once_with(
         session, importer_id="mrf", schema_name="synthetic"
+    )
+
+
+@pytest.mark.asyncio
+async def test_completion_and_admission_use_indexed_set_address_coverage(monkeypatch):
+    generation, receipt_row_map = _publication(monkeypatch)
+    complete_session = SimpleNamespace(execute=AsyncMock(side_effect=[_result(14), _result("attempt")]))
+    await receipt.complete_publication(complete_session, "synthetic", "attempt", generation, {"plan": 13}, True)
+    receipt.capture_address_content.assert_awaited_once_with(
+        complete_session, "synthetic", receipt.qualified, native_set=True
+    )
+
+    receipt.capture_address_content.reset_mock()
+    admit_session = SimpleNamespace(
+        in_transaction=lambda: True, execute=AsyncMock(side_effect=[_result(10), _result(receipt_row_map), None])
+    )
+    await receipt.require_completed_publication(admit_session, "synthetic")
+    receipt.capture_address_content.assert_awaited_once_with(
+        admit_session, "synthetic", receipt.qualified, native_set=True
+    )
+
+    legacy_address_map = {"archive_oid": 12, "tables": {"mrf_address": {"uncovered": 0}}}
+    legacy_receipt_map = {**receipt_row_map, "address_content": legacy_address_map}
+    monkeypatch.setattr(receipt, "capture_address_content", AsyncMock(return_value=legacy_address_map))
+    legacy_session = SimpleNamespace(
+        in_transaction=lambda: True, execute=AsyncMock(side_effect=[_result(10), _result(legacy_receipt_map), None])
+    )
+    await receipt.require_completed_publication(legacy_session, "synthetic")
+    receipt.capture_address_content.assert_awaited_once_with(
+        legacy_session, "synthetic", receipt.qualified, native_set=False
     )

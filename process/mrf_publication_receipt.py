@@ -15,7 +15,11 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from db.connection import db
-from process.mrf_address_publication import capture_address_content, require_address_coverage
+from process.mrf_address_publication import (
+    ADDRESS_COVERAGE_CONTRACT,
+    capture_address_content,
+    require_address_coverage,
+)
 from process.reference_family_result_generation import (
     current_reference_family_relation_oids,
     declared_reference_family_relations,
@@ -139,7 +143,7 @@ async def complete_publication(
     await current_reference_family_relation_oids(session, importer_id="mrf", schema_name=schema)
     if current != generation or current.relations != declared_reference_family_relations("mrf", schema):
         raise RuntimeError("MRF publication generation changed")
-    address_content = await capture_address_content(session, schema, qualified)
+    address_content = await capture_address_content(session, schema, qualified, native_set=True)
     summary_name = "plan_search_summary_refresh" if refresh_summary else "plan_search_summary"
     summary_oid = (
         await session.execute(text("SELECT to_regclass(:name)::oid"), {"name": qualified(schema, summary_name)})
@@ -200,10 +204,14 @@ async def require_completed_publication(session, schema: str, *, native_set=Fals
     # Use the finalizer's input-before-summary lock order; never lock its generation row.
     inputs = ", ".join(qualified(schema, name) for name in (*SUMMARY_INPUTS, "plan_search_summary"))
     await session.execute(text(f"LOCK TABLE {inputs} IN SHARE MODE"))
-    address_content = await capture_address_content(session, schema, qualified, native_set=native_set)
+    stored_address_content = publication_receipt["address_content"]
+    use_native_set = native_set or (
+        isinstance(stored_address_content, dict) and stored_address_content.get("contract") == ADDRESS_COVERAGE_CONTRACT
+    )
+    address_content = await capture_address_content(session, schema, qualified, native_set=use_native_set)
     require_address_coverage(address_content)
-    if not native_set and publication_receipt["address_content"] != address_content:
+    if not native_set and stored_address_content != address_content:
         raise RuntimeError("MRF publication address content differs")
     # The explicit native proof accounts for the current raw and canonical sets
-    # under these locks. The original strict row-hash receipt remains unchanged.
+    # under these locks. Legacy row-hash receipts remain readable when present.
     return {**dict(publication_receipt), **({"native_address_coverage": address_content} if native_set else {})}
