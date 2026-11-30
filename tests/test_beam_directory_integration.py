@@ -190,3 +190,88 @@ async def test_import_group_persists_m5_resources_with_direct_transport(monkeypa
     )
     with pytest.raises(BeamDirectoryError, match="beam_capture_proof_invalid"):
         beam_directory._capture_counts(incomplete_capture)
+
+
+def test_beam_worker_route_allows_direct_https():
+    """Allow direct-HTTPS Beam routes while still rejecting missing routes or probe mode."""
+    from api import provider_directory_source_worker as worker
+
+    task_params_by_name = {
+        "source_ids": [SOURCE_ID],
+        "provider_directory_endpoint_scope": ENDPOINT_SCOPE,
+        "include_supplemental_catalogs": True,
+        "full_refresh": True,
+        "import_resources": True,
+        "probe": False,
+    }
+    direct_policy = SimpleNamespace(use_proxy=lambda *_: False, has_enabled_sources=False)
+    with pytest.raises(ValueError, match="beam_directory_worker_route_required"):
+        worker._require_selected_directory_route(task_params_by_name, None, direct_policy)
+    worker._require_selected_directory_route(task_params_by_name, {"source_id": SOURCE_ID}, direct_policy)
+    with pytest.raises(ValueError, match="beam_directory_acquisition_mode_invalid"):
+        worker._require_selected_directory_route(
+            {**task_params_by_name, "probe": True}, {"source_id": SOURCE_ID}, direct_policy
+        )
+
+
+def _beam_run_record(run_id: str, *, root_run_id: str | None = None) -> dict:
+    """Build a synthetic queued Beam worker run record for admission checks."""
+    params_by_name = {
+        "source_ids": [SOURCE_ID],
+        "provider_directory_endpoint_scope": ENDPOINT_SCOPE,
+        "include_supplemental_catalogs": True,
+        "full_refresh": True,
+        "import_resources": True,
+        "probe": False,
+    }
+    if root_run_id is not None:
+        params_by_name["retry_of_run_id"] = root_run_id
+        params_by_name["provider_directory_pagination_root_run_id"] = root_run_id
+    return {
+        "run_id": run_id,
+        "importer": "provider-directory-fhir",
+        "status": "queued",
+        "retry_of_run_id": root_run_id,
+        "metrics": {
+            "queue": "arq:ProviderDirectoryFHIR",
+            "function": "control_single_job_start",
+            "job_id": f"provider_directory_start_{run_id}",
+        },
+        "params": params_by_name,
+    }
+
+
+def test_beam_admit_launch_fresh_and_retry_without_proxy(monkeypatch):
+    """Admit fresh and retained-retry Beam worker launches on direct HTTPS without proxy policy."""
+    from api import provider_directory_source_worker as worker
+
+    synthetic_image = "ghcr.io/example/worker@sha256:" + "a" * 64
+    routes = [
+        {
+            "root_run_id": None,
+            "source_id": SOURCE_ID,
+            "endpoint_scope": ENDPOINT_SCOPE,
+            "image": synthetic_image,
+            "secret_name": "example-beam-source-v1",
+            "allow_retained_retries": True,
+        }
+    ]
+    monkeypatch.setenv(worker.ROUTES_ENV, json.dumps(routes))
+    monkeypatch.delenv(worker.PROXY_POLICY_ENV, raising=False)
+    fresh_run_id = "run_" + "1" * 32
+    fresh_launch = worker.admit_fhir_source_worker_launch(_beam_run_record(fresh_run_id))
+    assert (fresh_launch.image, fresh_launch.secret_name, fresh_launch.source_id, fresh_launch.endpoint_scope) == (
+        synthetic_image,
+        "example-beam-source-v1",
+        SOURCE_ID,
+        ENDPOINT_SCOPE,
+    )
+    assert fresh_launch.root_run_id == "" and fresh_launch.policy_revision == ""
+
+    retry_run_id = "run_" + "2" * 32
+    retry_launch = worker.admit_fhir_source_worker_launch(_beam_run_record(retry_run_id, root_run_id=fresh_run_id))
+    assert (retry_launch.root_run_id, retry_launch.retry_of_run_id, retry_launch.secret_name) == (
+        fresh_run_id,
+        fresh_run_id,
+        "example-beam-source-v1",
+    )

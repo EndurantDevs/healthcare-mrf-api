@@ -28,6 +28,7 @@ from process.vsp_directory_contract import canonical_json
 
 _REQUIRED_TYPES = frozenset({"Location", "Organization", "Practitioner", "PractitionerRole"})
 _EMITTED_TYPES = _REQUIRED_TYPES | {"OrganizationAffiliation"}
+REQUIRES_PROXY = False
 
 is_explicit_selection = partial(shared.is_explicit_selection, capture)
 source_row = partial(shared.source_row, capture)
