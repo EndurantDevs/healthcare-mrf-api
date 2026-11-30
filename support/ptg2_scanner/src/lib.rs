@@ -33,6 +33,7 @@ pub mod input;
 pub mod manifest;
 pub mod naic_company_registry;
 pub mod network_membership_codec;
+pub mod network_slice_hasher;
 pub mod network_source_binding_values;
 pub mod network_validation_sample;
 pub mod normalize;
@@ -704,6 +705,7 @@ mod python_api {
 
     #[pymodule]
     fn ptg2_address_canon(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<crate::network_slice_hasher::NetworkSliceRefHasher>()?;
         m.add_class::<crate::network_validation_sample::NetworkValidationSampler>()?;
         m.add_function(wrap_pyfunction!(
             crate::registry_ptg_graph_python::locator,

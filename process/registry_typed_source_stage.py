@@ -74,31 +74,49 @@ async def verify_typed_stage_offices(connection, stage, address_source, runtime_
 
 async def _bindings(connection, names):
     from process.network_initial_source_office_bindings import copy_source_office_binding_rows
+    from process.network_phase_transactions import build_settings_scope
 
     name = "typed_office_bindings_" + uuid4().hex
-    await copy_source_office_binding_rows(connection, "pg_temp", name, ())
-    target = "pg_temp." + _identifier(name)
-    for source in names:
-        require(
-            not await connection.fetchval(
-                "SELECT EXISTS(SELECT FROM "
-                + source
-                + " a JOIN "
-                + target
-                + " b USING(provider_system,provider_id,location_id) WHERE ROW(a.location_key,a.entity_type,a.entity_id) IS DISTINCT FROM ROW(b.location_key,b.entity_type,b.entity_id))"
-            ),
-            "office_collision",
-        )
+    if not names:
+        await copy_source_office_binding_rows(connection, "pg_temp", name, ())
+        return name
+    columns = ",".join(BINDING_COLUMNS)
+    target_relation = "pg_temp." + _identifier(name)
+    binding_ddl = (
+        "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,"
+        "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL"
+    )
+    if len(names) == 1:
+        await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
+        await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {names[0]}")
+        await connection.execute("TRUNCATE " + names[0])
         await connection.execute(
-            "INSERT INTO "
-            + target
-            + " SELECT "
-            + ",".join(BINDING_COLUMNS)
-            + " FROM "
-            + source
-            + " ON CONFLICT DO NOTHING"
+            f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
         )
-        await connection.execute("TRUNCATE " + source)
+        return name
+    stage_name = "typed_office_stage_" + uuid4().hex
+    stage_relation = "pg_temp." + _identifier(stage_name)
+    await connection.execute(f"CREATE TEMP TABLE {_identifier(stage_name)}({binding_ddl})")
+    try:
+        for source_relation in names:
+            await connection.execute(f"INSERT INTO {stage_relation} SELECT {columns} FROM {source_relation}")
+            await connection.execute("TRUNCATE " + source_relation)
+        async with build_settings_scope(connection):
+            has_collision = await connection.fetchval(
+                f"SELECT EXISTS(SELECT 1 FROM {stage_relation} "
+                "GROUP BY provider_system,provider_id,location_id "
+                "HAVING min(location_key)<>max(location_key) "
+                "OR min(entity_type)<>max(entity_type) "
+                "OR min(entity_id)<>max(entity_id))"
+            )
+            require(not has_collision, "office_collision")
+            await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
+            await connection.execute(f"INSERT INTO {target_relation} SELECT DISTINCT {columns} FROM {stage_relation}")
+            await connection.execute(
+                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
+            )
+    finally:
+        await connection.execute(f"DROP TABLE IF EXISTS {stage_relation}")
     return name
 
 
@@ -310,9 +328,15 @@ async def _typed_recipe_stage(connection, recipes, approved, table, recipe_hash,
         contribution_document["counters"]["strict_pair_rows"] - contribution_document["counters"]["mapped_pair_rows"]
         for contribution_document in contributions
     )
-    provider_rows = sum(
-        [await connection.fetchval("SELECT count(*) FROM " + mapping.relation("provider_only")) for mapping in mappings]
-    )
+    if mappings:
+        provider_count_arms = " UNION ALL ".join(
+            "SELECT count(*)::bigint AS row_count FROM " + mapping.relation("provider_only") for mapping in mappings
+        )
+        provider_rows = await connection.fetchval(
+            f"SELECT COALESCE(sum(row_count),0)::bigint FROM ({provider_count_arms}) provider_counts"
+        )
+    else:
+        provider_rows = 0
     context_by_name = {
         key: mappings[0].metadata[key]
         for key in (
@@ -457,11 +481,32 @@ async def combine_typed_source_stages(
 
 async def _copy_typed_offices(connection, copy_target, stage):
     from process.network_initial_source_office_bindings import _copy_bindings
+    from process.network_phase_transactions import build_settings_scope
 
-    await _copy_bindings(connection, copy_target, ())
     target_relation = _identifier(copy_target.schema_name) + ".provider_location_binding"
     index = _identifier(copy_target.schema_name) + ".typed_office_location_idx"
     source_relation = "pg_temp." + _identifier(stage.office_matches.table_name)
+    columns = ",".join(BINDING_COLUMNS)
+    has_existing_target = await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", target_relation)
+    if not has_existing_target:
+        await connection.execute(
+            f"CREATE TABLE {target_relation}("
+            "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,"
+            "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL)"
+        )
+        async with build_settings_scope(connection):
+            await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation}")
+            await connection.execute(
+                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
+            )
+            await connection.execute(
+                "CREATE INDEX typed_office_location_idx ON "
+                + target_relation
+                + "(location_key,provider_system,provider_id,entity_type,entity_id)"
+            )
+        await connection.execute("ANALYZE " + target_relation)
+        return
+    await _copy_bindings(connection, copy_target, ())
     require(
         not await connection.fetchval(
             "SELECT EXISTS(SELECT FROM "
@@ -472,22 +517,16 @@ async def _copy_typed_offices(connection, copy_target, stage):
         ),
         "office_collision",
     )
-    await connection.execute(
-        "INSERT INTO "
-        + target_relation
-        + " SELECT "
-        + ",".join(BINDING_COLUMNS)
-        + " FROM "
-        + source_relation
-        + " ON CONFLICT DO NOTHING"
-    )
-    if await connection.fetchval("SELECT to_regclass($1)", index) is None:
-        await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
+    async with build_settings_scope(connection):
         await connection.execute(
-            "CREATE INDEX typed_office_location_idx ON "
-            + target_relation
-            + "(location_key,provider_system,provider_id,entity_type,entity_id)"
+            f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation} ON CONFLICT DO NOTHING"
         )
+        if await connection.fetchval("SELECT to_regclass($1)", index) is None:
+            await connection.execute(
+                "CREATE INDEX typed_office_location_idx ON "
+                + target_relation
+                + "(location_key,provider_system,provider_id,entity_type,entity_id)"
+            )
     await connection.execute("ANALYZE " + target_relation)
 
 

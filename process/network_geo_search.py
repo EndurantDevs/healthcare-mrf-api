@@ -10,7 +10,7 @@ from uuid import UUID
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
 from process.network_index_catalog import index_catalog_statement
 from process.network_membership_copy import MembershipCopyTarget
-from process.network_phase_transactions import commit_phase, phase_savepoint, with_build_settings
+from process.network_phase_transactions import build_settings_scope, commit_phase, phase_savepoint, with_build_settings
 
 TABLE = "network_geo_search"
 CONTRACT = "network_geo_search.postgres.v1"
@@ -40,7 +40,7 @@ _LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi")
 _COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids")
 _CITY_INDEX = TABLE + "_city_page"
 _NETWORK_INDEX = TABLE + "_networks"
-_BATCH_ROWS = 25_000
+_BATCH_ROWS = 200_000
 _SCOPE_FIELDS = ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name")
 _FIELDS = {"contract", "scope", "table_name", "row_count", "sources", "indexes", "sha256"}
 _INDEX_FIELDS = ("definition",)
@@ -207,27 +207,28 @@ def _batch_ctes(layout, *, has_after=False):
         if has_after
         else f"{keyset_predicate} AND edge.location_key>=bounds.first_key AND edge.location_key<=bounds.last_key"
     )
+    is_single_artifact = len(layout.artifacts) == 1
     key_pages, memberships = [], []
     for index, artifact in enumerate(layout.artifacts, 2):
         edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
         key_pages.append(f"""(SELECT edge.location_key FROM ONLY {edge_table} edge
           WHERE {keyset_predicate} GROUP BY edge.location_key ORDER BY edge.location_key LIMIT {_BATCH_ROWS})""")
+        bucket_predicate = "" if is_single_artifact else "\n            AND ref.office_bucket=kp.office_bucket"
         memberships.append(f"""SELECT edge.location_key,ref.network_id FROM bounds
           CROSS JOIN LATERAL (SELECT edge.location_key,edge.slice_id FROM ONLY {edge_table} edge
             WHERE {range_predicate} OFFSET 0) edge
           JOIN key_page kp ON kp.location_key=edge.location_key
           JOIN ONLY {_qualified(layout.ref_map)} ref ON ref.slice_id=edge.slice_id
-            AND ref.artifact_candidate_id=${index}::uuid
-            AND ref.office_bucket=kp.office_bucket""")
-    if len(layout.artifacts) == 1:
-        selected_keys = key_pages[0]
+            AND ref.artifact_candidate_id=${index}::uuid{bucket_predicate}""")
+    if is_single_artifact:
+        key_page_body = f"SELECT location_key FROM {key_pages[0]} selected_keys"
     else:
         key_sql = " UNION ALL ".join(key_pages) or "SELECT NULL::text AS location_key WHERE $1::text IS NULL AND FALSE"
         selected_keys = f"(SELECT location_key FROM ({key_sql}) union_keys GROUP BY location_key ORDER BY location_key LIMIT {_BATCH_ROWS})"
-    key_page_body = (
-        "SELECT location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket "
-        f"FROM {selected_keys} selected_keys"
-    )
+        key_page_body = (
+            "SELECT location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket "
+            f"FROM {selected_keys} selected_keys"
+        )
     membership_sql = (
         " UNION ALL ".join(memberships) or "SELECT NULL::text AS location_key,NULL::integer AS network_id WHERE FALSE"
     )
@@ -306,15 +307,16 @@ async def _build_projection(connection, target, layout):
     await connection.execute(
         f"ALTER TABLE {table} ALTER COLUMN canonical_network_ids SET NOT NULL, ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
-    inserted = await _insert_projection(connection, staged, layout)
+    async with build_settings_scope(connection):
+        inserted = await _insert_projection(connection, staged, layout)
     # The sort and index builds read no addresses; release the address locks first.
     await commit_phase(connection)
     # Store neighbouring offices on the same heap pages: a radius read then touches far fewer of them.
-    await with_build_settings(
+    copied_status = await with_build_settings(
         connection,
         f"INSERT INTO {table} SELECT * FROM {staged} ORDER BY public.ST_GeoHash(geo::public.geometry),location_key",
     )
-    _require(await connection.fetchval(f"SELECT count(*) FROM {table}") == inserted)
+    _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     await connection.execute(f"DROP TABLE {staged}")
     await with_build_settings(connection, f"ALTER TABLE {table} ADD PRIMARY KEY(location_key)")
     await _build_geo_search_index(connection, table)

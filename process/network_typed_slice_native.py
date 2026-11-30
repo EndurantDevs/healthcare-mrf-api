@@ -1,10 +1,12 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Bounded native preparation and content checks for typed membership slices."""
 
-from uuid import UUID
+import asyncio
+import importlib
+from uuid import UUID, uuid4
 
 from process.network_address_projection import _identifier
-from process.network_phase_transactions import with_build_settings
+from process.network_phase_transactions import build_settings_scope, with_build_settings
 from process.registry_typed_membership_parity import (
     COLUMNS,
     ORDER,
@@ -12,6 +14,7 @@ from process.registry_typed_membership_parity import (
     require_not_null_keys,
     require_order_index,
 )
+from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _DOMAIN = b"network-office-slice-v1\0"
 _METADATA_ROWS = 4096
@@ -125,47 +128,67 @@ async def build_matched_facts(connection, schema, addresses, work, affected, *, 
     kind = "TEMP" if _work_names(work)[0] is None else "UNLOGGED"
     await connection.execute(f"DROP TABLE IF EXISTS {work},{locations}")
     tables = (membership, schema + ".provider_location_binding", addresses, work, locations)
-    if affected is None and bindings_verified:
+    is_one_pass = affected is None and bindings_verified
+    if is_one_pass:
         await _accumulate_in_one_pass(connection, tables, kind)
         if kind == "TEMP":
             # Session work is checked by keyset readers, possibly in read-only transactions.
             await ensure_work_index(connection, work)
+        matched_locations_sql = (
+            f"(SELECT count(*) FROM (SELECT location_key FROM {work} WHERE location_key IS NOT NULL "
+            "GROUP BY location_key) distinct_locations)"
+        )
     else:
         await connection.execute(f"""CREATE {kind} TABLE {work}(network_id integer,location_key text COLLATE "C",
           office_bucket integer,membership_rows bigint NOT NULL)""")
         await connection.execute(f'CREATE {kind} TABLE {locations}(location_key text COLLATE "C" PRIMARY KEY)')
         await ensure_work_index(connection, work)
         await _accumulate_page_by_page(connection, tables, affected, bindings_verified)
-    accounting_by_field = dict(
-        await connection.fetchrow(f"""SELECT COALESCE(sum(membership_rows),0)::bigint AS membership_rows,
-      COALESCE(sum(membership_rows) FILTER(WHERE network_id IS NULL OR network_id<=0 OR location_key IS NULL),0)::bigint AS invalid_memberships,
-      COALESCE(sum(membership_rows) FILTER(WHERE length(location_key) NOT BETWEEN 1 AND 64),0)::bigint AS invalid_location_keys,
-      count(*) FILTER(WHERE location_key IS NOT NULL) AS distinct_memberships,
-      (SELECT count(*) FROM {locations}) AS matched_locations FROM {work}""")
-    )
-    await connection.execute(f"DROP TABLE {locations}")
+        matched_locations_sql = f"(SELECT count(*) FROM {locations})"
+    async with build_settings_scope(connection):
+        accounting_by_field = dict(
+            await connection.fetchrow(f"""SELECT COALESCE(sum(membership_rows),0)::bigint AS membership_rows,
+          COALESCE(sum(membership_rows) FILTER(WHERE network_id IS NULL OR network_id<=0 OR location_key IS NULL),0)::bigint AS invalid_memberships,
+          COALESCE(sum(membership_rows) FILTER(WHERE length(location_key) NOT BETWEEN 1 AND 64),0)::bigint AS invalid_location_keys,
+          count(*) FILTER(WHERE location_key IS NOT NULL) AS distinct_memberships,
+          {matched_locations_sql} AS matched_locations FROM {work}""")
+        )
+    if not is_one_pass:
+        await connection.execute(f"DROP TABLE {locations}")
     await connection.execute(f"ANALYZE {work}")
     return accounting_by_field
 
 
 async def _accumulate_in_one_pass(connection, tables, kind):
-    """Group every membership once; verified bindings need no address probe or page boundaries."""
-    membership, bindings, _, work, locations = tables
-    # Unlike INSERT, CREATE TABLE AS may scan, join and group in parallel; the bucket hashes each grouped key once.
-    await with_build_settings(
-        connection,
-        f"""CREATE {kind} TABLE {work} AS
-      SELECT network_id,location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket,
-        membership_rows
-      FROM (SELECT m.network_id,b.location_key::text COLLATE "C" AS location_key,count(*)::bigint AS membership_rows
-        FROM {membership} m LEFT JOIN {bindings} b
-          ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id)
-        GROUP BY 1,2) grouped""",
-    )
-    await with_build_settings(
-        connection,
-        f"CREATE {kind} TABLE {locations} AS SELECT DISTINCT location_key FROM {work} WHERE location_key IS NOT NULL",
-    )
+    """Group every membership once with pre-hashed binding buckets and parallel Hash Left Join."""
+    membership, bindings, _, work, _locations = tables
+    binding_buckets = _sibling(work, "_buckets")
+    await connection.execute(f"DROP TABLE IF EXISTS {binding_buckets}")
+    try:
+        # Hash each distinct location_key once (~10M keys) instead of per (network_id, location_key) edge (~189M).
+        await with_build_settings(
+            connection,
+            f"""CREATE {kind} TABLE {binding_buckets} AS
+          SELECT b.provider_system,b.provider_id,b.location_id,
+            b.location_key::text COLLATE "C" AS location_key,k.office_bucket
+          FROM {bindings} b
+          JOIN (
+            SELECT location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket
+            FROM (SELECT DISTINCT location_key FROM {bindings}) distinct_keys
+          ) k ON k.location_key=b.location_key""",
+        )
+        # Disabling mergejoin avoids a single-threaded index Merge Left Join over the 34 GB membership order index.
+        await with_build_settings(
+            connection,
+            f"""CREATE {kind} TABLE {work} AS
+          SELECT m.network_id,b.location_key,b.office_bucket,count(*)::bigint AS membership_rows
+          FROM {membership} m LEFT JOIN {binding_buckets} b
+            ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id)
+          GROUP BY 1,2,3""",
+            extra_settings=(("enable_mergejoin", "off"),),
+        )
+    finally:
+        await connection.execute(f"DROP TABLE IF EXISTS {binding_buckets}")
 
 
 async def _accumulate_page_by_page(connection, tables, affected, bindings_verified):
@@ -227,8 +250,52 @@ async def _ref_metadata_page(connection, work, after):
     )
 
 
-async def _prepare_new_refs(connection, target, work):
-    """Hash every slice of new work; a staged CREATE TABLE AS sorts it in parallel with ample memory."""
+def _native_slice_ref_hasher_cls():
+    try:
+        native_module = importlib.import_module("ptg2_address_canon")
+    except ImportError:
+        return None
+    return getattr(native_module, "NetworkSliceRefHasher", None)
+
+
+async def _stream_work_to_slice_accumulator(connection, work, accumulator):
+    async def feed(packet):
+        """Forward one binary COPY chunk into the native slice accumulator."""
+        accumulator.feed_copy_bytes(packet)
+
+    await connection.copy_from_query(
+        f"SELECT network_id::integer,office_bucket::integer,location_key::text FROM {work}",
+        output=feed,
+        format="binary",
+    )
+
+
+async def _prepare_new_refs_native(connection, target, work, hasher_cls):
+    """Stream work rows sequentially into the Rust parallel bucket sorter/hasher and COPY refs back."""
+    accumulator = hasher_cls()
+    await _stream_work_to_slice_accumulator(connection, work, accumulator)
+    hashed_refs = await drain_operation(asyncio.to_thread(accumulator.finish, _DOMAIN), preserve_cancellation=True)
+    if not hashed_refs:
+        return 0, 0
+    candidate_uuid = UUID(target.candidate_id)
+    ref_records = [
+        (network_id, office_bucket, candidate_uuid, uuid4(), row_count, content_digest)
+        for network_id, office_bucket, row_count, content_digest in hashed_refs
+    ]
+    copied = await drain_operation(
+        connection.copy_records_to_table(
+            "network_slice_ref",
+            schema_name=target.schema_name,
+            columns=("network_id", "office_bucket", "artifact_candidate_id", "slice_id", "row_count", "content_sha256"),
+            records=ref_records,
+        ),
+        preserve_cancellation=True,
+    )
+    return int(copied.removeprefix("COPY ")), 0
+
+
+async def _prepare_new_refs_sql(connection, target, work):
+    """Hash every slice of new work in SQL when the native slice hasher extension is unavailable."""
     schema = _identifier(target.schema_name)
     refs, stage = schema + ".network_slice_ref", schema + ".network_slice_ref_stage"
     await connection.execute(f"DROP TABLE IF EXISTS {stage}")
@@ -249,6 +316,18 @@ async def _prepare_new_refs(connection, target, work):
     )
     await connection.execute(f"DROP TABLE {stage}")
     return int(status.removeprefix("INSERT 0 ")), 0
+
+
+async def _prepare_new_refs(connection, target, work):
+    """Hash every slice of new work via the native streaming hasher when available, else SQL."""
+    hasher_cls = _native_slice_ref_hasher_cls()
+    if (
+        hasher_cls is not None
+        and hasattr(connection, "copy_from_query")
+        and hasattr(connection, "copy_records_to_table")
+    ):
+        return await _prepare_new_refs_native(connection, target, work, hasher_cls)
+    return await _prepare_new_refs_sql(connection, target, work)
 
 
 async def prepare_refs(connection, target, work, previous):

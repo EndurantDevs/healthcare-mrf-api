@@ -158,31 +158,43 @@ async def _candidate(connection, target, approved, control_schema, *, preparing)
         )
 
 
-async def _create_evidence_heap(connection, relation, *, temporary=False):
+async def _create_evidence_heap(connection, relation, *, temporary=False, unindexed=False):
     # Independent expected rows must never inherit producer constraints or indexes.
+    pk_clause = "" if unindexed else ",\n      PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
     await connection.execute(f"""CREATE {"TEMP " if temporary else ""}TABLE {relation}(
       network_id integer NOT NULL CHECK(network_id>0),
       provider_system text COLLATE "C" NOT NULL CHECK(provider_system IN ('npi','provider_directory')),
       provider_id text COLLATE "C" NOT NULL CHECK(btrim(provider_id)<>'' AND octet_length(provider_id)<=1024),
-      evidence_id text COLLATE "C" NOT NULL CHECK(evidence_id ~ '^[0-9a-f]{{64}}$'),
-      PRIMARY KEY(network_id,provider_system,provider_id,evidence_id))""")
+      evidence_id text COLLATE "C" NOT NULL CHECK(evidence_id ~ '^[0-9a-f]{{64}}$'){pk_clause})""")
 
 
-async def create_provider_only_projection(connection, copy_target, *, control_schema=None, defer_secondary_index=False):
+async def create_provider_only_projection(
+    connection, copy_target, *, control_schema=None, defer_secondary_index=False, defer_primary_key=False
+):
     """Create an empty preparation heap for the exact open candidate, never a sentinel."""
     await _candidate(connection, copy_target, None, control_schema, preparing=True)
     relation = _relation(copy_target.schema_name)
-    await _create_evidence_heap(connection, relation)
+    await _create_evidence_heap(connection, relation, unindexed=defer_primary_key)
     if not defer_secondary_index:
         await connection.execute(f"""CREATE INDEX provider_only_identity_idx ON {relation}
           (provider_system,provider_id,network_id,evidence_id)""")
 
 
-async def _finish_provider_only_projection(connection, relation):
-    await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-    await connection.execute(f"""CREATE INDEX IF NOT EXISTS provider_only_identity_idx ON {relation}
-      (provider_system,provider_id,network_id,evidence_id)""")
-    await connection.execute(f"ANALYZE {relation}")
+async def _finish_provider_only_projection(connection, relation, *, stage_relation=None):
+    from process.network_phase_transactions import build_settings_scope
+
+    async with build_settings_scope(connection):
+        if stage_relation is not None:
+            await connection.execute(
+                f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {COLUMNS} FROM {stage_relation}"
+            )
+            await connection.execute(f"DROP TABLE {stage_relation}")
+            await connection.execute(
+                f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
+            )
+        await connection.execute(f"""CREATE INDEX IF NOT EXISTS provider_only_identity_idx ON {relation}
+          (provider_system,provider_id,network_id,evidence_id)""")
+        await connection.execute(f"ANALYZE {relation}")
 
 
 async def prepare_provider_only_projection(connection, copy_target, recipes, stage, approved, *, control_schema=None):
@@ -193,11 +205,26 @@ async def prepare_provider_only_projection(connection, copy_target, recipes, sta
     if is_typed_source_stage(stage):
         await _candidate(connection, copy_target, approved, control_schema, preparing=True)
         await create_provider_only_projection(
-            connection, copy_target, control_schema=control_schema, defer_secondary_index=True
+            connection,
+            copy_target,
+            control_schema=control_schema,
+            defer_secondary_index=True,
+            defer_primary_key=True,
         )
-        await _append_typed_staged_sources(connection, relation, recipes, stage, approved, control_schema)
-        await _append_native_staged_sources(connection, relation, recipes, stage, approved, control_schema)
-        await _finish_provider_only_projection(connection, relation)
+        stage_relation = _identifier(copy_target.schema_name) + ".network_provider_only_evidence_stage"
+        await connection.execute(f"DROP TABLE IF EXISTS {stage_relation}")
+        await connection.execute(
+            f"CREATE UNLOGGED TABLE {stage_relation}("
+            'network_id integer NOT NULL,provider_system text COLLATE "C" NOT NULL,'
+            'provider_id text COLLATE "C" NOT NULL,evidence_id text COLLATE "C" NOT NULL)'
+        )
+        await _append_typed_staged_sources(
+            connection, stage_relation, recipes, stage, approved, control_schema, deduplicate=False
+        )
+        await _append_native_staged_sources(
+            connection, stage_relation, recipes, stage, approved, control_schema, deduplicate=False
+        )
+        await _finish_provider_only_projection(connection, relation, stage_relation=stage_relation)
         return
     recipes_by_identity, descriptors_by_identity = _staged_sources(recipes, stage)
     await _candidate(connection, copy_target, approved, control_schema, preparing=True)
@@ -602,19 +629,20 @@ async def _native_projection_inputs(connection, recipes, native_stages, control_
     return recipes_by_identity, predecessor, retained_captures
 
 
-async def _append_native_batch(connection, destination, native_stages, relation):
+async def _append_native_batch(connection, destination, native_stages, relation, *, deduplicate=True):
     from process.registry_native_provider_source import native_provider_batch_keys
 
     _require(all(native.provider_only_table == relation for native in native_stages))
     native_ids = [bytes.fromhex(native.recipe_sha256) for native in native_stages]
     keys = native_provider_batch_keys(relation)
+    conflict_clause = " ON CONFLICT DO NOTHING" if deduplicate else ""
     complete = await connection.fetchval(
         f"""WITH selected AS MATERIALIZED (SELECT source_slot,recipe_sha256 FROM {keys}
             WHERE recipe_sha256=ANY($1::bytea[])),
           scope AS (SELECT count(*)=cardinality($1) AND count(DISTINCT recipe_sha256)=cardinality($1)
             AND (SELECT count(*)=count(DISTINCT source_slot) FROM {keys}) AS complete FROM selected),
           copied AS (INSERT INTO {destination}({COLUMNS}) SELECT {COLUMNS} FROM {relation}
-            JOIN selected USING(source_slot) WHERE (SELECT complete FROM scope) ON CONFLICT DO NOTHING)
+            JOIN selected USING(source_slot) WHERE (SELECT complete FROM scope){conflict_clause})
           SELECT complete FROM scope""",
         native_ids,
     )
@@ -622,7 +650,7 @@ async def _append_native_batch(connection, destination, native_stages, relation)
 
 
 async def _append_native_staged_sources(
-    connection, destination, recipes, stage, approved, control_schema, *, verify_source=False
+    connection, destination, recipes, stage, approved, control_schema, *, verify_source=False, deduplicate=True
 ):
     native_stages = getattr(stage, "native_provider_stages", ())
     if not native_stages:
@@ -634,8 +662,9 @@ async def _append_native_staged_sources(
     )
     relation = native_stages[0].provider_only_table
     if not verify_source and is_native_provider_batch(relation):
-        await _append_native_batch(connection, destination, native_stages, relation)
+        await _append_native_batch(connection, destination, native_stages, relation, deduplicate=deduplicate)
         return
+    conflict_clause = " ON CONFLICT DO NOTHING" if deduplicate else ""
     for native in native_stages:
         recipe = recipes_by_identity[native.recipe_sha256]
         rebuilt = (
@@ -662,22 +691,25 @@ async def _append_native_staged_sources(
         try:
             _require(replace(rebuilt, provider_only_table=native.provider_only_table) == native)
             await connection.execute(
-                f"INSERT INTO {destination}({COLUMNS}) SELECT {COLUMNS} FROM {relation} ON CONFLICT DO NOTHING"
+                f"INSERT INTO {destination}({COLUMNS}) SELECT {COLUMNS} FROM {relation}{conflict_clause}"
             )
         finally:
             if verify_source:
                 await drain_operation(connection.execute(f"DROP TABLE {relation}"), preserve_cancellation=True)
 
 
-async def _append_typed_staged_sources(connection, expected, recipes, stage, approved, control_schema):
+async def _append_typed_staged_sources(
+    connection, expected, recipes, stage, approved, control_schema, *, deduplicate=True
+):
     """Use verified typed cells and retain unchanged legacy child fact projections."""
     matches = stage.office_matches
     matches.require_ready(matches.address_source, approved)
+    conflict_clause = " ON CONFLICT DO NOTHING" if deduplicate else ""
     for mapping in matches.mappings:
         await connection.execute(
             f"INSERT INTO {expected}({COLUMNS}) SELECT {COLUMNS} FROM "
             + mapping.relation("provider_only")
-            + " ON CONFLICT DO NOTHING"
+            + conflict_clause
         )
     recipes_by_sha = {
         hashlib.sha256(canonical_registry_source_recipes((recipe,)).encode()).hexdigest(): recipe for recipe in recipes

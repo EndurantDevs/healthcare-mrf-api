@@ -3438,7 +3438,7 @@ async def _publish_mrf_table_generation(import_date: str, db_schema: str):
                 f"{table}_idx_primary;"
             )
 
-            if cls in {PlanBenefitsMarketplace, MRFAddress, MRFAddressEvidence}:
+            if cls in {PlanBenefitsMarketplace, MRFAddress, MRFAddressEvidence, PlanNPIRaw}:
                 move_indexes = []
                 if hasattr(cls, "__my_initial_indexes__") and cls.__my_initial_indexes__:
                     move_indexes += list(cls.__my_initial_indexes__)
@@ -3742,8 +3742,11 @@ async def publish_initial_generation(ctx, task):
         logger.info("Skipping MRF archive address resolve in test mode")
 
     serving_indexes_started = time.monotonic()
+    npi_stage = make_class(PlanNPIRaw, import_date, schema_override=db_schema)
+    await _create_named_indexes(npi_stage, db_schema, names={"issuer_year_checksum_npi"})
     await _create_named_indexes(mrf_address_stage, db_schema)
     await _create_named_indexes(mrf_evidence_stage, db_schema)
+    await db.status(f"ANALYZE {db_schema}.{npi_stage.__tablename__};")
     await db.status(f"ANALYZE {db_schema}.{mrf_address_stage.__tablename__};")
     await db.status(f"ANALYZE {db_schema}.{mrf_evidence_stage.__tablename__};")
     record_finalize_phase("mrf_serving_indexes", serving_indexes_started)

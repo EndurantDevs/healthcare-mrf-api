@@ -116,6 +116,7 @@ async def _prepare_native_recipes(capture_transaction, runtime, generation, prev
     from process.registry_native_network_catalog import native_catalog_descriptor
     from process.registry_native_provider_source import (
         PinnedNativeProviderMembershipSource,
+        prepare_aca_native_provider_batch,
         prepare_native_provider_recipe,
     )
 
@@ -128,24 +129,45 @@ async def _prepare_native_recipes(capture_transaction, runtime, generation, prev
     for recipe in previous:
         if type(recipe.source_pin) is PinnedNativeProviderMembershipSource:
             native_by_generation[recipe.source_pin.catalog_generation].append(recipe)
-    prepared_recipes = []
-    for source_document in inventory.native_sources:
+    prepared_by_index = {}
+    aca_groups_by_edition = defaultdict(list)
+    serial_descriptors = []
+    for index, source_document in enumerate(inventory.native_sources):
         descriptor = native_catalog_descriptor(source_document)
         matching_recipes = native_by_generation.get(digest(descriptor), ())
         if len(matching_recipes) > 1:
             raise ValueError("registry_imported_preparation_predecessor_ambiguous")
         if matching_recipes:
-            prepared_recipes.append((matching_recipes[0], False))
+            prepared_by_index[index] = (matching_recipes[0], False)
             continue
+        source_input = descriptor["input"]
+        if source_input["source_system"] == "aca":
+            aca_groups_by_edition[(source_input["schema_name"], source_input["edition_id"])].append((index, descriptor))
+        else:
+            serial_descriptors.append((index, descriptor))
+    exports = getattr(runtime, "capture_source_exports", ())
+    max_writers = len(exports) if exports else 1
+    for group_descriptors in aca_groups_by_edition.values():
+        if len(group_descriptors) == 1:
+            serial_descriptors.append(group_descriptors[0])
+            continue
+        batch_prepared = await prepare_aca_native_provider_batch(
+            capture_transaction,
+            group_descriptors,
+            owner_role=runtime.capture_owner_role,
+            runtime_roles=runtime.runtime_roles,
+            max_writers=max_writers,
+        )
+        prepared_by_index.update(batch_prepared)
+    for index, descriptor in serial_descriptors:
         async with capture_transaction() as connection:
-            prepared = await prepare_native_provider_recipe(
+            prepared_by_index[index] = await prepare_native_provider_recipe(
                 connection,
                 descriptor,
                 owner_role=runtime.capture_owner_role,
                 runtime_roles=runtime.runtime_roles,
             )
-        prepared_recipes.append(prepared)
-    return tuple(prepared_recipes)
+    return tuple(prepared_by_index[index] for index in range(len(inventory.native_sources)))
 
 
 async def _require_cumulative_delta_pairs(connection, recipe, previous):

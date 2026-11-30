@@ -417,6 +417,7 @@ async def test_mrf_shutdown_defers_serving_indexes_and_reports_phase_timings(mon
             "mrf_address_evidence_20260829",
             {"npi_type_checksum", "address_key"},
         ),
+        ("indexes", "plan_npi_raw_20260829", {"issuer_year_checksum_npi"}),
         ("indexes", "mrf_address_20260829", None),
         ("indexes", "mrf_address_evidence_20260829", None),
     ]

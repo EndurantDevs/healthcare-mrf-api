@@ -42,7 +42,7 @@ from process.network_stats_sql import (
     office_stage_sql,
 )
 
-_BATCH_EDGE_BUDGET = 500_000
+_BATCH_EDGE_BUDGET = 2_500_000
 _SCOPE_FIELDS = ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name")
 
 
@@ -167,24 +167,25 @@ async def _build_npi_stage(
         if npi_relation is not None
         else "0::smallint"
     )
-    tax_join = (
-        f"""LEFT JOIN LATERAL (
-            SELECT
-                COALESCE(array_agg(DISTINCT sid ORDER BY sid), '{{}}'::integer[]) AS npi_specialty_ids,
-                COALESCE(array_agg(DISTINCT sid ORDER BY sid) FILTER (WHERE is_primary), '{{}}'::integer[])
-                    AS primary_specialty_ids
-            FROM (
-                SELECT s.sid,
-                       upper(btrim(COALESCE(nt.healthcare_provider_primary_taxonomy_switch, ''))) = 'Y' AS is_primary
-                FROM ONLY {npi_tax_relation} nt
-                JOIN {tax_map} tm ON tm.code_key = btrim(nt.healthcare_provider_taxonomy_code)
-                CROSS JOIN LATERAL unnest(tm.specialty_ids) AS s(sid)
-                WHERE nt.npi = d.npi
-            ) mapped_nt
-        ) nt_specs ON TRUE"""
+    tax_cte = (
+        f""", npi_tax_specs AS (
+            SELECT nt.npi,
+                   COALESCE(array_agg(DISTINCT s.sid ORDER BY s.sid), '{{}}'::integer[]) AS npi_specialty_ids,
+                   COALESCE(
+                       array_agg(DISTINCT s.sid ORDER BY s.sid)
+                       FILTER (WHERE upper(btrim(COALESCE(nt.healthcare_provider_primary_taxonomy_switch, ''))) = 'Y'),
+                       '{{}}'::integer[]
+                   ) AS primary_specialty_ids
+            FROM ONLY {npi_tax_relation} nt
+            JOIN distinct_npis d ON d.npi = nt.npi
+            JOIN {tax_map} tm ON tm.code_key = btrim(nt.healthcare_provider_taxonomy_code)
+            CROSS JOIN LATERAL unnest(tm.specialty_ids) AS s(sid)
+            GROUP BY nt.npi
+        )"""
         if npi_tax_relation is not None
         else ""
     )
+    tax_join = "LEFT JOIN npi_tax_specs nt_specs ON nt_specs.npi = d.npi" if npi_tax_relation is not None else ""
     npi_specs_expr = "COALESCE(nt_specs.npi_specialty_ids, '{}'::integer[])" if npi_tax_relation else "'{}'::integer[]"
     prim_specs_expr = (
         "COALESCE(nt_specs.primary_specialty_ids, '{}'::integer[])" if npi_tax_relation else "'{}'::integer[]"
@@ -195,7 +196,7 @@ async def _build_npi_stage(
                 SELECT DISTINCT COALESCE(npi, inferred_npi) AS npi
                 FROM ONLY {geo_table} WHERE COALESCE(npi, inferred_npi) IS NOT NULL
                 {po_union}
-            )
+            ){tax_cte}
             SELECT d.npi, {entity_expr} AS entity_type,
                    {npi_specs_expr} AS npi_specialty_ids, {prim_specs_expr} AS primary_specialty_ids
             FROM distinct_npis d {entity_join} {tax_join}"""
@@ -432,21 +433,18 @@ async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, l
         await connection.fetchval("SELECT to_regclass($1::text) IS NOT NULL", _qualified(schema_name, GEO_SEARCH_TABLE))
     )
     require_stats_condition(has_geo, "network_geo_search is required before preparing network_stats")
+    from process.network_phase_transactions import build_settings_scope
+
     await network_publication_step("Building network statistics")
-    original_work_mem = await connection.fetchval("SHOW work_mem")
-    original_workers = await connection.fetchval("SHOW max_parallel_maintenance_workers")
     async with connection.transaction():
-        await connection.execute("SET LOCAL work_mem = '256MB'")
-        await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-        for table_sql in create_stats_tables_sql(schema_name):
-            await connection.execute(table_sql)
-        await _populate_specialty_dimension(connection, schema_name, layout)
-        has_provider_only = await _has_prepared_provider_only_stage(connection, schema_name, layout)
-        await _aggregate_all_network_batches(connection, schema_name, layout, has_provider_only=has_provider_only)
-        await _drop_stage_tables(connection, schema_name)
-        counts_by_name = await _index_and_verify(connection, schema_name)
-        await connection.execute("SELECT set_config('work_mem', $1, true)", original_work_mem)
-        await connection.execute("SELECT set_config('max_parallel_maintenance_workers', $1, true)", original_workers)
+        async with build_settings_scope(connection):
+            for table_sql in create_stats_tables_sql(schema_name):
+                await connection.execute(table_sql)
+            await _populate_specialty_dimension(connection, schema_name, layout)
+            has_provider_only = await _has_prepared_provider_only_stage(connection, schema_name, layout)
+            await _aggregate_all_network_batches(connection, schema_name, layout, has_provider_only=has_provider_only)
+            await _drop_stage_tables(connection, schema_name)
+            counts_by_name = await _index_and_verify(connection, schema_name)
         index_entries = await fetch_network_stats_index_records(connection, schema_name)
         descriptor_by_field = {
             "contract": CONTRACT,
