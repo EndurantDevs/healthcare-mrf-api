@@ -88,7 +88,14 @@ async def test_compact_frozen_handoff_checks_data_without_physical_identity(harn
     assert structural.await_args.args == selected.await_args.args
     assert structural.await_args.args[2] == handoff.document
     proof.assert_awaited_once()
-    assert driver.fetchval.await_count == len(handoff.document["tables"])
+    assert driver.fetchval.await_count == len(handoff.document["tables"]) - 2
+    queried_statements = [call.args[0] for call in driver.fetchval.await_args_list]
+    for view_root in ("resource_input", storage.RESOURCE):
+        view_name = handoff.document["tables"][view_root]["name"]
+        assert not any(f'"{view_name}"' in sql for sql in queried_statements)
+    for backing_root in ("resource_aliases", "resource_output_aliases"):
+        backing_name = handoff.document["tables"][backing_root]["name"]
+        assert any(f'"{backing_name}"' in sql for sql in queried_statements)
     assert all(call.args[1:] == ("dataset",) for call in driver.fetchval.await_args_list)
     driver.fetchval.return_value = True
     proof.reset_mock()

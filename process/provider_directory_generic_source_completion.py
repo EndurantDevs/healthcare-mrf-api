@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from db.plan_release_storage import storage_identifier, storage_relation
+from process import provider_directory_compact_reader as compact_reader
 from process import provider_directory_compact_source_migration as compact_migration
 from process import provider_directory_generic_source_storage as storage
 from process import provider_directory_uhc_scan as uhc_scan
@@ -883,7 +884,7 @@ async def _complete_plain_candidate(publisher, previous, identity, candidate, di
 
 async def _validate_acquired_digest_markers(connection, policy, binding_by_field):
     """Preserve the subset acquisition marker contract with one closed-snapshot check."""
-    resource = storage_relation(policy.schema, binding_by_field["tables"][storage.RESOURCE]["name"])
+    resource = compact_reader.compact_identity_relation(policy.schema, binding_by_field)
     header_name = binding_by_field["tables"].get(storage.HEADER, {}).get("name", storage.HEADER)
     header = storage_relation(policy.schema, header_name)
     mismatch = await connection.fetchval(
@@ -897,9 +898,9 @@ async def _validate_acquired_digest_markers(connection, policy, binding_by_field
 
 async def _witness_relationships(connection, policy, binding_by_field):
     """Check complete candidate witness identity after its finished indexes."""
-    relation = lambda root: storage_relation(policy.schema, binding_by_field["tables"][root]["name"])
     await _validate_acquired_digest_markers(connection, policy, binding_by_field)
-    resource, witness = relation(storage.RESOURCE), relation(storage.WITNESS)
+    resource = compact_reader.compact_identity_relation(policy.schema, binding_by_field)
+    witness = storage_relation(policy.schema, binding_by_field["tables"][storage.WITNESS]["name"])
     missing = await connection.fetchval(
         f"SELECT EXISTS(SELECT FROM {witness} w WHERE NOT EXISTS(SELECT FROM {resource} r "
         "WHERE (r.dataset_id,r.resource_type,r.resource_id,r.payload_hash)="
@@ -923,7 +924,8 @@ async def _relationships(connection, policy, binding_by_field):
     """Check full dataset, release, source and payload relationships as aggregates."""
     relation = lambda root: storage_relation(policy.schema, binding_by_field["tables"][root]["name"])
     dataset_id = binding_by_field["identity"]["dataset_id"]
-    resource, witness = relation(storage.RESOURCE), relation(storage.WITNESS)
+    resource = compact_reader.compact_identity_relation(policy.schema, binding_by_field)
+    witness = relation(storage.WITNESS)
     release_id = await _witness_relationships(connection, policy, binding_by_field)
     missing = await connection.fetchval(
         f"SELECT EXISTS(SELECT FROM {relation(storage.RELATIONSHIP)} edge "
@@ -1045,9 +1047,9 @@ async def _validated_header(publisher, binding_by_field):
     if isinstance(publication_metadata, dict) and "import_completion" in publication_metadata:
         from process.provider_directory_import_completion import validate_metadata
 
-        resource = binding_by_field["tables"][storage.RESOURCE]
+        resource_relation = compact_reader.compact_identity_relation(policy.schema, binding_by_field)
         resource_count_rows = await connection.fetch(
-            f"SELECT resource_type, count(*) AS retained_count FROM {storage_relation(resource['schema'], resource['name'])} "
+            f"SELECT resource_type, count(*) AS retained_count FROM {resource_relation} "
             "WHERE dataset_id=$1 GROUP BY resource_type",
             header["dataset_id"],
         )
@@ -1234,7 +1236,9 @@ class _FrozenSourceRows:
 
 async def _frozen_source_inventory(connection, policy, document):
     """Validate dataset isolation in each named snapshot relation."""
-    for table in document["tables"].values():
+    for root, table in document["tables"].items():
+        if compact_reader.is_compact_resource_view(document, root):
+            continue
         relation = storage_relation(table["schema"], table["name"])
         invalid = await connection.fetchval(
             f"SELECT EXISTS(SELECT FROM {relation} WHERE dataset_id IS DISTINCT FROM $1)",
@@ -1267,7 +1271,6 @@ async def _frozen_handoff_header(connection, policy, document):
 
 async def _frozen_content_proof(connection, directory, policy, document, header):
     """Verify frozen proof shards against direct dataset content before publication."""
-    from process.provider_directory_compact_reader import run_frozen_direct_content_proof
     from process.provider_directory_proof_store import (
         PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
         PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
@@ -1281,7 +1284,7 @@ async def _frozen_content_proof(connection, directory, policy, document, header)
     projection_date = directory._dataset_semantic_projection_as_of(header, contract)
     resources = tuple(identity["metadata"]["selected_resources"])
     scope = directory._dataset_proof_resource_scope(header, resources, contract)
-    resource = storage_relation(policy.schema, document["tables"][storage.RESOURCE]["name"])
+    resource = compact_reader.compact_identity_relation(policy.schema, document)
     invalid_identity = await connection.fetchval(
         f"SELECT EXISTS(SELECT FROM {resource} WHERE resource_type<>ALL($1::text[]) "
         "OR resource_id IS DISTINCT FROM btrim(resource_id) OR resource_id='')",
@@ -1304,7 +1307,7 @@ async def _frozen_content_proof(connection, directory, policy, document, header)
         ),
     )
     storage._require(stored.metadata == metadata.get(PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY), "proof_changed")
-    direct, coordinates = await run_frozen_direct_content_proof(
+    direct, coordinates = await compact_reader.run_frozen_direct_content_proof(
         reader, directory, policy, document, scope_resources=scope or resources, contract=contract
     )
     for field in ("dataset_hash", "resource_count", "resource_hashes", "resource_counts"):
@@ -1367,29 +1370,29 @@ async def _frozen_projection_exact(connection, directory, policy, document):
         "plan_projection_changed",
     )
     pattern = r"(?i)(?:^|/)Organization/([A-Za-z0-9.-]{1,64})(?:/_history/[A-Za-z0-9.-]{1,64})?/?(?:[?#].*)?$"
-    for root, source_cte, edge_cte, fields in (
-        (
-            storage.RELATIONS[2],
-            directory._network_plan_source_ctes,
-            directory._network_plan_edge_ctes,
-            "network_resource_id,insurance_plan_resource_id",
-        ),
-        (
-            storage.RELATIONS[3],
-            directory._affiliation_org_source_ctes,
-            directory._affiliation_org_edge_ctes,
-            "participating_organization_resource_id,affiliation_resource_id",
-        ),
-    ):
-        expected = f"SELECT {fields} FROM expected_edges"
-        actual = f"SELECT {fields} FROM {relation(root)}"
-        query = (
-            source_cte(header, resource, "")
-            + edge_cte(pattern)
-            + (f" SELECT EXISTS(({expected} EXCEPT {actual}) UNION ALL ({actual} EXCEPT {expected})) AS changed")
-        )
-        proof_rows = await reader.all(query, **parameters_by_name)
-        storage._require(len(proof_rows) == 1 and proof_rows[0]["changed"] is False, "derived_projection_changed")
+    with compact_reader.compact_serving_scope(policy.schema, document):
+        for root, source_cte, edge_cte, fields in (
+            (
+                storage.RELATIONS[2],
+                directory._network_plan_source_ctes,
+                directory._network_plan_edge_ctes,
+                "network_resource_id,insurance_plan_resource_id",
+            ),
+            (
+                storage.RELATIONS[3],
+                directory._affiliation_org_source_ctes,
+                directory._affiliation_org_edge_ctes,
+                "participating_organization_resource_id,affiliation_resource_id",
+            ),
+        ):
+            expected, actual = f"SELECT {fields} FROM expected_edges", f"SELECT {fields} FROM {relation(root)}"
+            query = (
+                source_cte(header, resource, "")
+                + edge_cte(pattern)
+                + (f" SELECT EXISTS(({expected} EXCEPT {actual}) UNION ALL ({actual} EXCEPT {expected})) AS changed")
+            )
+            proof_rows = await reader.all(query, **parameters_by_name)
+            storage._require(len(proof_rows) == 1 and proof_rows[0]["changed"] is False, "derived_projection_changed")
 
 
 async def validate_frozen_source_handoff(connection, directory, handoff, *, protected_owner_role):

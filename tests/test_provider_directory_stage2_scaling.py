@@ -708,3 +708,86 @@ async def test_load_compact_resource_reader_respects_token_cap(monkeypatch):
         publisher, binding, SimpleNamespace(dataset_id="ds-1"), SimpleNamespace(), compact_reader=None
     )
     load_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_frozen_reader_pool_scope_drives_parallel_tasks_and_ordered_map():
+    """Drive Stage 3 parallel task and ordered-map execution via frozen_reader_pool_scope without Database."""
+    opened_workers = []
+
+    @asynccontextmanager
+    async def connect_readonly():
+        worker_id = f"frozen-{len(opened_workers) + 1}"
+        opened_workers.append(worker_id)
+        yield worker_id
+
+    assert not stage2_parallel.has_frozen_reader_pool()
+    with stage2_parallel.frozen_reader_pool_scope(connect_readonly, max_workers=4):
+        assert stage2_parallel.has_frozen_reader_pool()
+        assert stage2_parallel.available_sibling_readers(None, include_primary=True) == 3
+        assert stage2_parallel.available_sibling_readers(None, include_primary=False) == 4
+
+        async def task_worker(conn, slice_value):
+            await asyncio.sleep(0.01)
+            return f"{conn}:{slice_value}"
+
+        task_outputs = await stage2_parallel.run_source_reader_tasks(
+            None, "primary", list(range(8)), task_worker, include_primary=True
+        )
+        assert len(task_outputs) == 8
+        assert any(output.startswith("frozen-") for output in task_outputs)
+
+        async def map_worker(conn, _proxy, slice_value):
+            await asyncio.sleep(0.01)
+            return conn, slice_value * 10
+
+        ordered_items = []
+        map_workers = set()
+        async with stage2_parallel.ordered_parallel_source_map(
+            None, "primary", None, list(range(6)), map_worker, include_primary=False, max_in_flight=4
+        ) as ordered_stream:
+            async for slot_index, (conn, scaled_value) in ordered_stream:
+                map_workers.add(conn)
+                ordered_items.append((slot_index, scaled_value))
+        assert ordered_items == [(i, i * 10) for i in range(6)]
+        assert "primary" not in map_workers and len(map_workers) >= 2
+    assert not stage2_parallel.has_frozen_reader_pool()
+
+
+def test_compact_identity_and_serving_helpers_skip_views_for_compact_bindings():
+    """Resolve compact views to backing alias/shared-body heaps and fall back safely otherwise."""
+    from importlib import import_module
+
+    from process import provider_directory_compact_reader as compact_reader
+    from process import provider_directory_generic_source_storage as generic_storage
+
+    fhir = import_module("process.provider_directory_fhir")
+
+    binding = _prepared_transition_document_by_field()
+    prefix = "pdgs_" + "a" * 32
+    resource_ref = f'"source_schema"."{prefix}_r"'
+    alias_ref = f'"source_schema"."{prefix}_oa"'
+    assert compact_reader.is_compact_resource_view(binding, generic_storage.RESOURCE)
+    assert compact_reader.is_compact_resource_view(binding, "resource_input")
+    assert not compact_reader.is_compact_resource_view(binding, "resource_output_aliases")
+    assert compact_reader.compact_identity_relation("source_schema", binding) == alias_ref
+
+    non_compact_by_field = {**binding, "contract": generic_storage.NAMED_ISOLATED_CONTRACT}
+    assert not compact_reader.is_compact_resource_view(non_compact_by_field, generic_storage.RESOURCE)
+    assert compact_reader.compact_identity_relation("source_schema", non_compact_by_field) == resource_ref
+
+    with compact_reader.compact_serving_scope("source_schema", binding):
+        assert compact_reader.compact_serving_identity_relation(resource_ref) == alias_ref
+        assert compact_reader.compact_serving_identity_relation('"other"."table"') == '"other"."table"'
+        aff_sql = fhir._affiliation_org_source_ctes('"source_schema"."ds"', resource_ref, "")
+        assert alias_ref in aff_sql and f'"source_schema"."{prefix}_sb"' in aff_sql
+        assert resource_ref not in aff_sql and f"{prefix}_rt" not in aff_sql
+        net_sql = fhir._network_plan_source_ctes('"source_schema"."ds"', resource_ref, "")
+        assert f"FROM {alias_ref} AS resource" in net_sql
+
+    v2_binding_by_field = {**binding, "payload_format": "provider-directory-compact-v2"}
+    with compact_reader.compact_serving_scope("source_schema", v2_binding_by_field):
+        v2_sql = fhir._affiliation_org_source_ctes('"source_schema"."ds"', resource_ref, "")
+        assert "sb.bodies[a.shared_body_ordinal + 1]" in v2_sql and f"{prefix}_rb" not in v2_sql
+
+    assert compact_reader.compact_affiliation_org_source_ctes('"source_schema"."ds"', resource_ref, "") is None

@@ -19,6 +19,7 @@ from process.provider_directory_proof_native import (
 from process.provider_directory_resource_hash import is_semantic_resource_hash_contract
 from process.provider_directory_stage2_parallel import (
     available_sibling_readers,
+    has_frozen_reader_pool,
     ordered_parallel_source_map,
 )
 from process.uhc_flex_practitioner_async_safety import drain_operation
@@ -504,25 +505,27 @@ async def _has_completed_parallel_content_proof(
     config: _ProofRunConfig,
     *,
     range_rows: int,
+    primary_driver=None,
 ) -> bool:
     """Verify disjoint key ranges in parallel and fold their results in exact order."""
     from process import provider_directory_generic_source_policy as policy_scope
 
-    primary_driver = policy_scope.bound_publisher().connection
-    if config.resource_relation is None:
+    publisher = policy_scope.bound_publisher() if primary_driver is None else None
+    driver = primary_driver if primary_driver is not None else getattr(publisher, "connection", None)
+    if driver is None or config.resource_relation is None:
         return False
     index_sql = storage_relation(*index_relation)
     relation_sql = storage_relation(*config.resource_relation)
-    ranges = await _discover_content_proof_ranges(primary_driver, index_sql, config.dataset_id, range_rows)
+    ranges = await _discover_content_proof_ranges(driver, index_sql, config.dataset_id, range_rows)
     if len(ranges) <= 1:
         return False
 
-    async def _run_range(driver, _proxy, range_spec):
-        return await _verify_content_range_on_driver(driver, relation_sql, range_spec, config)
+    async def _run_range(worker_driver, _proxy, range_spec):
+        return await _verify_content_range_on_driver(worker_driver, relation_sql, range_spec, config)
 
     async with ordered_parallel_source_map(
         parallel_database,
-        primary_driver,
+        driver,
         None,
         ranges,
         _run_range,
@@ -538,11 +541,15 @@ def _resolve_parallel_proof_config(resource_relation, parallel_options: Parallel
     parallel_index_relation = parallel_options.index_relation if parallel_options is not None else None
     range_rows = parallel_options.range_rows if parallel_options is not None else _PARALLEL_PROOF_RANGE_ROWS
     scoped = _PARALLEL_PROOF_SCOPE.get()
-    if parallel_database is None and scoped is not None:
+    if parallel_database is None and parallel_index_relation is None and scoped is not None:
         parallel_database, parallel_index_relation, scoped_resource_relation = scoped
         if resource_relation is None:
             resource_relation = scoped_resource_relation
-    if parallel_database is None or parallel_index_relation is None or resource_relation is None:
+    if (
+        (parallel_database is None and not has_frozen_reader_pool())
+        or parallel_index_relation is None
+        or resource_relation is None
+    ):
         return None
     if available_sibling_readers(parallel_database, include_primary=True) < 1:
         return None
@@ -723,7 +730,12 @@ async def endpoint_dataset_content_proof(
             compact_reader=compact_reader,
         )
         has_completed_parallel = await _has_completed_parallel_content_proof(
-            digests, resolved_db, resolved_index, parallel_run, range_rows=range_rows
+            digests,
+            resolved_db,
+            resolved_index,
+            parallel_run,
+            range_rows=range_rows,
+            primary_driver=_compact_fetch_driver(connection),
         )
     if not has_completed_parallel:
         await _run_pipelined_content_proof(connection, digests, pipelined_run)

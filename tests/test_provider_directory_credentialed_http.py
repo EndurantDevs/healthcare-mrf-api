@@ -619,25 +619,27 @@ async def test_cached_token_does_not_replace_missing_client_credentials(monkeypa
 async def test_async_token_cache_preserves_expiry_defaults_and_refuses_expired_replies(
     monkeypatch, expires_in, expected
 ):
-    async def token(_request):
-        return web.json_response({"access_token": "synthetic-token", "expires_in": expires_in})
-
-    http_app = web.Application()
-    http_app.router.add_post("/token", token)
-    async with TestServer(http_app) as server, directory._source_http_session_scope(force=True):
-        base = str(server.make_url("/fhir"))
-        source_by_field, spec = _reviewed_source(monkeypatch, base, str(server.make_url("/token")))
-        key = directory._oauth2_cache_key(directory._oauth2_spec(spec))
-        before = directory.time.time()
-        options = await selection.credentialed_rest_options(directory, source_by_field, base + "/Location", timeout=2)
-        if expected is None:
-            assert options["headers"] == {} and key not in directory._OAUTH_TOKEN_CACHE
-        else:
-            cached_token, cached_expiry = directory._OAUTH_TOKEN_CACHE[key]
-            assert cached_token == "synthetic-token"
-            assert before + expected - directory.OAUTH_TOKEN_EXPIRY_SKEW_SECONDS <= cached_expiry
-            assert cached_expiry <= directory.time.time() + expected - directory.OAUTH_TOKEN_EXPIRY_SKEW_SECONDS
-            assert selection.has_current_credentialed_rest_options(directory, options)
+    base = "https://payer.example/fhir"
+    source_by_field, spec = _reviewed_source(monkeypatch, base, "https://payer.example/token")
+    body = web.json_response({"access_token": "synthetic-token", "expires_in": expires_in}).body
+    read = AsyncMock(side_effect=(body, b""))
+    response = SimpleNamespace(status=200, content=SimpleNamespace(read=read))
+    client = Mock()
+    client.post.return_value = nullcontext(response)
+    monkeypatch.setattr(selection, "credentialed_rest_session", lambda *_args: client)
+    key = directory._oauth2_cache_key(directory._oauth2_spec(spec))
+    before = directory.time.time()
+    options = await selection.credentialed_rest_options(directory, source_by_field, base + "/Location")
+    client.post.assert_called_once()
+    assert read.await_count == 2
+    if expected is None:
+        assert options["headers"] == {} and key not in directory._OAUTH_TOKEN_CACHE
+    else:
+        cached_token, cached_expiry = directory._OAUTH_TOKEN_CACHE[key]
+        assert cached_token == "synthetic-token"
+        assert before + expected - directory.OAUTH_TOKEN_EXPIRY_SKEW_SECONDS <= cached_expiry
+        assert cached_expiry <= directory.time.time() + expected - directory.OAUTH_TOKEN_EXPIRY_SKEW_SECONDS
+        assert selection.has_current_credentialed_rest_options(directory, options)
 
 
 @pytest.mark.parametrize("status", [429, 503])
