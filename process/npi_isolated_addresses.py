@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
+import uuid
 
 from process.ext import address_alias_sql as aliases
+from process.ext import address_archive_native, address_batch, address_fast
 from process.ext import address_canon as canon
 from process.ext.address_format import render_formatted_address_v2
 from process.npi_alias_witness import INPUTS, SETS, NpiInputRelation, observation_time, validate_npi_address_witness
 
-_BATCH = 2048
+_BATCH = 16384
 _KEYED = '"npi_alias_keyed"'
 _DEDUP = '"npi_alias_observed"'
 _SELECTED = '"npi_alias_selected"'
@@ -69,6 +72,54 @@ def normalized_record(address_row):
     )
 
 
+def _parse_uuid(key_text):
+    return uuid.UUID(key_text) if key_text else None
+
+
+def normalize_address_batch(address_rows):
+    """Canonicalize a batch of NPI address rows through the native Rust batch facade."""
+    if not address_rows:
+        return []
+    prepared_inputs = []
+    trimmed_rows = []
+    for address_row in address_rows:
+        display_values = tuple(_trim(address_row[name]) for name in _DISPLAY)
+        country = address_row["raw_country_code"]
+        trimmed_rows.append((address_row, display_values))
+        prepared_inputs.append((*display_values, country))
+    canonical_entries = address_fast.canonicalize_batch(prepared_inputs)
+    output_entries = []
+    for (address_row, display_values), canonical in zip(trimmed_rows, canonical_entries, strict=True):
+        computed = _parse_uuid(canonical["address_key"])
+        staged = address_row["staged_address_key"]
+        _require(staged is None or staged == computed)
+        first, second, city, state, postal = display_values
+        output_entries.append(
+            (
+                address_row["rn"],
+                address_row["source_ctid"],
+                staged,
+                staged or computed,
+                computed,
+                canonical["identity_key"],
+                _parse_uuid(canonical["premise_key"]),
+                canonical["line1_norm"],
+                canonical["unit_norm"],
+                canonical["city_norm"],
+                (canonical["state_code"] or "")[:32] or None,
+                canonical["zip5"],
+                canonical["zip4"],
+                canonical["country_code"],
+                first,
+                second,
+                city,
+                state,
+                postal,
+            )
+        )
+    return output_entries
+
+
 async def _batches(connection, query):
     """Exhaust and close native portals before reusing temporary model heaps."""
     batch_rows = []
@@ -92,11 +143,12 @@ async def _copy_normalized(connection, staging, cancel_check):
     async for address_rows in _batches(connection, query):
         if cancel_check is not None:
             await cancel_check()
+        copied_entries = await asyncio.to_thread(normalize_address_batch, address_rows)
         await connection.copy_records_to_table(
             "npi_alias_keyed",
             schema_name="pg_temp",
             columns=canon.KEYED_COPY_COLUMNS,
-            records=[normalized_record(address_row) for address_row in address_rows],
+            records=copied_entries,
         )
 
 
@@ -169,6 +221,32 @@ async def _selected_keys(connection, staging, baseline):
     _require(invalid is False)
 
 
+def _format_address_batch(address_rows):
+    """Render display addresses in Rust with per-row Python fallback for unsupported inputs."""
+    address_tuples = [
+        (*(address_row[name] for name in _DISPLAY), address_row["country_code"]) for address_row in address_rows
+    ]
+    native_outcomes = (
+        address_archive_native.format_bounded_address_tuples(address_tuples)
+        if address_batch.is_native_available()
+        else None
+    )
+    if native_outcomes is None:
+        return [
+            (address_row["address_key"], render_formatted_address_v2(*addr_tuple))
+            for address_row, addr_tuple in zip(address_rows, address_tuples, strict=True)
+        ]
+    return [
+        (
+            address_row["address_key"],
+            label if is_accepted else render_formatted_address_v2(*addr_tuple),
+        )
+        for address_row, addr_tuple, (is_accepted, label) in zip(
+            address_rows, address_tuples, native_outcomes, strict=True
+        )
+    ]
+
+
 async def _format_rows(connection, baseline, cancel_check):
     await connection.execute(
         f"CREATE TEMP TABLE {_FORMATTED}(address_key uuid PRIMARY KEY,formatted_address text) ON COMMIT DROP"
@@ -184,20 +262,12 @@ async def _format_rows(connection, baseline, cancel_check):
     async for address_rows in _batches(connection, query):
         if cancel_check is not None:
             await cancel_check()
+        formatted_entries = await asyncio.to_thread(_format_address_batch, address_rows)
         await connection.copy_records_to_table(
             "npi_alias_formatted",
             schema_name="pg_temp",
             columns=("address_key", "formatted_address"),
-            records=[
-                (
-                    address_row["address_key"],
-                    render_formatted_address_v2(
-                        *(address_row[name] for name in _DISPLAY),
-                        address_row["country_code"],
-                    ),
-                )
-                for address_row in address_rows
-            ],
+            records=formatted_entries,
         )
 
 

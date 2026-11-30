@@ -40,8 +40,7 @@ fn display_tables() -> &'static DisplayTables {
     })
 }
 
-pub fn prepare_address(fields: [Option<&str>; 6]) -> Option<PreparedAddress> {
-    let raw_fields = fields;
+fn normalize_portable_fields(fields: [Option<&str>; 6]) -> Option<[Option<String>; 6]> {
     let mut normalized = [None, None, None, None, None, None];
     for (target, source) in normalized.iter_mut().zip(fields) {
         *target = match source {
@@ -49,6 +48,18 @@ pub fn prepare_address(fields: [Option<&str>; 6]) -> Option<PreparedAddress> {
             None => None,
         };
     }
+    Some(normalized)
+}
+
+pub fn format_address(fields: [Option<&str>; 6]) -> Option<Option<String>> {
+    let normalized = normalize_portable_fields(fields)?;
+    let fields = normalized.each_ref().map(|value| value.as_deref());
+    Some(render(fields))
+}
+
+pub fn prepare_address(fields: [Option<&str>; 6]) -> Option<PreparedAddress> {
+    let raw_fields = fields;
+    let normalized = normalize_portable_fields(fields)?;
     let fields = normalized.each_ref().map(|value| value.as_deref());
     let [first, second, city, state, postal, country] = fields;
     Some(PreparedAddress {

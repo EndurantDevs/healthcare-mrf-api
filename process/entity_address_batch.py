@@ -59,9 +59,57 @@ def scratch_name(native, stage_table, purpose):
     return native._archived_identifier(stage_table, purpose + "_" + uuid4().hex[:12])
 
 
+def _is_admitted_scope():
+    """Identify an active admitted preparation scope (excluding mocks and source-only scopes)."""
+    return isinstance(admission._ADMISSION.get(), admission._AdmittedPreparation)
+
+
 def _can_stage():
-    """Keep admitted source profiles on their existing bounded SQL contract."""
-    return admission._ADMISSION.get() is None and source._FACTORY.get() is None
+    """Enable batch staging for ordinary runs and full admitted preparation scopes."""
+    return _is_admitted_scope() or (admission._ADMISSION.get() is None and source._FACTORY.get() is None)
+
+
+async def _has_supported_input_case(sql, source_query):
+    """Run the ASCII case-folding probe on the admitted backend when under admission."""
+    if _is_admitted_scope():
+        async with admission.native_transaction():
+            return await stage._has_supported_case(sql.db, source_query, {})
+    return await stage._has_supported_case(sql.db, source_query, {})
+
+
+@asynccontextmanager
+async def _admitted_stage(sql, schema, name, source_query):
+    """Enroll an admitted distinct-input cache through owned-relation registration and cleanup."""
+    if (
+        not stage.address_batch.is_native_available()
+        or not all(callable(getattr(sql.db, attr, None)) for attr in ("transaction", "all", "status"))
+        or any(
+            getattr(sql.db, attr, lambda: None)() is not None for attr in ("_transaction_binding", "_reader_binding")
+        )
+    ):
+        yield None
+        return
+    normalized_query = source_query.strip().removesuffix(";")
+    async with admission.native_transaction():
+        is_supported = await stage._has_supported_case(sql.db, normalized_query, {})
+    if not is_supported:
+        yield None
+        return
+    table = storage_relation(schema, name)
+    is_created = False
+    try:
+        await admission.create_stage_sql(schema, name, stage.stage_ddl_sql(table, temporary=False))
+        is_created = True
+        async with admission.native_transaction():
+            await sql._apply_entity_address_transaction_settings()
+            await stage.populate_existing_stage(sql.db, table, normalized_query, {}, None, btree_lookup=True)
+        yield table
+    finally:
+        scope_state = admission._ADMISSION.get()
+        if is_created or (
+            isinstance(scope_state, admission._AdmittedPreparation) and name in scope_state.owned_relations
+        ):
+            await drain_operation(admission.drop_stage(schema, name), preserve_cancellation=True)
 
 
 async def prepare_raw(sql, schema, raw_table):
@@ -71,20 +119,25 @@ async def prepare_raw(sql, schema, raw_table):
 
 
 async def prepare_inputs(sql, schema, stage_table, source, *, inputs_are_missing=False):
-    """Extend the ordinary cache only for previously unseen exact component tuples."""
+    """Extend the ordinary or admitted cache only for previously unseen exact component tuples."""
     stack = _SCOPE.get()
     if stack is None or not _can_stage() or sql.row_preparation.native_preparation_module() is None:
         return
     name = scratch_name(sql, stage_table, "_address_batch")
     previous = _TABLE.get()
     if previous is not None:
-        if not await stage._has_supported_case(sql.db, source, {}):
+        if not await _has_supported_input_case(sql, source):
             _TABLE.set(None)
             return
         if not inputs_are_missing:
             key = stage.lookup_key_sql([f"r.{field}" for field in stage.ADDRESS_FIELDS])
             source = f"SELECT r.* FROM ({source}) r WHERE NOT EXISTS(SELECT FROM {previous} cached WHERE cached.lookup_key={key})"
-    table = await stack.enter_async_context(stage.staged_address_fields(sql.db, schema, name, source, committed=True))
+    stage_context = (
+        _admitted_stage(sql, schema, name, source)
+        if _is_admitted_scope()
+        else stage.staged_address_fields(sql.db, schema, name, source, committed=True)
+    )
+    table = await stack.enter_async_context(stage_context)
     if previous is not None and table is not None:
         table = f"(SELECT * FROM {previous} UNION ALL SELECT * FROM {table})"
     _TABLE.set(table or previous)
@@ -94,7 +147,7 @@ async def prepare_inputs(sql, schema, stage_table, source, *, inputs_are_missing
 @asynccontextmanager
 async def prepared_source(sql, schema, source_select, *, enabled):
     """Keep a direct build's label inputs on its already materialized source."""
-    if not enabled or not _can_stage():
+    if not enabled or not _can_stage() or _is_admitted_scope():
         yield
         return
     expressions = [f"b.{name}" for name in stage.ADDRESS_FIELDS]
@@ -126,7 +179,7 @@ def field_sql(field, fallback):
 async def prepare_partial(sql, schema, stage_table, available, *, source_ids, run_id):
     """Read pinned overlay inputs once, then cache their and live rows' exact keys."""
     stack = _SCOPE.get()
-    if stack is None or not _can_stage():
+    if stack is None or not _can_stage() or _is_admitted_scope():
         return
     await stack.enter_async_context(
         projection.scoped_projection(sql, schema, stage_table, available, source_ids=source_ids, run_id=run_id)

@@ -244,6 +244,32 @@ def test_build_mrf_address_rows_batches_contact_normalization(monkeypatch):
     assert address_rows[1]["phone_extension"] == "12"
 
 
+def test_build_mrf_address_rows_batches_address_key_normalization(monkeypatch):
+    """Verify build mrf address rows batches canonical address key lookup."""
+    seen_address_batches = []
+    real_batch = process_initial.canonicalize_address_batch
+
+    def spy_canonicalize_address_batch(rows):
+        buffered_rows = list(rows)
+        seen_address_batches.append(buffered_rows)
+        return real_batch(buffered_rows)
+
+    monkeypatch.setattr(process_initial, "canonicalize_address_batch", spy_canonicalize_address_batch)
+    provider_payload, plan_lookup = _mrf_contact_batch_fixture()
+    address_rows, _evidence_rows = process_initial._build_mrf_address_rows(
+        provider_payload,
+        plan_lookup,
+        "20260601000000",
+        "https://example.test/provider.json",
+        datetime.datetime(2026, 6, 1, 12, 0, 0),
+    )
+    assert len(seen_address_batches) == 1 and len(seen_address_batches[0]) == 2
+    assert [entry["address_key"] for entry in address_rows] == [
+        process_initial.address_key_v1("123 Main St", None, "AUSTIN", "TX", "78701", "US"),
+        process_initial.address_key_v1("124 Main St", None, "AUSTIN", "TX", "78701", "US"),
+    ]
+
+
 def test_build_mrf_address_rows_can_skip_deferred_aggregate_rows():
     provider_payload, plan_lookup = _mrf_contact_batch_fixture()
 

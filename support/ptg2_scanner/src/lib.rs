@@ -762,6 +762,7 @@ mod python_api {
         m.add_function(wrap_pyfunction!(canonicalize_batch_json, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_address_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_address_batch_json, m)?)?;
+        m.add_function(wrap_pyfunction!(format_address_batch, m)?)?;
         m.add_function(wrap_pyfunction!(canonicalize_location_batch, m)?)?;
         m.add_function(wrap_pyfunction!(canonicalize_contact_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_entity_address_rows, m)?)?;

@@ -23,6 +23,33 @@ struct PreparedAddressJson<'a> {
 }
 
 #[pyfunction]
+fn format_address_batch(
+    py: Python<'_>,
+    rows: Vec<AddressRow>,
+) -> PyResult<Vec<(bool, Option<String>)>> {
+    let pool = location_canon_pool()?;
+    Ok(py.detach(|| {
+        pool.install(|| {
+            rows.par_iter()
+                .map(|row| {
+                    match crate::address_canon::display::format_address([
+                        row.0.as_deref(),
+                        row.1.as_deref(),
+                        row.2.as_deref(),
+                        row.3.as_deref(),
+                        row.4.as_deref(),
+                        row.5.as_deref(),
+                    ]) {
+                        Some(formatted) => (true, formatted),
+                        None => (false, None),
+                    }
+                })
+                .collect()
+        })
+    }))
+}
+
+#[pyfunction]
 fn prepare_address_batch_json(py: Python<'_>, rows: Vec<AddressRow>) -> PyResult<Vec<Option<String>>> {
     let pool = location_canon_pool()?;
     py.detach(|| {
@@ -239,10 +266,35 @@ mod address_batch_tests {
                 Some("100 Main Street, City, MO 64055")
             );
             assert_eq!(parsed["entity_keyable"].as_str(), Some("true"));
+            let formatted_rows = format_address_batch(
+                py,
+                vec![
+                    (
+                        Some("100 Main St".to_owned()),
+                        None,
+                        Some("CITY".to_owned()),
+                        Some("MO".to_owned()),
+                        Some("64055".to_owned()),
+                        Some("US".to_owned()),
+                    ),
+                    (None, None, None, None, None, None),
+                    (Some("Caf\u{e9}".to_owned()), None, None, None, None, None),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                formatted_rows,
+                vec![
+                    (true, Some("100 Main Street, City, MO 64055".to_owned())),
+                    (true, None),
+                    (false, None),
+                ]
+            );
             let module = PyModule::new(py, "ptg2_address_canon").unwrap();
             ptg2_address_canon(&module).unwrap();
             assert!(module.hasattr("prepare_address_batch").unwrap());
             assert!(module.hasattr("prepare_address_batch_json").unwrap());
+            assert!(module.hasattr("format_address_batch").unwrap());
         });
     }
 }

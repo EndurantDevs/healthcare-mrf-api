@@ -26,7 +26,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from sqlalchemy import text
 
 from db.models import db
-from process.ext import address_alias_sql
+from process.ext import address_alias_sql, address_archive_native
 from process.ext.address_format import (
     ADDRESS_FORMAT_FUNCTION,
     ADDRESS_FORMAT_SOURCE,
@@ -2346,6 +2346,16 @@ async def resolve_into_archive(
             staging_table=staging,
             strict_source_predicate=strict_source_predicate,
         )
+        raw_coverage = (
+            (
+                await session.execute(
+                    text(address_archive_native.coverage_from_keyed_sql(staging=staging, keyed_table=keyed_table))
+                )
+            ).scalar()
+            or {}
+            if rust_materialized
+            else None
+        )
         alias_stats_by_kind = await _apply_persisted_address_aliases(
             session,
             schema=schema,
@@ -2370,11 +2380,9 @@ async def resolve_into_archive(
             (await session.execute(text(f"SELECT count(*) FROM {keyed_table} WHERE address_key IS NULL;"))).scalar()
             or 0
         )
-        raw_coverage = (await session.execute(text(coverage_sql))).scalar() or {}
-        if isinstance(raw_coverage, str):
-            coverage_map = json.loads(raw_coverage)
-        else:
-            coverage_map = dict(raw_coverage)
+        if raw_coverage is None:
+            raw_coverage = (await session.execute(text(coverage_sql))).scalar() or {}
+        coverage_map = json.loads(raw_coverage) if isinstance(raw_coverage, str) else dict(raw_coverage)
         eligible_key_rows = int(coverage_map.get("eligible_key_rows") or 0)
         eligible_null_key_rows = int(coverage_map.get("eligible_null_key_rows") or 0)
         _emit_progress(
@@ -2386,10 +2394,9 @@ async def resolve_into_archive(
             message="counted staged canonical addresses",
         )
         raw_reason_buckets = (await session.execute(text(reason_sql))).scalar() or {}
-        if isinstance(raw_reason_buckets, str):
-            reason_buckets_by_reason = json.loads(raw_reason_buckets)
-        else:
-            reason_buckets_by_reason = dict(raw_reason_buckets)
+        reason_buckets_by_reason = (
+            json.loads(raw_reason_buckets) if isinstance(raw_reason_buckets, str) else dict(raw_reason_buckets)
+        )
         reason_buckets_by_reason = {
             str(key): int(metric_value or 0) for key, metric_value in reason_buckets_by_reason.items()
         }
@@ -2403,7 +2410,8 @@ async def resolve_into_archive(
                 "canonical_materialized_key_rows": keyed_rows,
             }
         )
-        distinct_keys = int((await session.execute(text(f"SELECT count(*) FROM ({dedup_cte}) d;"))).scalar() or 0)
+        dedup_table = await address_archive_native.materialize_dedup_table(session, dedup_cte)
+        distinct_keys = int((await session.execute(text(f"SELECT count(*) FROM {dedup_table};"))).scalar() or 0)
         _emit_progress(
             phase="address archive resolve",
             unit="phase",
@@ -2487,12 +2495,29 @@ async def resolve_into_archive(
         if cancel_check:
             await cancel_check()
 
+        formatted_table = (
+            await address_archive_native.prepare_formatted_archive_table(
+                session,
+                archive=archive,
+                dedup_table=dedup_table,
+                source_bit=source_bit,
+                priority=priority,
+                cancel_check=cancel_check,
+            )
+            if rust_materialized
+            else None
+        )
+        insert_fmt_join, insert_fmt_expr = address_archive_native.insert_archive_formatted_expr(
+            formatted_table, formatted_renderer
+        )
+        update_fmt_join, update_fmt_expr = address_archive_native.update_archive_formatted_expr(
+            formatted_table, formatted_renderer
+        )
         inserted = int(
             (
                 await session.execute(
                     text(f"""
-                WITH dedup AS ({dedup_cte}),
-                inserted AS (
+                WITH inserted AS (
                     INSERT INTO {archive} AS target (
                         address_key, identity_key, identity_version, precision, premise_key,
                         line1_norm, unit_norm, city_norm, state_code, zip5, zip4,
@@ -2502,46 +2527,22 @@ async def resolve_into_archive(
                         display_priority
                     )
                     SELECT
-                        d.address_key,
-                        d.identity_key,
-                        {CURRENT_ADDRESS_IDENTITY_VERSION},
+                        d.address_key, d.identity_key, {CURRENT_ADDRESS_IDENTITY_VERSION},
                         CASE WHEN split_part(d.identity_key, '|', 8) = 'city_zip'
                              THEN 'city_zip' ELSE 'street' END,
-                        d.premise_key,
-                        d.line1_norm,
-                        COALESCE(d.unit_norm, ''),
-                        d.city_norm,
-                        d.state_code,
-                        d.zip5,
-                        d.zip4,
-                        d.country_code,
-                        d.first_line,
-                        d.second_line,
-                        d.city_name,
-                        d.state_name,
-                        d.postal_code,
-                        {formatted_renderer}(
-                            d.first_line,
-                            d.second_line,
-                            d.city_name,
-                            d.state_name,
-                            d.postal_code,
-                            d.country_code
-                        ),
-                        :formatted_address_version,
-                        :formatted_address_source,
-                        :source_bit,
-                        CASE WHEN strict.address_key IS NOT NULL
-                             THEN :source_bit ELSE 0 END,
+                        d.premise_key, d.line1_norm, COALESCE(d.unit_norm, ''),
+                        d.city_norm, d.state_code, d.zip5, d.zip4, d.country_code,
+                        d.first_line, d.second_line, d.city_name, d.state_name, d.postal_code,
+                        {insert_fmt_expr},
+                        :formatted_address_version, :formatted_address_source, :source_bit,
+                        CASE WHEN strict.address_key IS NOT NULL THEN :source_bit ELSE 0 END,
                         :priority
-                    FROM dedup AS d
+                    FROM {dedup_table} AS d
+                    {insert_fmt_join}
                     LEFT JOIN address_strict_source_observations AS strict
-                      ON strict.address_key = d.address_key
-                     AND strict.identity_key = d.identity_key
+                      ON strict.address_key = d.address_key AND strict.identity_key = d.identity_key
                     WHERE NOT EXISTS (
-                        SELECT 1
-                        FROM {archive} AS existing
-                        WHERE existing.address_key = d.address_key
+                        SELECT 1 FROM {archive} AS existing WHERE existing.address_key = d.address_key
                     )
                     ON CONFLICT (address_key) DO NOTHING
                     RETURNING 1
@@ -2574,56 +2575,23 @@ async def resolve_into_archive(
             (
                 await session.execute(
                     text(f"""
-                WITH dedup AS ({dedup_cte}),
-                updated AS (
+                WITH updated AS (
                     UPDATE {archive} c
                        SET source_bits = c.source_bits | :source_bit,
                            last_seen_at = now(),
-                           display_priority = CASE
-                               WHEN :priority < c.display_priority THEN :priority
-                               ELSE c.display_priority
-                           END,
-                           first_line = CASE
-                               WHEN :priority < c.display_priority THEN d.first_line
-                               ELSE c.first_line
-                           END,
-                           second_line = CASE
-                               WHEN :priority < c.display_priority THEN d.second_line
-                               ELSE c.second_line
-                           END,
-                           city_name = CASE
-                               WHEN :priority < c.display_priority THEN d.city_name
-                               ELSE c.city_name
-                           END,
-                           state_name = CASE
-                               WHEN :priority < c.display_priority THEN d.state_name
-                               ELSE c.state_name
-                           END,
-                           postal_code = CASE
-                               WHEN :priority < c.display_priority THEN d.postal_code
-                               ELSE c.postal_code
-                           END,
-                           formatted_address = {formatted_renderer}(
-                               CASE WHEN :priority < c.display_priority
-                                    THEN d.first_line ELSE c.first_line END,
-                               CASE WHEN :priority < c.display_priority
-                                    THEN d.second_line ELSE c.second_line END,
-                               CASE WHEN :priority < c.display_priority
-                                    THEN d.city_name ELSE c.city_name END,
-                               CASE WHEN :priority < c.display_priority
-                                    THEN d.state_name ELSE c.state_name END,
-                               CASE WHEN :priority < c.display_priority
-                                    THEN d.postal_code ELSE c.postal_code END,
-                               c.country_code
-                           ),
+                           display_priority = CASE WHEN :priority < c.display_priority THEN :priority ELSE c.display_priority END,
+                           first_line = CASE WHEN :priority < c.display_priority THEN d.first_line ELSE c.first_line END,
+                           second_line = CASE WHEN :priority < c.display_priority THEN d.second_line ELSE c.second_line END,
+                           city_name = CASE WHEN :priority < c.display_priority THEN d.city_name ELSE c.city_name END,
+                           state_name = CASE WHEN :priority < c.display_priority THEN d.state_name ELSE c.state_name END,
+                           postal_code = CASE WHEN :priority < c.display_priority THEN d.postal_code ELSE c.postal_code END,
+                           formatted_address = {update_fmt_expr},
                            formatted_address_version = :formatted_address_version,
                            formatted_address_source = :formatted_address_source
-                      FROM dedup d
+                      FROM {dedup_table} AS d
+                      {update_fmt_join}
                      WHERE c.address_key = d.address_key
-                       AND (
-                            c.source_bits & :source_bit = 0
-                            OR :priority < c.display_priority
-                       )
+                       AND (c.source_bits & :source_bit = 0 OR :priority < c.display_priority)
                     RETURNING 1
                 )
                 SELECT count(*) FROM updated;
@@ -2906,33 +2874,43 @@ async def migrate_legacy_archive_to_v2(
             ).all()
             if not raw_rows:
                 break
+            from process.ext import address_fast
+
+            migration_mappings = [archive_row._mapping for archive_row in raw_rows]
+            canonical_entries = await asyncio.to_thread(
+                address_fast.canonicalize_batch,
+                [
+                    (
+                        mapping.get("first_line"),
+                        mapping.get("second_line"),
+                        mapping.get("city_name"),
+                        mapping.get("state_name"),
+                        mapping.get("postal_code"),
+                        mapping.get("country_code") or "US",
+                    )
+                    for mapping in migration_mappings
+                ],
+            )
             keyed_rows: list[dict[str, Any]] = []
-            for archive_row in raw_rows:
-                migration_payload = archive_row._mapping
+            for migration_payload, canonical in zip(migration_mappings, canonical_entries, strict=True):
                 first_line = migration_payload.get("first_line")
                 second_line = migration_payload.get("second_line")
                 city_name = migration_payload.get("city_name")
                 state_name = migration_payload.get("state_name")
                 postal_code = migration_payload.get("postal_code")
-                country = migration_payload.get("country_code") or "US"
-                identity_key = identity_key_v1(first_line, second_line, city_name, state_name, postal_code, country)
-                premise_identity = premise_identity_key_v1(
-                    first_line, second_line, city_name, state_name, postal_code, country
-                )
-                postal_digits = re.sub(r"[^0-9]", "", str(postal_code or ""))
                 keyed_rows.append(
                     {
                         "checksum": migration_payload.get("checksum"),
-                        "address_key": str(key_from_identity(identity_key)) if identity_key else None,
-                        "identity_key": identity_key,
-                        "premise_key": str(key_from_identity(premise_identity)) if premise_identity else None,
-                        "line1_norm": street_norm(first_line, second_line),
-                        "unit_norm": unit_norm(first_line, second_line),
-                        "city_norm": city_norm(city_name),
-                        "state_code": _clamp_text(state_code(state_name), 32),
-                        "zip5": zip5_norm(postal_code),
-                        "zip4": postal_digits[5:9] or None,
-                        "country_code": country_code(country),
+                        "address_key": canonical["address_key"],
+                        "identity_key": canonical["identity_key"],
+                        "premise_key": canonical["premise_key"],
+                        "line1_norm": canonical["line1_norm"],
+                        "unit_norm": canonical["unit_norm"],
+                        "city_norm": canonical["city_norm"],
+                        "state_code": _clamp_text(canonical["state_code"], 32),
+                        "zip5": canonical["zip5"],
+                        "zip4": canonical["zip4"],
+                        "country_code": canonical["country_code"],
                         "first_line": str(first_line).strip()
                         if first_line is not None and str(first_line).strip()
                         else None,

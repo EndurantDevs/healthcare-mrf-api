@@ -329,3 +329,108 @@ def test_keyable_join_and_deduplicated_current_groups_projection():
         assert "raw_src.address_lookup_key FROM (SELECT current_inputs) raw_src" in deduped_groups
     finally:
         batch._TABLE.reset(token)
+
+
+def _admitted_stage_fixture(monkeypatch):
+    events = []
+    admitted_scope = batch.admission._AdmittedPreparation(
+        admission=object(),
+        native_input_hash="a" * 64,
+        workers=asyncio.Semaphore(1),
+        db_schema="data",
+    )
+
+    @asynccontextmanager
+    async def native_transaction():
+        events.append("native_tx_enter")
+        yield
+        events.append("native_tx_exit")
+
+    async def create_stage_sql(schema, name, statement):
+        assert "CREATE UNLOGGED TABLE" in statement
+        admitted_scope.owned_relations.add(name)
+        events.append(("create", schema, name))
+
+    async def drop_stage(schema, name):
+        admitted_scope.owned_relations.discard(name)
+        events.append(("drop", schema, name))
+
+    async def apply_settings():
+        events.append("apply_settings")
+
+    async def populate_existing(database, table, source_sql, parameters, cancel_check, *, btree_lookup=False):
+        events.append(("populate", table, source_sql, btree_lookup))
+
+    monkeypatch.setattr(batch.admission, "native_transaction", native_transaction)
+    monkeypatch.setattr(batch.admission, "create_stage_sql", create_stage_sql)
+    monkeypatch.setattr(batch.admission, "drop_stage", drop_stage)
+    monkeypatch.setattr(batch.stage.address_batch, "is_native_available", lambda: True)
+    monkeypatch.setattr(batch.stage, "_has_supported_case", AsyncMock(return_value=True))
+    monkeypatch.setattr(batch.stage, "populate_existing_stage", populate_existing)
+    projection = AsyncMock()
+    monkeypatch.setattr(batch.projection, "scoped_projection", projection)
+    sql = SimpleNamespace(
+        db=SimpleNamespace(
+            transaction=lambda: None,
+            all=AsyncMock(),
+            status=AsyncMock(),
+            _transaction_binding=lambda: None,
+            _reader_binding=lambda: None,
+        ),
+        row_preparation=SimpleNamespace(native_preparation_module=lambda: object()),
+        _archived_identifier=lambda name, suffix: name + suffix,
+        _apply_entity_address_transaction_settings=apply_settings,
+    )
+    return admitted_scope, sql, events, projection
+
+
+@pytest.mark.asyncio
+async def test_admitted_preparation_stages_through_owned_relation_lifecycle(monkeypatch):
+    """Real admitted preparation scopes enroll scratch caches via admission DDL and retire them cleanly."""
+    admitted_scope, sql, events, projection = _admitted_stage_fixture(monkeypatch)
+    admitted_token = batch.admission._ADMISSION.set(admitted_scope)
+    source_token = batch.source._FACTORY.set(object())
+    try:
+        assert batch._is_admitted_scope() is True
+        assert batch._can_stage() is True
+
+        @batch.scope
+        async def run_admitted():
+            await batch.prepare_partial(sql, "data", "partial", {}, source_ids=["selected"], run_id="run")
+            projection.assert_not_called()
+            async with batch.prepared_source(sql, "data", "SELECT inputs", enabled=True):
+                assert batch._TABLE.get() is None
+            await batch.prepare_raw(sql, "data", "raw")
+            first_table = batch._TABLE.get()
+            assert first_table is not None and len(admitted_scope.owned_relations) == 1
+            await batch.prepare_inputs(sql, "data", "stage", "SELECT pending_inputs", inputs_are_missing=True)
+            assert "UNION ALL" in batch._TABLE.get()
+            assert len(admitted_scope.owned_relations) == 2
+            raise RuntimeError("admitted consumer failure")
+
+        with pytest.raises(RuntimeError, match="admitted consumer failure"):
+            await run_admitted()
+        assert not admitted_scope.owned_relations
+        created_names = [entry[2] for entry in events if isinstance(entry, tuple) and entry[0] == "create"]
+        dropped_names = [entry[2] for entry in events if isinstance(entry, tuple) and entry[0] == "drop"]
+        assert len(created_names) == 2 and set(dropped_names) == set(created_names)
+        assert "apply_settings" in events
+        populate_flags = [entry[3] for entry in events if isinstance(entry, tuple) and entry[0] == "populate"]
+        assert populate_flags == [True, True]
+    finally:
+        batch.source._FACTORY.reset(source_token)
+        batch.admission._ADMISSION.reset(admitted_token)
+
+
+@pytest.mark.asyncio
+async def test_admitted_stage_exits_probe_transaction_before_yielding_fallback(monkeypatch):
+    """Unsupported case folding exits admission.native_transaction() before yielding None."""
+    admitted_scope, sql, events, _projection = _admitted_stage_fixture(monkeypatch)
+    monkeypatch.setattr(batch.stage, "_has_supported_case", AsyncMock(return_value=False))
+    admitted_token = batch.admission._ADMISSION.set(admitted_scope)
+    try:
+        async with batch._admitted_stage(sql, "data", "stage", "SELECT inputs") as table:
+            assert table is None
+            assert events == ["native_tx_enter", "native_tx_exit"]
+    finally:
+        batch.admission._ADMISSION.reset(admitted_token)

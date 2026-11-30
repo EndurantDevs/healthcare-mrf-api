@@ -7,7 +7,7 @@ from itertools import batched
 
 from db.plan_release_storage import storage_identifier, storage_relation
 from process.ameritas_directory_normalization import clean_field_text, require_digits_id
-from process.ext.address_canon import address_key_v1, key_from_identity, premise_identity_key_v1
+from process.ext import address_fast
 from process.provider_directory_generic_source_policy import (
     _FACTORY,
     _PUBLISHER,
@@ -106,16 +106,14 @@ def _office_key_tuple(entry_by_field):
 
 def compute_office_address_keys(provider_entries):
     """Compute canonical address_key and premise_key UUID strings once per distinct office."""
-    keys_by_office = {}
-    for entry_by_field in provider_entries:
-        office = _office_key_tuple(entry_by_field)
-        if office not in keys_by_office:
-            line1, line2, city, state, zip5 = office
-            addr_uuid = address_key_v1(line1, line2, city, state, zip5, "US")
-            prem_ident = premise_identity_key_v1(line1, line2, city, state, zip5, "US")
-            prem_uuid = key_from_identity(prem_ident) if prem_ident else None
-            keys_by_office[office] = (str(addr_uuid) if addr_uuid else None, str(prem_uuid) if prem_uuid else None)
-    return keys_by_office
+    distinct_offices = list(dict.fromkeys(_office_key_tuple(entry_by_field) for entry_by_field in provider_entries))
+    if not distinct_offices:
+        return {}
+    canonical_entries = address_fast.canonicalize_batch((*office, "US") for office in distinct_offices)
+    return {
+        office: (canonical["address_key"], canonical["premise_key"])
+        for office, canonical in zip(distinct_offices, canonical_entries, strict=True)
+    }
 
 
 def _clean_phone10(raw_phone):
