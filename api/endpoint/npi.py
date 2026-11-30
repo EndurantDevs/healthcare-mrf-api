@@ -39,6 +39,15 @@ from api.code_systems import EXTERNAL_PROCEDURE_CODE_SYSTEMS, INTERNAL_PROCEDURE
 from api.custom_import_provider_sql import ProviderImportQuery
 from api.endpoint.pagination import parse_pagination
 from api.match_candidate_deadline import cap_statement_at_deadline, match_candidate_deadline
+from api.match_candidate_names import clinician_name_page_query, matching_clinician_npis, name_rule_priority
+from api.match_candidate_parameters import (
+    _MATCH_CANDIDATES_MAX_LIMIT,
+    _entity_kind_from_code,
+    _normalize_match_candidate_entity_type,
+    _normalize_match_candidate_float,
+    _normalize_match_candidate_limit,
+    clinician_name_filter,
+)
 from api.network_address_scope import (
     _model_table_columns,
     _npi_batch_address_filters,
@@ -322,6 +331,7 @@ PUBLIC_ADDRESS_SOURCE_DEBUG_COLUMNS = {
     "address_sources",
 }
 MATCH_CANDIDATE_QUERY_PARAMS = {
+    "clinician_name",
     "min_address_sources",
     "address_site_key",
     "address_key",
@@ -771,8 +781,6 @@ _NPI_PRIMARY_TOTAL_CACHE_STATE: dict[str, Optional[tuple[float, str, int]]] = {"
 _NPI_HAS_INSURANCE_TOTAL_CACHE: dict[str, tuple[float, int]] = {}
 _NPI_ALL_TOTAL_TIMEOUT_SECONDS = float(os.getenv("HLTHPRT_NPI_ALL_TOTAL_TIMEOUT_SECONDS", "3.0"))
 _MATCH_CANDIDATES_TIMEOUT_SECONDS = float(os.getenv("HLTHPRT_MATCH_CANDIDATES_TIMEOUT_SECONDS", "8.0"))
-_MATCH_CANDIDATES_DEFAULT_LIMIT = 5
-_MATCH_CANDIDATES_MAX_LIMIT = 50
 _MATCH_CANDIDATES_MAX_INTERNAL_ROWS = _MATCH_CANDIDATES_MAX_LIMIT * 8
 _MATCH_CANDIDATES_DEFAULT_RADIUS_MILES = 1.0
 _MATCH_CANDIDATES_MAX_RADIUS_MILES = 100.0
@@ -6424,72 +6432,6 @@ async def pharmacists_per_pharmacy(request):
     return response.json(response_payload_map)
 
 
-def _normalize_match_candidate_float(
-    raw_value: Any,
-    *,
-    param_name: str,
-    minimum: float,
-    maximum: float,
-) -> Optional[float]:
-    if raw_value in (None, "", "null"):
-        return None
-    try:
-        parsed = float(str(raw_value).strip())
-    except (TypeError, ValueError) as exc:
-        raise sanic.exceptions.InvalidUsage(f"{param_name} must be a number") from exc
-    if not math.isfinite(parsed) or parsed < minimum or parsed > maximum:
-        raise sanic.exceptions.InvalidUsage(f"{param_name} must be between {minimum:g} and {maximum:g}")
-    return parsed
-
-
-def _normalize_match_candidate_limit(raw_value: Any) -> int:
-    if raw_value in (None, "", "null"):
-        return _MATCH_CANDIDATES_DEFAULT_LIMIT
-    try:
-        parsed = int(str(raw_value).strip())
-    except (TypeError, ValueError) as exc:
-        raise sanic.exceptions.InvalidUsage("limit must be an integer") from exc
-    if parsed < 1 or parsed > _MATCH_CANDIDATES_MAX_LIMIT:
-        raise sanic.exceptions.InvalidUsage(f"limit must be between 1 and {_MATCH_CANDIDATES_MAX_LIMIT}")
-    return parsed
-
-
-def _normalize_match_candidate_entity_kind(raw_value: Any) -> Optional[int]:
-    if raw_value in (None, "", "null"):
-        return None
-    entity_kind = str(raw_value).strip().lower()
-    if entity_kind == "individual":
-        return 1
-    if entity_kind == "organization":
-        return 2
-    raise sanic.exceptions.InvalidUsage("entity_kind must be either individual or organization")
-
-
-def _entity_kind_from_code(entity_type_code: Any) -> Optional[str]:
-    if entity_type_code == 1:
-        return "individual"
-    if entity_type_code == 2:
-        return "organization"
-    return None
-
-
-def _normalize_match_candidate_entity_type(raw_code: Any, raw_kind: Any) -> Optional[int]:
-    entity_type_code: Optional[int] = None
-    if raw_code not in (None, "", "null"):
-        try:
-            entity_type_code = int(str(raw_code).strip())
-        except (TypeError, ValueError) as exc:
-            raise sanic.exceptions.InvalidUsage(
-                "entity_type_code must be either 1 (individual) or 2 (organization)"
-            ) from exc
-        if entity_type_code not in (1, 2):
-            raise sanic.exceptions.InvalidUsage("entity_type_code must be either 1 (individual) or 2 (organization)")
-    kind_code = _normalize_match_candidate_entity_kind(raw_kind)
-    if entity_type_code is not None and kind_code is not None and entity_type_code != kind_code:
-        raise sanic.exceptions.InvalidUsage("entity_kind and entity_type_code disagree")
-    return entity_type_code if entity_type_code is not None else kind_code
-
-
 def _normalize_match_candidate_term(raw_value: Any, *, param_name: str) -> Optional[str]:
     return _normalize_text_filter(raw_value, param_name=param_name, max_length=128)
 
@@ -6574,6 +6516,9 @@ async def _normalize_match_candidate_params(request, *, request_session=None) ->
         args.get("entity_type_code"),
         args.get("entity_kind"),
     )
+    clinician_name = clinician_name_filter(args, entity_type_code)
+    if clinician_name is not None:
+        entity_type_code = 1
     taxonomy_exact, taxonomy_prefixes = _taxonomy_scope_tokens(args.get("taxonomy_scope"))
     provider_type = _normalize_match_candidate_term(args.get("provider_type"), param_name="provider_type")
     specialty = _normalize_match_candidate_term(args.get("specialty"), param_name="specialty")
@@ -6589,16 +6534,7 @@ async def _normalize_match_candidate_params(request, *, request_session=None) ->
         include_evidence = True
     limit = _normalize_match_candidate_limit(args.get("limit"))
 
-    locator_count = sum(
-        bool(locator_value)
-        for locator_value in (
-            address_site_key,
-            address_key,
-            latitude is not None and longitude is not None,
-            phone_digits,
-        )
-    )
-    if locator_count == 0:
+    if not (address_site_key or address_key or latitude is not None or phone_digits):
         raise sanic.exceptions.InvalidUsage(
             "provide at least one locator: address_site_key, address_key, lat+long, or phone"
         )
@@ -6624,6 +6560,7 @@ async def _normalize_match_candidate_params(request, *, request_session=None) ->
             raise sanic.exceptions.InvalidUsage(f"Unrecognized provider_type: {provider_type}.{suggestion_note}")
 
     return {
+        "clinician_name": clinician_name,
         "address_site_key": address_site_key,
         "address_key": address_key,
         "lat": latitude,
@@ -6729,7 +6666,9 @@ def _match_candidate_taxonomy_filter_sql(
     """
 
 
-def _match_candidate_query(params: dict[str, Any], address_table_sql: str, editions=()) -> tuple[Any, dict[str, Any]]:
+def _match_candidate_query(
+    params: dict[str, Any], address_table_sql: str, editions=(), *, name_page=False, matched_npis=None
+):
     """Build the bounded provider candidate query and its bound parameters."""
     columns = _match_candidate_column_sql(address_table_sql)
     bound_parameter_map: dict[str, Any] = {
@@ -6787,7 +6726,10 @@ def _match_candidate_query(params: dict[str, Any], address_table_sql: str, editi
         and not is_scoped_address_relation(address_table_sql)
     ):
         phone_candidates_cte = _address_phone_candidates_cte(
-            address_table_sql, editions=editions, min_address_sources=minimum
+            address_table_sql,
+            editions=editions,
+            min_address_sources=minimum,
+            is_bounded=not params.get("clinician_name"),
         )
         bound_parameter_map["candidate_limit"] = min(
             max(int(params["limit"]) * 8, 20),
@@ -6860,6 +6802,18 @@ def _match_candidate_query(params: dict[str, Any], address_table_sql: str, editi
                 npi_sql=columns["provider_npi"],
             )
         )
+
+    if name_page:
+        return clinician_name_page_query(
+            _sql_with_prefix_ctes(phone_candidates_cte),
+            address_from_sql,
+            columns["provider_npi"],
+            address_predicates,
+            npi_table_sql,
+        ), bound_parameter_map
+    if matched_npis is not None:
+        address_predicates.append(f"{columns['provider_npi']} = ANY(CAST(:matched_npis AS bigint[]))")
+        bound_parameter_map["matched_npis"] = list(matched_npis)
 
     npi_predicates: list[str] = []
     if params.get("entity_type_code") is not None:
@@ -7005,9 +6959,25 @@ async def _fetch_match_candidate_rows(params: dict[str, Any], *, session: Any = 
         if params.get("phone_digits") and session is not None
         else ()
     )
-    query, query_params = _match_candidate_query(params, address_table_sql, editions)
+    rules_by_npi = None
     try:
         async with asyncio.timeout(max(0.1, _MATCH_CANDIDATES_TIMEOUT_SECONDS)):
+            if params.get("clinician_name") is not None:
+                scan, bindings = _match_candidate_query(params, address_table_sql, editions, name_page=True)
+                rules_by_npi = await matching_clinician_npis(
+                    params,
+                    scan,
+                    bindings,
+                    session,
+                    _execute_match_candidate_query,
+                )
+                if not rules_by_npi:
+                    return []
+                query, query_params = _match_candidate_query(
+                    params, address_table_sql, editions, matched_npis=rules_by_npi
+                )
+            else:
+                query, query_params = _match_candidate_query(params, address_table_sql, editions)
             candidate_query_result = await _execute_match_candidate_query(query, query_params, session)
     except asyncio.TimeoutError:
         await _rollback_match_candidate_session(session)
@@ -7019,6 +6989,9 @@ async def _fetch_match_candidate_rows(params: dict[str, Any], *, session: Any = 
     for candidate_row in candidate_query_result.all():
         mapping = getattr(candidate_row, "_mapping", candidate_row)
         candidate_rows.append(dict(mapping))
+    if rules_by_npi is not None:
+        for named_candidate in candidate_rows:
+            named_candidate["clinician_name_match"] = rules_by_npi[named_candidate["npi"]]
     return candidate_rows
 
 
@@ -7281,6 +7254,8 @@ def _rank_match_candidate_outputs(
             phone_provider_directory_matched=ranked[1],
         )
     )
+    if candidate_params.get("clinician_name") is not None:
+        ranked_candidates.sort(key=lambda ranked: name_rule_priority(ranked[0]["clinician_name_match"]))
     return [
         candidate
         for candidate, _phone_provider_directory_matched in ranked_candidates[: int(candidate_params["limit"])]
@@ -7501,6 +7476,8 @@ def _match_candidate_output(
             ffs_matched=ffs_matched,
         ),
     )
+    if provider_row.get("clinician_name_match"):
+        candidate_map["clinician_name_match"] = provider_row["clinician_name_match"]
     if taxonomy_list:
         candidate_map["taxonomy"] = taxonomy_list
     if params.get("include_sources"):
@@ -7718,6 +7695,7 @@ async def _fetch_enriched_match_candidate_rows_bounded(
 async def match_candidates(request, *, session=None):
     """Return bounded provider candidates for an address or identity query."""
     started = time.monotonic()
+    request.args.get("clinician_name")
     request.args.get("address_site_key")
     request.args.get("address_key")
     request.args.get("lat")
