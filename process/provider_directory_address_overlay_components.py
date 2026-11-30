@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from process.provider_directory_location_fallback import overlay_location_ref_context
+
 ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES = {
     "organization_address": "organization",
     "practitioner_address": "practitioner",
@@ -28,7 +30,12 @@ def address_overlay_component_select_sql(template: str, context: dict[str, str])
     statement = template.strip()
     if not statement.startswith(prefix):
         raise ValueError("provider_directory_overlay_component_template_changed")
-    return statement[len(prefix) :].strip().removesuffix(";").format(**context)
+    render_context = (
+        {**context, **overlay_location_ref_context(context["healthcare_service_table"])}
+        if "healthcare_service_table" in context
+        else context
+    )
+    return statement[len(prefix) :].strip().removesuffix(";").format(**render_context)
 
 
 def address_overlay_existing_select_sql(target_ref: str, columns: str, refresh_filter: str) -> str:

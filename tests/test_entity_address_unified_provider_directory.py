@@ -63,6 +63,8 @@ def test_source_selects_add_provider_directory_practitioner_and_organization_pat
     assert "COALESCE(role.healthcare_service_refs::jsonb, '[]'::jsonb)" in sql
     assert "COALESCE(affiliation.healthcare_service_refs::jsonb, '[]'::jsonb)" in sql
     assert "COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)" in sql
+    assert "jsonb_array_length(role.location_refs::jsonb) = 0" in sql
+    assert "jsonb_array_length(affiliation.location_refs::jsonb) = 0" in sql
     assert "healthcare_service.resource_id = service_ref_id.resource_id" in sql
     assert "healthcare_service.active IS DISTINCT FROM false" in sql
     assert "ORDER BY plan_identifier" in sql

@@ -337,6 +337,7 @@ from process.provider_directory_identifier_policy import (
 from process.provider_directory_identifier_policy import (
     tax_id as _tin,
 )
+from process.provider_directory_location_fallback import overlay_location_ref_context
 from process.provider_directory_organization_hash import (
     canonical_organization_payload,
     merge_organization_semantic_payloads,
@@ -69104,24 +69105,7 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
             ON practitioner.source_id = role.source_id
            AND practitioner.resource_id = NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '')
           JOIN LATERAL (
-              SELECT direct_location_ref.value
-                FROM jsonb_array_elements_text(
-                    COALESCE(role.location_refs::jsonb, '[]'::jsonb)
-                ) AS direct_location_ref(value)
-              UNION
-              SELECT service_location_ref.value
-                FROM jsonb_array_elements_text(
-                    COALESCE(role.healthcare_service_refs::jsonb, '[]'::jsonb)
-                ) AS service_ref(value)
-                JOIN {healthcare_service_table} AS healthcare_service
-                  ON healthcare_service.source_id = role.source_id
-                 AND healthcare_service.resource_id = NULLIF(
-                        regexp_replace(service_ref.value, '^.*/', ''),
-                        ''
-                     )
-                JOIN LATERAL jsonb_array_elements_text(
-                    COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)
-                ) AS service_location_ref(value) ON TRUE
+              {role_location_refs_sql}
           ) AS location_ref ON TRUE
           JOIN {location_table} AS loc
             ON loc.source_id = role.source_id
@@ -69232,24 +69216,7 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
             ON organization.source_id = affiliation.source_id
            AND organization.resource_id = organization_ref.resource_id
           JOIN LATERAL (
-              SELECT direct_location_ref.value
-                FROM jsonb_array_elements_text(
-                    COALESCE(affiliation.location_refs::jsonb, '[]'::jsonb)
-                ) AS direct_location_ref(value)
-              UNION
-              SELECT service_location_ref.value
-                FROM jsonb_array_elements_text(
-                    COALESCE(affiliation.healthcare_service_refs::jsonb, '[]'::jsonb)
-                ) AS service_ref(value)
-                JOIN {healthcare_service_table} AS healthcare_service
-                  ON healthcare_service.source_id = affiliation.source_id
-                 AND healthcare_service.resource_id = NULLIF(
-                        regexp_replace(service_ref.value, '^.*/', ''),
-                        ''
-                     )
-                JOIN LATERAL jsonb_array_elements_text(
-                    COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)
-                ) AS service_location_ref(value) ON TRUE
+              {affiliation_location_refs_sql}
           ) AS location_ref ON TRUE
           JOIN {location_table} AS loc
             ON loc.source_id = affiliation.source_id
@@ -69415,6 +69382,7 @@ def provider_directory_address_overlay_insert_sql(
         healthcare_service_table=_qt(schema, "provider_directory_healthcare_service"),
         practitioner_role_table=_qt(schema, "provider_directory_practitioner_role"),
         affiliation_table=_qt(schema, "provider_directory_organization_affiliation"),
+        **overlay_location_ref_context(_qt(schema, "provider_directory_healthcare_service")),
     )
 
 
@@ -69719,25 +69687,7 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                AND practitioner.resource_id = NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '')
                AND (role.source_id <> 'cms-npd' OR role.practitioner_ref ~ '^Practitioner/[A-Za-z0-9.-]{{1,64}}$')
               JOIN LATERAL (
-                  SELECT direct_location_ref.value
-                    FROM jsonb_array_elements_text(
-                        COALESCE(role.location_refs::jsonb, '[]'::jsonb)
-                    ) AS direct_location_ref(value)
-                  UNION
-                  SELECT service_location_ref.value
-                    FROM jsonb_array_elements_text(
-                        COALESCE(role.healthcare_service_refs::jsonb, '[]'::jsonb)
-                    ) AS service_ref(value)
-                    JOIN {healthcare_service_table} AS healthcare_service
-                      ON healthcare_service.source_id = role.source_id
-                     AND (role.source_id <> 'cms-npd' OR service_ref.value ~ '^HealthcareService/[A-Za-z0-9.-]{{1,64}}$')
-                     AND healthcare_service.resource_id = NULLIF(
-                            regexp_replace(service_ref.value, '^.*/', ''),
-                            ''
-                         )
-                    JOIN LATERAL jsonb_array_elements_text(
-                        COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)
-                    ) AS service_location_ref(value) ON TRUE
+                  {component_role_location_refs_sql}
               ) AS location_ref ON TRUE
               JOIN {location_table} AS loc
                 ON loc.source_id = role.source_id
@@ -69883,25 +69833,7 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                           location.longitude::varchar AS longitude,
                           location.updated_at AS updated_at
                         FROM (
-                            SELECT direct_location_ref.value
-                              FROM jsonb_array_elements_text(
-                                  COALESCE(affiliation.location_refs::jsonb, '[]'::jsonb)
-                              ) AS direct_location_ref(value)
-                            UNION
-                            SELECT service_location_ref.value
-                              FROM jsonb_array_elements_text(
-                                  COALESCE(affiliation.healthcare_service_refs::jsonb, '[]'::jsonb)
-                              ) AS service_ref(value)
-                              JOIN {healthcare_service_table} AS healthcare_service
-                                ON healthcare_service.source_id = affiliation.source_id
-                               AND (affiliation.source_id <> 'cms-npd' OR service_ref.value ~ '^HealthcareService/[A-Za-z0-9.-]{{1,64}}$')
-                               AND healthcare_service.resource_id = NULLIF(
-                                      regexp_replace(service_ref.value, '^.*/', ''),
-                                      ''
-                                   )
-                              JOIN LATERAL jsonb_array_elements_text(
-                                  COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)
-                              ) AS service_location_ref(value) ON TRUE
+                            {component_affiliation_location_refs_sql}
                         ) AS location_ref
                         JOIN {location_table} AS location
                           ON location.source_id = affiliation.source_id
@@ -70057,6 +69989,7 @@ def _address_overlay_sql_context(schema: str, stage_table: str | None, run_id: s
         "healthcare_service_table": _qt(schema, "provider_directory_healthcare_service"),
         "practitioner_role_table": _qt(schema, "provider_directory_practitioner_role"),
         "affiliation_table": _qt(schema, "provider_directory_organization_affiliation"),
+        **overlay_location_ref_context(_qt(schema, "provider_directory_healthcare_service")),
     }
 
 
