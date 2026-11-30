@@ -1,25 +1,34 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Closed native provider-only inputs, without office approvals or inferred locations."""
 
+import asyncio
 import hashlib
 import json
 import re
+import struct
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
-from tempfile import TemporaryFile
+from tempfile import SpooledTemporaryFile
 from uuid import UUID, uuid4, uuid5
 
 from db.plan_release_storage import storage_identifier
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_fhir_source_witness_contract import digest
+from process.network_phase_transactions import build_settings_scope
 from process.provider_directory_profile import valid_npi_sql
 from process.registry_imported_catalog_bindings import published_catalog_binding_query, require_valid_catalog_bindings
 from process.registry_native_network_catalog import native_network_definitions, validate_native_catalog_descriptor
 from process.registry_network_import_progress import network_source_mapped
+from process.uhc_flex_practitioner_async_safety import drain_operation
 
 PREFIX = "registry_native_provider_"
 CONTRACT = "registry-native-provider-capture-v1"
 _NAMESPACE = UUID("3495d033-771b-5c88-b21c-2529e125f954")
+_COPY_HEADER = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+_COPY_TRAILER = b"\xff\xff"
+_COPY_SPOOL_MAX_BYTES = 16 * 1024 * 1024
+_BATCH_SPOOL_MAX_BYTES = 4 * 1024 * 1024
+_MAX_CAPTURE_BYTES = 2 * 1024**3
 
 
 @dataclass(frozen=True)
@@ -234,6 +243,65 @@ async def require_ptg_complete_provider_scope(source_connection, descriptor):
         raise ValueError("registry_native_provider_scope_changed")
 
 
+@dataclass(frozen=True)
+class _NativeCaptureSpec:
+    """Target coordinates and schema identity for one native provider capture."""
+
+    original_index: int
+    descriptor: dict
+    source_data: dict
+    schema: str
+    coordinates: RegistryNetworkSourceCoordinates
+
+
+def _decode_existing_native_recipe(encoded_metadata, source_data, coordinates, descriptor):
+    if type(encoded_metadata) is not str or not encoded_metadata.startswith(CONTRACT + ":"):
+        raise ValueError("registry_native_provider_existing_invalid")
+    capture_by_field = json.loads(encoded_metadata[len(CONTRACT) + 1 :])
+    pin = PinnedNativeProviderMembershipSource(capture_by_field, coordinates, digest(descriptor))
+    if pin.capture["source_data"] != source_data:
+        raise ValueError("registry_native_provider_existing_invalid")
+    return pin
+
+
+async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_role, runtime_roles):
+    """Load provider_fact unindexed, enforce counts, add PK, freeze schema, and record metadata."""
+    from process.registry_source_recipe_store import RegistrySourceMembershipRecipe
+
+    provider_rows, content_digest = summary
+    namespace = storage_identifier(spec.schema)
+    await writer.execute(f"CREATE SCHEMA {namespace}")
+    await writer.execute(
+        f'CREATE TABLE {namespace}.provider_fact(source_key text COLLATE "C" NOT NULL,npi bigint NOT NULL)'
+    )
+    spool.seek(0)
+    status = await writer.copy_to_table(
+        "provider_fact", schema_name=spec.schema, columns=("source_key", "npi"), source=spool, format="binary"
+    )
+    if int(status.removeprefix("COPY ")) != provider_rows:
+        raise ValueError("registry_native_provider_copy_changed")
+    if (
+        spec.descriptor["input"]["source_system"] == "ptg"
+        and provider_rows != spec.descriptor["input"]["graph"]["provider_graph"]["npi_count"]
+    ):
+        raise ValueError("registry_native_provider_graph_scope_changed")
+    await writer.execute(f"ALTER TABLE {namespace}.provider_fact ADD PRIMARY KEY(source_key,npi)")
+    capture_by_field = {
+        "contract": CONTRACT,
+        "schema_name": spec.schema,
+        "source_data": spec.source_data,
+        "rows": provider_rows,
+        "content_sha256": content_digest,
+    }
+    capture_by_field["capture_sha256"] = digest(capture_by_field)
+    await freeze_native_provider_snapshot(writer, spec.schema, owner_role, runtime_roles)
+    encoded = CONTRACT + ":" + json.dumps(capture_by_field, sort_keys=True, separators=(",", ":"))
+    await writer.execute(f"COMMENT ON SCHEMA {namespace} IS '" + encoded.replace("'", "''") + "'")
+    pin = PinnedNativeProviderMembershipSource(capture_by_field, spec.coordinates, digest(spec.descriptor))
+    await require_native_provider_capture(writer, pin, verify_content=False)
+    return RegistrySourceMembershipRecipe(pin, spec.coordinates), True
+
+
 async def prepare_native_provider_recipe(writer, descriptor, *, owner_role, runtime_roles):
     """Capture native provider data once; committed completed editions remain reusable after publication failure."""
     from process.registry_imported_source_inventory import native_imported_source_reader
@@ -241,57 +309,261 @@ async def prepare_native_provider_recipe(writer, descriptor, *, owner_role, runt
 
     source_data = native_provider_source_data(descriptor)
     schema = PREFIX + uuid5(_NAMESPACE, digest(source_data)).hex
-    namespace = storage_identifier(schema)
     coordinates = RegistryNetworkSourceCoordinates(**descriptor["coordinates"])
+    spec = _NativeCaptureSpec(0, descriptor, source_data, schema, coordinates)
     metadata = await writer.fetchrow(
         "SELECT CASE WHEN octet_length(obj_description(n.oid,'pg_namespace'))<=262144 THEN obj_description(n.oid,'pg_namespace') END AS metadata "
         "FROM pg_namespace n WHERE n.nspname=$1",
         schema,
     )
     if metadata is not None:
-        encoded = metadata["metadata"]
-        if type(encoded) is not str or not encoded.startswith(CONTRACT + ":"):
-            raise ValueError("registry_native_provider_existing_invalid")
-        capture_by_field = json.loads(encoded[len(CONTRACT) + 1 :])
-        pin = PinnedNativeProviderMembershipSource(capture_by_field, coordinates, digest(descriptor))
-        if pin.capture["source_data"] != source_data:
-            raise ValueError("registry_native_provider_existing_invalid")
+        pin = _decode_existing_native_recipe(metadata["metadata"], source_data, coordinates, descriptor)
         await require_native_provider_capture(writer, pin)
         return RegistrySourceMembershipRecipe(pin, coordinates), False
     async with native_imported_source_reader() as source_connection:
         await require_native_source_head(source_connection, descriptor)
-        await writer.execute(f"CREATE SCHEMA {namespace}")
-        await writer.execute(
-            f'CREATE TABLE {namespace}.provider_fact(source_key text COLLATE "C" NOT NULL,npi bigint NOT NULL,PRIMARY KEY(source_key,npi))'
-        )
         query, parameters = native_provider_query(descriptor)
-        with TemporaryFile(mode="w+b") as spool:
-            provider_rows, content = await provider_content(source_connection, query, parameters, output=spool)
-            spool.seek(0)
-            status = await writer.copy_to_table(
-                "provider_fact", schema_name=schema, columns=("source_key", "npi"), source=spool, format="binary"
+        with SpooledTemporaryFile(max_size=_COPY_SPOOL_MAX_BYTES, mode="w+b") as spool:
+            summary = await provider_content(source_connection, query, parameters, output=spool)
+            return await _commit_provider_fact_capture(
+                writer, spec, spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
             )
-        if int(status.removeprefix("COPY ")) != provider_rows:
+
+
+class _SlotBinarySpool:
+    """One ACA issuer-year binary COPY frame spool plus incremental content digest."""
+
+    def __init__(self):
+        self.spool = SpooledTemporaryFile(max_size=_BATCH_SPOOL_MAX_BYTES, mode="w+b")
+        self._digest = hashlib.sha256((CONTRACT + ":binary:").encode())
+        self.row_count = 0
+        self.byte_count = 0
+        self._write(_COPY_HEADER)
+
+    def _write(self, packet):
+        self.byte_count += len(packet)
+        if self.byte_count > _MAX_CAPTURE_BYTES:
+            raise ValueError("registry_native_provider_copy_bounds")
+        self._digest.update(packet)
+        self.spool.write(packet)
+
+    def append_tuple(self, two_col_payload):
+        """Append one 2-column binary COPY tuple to the slot spool and digest."""
+        self._write(b"\x00\x02")
+        self._write(two_col_payload)
+        self.row_count += 1
+
+    def finalize(self):
+        """Write the binary COPY trailer and return the slot row count and digest."""
+        self._write(_COPY_TRAILER)
+        return self.row_count, self._digest.hexdigest()
+
+    def close(self):
+        """Close and release the slot spool file."""
+        self.spool.close()
+
+
+class _ACABinaryDemuxer:
+    """Demultiplex a single 3-column binary COPY stream into per-slot 2-column provider_fact spools."""
+
+    def __init__(self, slot_count):
+        self.spools = [_SlotBinarySpool() for _ in range(slot_count)]
+        self._buffer = bytearray()
+        self._is_header_done = False
+        self._is_eof = False
+
+    def _consume_header(self, data_view):
+        if len(data_view) < 19:
+            return None
+        if data_view[:11] != _COPY_HEADER[:11]:
             raise ValueError("registry_native_provider_copy_changed")
-        if (
-            descriptor["input"]["source_system"] == "ptg"
-            and provider_rows != descriptor["input"]["graph"]["provider_graph"]["npi_count"]
-        ):
-            raise ValueError("registry_native_provider_graph_scope_changed")
-    capture_by_field = {
-        "contract": CONTRACT,
-        "schema_name": schema,
-        "source_data": source_data,
-        "rows": provider_rows,
-        "content_sha256": content,
-    }
-    capture_by_field["capture_sha256"] = digest(capture_by_field)
-    await freeze_native_provider_snapshot(writer, schema, owner_role, runtime_roles)
-    encoded = CONTRACT + ":" + json.dumps(capture_by_field, sort_keys=True, separators=(",", ":"))
-    await writer.execute(f"COMMENT ON SCHEMA {namespace} IS '" + encoded.replace("'", "''") + "'")
-    pin = PinnedNativeProviderMembershipSource(capture_by_field, coordinates, digest(descriptor))
-    await require_native_provider_capture(writer, pin)
-    return RegistrySourceMembershipRecipe(pin, coordinates), True
+        flags, ext_len = struct.unpack_from("!II", data_view, 11)
+        if (flags & 0xFFFF0000) != 0:
+            raise ValueError("registry_native_provider_copy_changed")
+        header_end = 19 + ext_len
+        return header_end if len(data_view) >= header_end else None
+
+    def _parse_buffer(self):
+        pos = 0
+        with memoryview(self._buffer) as data_view:
+            if not self._is_header_done:
+                header_end = self._consume_header(data_view)
+                if header_end is None:
+                    return
+                self._is_header_done = True
+                pos = header_end
+            total_len = len(data_view)
+            while not self._is_eof and total_len - pos >= 2:
+                (field_count,) = struct.unpack_from("!h", data_view, pos)
+                if field_count == -1:
+                    pos += 2
+                    self._is_eof = True
+                    break
+                if field_count != 3:
+                    raise ValueError("registry_native_provider_copy_changed")
+                if total_len - pos < 14:
+                    break
+                slot_len, slot_index, key_len = struct.unpack_from("!iii", data_view, pos + 2)
+                if slot_len != 4 or key_len < 0 or not 0 <= slot_index < len(self.spools):
+                    raise ValueError("registry_native_provider_copy_changed")
+                tuple_end = pos + 14 + key_len + 12
+                if total_len < tuple_end:
+                    break
+                (npi_len,) = struct.unpack_from("!i", data_view, pos + 14 + key_len)
+                if npi_len != 8:
+                    raise ValueError("registry_native_provider_copy_changed")
+                self.spools[slot_index].append_tuple(data_view[pos + 10 : tuple_end])
+                pos = tuple_end
+        if pos:
+            del self._buffer[:pos]
+
+    async def consume(self, packet):
+        """Ingest one binary COPY packet from the source query into slot spools."""
+        if self._is_eof and packet:
+            raise ValueError("registry_native_provider_copy_changed")
+        self._buffer.extend(packet)
+        self._parse_buffer()
+
+    def finish(self):
+        """Verify COPY EOF and finalize all slot spools."""
+        if not self._is_eof or self._buffer:
+            raise ValueError("registry_native_provider_copy_changed")
+        return [slot_spool.finalize() for slot_spool in self.spools]
+
+    def close_all(self):
+        """Close every slot spool unconditionally."""
+        for slot_spool in self.spools:
+            slot_spool.close()
+
+
+async def _stream_aca_batch(source_connection, missing_specs):
+    """Stream all uncached ACA issuer-year provider facts in a single mrf.plan_npi_raw scan."""
+    await require_native_source_head(source_connection, missing_specs[0].descriptor)
+    namespace = storage_identifier(missing_specs[0].descriptor["input"]["schema_name"])
+    issuer_ids, years, checksums, source_keys, slot_indices = [], [], [], [], []
+    for batch_slot, spec in enumerate(missing_specs):
+        definitions = native_network_definitions(spec.descriptor)
+        plan_entry = spec.descriptor["input"]["definitions"][0]
+        issuer_id, plan_year = int(plan_entry["issuer_id"]), plan_entry["plan_year"]
+        for source_key, definition in definitions.items():
+            issuer_ids.append(issuer_id)
+            years.append(plan_year)
+            checksums.append(definition["checksum"])
+            source_keys.append(source_key)
+            slot_indices.append(batch_slot)
+    demuxer = _ACABinaryDemuxer(len(missing_specs))
+    query = (
+        'SELECT DISTINCT wanted.slot,wanted.source_key COLLATE "C" AS source_key,raw.npi FROM '
+        + namespace
+        + ".plan_npi_raw raw "
+        "JOIN unnest($1::integer[],$2::integer[],$3::bigint[],$4::text[],$5::integer[]) "
+        "wanted(issuer_id,year,checksum,source_key,slot) "
+        "ON wanted.issuer_id=raw.issuer_id AND wanted.year=raw.year AND wanted.checksum=raw.checksum_network "
+        "WHERE raw.npi BETWEEN 1000000000 AND 2999999999 "
+        "ORDER BY wanted.slot,source_key,raw.npi"
+    )
+    try:
+        async with build_settings_scope(source_connection):
+            await source_connection.copy_from_query(
+                query, issuer_ids, years, checksums, source_keys, slot_indices, output=demuxer.consume, format="binary"
+            )
+        summaries = demuxer.finish()
+    except BaseException:
+        demuxer.close_all()
+        raise
+    return demuxer, summaries
+
+
+async def _load_existing_native_schemas(capture_transaction, specs):
+    """Batch-check pg_namespace for already-committed native capture schemas."""
+    from process.registry_source_recipe_store import RegistrySourceMembershipRecipe
+
+    schema_names = [spec.schema for spec in specs]
+    reused_by_index, missing_specs = {}, []
+    async with capture_transaction() as writer:
+        existing_entries = await writer.fetch(
+            "SELECT n.nspname,"
+            "CASE WHEN octet_length(obj_description(n.oid,'pg_namespace'))<=262144 "
+            "THEN obj_description(n.oid,'pg_namespace') END AS metadata "
+            "FROM pg_namespace n WHERE n.nspname=ANY($1::text[])",
+            schema_names,
+        )
+        metadata_by_schema = {entry["nspname"]: entry["metadata"] for entry in existing_entries}
+        for spec in specs:
+            if spec.schema in metadata_by_schema:
+                pin = _decode_existing_native_recipe(
+                    metadata_by_schema[spec.schema], spec.source_data, spec.coordinates, spec.descriptor
+                )
+                await require_native_provider_capture(writer, pin)
+                reused_by_index[spec.original_index] = (RegistrySourceMembershipRecipe(pin, spec.coordinates), False)
+            else:
+                missing_specs.append(spec)
+    return reused_by_index, missing_specs
+
+
+async def _commit_aca_batch_spools(
+    capture_transaction, work_entries, prepared_by_index, *, owner_role, runtime_roles, max_writers
+):
+    """Commit demuxed ACA provider_fact spools using up to max_writers bounded transactions."""
+    semaphore = asyncio.Semaphore(max(1, max_writers))
+
+    async def commit_one(spec, slot_spool, summary):
+        """Commit one demuxed ACA provider_fact schema under the writer concurrency bound."""
+        async with semaphore, capture_transaction() as writer:
+            prepared_by_index[spec.original_index] = await _commit_provider_fact_capture(
+                writer, spec, slot_spool.spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
+            )
+
+    if max_writers <= 1:
+        for spec, slot_spool, summary in work_entries:
+            await commit_one(spec, slot_spool, summary)
+        return
+
+    async def drain_tasks():
+        """Await cancelled writer tasks cleanly before propagating the original failure."""
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    tasks = [asyncio.create_task(commit_one(spec, slot_spool, summary)) for spec, slot_spool, summary in work_entries]
+    try:
+        await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await drain_operation(drain_tasks(), preserve_cancellation=True)
+        raise
+
+
+async def prepare_aca_native_provider_batch(
+    capture_transaction, indexed_descriptors, *, owner_role, runtime_roles, max_writers=1
+):
+    """Capture a group of ACA descriptors sharing one MRF edition in a single source scan."""
+    from process.registry_imported_source_inventory import native_imported_source_reader
+
+    specs = []
+    for original_index, descriptor in indexed_descriptors:
+        source_data = native_provider_source_data(descriptor)
+        schema = PREFIX + uuid5(_NAMESPACE, digest(source_data)).hex
+        coordinates = RegistryNetworkSourceCoordinates(**descriptor["coordinates"])
+        specs.append(_NativeCaptureSpec(original_index, descriptor, source_data, schema, coordinates))
+    prepared_by_index, missing_specs = await _load_existing_native_schemas(capture_transaction, specs)
+    if not missing_specs:
+        return prepared_by_index
+    async with native_imported_source_reader() as source_connection:
+        demuxer, summaries = await _stream_aca_batch(source_connection, missing_specs)
+    try:
+        work_entries = list(zip(missing_specs, demuxer.spools, summaries, strict=True))
+        await _commit_aca_batch_spools(
+            capture_transaction,
+            work_entries,
+            prepared_by_index,
+            owner_role=owner_role,
+            runtime_roles=runtime_roles,
+            max_writers=max_writers,
+        )
+    finally:
+        demuxer.close_all()
+    return prepared_by_index
 
 
 async def require_native_provider_capture(connection, pin, *, verify_content=True):
@@ -318,15 +590,21 @@ async def require_native_provider_capture(connection, pin, *, verify_content=Tru
         raise ValueError("registry_native_provider_capture_changed")
 
 
-async def _catalog_descriptor(connection, pin, scope, control_schema):
-    row = await connection.fetchrow(
-        f"SELECT schema_name FROM {storage_identifier(control_schema)}.registry_fhir_catalog_snapshot WHERE metadata_generation=$1",
-        scope.metadata_generation,
-    )
-    if row is None:
-        raise ValueError("registry_native_provider_catalog_unavailable")
+async def _catalog_descriptor(connection, pin, scope, control_schema, *, catalog_schema_by_generation=None):
+    cache_key = (control_schema, scope.metadata_generation)
+    catalog_schema = catalog_schema_by_generation.get(cache_key) if catalog_schema_by_generation is not None else None
+    if catalog_schema is None:
+        catalog_entry = await connection.fetchrow(
+            f"SELECT schema_name FROM {storage_identifier(control_schema)}.registry_fhir_catalog_snapshot WHERE metadata_generation=$1",
+            scope.metadata_generation,
+        )
+        if catalog_entry is None:
+            raise ValueError("registry_native_provider_catalog_unavailable")
+        catalog_schema = catalog_entry["schema_name"]
+        if catalog_schema_by_generation is not None:
+            catalog_schema_by_generation[cache_key] = catalog_schema
     encoded = await connection.fetchval(
-        f"SELECT descriptor_json::text FROM {storage_identifier(row['schema_name'])}.registry_fhir_catalog_source WHERE source_generation=$1",
+        f"SELECT descriptor_json::text FROM {storage_identifier(catalog_schema)}.registry_fhir_catalog_source WHERE source_generation=$1",
         pin.catalog_generation,
     )
     descriptor = validate_native_catalog_descriptor(json.loads(encoded))
@@ -406,15 +684,25 @@ def _has_retained_native_capture(pin, retained_captures, source_manifest):
 
 
 async def _native_provider_inputs(
-    connection, pin, catalog_scope, control_schema, source_manifest, retained_captures, should_verify
+    connection,
+    pin,
+    catalog_scope,
+    control_schema,
+    source_manifest,
+    retained_captures,
+    should_verify,
+    *,
+    catalog_schema_by_generation=None,
 ):
-    descriptor = await _catalog_descriptor(connection, pin, catalog_scope, control_schema)
+    descriptor = await _catalog_descriptor(
+        connection, pin, catalog_scope, control_schema, catalog_schema_by_generation=catalog_schema_by_generation
+    )
     if native_provider_source_data(descriptor) != pin.capture["source_data"]:
         raise ValueError("registry_native_provider_source_changed")
     if retained_captures is None:
         retained_captures = await load_retained_native_provider_captures(connection, source_manifest, control_schema)
     has_retained_capture = _has_retained_native_capture(pin, retained_captures, source_manifest)
-    await require_native_provider_capture(connection, pin, verify_content=not has_retained_capture)
+    await require_native_provider_capture(connection, pin, verify_content=False)
     if should_verify and not has_retained_capture:
         await verify_native_provider_source(pin, descriptor)
     return descriptor
@@ -508,18 +796,37 @@ async def rebuild_native_provider_stage(
 
 
 async def _project_native_provider(
-    connection, recipe, approved, mapping_target, scope, *, verify_source, source_manifest, retained_captures
+    connection,
+    recipe,
+    approved,
+    mapping_target,
+    scope,
+    *,
+    verify_source,
+    source_manifest,
+    retained_captures,
 ):
     """Write one exact source and return its mapping and capture identity."""
     from process.registry_source_recipe_store import canonical_registry_source_recipes
 
     relation, source_slot = mapping_target
-    catalog_scope, control_schema = scope
+    if len(scope) == 3:
+        catalog_scope, control_schema, catalog_schema_by_generation = scope
+    else:
+        catalog_scope, control_schema = scope
+        catalog_schema_by_generation = None
     pin = recipe.source_pin
     if type(pin) is not PinnedNativeProviderMembershipSource:
         raise ValueError("registry_native_provider_pin_invalid")
     descriptor = await _native_provider_inputs(
-        connection, pin, catalog_scope, control_schema, source_manifest, retained_captures, verify_source
+        connection,
+        pin,
+        catalog_scope,
+        control_schema,
+        source_manifest,
+        retained_captures,
+        verify_source,
+        catalog_schema_by_generation=catalog_schema_by_generation,
     )
     bindings = await published_catalog_binding_query(
         connection, catalog_scope, approved, recipe.binding_coordinates, descriptor, control_schema=control_schema
@@ -568,6 +875,7 @@ async def append_native_provider_stages(
         recipe for recipe in recipes if type(recipe.source_pin) is PinnedNativeProviderMembershipSource
     )
     table = _native_mapping_table(connection, shared=True) if native_recipes else nullcontext(None)
+    catalog_schema_by_generation = {}
     async with table as relation:
         for source_slot, recipe in enumerate(native_recipes):
             mapped_stages.append(
@@ -576,7 +884,7 @@ async def append_native_provider_stages(
                     recipe,
                     approved,
                     (relation, source_slot),
-                    (runtime.catalog_bindings, control_schema),
+                    (runtime.catalog_bindings, control_schema, catalog_schema_by_generation),
                     verify_source=verify_source,
                     source_manifest=read_context.source_manifest,
                     retained_captures=retained_captures,

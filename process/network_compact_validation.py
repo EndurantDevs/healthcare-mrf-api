@@ -17,7 +17,7 @@ from process.registry_typed_membership_parity import (
     require_order_index,
 )
 
-_VALIDATION_CHUNK_ROWS = 50_000
+_VALIDATION_CHUNK_ROWS = 2_000_000
 
 
 def _actual_memberships(layout):
@@ -130,12 +130,9 @@ def _chunk_query_sql(namespace, layout, m_cond, r_cond):
       GROUP BY m.network_id,m.provider_system COLLATE "C",m.provider_id COLLATE "C",m.location_id
     ), bound AS MATERIALIZED (
       SELECT s.network_id,s.ev_rows,b.location_key
-      FROM subjects s LEFT JOIN LATERAL (
-        SELECT b.location_key FROM {namespace}.provider_location_binding b
-        WHERE (b.provider_system,b.provider_id,b.location_id)
-            =(s.provider_system COLLATE "default",s.provider_id COLLATE "default",s.location_id)
-        OFFSET 0
-      ) b ON TRUE
+      FROM subjects s LEFT JOIN {namespace}.provider_location_binding b
+        ON (b.provider_system,b.provider_id,b.location_id)
+          =(s.provider_system COLLATE "default",s.provider_id COLLATE "default",s.location_id)
     ), bound_summary AS (
       SELECT coalesce(sum(ev_rows),0)::bigint AS ev_total,
         coalesce(bool_and(network_id>0 AND location_key IS NOT NULL AND length(location_key) BETWEEN 1 AND 64),true) AS bindings_ok
@@ -168,6 +165,8 @@ async def _typed_memberships_match(connection, namespace, layout, expected_rows)
     refs = _identifier(layout.ref_map.schema_name) + ".network_slice_ref"
     artifact_args = tuple(UUID(artifact.candidate_id) for artifact in layout.artifacts)
     if await has_order_index(connection, namespace + ".network_membership"):
+        from process.network_phase_transactions import build_settings_scope
+
         ref_counts = [
             (count_entry["network_id"], count_entry["rows"])
             for count_entry in await connection.fetch(
@@ -175,11 +174,12 @@ async def _typed_memberships_match(connection, namespace, layout, expected_rows)
             )
         ]
         total_evidence = 0
-        for chunk in _validation_chunks(ref_counts):
-            outcome = await _check_typed_chunk(connection, namespace, layout, artifact_args, chunk)
-            if not (outcome["bindings_ok"] and outcome["buckets_ok"] and outcome["sets_match"]):
-                return False
-            total_evidence += outcome["ev_total"]
+        async with build_settings_scope(connection):
+            for chunk in _validation_chunks(ref_counts):
+                outcome = await _check_typed_chunk(connection, namespace, layout, artifact_args, chunk)
+                if not (outcome["bindings_ok"] and outcome["buckets_ok"] and outcome["sets_match"]):
+                    return False
+                total_evidence += outcome["ev_total"]
         return total_evidence == expected_rows
     matches, extra = _indexed_slice_probes(namespace, layout)
     return await connection.fetchval(

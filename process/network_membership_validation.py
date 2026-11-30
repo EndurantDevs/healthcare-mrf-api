@@ -196,8 +196,30 @@ def _validated_replay(candidate, scope_report):
     return original_report
 
 
-async def _native_accounting(connection, membership_table, control_schema, candidate_id):
+async def _native_accounting(connection, membership_table, control_schema, candidate_id, *, prepared_work_table=None):
+    from process.network_phase_transactions import build_settings_scope
+
     qualified_control = _identifier(control_schema)
+    if prepared_work_table is not None:
+        async with build_settings_scope(connection):
+            return await connection.fetchrow(
+                f"""
+                WITH per_network AS (
+                    SELECT network_id, sum(membership_rows)::bigint AS membership_rows
+                    FROM {prepared_work_table}
+                    GROUP BY network_id
+                )
+                SELECT COALESCE(sum(net.membership_rows),0)::bigint AS raw_rows,
+                    COALESCE(sum(net.membership_rows) FILTER (WHERE identity.network_id IS NULL),0)::bigint
+                        AS unknown_network_rows,
+                    (SELECT COALESCE(sum(row_count),0) FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1)
+                        AS batch_rows,
+                    (SELECT count(*) FROM {qualified_control}.network_membership_batch WHERE candidate_id=$1) AS batch_count
+                FROM per_network net
+                LEFT JOIN {qualified_control}.network_registry_identity identity ON identity.network_id=net.network_id
+            """,
+                UUID(candidate_id),
+            )
     return await connection.fetchrow(
         f"""
         SELECT count(*) AS raw_rows,
@@ -268,6 +290,20 @@ def _carry_prepared_metadata(candidate, report):
         report["serving_readiness"] = {"address_artifact": address_artifact}
 
 
+async def _ensure_validation_indexes(connection, candidate_by_field, membership_table, binding_table):
+    from process.registry_typed_membership_parity import is_typed_candidate
+
+    await connection.execute(f"LOCK TABLE {membership_table},{binding_table} IN SHARE MODE")
+    if not is_typed_candidate(candidate_by_field):
+        await connection.execute(
+            f"CREATE INDEX IF NOT EXISTS network_membership_network_idx ON {membership_table}(network_id)"
+        )
+    await connection.execute(
+        f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {membership_table}"
+        "(provider_system,provider_id,location_id,network_id)"
+    )
+
+
 async def _validate_sealed(connection, copy_target, address_source, control_schema, office_sources=None):
     """Validate closed inputs, returning fresh work only for complete typed office facts."""
     from process.registry_source_contribution_store import verify_registry_source_contributions_rows
@@ -303,21 +339,17 @@ async def _validate_sealed(connection, copy_target, address_source, control_sche
         if type(office_sources) is not CompactOfficeSources or office_sources.base != address_source:
             raise NetworkMembershipValidationError("Compact office source differs from the pinned addresses")
         address_table = await pin_compact_office_sources(connection, copy_target, office_sources)
-    await connection.execute(f"LOCK TABLE {membership_table},{binding_table} IN SHARE MODE")
-    from process.registry_typed_membership_parity import is_typed_candidate
-
-    if not is_typed_candidate(candidate_by_field):
-        await connection.execute(
-            f"CREATE INDEX IF NOT EXISTS network_membership_network_idx ON {membership_table}(network_id)"
-        )
-    await connection.execute(
-        f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {membership_table}"
-        "(provider_system,provider_id,location_id,network_id)"
-    )
+    await _ensure_validation_indexes(connection, candidate_by_field, membership_table, binding_table)
     address_counts, prepared_work = await _address_accounting(
         connection, copy_target, candidate_by_field, office_sources, (membership_table, binding_table, address_table)
     )
-    native_counts = await _native_accounting(connection, membership_table, control_schema, copy_target.candidate_id)
+    native_counts = await _native_accounting(
+        connection,
+        membership_table,
+        control_schema,
+        copy_target.candidate_id,
+        prepared_work_table=prepared_work[0] if prepared_work is not None else None,
+    )
     report = _validation_report(scope_report, address_counts, native_counts)
     _carry_prepared_metadata(candidate_by_field, report)
     await connection.execute(

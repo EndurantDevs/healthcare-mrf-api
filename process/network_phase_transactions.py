@@ -10,7 +10,7 @@ request is a no-op and its single transaction is unchanged.
 """
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -39,6 +39,7 @@ class _Phase:
     descriptor: dict | None = None
     relation: object | None = None
     live_released_at: float | None = None
+    build_settings: tuple[tuple[str, str], ...] = ()
 
 
 _PHASE: ContextVar[_Phase | None] = ContextVar("network_phase_transaction", default=None)
@@ -92,6 +93,8 @@ async def commit_phase(connection, *, after_seconds=0.0):
     phase.relation = None
     phase.live_released_at = phase.started if is_live_released else None
     phase.commits += 1
+    for name, value in phase.build_settings:
+        await connection.execute("SELECT set_config($1,$2,true)", name, value)
 
 
 def _live_relation(descriptor):
@@ -219,21 +222,46 @@ async def phase_savepoint(connection):
         yield
 
 
-# Network generation may use up to four workers; temporary tables cannot use any.
+# Network generation runs on an isolated candidate schema; temporary tables cannot use parallel workers.
 _BUILD_SETTINGS = (
-    ("work_mem", "256MB"),
-    ("maintenance_work_mem", "1GB"),
-    ("max_parallel_workers_per_gather", "4"),
-    ("max_parallel_maintenance_workers", "4"),
+    ("work_mem", "1GB"),
+    ("maintenance_work_mem", "2GB"),
+    ("max_parallel_workers_per_gather", "8"),
+    ("max_parallel_maintenance_workers", "8"),
 )
 
 
-async def with_build_settings(connection, statement):
-    """Run one bulk build with transaction-local memory and workers, then restore the session limits."""
-    names = [name for name, _value in _BUILD_SETTINGS]
+@asynccontextmanager
+async def build_settings_scope(connection, *, extra_settings=()):
+    """Apply transaction-local build memory and parallelism settings across a phase, then restore them."""
+    applied_settings = (*_BUILD_SETTINGS, *extra_settings)
+    names = [name for name, _value in applied_settings]
     original = await connection.fetch("SELECT name,current_setting(name) AS value FROM unnest($1::text[]) name", names)
-    for name, value in _BUILD_SETTINGS:
+    phase = _phase(connection)
+    previous_settings = phase.build_settings if phase is not None else ()
+    for name, value in applied_settings:
         await connection.execute("SELECT set_config($1,$2,true)", name, value)
-    await connection.execute(statement)
-    for setting in original:
-        await connection.execute("SELECT set_config($1,$2,true)", setting["name"], setting["value"])
+    if phase is not None:
+        phase.build_settings = applied_settings
+    has_failed = False
+    try:
+        yield
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        if phase is not None:
+            phase.build_settings = previous_settings
+        if not has_failed:
+            for setting in original:
+                await connection.execute("SELECT set_config($1,$2,true)", setting["name"], setting["value"])
+        else:
+            with suppress(asyncpg.PostgresError):
+                for setting in original:
+                    await connection.execute("SELECT set_config($1,$2,true)", setting["name"], setting["value"])
+
+
+async def with_build_settings(connection, statement, *, extra_settings=()):
+    """Run one bulk build with transaction-local memory and workers, then restore the session limits."""
+    async with build_settings_scope(connection, extra_settings=extra_settings):
+        return await connection.execute(statement)

@@ -165,6 +165,7 @@ async def materialize_registry_composition(connection, copy_target, command_stag
     await connection.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")
     if candidate["accepted_rows"] or await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {table})"):
         raise RegistrySourceRetentionError("registry_composition_effective_not_empty")
+    from process.network_phase_transactions import build_settings_scope
     from process.registry_typed_membership_parity import create_order_index, is_typed_candidate
 
     source_relation = '"' + copy_target.schema_name + '".' + SOURCE_TABLE
@@ -178,19 +179,17 @@ async def materialize_registry_composition(connection, copy_target, command_stag
         if command_stage.add_rows == 0
         else base_query + " UNION ALL SELECT * FROM " + _relation(command_stage.add_table)
     )
-    status = await connection.execute(f"INSERT INTO {table} {effective_query}")
-    if status != f"INSERT 0 {receipt['effective_rows']}":
-        raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
-    if is_typed_candidate(candidate):
-        await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-        # Both membership indexes sort every row; a larger sort budget avoids many merge passes.
-        await connection.execute("SET LOCAL maintenance_work_mem = '1GB'")
-        await create_order_index(connection, table, "typed_effective_membership_order_idx", allow_populated=True)
-        await connection.execute(
-            f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {table}"
-            "(provider_system,provider_id,location_id,network_id)"
-        )
-        await connection.execute(f"ANALYZE {table}")
+    async with build_settings_scope(connection):
+        status = await connection.execute(f"INSERT INTO {table} {effective_query}")
+        if status != f"INSERT 0 {receipt['effective_rows']}":
+            raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
+        if is_typed_candidate(candidate):
+            await create_order_index(connection, table, "typed_effective_membership_order_idx", allow_populated=True)
+            await connection.execute(
+                f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {table}"
+                "(provider_system,provider_id,location_id,network_id)"
+            )
+            await connection.execute(f"ANALYZE {table}")
     await connection.execute(
         f"UPDATE {namespace}.network_membership_candidate SET accepted_rows=$2 WHERE candidate_id=$1",
         UUID(copy_target.candidate_id),

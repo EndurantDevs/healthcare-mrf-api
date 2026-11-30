@@ -895,8 +895,8 @@ class PlanNPIRaw(Base, JSONOutputMixin):
     __my_index_elements__ = ["npi", "checksum_network"]
     __my_additional_indexes__ = [
         {"index_elements": ("issuer_id", "network_tier", "year"), "using": "gin"},
+        {"index_elements": ("issuer_id", "year", "checksum_network", "npi"), "name": "issuer_year_checksum_npi"},
     ]
-
     npi = Column(BigInteger)
     checksum_network = Column(BigInteger)
     type = Column(String)

@@ -165,7 +165,7 @@ async def _office_inputs(connection, stage, mapping, approved):
     )
     await connection.execute(
         f"INSERT INTO {offices} (provider_id,location_id,address_key,canonical_identity) "
-        f"SELECT provider_id,location_id,address_key,canonical_identity FROM {pairs} ON CONFLICT DO NOTHING",
+        f"SELECT DISTINCT provider_id,location_id,address_key,canonical_identity FROM {pairs} ON CONFLICT DO NOTHING",
         *parameters,
     )
 
