@@ -15,7 +15,7 @@ from process import provider_directory_generic_source_completion as completion
 from process import provider_directory_generic_source_policy as policy_scope
 from process import provider_directory_generic_source_storage as storage
 from process.native_copy_cleanup import cleanup_interrupted_copy
-from process.provider_directory_stage2_parallel import run_source_reader_tasks
+from process.provider_directory_stage2_parallel import has_frozen_reader_pool, run_source_reader_tasks
 
 _LOGGER = logging.getLogger(__name__)
 _SHARED_BODY_VALIDATION_MAX_PAGES = 2048
@@ -562,7 +562,12 @@ async def _validate_shared_bodies(connection, tables, dataset_id, *, database=No
             storage._require(invalid_count == 0, "compact_shared_body_changed")
 
         await run_source_reader_tasks(
-            worker_database, connection, page_ranges, _check_plain_range, include_primary=True
+            worker_database,
+            connection,
+            page_ranges,
+            _check_plain_range,
+            include_primary=True,
+            max_workers=None if allow_parallel else 1,
         )
         return
     tokens = tables.relation("reference_tokens")
@@ -575,7 +580,12 @@ async def _validate_shared_bodies(connection, tables, dataset_id, *, database=No
         storage._require(invalid_count == 0, "compact_shared_body_changed")
 
     await run_source_reader_tasks(
-        worker_database, connection, page_ranges, _check_tokenized_range, include_primary=True
+        worker_database,
+        connection,
+        page_ranges,
+        _check_tokenized_range,
+        include_primary=True,
+        max_workers=None if allow_parallel else 1,
     )
 
 
@@ -589,7 +599,7 @@ async def _validate_storage_internal(connection, policy, binding, *, database=No
         if is_lineage_verified
         else _all_aliases_sql(policy, binding)
     )
-    can_parallelize = database is not None and not has_appended_in_tx
+    can_parallelize = (database is not None or has_frozen_reader_pool()) and not has_appended_in_tx
     if tables.is_v2:
         from process.provider_directory_compact_v2 import validate_v2_storage
 

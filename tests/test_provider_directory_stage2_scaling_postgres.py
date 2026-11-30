@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -467,4 +468,243 @@ async def test_compact_reader_matches_view_and_avoids_rt_joins(intake_case, monk
 
     await _assert_compact_reader_shard_parity(case, prepared, candidate, monkeypatch)
     await _assert_compact_reader_content_proof_parity(case, prepared, candidate, reader)
+    assert case.database.engine.pool.checkedout() == 0
+
+
+async def _append_affiliation_parity_rows(case):
+    """Append Organization, InsurancePlan, and edge-case OrganizationAffiliation rows."""
+    org_payloads = [
+        canonical_organization_payload({"resource_id": "org-alpha", "active": True, "name": "Alpha Org"}),
+        canonical_organization_payload({"resource_id": "org-beta", "active": True, "name": "Beta Org"}),
+    ]
+    aff_payloads = [
+        {
+            "resource_id": "aff-valid-ref",
+            "active": True,
+            "participating_organization_ref": "Organization/org-alpha",
+            "network_refs": ["Organization/net-1", "Organization/net-2"],
+        },
+        {
+            "resource_id": "aff-bare-id",
+            "active": True,
+            "participating_organization_ref": "  org-beta  ",
+            "network_refs": ["Organization/net-1"],
+        },
+        {
+            "resource_id": "aff-unresolved",
+            "active": True,
+            "participating_organization_ref": "Organization/org-missing",
+        },
+        {"resource_id": "aff-null", "active": True, "participating_organization_ref": None},
+        {"resource_id": "aff-empty", "active": True, "participating_organization_ref": "   "},
+        {"resource_id": "aff-absent", "active": True},
+        {"resource_id": "aff-malformed", "active": True, "participating_organization_ref": 42},
+    ]
+    shared_refs = ["Organization/org-alpha", "Organization/org-missing", "Organization/org-alpha"]
+    plan_fields = [
+        {"network_refs": shared_refs},
+        {"network_refs": shared_refs},
+        {"network_refs": []},
+        {"network_refs": True},
+        {"network_refs": None},
+        {},
+        {"network_refs": ["Organization/org-alpha", 42]},
+    ]
+    from tests.test_provider_directory_compact_completion_postgres import _row
+
+    batch_rows = (
+        [_row(case, "Organization", org_payload) for org_payload in org_payloads]
+        + [_row(case, "OrganizationAffiliation", aff_payload) for aff_payload in aff_payloads]
+        + [_row(case, "InsurancePlan", {"resource_id": f"plan-{i}", **fields}) for i, fields in enumerate(plan_fields)]
+    )
+    async with source.source_transaction(case.database):
+        await storage.append_generic_source_batch(case.database, case.directory, case.candidate, batch_rows)
+
+
+async def _setup_serving_parity_case(intake_case, monkeypatch, payload_format: str):
+    suffix = "v2" if payload_format == compact_v2.COMPACT_V2_FORMAT else "v1"
+    case = await _candidate(intake_case, f"stage2_compact_serving_{suffix}")
+    await case.connection.execute(
+        "ALTER TABLE source_schema.provider_directory_endpoint_dataset "
+        "ADD COLUMN IF NOT EXISTS import_run_id text, "
+        "ADD COLUMN IF NOT EXISTS completion_proof_required_version integer"
+    )
+    case.directory.anthem = directory.anthem
+    case.directory._stable_source_id = directory._stable_source_id
+    case.directory._last_updated_partition_fingerprint_resource_type = (
+        directory._last_updated_partition_fingerprint_resource_type
+    )
+    case.directory._validated_semantic_projection_as_of = directory._validated_semantic_projection_as_of
+    storage_cls = (
+        CompactV2FHIRSourceStorage if payload_format == compact_v2.COMPACT_V2_FORMAT else SharedBodyFHIRSourceStorage
+    )
+    monkeypatch.setattr(case.factory, "storage_binding", storage_cls(**asdict(case.factory.storage_binding)))
+    await _prepare(case)
+    await _append_affiliation_parity_rows(case)
+    await _migrate(case, payload_format=payload_format)
+    return case, await _complete(case)
+
+
+async def _run_serving_proof_pair(frozen, dataset_ref: str, resource_ref: str, dataset_id: str, pattern: str):
+    aff_sql = (
+        directory._affiliation_org_source_ctes(dataset_ref, resource_ref, "")
+        + directory._affiliation_org_edge_ctes(pattern)
+        + directory._affiliation_org_proof_select()
+    )
+    net_sql = (
+        directory._network_plan_source_ctes(dataset_ref, resource_ref, "")
+        + directory._network_plan_edge_ctes(pattern)
+        + directory._network_plan_proof_select()
+    )
+    aff_by_field = dict(await frozen.first(aff_sql, dataset_id=dataset_id))
+    net_by_field = dict(await frozen.first(net_sql, dataset_id=dataset_id))
+    return aff_sql, net_sql, aff_by_field, net_by_field
+
+
+async def _assert_serving_query_plans(case, prepared, aff_sql, net_sql):
+    dataset_id = case.candidate.dataset_id
+    tokens = prepared["tables"]["resource_reference_tokens"]["name"]
+    sets = prepared["tables"]["resource_reference_sets"]["name"]
+    explain_rows = await case.connection.fetch(
+        "EXPLAIN " + aff_sql.replace(":dataset_id", "$1"),
+        dataset_id,
+    )
+    aff_explain = "\n".join(explain_row[0] for explain_row in explain_rows)
+    assert tokens not in aff_explain and sets not in aff_explain
+
+    net_plan = await case.connection.fetch(
+        "EXPLAIN (ANALYZE, FORMAT JSON) " + net_sql.replace(":dataset_id", "$1"),
+        dataset_id,
+    )
+    plan_nodes = [json.loads(net_plan[0][0])[0]["Plan"]]
+    for node in plan_nodes:
+        plan_nodes.extend(node.get("Plans", []))
+    assert [node["Actual Rows"] for node in plan_nodes if node.get("Subplan Name") == "CTE decoded_lists"] == [1]
+    assert [node["Alias"] for node in plan_nodes if node.get("Relation Name") == tokens] == ["token"]
+    expected_sets = ["ns"] if prepared["payload_format"] == compact_v2.COMPACT_V2_FORMAT else []
+    assert [node["Alias"] for node in plan_nodes if node.get("Relation Name") == sets] == expected_sets
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload_format", [compact.SHARED_BODY_FORMAT, compact_v2.COMPACT_V2_FORMAT])
+async def test_compact_serving_proofs_match_view_with_set_based_network_decoding(
+    intake_case, monkeypatch, payload_format
+):
+    """Match compact view proofs while decoding each distinct network list once."""
+    from process import provider_directory_compact_reader as compact_reader
+
+    case, prepared = await _setup_serving_parity_case(intake_case, monkeypatch, payload_format)
+    dataset_ref = storage_relation("source_schema", storage.HEADER)
+    resource_ref = storage_relation("source_schema", prepared["tables"][storage.RESOURCE]["name"])
+    pattern = r"(?i)(?:^|/)Organization/([A-Za-z0-9.-]{1,64})(?:/_history/[A-Za-z0-9.-]{1,64})?/?(?:[?#].*)?$"
+
+    async with case.connection.transaction():
+        frozen = completion._FrozenSourceRows(case.connection)
+        _, _, view_aff_by_field, view_net_by_field = await _run_serving_proof_pair(
+            frozen, dataset_ref, resource_ref, case.candidate.dataset_id, pattern
+        )
+        with compact_reader.compact_serving_scope("source_schema", prepared):
+            (
+                compact_aff_sql,
+                compact_net_sql,
+                compact_aff_by_field,
+                compact_net_by_field,
+            ) = await _run_serving_proof_pair(frozen, dataset_ref, resource_ref, case.candidate.dataset_id, pattern)
+
+        assert compact_aff_by_field == view_aff_by_field
+        assert compact_aff_by_field["affiliation_resource_count"] == 7
+        assert compact_aff_by_field["expected_edge_count"] == 3
+        assert compact_aff_by_field["unresolved_reference_count"] == 1
+        assert compact_aff_by_field["empty_participating_organization_reference_count"] == 3
+        assert compact_aff_by_field["malformed_reference_payload_count"] == 1
+        assert compact_net_by_field == view_net_by_field
+        assert compact_net_by_field["expected_edge_count"] == 5
+        assert compact_net_by_field["unresolved_reference_count"] == 2
+        assert compact_net_by_field["valid_network_reference_count"] == 7
+        assert compact_net_by_field["invalid_network_reference_count"] == 1
+        assert compact_net_by_field["malformed_network_refs_payload_count"] == 1
+        assert compact_net_by_field["zero_network_reference_plan_count"] == 4
+
+        await _assert_serving_query_plans(case, prepared, compact_aff_sql, compact_net_sql)
+        policy = SimpleNamespace(schema="source_schema")
+        await completion._relationships(case.connection, policy, prepared)
+        await completion._frozen_source_inventory(case.connection, policy, prepared)
+
+
+def _readonly_asyncpg_factory(dsn: str):
+    from contextlib import asynccontextmanager
+
+    import asyncpg
+
+    @asynccontextmanager
+    async def connect_readonly():
+        conn = await asyncpg.connect(dsn)
+        try:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                yield conn
+        finally:
+            await conn.close()
+
+    return connect_readonly
+
+
+@pytest.mark.asyncio
+async def test_frozen_reader_pool_parallelizes_stage3_validate_storage_and_content_proof(intake_case, monkeypatch):
+    """Run Stage 3 compact validate_storage and direct content proof across 4 read-only connections."""
+    import asyncio
+
+    from process import provider_directory_compact_reader as compact_reader
+
+    case, prepared = await _setup_compact_reader_case(intake_case, monkeypatch, compact.SHARED_BODY_FORMAT)
+    dsn = case.database.engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    policy = SimpleNamespace(schema="source_schema")
+    scope_resources = tuple(sorted(case.candidate.selected_resources))
+    monkeypatch.setattr(directory, "ENDPOINT_DATASET_HASH_BATCH_SIZE", 2)
+    monkeypatch.setattr(content_proof, "_PARALLEL_PROOF_RANGE_ROWS", 3)
+    monkeypatch.setattr(compact_completion, "_SHARED_BODY_VALIDATION_CHUNK_ROWS", 10)
+    monkeypatch.setattr(compact_completion, "_SHARED_BODY_VALIDATION_MAX_PAGES", 1)
+
+    async with case.connection.transaction(isolation="repeatable_read", readonly=True):
+        seq_proof, _ = await compact_reader.run_frozen_direct_content_proof(
+            completion._FrozenSourceRows(case.connection),
+            directory,
+            policy,
+            prepared,
+            scope_resources=scope_resources,
+            contract=case.candidate.resource_hash_contract,
+        )
+
+    proof_drivers = _spy_parallel_drivers(monkeypatch)
+    seen_storage_conns: set[int] = set()
+    original_run_tasks = compact_completion.run_source_reader_tasks
+
+    async def tracked_run_tasks(database, primary_connection, work_slices, worker_fn, **kwargs):
+        async def wrapped(conn, page_slice):
+            seen_storage_conns.add(id(conn))
+            await asyncio.sleep(0.05)
+            return await worker_fn(conn, page_slice)
+
+        return await original_run_tasks(database, primary_connection, work_slices, wrapped, **kwargs)
+
+    monkeypatch.setattr(compact_completion, "run_source_reader_tasks", tracked_run_tasks)
+    monkeypatch.setattr(compact_completion, "_tid_page_ranges", lambda _t, _p: [(0, 1), (1, 2), (2, 3), (3, None)])
+
+    with stage2_parallel.frozen_reader_pool_scope(_readonly_asyncpg_factory(dsn), max_workers=4):
+        async with case.connection.transaction(isolation="repeatable_read", readonly=True):
+            await compact_completion.validate_storage(case.connection, policy, prepared)
+            par_proof, _ = await compact_reader.run_frozen_direct_content_proof(
+                completion._FrozenSourceRows(case.connection),
+                directory,
+                policy,
+                prepared,
+                scope_resources=scope_resources,
+                contract=case.candidate.resource_hash_contract,
+            )
+
+    assert len(seen_storage_conns) >= 2 and len(proof_drivers) >= 2
+    assert (par_proof.dataset_hash, par_proof.resource_count) == (seq_proof.dataset_hash, seq_proof.resource_count)
+    assert (par_proof.resource_hashes, par_proof.resource_counts) == (
+        seq_proof.resource_hashes,
+        seq_proof.resource_counts,
+    )
     assert case.database.engine.pool.checkedout() == 0

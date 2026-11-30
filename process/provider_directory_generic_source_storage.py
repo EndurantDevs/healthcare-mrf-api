@@ -2749,17 +2749,28 @@ async def generic_source_relation_scope(database, directory, candidate):
         auxiliary = binding_by_field["auxiliary"]
         if auxiliary is not None:
             relations_by_root.update({root: proof["name"] for root, proof in auxiliary["tables"].items()})
+        from process.provider_directory_compact_reader import compact_serving_scope
         from process.provider_directory_generic_source_auxiliary import identity_candidate_scope
         from process.provider_directory_source_storage_binding import isolated_source_relation_scope
 
         async with identity_candidate_scope(publisher, binding_by_field):
             isolated_scope = isolated_source_relation_scope(publisher, relations_by_root) if isolated else nullcontext()
-            with isolated_scope, directory._provider_directory_artifact_relation_scope(relations_by_root):
+            compact_scope = compact_serving_scope(publisher.policy.schema, binding_by_field)
+            with (
+                isolated_scope,
+                compact_scope,
+                directory._provider_directory_artifact_relation_scope(relations_by_root),
+            ):
                 yield publisher, binding_by_field
 
 
 def _table_proof(row, *, private):
     columns, constraints, indexes = (_json(row[key]) for key in ("columns", "constraints", "indexes"))
+    is_parent_ok = (
+        not row["parents"] and not row["relispartition"]
+        if private
+        else len(row["parents"]) == 1 and row["relispartition"]
+    )
     _require(
         row["relkind"] == "r"
         and row["relpersistence"] == "p"
@@ -2769,11 +2780,7 @@ def _table_proof(row, *, private):
         and row["native_checks"]
         and row["direct_acl_closed"]
         and (private or row["readers_closed"])
-        and (
-            not row["parents"] and not row["relispartition"]
-            if private
-            else len(row["parents"]) == 1 and row["relispartition"]
-        )
+        and is_parent_ok
         and all(constraint["type"] in {"c", "p", "u"} and constraint["valid"] for constraint in constraints)
         and all(index["valid"] for index in indexes),
         "storage_custody_changed",

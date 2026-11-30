@@ -25,6 +25,9 @@ UNSET_COMPACT_READER = object()
 _SHARD_REBUILD_READER: ContextVar[Any | None] = ContextVar(
     "provider_directory_shard_rebuild_compact_reader", default=None
 )
+_COMPACT_SERVING_BINDING: ContextVar[tuple[str, Mapping[str, Any]] | None] = ContextVar(
+    "provider_directory_compact_serving_binding", default=None
+)
 
 
 @contextmanager
@@ -40,6 +43,175 @@ def compact_shard_rebuild_scope(compact_reader: Any):
 def active_shard_rebuild_reader() -> Any | None:
     """Return the CompactResourceReader bound to the active proof-shard rebuild, if any."""
     return _SHARD_REBUILD_READER.get()
+
+
+@contextmanager
+def compact_serving_scope(schema_name: str, binding_by_field: Mapping[str, Any] | None):
+    """Bind a closed compact candidate binding so serving queries skip view token joins."""
+    active = (schema_name, binding_by_field) if isinstance(binding_by_field, Mapping) else None
+    token = _COMPACT_SERVING_BINDING.set(active)
+    try:
+        yield
+    finally:
+        _COMPACT_SERVING_BINDING.reset(token)
+
+
+def is_compact_resource_view(binding_by_field: Mapping[str, Any] | None, root: str) -> bool:
+    """Report whether root is a compact SQL view backed by dedicated alias tables."""
+    if not isinstance(binding_by_field, Mapping):
+        return False
+    if binding_by_field.get("contract") != generic_storage.NAMED_COMPACT_CONTRACT:
+        return False
+    tables = binding_by_field.get("tables")
+    if not isinstance(tables, Mapping):
+        return False
+    if root == generic_storage.RESOURCE:
+        return "resource_output_aliases" in tables
+    if root == "resource_input":
+        return "resource_aliases" in tables
+    return False
+
+
+def compact_identity_relation(schema_name: str, binding_by_field: Mapping[str, Any]) -> str:
+    """Return the compact output alias table when present, otherwise the resource relation."""
+    tables = binding_by_field["tables"]
+    root = (
+        "resource_output_aliases"
+        if is_compact_resource_view(binding_by_field, generic_storage.RESOURCE)
+        else generic_storage.RESOURCE
+    )
+    table = tables[root]
+    return storage_relation(table.get("schema", schema_name), table["name"])
+
+
+def _bound_serving_storage(resource_ref: str):
+    active = _COMPACT_SERVING_BINDING.get()
+    if active is None:
+        return None
+    schema_name, binding = active
+    if not is_compact_resource_view(binding, generic_storage.RESOURCE):
+        return None
+    resource = binding["tables"][generic_storage.RESOURCE]
+    if resource_ref == storage_relation(resource.get("schema", schema_name), resource["name"]):
+        return active
+    return None
+
+
+def compact_serving_identity_relation(resource_ref: str) -> str:
+    """Resolve a bound compact resource view to its output alias table for ID-only reads."""
+    active = _bound_serving_storage(resource_ref)
+    return compact_identity_relation(*active) if active else resource_ref
+
+
+def _compact_serving_body(schema_name, binding):
+    """Select the stored JSON body for a resource without restoring unrelated fields."""
+    tables = binding["tables"]
+    payload_format = binding.get("payload_format")
+    if payload_format not in (compact_payload.SHARED_BODY_FORMAT, compact_payload.COMPACT_V2_FORMAT):
+        return None
+    if compact_layout.SHARED_BODY_ROOT not in tables:
+        return None
+    shared = tables[compact_layout.SHARED_BODY_ROOT]
+    shared_bodies = storage_relation(shared.get("schema", schema_name), shared["name"])
+    aliases = compact_identity_relation(schema_name, binding)
+    from_aliases = f"FROM {aliases} AS a JOIN target_dataset AS dataset ON dataset.dataset_id = a.dataset_id "
+    if payload_format == compact_payload.COMPACT_V2_FORMAT:
+        return "sb.bodies[a.shared_body_ordinal + 1]", (
+            f"{from_aliases} JOIN {shared_bodies} AS sb ON "
+            "(sb.dataset_id, sb.shared_block_ordinal) = (a.dataset_id, a.shared_block_ordinal)"
+        )
+    if "resource_body_blocks" not in tables:
+        return None
+    blocks = tables["resource_body_blocks"]
+    body_blocks = storage_relation(blocks.get("schema", schema_name), blocks["name"])
+    return "d.payload", (
+        f"{from_aliases} JOIN {body_blocks} AS b ON "
+        "(b.dataset_id, b.batch_ordinal, b.block_ordinal) = (a.dataset_id, a.batch_ordinal, a.block_ordinal) "
+        f"JOIN {shared_bodies} AS d ON d.dataset_id = a.dataset_id "
+        "AND d.body_hash = decode((b.bodies -> a.body_ordinal) ->> 'body_hash', 'hex')"
+    )
+
+
+def network_plan_reference_source(resource_ref: str) -> str:
+    """Read plan network references, decoding each distinct compact token list once."""
+    fallback = (
+        "SELECT resource.resource_id AS insurance_plan_resource_id, "
+        f"resource.payload_json::jsonb -> 'network_refs' AS refs FROM {resource_ref} AS resource "
+        "JOIN target_dataset AS dataset ON dataset.dataset_id = resource.dataset_id "
+        "WHERE resource.resource_type = 'InsurancePlan'"
+    )
+    active = _bound_serving_storage(resource_ref)
+    if active is None or (body_source := _compact_serving_body(*active)) is None:
+        return fallback
+    schema_name, binding = active
+    body, from_body = body_source
+    tables = binding["tables"]
+    if compact_layout.REFERENCE_TOKENS_ROOT not in tables:
+        return fallback
+    tokens = tables[compact_layout.REFERENCE_TOKENS_ROOT]
+    token_relation = storage_relation(tokens.get("schema", schema_name), tokens["name"])
+    token_ids = "d.network_token_ids"
+    set_available = ""
+    if binding["payload_format"] == compact_payload.COMPACT_V2_FORMAT:
+        sets = tables["resource_reference_sets"]
+        set_relation = storage_relation(sets.get("schema", schema_name), sets["name"])
+        from_body += f" LEFT JOIN {set_relation} ns ON (ns.dataset_id, ns.set_id) = (a.dataset_id, a.network_set_id)"
+        token_ids = "ns.token_ids"
+        set_available = " AND (a.network_field_state <> 2 OR ns.set_id IS NOT NULL)"
+    return f"""
+        WITH plans AS MATERIALIZED (
+            SELECT a.resource_id, {body}::jsonb -> 'network_refs' AS raw_refs, {token_ids} AS ids
+              {from_body} WHERE a.resource_type = 'InsurancePlan' AND {body} IS NOT NULL {set_available}
+        ), decoded_lists AS MATERIALIZED (
+            SELECT lists.ids, jsonb_agg(token.reference_text ORDER BY item.ordinal) AS refs
+              FROM (SELECT DISTINCT ids FROM plans WHERE cardinality(ids) > 0) lists
+             CROSS JOIN LATERAL unnest(lists.ids) WITH ORDINALITY AS item(token_id, ordinal)
+              JOIN {token_relation} token ON token.dataset_id = :dataset_id AND token.token_id = item.token_id
+             GROUP BY lists.ids HAVING count(*) = cardinality(lists.ids)
+        )
+        SELECT plan.resource_id AS insurance_plan_resource_id,
+               CASE WHEN plan.ids IS NULL THEN plan.raw_refs
+                    WHEN cardinality(plan.ids) = 0 THEN '[]'::jsonb ELSE decoded.refs END AS refs
+          FROM plans plan LEFT JOIN decoded_lists decoded ON decoded.ids = plan.ids
+         WHERE coalesce(cardinality(plan.ids), 0) = 0 OR decoded.refs IS NOT NULL
+    """
+
+
+def compact_affiliation_org_source_ctes(dataset_ref: str, resource_ref: str, root_filter: str) -> str | None:
+    """Build affiliation source CTEs directly from compact alias/shared-body heaps."""
+    active = _bound_serving_storage(resource_ref)
+    if active is None or (body_source := _compact_serving_body(*active)) is None:
+        return None
+    output_aliases = compact_identity_relation(*active)
+    body, from_body = body_source
+    affiliations_sql = (
+        f"SELECT a.resource_id AS affiliation_resource_id, {body}::jsonb -> 'participating_organization_ref' "
+        f"AS reference_json {from_body} WHERE a.resource_type = 'OrganizationAffiliation' AND {body} IS NOT NULL"
+    )
+    return f"""
+        WITH target_dataset AS MATERIALIZED (
+            SELECT dataset_id, COALESCE(acquisition_root_run_id, import_run_id) AS acquisition_root_run_id
+              FROM {dataset_ref} WHERE dataset_id = :dataset_id {root_filter}
+        ), affiliations AS MATERIALIZED (
+            {affiliations_sql}
+        ), organization_ids AS MATERIALIZED (
+            SELECT a.resource_id FROM {output_aliases} AS a
+              JOIN target_dataset AS dataset ON dataset.dataset_id = a.dataset_id
+             WHERE a.resource_type = 'Organization'
+        ), normalized_affiliations AS MATERIALIZED (
+            SELECT affiliation_resource_id,
+                   CASE WHEN jsonb_typeof(reference_json) = 'string'
+                        THEN NULLIF(BTRIM(reference_json #>> '{{}}'), '') ELSE NULL END AS reference_text,
+                   CASE WHEN reference_json IS NULL OR reference_json = 'null'::jsonb
+                          OR (jsonb_typeof(reference_json) = 'string'
+                              AND NULLIF(BTRIM(reference_json #>> '{{}}'), '') IS NULL)
+                        THEN true ELSE false END AS empty_reference,
+                   CASE WHEN reference_json IS NOT NULL AND reference_json <> 'null'::jsonb
+                         AND jsonb_typeof(reference_json) <> 'string'
+                        THEN true ELSE false END AS malformed_reference
+              FROM affiliations
+        )
+    """
 
 
 _REQUIRED_TABLE_ROOTS = (
@@ -475,12 +647,27 @@ async def run_frozen_direct_content_proof(
     contract: str | None,
 ) -> tuple[Any, tuple[str, str]]:
     """Run direct frozen-candidate content proof with compact token expansion when eligible."""
-    from process.provider_directory_content_proof import compact_content_proof_scope
+    from process.provider_directory_content_proof import (
+        compact_content_proof_scope,
+        parallel_content_proof_scope,
+    )
+    from process.provider_directory_stage2_parallel import has_frozen_reader_pool
 
     dataset_id = document["identity"]["dataset_id"]
     coordinates = (policy.schema, document["tables"][generic_storage.RESOURCE]["name"])
     compact_reader = await load_compact_resource_reader(reader.connection, policy.schema, document, dataset_id)
-    with compact_content_proof_scope(compact_reader):
+    index_table = document["tables"].get("resource_output_aliases") or document["tables"][generic_storage.RESOURCE]
+    proof_scope = (
+        parallel_content_proof_scope(
+            None,
+            (index_table.get("schema", policy.schema), index_table["name"]),
+            coordinates,
+            compact_reader=compact_reader,
+        )
+        if has_frozen_reader_pool()
+        else compact_content_proof_scope(compact_reader)
+    )
+    with proof_scope:
         direct = await directory._endpoint_dataset_content_proof(
             reader,
             dataset_id,

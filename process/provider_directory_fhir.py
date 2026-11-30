@@ -60875,52 +60875,29 @@ def _network_plan_source_ctes(
     resource_ref: str,
     root_filter: str,
 ) -> str:
+    from process.provider_directory_compact_reader import (
+        compact_serving_identity_relation,
+        network_plan_reference_source,
+    )
+
+    org_ref = compact_serving_identity_relation(resource_ref)
     return f"""
         WITH target_dataset AS MATERIALIZED (
-            SELECT dataset_id,
-                   COALESCE(acquisition_root_run_id, import_run_id)
-                       AS acquisition_root_run_id
-              FROM {dataset_ref}
-             WHERE dataset_id = :dataset_id
-               {root_filter}
+            SELECT dataset_id, COALESCE(acquisition_root_run_id, import_run_id) AS acquisition_root_run_id
+              FROM {dataset_ref} WHERE dataset_id = :dataset_id {root_filter}
         ), insurance_plans AS MATERIALIZED (
-            SELECT resource.resource_id AS insurance_plan_resource_id,
-                   resource.payload_json::jsonb AS payload_json,
-                   CASE
-                       WHEN jsonb_typeof(
-                            resource.payload_json::jsonb -> 'network_refs'
-                       ) = 'array'
-                       THEN resource.payload_json::jsonb -> 'network_refs'
-                       ELSE '[]'::jsonb
-                   END AS network_refs,
-                   CASE
-                       WHEN resource.payload_json::jsonb ? 'network_refs'
-                        AND resource.payload_json::jsonb -> 'network_refs'
-                            <> 'null'::jsonb
-                        AND jsonb_typeof(
-                            resource.payload_json::jsonb -> 'network_refs'
-                        ) <> 'array'
-                       THEN true
-                       ELSE false
-                   END AS malformed_network_refs
-              FROM {resource_ref} AS resource
-              JOIN target_dataset AS dataset
-                ON dataset.dataset_id = resource.dataset_id
-             WHERE resource.resource_type = 'InsurancePlan'
+            SELECT insurance_plan_resource_id,
+                   CASE WHEN jsonb_typeof(refs) = 'array' THEN refs ELSE '[]'::jsonb END AS network_refs,
+                   COALESCE(jsonb_typeof(refs) NOT IN ('array', 'null'), false) AS malformed_network_refs
+              FROM ({network_plan_reference_source(resource_ref)}) plan_fields
         ), organization_ids AS MATERIALIZED (
-            SELECT resource.resource_id
-              FROM {resource_ref} AS resource
-              JOIN target_dataset AS dataset
-                ON dataset.dataset_id = resource.dataset_id
+            SELECT resource.resource_id FROM {org_ref} AS resource
+              JOIN target_dataset AS dataset ON dataset.dataset_id = resource.dataset_id
              WHERE resource.resource_type = 'Organization'
         ), network_references AS MATERIALIZED (
-            SELECT plan.insurance_plan_resource_id,
-                   reference.ordinality,
-                   CASE
-                       WHEN jsonb_typeof(reference.value) = 'string'
-                       THEN reference.value #>> '{{}}'
-                       ELSE NULL
-                   END AS reference_text
+            SELECT plan.insurance_plan_resource_id, reference.ordinality,
+                   CASE WHEN jsonb_typeof(reference.value) = 'string'
+                        THEN reference.value #>> '{{}}' ELSE NULL END AS reference_text
               FROM insurance_plans AS plan
              CROSS JOIN LATERAL jsonb_array_elements(plan.network_refs)
                   WITH ORDINALITY AS reference(value, ordinality)
@@ -61535,55 +61512,36 @@ def _affiliation_org_source_ctes(
     resource_ref: str,
     root_filter: str,
 ) -> str:
+    from process.provider_directory_compact_reader import compact_affiliation_org_source_ctes
+
+    compact_ctes = compact_affiliation_org_source_ctes(dataset_ref, resource_ref, root_filter)
+    if compact_ctes is not None:
+        return compact_ctes
     return f"""
         WITH target_dataset AS MATERIALIZED (
-            SELECT dataset_id,
-                   COALESCE(acquisition_root_run_id, import_run_id)
-                       AS acquisition_root_run_id
-              FROM {dataset_ref}
-             WHERE dataset_id = :dataset_id
-               {root_filter}
+            SELECT dataset_id, COALESCE(acquisition_root_run_id, import_run_id) AS acquisition_root_run_id
+              FROM {dataset_ref} WHERE dataset_id = :dataset_id {root_filter}
         ), affiliations AS MATERIALIZED (
             SELECT resource.resource_id AS affiliation_resource_id,
-                   resource.payload_json::jsonb
-                       -> 'participating_organization_ref' AS reference_json
+                   resource.payload_json::jsonb -> 'participating_organization_ref' AS reference_json
               FROM {resource_ref} AS resource
-              JOIN target_dataset AS dataset
-                ON dataset.dataset_id = resource.dataset_id
+              JOIN target_dataset AS dataset ON dataset.dataset_id = resource.dataset_id
              WHERE resource.resource_type = 'OrganizationAffiliation'
         ), organization_ids AS MATERIALIZED (
-            SELECT resource.resource_id
-              FROM {resource_ref} AS resource
-              JOIN target_dataset AS dataset
-                ON dataset.dataset_id = resource.dataset_id
+            SELECT resource.resource_id FROM {resource_ref} AS resource
+              JOIN target_dataset AS dataset ON dataset.dataset_id = resource.dataset_id
              WHERE resource.resource_type = 'Organization'
         ), normalized_affiliations AS MATERIALIZED (
             SELECT affiliation_resource_id,
-                   CASE
-                       WHEN jsonb_typeof(reference_json) = 'string'
-                       THEN NULLIF(BTRIM(reference_json #>> '{{}}'), '')
-                       ELSE NULL
-                   END AS reference_text,
-                   CASE
-                       WHEN reference_json IS NULL
-                         OR reference_json = 'null'::jsonb
-                         OR (
-                            jsonb_typeof(reference_json) = 'string'
-                            AND NULLIF(
-                                BTRIM(reference_json #>> '{{}}'),
-                                ''
-                            ) IS NULL
-                         )
-                       THEN true
-                       ELSE false
-                   END AS empty_reference,
-                   CASE
-                       WHEN reference_json IS NOT NULL
-                        AND reference_json <> 'null'::jsonb
-                        AND jsonb_typeof(reference_json) <> 'string'
-                       THEN true
-                       ELSE false
-                   END AS malformed_reference
+                   CASE WHEN jsonb_typeof(reference_json) = 'string'
+                        THEN NULLIF(BTRIM(reference_json #>> '{{}}'), '') ELSE NULL END AS reference_text,
+                   CASE WHEN reference_json IS NULL OR reference_json = 'null'::jsonb
+                          OR (jsonb_typeof(reference_json) = 'string'
+                              AND NULLIF(BTRIM(reference_json #>> '{{}}'), '') IS NULL)
+                        THEN true ELSE false END AS empty_reference,
+                   CASE WHEN reference_json IS NOT NULL AND reference_json <> 'null'::jsonb
+                         AND jsonb_typeof(reference_json) <> 'string'
+                        THEN true ELSE false END AS malformed_reference
               FROM affiliations
         )
     """

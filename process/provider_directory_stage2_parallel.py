@@ -7,7 +7,7 @@ import asyncio
 import contextvars
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -18,9 +18,32 @@ from process import provider_directory_generic_source_policy as policy_scope
 _DEFAULT_STAGE2_WORKERS = 4
 _MAX_STAGE2_WORKERS = 16
 _STAGE2_WORKERS_ENV = "HLTHPRT_STAGE2_PARALLEL_WORKERS"
+_FROZEN_READER_POOL: contextvars.ContextVar[tuple[Callable[[], Any], int | None] | None] = contextvars.ContextVar(
+    "provider_directory_frozen_reader_pool",
+    default=None,
+)
 
 _WorkT = TypeVar("_WorkT")
 _OutputT = TypeVar("_OutputT")
+
+
+@contextmanager
+def frozen_reader_pool_scope(
+    connect_readonly: Callable[[], Any],
+    *,
+    max_workers: int | None = None,
+) -> Any:
+    """Bind an asyncpg read-only connection context factory for Stage 3 parallel reads."""
+    token = _FROZEN_READER_POOL.set((connect_readonly, max_workers))
+    try:
+        yield
+    finally:
+        _FROZEN_READER_POOL.reset(token)
+
+
+def has_frozen_reader_pool() -> bool:
+    """Return True when a Stage 3 parallel read-only connection factory is active."""
+    return _FROZEN_READER_POOL.get() is not None
 
 
 def _configured_worker_limit(max_workers: int | None = None) -> int:
@@ -71,6 +94,11 @@ def available_sibling_readers(
     reserve: int = 1,
 ) -> int:
     """Return how many extra read-only source connections can safely run alongside C1."""
+    frozen_pool = _FROZEN_READER_POOL.get()
+    if frozen_pool is not None and not isinstance(database, Database):
+        _, pool_max_workers = frozen_pool
+        target_workers = _configured_worker_limit(max_workers if max_workers is not None else pool_max_workers)
+        return max(0, target_workers - (1 if include_primary else 0))
     if not isinstance(database, Database):
         return 0
     factory = policy_scope._FACTORY.get()
@@ -174,6 +202,12 @@ class _ReaderPoolRunner(Generic[_WorkT, _OutputT]):
 
     async def run_sibling(self) -> None:
         """Open one isolated repeatable-read source transaction and drain slices."""
+        frozen_pool = _FROZEN_READER_POOL.get()
+        if frozen_pool is not None and not isinstance(self.database, Database):
+            connect_readonly, _ = frozen_pool
+            async with connect_readonly() as connection:
+                await self.run_on_connection(connection)
+            return
         async with _sibling_reader_transaction(self.database):
             connection = policy_scope.bound_publisher().connection
             await self.run_on_connection(connection)
@@ -261,6 +295,12 @@ class _OrderedMapRunner(Generic[_WorkT, _OutputT]):
     async def run_sibling(self) -> None:
         """Open one isolated repeatable-read connection for range execution."""
         try:
+            frozen_pool = _FROZEN_READER_POOL.get()
+            if frozen_pool is not None and not isinstance(self.database, Database):
+                connect_readonly, _ = frozen_pool
+                async with connect_readonly() as driver:
+                    await self.run_loop(driver, None)
+                return
             async with _sibling_reader_transaction(self.database) as session:
                 driver = policy_scope.bound_publisher().connection
                 proxy = ConnectionProxy(self.database, session, None)
