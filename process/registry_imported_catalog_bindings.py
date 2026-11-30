@@ -178,7 +178,8 @@ def _binding_sql(control, catalog, metadata_generation, *, source_system=None, t
     manual_network = "n.record_json->>'archived' AS network_archived" if typed else "n.record_json AS manual_network"
     network_archived = "network_archived" if typed else "(manual_network->>'archived')"
     effective_fields = (
-        "c.document_json->>'source_key' AS source_key,c.document_json->'source_scope' AS source_scope"
+        "c.document_json->>'source_key' AS source_key,c.document_json->'source_scope' AS source_scope,"
+        "c.catalog_network_archived"
         if typed
         else "c.*"
     )
@@ -186,13 +187,13 @@ def _binding_sql(control, catalog, metadata_generation, *, source_system=None, t
     override_identity = _override_match(source_system)
     approved_fields = _approved_fields(typed)
     bindings = f"""catalog_bindings AS MATERIALIZED (
-      SELECT {catalog_fields},coalesce(s.descriptor_json->'source_aliases',jsonb_build_array(s.descriptor_json->'coordinates'->'source_id')) AS source_aliases
+      SELECT {catalog_fields},n.archived AS catalog_network_archived,coalesce(s.descriptor_json->'source_aliases',jsonb_build_array(s.descriptor_json->'coordinates'->'source_id')) AS source_aliases
       FROM {catalog}.registry_fhir_catalog_binding b
       CROSS JOIN LATERAL (SELECT n.archived FROM {catalog}.registry_fhir_catalog_network n
         WHERE n.metadata_generation=b.metadata_generation AND n.network_id=b.network_id OFFSET 0) n
       CROSS JOIN LATERAL (SELECT s.descriptor_json FROM {catalog}.registry_fhir_catalog_source s
         WHERE s.source_generation=b.document_json->'source_scope'->>'source_generation' OFFSET 0) s
-      WHERE b.metadata_generation='{metadata_generation}' AND NOT n.archived
+      WHERE b.metadata_generation='{metadata_generation}'
         AND b.document_json->>'source_system'=$2 AND b.source_id=$3
         AND b.document_json->>'dataset_schema'=$4 AND b.document_json->>'dataset_id'=$5
         AND b.document_json->>'producer_id'=$6 AND b.document_json->>'edition_id'=$7
@@ -219,7 +220,7 @@ def _binding_sql(control, catalog, metadata_generation, *, source_system=None, t
     ), approved_network_bindings AS MATERIALIZED (
       SELECT {approved_fields}
       FROM effective_bindings WHERE NOT excluded
-        AND NOT coalesce({network_archived}::boolean,false)
+        AND NOT coalesce({network_archived}::boolean,catalog_network_archived)
         AND NOT conflicting
     )"""
     return bindings + _BINDING_CHECK if typed else bindings
