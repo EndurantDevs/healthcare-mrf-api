@@ -155,6 +155,108 @@ async def test_ambiguous_approved_mapping_never_reassigns_or_allocates(identity_
     )
 
 
+async def _approve_network(fixture, network_id, *, archived, approved_revision=3):
+    await fixture.connection.execute(
+        f'INSERT INTO "{fixture.schema}".registry_approved_record '
+        "VALUES($4,'network',$1::text,1,2,jsonb_build_object('network_id',$2::integer,'archived',$3::boolean)) "
+        "ON CONFLICT (approved_revision,record_kind,record_key) "
+        "DO UPDATE SET record_json=EXCLUDED.record_json",
+        str(network_id),
+        network_id,
+        archived,
+        approved_revision,
+    )
+
+
+async def _approve_binding(fixture, source_key, network_id, *, custom_revision=2, archived=False, approved_revision=3):
+    await fixture.connection.execute(
+        f'INSERT INTO "{fixture.schema}".registry_approved_record '
+        "VALUES($6,'network_binding',$1,1,$2,jsonb_build_object('source_system','fhir','source_id','source-one',"
+        "'source_key',$3::text,'network_id',$4::integer,'archived',$5::boolean))",
+        str(uuid4()),
+        custom_revision,
+        source_key,
+        network_id,
+        archived,
+        approved_revision,
+    )
+
+
+@pytest.mark.asyncio
+async def test_reviewed_manual_remap_of_archived_incumbent_preserves_enduring_alias(identity_database):
+    fixture = identity_database
+    identity_input = FHIRNetworkIdentityInput("network-one", "endpoint-one", ("source-one",), "edition-one")
+    first = await _allocate(fixture, (identity_input,))
+    incumbent = first["rows"][0]["network_id"]
+    remapped_network_id = await fixture.connection.fetchval(
+        f'INSERT INTO "{fixture.schema}".network_registry_identity(allocation_key) VALUES($1) RETURNING network_id',
+        uuid4(),
+    )
+    earlier = await fixture.connection.fetchval(
+        f'INSERT INTO "{fixture.schema}".network_registry_identity(allocation_key) VALUES($1) RETURNING network_id',
+        uuid4(),
+    )
+    await _approve_network(fixture, incumbent, archived=True)
+    await _approve_network(fixture, remapped_network_id, archived=False)
+    await _approve_binding(fixture, "network-one", earlier, custom_revision=1)
+    await _approve_binding(fixture, "network-one", remapped_network_id, custom_revision=2)
+
+    reimported = FHIRNetworkIdentityInput("network-one", "endpoint-one", ("source-one", "source-two"), "edition-two")
+    before = await _identity_control_state(fixture)
+    async with fixture.connection.transaction():
+        resolved = await resolve_fhir_catalog_network_ids(
+            fixture.connection, (reimported,), approved_revision=3, control_schema=fixture.schema
+        )
+    assert resolved == ({"organization_id": "network-one", "network_id": incumbent, "conflict": False},)
+    assert await _identity_control_state(fixture) == before
+
+    async with fixture.connection.transaction():
+        reallocated = await allocate_fhir_catalog_network_ids(
+            fixture.connection, (reimported,), approved_revision=3, control_schema=fixture.schema
+        )
+    assert reallocated["created_networks"] == 0
+    assert reallocated["rows"] == ({"organization_id": "network-one", "network_id": incumbent, "conflict": False},)
+    alias_rows = await fixture.connection.fetch(
+        f'SELECT source_id,network_id FROM "{fixture.schema}".network_registry_alias '
+        "WHERE alias_type='fhir_organization' AND alias_value='network-one' ORDER BY source_id"
+    )
+    assert [(entry["source_id"], entry["network_id"]) for entry in alias_rows] == [
+        ("source-one", incumbent),
+        ("source-two", incumbent),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["incumbent_active", "target_archived", "target_missing", "ambiguous_latest"])
+async def test_manual_remap_still_conflicts_when_override_state_is_incomplete_or_ambiguous(identity_database, case):
+    fixture = identity_database
+    identity_input = FHIRNetworkIdentityInput("network-one", "endpoint-one", ("source-one",), "edition-one")
+    first = await _allocate(fixture, (identity_input,))
+    incumbent = first["rows"][0]["network_id"]
+    remapped_network_id = await fixture.connection.fetchval(
+        f'INSERT INTO "{fixture.schema}".network_registry_identity(allocation_key) VALUES($1) RETURNING network_id',
+        uuid4(),
+    )
+    other = await fixture.connection.fetchval(
+        f'INSERT INTO "{fixture.schema}".network_registry_identity(allocation_key) VALUES($1) RETURNING network_id',
+        uuid4(),
+    )
+    await _approve_network(fixture, incumbent, archived=case != "incumbent_active")
+    if case != "target_missing":
+        await _approve_network(fixture, remapped_network_id, archived=case == "target_archived")
+    await _approve_binding(fixture, "network-one", remapped_network_id, custom_revision=2)
+    if case == "ambiguous_latest":
+        await _approve_network(fixture, other, archived=False)
+        await _approve_binding(fixture, "network-one", other, custom_revision=2)
+
+    async with fixture.connection.transaction():
+        allocation = await allocate_fhir_catalog_network_ids(
+            fixture.connection, (identity_input,), approved_revision=3, control_schema=fixture.schema
+        )
+    assert allocation["created_networks"] == 0
+    assert allocation["rows"][0]["conflict"] is True
+
+
 @pytest.mark.asyncio
 async def test_resolve_needs_only_control_select_and_preserves_identities_and_aliases(identity_database):
     fixture = identity_database

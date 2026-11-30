@@ -290,3 +290,51 @@ async def test_published_fhir_override_can_hash_on_source_key(imported_catalog):
             *case.coordinates.sql_parameters,
         )
     assert any("Hash Cond:" in line[0] and "'source_key'" in line[0] for line in plan_lines)
+
+
+@pytest.mark.asyncio
+async def test_remapped_binding_survives_archived_incumbent_catalog_network(imported_catalog):
+    case = imported_catalog
+    await case.connection.execute(
+        f'UPDATE "{case.catalog}".registry_fhir_catalog_network SET archived=true '
+        "WHERE metadata_generation=$1 AND network_id IN (20,30)",
+        case.scope.metadata_generation,
+    )
+    await _manual(case, "network", "20", {"network_id": 20, "archived": True})
+    arguments = (case.approved.approved_revision, *case.coordinates.sql_parameters)
+    async with case.connection.transaction():
+        sql = await _bindings(case)
+        document_rows = await case.connection.fetch(
+            "WITH " + sql + " SELECT network_id,record_json->>'source_key' AS source_key "
+            "FROM approved_network_bindings ORDER BY network_id",
+            *arguments,
+        )
+        assert [tuple(binding_row) for binding_row in document_rows] == [(10, "network-10"), (50, "network-20")]
+
+        typed_sql = await imported.published_catalog_binding_query(
+            case.connection, case.scope, case.approved, case.coordinates, case.descriptor, control_schema=case.control
+        )
+        prepared, _ = await _prepare_mapping_bindings(
+            case.connection, typed_sql, (*arguments, case.generation), typed=True
+        )
+        typed_rows = await case.connection.fetch(
+            "SELECT source_key,network_id FROM " + prepared.relation + " ORDER BY source_key"
+        )
+        assert [tuple(binding_row) for binding_row in typed_rows] == [("network-10", 10), ("network-20", 50)]
+
+        await case.connection.execute(
+            f"UPDATE \"{case.control}\".registry_approved_record SET record_json=jsonb_build_object('network_id',50,'archived',true) "
+            "WHERE approved_revision=7 AND record_kind='network' AND record_key='50'"
+        )
+        archived_target_rows = await case.connection.fetch(
+            "WITH " + await _bindings(case) + " SELECT network_id FROM approved_network_bindings ORDER BY network_id",
+            *arguments,
+        )
+        assert [binding_row["network_id"] for binding_row in archived_target_rows] == [10]
+
+        await case.connection.execute(
+            f'DELETE FROM "{case.control}".registry_approved_record '
+            "WHERE approved_revision=7 AND record_kind='network' AND record_key='50'"
+        )
+        with pytest.raises(ValueError, match="binding_conflict"):
+            await _bindings(case)

@@ -117,7 +117,7 @@ def _prepared(identity_inputs, *, identity_kind="organization"):
 
 
 # OFFSET 0 keeps each lookup on the full alias key even with stale registry statistics.
-_RESOLVE_SQL = """WITH candidates AS (
+_RESOLVE_SQL = """WITH enduring AS (
   SELECT s.ordinal,a.network_id FROM {stage} s
   CROSS JOIN LATERAL (VALUES ($3,s.organization_id,$2),
     ('legacy_fhir_uuid',s.legacy_uuid::text,s.legacy_scope)) k(alias_type,alias_value,scope_key)
@@ -126,16 +126,49 @@ _RESOLVE_SQL = """WITH candidates AS (
       AND alias_type=k.alias_type AND alias_value=k.alias_value AND scope_key=k.scope_key OFFSET 0) a
   WHERE k.alias_value IS NOT NULL
   UNION
-  SELECT s.ordinal,(b.record_json->>'network_id')::integer FROM {stage} s
-    JOIN {control}.registry_approved_record b ON b.approved_revision=$1 AND b.record_kind='network_binding'
+  SELECT s.ordinal,i.network_id FROM {stage} s JOIN {control}.network_registry_identity i USING(allocation_key)
+), enduring_summary AS (
+  SELECT ordinal,min(network_id) AS network_id,count(DISTINCT network_id)>1 AS conflict
+  FROM enduring GROUP BY ordinal
+), manual_matches AS (
+  SELECT s.ordinal,(b.record_json->>'network_id')::integer AS network_id,
+    (b.record_json->>'archived')::boolean AS archived,b.custom_revision,
+    max(b.custom_revision) OVER(PARTITION BY s.ordinal) AS latest
+  FROM {stage} s
+  JOIN {control}.registry_approved_record b ON b.approved_revision=$1 AND b.record_kind='network_binding'
     AND b.record_json->>'source_system'='fhir' AND b.record_json->>'source_id'=ANY(s.source_aliases)
     AND b.record_json->>'source_key'=CASE WHEN $3='fhir_plan_tier' THEN 'UHCPlanTier/' ELSE '' END||s.organization_id
-    AND b.record_json->'archived'='false'::jsonb
-  UNION
-  SELECT s.ordinal,i.network_id FROM {stage} s JOIN {control}.network_registry_identity i USING(allocation_key)
+    AND jsonb_typeof(b.record_json->'archived')='boolean'
+), manual_latest AS (
+  SELECT ordinal,min(network_id) AS network_id,bool_or(archived) AS archived,
+    count(DISTINCT (network_id,archived))>1 AS conflict
+  FROM manual_matches WHERE custom_revision=latest GROUP BY ordinal
+), manual_active AS (
+  SELECT ordinal,network_id,conflict FROM manual_latest WHERE conflict OR NOT archived
+), reviewed_remap AS (
+  SELECT e.ordinal FROM enduring_summary e
+  JOIN manual_active m ON m.ordinal=e.ordinal
+  WHERE NOT e.conflict AND NOT m.conflict AND e.network_id<>m.network_id
+    AND EXISTS(SELECT FROM {control}.registry_approved_record incumbent
+      WHERE incumbent.approved_revision=$1 AND incumbent.record_kind='network'
+        AND incumbent.record_key=e.network_id::text
+        AND incumbent.record_json->>'network_id'=incumbent.record_key
+        AND incumbent.record_json->'archived'='true'::jsonb)
+    AND EXISTS(SELECT FROM {control}.registry_approved_record target
+      WHERE target.approved_revision=$1 AND target.record_kind='network'
+        AND target.record_key=m.network_id::text
+        AND target.record_json->>'network_id'=target.record_key
+        AND target.record_json->'archived'='false'::jsonb)
 ), resolved AS (
-  SELECT ordinal,min(network_id) AS network_id,count(DISTINCT network_id)>1 AS conflict
-  FROM candidates GROUP BY ordinal
+  SELECT COALESCE(e.ordinal,m.ordinal) AS ordinal,
+    CASE WHEN r.ordinal IS NOT NULL THEN e.network_id
+      ELSE LEAST(e.network_id,m.network_id) END AS network_id,
+    CASE WHEN r.ordinal IS NOT NULL THEN false
+      ELSE coalesce(e.conflict,false) OR coalesce(m.conflict,false)
+        OR (e.network_id IS NOT NULL AND m.network_id IS NOT NULL AND e.network_id<>m.network_id) END AS conflict
+  FROM enduring_summary e
+  FULL JOIN manual_active m ON m.ordinal=e.ordinal
+  LEFT JOIN reviewed_remap r ON r.ordinal=COALESCE(e.ordinal,m.ordinal)
 ) UPDATE {stage} s SET network_id=r.network_id,conflict=r.conflict FROM resolved r WHERE r.ordinal=s.ordinal"""
 
 
