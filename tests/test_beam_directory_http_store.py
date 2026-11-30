@@ -100,6 +100,18 @@ async def test_beam_http_halts_immediately_on_publisher_hold(status, error_code)
     assert len(pauses) == 1
 
 
+def test_beam_http_default_interval_stays_below_sixty_requests_per_minute():
+    """Keep default Beam pacing strictly under 60 requests per minute with margin."""
+    from process.beam_directory_contract import MIN_REQUEST_INTERVAL
+
+    async def pause(_boundary, _cooldowns):
+        return None
+
+    client = BeamHTTP(_FakeSession([]), pause=pause)
+    assert client.min_interval == MIN_REQUEST_INTERVAL == 1.25
+    assert 60.0 / client.min_interval <= 48.0
+
+
 @pytest.mark.asyncio
 async def test_beam_http_retries_503_and_timeout_and_accepts_422_ungeocodable():
     url = search_url("02903", 5)
