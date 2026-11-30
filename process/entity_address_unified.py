@@ -3159,50 +3159,10 @@ def _source_selects(
         include_insurance_plans=False,
     )
     if has_provider_directory_healthcare_service:
-        provider_directory_role_location_refs = f"""
-                  JOIN LATERAL (
-                      SELECT direct_location_ref.value
-                        FROM jsonb_array_elements_text(
-                              COALESCE(role.location_refs::jsonb, '[]'::jsonb)
-                        ) AS direct_location_ref(value)
-                      UNION
-                      SELECT service_location_ref.value
-                        FROM jsonb_array_elements_text(
-                              COALESCE(role.healthcare_service_refs::jsonb, '[]'::jsonb)
-                        ) AS service_ref(value)
-                        JOIN LATERAL (
-                            SELECT NULLIF(regexp_replace(service_ref.value, '^.*/', ''), '') AS resource_id
-                        ) AS service_ref_id ON service_ref_id.resource_id IS NOT NULL
-                        JOIN {db_schema}.provider_directory_healthcare_service AS healthcare_service
-                          ON healthcare_service.source_id = role.source_id
-                         AND healthcare_service.resource_id = service_ref_id.resource_id
-                       CROSS JOIN LATERAL jsonb_array_elements_text(
-                              COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)
-                       ) AS service_location_ref(value)
-                       WHERE healthcare_service.active IS DISTINCT FROM false
-                  ) AS location_ref(value) ON TRUE"""
-        provider_directory_affiliation_location_refs = f"""
-                  JOIN LATERAL (
-                      SELECT direct_location_ref.value
-                        FROM jsonb_array_elements_text(
-                              COALESCE(affiliation.location_refs::jsonb, '[]'::jsonb)
-                        ) AS direct_location_ref(value)
-                      UNION
-                      SELECT service_location_ref.value
-                        FROM jsonb_array_elements_text(
-                              COALESCE(affiliation.healthcare_service_refs::jsonb, '[]'::jsonb)
-                        ) AS service_ref(value)
-                        JOIN LATERAL (
-                            SELECT NULLIF(regexp_replace(service_ref.value, '^.*/', ''), '') AS resource_id
-                        ) AS service_ref_id ON service_ref_id.resource_id IS NOT NULL
-                        JOIN {db_schema}.provider_directory_healthcare_service AS healthcare_service
-                          ON healthcare_service.source_id = affiliation.source_id
-                         AND healthcare_service.resource_id = service_ref_id.resource_id
-                       CROSS JOIN LATERAL jsonb_array_elements_text(
-                              COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)
-                       ) AS service_location_ref(value)
-                       WHERE healthcare_service.active IS DISTINCT FROM false
-                  ) AS location_ref(value) ON TRUE"""
+        from process.provider_directory_location_fallback import unified_location_ref_sql
+
+        provider_directory_role_location_refs = unified_location_ref_sql(db_schema, "role")
+        provider_directory_affiliation_location_refs = unified_location_ref_sql(db_schema, "affiliation")
     else:
         provider_directory_role_location_refs = """
                   JOIN LATERAL jsonb_array_elements_text(

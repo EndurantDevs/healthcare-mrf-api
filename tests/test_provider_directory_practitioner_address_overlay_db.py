@@ -987,3 +987,80 @@ async def test_entity_partial_projection_preserves_control_named_collision(monke
     )
 
     await test_control_named_projection_collision_preserves_existing_table(monkeypatch)
+
+
+async def _seed_direct_and_service_locations(database, schema_name):
+    await _install_canonical_functions(database, schema_name)
+    await _create_fixture_tables(database, schema_name, "fallback_stage")
+    await _seed_cms_role_location_rows(database, schema_name)
+    await database.status(
+        f'CREATE TABLE "{schema_name}"."provider_directory_organization" ('
+        "source_id varchar, resource_id varchar, npi bigint, active boolean, "
+        "address_json jsonb, telecom jsonb, updated_at timestamp)"
+    )
+    await database.status(
+        f'CREATE TABLE "{schema_name}"."provider_directory_organization_affiliation" ('
+        "source_id varchar, resource_id varchar, active boolean, organization_ref varchar, "
+        "participating_organization_ref varchar, location_refs jsonb, healthcare_service_refs jsonb, "
+        "telecom jsonb, last_seen_run_id varchar, updated_at timestamp)"
+    )
+    await database.status(
+        f'INSERT INTO "{schema_name}"."provider_directory_practitioner" '
+        "(source_id, resource_id, npi, active, telecom) "
+        "VALUES ('source-a', 'prac-1', 1234567890, true, '[]'::jsonb)"
+    )
+    await database.status(
+        f'INSERT INTO "{schema_name}"."provider_directory_organization" '
+        "VALUES ('source-a', 'org-1', 1234567890, true, '[]'::jsonb, '[]'::jsonb, now())"
+    )
+    await database.status(
+        f'INSERT INTO "{schema_name}"."provider_directory_healthcare_service" '
+        "VALUES ('source-a', 'svc-1', '[\"Location/loc-service\"]'::jsonb)"
+    )
+    for location_id, street_line in (("loc-direct", "100 Direct Way"), ("loc-service", "200 Service Blvd")):
+        await database.status(
+            f'INSERT INTO "{schema_name}"."provider_directory_location" '
+            "(source_id, resource_id, mode, addresses, first_line, city_name, state_name, postal_code) "
+            "VALUES ('source-a', :location_id, 'instance', '[]'::jsonb, :street_line, 'Austin', 'TX', '78701')",
+            location_id=location_id,
+            street_line=street_line,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("component", "table_name", "insert_values"),
+    [
+        (
+            "practitioner_role",
+            "provider_directory_practitioner_role",
+            "(source_id, resource_id, practitioner_ref, location_refs, healthcare_service_refs, telecom, last_seen_run_id) "
+            "VALUES ('source-a', 'entry-direct', 'Practitioner/prac-1', '[\"Location/loc-direct\"]'::jsonb, '[\"HealthcareService/svc-1\"]'::jsonb, '[]'::jsonb, 'run-1'), "
+            "('source-a', 'entry-fallback', 'Practitioner/prac-1', '[]'::jsonb, '[\"HealthcareService/svc-1\"]'::jsonb, '[]'::jsonb, 'run-1')",
+        ),
+        (
+            "organization_affiliation",
+            "provider_directory_organization_affiliation",
+            "(source_id, resource_id, active, organization_ref, participating_organization_ref, location_refs, healthcare_service_refs, telecom, last_seen_run_id) "
+            "VALUES ('source-a', 'entry-direct', true, 'Organization/org-1', NULL, '[\"Location/loc-direct\"]'::jsonb, '[\"HealthcareService/svc-1\"]'::jsonb, '[]'::jsonb, 'run-1'), "
+            "('source-a', 'entry-fallback', true, 'Organization/org-1', NULL, '[]'::jsonb, '[\"HealthcareService/svc-1\"]'::jsonb, '[]'::jsonb, 'run-1')",
+        ),
+    ],
+)
+async def test_overlay_skips_healthcare_service_locations_when_direct_locations_exist(
+    monkeypatch, component, table_name, insert_values
+):
+    async with _temporary_schema(monkeypatch) as (database, schema_name):
+        await _seed_direct_and_service_locations(database, schema_name)
+        await database.status(f'INSERT INTO "{schema_name}"."{table_name}" {insert_values}')
+        insert_sql = importer._address_overlay_component_insert_sql(
+            schema_name, "fallback_stage", component=component, source_ids=["source-a"]
+        )
+        assert await database.status(insert_sql, source_ids=["source-a"]) == 2
+        staged_entries = await database.all(
+            f'SELECT resource_id, first_line FROM "{schema_name}"."fallback_stage" ORDER BY resource_id, first_line'
+        )
+        assert [(entry[0], entry[1]) for entry in staged_entries] == [
+            ("entry-direct", "100 Direct Way"),
+            ("entry-fallback", "200 Service Blvd"),
+        ]
