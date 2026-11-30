@@ -16,6 +16,7 @@ import pytest
 
 from process import ameritas_directory_capture as ameritas
 from process import beam_directory_capture as beam
+from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
 from process import guardian_directory_capture as guardian
 from process import nomi_directory_capture as nomi
@@ -2053,8 +2054,8 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "capture_contract",
-    [None, nomi, eyemed, guardian, beam, ameritas],
-    ids=["generic", "nomi", "eyemed", "guardian", "beam", "ameritas"],
+    [None, nomi, eyemed, guardian, beam, ameritas, davis_vision],
+    ids=["generic", "nomi", "eyemed", "guardian", "beam", "ameritas", "davis_vision"],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):
     """Check the worker's empty-orphan path against the same retained table group."""
