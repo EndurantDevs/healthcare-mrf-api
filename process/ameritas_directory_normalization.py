@@ -255,40 +255,30 @@ def _specialty_concepts(specialty_codes):
     return concepts
 
 
-def _practitioner_resource(practitioner_id, resolved_npi, grouped_entries):
-    ains = sorted({require_digits_id(entry, "ain") for entry in grouped_entries})
+def _practitioner_resource(practitioner_id, resolved_npi, prac_state):
+    name_text, gender_code, ains, degrees, licenses = prac_state
     identifiers = []
     if resolved_npi:
         identifiers.append({"system": _NPI_SYSTEM, "value": resolved_npi})
-    identifiers.extend({"system": _PROVIDER_ID_SYSTEM, "value": ain} for ain in ains)
-    exemplar = grouped_entries[0]
+    identifiers.extend({"system": _PROVIDER_ID_SYSTEM, "value": ain} for ain in sorted(ains))
     person_by_field = {
         "resourceType": "Practitioner",
         "id": practitioner_id,
         "active": True,
         "identifier": identifiers,
-        "name": [_parsed_person_name(clean_field_text(exemplar, "name"))],
+        "name": [_parsed_person_name(name_text)],
     }
-    gender_code = clean_field_text(exemplar, "gender").upper()
     if gender_code in {"M", "F"}:
         person_by_field["gender"] = "male" if gender_code == "M" else "female"
-    qualifications = _qualifications(grouped_entries)
+    qualifications = _qualifications(degrees, licenses)
     if qualifications:
         person_by_field["qualification"] = qualifications
     return person_by_field
 
 
-def _qualifications(grouped_entries):
-    degrees = sorted({deg for entry in grouped_entries if (deg := clean_field_text(entry, "providerTitle"))})
-    licenses = sorted(
-        {
-            (clean_field_text(entry, "stdState").upper(), lic)
-            for entry in grouped_entries
-            if (lic := clean_field_text(entry, "license")) and lic not in {"0", "0000000000"}
-        }
-    )
-    items = [{"code": {"text": degree}} for degree in degrees]
-    for state, lic in licenses:
+def _qualifications(degrees, licenses):
+    items = [{"code": {"text": degree}} for degree in sorted(degrees)]
+    for state, lic in sorted(licenses):
         items.append(
             {
                 "identifier": [{"system": f"urn:ameritas:state-license:{state}", "value": lic}],
@@ -333,11 +323,8 @@ def _role_resource(practitioner_id, location_id, network_org_ids, specialty_code
     return role_by_field
 
 
-def _practice_resources(location_by_field, entry_by_field, network_org_ids):
-    business_name = clean_field_text(entry_by_field, "businessName")
-    if not business_name or not network_org_ids:
-        return None, None
-    xref = require_digits_id(entry_by_field, "xrefNumber")
+def _practice_resources(location_by_field, practice_meta, network_org_ids):
+    business_name, xref = practice_meta
     state = location_by_field["address"]["state"]
     zip5 = location_by_field["address"]["postalCode"][:5]
     practice_id = _id("practice", xref, business_name.upper(), state, zip5)
@@ -361,9 +348,9 @@ def _practice_resources(location_by_field, entry_by_field, network_org_ids):
 
 def _index_captured_rows(provider_entries, npi_by_ain, selected_slugs):
     locations_by_id = {}
-    practice_exemplars_by_loc = {}
+    practice_meta_by_loc = {}
     networks_by_loc = defaultdict(set)
-    entries_by_practitioner = defaultdict(list)
+    prac_state_by_key = {}
     role_state_by_pair = {}
     for entry_by_field in provider_entries:
         ain = require_digits_id(entry_by_field, "ain")
@@ -374,15 +361,33 @@ def _index_captured_rows(provider_entries, npi_by_ain, selected_slugs):
         loc_id = location_by_field["id"]
         if loc_id not in locations_by_id:
             locations_by_id[loc_id] = location_by_field
-        if loc_id not in practice_exemplars_by_loc and clean_field_text(entry_by_field, "businessName"):
-            practice_exemplars_by_loc[loc_id] = entry_by_field
+        if loc_id not in practice_meta_by_loc and (bname := clean_field_text(entry_by_field, "businessName")):
+            practice_meta_by_loc[loc_id] = (bname, location_by_field["identifier"][0]["value"])
         networks_by_loc[loc_id].update(net_org_ids)
         resolved_npi = npi_by_ain.get(ain)
         valid_npi = resolved_npi if is_valid_npi(resolved_npi) else None
         practitioner_id = f"ameritas-npi-{valid_npi}" if valid_npi else f"ameritas-ain-{ain}"
-        entries_by_practitioner[practitioner_id, valid_npi].append(entry_by_field)
+        _record_practitioner_observation(prac_state_by_key, (practitioner_id, valid_npi), ain, entry_by_field)
         _record_role_observation(role_state_by_pair, (practitioner_id, loc_id), entry_by_field, net_org_ids)
-    return locations_by_id, practice_exemplars_by_loc, networks_by_loc, entries_by_practitioner, role_state_by_pair
+    return locations_by_id, practice_meta_by_loc, networks_by_loc, prac_state_by_key, role_state_by_pair
+
+
+def _record_practitioner_observation(prac_state_by_key, prac_key, ain, entry_by_field):
+    if prac_key not in prac_state_by_key:
+        prac_state_by_key[prac_key] = (
+            clean_field_text(entry_by_field, "name"),
+            clean_field_text(entry_by_field, "gender").upper(),
+            set(),
+            set(),
+            set(),
+        )
+    _name, _gender, ains, degrees, licenses = prac_state_by_key[prac_key]
+    ains.add(ain)
+    if degree := clean_field_text(entry_by_field, "providerTitle"):
+        degrees.add(degree)
+    lic = clean_field_text(entry_by_field, "license")
+    if lic and lic not in {"0", "0000000000"}:
+        licenses.add((clean_field_text(entry_by_field, "stdState").upper(), lic))
 
 
 def _record_role_observation(role_state_by_pair, pair_key, entry_by_field, net_org_ids):
@@ -398,23 +403,45 @@ def _record_role_observation(role_state_by_pair, pair_key, entry_by_field, net_o
             accepting_by_net[org_id].append(accepting_val)
 
 
-def normalize_captured_rows(provider_entries, npi_by_ain, selected_slugs):
-    """Project deduplicated Ameritas rows and resolved NPIs into deterministic M5 resources."""
-    resources_by_key = {("Organization", net_org["id"]): net_org for net_org in network_organizations(selected_slugs)}
-    locations_by_id, practice_exemplars_by_loc, networks_by_loc, entries_by_prac, roles_by_pair = _index_captured_rows(
+def _yield_locations_orgs_and_affiliations(selected_slugs, locations_by_id, practice_meta_by_loc, networks_by_loc):
+    """Yield Location, Organization, and OrganizationAffiliation resources in sorted ID order."""
+    organizations_by_id = {net_org["id"]: net_org for net_org in network_organizations(selected_slugs)}
+    affiliations_by_id = {}
+    for loc_id in sorted(locations_by_id):
+        loc_by_field = locations_by_id.pop(loc_id)
+        practice_meta = practice_meta_by_loc.pop(loc_id, None)
+        loc_nets = networks_by_loc.pop(loc_id, ())
+        if practice_meta is not None:
+            practice_org, affiliation = _practice_resources(loc_by_field, practice_meta, loc_nets)
+            organizations_by_id[practice_org["id"]] = practice_org
+            affiliations_by_id[affiliation["id"]] = affiliation
+        yield loc_by_field
+    for org_id in sorted(organizations_by_id):
+        yield organizations_by_id.pop(org_id)
+    for aff_id in sorted(affiliations_by_id):
+        yield affiliations_by_id.pop(aff_id)
+
+
+def iter_normalized_resources(provider_entries, npi_by_ain, selected_slugs):
+    """Stream normalized M5 resources in canonical family and ID order without full-edition dict retention."""
+    locations_by_id, practice_meta_by_loc, networks_by_loc, prac_state_by_key, roles_by_pair = _index_captured_rows(
         provider_entries, npi_by_ain, selected_slugs
     )
-    for loc_id, loc_by_field in locations_by_id.items():
-        resources_by_key["Location", loc_id] = loc_by_field
-        exemplar = practice_exemplars_by_loc.get(loc_id)
-        if exemplar is not None:
-            practice_org, affiliation = _practice_resources(loc_by_field, exemplar, networks_by_loc[loc_id])
-            if practice_org is not None:
-                resources_by_key["Organization", practice_org["id"]] = practice_org
-                resources_by_key["OrganizationAffiliation", affiliation["id"]] = affiliation
-    for (practitioner_id, valid_npi), grouped in entries_by_prac.items():
-        resources_by_key["Practitioner", practitioner_id] = _practitioner_resource(practitioner_id, valid_npi, grouped)
-    for (practitioner_id, loc_id), (role_nets, role_specs, accepting_by_net) in roles_by_pair.items():
-        role_by_field = _role_resource(practitioner_id, loc_id, role_nets, role_specs, accepting_by_net)
-        resources_by_key["PractitionerRole", role_by_field["id"]] = role_by_field
-    return [resources_by_key[key] for key in sorted(resources_by_key)]
+    del npi_by_ain
+    yield from _yield_locations_orgs_and_affiliations(
+        selected_slugs, locations_by_id, practice_meta_by_loc, networks_by_loc
+    )
+    for prac_key in sorted(prac_state_by_key):
+        practitioner_id, valid_npi = prac_key
+        yield _practitioner_resource(practitioner_id, valid_npi, prac_state_by_key.pop(prac_key))
+    ordered_role_keys = sorted(
+        (_id("role", practitioner_id, loc_id), practitioner_id, loc_id) for practitioner_id, loc_id in roles_by_pair
+    )
+    for _role_id, practitioner_id, loc_id in ordered_role_keys:
+        role_nets, role_specs, accepting_by_net = roles_by_pair.pop((practitioner_id, loc_id))
+        yield _role_resource(practitioner_id, loc_id, role_nets, role_specs, accepting_by_net)
+
+
+def normalize_captured_rows(provider_entries, npi_by_ain, selected_slugs):
+    """Project deduplicated Ameritas rows and resolved NPIs into deterministic M5 resources."""
+    return list(iter_normalized_resources(provider_entries, npi_by_ain, selected_slugs))

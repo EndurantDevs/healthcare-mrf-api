@@ -2,6 +2,7 @@
 """Acquire retained Ameritas dental searches via rotating US proxies and project M5 resources."""
 
 import asyncio
+import gc
 import os
 import re
 import sqlite3
@@ -14,7 +15,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from process.ameritas_directory_normalization import normalize_captured_rows
+from process.ameritas_directory_normalization import iter_normalized_resources, normalize_captured_rows
 from process.ameritas_directory_npi_resolution import (
     compute_office_address_keys,
     load_reference_index_from_db,
@@ -362,12 +363,14 @@ async def prepare_capture(directory, capture, proof_by_field, *, progress, cance
     keys_by_office = compute_office_address_keys(provider_entries)
     reference_index = await load_reference_index_from_db(directory, provider_entries, keys_by_office, cancel_check)
     await cancel_check()
-    resolution_rows = resolve_rows_from_reference_index(provider_entries, keys_by_office, reference_index)
-    capture.store_npi_resolutions(resolution_rows)
-    npi_by_ain = capture.npi_lookup_map()
+    capture.store_npi_resolutions(resolve_rows_from_reference_index(provider_entries, keys_by_office, reference_index))
+    del reference_index, keys_by_office, provider_entries
+    gc.collect()
     selected_slugs = tuple(proof_by_field["selected_networks"])
-    resources = normalize_captured_rows(provider_entries, npi_by_ain, selected_slugs)
-    capture.store_resources(resources)
+    capture.store_resources(
+        iter_normalized_resources(capture.iter_provider_rows(), capture.npi_lookup_map(), selected_slugs)
+    )
+    gc.collect()
     summary_by_field = capture.summary(RESOURCE_TYPES)
     proof_by_field.update(summary_by_field)
     await progress(
