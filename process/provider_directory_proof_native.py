@@ -203,6 +203,109 @@ def build_proof_records_native(
     return _interpret_native_proof_result(native_result, dataset_rows, fallback_record_fn, error_type)
 
 
+@dataclass(frozen=True)
+class _TextProofBuildContext:
+    """Shared parameters for invoking the native text proof-shard builder."""
+
+    builder: Callable[..., tuple[Any, ...]]
+    resource_hash_contract: str
+    options: ProofTextBuildOptions
+    fallback_record_fn: Callable[[Mapping[str, Any]], list[Any]]
+    error_type: type[Exception]
+
+
+def _is_strictly_ordered_row(
+    resource_type: str,
+    resource_id: str,
+    first_rt: str | None,
+    prev_rid: str | None,
+) -> bool:
+    if not resource_type or not resource_id:
+        return False
+    if resource_type != resource_type.strip() or resource_id != resource_id.strip():
+        return False
+    if first_rt is not None and resource_type != first_rt:
+        return False
+    return prev_rid is None or prev_rid < resource_id
+
+
+def _partition_text_proof_batches(
+    dataset_rows: list[Mapping[str, Any]],
+) -> tuple[list[tuple[int, int, list[tuple[str, str, str, str]]]], bool] | None:
+    """Partition text proof rows into contiguous sub-batches within MAX_NATIVE_PAGE_BYTES."""
+    if not dataset_rows:
+        return [(0, 0, [])], True
+    batches: list[tuple[int, int, list[tuple[str, str, str, str]]]] = []
+    batch_start = 0
+    batch_tuples: list[tuple[str, str, str, str]] = []
+    current_bytes = 0
+    first_rt: str | None = None
+    prev_rid: str | None = None
+    is_ordered_single_family = True
+    for index, dataset_row in enumerate(dataset_rows):
+        rt = dataset_row.get("resource_type")
+        rid = dataset_row.get("resource_id")
+        ph = dataset_row.get("payload_hash")
+        stored_json = dataset_row.get("payload_json")
+        if not all(isinstance(field, str) for field in (rt, rid, ph, stored_json)):
+            return None
+        row_bytes = 4 * (len(rt) + len(rid) + len(ph) + len(stored_json))
+        if row_bytes > MAX_NATIVE_PAGE_BYTES:
+            return None
+        is_ordered_single_family = is_ordered_single_family and _is_strictly_ordered_row(rt, rid, first_rt, prev_rid)
+        if is_ordered_single_family:
+            first_rt, prev_rid = first_rt or rt, rid
+        if batch_tuples and current_bytes + row_bytes > MAX_NATIVE_PAGE_BYTES:
+            batches.append((batch_start, index, batch_tuples))
+            batch_start = index
+            batch_tuples = []
+            current_bytes = 0
+        batch_tuples.append((rt, rid, ph, stored_json))
+        current_bytes += row_bytes
+    batches.append((batch_start, len(dataset_rows), batch_tuples))
+    return batches, is_ordered_single_family
+
+
+def _run_text_proof_batch(
+    context: _TextProofBuildContext,
+    batch_rows: list[Mapping[str, Any]],
+    batch_tuples: list[tuple[str, str, str, str]],
+) -> NativeProofSummary:
+    native_result = context.builder(
+        batch_tuples,
+        context.resource_hash_contract,
+        context.options.semantic_projection_as_of,
+        context.options.strip_native_roles,
+        context.options.verify_non_semantic_hash,
+    )
+    return _interpret_native_proof_result(native_result, batch_rows, context.fallback_record_fn, context.error_type)
+
+
+def _merge_ordered_text_summaries(
+    context: _TextProofBuildContext,
+    dataset_rows: list[Mapping[str, Any]],
+    batches: list[tuple[int, int, list[tuple[str, str, str, str]]]],
+) -> NativeProofSummary | None:
+    summaries: list[NativeProofSummary] = []
+    for batch_start, batch_end, batch_tuples in batches:
+        summary = _run_text_proof_batch(context, dataset_rows[batch_start:batch_end], batch_tuples)
+        if summaries and (
+            summary.resource_type != summaries[0].resource_type
+            or summary.first_identity[1] <= summaries[-1].last_identity[1]
+        ):
+            return None
+        summaries.append(summary)
+    uncompressed = b"".join(part.uncompressed for part in summaries)
+    return NativeProofSummary(
+        uncompressed=uncompressed,
+        input_sha256=hashlib.sha256(uncompressed).hexdigest(),
+        resource_count=sum(part.resource_count for part in summaries),
+        resource_type=summaries[0].resource_type,
+        first_identity=summaries[0].first_identity,
+        last_identity=summaries[-1].last_identity,
+    )
+
+
 def build_proof_records_from_text_native(
     dataset_rows: list[Mapping[str, Any]],
     resource_hash_contract: str,
@@ -215,25 +318,19 @@ def build_proof_records_from_text_native(
     builder = native_proof_records_from_text_builder()
     if builder is None:
         return None
-    build_options = options or ProofTextBuildOptions()
-    text_tuples: list[tuple[str, str, str, str]] = []
-    byte_bound = 0
-    for dataset_row in dataset_rows:
-        rt = dataset_row.get("resource_type")
-        rid = dataset_row.get("resource_id")
-        ph = dataset_row.get("payload_hash")
-        stored_json = dataset_row.get("payload_json")
-        if not all(isinstance(field, str) for field in (rt, rid, ph, stored_json)):
-            return None
-        byte_bound += 4 * (len(rt) + len(rid) + len(ph) + len(stored_json))
-        if byte_bound > MAX_NATIVE_PAGE_BYTES:
-            return None
-        text_tuples.append((rt, rid, ph, stored_json))
-    native_result = builder(
-        text_tuples,
-        resource_hash_contract,
-        build_options.semantic_projection_as_of,
-        build_options.strip_native_roles,
-        build_options.verify_non_semantic_hash,
+    partitioned = _partition_text_proof_batches(dataset_rows)
+    if partitioned is None:
+        return None
+    batches, is_ordered_single_family = partitioned
+    context = _TextProofBuildContext(
+        builder=builder,
+        resource_hash_contract=resource_hash_contract,
+        options=options or ProofTextBuildOptions(),
+        fallback_record_fn=fallback_record_fn,
+        error_type=error_type,
     )
-    return _interpret_native_proof_result(native_result, dataset_rows, fallback_record_fn, error_type)
+    if len(batches) == 1:
+        return _run_text_proof_batch(context, dataset_rows, batches[0][2])
+    if not is_ordered_single_family:
+        return None
+    return _merge_ordered_text_summaries(context, dataset_rows, batches)

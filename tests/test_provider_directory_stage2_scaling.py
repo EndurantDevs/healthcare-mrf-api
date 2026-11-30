@@ -410,7 +410,7 @@ def _wire_split_tx_mocks(monkeypatch, directory, database, trace_events):
         trace_events.append(("complete", rebuild_proof_shards))
         return binding_by_field
 
-    async def fake_rebuild(_pub, _bind, _cand, _dir, *, database=None, allow_parallel=False):
+    async def fake_rebuild(_pub, _bind, _cand, _dir, *, database=None, allow_parallel=False, compact_reader=None):
         trace_events.append(("rebuild", database is not None, allow_parallel))
 
     async def fake_persist(_conn, _cand, _diag):
@@ -555,3 +555,156 @@ async def test_stage2_parallel_readers_use_dedicated_readonly_pool_when_availabl
         assert all(worker_tag.startswith("ro-") for _, worker_tag in outputs)
     finally:
         policy_scope._FACTORY.reset(token)
+
+
+def _v1_compact_record(resource_id: str, **overrides: Any) -> dict[str, Any]:
+    return {
+        "dataset_id": "ds-1",
+        "resource_type": "PractitionerRole",
+        "resource_id": resource_id,
+        "payload_hash": "a" * 64,
+        "acquired_resource_sha256": None,
+        "restore_resource_id": False,
+        "service_field_state": 0,
+        "provenance_json": "{}",
+        "payload_text": "{}",
+        "network_field_state": 0,
+        "network_token_ids": None,
+        "canonical_refs": None,
+        "fallback_refs": None,
+        **overrides,
+    }
+
+
+def test_compact_resource_reader_assembles_shared_body_v1():
+    """Verify exact JSON assembly and missing-token filtering for shared-bodies-v1."""
+    import json
+    from uuid import UUID
+
+    from process import provider_directory_compact_reader as compact_reader
+
+    v1_reader = compact_reader.CompactResourceReader(
+        schema_name="source_schema",
+        resource_name="pdgs_a_r",
+        dataset_id="ds-1",
+        is_v2=False,
+        output_aliases='"source_schema"."pdgs_a_oa"',
+        body_blocks='"source_schema"."pdgs_a_rb"',
+        shared_bodies='"source_schema"."pdgs_a_sb"',
+        reference_sets='"source_schema"."pdgs_a_rs"',
+        token_json_by_id={1: '"Organization/net-1"', 2: '"HealthcareService/svc-2"'},
+    )
+    assert v1_reader.is_matching_target("ds-1", ("source_schema", "pdgs_a_r"))
+    assert not v1_reader.is_matching_target("ds-2", ("source_schema", "pdgs_a_r"))
+    assert "pdgs_a_rt" not in v1_reader.range_page_sql(has_lower=True, has_upper=True)
+    assert "pdgs_a_rt" not in v1_reader.dataset_page_sql(has_cursor=True)
+
+    svc_uuid = UUID("00112233-4455-6677-8899-aabbccddeeff")
+    v1_row = v1_reader.assemble_row(
+        _v1_compact_record(
+            "role-1",
+            restore_resource_id=True,
+            service_field_state=2,
+            provenance_json='{"source_url":"https://example.test/r"}',
+            payload_text='{"active":true}',
+            network_field_state=2,
+            network_token_ids=[1],
+            canonical_refs=[svc_uuid],
+        ),
+        payload_key="payload_json",
+    )
+    assert v1_row is not None
+    assert json.loads(v1_row["payload_json"]) == {
+        "active": True,
+        "source_url": "https://example.test/r",
+        "resource_id": "role-1",
+        "healthcare_service_refs": ["HealthcareService/00112233445566778899aabbccddeeff"],
+        "network_refs": ["Organization/net-1"],
+    }
+    missing_row = v1_reader.assemble_row(
+        _v1_compact_record("role-missing", network_field_state=2, network_token_ids=[999]),
+        payload_key="payload_json",
+    )
+    assert missing_row is None
+
+
+def test_compact_resource_reader_assembles_compact_v2():
+    """Verify exact JSON assembly and URL restoration for compact-v2."""
+    import json
+
+    from process import provider_directory_compact_reader as compact_reader
+
+    v2_reader = compact_reader.CompactResourceReader(
+        schema_name="source_schema",
+        resource_name="pdgs_b_r",
+        dataset_id="ds-2",
+        is_v2=True,
+        output_aliases='"source_schema"."pdgs_b_oa"',
+        body_blocks='"source_schema"."pdgs_b_rb"',
+        shared_bodies='"source_schema"."pdgs_b_sb"',
+        reference_sets='"source_schema"."pdgs_b_rs"',
+        token_json_by_id={
+            1: '"Organization/net-1"',
+            2: '"HealthcareService/svc-2"',
+            3: '"https://example.test/fhir"',
+        },
+        token_text_by_id={1: "Organization/net-1", 2: "HealthcareService/svc-2", 3: "https://example.test/fhir"},
+    )
+    v2_row = v2_reader.assemble_row(
+        {
+            "dataset_id": "ds-2",
+            "resource_type": "PractitionerRole",
+            "resource_id": "role-2",
+            "payload_hash": "b" * 64,
+            "acquired_resource_sha256": None,
+            "restore_resource_id": True,
+            "url_prefix_token_id": 3,
+            "url_restore_mask": 3,
+            "service_field_state": 2,
+            "network_field_state": 1,
+            "payload_text": "{}",
+            "provenance_json": "{}",
+            "service_token_ids": [2],
+            "network_token_ids": None,
+        },
+        payload_key="payload_json_text",
+    )
+    assert v2_row is not None
+    assert json.loads(v2_row["payload_json_text"]) == {
+        "resource_id": "role-2",
+        "resource_url": "https://example.test/fhir/PractitionerRole/role-2",
+        "fhir_self_url": "https://example.test/fhir/PractitionerRole/role-2",
+        "healthcare_service_refs": ["HealthcareService/svc-2"],
+        "network_refs": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_load_compact_resource_reader_respects_token_cap(monkeypatch):
+    """Return None safely above token cap and skip duplicate load when explicit None is passed."""
+    from process import provider_directory_compact_reader as compact_reader
+
+    binding = _prepared_transition_document_by_field()
+    fake_conn = SimpleNamespace(
+        fetch=AsyncMock(return_value=[{"token_id": 1, "reference_text": "a"}, {"token_id": 2, "reference_text": "b"}])
+    )
+    assert (
+        await compact_reader.load_compact_resource_reader(fake_conn, "source_schema", binding, "ds-1", max_tokens=1)
+        is None
+    )
+    loaded = await compact_reader.load_compact_resource_reader(
+        fake_conn, "source_schema", binding, "ds-1", max_tokens=2
+    )
+    assert loaded is not None
+    assert len(loaded.token_json_by_id) == 2
+    assert generic_completion._PROOF_SHARD_REBUILD_ROWS == 5_000
+
+    load_spy = AsyncMock()
+    monkeypatch.setattr(compact_reader, "load_compact_resource_reader", load_spy)
+    monkeypatch.setattr(generic_completion, "_uses_latest_observation_merge", lambda *_a: True)
+    monkeypatch.setattr(generic_completion, "_rebuild_latest_proof_shards", AsyncMock())
+    publisher = SimpleNamespace(connection=fake_conn, policy=SimpleNamespace(schema="source_schema"))
+    await generic_completion.rebuild_latest_proof_shards_for_binding(
+        publisher, binding, SimpleNamespace(dataset_id="ds-1"), SimpleNamespace(), compact_reader=None
+    )
+    load_spy.assert_not_awaited()

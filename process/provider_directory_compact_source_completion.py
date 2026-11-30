@@ -719,13 +719,7 @@ async def complete(publisher, previous, candidate, directory, *, database=None, 
         verified_flag = await _call_validate_storage(connection, policy, previous, database=database)
         await validate_output(connection, policy, previous, candidate, directory, selected_verified=bool(verified_flag))
         if uses_latest_postal and rebuild_proof_shards:
-            await completion._rebuild_latest_proof_shards(
-                connection,
-                policy,
-                storage_relation(policy.schema, previous["tables"][storage.RESOURCE]["name"]),
-                candidate,
-                directory,
-            )
+            await completion.rebuild_latest_proof_shards_for_binding(publisher, previous, candidate, directory)
         return previous
     tables_by_root = await _prepare_relations(connection, policy, previous)
     binding_by_field = {**previous, "phase": "prepared", "tables": tables_by_root}
@@ -747,13 +741,7 @@ async def complete(publisher, previous, candidate, directory, *, database=None, 
         connection, policy, binding_by_field, candidate, directory, selected_verified=bool(verified_flag)
     )
     if uses_latest_postal and rebuild_proof_shards:
-        await completion._rebuild_latest_proof_shards(
-            connection,
-            policy,
-            storage_relation(policy.schema, binding_by_field["tables"][storage.RESOURCE]["name"]),
-            candidate,
-            directory,
-        )
+        await completion.rebuild_latest_proof_shards_for_binding(publisher, binding_by_field, candidate, directory)
     storage._validate_binding(binding_by_field, previous["identity"], phases=("prepared",))
     await storage._store(connection, policy, previous["identity"], previous, binding_by_field)
     return binding_by_field

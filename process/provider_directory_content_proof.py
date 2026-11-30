@@ -31,6 +31,10 @@ _PARALLEL_PROOF_SCOPE: ContextVar[tuple[object, tuple[str, str], tuple[str, str]
     "provider_directory_parallel_content_proof_scope",
     default=None,
 )
+_COMPACT_CONTENT_READER: ContextVar[Any | None] = ContextVar(
+    "provider_directory_compact_content_reader",
+    default=None,
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,7 @@ class _ProofRunConfig:
     verify_payload_hashes: bool
     resource_hash_contract: str | None
     resource_relation: tuple[str, str] | None
+    compact_reader: Any = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +59,7 @@ class ParallelContentProofOptions:
     database: Any
     index_relation: tuple[str, str]
     range_rows: int = _PARALLEL_PROOF_RANGE_ROWS
+    compact_reader: Any = None
 
 
 @dataclass(frozen=True)
@@ -66,13 +72,26 @@ class _ParallelRangeSpec:
 
 
 @contextmanager
-def parallel_content_proof_scope(database, index_relation, resource_relation=None):
-    """Enable multi-connection parallel key-range reads for a committed candidate relation."""
-    token = _PARALLEL_PROOF_SCOPE.set((database, index_relation, resource_relation))
+def compact_content_proof_scope(compact_reader):
+    """Enable compact in-memory reference-token expansion for content-proof reads."""
+    token = _COMPACT_CONTENT_READER.set(compact_reader)
     try:
         yield
     finally:
-        _PARALLEL_PROOF_SCOPE.reset(token)
+        _COMPACT_CONTENT_READER.reset(token)
+
+
+@contextmanager
+def parallel_content_proof_scope(database, index_relation, resource_relation=None, *, compact_reader=None):
+    """Enable multi-connection parallel key-range reads for a committed candidate relation."""
+    scope_token = _PARALLEL_PROOF_SCOPE.set((database, index_relation, resource_relation))
+    reader_token = _COMPACT_CONTENT_READER.set(compact_reader) if compact_reader is not None else None
+    try:
+        yield
+    finally:
+        if reader_token is not None:
+            _COMPACT_CONTENT_READER.reset(reader_token)
+        _PARALLEL_PROOF_SCOPE.reset(scope_token)
 
 
 def _native_merged_role_encoder():
@@ -405,10 +424,37 @@ async def _encode_driver_page(page_rows, config: _ProofRunConfig):
     return await _encode_python_page_runs(page_rows, config)
 
 
+async def _verify_compact_range_on_driver(driver, range_spec: _ParallelRangeSpec, config: _ProofRunConfig):
+    """Stream one disjoint key range via the compact in-memory token reader."""
+    cursor_id = range_spec.lower_id
+    range_runs = []
+    while True:
+        page_rows, next_cursor_id, raw_count = await config.compact_reader.fetch_range_page(
+            driver,
+            range_spec.resource_type,
+            cursor_id,
+            range_spec.upper_id,
+            config.batch_size,
+            payload_key="payload_json_text",
+        )
+        if raw_count == 0:
+            break
+        cursor_id = next_cursor_id
+        if page_rows:
+            range_runs.extend(await _encode_driver_page(page_rows, config))
+        if raw_count < config.batch_size or (
+            range_spec.upper_id is not None and cursor_id is not None and cursor_id >= range_spec.upper_id
+        ):
+            break
+    return range_runs
+
+
 async def _verify_content_range_on_driver(
     driver, relation_sql, range_spec: _ParallelRangeSpec, config: _ProofRunConfig
 ):
     """Stream one disjoint key range on one reader connection and return verified identity runs."""
+    if config.compact_reader is not None and config.verify_payload_hashes:
+        return await _verify_compact_range_on_driver(driver, range_spec, config)
     first_sql = _range_page_sql(
         relation_sql,
         include_payload_json=config.verify_payload_hashes,
@@ -438,7 +484,9 @@ async def _verify_content_range_on_driver(
         cursor_id = page_records[-1]["resource_id"]
         page_rows = [dict(page_record) for page_record in page_records]
         range_runs.extend(await _encode_driver_page(page_rows, config))
-        if len(page_records) < config.batch_size:
+        if len(page_records) < config.batch_size or (
+            range_spec.upper_id is not None and cursor_id >= range_spec.upper_id
+        ):
             break
     return range_runs
 
@@ -501,9 +549,36 @@ def _resolve_parallel_proof_config(resource_relation, parallel_options: Parallel
     return parallel_database, parallel_index_relation, resource_relation, max(1, int(range_rows))
 
 
-async def _fetch_content_page(connection, config: _ProofRunConfig, after_type, after_id):
+def _resolve_compact_reader(dataset_id, resource_relation, parallel_options: ParallelContentProofOptions | None):
+    reader = parallel_options.compact_reader if parallel_options is not None else None
+    if reader is None:
+        reader = _COMPACT_CONTENT_READER.get()
+    if reader is None or not reader.is_matching_target(dataset_id, resource_relation):
+        return None
+    return reader
+
+
+def _compact_fetch_driver(connection):
+    if hasattr(connection, "fetch"):
+        return connection
+    underlying = getattr(connection, "connection", None)
+    return underlying if hasattr(underlying, "fetch") else None
+
+
+async def _fetch_content_page_with_cursor(connection, config: _ProofRunConfig, after_type, after_id):
+    if config.compact_reader is not None and config.verify_payload_hashes:
+        driver = _compact_fetch_driver(connection)
+        if driver is not None:
+            rows, next_cursor, raw_count = await config.compact_reader.fetch_dataset_page(
+                driver,
+                after_type,
+                after_id,
+                config.batch_size,
+                payload_key="payload_json_text",
+            )
+            return rows, next_cursor, raw_count >= config.batch_size
     page_kwargs = {"resource_relation": config.resource_relation} if config.resource_relation is not None else {}
-    return await config.directory._endpoint_dataset_content_page(
+    rows = await config.directory._endpoint_dataset_content_page(
         connection,
         config.dataset_id,
         config.batch_size,
@@ -512,6 +587,10 @@ async def _fetch_content_page(connection, config: _ProofRunConfig, after_type, a
         include_payload_json=config.verify_payload_hashes,
         **page_kwargs,
     )
+    if not rows:
+        return [], None, False
+    last_type, last_id, _ = config.directory._endpoint_dataset_hash_identity(rows[-1])
+    return rows, (last_type, last_id), len(rows) >= config.batch_size
 
 
 async def _fold_offloaded_or_python(digests, resource_rows, offloaded, config: _ProofRunConfig):
@@ -532,10 +611,16 @@ async def _fold_offloaded_or_python(digests, resource_rows, offloaded, config: _
 
 async def _run_pipelined_content_proof(connection, digests, config: _ProofRunConfig):
     """Overlap native Rust page verification with the next single-connection DB fetch."""
-    resource_rows = await _fetch_content_page(connection, config, None, None)
-    while resource_rows:
-        has_more = len(resource_rows) >= config.batch_size
-        after_type, after_id, _ = config.directory._endpoint_dataset_hash_identity(resource_rows[-1])
+    resource_rows, next_cursor, has_more = await _fetch_content_page_with_cursor(connection, config, None, None)
+    while next_cursor is not None:
+        after_type, after_id = next_cursor
+        if not resource_rows:
+            if not has_more:
+                break
+            resource_rows, next_cursor, has_more = await _fetch_content_page_with_cursor(
+                connection, config, after_type, after_id
+            )
+            continue
         prepared = (
             _prepare_native_offload(resource_rows, config.encoder, config.verifier)
             if config.verify_payload_hashes
@@ -544,7 +629,9 @@ async def _run_pipelined_content_proof(connection, digests, config: _ProofRunCon
         if prepared is not None and has_more:
             verify_task = asyncio.create_task(_verify_page_offload(resource_rows, config))
             try:
-                next_rows = await _fetch_content_page(connection, config, after_type, after_id)
+                next_rows, next_cursor, has_more = await _fetch_content_page_with_cursor(
+                    connection, config, after_type, after_id
+                )
                 offloaded = await verify_task
             except BaseException:
                 if not verify_task.done():
@@ -557,10 +644,19 @@ async def _run_pipelined_content_proof(connection, digests, config: _ProofRunCon
         await _fold_content_page(digests, resource_rows, config)
         if not has_more:
             break
-        resource_rows = await _fetch_content_page(connection, config, after_type, after_id)
+        resource_rows, next_cursor, has_more = await _fetch_content_page_with_cursor(
+            connection, config, after_type, after_id
+        )
 
 
-def _proof_run_configs(directory, dataset_id, verify_payload_hashes, resource_hash_contract, resource_relation):
+def _proof_run_configs(
+    directory,
+    dataset_id,
+    verify_payload_hashes,
+    resource_hash_contract,
+    resource_relation,
+    compact_reader=None,
+):
     configured_batch = max(1, directory.ENDPOINT_DATASET_HASH_BATCH_SIZE)
     batch_size = min(configured_batch, _FALLBACK_VERIFY_BATCH_SIZE) if verify_payload_hashes else configured_batch
     verifier = _native_content_page_verifier() if verify_payload_hashes else None
@@ -577,12 +673,13 @@ def _proof_run_configs(directory, dataset_id, verify_payload_hashes, resource_ha
     pipelined = _ProofRunConfig(
         directory,
         dataset_id,
-        batch_size,
+        parallel_batch if compact_reader is not None and verifier is not None else batch_size,
         encoder,
         verifier,
         verify_payload_hashes,
         resource_hash_contract,
         resource_relation,
+        compact_reader=compact_reader,
     )
     return pipelined, parallel_batch
 
@@ -600,10 +697,17 @@ async def endpoint_dataset_content_proof(
 ):
     """Hash a complete dataset and each resource family in stable keyset order."""
     digests = _ContentDigests(resource_types)
-    pipelined_run, parallel_batch = _proof_run_configs(
-        directory, dataset_id, verify_payload_hashes, resource_hash_contract, resource_relation
-    )
     parallel_config = _resolve_parallel_proof_config(resource_relation, parallel_options)
+    effective_resource = parallel_config[2] if parallel_config is not None else resource_relation
+    compact_reader = _resolve_compact_reader(dataset_id, effective_resource, parallel_options)
+    pipelined_run, parallel_batch = _proof_run_configs(
+        directory,
+        dataset_id,
+        verify_payload_hashes,
+        resource_hash_contract,
+        effective_resource,
+        compact_reader=compact_reader,
+    )
     has_completed_parallel = False
     if parallel_config is not None:
         resolved_db, resolved_index, resolved_resource, range_rows = parallel_config
@@ -616,6 +720,7 @@ async def endpoint_dataset_content_proof(
             verify_payload_hashes,
             resource_hash_contract,
             resolved_resource,
+            compact_reader=compact_reader,
         )
         has_completed_parallel = await _has_completed_parallel_content_proof(
             digests, resolved_db, resolved_index, parallel_run, range_rows=range_rows
