@@ -48,7 +48,21 @@ class _Projection:
     source_ids: tuple[str, ...]
     run_id: str | None
     context_relation: str | None = None
+    context_group_table: str | None = None
     created_relations: list[str] = field(default_factory=list)
+
+
+def context_npi_relation(affected_group_table: str | None) -> str | None:
+    """Return the indexed distinct-NPI relation when prepared for this group set."""
+    projection = _ACTIVE.get()
+    if (
+        projection is None
+        or projection.context_relation is None
+        or not affected_group_table
+        or projection.context_group_table != affected_group_table
+    ):
+        return None
+    return projection.context_relation
 
 
 def _desired_scope_sql(native, schema, inputs, source_ids, run_id):
@@ -117,7 +131,30 @@ def _selected_scope(native, relation, source_ids, run_id):
     return f"SELECT scope.* FROM {relation} scope" + (" WHERE " + " AND ".join(filters) if filters else "")
 
 
-def _raw_sql(native, schema, *, source_ids=None, run_id=None, affected_group_table=None, exclude=None):
+def _affected_npis_cte(schema, affected_group_table):
+    npi_relation = context_npi_relation(affected_group_table)
+    if npi_relation is not None:
+        return (
+            "affected_npis AS MATERIALIZED ("
+            f"SELECT npi AS entity_npi FROM {npi_relation} WHERE npi IS NOT NULL ORDER BY npi)"
+        )
+    groups = storage_relation(schema, affected_group_table)
+    return (
+        "affected_npis AS MATERIALIZED ("
+        f"SELECT DISTINCT entity_npi FROM {groups} WHERE entity_npi IS NOT NULL ORDER BY entity_npi)"
+    )
+
+
+def _raw_sql(
+    native,
+    schema,
+    *,
+    source_ids=None,
+    run_id=None,
+    affected_group_table=None,
+    exclude=None,
+    include_keyable_filter=False,
+):
     overlay = storage_relation(schema, native.candidate_preparation.table_name("provider_directory_address_overlay"))
     preparation = native.candidate_preparation
     editions = preparation._NAMED_EDITIONS.get() if preparation.current() is not None else None
@@ -134,12 +171,18 @@ def _raw_sql(native, schema, *, source_ids=None, run_id=None, affected_group_tab
         refreshed = _selected_scope(native, exclude.scope_relation, exclude.source_ids, exclude.run_id)
         ctes.append(f"refresh_scope AS MATERIALIZED ({refreshed})")
         excluded = "AND NOT EXISTS(SELECT FROM refresh_scope refreshed WHERE refreshed.source_id=overlay.source_id AND refreshed.run_id=overlay.last_seen_run_id AND refreshed.dataset_id=scope.dataset_id)"
+    if include_keyable_filter:
+        keyable = native._address_source_keyable_predicate(
+            first_line="overlay.first_line",
+            city="overlay.city_name",
+            state="COALESCE(overlay.state_name,overlay.state_code)",
+            zip_code="overlay.postal_code",
+            country="COALESCE(NULLIF(overlay.country_code,''),'US')",
+        )
+        excluded = f"{excluded} AND ({keyable})"
     scope_match = "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id"
     if affected_group_table:
-        groups = storage_relation(schema, affected_group_table)
-        ctes.append(
-            f"affected_npis AS MATERIALIZED (SELECT DISTINCT entity_npi FROM {groups} WHERE entity_npi IS NOT NULL)"
-        )
+        ctes.append(_affected_npis_cte(schema, affected_group_table))
         driving = "affected_npis affected"
         lookup = "overlay.npi=affected.entity_npi"
         scope_join = f"JOIN dataset_scope scope ON {scope_match}"
@@ -241,7 +284,7 @@ async def prepare_load(native, schema, available, affected_group_table):
             arrays, ("taxonomy_array", "plans_network_array", "procedures_array", "medications_array"), strict=True
         )
     )
-    selected = f"SELECT overlay.npi,{entity_name} AS entity_name,{entity_subtype} AS entity_subtype,{fields} FROM (SELECT DISTINCT entity_npi AS npi FROM {groups} WHERE entity_npi IS NOT NULL) overlay {npi_join} {primary_join}"
+    selected = f"SELECT overlay.npi,{entity_name} AS entity_name,{entity_subtype} AS entity_subtype,{fields} FROM (SELECT DISTINCT entity_npi AS npi FROM {groups} WHERE entity_npi IS NOT NULL ORDER BY 1) overlay {npi_join} {primary_join}"
     selected = native.candidate_preparation.source_sql(schema, selected)
     async with native.db.transaction():
         await native.db.status(f"CREATE UNLOGGED TABLE {relation} AS {selected}")
@@ -249,6 +292,7 @@ async def prepare_load(native, schema, available, affected_group_table):
         await native.db.status(f"CREATE UNIQUE INDEX ON {relation}(npi)")
         await native.db.status(f"ANALYZE {relation}")
     projection.context_relation = relation
+    projection.context_group_table = affected_group_table
 
 
 def _cached_membership_join(native, schema):
@@ -279,16 +323,82 @@ def is_cached_source_sql(source_select):
 
 def _current_rows(native, schema, affected_group_table):
     projection = _ACTIVE.get()
-    fields = ",".join("overlay." + field for field in (*_FIELDS, "dataset_id", "dataset_run_id", "address_lookup_key"))
-    cached = f"SELECT {fields} FROM {projection.relation} AS overlay {_cached_membership_join(native, schema)}"
+    fields = ",".join("overlay." + field for field in (*_FIELDS, "dataset_id", "dataset_run_id"))
+    keyable_join = native.address_batches.keyable_join_sql("overlay", lookup_key="overlay.address_lookup_key")
+    keyable_pred = native.address_batches.keyable_joined_sql(native, "overlay")
+    cached = (
+        f"SELECT {fields} FROM {projection.relation} AS overlay "
+        f"{_cached_membership_join(native, schema)}{keyable_join} "
+        f"WHERE overlay.npi >= 1000000000 AND overlay.npi <= 9999999999 AND {keyable_pred}"
+    )
     if affected_group_table:
-        groups = storage_relation(schema, affected_group_table)
-        cached += f" WHERE EXISTS(SELECT FROM {groups} affected WHERE affected.entity_npi=overlay.npi)"
+        npi_relation = context_npi_relation(affected_group_table)
+        if npi_relation is not None:
+            cached += f" AND EXISTS(SELECT FROM {npi_relation} affected WHERE affected.npi=overlay.npi)"
+        else:
+            groups = storage_relation(schema, affected_group_table)
+            cached += f" AND EXISTS(SELECT FROM {groups} affected WHERE affected.entity_npi=overlay.npi)"
         if projection.source_ids or projection.run_id:
-            other = _raw_sql(native, schema, affected_group_table=affected_group_table, exclude=projection)
-            key = lookup_key_sql([f"projected.{field}" for field in _RAW_FIELDS])
-            return f"{cached} UNION ALL (SELECT projected.*,{key} AS address_lookup_key FROM ({other}) projected)"
+            other = _raw_sql(
+                native,
+                schema,
+                affected_group_table=affected_group_table,
+                exclude=projection,
+                include_keyable_filter=True,
+            )
+            return f"{cached} UNION ALL ({other})"
     return cached
+
+
+def expand_overlay_shards(select_sql: str, npi_ranges: list[tuple[int, int]]) -> list[str]:
+    """Split a cached or uncached Provider Directory overlay query across disjoint NPI ranges."""
+    if not npi_ranges:
+        return [select_sql]
+    sharded_selects: list[str] = []
+    cached_marker = "WHERE overlay.npi >= 1000000000 AND overlay.npi <= 9999999999"
+    context_marker = "WHERE npi IS NOT NULL ORDER BY npi"
+    group_cte_marker = "WHERE entity_npi IS NOT NULL ORDER BY entity_npi"
+    uncached_group_marker = "WHERE affected.entity_npi IS NOT NULL"
+    uncached_run_marker = "WHERE overlay.last_seen_run_id = dataset.run_id"
+    for low, high in npi_ranges:
+        if cached_marker in select_sql:
+            shard = select_sql.replace(
+                cached_marker,
+                f"{cached_marker} AND overlay.npi >= {low} AND overlay.npi < {high}",
+                1,
+            )
+            if context_marker in shard:
+                shard = shard.replace(
+                    context_marker,
+                    f"WHERE npi IS NOT NULL AND npi >= {low} AND npi < {high} ORDER BY npi",
+                    1,
+                )
+            elif group_cte_marker in shard:
+                shard = shard.replace(
+                    group_cte_marker,
+                    f"WHERE entity_npi IS NOT NULL AND entity_npi >= {low} AND entity_npi < {high} ORDER BY entity_npi",
+                    1,
+                )
+            sharded_selects.append(shard)
+        elif uncached_group_marker in select_sql:
+            sharded_selects.append(
+                select_sql.replace(
+                    uncached_group_marker,
+                    f"{uncached_group_marker} AND affected.entity_npi >= {low} AND affected.entity_npi < {high}",
+                    1,
+                )
+            )
+        elif uncached_run_marker in select_sql:
+            sharded_selects.append(
+                select_sql.replace(
+                    uncached_run_marker,
+                    f"WHERE overlay.npi >= {low} AND overlay.npi < {high} AND overlay.last_seen_run_id = dataset.run_id",
+                    1,
+                )
+            )
+        else:
+            return [select_sql]
+    return sharded_selects
 
 
 def cached_overlay_source(native, schema, available, *, source_ids=None, run_id=None, affected_group_table=None):
@@ -303,18 +413,18 @@ def cached_overlay_source(native, schema, available, *, source_ids=None, run_id=
     npi_join, primary_join, arrays = native._partial_overlay_npi_context_sql(schema, available)
     entity_name = native._npi_entity_name_expr("n") if npi_join else "NULL::varchar"
     entity_subtype = native._npi_entity_subtype_expr("n") if npi_join else "NULL::varchar"
+    cte_mode = "AS MATERIALIZED "
     if projection.context_relation is not None:
         npi_join = f"LEFT JOIN {projection.context_relation} npi_context ON npi_context.npi=overlay.npi"
         primary_join = ""
+        cte_mode = "AS "
         arrays = tuple(
             "npi_context." + field
             for field in ("taxonomy_array", "plans_network_array", "procedures_array", "medications_array")
         )
         entity_name, entity_subtype = "npi_context.entity_name", "npi_context.entity_subtype"
-    predicate = native.address_batches.keyable_sql(native, "overlay")
-    prepared_join = native.address_batches.join_sql("overlay", lookup_key="overlay.address_lookup_key")
     return native._PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE.format(
-        current_overlay_ctes=f"WITH current_overlay AS MATERIALIZED ({_current_rows(native, schema, affected_group_table)})",
+        current_overlay_ctes=f"WITH current_overlay {cte_mode}({_current_rows(native, schema, affected_group_table)})",
         entity_name=entity_name,
         entity_subtype=entity_subtype,
         taxonomy_array=arrays[0],
@@ -323,7 +433,7 @@ def cached_overlay_source(native, schema, available, *, source_ids=None, run_id=
         medications_array=arrays[3],
         base_address_version=native.BASE_ADDRESS_VERSION,
         overlay_updated_at=native.candidate_preparation.overlay_updated_at_sql(),
-        npi_join=npi_join + prepared_join,
+        npi_join=npi_join,
         primary_npi_address_join=primary_join,
-        address_predicate=predicate,
+        address_predicate="TRUE",
     )

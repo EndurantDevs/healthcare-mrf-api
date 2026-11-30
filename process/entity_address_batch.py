@@ -189,6 +189,35 @@ def keyable_sql(sql, alias):
     return f"({field_sql('entity_keyable', f'({fallback})::text')})::boolean"
 
 
+def keyable_join_sql(alias, *, lookup_key=None):
+    """Project only the keyable flag so large scans avoid wide JSONB hash tables."""
+    table = _TABLE.get()
+    if table is None:
+        return ""
+    key = lookup_key or stage.lookup_key_sql([f"{alias}.{name}" for name in stage.ADDRESS_FIELDS])
+    return (
+        " LEFT JOIN (SELECT lookup_key,(native_fields->>'entity_keyable') AS entity_keyable "
+        f"FROM {table} WHERE native_fields IS NOT NULL) batch_keyable ON batch_keyable.lookup_key={key} "
+    )
+
+
+def keyable_joined_sql(sql, alias):
+    """Evaluate keyability from a narrow batch_keyable join or SQL fallback."""
+    fallback = sql._address_source_keyable_predicate(
+        first_line=f"{alias}.first_line",
+        city=f"{alias}.city_name",
+        state=f"{alias}.state_name",
+        zip_code=f"{alias}.postal_code",
+        country=f"{alias}.country_code",
+    )
+    if _TABLE.get() is None:
+        return f"({fallback})::boolean"
+    return (
+        "(CASE WHEN batch_keyable.entity_keyable IS NOT NULL "
+        f"THEN batch_keyable.entity_keyable ELSE ({fallback})::text END)::boolean"
+    )
+
+
 def group_keys(sql, alias, *, payload_alias="batch_fields"):
     """Resolve entity-specific group keys, preserving empty street keys and SQL NULL."""
     fallback_by_key = {
@@ -218,12 +247,20 @@ def current_group_select_sql(sql, source_select, *, keyable=False):
     keys = group_keys(sql, "src")
     lookup = "src.address_lookup_key" if keyable else None
     predicate = "AND " + keyable_sql(sql, "src") if keyable else ""
+    source_from = f"({source_select.strip()}) src"
+    if keyable and _TABLE.get() is not None:
+        raw_columns = ",".join("raw_src." + name for name in stage.ADDRESS_FIELDS)
+        source_from = (
+            "(SELECT DISTINCT raw_src.entity_type,raw_src.entity_id,raw_src.address_key,"
+            f"{raw_columns},raw_src.address_lookup_key FROM ({source_select.strip()}) raw_src "
+            "WHERE raw_src.entity_type IS NOT NULL AND raw_src.entity_id IS NOT NULL) src"
+        )
     return f"""SELECT DISTINCT src.entity_type::varchar AS entity_type,src.entity_id::varchar AS entity_id,
         CASE WHEN src.entity_type='npi' AND src.entity_id ~ '^[0-9]+$' THEN src.entity_id::bigint END AS entity_npi,
         src.address_key::uuid AS address_key,{keys["street"]}::varchar AS street_key,
         {keys["city"]}::varchar AS city_key,{keys["state"]}::varchar AS state_key,
         {keys["zip"]}::varchar AS zip_key,{keys["country"]}::varchar AS country_key
-        FROM ({source_select.strip()}) src {join_sql("src", lookup_key=lookup)}
+        FROM {source_from} {join_sql("src", lookup_key=lookup)}
         WHERE src.entity_type IS NOT NULL AND src.entity_id IS NOT NULL {predicate}
         AND (src.address_key IS NOT NULL OR NULLIF(TRIM(src.first_line),'') IS NOT NULL
             OR NULLIF(TRIM(src.city_name),'') IS NOT NULL)"""

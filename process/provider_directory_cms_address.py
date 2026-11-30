@@ -51,6 +51,7 @@ _MODULES = (
     "process.provider_directory_cms_archive",
     "process.provider_directory_cms_desired_fence",
     "process.entity_address_unified",
+    "process.entity_address_source_sharding",
     "process.entity_address_rows_native",
     "process.entity_address_rows_preparation",
     "process.entity_address_candidate_preparation",

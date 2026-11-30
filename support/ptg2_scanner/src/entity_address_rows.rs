@@ -4,9 +4,9 @@ use crate::contact_canon::canonicalize_contact_number;
 use crate::network_membership_codec::COPY_HEADER;
 
 pub const CONTRACT: &str = "entity_address_rows.v1";
-pub const MAX_ROWS: usize = 5_000;
-pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ROWS: usize = 50_000;
+pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_COPY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FIELD_BYTES: usize = 1024 * 1024;
 const INPUT_WIDTH: i16 = 14;
 const OUTPUT_WIDTH: i16 = 27;
@@ -26,7 +26,9 @@ pub fn prepare_entity_address_rows(input: &[u8]) -> Result<PreparedRows, &'stati
     if reader.take(COPY_HEADER.len())? != COPY_HEADER {
         return Err("Address row COPY header differs");
     }
-    let mut output = COPY_HEADER.to_vec();
+    let mut output = Vec::with_capacity(input.len().saturating_mul(2).clamp(64, MAX_COPY_BYTES));
+    output.extend_from_slice(COPY_HEADER);
+    let mut scratch = String::with_capacity(256);
     let (mut row_count, mut previous_id) = (0, 0);
     loop {
         let width = i16::from_be_bytes(reader.take(2)?.try_into().unwrap());
@@ -56,21 +58,16 @@ pub fn prepare_entity_address_rows(input: &[u8]) -> Result<PreparedRows, &'stati
                 .map(|bytes| {
                     let text =
                         std::str::from_utf8(bytes).map_err(|_| "Address row text is not UTF-8")?;
-                    if text.contains('\0') {
+                    if memchr::memchr(0, bytes).is_some() {
                         return Err("Address row text contains a null byte");
                     }
                     Ok(text)
                 })
                 .transpose()?;
         }
-        let prepared = prepare_fields(fields);
         output.extend_from_slice(&OUTPUT_WIDTH.to_be_bytes());
         append_field(&mut output, Some(ordinal))?;
-        for value in &prepared.text {
-            append_field(&mut output, value.as_deref().map(str::as_bytes))?;
-        }
-        append_field(&mut output, Some(&[u8::from(prepared.case_safe)]))?;
-        append_field(&mut output, Some(&[u8::from(prepared.contact_safe)]))?;
+        encode_prepared_fields(&mut output, &mut scratch, fields)?;
         row_count += 1;
     }
     output.extend_from_slice(&(-1i16).to_be_bytes());
@@ -122,10 +119,184 @@ fn append_field(output: &mut Vec<u8>, value: Option<&[u8]>) -> Result<(), &'stat
     Ok(())
 }
 
+#[cfg(test)]
 struct PreparedFields {
     text: Vec<Option<String>>,
     case_safe: bool,
     contact_safe: bool,
+}
+
+fn trim_slice(value: Option<&str>) -> Option<&str> {
+    value
+        .map(|value| value.trim_matches(' '))
+        .filter(|value| !value.is_empty())
+}
+
+fn nullish_slice(value: Option<&str>) -> Option<&str> {
+    trim_slice(value).filter(|value| {
+        !(value.eq_ignore_ascii_case("null")
+            || value.eq_ignore_ascii_case("none")
+            || value.eq_ignore_ascii_case("undefined"))
+    })
+}
+
+fn is_default_us_country(country: Option<&str>) -> bool {
+    let mut country_letters = [0u8; 24];
+    let mut len = 0usize;
+    for byte in country.unwrap_or_default().bytes() {
+        if byte.is_ascii_alphabetic() {
+            if len == country_letters.len() {
+                return false;
+            }
+            country_letters[len] = byte.to_ascii_uppercase();
+            len += 1;
+        }
+    }
+    matches!(
+        &country_letters[..len],
+        b"" | b"US" | b"USA" | b"UNITEDSTATES" | b"UNITEDSTATESOFAMERICA"
+    )
+}
+
+fn append_contact_fields(
+    output: &mut Vec<u8>,
+    scratch: &mut String,
+    raw: Option<&str>,
+    country_kind: &'static str,
+) -> Result<(), &'static str> {
+    let raw = raw.unwrap_or_default();
+    let (main, extension) = split_sql_extension(raw);
+    scratch.clear();
+    if main.trim_matches(' ').starts_with('+') {
+        scratch.push('+');
+    }
+    for byte in main.bytes() {
+        if byte.is_ascii_digit() {
+            scratch.push(byte as char);
+        }
+    }
+    let canonical = canonicalize_contact_number(Some(scratch.as_str()), Some(country_kind));
+    append_field(output, canonical.number.as_deref().map(str::as_bytes))?;
+    append_field(output, extension.map(str::as_bytes))
+}
+
+fn append_alnum_norm_field(
+    output: &mut Vec<u8>,
+    scratch: &mut String,
+    case_safe: bool,
+    value: Option<&str>,
+) -> Result<(), &'static str> {
+    if !case_safe {
+        return append_field(output, None);
+    }
+    scratch.clear();
+    for byte in value.unwrap_or_default().bytes() {
+        if byte.is_ascii_alphanumeric() {
+            scratch.push(byte.to_ascii_lowercase() as char);
+        }
+    }
+    append_field(output, (!scratch.is_empty()).then_some(scratch.as_bytes()))
+}
+
+fn append_upper_norm_field(
+    output: &mut Vec<u8>,
+    scratch: &mut String,
+    case_safe: bool,
+    trimmed: Option<&str>,
+) -> Result<(), &'static str> {
+    if !case_safe {
+        return append_field(output, None);
+    }
+    let Some(trimmed) = trimmed else {
+        return append_field(output, None);
+    };
+    scratch.clear();
+    for byte in trimmed.bytes() {
+        scratch.push(byte.to_ascii_uppercase() as char);
+    }
+    append_field(output, Some(scratch.as_bytes()))
+}
+
+fn append_digits_field(
+    output: &mut Vec<u8>,
+    scratch: &mut String,
+    value: Option<&str>,
+    limit: usize,
+) -> Result<(), &'static str> {
+    scratch.clear();
+    for byte in value.unwrap_or_default().bytes() {
+        if byte.is_ascii_digit() {
+            scratch.push(byte as char);
+            if scratch.len() == limit {
+                break;
+            }
+        }
+    }
+    append_field(output, (!scratch.is_empty()).then_some(scratch.as_bytes()))
+}
+
+fn encode_prepared_fields(
+    output: &mut Vec<u8>,
+    scratch: &mut String,
+    fields: [Option<&str>; 13],
+) -> Result<(), &'static str> {
+    let case_safe = [4, 5, 6, 7, 9]
+        .iter()
+        .all(|index| fields[*index].is_none_or(str::is_ascii));
+    let contact_safe = [9, 10, 11]
+        .iter()
+        .all(|index| fields[*index].is_none_or(str::is_ascii));
+
+    let first_line = trim_slice(fields[4]);
+    let second_line = trim_slice(fields[5]);
+    let city_name = trim_slice(fields[6]);
+    let state_name = trim_slice(fields[7]);
+    let postal_code = trim_slice(fields[8]);
+    let country_code = trim_slice(fields[9]).unwrap_or("US");
+    let telephone_number = nullish_slice(fields[10]);
+    let fax_number = nullish_slice(fields[11]);
+
+    append_field(output, trim_slice(fields[0]).map(str::as_bytes))?;
+    append_field(output, trim_slice(fields[1]).map(str::as_bytes))?;
+    append_field(
+        output,
+        Some(trim_slice(fields[2]).unwrap_or("primary").as_bytes()),
+    )?;
+    append_field(output, trim_slice(fields[3]).map(str::as_bytes))?;
+    append_field(output, first_line.map(str::as_bytes))?;
+    append_field(output, second_line.map(str::as_bytes))?;
+    append_field(output, city_name.map(str::as_bytes))?;
+    append_field(output, state_name.map(str::as_bytes))?;
+    append_field(output, postal_code.map(str::as_bytes))?;
+    append_field(output, Some(country_code.as_bytes()))?;
+    append_field(output, telephone_number.map(str::as_bytes))?;
+    append_field(output, fax_number.map(str::as_bytes))?;
+    append_field(output, trim_slice(fields[12]).map(str::as_bytes))?;
+
+    if contact_safe {
+        let country_kind = if is_default_us_country(fields[9]) {
+            "US"
+        } else {
+            "other"
+        };
+        append_contact_fields(output, scratch, fields[10], country_kind)?;
+        append_contact_fields(output, scratch, fields[11], country_kind)?;
+    } else {
+        for _ in 0..4 {
+            append_field(output, None)?;
+        }
+    }
+
+    append_alnum_norm_field(output, scratch, case_safe, first_line)?;
+    append_alnum_norm_field(output, scratch, case_safe, second_line)?;
+    append_alnum_norm_field(output, scratch, case_safe, city_name)?;
+    append_upper_norm_field(output, scratch, case_safe, state_name)?;
+    append_digits_field(output, scratch, postal_code, 5)?;
+    append_upper_norm_field(output, scratch, case_safe, Some(country_code))?;
+    append_digits_field(output, scratch, telephone_number, usize::MAX)?;
+
+    append_field(output, Some(&[u8::from(case_safe)]))?;
+    append_field(output, Some(&[u8::from(contact_safe)]))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,6 +386,7 @@ fn street_soft_norm(value: Option<&str>) -> String {
     normalized
 }
 
+#[cfg(test)]
 fn prepare_fields(fields: [Option<&str>; 13]) -> PreparedFields {
     let case_safe = [4, 5, 6, 7, 9]
         .iter()
@@ -253,19 +425,12 @@ fn prepare_fields(fields: [Option<&str>; 13]) -> PreparedFields {
 }
 
 fn trim_text(value: Option<&str>) -> Option<String> {
-    value
-        .map(|value| value.trim_matches(' '))
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    trim_slice(value).map(str::to_owned)
 }
 
+#[cfg(test)]
 fn nullish_text(value: Option<&str>) -> Option<String> {
-    trim_text(value).filter(|value| {
-        !matches!(
-            value.to_ascii_lowercase().as_str(),
-            "null" | "none" | "undefined"
-        )
-    })
+    nullish_slice(value).map(str::to_owned)
 }
 
 fn alnum_norm(value: Option<&str>) -> Option<String> {
@@ -292,19 +457,11 @@ fn digits(value: Option<&str>, limit: usize) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+#[cfg(test)]
 fn prepare_contact(raw: Option<&str>, country: Option<&str>) -> (Option<String>, Option<String>) {
     let raw = raw.unwrap_or_default();
     let (main, extension) = split_sql_extension(raw);
-    let country: String = country
-        .unwrap_or_default()
-        .chars()
-        .filter(char::is_ascii_alphabetic)
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect();
-    let default_us = matches!(
-        country.as_str(),
-        "" | "US" | "USA" | "UNITEDSTATES" | "UNITEDSTATESOFAMERICA"
-    );
+    let default_us = is_default_us_country(country);
     let mut number = String::new();
     if main.trim_matches(' ').starts_with('+') {
         number.push('+');

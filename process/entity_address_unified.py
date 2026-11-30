@@ -47,6 +47,7 @@ from process import entity_address_prepared_doctors as prepared_doctors
 from process import entity_address_result_generation as result_generation
 from process import entity_address_rows_native as row_preparation
 from process import entity_address_rows_preparation as prepared_rows
+from process import entity_address_source_sharding as source_sharding
 from process import provider_directory_named_edition as named_source_editions
 from process import provider_directory_profile as profile_artifact
 from process import provider_directory_serving_recovery as serving_recovery
@@ -2826,25 +2827,10 @@ def _provider_directory_live_source_filter_sql(
     *,
     source_ids: list[str] | tuple[str, ...] | None = None,
 ) -> str:
-    if not source_ids:
-        return ""
-    selected_source_ids = _string_array_literal(list(source_ids))
-    return f"""
-       AND EXISTS (
-            SELECT 1
-              FROM unnest(COALESCE({alias}.source_record_ids, ARRAY[]::varchar[])) AS pd_rid(rid)
-              JOIN {db_schema}.provider_directory_source AS sibling_source
-                ON sibling_source.source_id = split_part(pd_rid.rid, ':', 3)
-             WHERE pd_rid.rid LIKE 'provider_directory_fhir:%'
-               AND NULLIF(split_part(pd_rid.rid, ':', 3), '') IS NOT NULL
-               AND sibling_source.endpoint_id IS NOT NULL
-               AND EXISTS (
-                    SELECT 1
-                      FROM {db_schema}.provider_directory_source AS selected_source
-                     WHERE selected_source.source_id = ANY({selected_source_ids})
-                       AND selected_source.endpoint_id = sibling_source.endpoint_id
-               )
-       )"""
+    """Filter live unified-address rows to selected Provider Directory endpoint siblings."""
+    return source_sharding.live_source_filter_sql(
+        importlib.import_module(__name__), db_schema, alias, source_ids=source_ids
+    )
 
 
 def _missing_provider_directory_fence_relations(available: dict[str, bool]) -> list[str]:
@@ -4237,11 +4223,13 @@ def _affected_group_source_select_sql(db_schema: str, source_select: str, group_
 
 
 def _affected_npi_source_select_sql(db_schema: str, source_select: str, group_table: str) -> str:
-    source_select = _prefilter_npi_source_select_sql(db_schema, source_select, group_table)
+    prefiltered = _prefilter_npi_source_select_sql(db_schema, source_select, group_table)
+    if prefiltered != source_select and partial_projection.context_npi_relation(group_table) is not None:
+        return prefiltered
     return f"""
     SELECT src.*
       FROM (
-        {source_select.strip()}
+        {prefiltered.strip()}
       ) AS src
      WHERE src.npi IS NOT NULL
        AND EXISTS (
@@ -4254,15 +4242,23 @@ def _affected_npi_source_select_sql(db_schema: str, source_select: str, group_ta
 
 
 def _prefilter_npi_source_select_sql(db_schema: str, source_select: str, group_table: str) -> str:
-    affected_join = f"""
+    npi_relation = partial_projection.context_npi_relation(group_table)
+    if npi_relation is not None:
+        affected_join = (
+            f"\n              JOIN {npi_relation} AS affected_npi\n                ON affected_npi.npi = {{alias}}.npi"
+        )
+    else:
+        affected_join = f"""
               JOIN (
                     SELECT DISTINCT entity_npi
                       FROM {db_schema}.{group_table}
                      WHERE entity_npi IS NOT NULL
               ) AS affected_npi
                 ON affected_npi.entity_npi = {{alias}}.npi"""
+    doctors_table = candidate_preparation.table_name("doctor_clinician_address")
     markers = (
         (f"FROM {db_schema}.npi_address AS a", "a"),
+        (f"FROM {db_schema}.{doctors_table} AS d", "d"),
         (f"FROM {db_schema}.doctor_clinician_address AS d", "d"),
         (f"FROM {db_schema}.cms_npd_address AS c", "c"),
         (f"FROM {db_schema}.mrf_address AS a", "a"),
@@ -4390,48 +4386,15 @@ def _prepare_affected_live_locations_sql(
     replacement_lookup_table: str,
     affected_location_table: str,
 ) -> str:
-    live_npi_expr = _entity_address_row_npi_expr("live")
-    return f"""
-    CREATE UNLOGGED TABLE {db_schema}.{affected_location_table} AS
-    WITH affected_npis AS MATERIALIZED (
-        SELECT DISTINCT affected.entity_npi
-          FROM {db_schema}.{affected_group_table} AS affected
-         WHERE affected.entity_npi IS NOT NULL
-    ), affected_unknown_groups AS MATERIALIZED (
-        SELECT affected.*
-          FROM {db_schema}.{affected_group_table} AS affected
-         WHERE affected.entity_npi IS NULL
+    """Materialize distinct live and staged location keys touched by a partial refresh."""
+    return source_sharding.prepare_affected_live_locations_sql(
+        importlib.import_module(__name__),
+        db_schema,
+        live_table=live_table,
+        affected_group_table=affected_group_table,
+        replacement_lookup_table=replacement_lookup_table,
+        affected_location_table=affected_location_table,
     )
-    SELECT DISTINCT affected_location.location_key::varchar AS location_key
-      FROM (
-            SELECT live.location_key::varchar AS location_key
-              FROM {db_schema}.{live_table} AS live
-              JOIN affected_npis AS affected_npi
-                ON live.npi = affected_npi.entity_npi
-             WHERE live.location_key IS NOT NULL
-            UNION
-            SELECT live.location_key::varchar AS location_key
-              FROM {db_schema}.{live_table} AS live
-              JOIN affected_npis AS affected_npi
-                ON live.npi IS NULL
-               AND affected_npi.entity_npi = {live_npi_expr}
-             WHERE live.location_key IS NOT NULL
-            UNION
-            SELECT live.location_key::varchar AS location_key
-              FROM {db_schema}.{live_table} AS live
-             WHERE live.location_key IS NOT NULL
-               AND EXISTS (
-                    SELECT 1
-                      FROM affected_unknown_groups AS affected
-                     WHERE {_entity_address_evidence_group_match_sql("affected", "live")}
-               )
-            UNION
-            SELECT replacement.location_key::varchar AS location_key
-              FROM {db_schema}.{replacement_lookup_table} AS replacement
-             WHERE replacement.location_key IS NOT NULL
-          ) AS affected_location
-     WHERE affected_location.location_key IS NOT NULL;
-    """
 
 
 def _index_affected_live_locations_sql(
@@ -4517,66 +4480,27 @@ def _source_shard_specs(
     mrf_address_ranges: list[tuple[int, int]],
     doctor_address_ranges: list[tuple[int, int]],
     enrollment_ranges: list[tuple[int, int]],
+    cms_npd_ranges: list[tuple[int, int]] | None = None,
 ) -> list[tuple[str, str, str, str, list[tuple[int, int]]]]:
     """Return table, provenance, predicate, alias, and range shard specs."""
-    return [
-        (
-            f"FROM {db_schema}.npi_address AS a",
-            "'nppes'::varchar AS address_source",
-            "WHERE a.npi IS NOT NULL",
-            "a",
-            npi_address_ranges,
-        ),
-        (
-            f"FROM {db_schema}.mrf_address AS a",
-            "'mrf'::varchar AS address_source",
-            "WHERE a.npi IS NOT NULL",
-            "a",
-            mrf_address_ranges,
-        ),
-        (
-            f"FROM {db_schema}.{candidate_preparation.table_name('doctor_clinician_address')} AS d",
-            "'cms_doctors'::varchar AS address_source",
-            "WHERE d.npi IS NOT NULL",
-            "d",
-            doctor_address_ranges,
-        ),
-        (
-            f"FROM {db_schema}.provider_enrollment_ffs AS f",
-            "'provider_enrollment_ffs'::varchar AS address_source",
-            "WHERE f.npi IS NOT NULL",
-            "f",
-            enrollment_ranges,
-        ),
-        (
-            f"FROM {db_schema}.provider_enrollment_ffs_address AS fa",
-            "'provider_enrollment_ffs_address'::varchar AS address_source",
-            "WHERE f.npi IS NOT NULL",
-            "f",
-            enrollment_ranges,
-        ),
-    ]
+    return source_sharding.source_shard_specs(
+        importlib.import_module(__name__),
+        db_schema,
+        npi_address_ranges,
+        mrf_address_ranges,
+        doctor_address_ranges,
+        enrollment_ranges,
+        cms_npd_ranges,
+    )
 
 
 def _expand_source_shards(
     select_sql: str,
     shard_specs: list[tuple[str, str, str, str, list[tuple[int, int]]]],
+    overlay_ranges: list[tuple[int, int]] | None = None,
 ) -> list[str]:
     """Expand one eligible source query into its bounded NPI ranges."""
-    for table_marker, source_marker, where_marker, alias, ranges in shard_specs:
-        if table_marker not in select_sql or source_marker not in select_sql:
-            continue
-        if not ranges or where_marker not in select_sql:
-            return [select_sql]
-        return [
-            select_sql.replace(
-                where_marker,
-                f"{where_marker}\n               AND {alias}.npi >= {low}\n               AND {alias}.npi < {high}",
-                1,
-            )
-            for low, high in ranges
-        ]
-    return [select_sql]
+    return source_sharding.expand_source_shards(select_sql, shard_specs, overlay_ranges)
 
 
 def _shard_source_selects(
@@ -4587,6 +4511,8 @@ def _shard_source_selects(
     mrf_address_ranges: list[tuple[int, int]] | None = None,
     doctor_clinician_address_ranges: list[tuple[int, int]] | None = None,
     provider_enrollment_ffs_ranges: list[tuple[int, int]] | None = None,
+    cms_npd_address_ranges: list[tuple[int, int]] | None = None,
+    provider_directory_overlay_ranges: list[tuple[int, int]] | None = None,
 ) -> list[str]:
     """Split eligible NPI-backed source queries into bounded ranges."""
     shard_specs = _source_shard_specs(
@@ -4595,26 +4521,36 @@ def _shard_source_selects(
         mrf_address_ranges or [],
         doctor_clinician_address_ranges or [],
         provider_enrollment_ffs_ranges or [],
+        cms_npd_address_ranges or [],
     )
     return [
         sharded_select
         for select_sql in source_selects
-        for sharded_select in _expand_source_shards(select_sql, shard_specs)
+        for sharded_select in _expand_source_shards(select_sql, shard_specs, provider_directory_overlay_ranges)
     ]
 
 
-async def _npi_table_ranges(db_schema: str, table_name: str, shards: int) -> list[tuple[int, int]]:
+async def _npi_table_ranges(
+    db_schema: str,
+    table_name: str,
+    shards: int,
+    *,
+    column_name: str = "npi",
+    use_override: bool = True,
+) -> list[tuple[int, int]]:
+    """Query minimum and maximum NPI bounds for range sharding."""
     if shards <= 1:
         return []
-    row = await preparation_admission.read_first(
+    resolved_table = candidate_preparation.table_name(table_name) if use_override else table_name
+    bounds_row = await preparation_admission.read_first(
         db,
-        f"SELECT MIN(npi)::bigint AS min_npi, MAX(npi)::bigint AS max_npi "
-        f"FROM {db_schema}.{candidate_preparation.table_name(table_name)} WHERE npi IS NOT NULL;",
+        f"SELECT MIN({column_name})::bigint AS min_npi, MAX({column_name})::bigint AS max_npi "
+        f"FROM {db_schema}.{resolved_table} WHERE {column_name} IS NOT NULL;",
     )
-    if not row:
+    if not bounds_row:
         return []
-    values = row._mapping
-    return _integer_ranges(values.get("min_npi"), values.get("max_npi"), shards)
+    bounds_by_name = bounds_row._mapping
+    return _integer_ranges(bounds_by_name.get("min_npi"), bounds_by_name.get("max_npi"), shards)
 
 
 def _raw_stage_table_name(stage_table: str) -> str:
@@ -11685,31 +11621,16 @@ async def process_entity_address_unified_data(ctx, task=None):
         minimum=1,
     )
     context["source_table_shards"] = source_table_shards
-    if source_table_shards > 1 and not test_limit_per_source and not partial_source_refresh:
-        source_selects = _shard_source_selects(
-            db_schema,
-            source_selects,
-            npi_address_ranges=(
-                await _npi_table_ranges(db_schema, "npi_address", source_table_shards)
-                if available_relation_map.get("npi_address", False)
-                else []
-            ),
-            mrf_address_ranges=(
-                await _npi_table_ranges(db_schema, "mrf_address", source_table_shards)
-                if available_relation_map.get("mrf_address", False)
-                else []
-            ),
-            doctor_clinician_address_ranges=(
-                await _npi_table_ranges(db_schema, "doctor_clinician_address", source_table_shards)
-                if available_relation_map.get("doctor_clinician_address", False)
-                else []
-            ),
-            provider_enrollment_ffs_ranges=(
-                await _npi_table_ranges(db_schema, "provider_enrollment_ffs", source_table_shards)
-                if available_relation_map.get("provider_enrollment_ffs", False)
-                else []
-            ),
-        )
+    source_selects = await source_sharding.maybe_shard_source_selects(
+        importlib.import_module(__name__),
+        db_schema,
+        source_selects,
+        available_relation_map,
+        source_table_shards=source_table_shards,
+        test_limit_per_source=test_limit_per_source,
+        partial_source_refresh=partial_source_refresh,
+        affected_group_table=affected_group_table,
+    )
     context["source_select_count"] = len(source_selects)
     if not is_address_canon_available:
         message = (

@@ -83,7 +83,7 @@ async def _scratch_tables(sql, schema, source_select, include_base_address_versi
             sql,
             schema,
             names[0],
-            f"CREATE TABLE {candidate} AS SELECT row_number() OVER ()::bigint AS row_id, b.* "
+            f"CREATE UNLOGGED TABLE {candidate} AS SELECT row_number() OVER ()::bigint AS row_id, b.* "
             f"FROM ({source_select}) b WITH NO DATA",
             created_names,
             row_scratch,
@@ -93,7 +93,7 @@ async def _scratch_tables(sql, schema, source_select, include_base_address_versi
             sql,
             schema,
             names[1],
-            f"CREATE TABLE {prepared} AS {schema_select} WITH NO DATA",
+            f"CREATE UNLOGGED TABLE {prepared} AS {schema_select} WITH NO DATA",
             created_names,
             row_scratch,
         )
@@ -219,7 +219,7 @@ async def _copy_batch(driver, schema, names, first_id, last_id, include_base_add
         raise RuntimeError("address row native COPY accounting differs")
 
 
-async def _fill_prepared_rows(driver, schema, names, schema_select, include_base_address_version):
+async def _fill_prepared_rows(driver, schema, names, schema_select, include_base_address_version, *, index_sql=None):
     candidate = storage_relation(schema, names[0])
     prepared = storage_relation(schema, names[1])
     last_id = await driver.fetchval(f"SELECT COALESCE(max(row_id),0) FROM {candidate}")
@@ -233,6 +233,8 @@ async def _fill_prepared_rows(driver, schema, names, schema_select, include_base
         else:
             await _copy_batch(driver, schema, names, first_id, batch_end, include_base_address_version)
         first_id = batch_end + 1
+    if index_sql is not None:
+        await index_sql(f"CREATE UNIQUE INDEX ON {prepared}(row_id)")
     await driver.execute(f"LOCK TABLE {prepared} IN SHARE MODE NOWAIT")
     if await driver.fetchval(
         f"SELECT (SELECT count(*) FROM {prepared})<>$1 OR EXISTS(SELECT FROM {candidate} b "
@@ -249,8 +251,7 @@ async def _consume_candidate(
     prepared = storage_relation(schema, names[1])
     async with admission.native_transaction(row_scratch=row_scratch) as session:
         await sql._apply_entity_address_transaction_settings()
-        await sql.db.status(f"CREATE UNIQUE INDEX ON {candidate}(row_id)")
-        await sql.db.status(f"CREATE UNIQUE INDEX ON {prepared}(row_id)")
+        await sql.db.status(f"LOCK TABLE {candidate}, {prepared} IN SHARE MODE NOWAIT")
         driver = await _copy_driver(session)
         if driver.is_in_transaction() is not True:
             raise RuntimeError("address row COPY requires its executing transaction")
@@ -258,9 +259,11 @@ async def _consume_candidate(
         await driver.execute(
             f"INSERT INTO {candidate} SELECT row_number() OVER ()::bigint, b.* FROM ({source_select}) b"
         )
-        await driver.execute(f"LOCK TABLE {candidate} IN SHARE MODE NOWAIT")
+        await sql.db.status(f"CREATE UNIQUE INDEX ON {candidate}(row_id)")
         metadata = await _candidate_metadata(driver, schema, names[0])
-        await _fill_prepared_rows(driver, schema, names, schema_select, include_base_address_version)
+        await _fill_prepared_rows(
+            driver, schema, names, schema_select, include_base_address_version, index_sql=sql.db.status
+        )
         await admission.check_owned_storage()
         return await consume(_source_projection(sql, metadata, candidate, prepared), native_prepared=True)
 

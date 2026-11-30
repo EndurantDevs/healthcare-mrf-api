@@ -305,3 +305,27 @@ async def test_projection_only_gather_preserves_exception_results(active):
         assert isinstance(results[0], ValueError) and results[1] == "complete"
     finally:
         (batch.projection._ACTIVE if active == "projection" else batch._LIVE).reset(token)
+
+
+def test_keyable_join_and_deduplicated_current_groups_projection():
+    """Narrow keyable joins and deduplicated group projections preserve fallback semantics."""
+    native = importlib.import_module("process.entity_address_unified")
+    assert batch.keyable_join_sql("overlay") == ""
+    fallback_pred = batch.keyable_joined_sql(native, "overlay")
+    assert "batch_keyable" not in fallback_pred and fallback_pred.endswith("::boolean")
+
+    token = batch._TABLE.set('"data"."address_cache"')
+    try:
+        narrow_join = batch.keyable_join_sql("overlay", lookup_key="overlay.address_lookup_key")
+        assert "(native_fields->>'entity_keyable') AS entity_keyable" in narrow_join
+        assert "batch_keyable.lookup_key=overlay.address_lookup_key" in narrow_join
+        default_join = batch.keyable_join_sql("overlay")
+        assert "jsonb_build_array(" in default_join
+        joined_pred = batch.keyable_joined_sql(native, "overlay")
+        assert "WHEN batch_keyable.entity_keyable IS NOT NULL THEN batch_keyable.entity_keyable" in joined_pred
+
+        deduped_groups = batch.current_group_select_sql(native, "SELECT current_inputs", keyable=True)
+        assert "SELECT DISTINCT raw_src.entity_type,raw_src.entity_id,raw_src.address_key" in deduped_groups
+        assert "raw_src.address_lookup_key FROM (SELECT current_inputs) raw_src" in deduped_groups
+    finally:
+        batch._TABLE.reset(token)
