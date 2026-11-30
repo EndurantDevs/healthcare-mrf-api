@@ -67,7 +67,6 @@ _SEARCH_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_MAX_BYTES = 4 * 1024 * 1024
 _MAX_ROWS_PER_WINDOW = 25_000
 _MAX_TRANSIENT_ATTEMPTS = 10
-_MAX_CONSECUTIVE_AUTH_DENIALS = 5
 _DETAIL_BATCH_SIZE = 256
 _MAX_SQLITE_INT = (1 << 63) - 1
 _USER_AGENT = "Mozilla/5.0"
@@ -92,14 +91,6 @@ _RECOVERABLE_FILTER_ERRORS = frozenset(
 
 class _RetryableProxyFailure(SourceProxyError):
     """Signal a transient per-route failure that should rotate to another proxy."""
-
-    def __init__(self, message, *, is_rate_limit=False):
-        super().__init__(message)
-        self.is_rate_limit = is_rate_limit
-
-
-class _ProxyAccessDenied(SourceProxyError):
-    """Signal a 401/403 on one egress proxy before escalating to a global hold."""
 
 
 class _SessionTimeoutError(Exception):
@@ -321,30 +312,6 @@ async def _read_html_body(response):
     return decoded.decode("utf-8", errors="replace")
 
 
-def _classify_response_status(response, binding, route):
-    if response.status in {301, 302, 303, 307, 308}:
-        location = response.headers.get("Location", "")
-        if "SessionTimeout" in location:
-            raise _SessionTimeoutError()
-        if "InternalError" in location:
-            raise _InternalServerFailure("davis_vision_directory_internal_error")
-        raise SourceProxyError("davis_vision_directory_unexpected_redirect")
-    if response.status in {401, 403, 429, 503}:
-        is_transient = response.status in {429, 503}
-        boundary = _retry_boundary(response.headers.get("Retry-After")) if is_transient else None
-        binding.defer(route.proxy_id, boundary)
-        if is_transient:
-            raise _RetryableProxyFailure(
-                f"davis_vision_directory_http_{response.status}",
-                is_rate_limit=response.status == 429,
-            )
-        raise _ProxyAccessDenied(f"davis_vision_directory_http_{response.status}")
-    if response.status in {500, 502, 504}:
-        raise _RetryableProxyFailure(f"davis_vision_directory_http_{response.status}")
-    if response.status != 200:
-        raise SourceProxyError("davis_vision_directory_response_status_invalid")
-
-
 def _validate_handoff_destination(next_url):
     parts = urlsplit(next_url)
     expected_port = _ENDPOINT_PARTS.port or 443
@@ -431,7 +398,6 @@ class DavisVisionRequests:
         self.max_backoff_interval = max(1.0, (1.0 / plan.detail_requests_per_second) * 2.0)
         self.pending_by_key = {}
         self.route_ids = set()
-        self.denied_route_ids = set()
         self.transient_retries = 0
         self.session_renews = 0
         self.failure: BaseException | None = None
@@ -457,6 +423,27 @@ class DavisVisionRequests:
                 raise
             return _select_proxy_route(self.binding, url, None, frozenset())
 
+    def _classify_response_status(self, response, route):
+        if response.status in {301, 302, 303, 307, 308}:
+            location = response.headers.get("Location", "")
+            if "SessionTimeout" in location:
+                raise _SessionTimeoutError()
+            if "InternalError" in location:
+                raise _InternalServerFailure("davis_vision_directory_internal_error")
+            raise SourceProxyError("davis_vision_directory_unexpected_redirect")
+        if response.status in {401, 403, 429, 503}:
+            is_transient = response.status in {429, 503}
+            boundary = _retry_boundary(response.headers.get("Retry-After")) if is_transient else None
+            self.admission.record_hold(boundary, is_transient)
+            self.binding.defer(route.proxy_id, boundary)
+            if response.status == 429:
+                self._adjust_rate_on_limit()
+            raise SourceProxyUnavailable(self.admission.boundary)
+        if response.status in {500, 502, 504}:
+            raise _RetryableProxyFailure(f"davis_vision_directory_http_{response.status}")
+        if response.status != 200:
+            raise SourceProxyError("davis_vision_directory_response_status_invalid")
+
     async def _perform_handoff(self, route):
         cookies_by_name = {}
         handoff_headers_by_name = {"User-Agent": _USER_AGENT, "Accept-Encoding": "gzip, identity"}
@@ -464,7 +451,7 @@ class DavisVisionRequests:
             _HANDOFF_URL, headers=handoff_headers_by_name, allow_redirects=False, **route.request_options
         ) as resp:
             if resp.status in {401, 403, 429, 503}:
-                _classify_response_status(resp, self.binding, route)
+                self._classify_response_status(resp, route)
             if resp.status not in {200, 302}:
                 raise SourceProxyError("davis_vision_directory_handoff_status_invalid")
             _merge_set_cookies(cookies_by_name, resp)
@@ -477,6 +464,7 @@ class DavisVisionRequests:
                 _validate_handoff_destination(next_url)
             html_text = await _read_html_body(resp) if resp.status == 200 else None
         if html_text is None:
+            await self.admission.check_egress()
             cookie_hdr = "; ".join(f"{name}={cookie_val}" for name, cookie_val in cookies_by_name.items())
             async with self.http.get(
                 next_url,
@@ -485,7 +473,7 @@ class DavisVisionRequests:
                 **route.request_options,
             ) as resp2:
                 if resp2.status != 200:
-                    _classify_response_status(resp2, self.binding, route)
+                    self._classify_response_status(resp2, route)
                 _merge_set_cookies(cookies_by_name, resp2)
                 html_text = await _read_html_body(resp2)
         if not cookies_by_name:
@@ -501,17 +489,6 @@ class DavisVisionRequests:
             self.route_ids.add(route.proxy_id)
             try:
                 return await self._perform_handoff(route)
-            except _ProxyAccessDenied:
-                tried_ids.add(route.proxy_id)
-                self.denied_route_ids.add(route.proxy_id)
-                if (
-                    len(self.denied_route_ids) >= _MAX_CONSECUTIVE_AUTH_DENIALS
-                    or attempt + 1 >= _MAX_TRANSIENT_ATTEMPTS
-                ):
-                    self.admission.record_hold(None, False)
-                    raise SourceProxyUnavailable(None) from None
-                self.transient_retries += 1
-                await asyncio.sleep(min(4.0, 0.5 * (attempt + 1)))
             except _RetryableProxyFailure, aiohttp.ClientError, TimeoutError:
                 tried_ids.add(route.proxy_id)
                 self.transient_retries += 1
@@ -553,7 +530,7 @@ class DavisVisionRequests:
                 **route.request_options,
             ) as response:
                 try:
-                    _classify_response_status(response, self.binding, route)
+                    self._classify_response_status(response, route)
                 except _InternalServerFailure:
                     if kind == "detail":
                         raise _RetryableProxyFailure("davis_vision_directory_internal_error") from None
@@ -571,8 +548,7 @@ class DavisVisionRequests:
             raise _RetryableProxyFailure("davis_vision_directory_request_failed") from None
 
     def _adjust_rate_on_success(self):
-        self.denied_route_ids.clear()
-        if self.admission.interval > self.min_interval:
+        if not self.admission.held.is_set() and self.admission.interval > self.min_interval:
             self.admission.interval = max(self.min_interval, self.admission.interval * 0.99)
 
     def _adjust_rate_on_limit(self):
@@ -589,28 +565,6 @@ class DavisVisionRequests:
             raise self.failure
         self.capture.reserve(kind, key)
 
-    async def _handle_attempt_error(self, error, kind, key, route, attempt, tried_ids):
-        self.capture.release_transient(kind, key)
-        if isinstance(error, _ProxyAccessDenied):
-            tried_ids.add(route.proxy_id)
-            self.denied_route_ids.add(route.proxy_id)
-            if len(self.denied_route_ids) >= _MAX_CONSECUTIVE_AUTH_DENIALS or attempt + 1 >= _MAX_TRANSIENT_ATTEMPTS:
-                self.admission.record_hold(None, False)
-                raise SourceProxyUnavailable(None) from None
-            self.transient_retries += 1
-            await asyncio.sleep(min(4.0, 0.5 * (attempt + 1)))
-            return
-        if isinstance(error, _RetryableProxyFailure):
-            if attempt + 1 >= _MAX_TRANSIENT_ATTEMPTS:
-                raise error
-            tried_ids.add(route.proxy_id)
-            self.transient_retries += 1
-            if error.is_rate_limit:
-                self._adjust_rate_on_limit()
-            await asyncio.sleep(min(8.0, 0.5 * (2**attempt)))
-            return
-        raise error
-
     async def _send_with_slot_attempt(self, kind, key, body_dict, route, slot, *, pace_detail):
         self.route_ids.add(route.proxy_id)
         if pace_detail:
@@ -623,8 +577,6 @@ class DavisVisionRequests:
         raw_bytes = await self._post_once(kind, request_by_field, route, slot)
         if pace_detail:
             self._adjust_rate_on_success()
-        else:
-            self.denied_route_ids.clear()
         return raw_bytes
 
     async def _reopen_slot_after_timeout(self):
@@ -656,8 +608,13 @@ class DavisVisionRequests:
                     self.session_renews += 1
                     slot = None
                     slot = await self._reopen_slot_after_timeout()
-                except (_ProxyAccessDenied, _RetryableProxyFailure) as err:
-                    await self._handle_attempt_error(err, kind, key, route, attempt, tried_ids)
+                except _RetryableProxyFailure:
+                    self.capture.release_transient(kind, key)
+                    if attempt + 1 >= _MAX_TRANSIENT_ATTEMPTS:
+                        raise
+                    tried_ids.add(route.proxy_id)
+                    self.transient_retries += 1
+                    await asyncio.sleep(min(8.0, 0.5 * (2**attempt)))
                 except BaseException:
                     self.capture.release_transient(kind, key)
                     raise

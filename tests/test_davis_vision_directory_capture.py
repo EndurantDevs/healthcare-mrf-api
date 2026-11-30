@@ -8,6 +8,7 @@ import sqlite3
 import ssl
 import zlib
 from contextlib import asynccontextmanager, closing
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -16,7 +17,7 @@ import pytest
 from process import davis_vision_directory_capture as davis_capture
 from process.davis_vision_directory_capture import SearchPlan, acquire_directory
 from process.davis_vision_directory_store import DavisVisionCapture
-from process.ext.source_http_proxy import SourceProxyError
+from process.ext.source_http_proxy import SourceProxyError, SourceProxyUnavailable
 from process.vsp_directory_contract import canonical_json
 from tests.test_davis_vision_directory_normalization import (
     SYNTH_CLINICIAN_NPI,
@@ -339,17 +340,14 @@ async def test_oversized_response_triggers_county_split(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_detail_rate_adapts_up_on_success_and_backs_off_on_429(tmp_path, monkeypatch):
-    """Verify adaptive detail rate rises on success-only control and backs off monotonically on 429."""
-    monkeypatch.setattr(davis_capture.asyncio, "sleep", AsyncMock())
+async def test_detail_rate_adapts_on_success_and_honors_publisher_retry_after(tmp_path, monkeypatch):
+    """The first throttled detail fences all new work, including a restarted capture."""
     row_office = make_synthetic_row(ProviderNumber="50001", ProviderAssociateNumber="000", State="WY")
     row_doc = make_synthetic_row(
         ProviderNumber="50001", ProviderAssociateNumber="001", FullName="JANE DOE", Title="OD", State="WY"
     )
 
-    def _make_handler(fail_first_detail):
-        attempts = [0]
-
+    def _make_handler(throttle, attempts):
         async def handler(method, url, kwargs):
             if method == "GET" and "MemberHandoff" in url:
                 return _FakeResponse(
@@ -364,29 +362,62 @@ async def test_detail_rate_adapts_up_on_success_and_backs_off_on_429(tmp_path, m
             if "PopulateTableResult" in url:
                 return _FakeResponse(200, _envelope({"recordsTotal": 2, "TableResult": [row_office, row_doc]}))
             if "GetDoctorDetails" in url:
-                attempts[0] += 1
-                if fail_first_detail and attempts[0] == 1:
-                    return _FakeResponse(429, headers={"Retry-After": "1"})
+                attempts.append(body["ProviderAssociateNumber"])
+                if throttle:
+                    return _FakeResponse(429, headers={"Retry-After": "120"})
                 npi = SYNTH_OFFICE_NPI if body["ProviderAssociateNumber"] == "000" else SYNTH_CLINICIAN_NPI
                 return _FakeResponse(200, _envelope(make_synthetic_detail(**body, ProviderNpiNumber=npi)))
             raise AssertionError(url)
 
         return handler
 
-    _install_fake_http(monkeypatch, _make_handler(False))
+    _install_fake_http(monkeypatch, _make_handler(False, []))
     plan_ok = _make_plan(tmp_path / "ok", jurisdictions=("WY",), sample_size=0, detail_rate=2.0, max_rate=8.0)
     async with acquire_directory(
         plan_ok, "root-up", _make_binding(), cancel_check=AsyncMock(), progress=AsyncMock(), pause=AsyncMock()
     ) as (_cap, proof_ok):
         assert proof_ok["final_detail_rate_rps"] == round(1.0 / (0.5 * 0.99 * 0.99), 3)
 
-    _install_fake_http(monkeypatch, _make_handler(True))
+    attempts = []
+    _install_fake_http(monkeypatch, _make_handler(True, attempts))
     plan_lim = _make_plan(tmp_path / "lim", jurisdictions=("WY",), sample_size=0, detail_rate=4.0, max_rate=8.0)
-    async with acquire_directory(
-        plan_lim, "root-rate", _make_binding(), cancel_check=AsyncMock(), progress=AsyncMock(), pause=AsyncMock()
-    ) as (_cap2, proof_lim):
-        assert proof_lim["worker_transient_retries"] == 1
-        assert proof_lim["final_detail_rate_rps"] == round(1.0 / (0.375 * 0.99 * 0.99), 3)
+    earliest_retry = datetime.now(UTC) + timedelta(seconds=120)
+    pause = AsyncMock()
+    for _ in range(2):
+        with pytest.raises(SourceProxyUnavailable) as caught:
+            async with acquire_directory(
+                plan_lim, "root-rate", _make_binding(), cancel_check=AsyncMock(), progress=AsyncMock(), pause=pause
+            ):
+                pytest.fail("A throttled capture yielded a dataset")
+        assert datetime.fromisoformat(caught.value.retry_not_before) >= earliest_retry
+        assert pause.await_args.args[0] == caught.value.retry_not_before
+    assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stage", "status"), [("handoff", 401), ("redirect", 403), ("action", 403)])
+async def test_publisher_denial_stops_all_routes_and_future_runs(tmp_path, monkeypatch, stage, status):
+    calls = []
+
+    async def handler(method, url, kwargs):
+        calls.append(url)
+        if stage == "redirect" and len(calls) == 1:
+            return _FakeResponse(302, headers={"Location": "/locator", "Set-Cookie": "session=test"})
+        if stage == "action" and method == "GET":
+            return _FakeResponse(200, headers={"Set-Cookie": "session=test"}, content_type="text/html")
+        return _FakeResponse(status)
+
+    _install_fake_http(monkeypatch, handler)
+    plan = _make_plan(tmp_path)
+    pause = AsyncMock()
+    for run_id, error in (("initial", "access_denied"), ("next", "source_proxy_unavailable")):
+        with pytest.raises(SourceProxyError, match=error):
+            async with acquire_directory(
+                plan, run_id, _make_binding(), cancel_check=AsyncMock(), progress=AsyncMock(), pause=pause
+            ):
+                pytest.fail("A denied capture yielded a dataset")
+        assert pause.await_args.args[0] is None
+    assert len(calls) == (1 if stage == "handoff" else 2)
 
 
 @pytest.mark.asyncio
