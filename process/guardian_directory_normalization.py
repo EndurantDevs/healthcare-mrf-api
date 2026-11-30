@@ -28,7 +28,10 @@ class GuardianPractitionerConflict(ValueError):
 
 def _id(kind, *parts):
     digest = hashlib.sha256(canonical_json(parts).encode()).hexdigest()[:40]
-    return f"guardian-{kind}-{digest}"
+    identifier = f"guardian-{kind}-{digest}"
+    if len(identifier) > 64:
+        raise ValueError("guardian_resource_id_too_long")
+    return identifier
 
 
 def _text(record, key):
@@ -198,7 +201,7 @@ def normalize_guardian_detail(detail, *, facility_practices=None, direct_identit
     if is_facility:
         entity_map = {
             "resourceType": "Organization",
-            "id": _id("facility-office", site["id"]) if facility_practices is not None else _id("office", practice),
+            "id": _id("fac-office", site["id"]) if facility_practices is not None else _id("office", practice),
             "identifier": site["identifier"],
         }
         if name := _text(detail, "ddsPracticeName"):
@@ -293,7 +296,7 @@ def merge_guardian_resources(prior, incoming):
         return prior
     if (prior["resourceType"], prior["id"]) != (incoming["resourceType"], incoming["id"]):
         raise ValueError("guardian_resource_payload_conflict")
-    if prior["id"].startswith(("guardian-facility-site-", "guardian-facility-office-")):
+    if prior["id"].startswith(("guardian-facility-site-", "guardian-fac-office-")):
         return _merge_facility(prior, incoming)
     if prior["resourceType"] == "Location" or prior["id"].startswith("guardian-office-"):
         return _merge_site(prior, incoming)

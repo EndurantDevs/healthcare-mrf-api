@@ -135,7 +135,7 @@ def test_reconcile_retained_edition_clears_conflicts_gaps_and_interrupted_sends(
         assert db.execute("SELECT status FROM request WHERE payload=?", (elite_key,)).fetchone() == ("superseded",)
         assert not reopened.has_gaps()
         assert reopened.covers_tile(canonical_json(["PA", "00002", "PPO", ""]), (40.0, -80.0), 0.5)
-        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert db.execute("PRAGMA user_version").fetchone() == (5,)
 
 
 async def test_alphabetical_prefix_partition_closes_dense_tile(monkeypatch):

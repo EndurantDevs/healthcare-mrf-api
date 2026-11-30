@@ -4,7 +4,7 @@
 import errno
 import json
 import os
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -357,7 +357,9 @@ def failed_retry():
     ("field", "value"),
     [
         ("import_run_id", "wrong-parent"),
-        ("resource_count", 1),
+        ("resource_count", -1),
+        ("validated_at", "2026-11-30T00:00:00Z"),
+        ("dataset_hash", "existing-hash"),
         ("status", "acquiring"),
         ("completion_proof_sha256", "existing-proof"),
         ("canonical_api_base", "https://example.com"),
@@ -365,12 +367,12 @@ def failed_retry():
         ("checkpoint_dataset_id", "candidate"),
     ],
 )
-def test_retry_selection_requires_the_exact_empty_failed_parent(failed_retry, field, value):
+def test_retry_selection_requires_the_exact_unpublished_failed_parent(failed_retry, field, value):
     _, context, header = failed_retry
     assert directory._should_repair_empty_endpoint_dataset_orphan(header, "endpoint", "root", None, "root", context)
     if hasattr(context, field):
         context = replace(context, **{field: value})
-    elif field in header or field == "completion_proof_sha256":
+    elif field in header or field in {"completion_proof_sha256", "validated_at", "dataset_hash"}:
         header[field] = value
     checkpoint_id = value if field == "checkpoint_dataset_id" else None
     with pytest.raises(RuntimeError, match="uncheckpointed_candidate_exists"):
@@ -455,3 +457,151 @@ async def _assert_retry_origin_boundary(monkeypatch, plan, record, candidate, be
     else:
         assert str(failure.value) == "nomi_directory_retained_edition_required"
         origin.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_retry_reclaims_failed_post_handoff_locator_storage(monkeypatch, failed_retry):
+    """A failed unpublished post-handoff locator candidate is reclaimed cleanly on retained retry."""
+    candidate = await _build_retry_candidate(monkeypatch, failed_retry, "validation_failed")
+    _, _, header = failed_retry
+    header["resource_count"] = 42
+    header["candidate_storage_json"] = {
+        "contract": source_storage.NAMED_ISOLATED_CONTRACT,
+        "phase": "prepared",
+        "ordinal": 3,
+    }
+    connection = SimpleNamespace(first=AsyncMock(return_value=header))
+    monkeypatch.setattr(source_policy, "source_transaction", lambda _db: nullcontext())
+    monkeypatch.setattr(source_adapters, "require_source_transaction", Mock())
+    monkeypatch.setattr(source_adapters, "require_generic_source_layout", AsyncMock())
+    monkeypatch.setattr(directory.db, "acquire", lambda: nullcontext(connection))
+    monkeypatch.setattr(directory, "_lock_endpoint_dataset_candidate_admission", AsyncMock())
+    monkeypatch.setattr(directory, "_assert_no_conflicting_endpoint_candidate", AsyncMock(return_value=candidate))
+    reclaim_check = AsyncMock(return_value=True)
+    reclaim_exec = AsyncMock()
+    empty_check = AsyncMock(return_value=False)
+    upsert, reset, prepare = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(source_storage, "has_reclaimable_failed_locator_storage", reclaim_check)
+    monkeypatch.setattr(source_storage, "reclaim_failed_locator_storage", reclaim_exec)
+    monkeypatch.setattr(source_storage, "has_empty_named_root_storage", empty_check)
+    monkeypatch.setattr(directory, "_upsert_endpoint_dataset_candidate", upsert)
+    monkeypatch.setattr(directory, "_reset_new_endpoint_candidate", reset)
+    monkeypatch.setattr(source_storage, "prepare_generic_source_candidate", prepare)
+
+    await directory._ensure_endpoint_dataset_candidate(candidate)
+    reclaim_check.assert_awaited_once_with(directory, candidate, header)
+    reclaim_exec.assert_awaited_once_with(directory, candidate)
+    empty_check.assert_not_awaited()
+    upsert.assert_awaited_once()
+    reset.assert_not_awaited()
+    prepare.assert_not_awaited()
+
+    reclaim_check.return_value = False
+    with pytest.raises(RuntimeError, match="candidate_stale"):
+        await directory._ensure_endpoint_dataset_candidate(candidate)
+    assert reclaim_exec.await_count == 1
+
+    header["validated_at"] = "2026-11-30T00:00:00Z"
+    with pytest.raises(RuntimeError, match="candidate_stale"):
+        await directory._ensure_endpoint_dataset_candidate(candidate)
+
+
+def _prepared_failed_locator_fixture(candidate, schema):
+    identity = source_storage.candidate_identity(directory, candidate)
+    old_prefix = "pdgs_" + ("a" * 32)
+    new_prefix = "pdgs_" + ("b" * 32)
+    old_table_by_kind = {
+        "resource_input": {"schema": schema, "name": f"{old_prefix}_ri"},
+        "witness_input": {"schema": schema, "name": f"{old_prefix}_wi"},
+        **{
+            root: {"schema": schema, "name": f"{old_prefix}_{source_storage._SUFFIXES[root]}"}
+            for root in source_storage.RELATIONS
+        },
+    }
+    previous_binding_map = {
+        "contract": source_storage.NAMED_ISOLATED_CONTRACT,
+        "identity": identity,
+        "phase": "prepared",
+        "ordinal": 3,
+        "resets": {"*": 0},
+        "tables": old_table_by_kind,
+        "auxiliary": None,
+        "relationship_sha256": None,
+        "storage": {"catalog_schema": "mrf", "storage_schema": schema},
+        "admission": None,
+    }
+    header_by_field = {
+        "endpoint_id": candidate.endpoint_id,
+        "acquisition_root_run_id": candidate.acquisition_root_run_id,
+        "import_run_id": candidate.checkpoint_context.retry_of_run_id,
+        "status": "failed",
+        "is_current": False,
+        "published_at": None,
+        "validated_at": None,
+        "dataset_hash": None,
+        "completion_proof_json": None,
+        "completion_proof_sha256": None,
+        "candidate_storage_json": previous_binding_map,
+    }
+    fresh_table_by_kind = {
+        "resource_input": {"schema": schema, "name": f"{new_prefix}_ri"},
+        "witness_input": {"schema": schema, "name": f"{new_prefix}_wi"},
+    }
+    fresh_binding_map = {
+        **previous_binding_map,
+        "phase": "loading",
+        "ordinal": 0,
+        "resets": {},
+        "tables": fresh_table_by_kind,
+    }
+    return identity, previous_binding_map, header_by_field, fresh_table_by_kind, fresh_binding_map
+
+
+@pytest.mark.asyncio
+async def test_reclaim_failed_locator_storage_drops_private_heaps_and_reinitializes(monkeypatch, failed_retry):
+    """Reclaiming failed locator storage drops private heaps, clears proofs, and resets count."""
+    candidate = await _build_retry_candidate(monkeypatch, failed_retry, "validation_failed")
+    schema = "provider_directory_source_nomi"
+    identity, previous_binding_map, header_by_field, fresh_table_by_kind, fresh_binding_map = (
+        _prepared_failed_locator_fixture(candidate, schema)
+    )
+    executed_statements = []
+
+    async def fake_execute(sql, *args):
+        executed_statements.append((sql, args))
+        return "UPDATE 1"
+
+    fake_connection = SimpleNamespace(
+        fetchrow=AsyncMock(return_value=header_by_field),
+        execute=AsyncMock(side_effect=fake_execute),
+    )
+    fake_policy = SimpleNamespace(schema=schema)
+    fake_isolated = source_storage.NamedFHIRSourceStorage(catalog_schema="mrf", storage_schema=schema)
+    fake_publisher = SimpleNamespace(connection=fake_connection, policy=fake_policy, storage_binding=fake_isolated)
+
+    @asynccontextmanager
+    async def fake_owner_tx(_db):
+        token = source_policy._PUBLISHER.set(fake_publisher)
+        try:
+            yield fake_publisher
+        finally:
+            source_policy._PUBLISHER.reset(token)
+
+    monkeypatch.setattr(source_storage, "source_owner_transaction", fake_owner_tx)
+    monkeypatch.setattr(source_storage, "_require_candidate_storage", lambda *_a, **_k: fake_isolated)
+    monkeypatch.setattr(source_storage, "_verify_tables", AsyncMock())
+    monkeypatch.setattr(source_storage, "_create_source_input_heaps", AsyncMock(return_value=fresh_table_by_kind))
+    monkeypatch.setattr(source_storage, "_new_source_binding", lambda *_a, **_k: fresh_binding_map)
+    store_mock = AsyncMock()
+    monkeypatch.setattr(source_storage, "_store", store_mock)
+
+    reclaimed_binding = await source_storage.reclaim_failed_locator_storage(directory, candidate)
+    assert reclaimed_binding == fresh_binding_map
+    expected_old_names = {table["name"] for table in previous_binding_map["tables"].values()}
+    assert len(expected_old_names) == len(source_storage.RELATIONS) + 2
+    drop_statements = [sql for sql, _args in executed_statements if sql.startswith("DROP TABLE ")]
+    assert len(drop_statements) == len(expected_old_names)
+    assert all(any(name in sql for sql in drop_statements) for name in expected_old_names)
+    assert any("provider_directory_dataset_proof_shard" in sql for sql, _args in executed_statements)
+    assert any("SET resource_count=0" in sql for sql, _args in executed_statements)
+    store_mock.assert_awaited_once_with(fake_connection, fake_policy, identity, previous_binding_map, fresh_binding_map)
