@@ -408,8 +408,14 @@ async def test_unindexed_provider_only_projection_staging_deduplicates_and_index
                 schema_name,
             )
             index_names = {entry["indexname"] for entry in indexes}
-            assert "provider_only_identity_idx" in index_names
+            assert "provider_only_identity_idx" not in index_names
             assert "network_provider_only_evidence_pkey" in index_names
+            reloptions = await connection.fetchval(
+                "SELECT c.reloptions FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+                "WHERE n.nspname=$1 AND c.relname='network_provider_only_evidence'",
+                schema_name,
+            )
+            assert reloptions is not None and "autovacuum_enabled=false" in reloptions
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
         await connection.close()
@@ -456,6 +462,47 @@ async def test_typed_source_stage_multi_source_bindings_dedup_and_conflict():
             with pytest.raises(ValueError, match="office_collision"):
                 await typed_stage._bindings(connection, ["pg_temp.conf_a", "pg_temp.conf_b"])
     finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_copy_typed_offices_creates_narrow_index_and_disables_autovacuum():
+    """Typed office copy creates a 3-column typed_office_location_idx and disables autovacuum."""
+    connection = await asyncpg.connect(_test_dsn())
+    candidate_schema = "typed_office_idx_test_" + uuid4().hex
+    binding_ddl = (
+        "provider_system text,provider_id text,location_id uuid,"
+        "location_key varchar(64),entity_type text,entity_id text"
+    )
+    try:
+        await connection.execute(f'CREATE SCHEMA "{candidate_schema}"')
+        async with connection.transaction():
+            await connection.execute(f"CREATE TEMP TABLE staged_offices({binding_ddl})")
+            await connection.execute(
+                "INSERT INTO pg_temp.staged_offices VALUES('npi','1234567893',$1,'office-a','npi','1234567893')",
+                uuid4(),
+            )
+            fake_stage = SimpleNamespace(office_matches=SimpleNamespace(table_name="staged_offices"))
+            await typed_stage._copy_typed_offices(connection, SimpleNamespace(schema_name=candidate_schema), fake_stage)
+            index_columns = await connection.fetchval(
+                """SELECT ARRAY(
+                  SELECT a.attname FROM unnest(i.indkey::smallint[]) WITH ORDINALITY k(attnum, pos)
+                  JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum ORDER BY k.pos
+                ) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                JOIN pg_index i ON i.indrelid=c.oid JOIN pg_class ic ON ic.oid=i.indexrelid
+                WHERE n.nspname=$1 AND c.relname='provider_location_binding'
+                  AND ic.relname='typed_office_location_idx'""",
+                candidate_schema,
+            )
+            assert index_columns == ["location_key", "provider_system", "provider_id"]
+            reloptions = await connection.fetchval(
+                "SELECT c.reloptions FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+                "WHERE n.nspname=$1 AND c.relname='provider_location_binding'",
+                candidate_schema,
+            )
+            assert reloptions is not None and "autovacuum_enabled=false" in reloptions
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{candidate_schema}" CASCADE')
         await connection.close()
 
 

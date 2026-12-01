@@ -517,6 +517,7 @@ async def _copy_typed_offices(connection, copy_target, stage):
             f"CREATE TABLE {target_relation}("
             "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,"
             "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL)"
+            " WITH (autovacuum_enabled = false)"
         )
         async with build_settings_scope(connection):
             await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation}")
@@ -526,7 +527,7 @@ async def _copy_typed_offices(connection, copy_target, stage):
             await connection.execute(
                 "CREATE INDEX typed_office_location_idx ON "
                 + target_relation
-                + "(location_key,provider_system,provider_id,entity_type,entity_id)"
+                + "(location_key,provider_system,provider_id)"
             )
             await connection.execute("ANALYZE " + target_relation)
         return
@@ -549,7 +550,7 @@ async def _copy_typed_offices(connection, copy_target, stage):
             await connection.execute(
                 "CREATE INDEX typed_office_location_idx ON "
                 + target_relation
-                + "(location_key,provider_system,provider_id,entity_type,entity_id)"
+                + "(location_key,provider_system,provider_id)"
             )
         await connection.execute("ANALYZE " + target_relation)
 
