@@ -446,31 +446,22 @@ async def _create_typed_schema_fixture(connection, *, capture_num, dataset_id):
     from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
     from process.network_fhir_typed_contract import graph_document
     from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
-    from process.registry_fhir_catalog_observation import FHIRCatalogObservationDigests
+    from process.registry_fhir_catalog_observation import RESOURCE_TYPES
     from process.registry_fhir_catalog_observed_source import build_fhir_catalog_observation_descriptor
     from process.registry_source_recipe_store import RegistrySourceMembershipRecipe
     from tests.test_network_fhir_source_witness_contract import origin_fields
     from tests.test_registry_fhir_catalog_sources import descriptor as catalog_descriptor
     from tests.test_registry_fhir_catalog_sources import published_row, read_profile
 
-    observed = FHIRCatalogObservationDigests()
-    observed.add(
-        {
-            "resource_type": "PractitionerRole",
-            "resource_id": "role-one",
-            "payload_hash": "e" * 64,
-            "payload_json": {"resourceType": "PractitionerRole", "id": "role-one"},
-        }
-    )
-    families = observed.document()
+    families_by_kind = {kind: {"rows": int(kind == "PractitionerRole"), "sha256": "e" * 64} for kind in RESOURCE_TYPES}
     catalog = build_fhir_catalog_observation_descriptor(
         read_profile(),
         published_row(dataset_id=dataset_id, resource_count=1),
         catalog_descriptor()["tables"],
         ("https://directory.example.test/fhir/", ["alias-a", "alias-b"]),
-        families,
+        families_by_kind,
     )
-    counts = tuple(sorted((kind, family["rows"]) for kind, family in families.items()))
+    counts = tuple(sorted((kind, family["rows"]) for kind, family in families_by_kind.items()))
     origin = origin_fields() | {
         "schema_name": catalog["coordinates"]["dataset_schema"],
         "source_id": catalog["coordinates"]["source_id"],
@@ -481,7 +472,7 @@ async def _create_typed_schema_fixture(connection, *, capture_num, dataset_id):
         "resource_relation": catalog["tables"]["resource"],
         "semantic_projection_as_of": "2026-10-01",
         "resource_counts": counts,
-        "resource_hashes": tuple(sorted((kind, family["sha256"]) for kind, family in families.items())),
+        "resource_hashes": tuple(sorted((kind, family["sha256"]) for kind, family in families_by_kind.items())),
         "descriptor_counts": counts,
     }
     graph_doc = graph_document(

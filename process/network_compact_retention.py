@@ -179,6 +179,9 @@ def _named_relations(document):
         if type(schema) is str and type(table) is str:
             relation = CompactAddressRelation(schema, table)
             relations.add((relation.schema_name, relation.table_name))
+        elif type(schema) is str and schema.startswith("registry_native_provider_"):
+            relation = CompactAddressRelation(schema, "provider_fact")
+            relations.add((relation.schema_name, relation.table_name))
         tables = document.get("tables")
         if type(schema) is str and type(tables) is dict:
             for table_name in tables.values():

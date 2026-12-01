@@ -543,7 +543,10 @@ async def _seal_import_network_candidate(connection, copy_target, options_by_nam
         load_named_network_preparation,
         validate_named_network_preparation,
     )
-    from process.registry_network_import_runtime import freeze_network_import_preparation
+    from process.registry_network_import_runtime import (
+        freeze_network_import_preparation,
+        vacuum_freeze_handoff_tables,
+    )
 
     try:
         return await validate_named_network_preparation(connection, copy_target, **options_by_name)
@@ -556,6 +559,7 @@ async def _seal_import_network_candidate(connection, copy_target, options_by_nam
         handoff = await load_named_network_preparation(
             connection, copy_target.candidate_id, control_schema=options_by_name["control_schema"]
         )
+    await vacuum_freeze_handoff_tables(connection, handoff)
     await freeze_network_import_preparation(freeze_preparation, handoff, options_by_name["roles"])
     try:
         return await validate_named_network_preparation(connection, copy_target, **options_by_name)

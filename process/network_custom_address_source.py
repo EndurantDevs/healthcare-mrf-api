@@ -192,7 +192,9 @@ async def _build_heaps(connection, recipe, schema_name, control, office_inputs):
     # Validate the existing native key; retention keeps every original column.
     await _projection_columns(connection, base_table)
     await _create_artifact_schema(connection, schema_name)
-    await connection.execute(f"CREATE TABLE {address_table} (LIKE {base_table} INCLUDING DEFAULTS)")
+    await connection.execute(
+        f"CREATE TABLE {address_table} (LIKE {base_table} INCLUDING DEFAULTS) WITH (autovacuum_enabled = false)"
+    )
     await connection.execute(f"ALTER TABLE {address_table} ADD PRIMARY KEY(location_key)")
     # The same bounded binary spool supplies every row of the new heap; both COPY counts are checked.
     await _copy_projection_rows(
@@ -203,7 +205,7 @@ async def _build_heaps(connection, recipe, schema_name, control, office_inputs):
     await connection.execute(f"""CREATE TABLE {namespace}.provider_location_binding(
       provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,
       location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL,
-      PRIMARY KEY(provider_system,provider_id,location_id))""")
+      PRIMARY KEY(provider_system,provider_id,location_id)) WITH (autovacuum_enabled = false)""")
     npi_check = (
         f"EXISTS(SELECT 1 FROM {npi_table} npi WHERE npi.npi=custom.provider_id::bigint)" if npi_table else "false"
     )

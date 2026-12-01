@@ -257,7 +257,7 @@ async def _bindings(
     await connection.execute(f"""CREATE TABLE IF NOT EXISTS {namespace}.provider_location_binding(
       provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,
       location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL,
-      PRIMARY KEY(provider_system,provider_id,location_id))""")
+      PRIMARY KEY(provider_system,provider_id,location_id)) WITH (autovacuum_enabled = false)""")
     binding_relation = f"{custom_namespace}.provider_location_binding"
     bindings = None
     has_verified_mapping = source_stage is not None and source_stage.office_matches is not None

@@ -129,7 +129,7 @@ async def _create_inventory(connection, relation):
       fhir_scope_value text,
       CHECK((source_system='fhir' AND fhir_scope_key IS NOT NULL AND fhir_scope_value IS NOT NULL
           AND fhir_scope_key IN ('capture_sha256','alias_scope','source_generation') AND octet_length(fhir_scope_value) BETWEEN 1 AND 512)
-        OR (source_system<>'fhir' AND fhir_scope_key IS NULL AND fhir_scope_value IS NULL)))""")
+        OR (source_system<>'fhir' AND fhir_scope_key IS NULL AND fhir_scope_value IS NULL))) WITH (autovacuum_enabled = false)""")
     await connection.execute(
         f"CREATE INDEX source_inventory_scope_idx ON {relation} "
         f"({','.join((*_SCOPE_FIELDS, 'fhir_scope_key', 'fhir_scope_value'))})"
