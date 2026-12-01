@@ -38,6 +38,7 @@ class CMSNetworkScope:
     source_generation: dict
     excluded_network_ids: tuple[int, ...] | None = None
     read_relations: tuple = ()
+    retained_source_sql: str | None = None
 
 
 def _mapped_networks(scope, *, include_all=False):
@@ -93,10 +94,13 @@ def _membership_pairs(scope):
     """Reconstruct the retained source evidence, then require the same effective office pair."""
     fields_by_name = cms_provider_sql_fields(5)
     fields_by_name.update(_source_witness_fields(scope.source_pin, False))
+    canonical = '"' + scope.manifest.schema_name + '"'
+    retained_source = scope.retained_source_sql or f"{canonical}.network_membership_source"
     sql = _MEMBERSHIP_PAIRS.format(
         **fields_by_name,
         schema=scope.source_schema,
-        canonical='"' + scope.manifest.schema_name + '"',
+        canonical=canonical,
+        retained_source=retained_source,
         mapped=_mapped_networks(scope),
     )
     return re.sub(r"\$(\d+)", lambda match: {"1": ":dataset_id", "5": "'cms-npd'", "6": ":release_id"}[match[1]], sql)
@@ -149,7 +153,7 @@ _MEMBERSHIP_PAIRS = """WITH page AS (
  SELECT *,encode(sha256(convert_to(({provider_evidence})::text,'UTF8')),'hex') AS evidence_id FROM pairs
 )
 SELECT evidenced.* FROM evidenced
-JOIN {canonical}.network_membership_source retained USING(network_id,provider_system,provider_id,evidence_id)
+JOIN {retained_source} retained USING(network_id,provider_system,provider_id,evidence_id)
 JOIN {canonical}.network_membership effective USING(network_id,provider_system,provider_id)
 JOIN {canonical}.provider_location_binding office USING(provider_system,provider_id)
 WHERE retained.location_id=evidenced.site_id AND effective.location_id=evidenced.site_id
@@ -239,14 +243,32 @@ async def _require_membership_tables(session, scope, query):
         query.kind == "plans" and query.shape == "relationships"
     ):
         return
+    if scope.retained_source_sql is None:
+        raise DirectoryReadError(503)
     for namespace, table in (
         (scope.source_schema, "provider_directory_cms_npd_resource_witness"),
-        ('"' + scope.manifest.schema_name + '"', "network_membership_source"),
         ('"' + scope.manifest.schema_name + '"', "network_membership"),
         ('"' + scope.manifest.schema_name + '"', "provider_location_binding"),
     ):
         if await session.scalar(text("SELECT to_regclass(:relation)"), {"relation": namespace + "." + table}) is None:
             raise DirectoryReadError(503)
+
+
+def _cms_scope_parameters(manifest, recipe, source_pin, query):
+    parameters_by_name = dict(
+        zip(
+            (f"scope_{index}" for index in range(1, 8)),
+            (manifest.approved_custom_revision, *recipe.binding_coordinates.sql_parameters),
+        )
+    )
+    parameters_by_name.update(
+        scope_network_ids=None if query.network_ids is None else list(query.network_ids),
+        scope_alias=source_pin.alias_scope,
+    )
+    if query.excluded_network_ids is not None:
+        parameters_by_name["scope_excluded_network_ids"] = list(query.excluded_network_ids)
+    bindings = APPROVED_NETWORK_BINDINGS_SQL.format(namespace='"' + registry_schema() + '"')
+    return re.sub(r"\$(\d+)", lambda match: ":scope_" + match[1], bindings), parameters_by_name
 
 
 async def pin_cms_network_scope(session, schema, query, generation):
@@ -278,20 +300,10 @@ async def pin_cms_network_scope(session, schema, query, generation):
             api_read=True,
         )
         generation = await _scope_source_generation(session, schema, source_pin, recipe)
-        parameters_by_name = dict(
-            zip(
-                (f"scope_{index}" for index in range(1, 8)),
-                (manifest.approved_custom_revision, *recipe.binding_coordinates.sql_parameters),
-            )
-        )
-        parameters_by_name.update(
-            scope_network_ids=None if query.network_ids is None else list(query.network_ids),
-            scope_alias=source_pin.alias_scope,
-        )
-        if query.excluded_network_ids is not None:
-            parameters_by_name["scope_excluded_network_ids"] = list(query.excluded_network_ids)
-        bindings = APPROVED_NETWORK_BINDINGS_SQL.format(namespace='"' + registry_schema() + '"')
-        bindings = re.sub(r"\$(\d+)", lambda match: ":scope_" + match[1], bindings)
+        bindings, parameters_by_name = _cms_scope_parameters(manifest, recipe, source_pin, query)
+        from process.registry_source_retention import resolve_retained_source
+
+        retained_source_sql, _ = await resolve_retained_source(driver, manifest.schema_name)
         scope = CMSNetworkScope(
             manifest,
             bindings,
@@ -300,6 +312,7 @@ async def pin_cms_network_scope(session, schema, query, generation):
             source_pin,
             generation,
             query.excluded_network_ids,
+            retained_source_sql=retained_source_sql,
         )
         if query.excluded_network_ids is not None and query.network_ids is None:
             return scope

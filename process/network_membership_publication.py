@@ -71,7 +71,7 @@ def _publication_snapshot_tables(candidate, report):
     from process.network_compact_readiness import compact_serving_heaps, is_compact_candidate
     from process.registry_source_contribution_store import CONTRIBUTION_TABLE, verify_registry_source_contributions
     from process.registry_source_inventory_reference import source_inventory_heaps
-    from process.registry_source_retention import SOURCE_TABLE, verify_registry_source_retention
+    from process.registry_source_retention import retention_tables, verify_registry_source_retention
 
     schema = candidate["schema_name"]
     _identifier(schema)
@@ -79,8 +79,9 @@ def _publication_snapshot_tables(candidate, report):
     required_tables.update(
         compact_serving_heaps(candidate) if is_compact_candidate(candidate) else {"entity_address_unified"}
     )
-    if verify_registry_source_retention(candidate) is not None:
-        required_tables.add(SOURCE_TABLE)
+    retention = verify_registry_source_retention(candidate)
+    if retention is not None:
+        required_tables.update(retention_tables(retention))
     if verify_registry_source_contributions(candidate) is not None:
         required_tables.add(CONTRIBUTION_TABLE)
     required_tables.update(source_inventory_heaps(candidate))

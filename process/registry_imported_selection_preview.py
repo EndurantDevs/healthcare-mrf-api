@@ -40,8 +40,8 @@ from process.registry_source_observation_store import _TRIM_CHARACTERS, _namespa
 from process.registry_source_recipe_composition import RegistrySourceCompositionError, _require_recipe_custody
 from process.registry_source_recipe_store import RegistrySourceRecipeError, resolve_retained_registry_source_recipes
 from process.registry_source_retention import (
-    SOURCE_TABLE,
     RegistrySourceRetentionError,
+    retained_source_memberships_sql,
     verify_registry_source_retention,
 )
 from process.registry_source_selection_receipt import (
@@ -228,7 +228,7 @@ async def _recipe_impact(connection, recipe, command, staging, control_schema):
     return {field: counts[field] for field in ("mapped_rows", "omitted_rows", "unresolved_rows")}
 
 
-def _retained_impact_sql(namespace, staging, source_schema):
+def _retained_impact_sql(namespace, staging, retained_source_sql):
     """Compare source mapping semantics and count raw imported offices, never effective output."""
     bindings = "record_key,record_json-'revision'-'created_at' AS document"
     return f"""WITH {_prospective_sql(namespace, staging)}, changed_bindings AS (
@@ -241,7 +241,7 @@ def _retained_impact_sql(namespace, staging, source_schema):
        EXCEPT SELECT {bindings} FROM prospective WHERE record_kind='network_binding')
     ), counted AS (
       SELECT count(*) AS source_rows,count(*) FILTER(WHERE network.record_key IS NULL) AS unresolved_rows
-      FROM {source_schema}.{SOURCE_TABLE} source
+      FROM {retained_source_sql} source
       LEFT JOIN prospective network ON network.record_kind='network'
         AND network.record_key=source.network_id::text
         AND network.record_json->'archived'='false'::jsonb
@@ -265,7 +265,7 @@ async def _retained_source_impact(connection, command, staging, manifest, contro
     if retention is None or selection is None:
         return {"status": "unavailable"}
     counts = await connection.fetchrow(
-        _retained_impact_sql(namespace, staging, _namespace(manifest.schema_name)),
+        _retained_impact_sql(namespace, staging, retained_source_memberships_sql(manifest.schema_name, retention)),
         command.expected_approved_revision,
         manifest.approved_custom_revision,
     )

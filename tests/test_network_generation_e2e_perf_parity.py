@@ -469,6 +469,7 @@ async def test_materialize_composition_skips_order_idx_only_for_independent(monk
     await comp_stage.materialize_registry_composition(conn, copy_target, cmd_stage, control_schema="mrf")
     if is_independent:
         create_order.assert_not_awaited()
+        assert any("network_membership_network_idx" in stmt for stmt in executed_statements)
     else:
         create_order.assert_awaited_once()
     assert any("network_membership_projection_idx" in stmt for stmt in executed_statements)

@@ -14,9 +14,85 @@ from process.network_membership_copy import MembershipCopyTarget
 
 SUMMARY_KEY = "registry_source_retention"
 SOURCE_TABLE = "network_membership_source"
+SUPPRESSED_SOURCE_TABLE = "network_membership_suppressed"
+ADDED_MEMBERSHIP_TABLE = "network_membership_added"
 MAX_RECEIPT_BYTES = 4096
 _COUNTERS = {"source_rows", "add_rows", "remove_rows", "suppressed_source_rows", "effective_rows"}
 _FIELDS = _COUNTERS | {"component", "revision", "table_name", "source_generation_sha256"}
+_TABLE_BY_REVISION = {1: SOURCE_TABLE, 2: "network_membership"}
+
+
+def retention_tables(receipt) -> tuple[str, ...]:
+    """Return the candidate schema's retained source storage tables for one validated receipt."""
+    return (SOURCE_TABLE,) if receipt["revision"] == 1 else (SUPPRESSED_SOURCE_TABLE, ADDED_MEMBERSHIP_TABLE)
+
+
+def retained_source_memberships_sql(schema_name: str, receipt: Mapping) -> str:
+    """Render the exact retained source membership multiset SQL expression for revision 1 or 2."""
+    from process.network_address_projection import _identifier
+
+    namespace = _identifier(schema_name)
+    if receipt["revision"] == 1:
+        return f"{namespace}.{SOURCE_TABLE}"
+    effective = f"{namespace}.network_membership"
+    has_added = bool(receipt["add_rows"])
+    has_suppressed = bool(receipt["suppressed_source_rows"])
+    if not has_added and not has_suppressed:
+        return effective
+    if not has_added:
+        return f"(SELECT * FROM {effective} UNION ALL SELECT * FROM {namespace}.{SUPPRESSED_SOURCE_TABLE})"
+    if not has_suppressed:
+        return f"(SELECT * FROM {effective} EXCEPT ALL SELECT * FROM {namespace}.{ADDED_MEMBERSHIP_TABLE})"
+    return (
+        f"((SELECT * FROM {effective} EXCEPT ALL SELECT * FROM {namespace}.{ADDED_MEMBERSHIP_TABLE}) "
+        f"UNION ALL SELECT * FROM {namespace}.{SUPPRESSED_SOURCE_TABLE})"
+    )
+
+
+async def resolve_retained_source(connection, schema_name: str, receipt: Mapping | None = None):
+    """Resolve the retained source SQL expression and underlying physical relations for a candidate schema."""
+    from process.network_address_projection import _identifier
+
+    namespace = _identifier(schema_name)
+    if receipt is not None:
+        source_sql = retained_source_memberships_sql(schema_name, receipt)
+        if receipt["revision"] == 1:
+            return source_sql, (f"{namespace}.{SOURCE_TABLE}",)
+        return source_sql, (
+            f"{namespace}.network_membership",
+            f"{namespace}.{SUPPRESSED_SOURCE_TABLE}",
+            f"{namespace}.{ADDED_MEMBERSHIP_TABLE}",
+        )
+    legacy_relation = f"{namespace}.{SOURCE_TABLE}"
+    suppressed_relation = f"{namespace}.{SUPPRESSED_SOURCE_TABLE}"
+    added_relation = f"{namespace}.{ADDED_MEMBERSHIP_TABLE}"
+    storage_kind = await connection.fetchval(
+        "SELECT CASE "
+        "WHEN to_regclass($1) IS NOT NULL THEN 'legacy' "
+        "WHEN to_regclass($2) IS NOT NULL AND to_regclass($3) IS NOT NULL THEN 'delta' "
+        "ELSE NULL END",
+        legacy_relation,
+        suppressed_relation,
+        added_relation,
+    )
+    if storage_kind in (True, "legacy"):
+        return legacy_relation, (legacy_relation,)
+    if storage_kind != "delta":
+        return None, ()
+    delta_flags = await connection.fetchrow(
+        f"SELECT EXISTS(SELECT FROM {suppressed_relation}) AS has_suppressed, "
+        f"EXISTS(SELECT FROM {added_relation}) AS has_added"
+    )
+    receipt_by_field = {
+        "revision": 2,
+        "suppressed_source_rows": 1 if delta_flags["has_suppressed"] else 0,
+        "add_rows": 1 if delta_flags["has_added"] else 0,
+    }
+    return retained_source_memberships_sql(schema_name, receipt_by_field), (
+        f"{namespace}.network_membership",
+        suppressed_relation,
+        added_relation,
+    )
 
 
 class RegistrySourceRetentionError(ValueError):
@@ -49,9 +125,9 @@ def validate_registry_source_retention_receipt(receipt) -> dict:
             type(receipt["component"]) is not str
             or receipt["component"] != SUMMARY_KEY
             or type(receipt["revision"]) is not int
-            or receipt["revision"] != 1
+            or receipt["revision"] not in _TABLE_BY_REVISION
             or type(receipt["table_name"]) is not str
-            or receipt["table_name"] != SOURCE_TABLE
+            or receipt["table_name"] != _TABLE_BY_REVISION[receipt["revision"]]
             or type(receipt["source_generation_sha256"]) is not str
             or re.fullmatch(r"[0-9a-f]{64}", receipt["source_generation_sha256"]) is None
             or any(type(receipt[field]) is not int or not 0 <= receipt[field] < 2**63 for field in _COUNTERS)
@@ -173,6 +249,16 @@ async def retain_registry_source_memberships(connection, copy_target, stage, *, 
         if receipt is None:
             raise RegistrySourceRetentionError("registry_source_retention_unregistered")
         stage_relation = _stage_relation(stage, receipt)
+        if receipt["revision"] == 2:
+            try:
+                if await connection.fetchval(f"SELECT count(*) FROM {stage_relation}") != receipt["source_rows"]:
+                    raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
+                effective_relation = f'"{copy_target.schema_name}".network_membership'
+                if await connection.fetchval(f"SELECT EXISTS(SELECT FROM {effective_relation})"):
+                    await verify_registry_source_retention_rows(connection, copy_target, candidate, source_stage=stage)
+            except asyncpg.PostgresError as error:
+                raise RegistrySourceRetentionError("registry_source_retention_source_invalid") from error
+            return receipt
         source_relation = f'"{copy_target.schema_name}".{SOURCE_TABLE}'
         try:
             await connection.execute(f"LOCK TABLE {source_relation} IN ACCESS EXCLUSIVE MODE")
@@ -194,6 +280,41 @@ async def retain_registry_source_memberships(connection, copy_target, stage, *, 
         return receipt
 
 
+async def _verify_delta_retention_rows(connection, copy_target, candidate, receipt, *, source_stage=None):
+    namespace = f'"{copy_target.schema_name}"'
+    effective_relation = f"{namespace}.network_membership"
+    suppressed_relation = f"{namespace}.{SUPPRESSED_SOURCE_TABLE}"
+    added_relation = f"{namespace}.{ADDED_MEMBERSHIP_TABLE}"
+    await connection.execute(
+        f"LOCK TABLE {effective_relation},{suppressed_relation},{added_relation} IN ACCESS SHARE MODE"
+    )
+    if candidate["state"] == "open" and not await connection.fetchval(
+        f"SELECT EXISTS(SELECT FROM {effective_relation})"
+    ):
+        stage_relation = _stage_relation(source_stage, receipt)
+        if await connection.fetchval(f"SELECT count(*) FROM {stage_relation}") != receipt["source_rows"]:
+            raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
+        if receipt["effective_rows"] == 0:
+            counts = await connection.fetchrow(
+                f"SELECT (SELECT count(*) FROM {suppressed_relation}) AS suppressed,"
+                f"(SELECT count(*) FROM {added_relation}) AS added"
+            )
+            if (counts["suppressed"], counts["added"]) not in ((0, 0), (receipt["suppressed_source_rows"], 0)):
+                raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
+        return
+    counts = await connection.fetchrow(
+        f"SELECT (SELECT count(*) FROM {effective_relation}) AS effective,"
+        f"(SELECT count(*) FROM {suppressed_relation}) AS suppressed,"
+        f"(SELECT count(*) FROM {added_relation}) AS added"
+    )
+    if (counts["effective"], counts["suppressed"], counts["added"]) != (
+        receipt["effective_rows"],
+        receipt["suppressed_source_rows"],
+        receipt["add_rows"],
+    ):
+        raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
+
+
 async def verify_registry_source_retention_rows(connection, copy_target, candidate, *, source_stage=None):
     """Check the native source row count before sealing."""
     receipt = verify_registry_source_retention(candidate)
@@ -208,16 +329,21 @@ async def verify_registry_source_retention_rows(connection, copy_target, candida
         or any(str(candidate[field]) != getattr(copy_target, field) for field in fields)
     ):
         raise RegistrySourceRetentionError("registry_source_retention_scope_invalid")
-    source_relation = f'"{copy_target.schema_name}".{SOURCE_TABLE}'
     if candidate["state"] == "open" and source_stage is None:
         raise RegistrySourceRetentionError("registry_source_retention_stage_required")
     from process.network_phase_transactions import optional_build_settings_scope
 
     try:
-        await _require_source_retention_lock(connection, source_relation)
         async with optional_build_settings_scope(connection):
-            if await connection.fetchval(f"SELECT count(*) FROM {source_relation}") != receipt["source_rows"]:
-                raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
+            if receipt["revision"] == 2:
+                await _verify_delta_retention_rows(
+                    connection, copy_target, candidate, receipt, source_stage=source_stage
+                )
+            else:
+                source_relation = f'"{copy_target.schema_name}".{SOURCE_TABLE}'
+                await _require_source_retention_lock(connection, source_relation)
+                if await connection.fetchval(f"SELECT count(*) FROM {source_relation}") != receipt["source_rows"]:
+                    raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
     except asyncpg.PostgresError as error:
         raise RegistrySourceRetentionError("registry_source_retention_source_invalid") from error
     return receipt

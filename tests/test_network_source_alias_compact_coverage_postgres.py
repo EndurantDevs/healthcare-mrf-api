@@ -79,11 +79,14 @@ async def _physical_addresses(context, manifest, networks):
 
 
 async def _assert_exact_alias_rows(context, manifest):
+    from process.registry_source_retention import resolve_retained_source
+
     namespace = compact_identifier(manifest.schema_name)
     async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
+        source_sql, _ = await resolve_retained_source(context.coverage_reader, manifest.schema_name)
+        assert source_sql is not None
         counts = await context.coverage_reader.fetchrow(
-            f"SELECT count(*),count(DISTINCT location_id),count(DISTINCT evidence_id) "
-            f"FROM {namespace}.network_membership_source"
+            f"SELECT count(*),count(DISTINCT location_id),count(DISTINCT evidence_id) FROM {source_sql} retained"
         )
         assert tuple(counts) == (2, 2, 2)
         bindings = await context.coverage_reader.fetchrow(

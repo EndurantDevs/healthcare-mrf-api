@@ -39,13 +39,18 @@ async def _has_pair_key_index(connection, relation, *, primary=False):
         """SELECT EXISTS(SELECT FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
         JOIN pg_am am ON am.oid=c.relam WHERE i.indrelid=to_regclass($1)
           AND i.indisvalid AND i.indisready AND i.indislive AND (NOT $3::boolean OR i.indisprimary)
-          AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts=3 AND i.indnatts=3
-          AND am.amname='btree' AND NOT EXISTS(SELECT FROM unnest(i.indoption) option WHERE option<>0)
+          AND i.indpred IS NULL AND i.indexprs IS NULL
+          AND ((NOT $3::boolean AND i.indnkeyatts>=3) OR (i.indnkeyatts=3 AND i.indnatts=3))
+          AND am.amname='btree'
+          AND NOT EXISTS(SELECT FROM unnest(i.indoption) WITH ORDINALITY o(option,n) WHERE o.n<=3 AND o.option<>0)
           AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(attnum,n)
-            JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum ORDER BY k.n)=$2::text[]
-          AND ARRAY(SELECT collation_oid FROM unnest(i.indcollation) WITH ORDINALITY v(collation_oid,n) ORDER BY n)
+            JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
+            WHERE k.n<=3 ORDER BY k.n)=$2::text[]
+          AND ARRAY(SELECT collation_oid FROM unnest(i.indcollation) WITH ORDINALITY v(collation_oid,n)
+            WHERE v.n<=3 ORDER BY v.n)
             =ARRAY(SELECT a.attcollation FROM unnest(i.indkey) WITH ORDINALITY k(attnum,n)
-              JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum ORDER BY k.n))""",
+              JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
+              WHERE k.n<=3 ORDER BY k.n))""",
         relation,
         _KEYS.split(","),
         primary,
@@ -54,16 +59,22 @@ async def _has_pair_key_index(connection, relation, *, primary=False):
 
 async def has_binding_domain_difference(connection, receipt, carrier):
     """Compare the complete binding set in indexed ranges, including expected-only tails."""
+    from process.registry_source_retention import resolve_retained_source
+
     namespace = _identifier(receipt.target.schema_name)
-    source_relation = namespace + ".network_membership_source"
+    source_sql, physical_relations = await resolve_retained_source(connection, receipt.target.schema_name)
     actual_relation = namespace + ".provider_location_binding"
-    if not await _has_pair_key_index(connection, source_relation) or not await _has_pair_key_index(
-        connection, actual_relation, primary=True
-    ):
+    required_relations = () if source_sql is None else tuple(rel for rel in physical_relations if rel in source_sql)
+    has_pair_indexes = source_sql is not None and bool(required_relations)
+    for relation in required_relations:
+        if not await _has_pair_key_index(connection, relation):
+            has_pair_indexes = False
+            break
+    if not has_pair_indexes or not await _has_pair_key_index(connection, actual_relation, primary=True):
         raise ValueError("registry_typed_binding_domain_index_required")
     custom = _APPROVED_CTE.format(control=_identifier(receipt.control_schema)) + f"SELECT {_KEYS} FROM custom"
     queries = (
-        f"SELECT DISTINCT ON ({_KEYS}) {_KEYS} FROM {source_relation} ORDER BY {_KEYS}",
+        f"SELECT DISTINCT ON ({_KEYS}) {_KEYS} FROM {source_sql} source_rows ORDER BY {_KEYS}",
         custom,
         carrier.canonical_binding_sql,
         f"SELECT {_KEYS} FROM {actual_relation}",

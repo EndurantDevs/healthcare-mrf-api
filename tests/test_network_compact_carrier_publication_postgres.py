@@ -324,10 +324,12 @@ async def _remove_offices(fixture, reviewed, first_pin):
     await _publish_registered(fixture, second)
     new_pin, new_rows = await _read(fixture)
     assert new_pin.generation_id > first_pin.generation_id and new_rows == []
+    from process.registry_source_retention import resolve_retained_source
+
     assert await fixture.connection.fetchval(f'SELECT count(*) FROM "{second.schema_name}".network_membership') == 0
-    assert (
-        await fixture.connection.fetchval(f'SELECT count(*) FROM "{second.schema_name}".network_membership_source') == 1
-    )
+    second_source_sql, _ = await resolve_retained_source(fixture.connection, second.schema_name)
+    assert second_source_sql is not None
+    assert await fixture.connection.fetchval(f"SELECT count(*) FROM {second_source_sql} retained") == 1
 
 
 async def _assert_native_projection(fixture, copy_target, retained_source, offices):
@@ -356,13 +358,15 @@ async def _assert_native_projection(fixture, copy_target, retained_source, offic
         await fixture.connection.fetchval(f'SELECT count(*) FROM "{copy_target.schema_name}".entity_address_unified')
         == 2
     )
+    from process.registry_source_retention import resolve_retained_source
+
     columns = "network_id,provider_system,provider_id,location_id,evidence_id"
     original = await fixture.connection.fetch(
         f'SELECT {columns} FROM "{retained_source.predecessor.schema_name}".network_membership ORDER BY {columns}'
     )
-    actual = await fixture.connection.fetch(
-        f'SELECT {columns} FROM "{copy_target.schema_name}".network_membership_source ORDER BY {columns}'
-    )
+    source_sql, _ = await resolve_retained_source(fixture.connection, copy_target.schema_name)
+    assert source_sql is not None
+    actual = await fixture.connection.fetch(f"SELECT {columns} FROM {source_sql} retained ORDER BY {columns}")
     assert len(actual) == 1 and actual == original
     carrier = json.loads(
         await fixture.connection.fetchval(

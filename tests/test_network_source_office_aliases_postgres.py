@@ -552,9 +552,11 @@ async def _assert_selected_aliases(context, original):
         assert page["total_count"] == 1 and len(page["providers"][0]["locations"]) == 1
         aliases_by_network[network_id] = page["providers"][0]["locations"][0]["location_id"]
     assert len(set(aliases_by_network.values())) == 2
-    source_rows = await fixture.connection.fetch(
-        f'SELECT location_id,evidence_id FROM "{original.schema_name}".network_membership_source'
-    )
+    from process.registry_source_retention import resolve_retained_source
+
+    source_sql, _ = await resolve_retained_source(fixture.connection, original.schema_name)
+    assert source_sql is not None
+    source_rows = await fixture.connection.fetch(f"SELECT location_id,evidence_id FROM {source_sql} retained")
     assert {str(binding_record["location_id"]) for binding_record in source_rows} == set(aliases_by_network.values())
     assert len({binding_record["evidence_id"] for binding_record in source_rows}) >= 2
     union = await _read(context, original, context.network_ids)

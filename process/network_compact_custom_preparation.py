@@ -173,11 +173,15 @@ async def prepare_compact_custom_contribution(
 
 
 async def _complete_binding_domain(connection, receipt, carrier):
+    from process.registry_source_retention import resolve_retained_source
+
     namespace = _identifier(receipt.target.schema_name)
+    source_sql, _ = await resolve_retained_source(connection, receipt.target.schema_name)
+    _require(source_sql is not None)
     matches = await connection.fetchval(
         _APPROVED_CTE.format(control=_identifier(receipt.control_schema))
         + f""", carrier AS ({carrier.canonical_binding_sql}), expected AS (
-          SELECT provider_system,provider_id,location_id FROM {namespace}.network_membership_source
+          SELECT provider_system,provider_id,location_id FROM {source_sql} retained_source
           UNION SELECT provider_system,provider_id,location_id FROM custom
           UNION SELECT provider_system,provider_id,location_id FROM carrier
         ), actual AS (SELECT provider_system,provider_id,location_id FROM {namespace}.provider_location_binding)
