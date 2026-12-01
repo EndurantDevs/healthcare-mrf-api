@@ -12,6 +12,7 @@ from process import guardian_directory_capture as guardian
 from process import nomi_directory_capture as nomi
 from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
+from process import superior_vision_directory_capture as superior_vision
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
 from process.provider_directory_source_storage_binding import require_storage_schema
@@ -21,7 +22,7 @@ from process.vsp_directory_store import is_artifact_root_failure, is_artifact_tm
 
 def retry_locator(checkpoint):
     """Resolve a retained locator only for its own selected source and scope."""
-    for adapter in (nomi, eyemed, guardian, beam, ameritas, davis_vision, sunlife_dental):
+    for adapter in (nomi, eyemed, guardian, beam, ameritas, davis_vision, sunlife_dental, superior_vision):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
             and checkpoint.canonical_api_base == adapter.ENDPOINT_SCOPE
