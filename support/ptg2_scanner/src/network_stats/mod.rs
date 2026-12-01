@@ -23,6 +23,7 @@ use dict::{
 pub use encode::StatsCopyOutputs;
 
 const PG_INT4_OID: i32 = 23;
+const NO_OFFICE_IDX: u32 = u32::MAX;
 
 pub(crate) fn decode_pg_int4_array(slice: &[u8], out: &mut Vec<i32>) -> Result<(), &'static str> {
     out.clear();
@@ -89,6 +90,7 @@ pub struct NetworkStatsAggregator {
     states: StateDict,
     addrs: AddrInterner,
     offices: OfficeDict,
+    office_idx_by_dict_id: Vec<u32>,
     nets: NetDict,
     slice_map: SliceNetMap,
     edge_shards: Vec<Vec<u64>>,
@@ -96,10 +98,13 @@ pub struct NetworkStatsAggregator {
     tax_stream: CopyStreamState,
     npi_stream: CopyStreamState,
     office_stream: CopyStreamState,
+    dict_stream: CopyStreamState,
     slice_ref_stream: CopyStreamState,
+    slice_v2_stream: CopyStreamState,
     po_stream: CopyStreamState,
     edge_stream: CopyStreamState,
     active_artifact_idx: Option<u16>,
+    uses_v2_slices: bool,
     int_scratch: Vec<i32>,
     dense_scratch: Vec<u16>,
     finished: bool,
@@ -127,6 +132,7 @@ impl NetworkStatsAggregator {
             states: StateDict::default(),
             addrs: AddrInterner::default(),
             offices: OfficeDict::new(),
+            office_idx_by_dict_id: Vec::new(),
             nets: NetDict::default(),
             slice_map: SliceNetMap::default(),
             edge_shards: (0..SHARD_COUNT).map(|_| Vec::new()).collect(),
@@ -134,10 +140,13 @@ impl NetworkStatsAggregator {
             tax_stream: CopyStreamState::default(),
             npi_stream: CopyStreamState::default(),
             office_stream: CopyStreamState::default(),
+            dict_stream: CopyStreamState::default(),
             slice_ref_stream: CopyStreamState::default(),
+            slice_v2_stream: CopyStreamState::default(),
             po_stream: CopyStreamState::default(),
             edge_stream: CopyStreamState::default(),
             active_artifact_idx: None,
+            uses_v2_slices: false,
             int_scratch: Vec::new(),
             dense_scratch: Vec::new(),
             finished: false,
@@ -538,6 +547,99 @@ impl NetworkStatsAggregator {
         Ok(())
     }
 
+    pub fn feed_office_dict_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        self.require_not_finished()?;
+        self.uses_v2_slices = true;
+        let offices = &self.offices;
+        let office_idx_by_dict_id = &mut self.office_idx_by_dict_id;
+        self.dict_stream.feed(chunk, |buf, pos, eof| {
+            while !*eof {
+                if buf.len() - *pos < 2 {
+                    break;
+                }
+                let start = *pos;
+                let field_count = read_be_i16(buf, start);
+                if field_count == -1 {
+                    *pos += 2;
+                    *eof = true;
+                    break;
+                }
+                if field_count != 2 {
+                    return Err("expected 2 columns in network_office_dict COPY stream");
+                }
+                *pos += 2;
+                let Some(office_id) = require_i32_field(buf, pos)? else {
+                    *pos = start;
+                    break;
+                };
+                let Some(loc_key) = require_non_null_field(buf, pos)? else {
+                    *pos = start;
+                    break;
+                };
+                if office_id <= 0 {
+                    return Err("invalid office_id in network_office_dict COPY stream");
+                }
+                let slot = office_id as usize;
+                if slot >= office_idx_by_dict_id.len() {
+                    office_idx_by_dict_id.resize(slot + 1, NO_OFFICE_IDX);
+                }
+                office_idx_by_dict_id[slot] = offices.lookup(loc_key).unwrap_or(NO_OFFICE_IDX);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn feed_slice_v2_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        self.require_not_finished()?;
+        self.uses_v2_slices = true;
+        let nets = &mut self.nets;
+        let office_idx_by_dict_id = &self.office_idx_by_dict_id;
+        let edge_shards = &mut self.edge_shards;
+        let int_scratch = &mut self.int_scratch;
+        self.slice_v2_stream.feed(chunk, |buf, pos, eof| {
+            while !*eof {
+                if buf.len() - *pos < 2 {
+                    break;
+                }
+                let start = *pos;
+                let field_count = read_be_i16(buf, start);
+                if field_count == -1 {
+                    *pos += 2;
+                    *eof = true;
+                    break;
+                }
+                if field_count != 2 {
+                    return Err("expected 2 columns in network_slice_ref v2 COPY stream");
+                }
+                *pos += 2;
+                let Some(network_id) = require_i32_field(buf, pos)? else {
+                    *pos = start;
+                    break;
+                };
+                let Some(ids_raw) = require_non_null_field(buf, pos)? else {
+                    *pos = start;
+                    break;
+                };
+                let net_idx = nets.intern(network_id)?;
+                decode_pg_int4_array(ids_raw, int_scratch)?;
+                let shard = &mut edge_shards[(net_idx as usize) % SHARD_COUNT];
+                for &office_id in int_scratch.iter() {
+                    if office_id <= 0 {
+                        return Err("invalid office_id in network_slice_ref office_ids array");
+                    }
+                    let office_idx = office_idx_by_dict_id
+                        .get(office_id as usize)
+                        .copied()
+                        .unwrap_or(NO_OFFICE_IDX);
+                    if office_idx != NO_OFFICE_IDX {
+                        shard.push(((net_idx as u64) << 32) | u64::from(office_idx));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn require_batch_ready(&self) -> Result<(), &'static str> {
         self.require_not_finished()?;
         if self.active_artifact_idx.is_some() {
@@ -546,7 +648,12 @@ impl NetworkStatsAggregator {
         self.tax_stream.require_complete()?;
         self.npi_stream.require_complete()?;
         self.office_stream.require_complete()?;
-        self.slice_ref_stream.require_complete()?;
+        if self.uses_v2_slices {
+            self.dict_stream.require_complete()?;
+            self.slice_v2_stream.require_complete()?;
+        } else {
+            self.slice_ref_stream.require_complete()?;
+        }
         if self.po_stream.is_started() || self.po_stream.is_failed() {
             self.po_stream.require_complete()?;
         }
@@ -567,6 +674,7 @@ impl NetworkStatsAggregator {
         // Take and release all per-batch network/edge state so peak memory stays bounded per batch.
         self.slice_map.clear();
         self.slice_ref_stream.reset();
+        self.slice_v2_stream.reset();
         self.po_stream.reset();
         self.edge_stream.reset();
         let edge_shards = std::mem::replace(
@@ -597,6 +705,7 @@ impl NetworkStatsAggregator {
         self.tax_map.clear();
         self.addrs.clear();
         self.offices.drop_key_index();
+        self.office_idx_by_dict_id = Vec::new();
         self.npis.drop_lookup_index();
         self.spec_sets.drop_lookup_index();
         self.slice_map.clear();
@@ -656,6 +765,22 @@ impl NetworkStatsAggregator {
         chunk: &pyo3::Bound<'_, pyo3::PyAny>,
     ) -> pyo3::PyResult<()> {
         feed_py_chunk(py, chunk, |bytes| self.feed_office_inner(bytes))
+    }
+
+    fn feed_office_dict_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| self.feed_office_dict_inner(bytes))
+    }
+
+    fn feed_slice_v2_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| self.feed_slice_v2_inner(bytes))
     }
 
     fn feed_slice_ref_copy_bytes(

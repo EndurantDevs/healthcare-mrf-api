@@ -87,7 +87,7 @@ _TABLE_DDL_TEMPLATES = (
             specialty_key text COLLATE "C" NOT NULL CHECK (btrim(specialty_key) <> '' AND octet_length(specialty_key) <= 256),
             display_name text NOT NULL CHECK (btrim(display_name) <> '' AND octet_length(display_name) <= 512),
             taxonomy_int_code integer
-        )""",
+        ) WITH (autovacuum_enabled = false)""",
     ),
     (
         SUMMARY_TABLE,
@@ -118,7 +118,7 @@ _TABLE_DDL_TEMPLATES = (
             core_states text[] COLLATE "C" NOT NULL CHECK (array_position(core_states, NULL) IS NULL),
             county_count integer NOT NULL CHECK (county_count >= 0),
             zip5_count integer NOT NULL CHECK (zip5_count >= 0)
-        )""",
+        ) WITH (autovacuum_enabled = false)""",
     ),
     (
         STATE_TABLE,
@@ -139,7 +139,7 @@ _TABLE_DDL_TEMPLATES = (
             ),
             county_count integer NOT NULL CHECK (county_count >= 0),
             zip5_count integer NOT NULL CHECK (zip5_count >= 0)
-        )""",
+        ) WITH (autovacuum_enabled = false)""",
     ),
     (
         SPECIALTY_TABLE,
@@ -158,7 +158,7 @@ _TABLE_DDL_TEMPLATES = (
                 unique_location_count >= 0 AND unique_address_count <= unique_location_count
             ),
             state_count smallint NOT NULL CHECK (state_count >= 0)
-        )""",
+        ) WITH (autovacuum_enabled = false)""",
     ),
     (
         STATE_SPECIALTY_TABLE,
@@ -174,7 +174,7 @@ _TABLE_DDL_TEMPLATES = (
             unique_location_count integer NOT NULL CHECK (
                 unique_location_count > 0 AND unique_address_count <= unique_location_count
             )
-        )""",
+        ) WITH (autovacuum_enabled = false)""",
     ),
 )
 

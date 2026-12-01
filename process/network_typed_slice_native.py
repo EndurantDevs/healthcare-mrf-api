@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib
+import io
 from uuid import UUID, uuid4
 
 from process.network_address_projection import _identifier
@@ -348,6 +349,96 @@ def _native_slice_hasher_for_connection(connection):
 async def _prepare_new_refs(connection, copy_target, work):
     """Hash every slice of new work via the native streaming hasher when available, else SQL."""
     return await prepare_refs(connection, copy_target, work, None)
+
+
+_V2_COPY_CHUNK_BYTES = 32 * 1024 * 1024
+
+
+async def _copy_binary_blob(connection, schema_name, table_name, columns, blob):
+    with io.BytesIO(blob) as copy_stream:
+        status = await drain_operation(
+            connection.copy_to_table(
+                table_name,
+                schema_name=schema_name,
+                columns=columns,
+                source=copy_stream,
+                format="binary",
+            ),
+            preserve_cancellation=True,
+        )
+    return int(status.removeprefix("COPY "))
+
+
+async def _prepare_v2_slices_native(connection, copy_target, work, hasher_cls):
+    """Stream work rows into Rust v2 slice compiler and bulk-COPY office dict + int4[] slice refs."""
+    accumulator = hasher_cls()
+    await _stream_work_to_slice_accumulator(connection, work, accumulator)
+    candidate_uuid = UUID(copy_target.candidate_id)
+    total_slices, total_edges = await drain_operation(
+        asyncio.to_thread(accumulator.finish_v2, _DOMAIN, candidate_uuid.bytes),
+        preserve_cancellation=True,
+    )
+    dict_columns = ("office_id", "location_key")
+    while (dict_chunk := accumulator.take_v2_dict_copy_chunk(_V2_COPY_CHUNK_BYTES)) is not None:
+        await _copy_binary_blob(connection, copy_target.schema_name, "network_office_dict", dict_columns, dict_chunk)
+    ref_columns = (
+        "network_id",
+        "office_bucket",
+        "artifact_candidate_id",
+        "slice_id",
+        "row_count",
+        "content_sha256",
+        "office_ids",
+    )
+    copied_slices = 0
+    while (ref_chunk := accumulator.take_v2_ref_copy_chunk(_V2_COPY_CHUNK_BYTES)) is not None:
+        copied_slices += await _copy_binary_blob(
+            connection, copy_target.schema_name, "network_slice_ref", ref_columns, ref_chunk
+        )
+    if copied_slices != total_slices:
+        from process.network_membership_slices import NetworkMembershipSliceError
+
+        raise NetworkMembershipSliceError("Slice v2 COPY accounting differs")
+    return total_slices, total_edges
+
+
+async def _prepare_v2_slices_sql(connection, copy_target, work):
+    """Build v2 office dictionary and int4[] slice references in SQL when native extension is unavailable."""
+    schema = _identifier(copy_target.schema_name)
+    dict_table = schema + ".network_office_dict"
+    refs_table = schema + ".network_slice_ref"
+    domain = "'\\x" + _DOMAIN.hex() + "'::bytea"
+    async with build_settings_scope(connection):
+        await connection.execute(
+            f"""INSERT INTO {dict_table}(office_id,location_key)
+            SELECT row_number() OVER (ORDER BY location_key COLLATE "C")::integer,location_key
+            FROM (SELECT DISTINCT location_key FROM {work}) distinct_offices"""
+        )
+        await connection.execute(f"ANALYZE {dict_table}")
+        status = await connection.execute(
+            f"""INSERT INTO {refs_table}(
+              network_id,office_bucket,artifact_candidate_id,slice_id,row_count,content_sha256,office_ids)
+            SELECT w.network_id,w.office_bucket,$1::uuid,gen_random_uuid(),
+              count(*)::bigint,
+              {_content_aggregate("w.location_key", domain)},
+              array_agg(d.office_id ORDER BY d.office_id)
+            FROM {work} w
+            JOIN {dict_table} d ON d.location_key=w.location_key
+            GROUP BY w.network_id,w.office_bucket
+            ORDER BY w.network_id,w.office_bucket""",
+            UUID(copy_target.candidate_id),
+        )
+    total_slices = int(status.removeprefix("INSERT 0 "))
+    total_edges = await connection.fetchval(f"SELECT COALESCE(sum(row_count),0)::bigint FROM {refs_table}")
+    return total_slices, int(total_edges)
+
+
+async def prepare_v2_slices(connection, copy_target, work):
+    """Build v2 network_office_dict + network_slice_ref.office_ids via Rust streaming COPY or SQL fallback."""
+    hasher_cls = _native_slice_hasher_for_connection(connection)
+    if hasher_cls is not None and hasattr(hasher_cls, "finish_v2") and hasattr(connection, "copy_to_table"):
+        return await _prepare_v2_slices_native(connection, copy_target, work, hasher_cls)
+    return await _prepare_v2_slices_sql(connection, copy_target, work)
 
 
 async def prepare_refs(connection, target, work, previous):

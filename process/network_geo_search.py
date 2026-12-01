@@ -1,13 +1,19 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Build and verify a narrow immutable search projection from exact compact offices."""
 
+import asyncio
 import hashlib
 import json
 import re
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from uuid import UUID
 
-from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
+from process.network_compact_layout import (
+    CompactAddressRelation,
+    CompactNetworkLayout,
+    compact_identifier,
+    replace_compact_layout_base,
+)
 from process.network_index_catalog import index_catalog_statement
 from process.network_membership_copy import MembershipCopyTarget
 from process.network_phase_transactions import build_settings_scope, commit_phase, phase_savepoint, with_build_settings
@@ -36,7 +42,7 @@ SEARCH_COLUMNS = (
     "ptg_source_array",
     "group_plan_array",
 )
-_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi")
+_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi", "county_fips")
 _COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids")
 _CITY_INDEX = TABLE + "_city_page"
 _NETWORK_INDEX = TABLE + "_networks"
@@ -191,11 +197,48 @@ async def _has_compatible_sources(connection, layout):
             _LOCATION_COLUMNS,
         )
         columns_by_name = {entry["attname"]: entry["type_name"] for entry in attributes}
-        if set(columns_by_name) != set(_LOCATION_COLUMNS):
+        if not set(_LOCATION_COLUMNS) <= set(columns_by_name):
             return False
         profiles.append(columns_by_name)
-    _require(all(columns_by_name == profiles[0] for columns_by_name in profiles))
+    for col in _LOCATION_COLUMNS:
+        _require(all(profile[col] == profiles[0][col] for profile in profiles))
     return True
+
+
+def _artifact_batch_arms(layout, keyset_predicate, range_predicate, *, is_single_artifact):
+    key_pages, memberships = [], []
+    for index, artifact in enumerate(layout.artifacts, 2):
+        if layout.slice_contract_version == 2:
+            dict_table = compact_identifier(artifact.schema_name) + ".network_office_dict"
+            key_pages.append(
+                f"(SELECT edge.location_key FROM ONLY {dict_table} edge "
+                f"WHERE {keyset_predicate} ORDER BY edge.location_key LIMIT {_BATCH_ROWS})"
+            )
+            memberships.append(
+                f"""SELECT d.location_key,ref.network_id FROM bounds
+                  CROSS JOIN LATERAL (SELECT d.office_id,d.location_key FROM ONLY {dict_table} d
+                    WHERE {range_predicate.replace("edge.", "d.")} OFFSET 0) d
+                  JOIN key_page kp ON kp.location_key=d.location_key
+                  JOIN ONLY {_qualified(layout.ref_map)} ref ON ref.artifact_candidate_id=${index}::uuid
+                    AND ref.office_bucket=(get_byte(sha256(convert_to(d.location_key,'UTF8')),0)&63)
+                    AND d.office_id=ANY(ref.office_ids)"""
+            )
+            continue
+        edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
+        key_pages.append(
+            f"(SELECT edge.location_key FROM ONLY {edge_table} edge "
+            f"WHERE {keyset_predicate} GROUP BY edge.location_key ORDER BY edge.location_key LIMIT {_BATCH_ROWS})"
+        )
+        bucket_predicate = "" if is_single_artifact else "\n            AND ref.office_bucket=kp.office_bucket"
+        memberships.append(
+            f"""SELECT edge.location_key,ref.network_id FROM bounds
+              CROSS JOIN LATERAL (SELECT edge.location_key,edge.slice_id FROM ONLY {edge_table} edge
+                WHERE {range_predicate} OFFSET 0) edge
+              JOIN key_page kp ON kp.location_key=edge.location_key
+              JOIN ONLY {_qualified(layout.ref_map)} ref ON ref.slice_id=edge.slice_id
+                AND ref.artifact_candidate_id=${index}::uuid{bucket_predicate}"""
+        )
+    return key_pages, memberships
 
 
 def _batch_ctes(layout, *, has_after=False):
@@ -208,18 +251,9 @@ def _batch_ctes(layout, *, has_after=False):
         else f"{keyset_predicate} AND edge.location_key>=bounds.first_key AND edge.location_key<=bounds.last_key"
     )
     is_single_artifact = len(layout.artifacts) == 1
-    key_pages, memberships = [], []
-    for index, artifact in enumerate(layout.artifacts, 2):
-        edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
-        key_pages.append(f"""(SELECT edge.location_key FROM ONLY {edge_table} edge
-          WHERE {keyset_predicate} GROUP BY edge.location_key ORDER BY edge.location_key LIMIT {_BATCH_ROWS})""")
-        bucket_predicate = "" if is_single_artifact else "\n            AND ref.office_bucket=kp.office_bucket"
-        memberships.append(f"""SELECT edge.location_key,ref.network_id FROM bounds
-          CROSS JOIN LATERAL (SELECT edge.location_key,edge.slice_id FROM ONLY {edge_table} edge
-            WHERE {range_predicate} OFFSET 0) edge
-          JOIN key_page kp ON kp.location_key=edge.location_key
-          JOIN ONLY {_qualified(layout.ref_map)} ref ON ref.slice_id=edge.slice_id
-            AND ref.artifact_candidate_id=${index}::uuid{bucket_predicate}""")
+    key_pages, memberships = _artifact_batch_arms(
+        layout, keyset_predicate, range_predicate, is_single_artifact=is_single_artifact
+    )
     if is_single_artifact:
         key_page_body = f"SELECT location_key FROM {key_pages[0]} selected_keys"
     else:
@@ -288,7 +322,7 @@ async def _insert_projection(connection, target_table, layout):
         await phases.commit_phase(connection, after_seconds=phases.PAGE_COMMIT_SECONDS)
         base = await phases.phase_address_heap(connection, layout.base)
         if base != layout.base:
-            layout = replace(layout, base=base)
+            layout = replace_compact_layout_base(layout, base)
             statements = _projection_statements(target_table, layout)
 
 
@@ -332,19 +366,35 @@ async def _insert_single_artifact_projection(connection, target_schema, target_t
     from process import network_phase_transactions as phases
 
     artifact = layout.artifacts[0]
-    edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
     net_agg = compact_identifier(target_schema) + "." + compact_identifier(TABLE + "_net_agg")
     await connection.execute(f"DROP TABLE IF EXISTS {net_agg}")
     try:
-        await connection.execute(
-            f"""CREATE UNLOGGED TABLE {net_agg} AS
-            SELECT e.location_key, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
-            FROM ONLY {edge_table} e
-            JOIN ONLY {_qualified(layout.ref_map)} r ON r.slice_id=e.slice_id
-            WHERE r.artifact_candidate_id=$1::uuid
-            GROUP BY e.location_key""",
-            UUID(artifact.candidate_id),
-        )
+        if layout.slice_contract_version == 2:
+            dict_table = compact_identifier(artifact.schema_name) + ".network_office_dict"
+            await connection.execute(
+                f"""CREATE UNLOGGED TABLE {net_agg} AS
+                SELECT d.location_key, agg.canonical_network_ids
+                FROM (
+                  SELECT o.office_id, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
+                  FROM ONLY {_qualified(layout.ref_map)} r
+                  CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id)
+                  WHERE r.artifact_candidate_id=$1::uuid
+                  GROUP BY o.office_id
+                ) agg
+                JOIN ONLY {dict_table} d ON d.office_id=agg.office_id""",
+                UUID(artifact.candidate_id),
+            )
+        else:
+            edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
+            await connection.execute(
+                f"""CREATE UNLOGGED TABLE {net_agg} AS
+                SELECT e.location_key, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
+                FROM ONLY {edge_table} e
+                JOIN ONLY {_qualified(layout.ref_map)} r ON r.slice_id=e.slice_id
+                WHERE r.artifact_candidate_id=$1::uuid
+                GROUP BY e.location_key""",
+                UUID(artifact.candidate_id),
+            )
         await connection.execute(f"ALTER TABLE {net_agg} ADD PRIMARY KEY (location_key)")
         await connection.execute(f"ANALYZE {net_agg}")
         statements = tuple(
@@ -361,7 +411,7 @@ async def _insert_single_artifact_projection(connection, target_schema, target_t
             await phases.commit_phase(connection, after_seconds=phases.PAGE_COMMIT_SECONDS)
             base = await phases.phase_address_heap(connection, layout.base)
             if base != layout.base:
-                layout = replace(layout, base=base)
+                layout = replace_compact_layout_base(layout, base)
                 statements = tuple(
                     _single_artifact_page_sql(target_table, net_agg, layout, has_after=has_after)
                     for has_after in (False, True)
@@ -370,7 +420,7 @@ async def _insert_single_artifact_projection(connection, target_schema, target_t
         await connection.execute(f"DROP TABLE IF EXISTS {net_agg}")
 
 
-async def _build_projection(connection, copy_target, layout):
+async def _build_projection(connection, copy_target, layout, *, index_pool=None):
     from process.registry_network_import_progress import network_publication_step
 
     await network_publication_step("Preparing geographic search")
@@ -381,7 +431,7 @@ async def _build_projection(connection, copy_target, layout):
     # Partial output of a build that failed after a phase commit is rebuilt from scratch.
     await connection.execute(f"DROP TABLE IF EXISTS {staged},{table}")
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {shape}")
-    await connection.execute(f"CREATE TABLE {table} {shape}")
+    await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {shape}")
     await connection.execute(
         f"ALTER TABLE {table} ALTER COLUMN canonical_network_ids SET NOT NULL, ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
@@ -400,33 +450,48 @@ async def _build_projection(connection, copy_target, layout):
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     await connection.execute(f"DROP TABLE {staged}")
-    await with_build_settings(connection, f"ALTER TABLE {table} ADD PRIMARY KEY(location_key)")
-    await _build_geo_search_index(connection, table)
+    if index_pool is None:
+        await _build_geo_search_index(connection, table)
+    else:
+        await _build_geo_search_index(connection, table, index_pool=index_pool)
     return inserted
 
 
-async def _build_geo_search_index(connection, qualified_table):
+async def _run_index_statement(pool, statement):
+    async with pool.acquire() as worker_conn:
+        async with worker_conn.transaction():
+            async with build_settings_scope(worker_conn, extra_settings=(("maintenance_work_mem", "2GB"),)):
+                await worker_conn.execute(statement)
+
+
+async def _build_geo_search_index(connection, qualified_table, *, index_pool=None):
+    from process.network_phase_transactions import is_phase_pinned
     from process.registry_network_import_progress import network_publication_step
 
-    await network_publication_step("Building geographic search index", unit="index", total=1)
-    # A larger sort and buffering budget and parallel B-tree and GIN builds; definitions are unchanged.
-    async with build_settings_scope(connection, extra_settings=(("maintenance_work_mem", "4GB"),)):
-        await connection.execute(
-            f"CREATE INDEX {TABLE}_gn ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) WHERE {_PREDICATE}"
-        )
-        await connection.execute(
-            f"CREATE INDEX {_CITY_INDEX} ON {qualified_table} (state_name,city_name,(coalesce(npi,inferred_npi)))"
-            " WHERE type IN ('primary','secondary','practice','site')"
-        )
-        # Lets a read fetch every office of a small network selection without touching the other offices.
-        await connection.execute(
-            f"CREATE INDEX {_NETWORK_INDEX} ON {qualified_table} USING gin (canonical_network_ids public.gin__int_ops)"
-        )
+    await network_publication_step("Building geographic search index", unit="index", total=4)
+    index_statements = (
+        f"CREATE UNIQUE INDEX {TABLE}_pkey ON {qualified_table} (location_key)",
+        f"CREATE INDEX {TABLE}_gn ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) WHERE {_PREDICATE}",
+        f"CREATE INDEX {_CITY_INDEX} ON {qualified_table} (state_name,city_name,(coalesce(npi,inferred_npi)))"
+        " WHERE type IN ('primary','secondary','practice','site')",
+        f"CREATE INDEX {_NETWORK_INDEX} ON {qualified_table} USING gin (canonical_network_ids public.gin__int_ops)",
+    )
+    if index_pool is not None and is_phase_pinned(connection):
+        # Commit the sorted heap before parallel worker connections build all 4 indexes concurrently.
+        await commit_phase(connection)
+        await asyncio.gather(*(_run_index_statement(index_pool, stmt) for stmt in index_statements))
+        await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {TABLE}_pkey")
         await connection.execute(f"ANALYZE {qualified_table}")
-    await network_publication_step("Building geographic search index", unit="index", done=1, total=1)
+    else:
+        async with build_settings_scope(connection, extra_settings=(("maintenance_work_mem", "4GB"),)):
+            for statement in index_statements:
+                await connection.execute(statement)
+            await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {TABLE}_pkey")
+            await connection.execute(f"ANALYZE {qualified_table}")
+    await network_publication_step("Building geographic search index", unit="index", done=4, total=4)
 
 
-async def prepare_network_geo_search(connection, copy_target, layout):
+async def prepare_network_geo_search(connection, copy_target, layout, *, index_pool=None):
     """Build only inside the caller's frozen candidate transaction and original limits."""
     _require(type(copy_target) is MembershipCopyTarget and type(layout) is CompactNetworkLayout)
     _require(connection.is_in_transaction() and layout.ref_map.schema_name == copy_target.schema_name)
@@ -440,7 +505,7 @@ async def prepare_network_geo_search(connection, copy_target, layout):
         == {artifact.candidate_id for artifact in layout.artifacts}
     )
     async with phase_savepoint(connection):
-        count = await _build_projection(connection, copy_target, layout)
+        count = await _build_projection(connection, copy_target, layout, index_pool=index_pool)
         indexes = await _index_records(connection, compact_identifier(copy_target.schema_name) + "." + TABLE)
         descriptor_by_field = {
             "contract": CONTRACT,

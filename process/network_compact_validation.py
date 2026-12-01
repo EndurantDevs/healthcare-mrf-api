@@ -23,12 +23,21 @@ _VALIDATION_CHUNK_ROWS = 2_000_000
 
 def _actual_memberships(layout):
     refs = _identifier(layout.ref_map.schema_name) + ".network_slice_ref"
-    arms = [
-        f"SELECT r.network_id,e.location_key FROM {refs} r "
-        f"JOIN {_identifier(artifact.schema_name)}.network_office_edge e ON e.slice_id=r.slice_id "
-        f"WHERE r.artifact_candidate_id=${position}::uuid"
-        for position, artifact in enumerate(layout.artifacts, 1)
-    ]
+    if layout.slice_contract_version == 2:
+        arms = [
+            f"SELECT r.network_id,d.location_key FROM {refs} r "
+            "CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id) "
+            f"JOIN {_identifier(artifact.schema_name)}.network_office_dict d ON d.office_id=o.office_id "
+            f"WHERE r.artifact_candidate_id=${position}::uuid"
+            for position, artifact in enumerate(layout.artifacts, 1)
+        ]
+    else:
+        arms = [
+            f"SELECT r.network_id,e.location_key FROM {refs} r "
+            f"JOIN {_identifier(artifact.schema_name)}.network_office_edge e ON e.slice_id=r.slice_id "
+            f"WHERE r.artifact_candidate_id=${position}::uuid"
+            for position, artifact in enumerate(layout.artifacts, 1)
+        ]
     return (
         " UNION ALL ".join(arms)
         if arms
@@ -38,6 +47,22 @@ def _actual_memberships(layout):
 
 def _indexed_slice_probes(namespace, layout):
     matching, extra = [], []
+    if layout.slice_contract_version == 2:
+        for position, artifact in enumerate(layout.artifacts, 1):
+            dict_table = _identifier(artifact.schema_name) + ".network_office_dict"
+            matching.append(f"""(r.artifact_candidate_id=${position}::uuid AND EXISTS(
+                SELECT FROM {dict_table} d WHERE d.location_key=b.location_key AND d.office_id=ANY(r.office_ids)))""")
+            extra.append(f"""SELECT FROM {_identifier(layout.ref_map.schema_name)}.network_slice_ref r
+              CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id)
+              JOIN {dict_table} edge ON edge.office_id=o.office_id
+              WHERE r.artifact_candidate_id=${position}::uuid AND (
+                r.office_bucket<>(get_byte(sha256(convert_to(edge.location_key,'UTF8')),0)&63)
+                OR NOT EXISTS(SELECT FROM {namespace}.provider_location_binding b
+                  WHERE b.location_key=edge.location_key AND EXISTS(
+                    SELECT FROM {namespace}.network_membership m
+                    WHERE (m.provider_system,m.provider_id,m.location_id,m.network_id)=
+                          (b.provider_system,b.provider_id,b.location_id,r.network_id) OFFSET 0) OFFSET 0))""")
+        return " OR ".join(matching) or "FALSE", " UNION ALL ".join(extra) or "SELECT 1 WHERE FALSE"
     for position, artifact in enumerate(layout.artifacts, 1):
         edges = _identifier(artifact.schema_name) + ".network_office_edge"
         matching.append(f"""(r.artifact_candidate_id=${position}::uuid AND EXISTS(
@@ -95,12 +120,21 @@ def _validation_chunks(ref_counts):
 
 def _actual_chunk_sql(layout, ref_condition):
     refs = _identifier(layout.ref_map.schema_name) + ".network_slice_ref"
-    arms = [
-        f"SELECT r.network_id,r.office_bucket,e.location_key FROM {refs} r "
-        f"JOIN {_identifier(artifact.schema_name)}.network_office_edge e ON e.slice_id=r.slice_id "
-        f"WHERE r.artifact_candidate_id=${position}::uuid AND {ref_condition}"
-        for position, artifact in enumerate(layout.artifacts, 1)
-    ]
+    if layout.slice_contract_version == 2:
+        arms = [
+            f"SELECT r.network_id,r.office_bucket,d.location_key FROM {refs} r "
+            "CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id) "
+            f"JOIN {_identifier(artifact.schema_name)}.network_office_dict d ON d.office_id=o.office_id "
+            f"WHERE r.artifact_candidate_id=${position}::uuid AND {ref_condition}"
+            for position, artifact in enumerate(layout.artifacts, 1)
+        ]
+    else:
+        arms = [
+            f"SELECT r.network_id,r.office_bucket,e.location_key FROM {refs} r "
+            f"JOIN {_identifier(artifact.schema_name)}.network_office_edge e ON e.slice_id=r.slice_id "
+            f"WHERE r.artifact_candidate_id=${position}::uuid AND {ref_condition}"
+            for position, artifact in enumerate(layout.artifacts, 1)
+        ]
     return (
         " UNION ALL ".join(arms)
         if arms

@@ -251,7 +251,7 @@ async def _candidate_dependencies(connection, candidate, schema, retiring_genera
         for relation in (layout.base, layout.custom, layout.geo_search):
             if relation is not None:
                 dependencies.add((relation.schema_name, relation.table_name))
-        dependencies.update((artifact.schema_name, "network_office_edge") for artifact in layout.artifacts)
+        dependencies.update((artifact.schema_name, layout.edge_table_name) for artifact in layout.artifacts)
         dependencies.update(_named_relations(_descriptor(report["serving_readiness"]["address_artifact"])))
         custom, carriers = compact_custom_receipt(candidate), compact_carrier_receipt(candidate)
         if carriers is not None:
