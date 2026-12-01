@@ -9,7 +9,10 @@ import pytest
 
 from process import registry_fhir_catalog_validation as validation
 from process.network_fhir_source_witness_contract import digest
-from process.registry_imported_catalog_preparation import stage_native_catalog_source
+from process.registry_imported_catalog_preparation import (
+    stage_native_catalog_source,
+    stage_native_catalog_sources_batch,
+)
 from process.registry_native_network_catalog import native_catalog_descriptor
 from tests.test_registry_fhir_catalog_grant import standing_grant
 from tests.test_registry_fhir_catalog_store_postgres import storage_database as storage_database
@@ -26,6 +29,60 @@ async def native_control(fixture):
     await fixture.connection.execute(
         f"CREATE TABLE {control}.registry_approved_record(approved_revision bigint,record_kind text,record_key text,record_json jsonb,record_revision bigint DEFAULT 1,custom_revision bigint DEFAULT 1)"
     )
+
+
+@pytest.mark.asyncio
+async def test_native_batch_reuses_only_matching_binding_targets_and_network_names(storage_database):
+    fixture = storage_database
+    await native_control(fixture)
+    candidate = await target(fixture)
+    catalog = candidate.schema_name
+    descriptors = tuple(
+        native_catalog_descriptor(source_document) for source_document in (native_aca_source(), native_ptg_source())
+    )
+    selected = snapshot(standing_grant())
+    _native_snapshot_vector(selected, descriptors)
+    dispositions = [
+        SimpleNamespace(descriptor=descriptor, accepted_at=datetime.now(timezone.utc)) for descriptor in descriptors
+    ]
+    options_by_name = dict(loader_role=fixture.loader, control_schema=fixture.control)
+    generations = [digest(descriptor) for descriptor in descriptors]
+    async with fixture.connection.transaction():
+
+        async def project(reusable):
+            return await stage_native_catalog_sources_batch(
+                fixture.connection, candidate, dispositions, selected, **options_by_name, reusable_generations=reusable
+            )
+
+        async def contents():
+            return [
+                await fixture.connection.fetch(f"SELECT * FROM {catalog}.registry_fhir_catalog_{table} ORDER BY {key}")
+                for table, key in (
+                    ("source", "source_generation"),
+                    ("network", "network_id"),
+                    ("binding", "binding_id"),
+                    ("relationship", "relationship_id"),
+                )
+            ]
+
+        original = await project(())
+        expected = await contents()
+        assert await project(generations) == [receipt | {"reused_projection": True} for receipt in original]
+        assert await contents() == expected
+        await fixture.connection.execute(
+            f"UPDATE {catalog}.registry_fhir_catalog_network SET display_name='Former shared name' "
+            f"WHERE network_id IN (SELECT network_id FROM {catalog}.registry_fhir_catalog_binding "
+            "WHERE document_json->'source_scope'->>'source_generation'=$1)",
+            generations[0],
+        )
+        assert await project(generations) == [original[0], original[1] | {"reused_projection": True}]
+        assert await contents() == expected
+        await fixture.connection.execute(
+            f"DELETE FROM {catalog}.registry_fhir_catalog_binding WHERE document_json->'source_scope'->>'source_generation'=$1",
+            generations[1],
+        )
+        assert await project(generations) == [original[0] | {"reused_projection": True}, original[1]]
+        assert await contents() == expected
 
 
 def _native_snapshot_vector(selected, descriptors):

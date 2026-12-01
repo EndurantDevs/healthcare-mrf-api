@@ -423,11 +423,30 @@ class TypedGraphRead:
         require(self.document == self.capture["graph"], "capture_graph")
 
 
-async def load_typed_graph_capture(connection, document, *, expected_anchor):
-    """Check table counts on an edition frozen against application writes."""
+async def require_frozen_typed_capture(connection, document, expected_anchor):
+    """Match the dated capture and its content metadata to the named frozen edition."""
+    try:
+        stored = await resolve_typed_graph_capture_reference(
+            connection,
+            expected_anchor=expected_anchor,
+            capture_sha256=document["capture_sha256"],
+            catalog_generation=typed_capture_catalog_generation(document),
+        )
+    except ValueError as error:
+        if str(error) == "registry_fhir_typed_reference_metadata":
+            raise RuntimeError("registry_fhir_typed_reference_unavailable") from error
+        raise
+    require(stored == document, "reference_context")
+
+
+async def load_typed_graph_capture(connection, document, *, expected_anchor, frozen=False):
+    """Open a pinned frozen edition, or verify table counts for an independent read."""
     document = validate_typed_capture(document)
     stage = await require_typed_graph_capture(connection, document, expected_anchor=expected_anchor)
-    table_names = _tables_for_version(document["descriptor_version"])
-    expected_rows_by_kind = {kind: document["content"][kind]["rows"] for kind in table_names}
-    require(await _content_rows(connection, stage) == expected_rows_by_kind, "content_changed")
+    if frozen:
+        await require_frozen_typed_capture(connection, document, expected_anchor)
+    else:
+        table_names = _tables_for_version(document["descriptor_version"])
+        expected_rows_by_kind = {kind: document["content"][kind]["rows"] for kind in table_names}
+        require(await _content_rows(connection, stage) == expected_rows_by_kind, "content_changed")
     return TypedGraphRead(stage, document, expected_anchor)

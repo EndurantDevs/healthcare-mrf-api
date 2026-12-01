@@ -4,6 +4,7 @@
 import json
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import batched
 from types import SimpleNamespace
 
 from db.plan_release_storage import storage_identifier
@@ -22,8 +23,10 @@ from process.registry_imported_source_inventory import (
 )
 from process.registry_imported_source_reuse import compatible_source_edition, source_edition
 from process.registry_native_network_catalog import (
+    native_binding_key,
     native_catalog_descriptor,
     native_catalog_rows,
+    native_network_definitions,
     native_network_ids,
     native_network_ids_batch,
 )
@@ -349,7 +352,7 @@ async def stage_native_catalog_source(connection, copy_target, disposition, snap
 
 
 def _collect_native_catalog_batch_rows(
-    dispositions, generations, accepted_by_generation, networks_by_disposition, snapshot, manual_ids
+    dispositions, generations, accepted_by_generation, networks_by_disposition, snapshot, manual_ids, copied_receipts
 ):
     """Assemble bulk source, network, binding and relationship tuples plus per-source receipts."""
     from process.registry_fhir_catalog_validation import canonical_json
@@ -362,6 +365,9 @@ def _collect_native_catalog_batch_rows(
     }
     receipts = []
     for disposition, generation, networks_map in zip(dispositions, generations, networks_by_disposition, strict=True):
+        if generation in copied_receipts:
+            receipts.append(copied_receipts[generation])
+            continue
         descriptor = disposition.descriptor
         accepted = accepted_by_generation.get(generation) or disposition.accepted_at
         table_batches_by_name["registry_fhir_catalog_source"].append(
@@ -397,12 +403,60 @@ def _collect_native_catalog_batch_rows(
     return table_batches_by_name, receipts
 
 
+async def _copied_native_receipts(connection, namespace, snapshot, entries, reusable, manual_ids):
+    """Check copied native binding assignments and name precedence against this candidate's resolved identities."""
+    receipts_by_generation = {}
+
+    def checks():
+        """Stream exact source evidence keys and expected native network fields."""
+        for generation, descriptor, networks in entries:
+            if generation not in reusable:
+                continue
+            is_aca = descriptor["coordinates"]["source_system"] == "aca"
+            counts_by_kind = dict(native=True, reused_projection=True, networks=0, bindings=0, relationships=0)
+            receipts_by_generation[generation] = counts_by_kind
+            for key, definition in native_network_definitions(descriptor).items():
+                network_id = networks[key]
+                name = None if network_id in manual_ids else definition["display_name"]
+                counts_by_kind["networks"] += name is not None
+                for plan in definition["plans"] if is_aca else (None,):
+                    evidence = generation + ":" + native_binding_key(key, plan)
+                    counts_by_kind["bindings"] += 1
+                    counts_by_kind["relationships"] += is_aca
+                    yield dict(
+                        generation=generation,
+                        evidence=evidence,
+                        network=network_id,
+                        name=name,
+                        search=name.casefold() if name is not None else None,
+                    )
+
+    failed_generations = set()
+    for batch in batched(checks(), 1000):
+        mismatches = await connection.fetch(
+            "SELECT DISTINCT e.generation FROM jsonb_to_recordset($1::jsonb) "
+            "e(generation text,evidence text,network integer,name text,search text) "
+            f"LEFT JOIN {namespace}.registry_fhir_catalog_network n ON n.metadata_generation=$2 AND n.network_id=e.network "
+            "WHERE n.network_id IS NULL OR (e.name IS NOT NULL AND "
+            "(n.display_name,n.aliases,n.archived,n.revision,n.benefit_codes,n.search_name) "
+            "IS DISTINCT FROM (e.name,'[]'::jsonb,false,1::bigint,NULL::text[],e.search)) "
+            f"OR NOT EXISTS (SELECT FROM {namespace}.registry_fhir_catalog_binding b "
+            "WHERE (b.document_json->>'evidence_id') COLLATE \"C\"=e.evidence AND b.network_id=e.network)",
+            json.dumps(batch),
+            snapshot["metadata_generation"],
+        )
+        failed_generations.update(mismatch["generation"] for mismatch in mismatches)
+    return {
+        generation: counts_by_kind
+        for generation, counts_by_kind in receipts_by_generation.items()
+        if generation not in failed_generations
+    }
+
+
 async def stage_native_catalog_sources_batch(
-    connection, copy_target, dispositions, snapshot, *, loader_role, control_schema
+    connection, copy_target, dispositions, snapshot, *, loader_role, control_schema, reusable_generations=()
 ):
     """Write a batch of frozen native catalog sources with bulk identity allocation and 4 COPY upserts."""
-    from process.registry_fhir_catalog_store import TABLE_COLUMNS, write_fhir_catalog_rows
-
     if not dispositions:
         return []
     descriptors = [disposition.descriptor for disposition in dispositions]
@@ -424,9 +478,38 @@ async def stage_native_catalog_sources_batch(
         if all_network_ids
         else set()
     )
-    table_batches_by_name, receipts = _collect_native_catalog_batch_rows(
-        dispositions, generations, accepted_by_generation, networks_by_disposition, snapshot, manual_ids
+    reusable = set(reusable_generations).intersection(accepted_by_generation)
+    copied_receipts = (
+        await _copied_native_receipts(
+            connection,
+            storage_identifier(copy_target.schema_name),
+            snapshot,
+            zip(generations, descriptors, networks_by_disposition, strict=True),
+            reusable,
+            manual_ids,
+        )
+        if reusable
+        else {}
     )
+    table_batches_by_name, receipts = _collect_native_catalog_batch_rows(
+        dispositions,
+        generations,
+        accepted_by_generation,
+        networks_by_disposition,
+        snapshot,
+        manual_ids,
+        copied_receipts,
+    )
+    if not table_batches_by_name["registry_fhir_catalog_source"]:
+        return receipts
+    await _write_native_catalog_batch(connection, copy_target, table_batches_by_name, loader_role, control_schema)
+    return receipts
+
+
+async def _write_native_catalog_batch(connection, copy_target, table_batches_by_name, loader_role, control_schema):
+    """Write changed native sources and their projected rows into the isolated catalog."""
+    from process.registry_fhir_catalog_store import TABLE_COLUMNS, write_fhir_catalog_rows
+
     await write_fhir_catalog_rows(
         connection,
         copy_target,
@@ -450,7 +533,6 @@ async def stage_native_catalog_sources_batch(
                 loader_role=loader_role,
                 control_schema=control_schema,
             )
-    return receipts
 
 
 async def native_manual_network_ids(connection, snapshot, networks, control_schema):

@@ -276,8 +276,19 @@ async def test_historical_observations_discover_seal_publish_query_and_replay(ob
     assert replay_accounting["accepted_sources"] == 1
 
 
-async def test_relationship_pages_keep_all_surviving_bindings_and_skip_unresolved_networks(observation_case):
+async def test_relationship_pages_keep_all_surviving_bindings_and_skip_unresolved_networks(
+    observation_case, monkeypatch
+):
     case = observation_case
+    monkeypatch.setattr(sync, "EDGE_PAGE_BYTES", 6000)
+    groups = []
+    edge_organizations = sync._edge_organizations
+
+    async def traced(connection, namespace, generation, edges):
+        groups.append(len(edges))
+        return await edge_organizations(connection, namespace, generation, edges)
+
+    monkeypatch.setattr(sync, "_edge_organizations", traced)
     plans = [f"page-plan-{number:03}" for number in range(165)]
     await case.source.admin.copy_records_to_table(
         "provider_directory_dataset_resource",
@@ -301,6 +312,7 @@ async def test_relationship_pages_keep_all_surviving_bindings_and_skip_unresolve
     )
     snapshot, previous, accounting = await _prepare(case)
     assert previous is None and accounting["accepted_sources"] == 1
+    assert groups[0] == 100 and 0 < groups[-1] <= 100
     namespace = '"' + snapshot["schema_name"] + '"'
     assert await case.fixture.loader.fetchval(
         f"SELECT count(*) FROM {namespace}.registry_fhir_catalog_observation "

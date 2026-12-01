@@ -97,30 +97,26 @@ async def _header(connection, profile, endpoint_id, dataset_id, require_current,
 
 async def _registration(connection, profile, endpoint_id):
     endpoints = await connection.fetch(
-        "SELECT endpoint_id,left(canonical_api_base,2049) AS source_uri FROM "
-        + storage_relation(profile.catalog_schema, _ENDPOINT)
-        + " WHERE endpoint_id=$1 LIMIT 2",
+        "SELECT endpoint_id,left(canonical_api_base,2049) AS source_uri,"
+        f"ARRAY(SELECT left(source_id,65) FROM {storage_relation(profile.catalog_schema, _SOURCE)} "
+        'WHERE endpoint_id=$1 ORDER BY source_id COLLATE "C" LIMIT 1001) AS source_aliases '
+        f"FROM {storage_relation(profile.catalog_schema, _ENDPOINT)} WHERE endpoint_id=$1 LIMIT 2",
         endpoint_id,
     )
-    aliases = await connection.fetch(
-        "SELECT endpoint_id,left(source_id,65) AS source_id FROM "
-        + storage_relation(profile.catalog_schema, _SOURCE)
-        + ' WHERE endpoint_id=$1 ORDER BY source_id COLLATE "C" LIMIT 1001',
-        endpoint_id,
-    )
-    if (
-        len(endpoints) != 1
-        or not 1 <= len(aliases) <= _MAX_CATALOG_ROWS
-        or endpoints[0]["endpoint_id"] != endpoint_id
-        or any(alias["endpoint_id"] != endpoint_id for alias in aliases)
-    ):
+    if len(endpoints) != 1 or endpoints[0]["endpoint_id"] != endpoint_id:
         _fail("registration_unavailable")
-    source_aliases = [alias["source_id"] for alias in aliases]
+    return _registration_values(endpoints[0])
+
+
+def _registration_values(record):
+    source_aliases = record["source_aliases"]
+    if not 1 <= len(source_aliases) <= _MAX_CATALOG_ROWS:
+        _fail("registration_unavailable")
     for alias in source_aliases:
         _text(alias, 64)
     if source_aliases != sorted(set(source_aliases)):
         _fail("registration_invalid")
-    source_uri = endpoints[0]["source_uri"]
+    source_uri = record["source_uri"]
     _text(source_uri, 2048)
     fhir_source_uri(source_uri)
     return source_uri, source_aliases
@@ -143,12 +139,24 @@ async def _facts(connection, profile, dataset_id, tables, source_uri=None):
         if compact_tables is not None
         else storage_relation(resource_table["schema"], resource_table["name"])
     )
+    # A plain inherited heap's primary key covers only its parent. Historical tables and views can lack a key.
     counts = await connection.fetch(
-        "SELECT resource_type,count(*) AS rows,count(DISTINCT resource_id) AS distinct_rows FROM "
+        """WITH keyed AS MATERIALIZED (
+          SELECT EXISTS(SELECT FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class t ON t.oid=k.conrelid
+            JOIN pg_catalog.pg_index i ON i.indexrelid=k.conindid AND i.indisvalid AND i.indisready AND i.indislive
+            WHERE k.conrelid=$3::regclass AND k.contype='p' AND k.convalidated AND NOT k.condeferrable
+            AND (t.relkind='p' OR NOT t.relhassubclass)
+            AND pg_catalog.pg_get_constraintdef(k.oid)='PRIMARY KEY (dataset_id, resource_type, resource_id)') AS yes
+        ) SELECT family AS resource_type, n AS rows, n AS distinct_rows FROM unnest($2::text[]) family
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM """
         + resource_relation
-        + ' WHERE dataset_id=$1 AND resource_type=ANY($2::text[]) GROUP BY resource_type ORDER BY resource_type COLLATE "C"',
+        + """ WHERE dataset_id=$1 AND resource_type=family) counted WHERE (SELECT yes FROM keyed)
+        UNION ALL SELECT resource_type,count(*),count(DISTINCT resource_id) FROM """
+        + resource_relation
+        + " WHERE NOT (SELECT yes FROM keyed) AND dataset_id=$1 AND resource_type=ANY($2) GROUP BY resource_type",
         dataset_id,
         RESOURCE_TYPES,
+        resource_relation,
     )
     families_by_type = {resource_type: {"rows": 0} for resource_type in RESOURCE_TYPES}
     for count in counts:
@@ -171,11 +179,9 @@ async def _facts(connection, profile, dataset_id, tables, source_uri=None):
 async def collect_fhir_catalog_observation(connection, profile, *, endpoint_id, dataset_id, require_current=True):
     """Collect bounded source content while preserving the caller's pinned transaction."""
     from process.registry_fhir_catalog_sources import (
-        FHIRCatalogSourceDisposition,
         FHIRCatalogSourceReadProfile,
         fhir_catalog_header_schema,
         require_fhir_catalog_snapshot_transaction,
-        validate_fhir_catalog_source_descriptor,
     )
 
     if type(profile) is not FHIRCatalogSourceReadProfile or type(require_current) is not bool:
@@ -188,12 +194,31 @@ async def collect_fhir_catalog_observation(connection, profile, *, endpoint_id, 
             header_schema = await fhir_catalog_header_schema(
                 connection, profile, endpoint_id, dataset_id, require_current=require_current
             )
-            header = await _header(connection, profile, endpoint_id, dataset_id, require_current, header_schema)
-            source_uri, aliases = await _registration(connection, profile, endpoint_id)
-            tables = await catalog_observation_tables(connection, profile, dataset_id, header_schema)
-            families = await _facts(connection, profile, dataset_id, tables, source_uri)
+            return await _observe_registered_edition(
+                connection, profile, endpoint_id, dataset_id, require_current, header_schema
+            )
     except asyncpg.PostgresError as error:
         raise FHIRCatalogObservedSourceError("registry_fhir_catalog_observed_source_read_unavailable") from error
+
+
+async def _observe_registered_edition(
+    connection, profile, endpoint_id, dataset_id, require_current, header_schema, registration=None
+):
+    from process.registry_fhir_catalog_sources import (
+        FHIRCatalogSourceDisposition,
+        validate_fhir_catalog_source_descriptor,
+    )
+
+    _text(endpoint_id, 64)
+    _text(dataset_id, 96)
+    header = await _header(connection, profile, endpoint_id, dataset_id, require_current, header_schema)
+    source_uri, aliases = (
+        await _registration(connection, profile, endpoint_id)
+        if registration is None
+        else _registration_values(registration)
+    )
+    tables = await catalog_observation_tables(connection, profile, dataset_id, header_schema)
+    families = await _facts(connection, profile, dataset_id, tables, source_uri)
     descriptor = validate_fhir_catalog_source_descriptor(
         _descriptor(profile, header, tables, (source_uri, aliases), families)
     )

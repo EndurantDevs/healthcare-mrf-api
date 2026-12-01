@@ -289,6 +289,54 @@ async def test_empty_families_remain_explicit(observed_source_db):
     assert all(family["rows"] == 0 for family in observed.descriptor["admission"]["families"].values())
 
 
+@pytest.mark.parametrize("observed_source_db", [("heap", None), ("HASH", 2)], indirect=True)
+async def test_primary_key_counts_match_unconstrained_dataset(observed_source_db):
+    fixture = observed_source_db
+    relation = f'"{fixture.schema}".provider_directory_dataset_resource'
+    before = await _observe(fixture)
+    await fixture.admin.execute(f"ALTER TABLE {relation} ADD PRIMARY KEY(dataset_id,resource_type,resource_id)")
+    assert (await _observe(fixture)).descriptor == before.descriptor
+
+
+async def test_paged_registration_matches_direct_observation_and_rejects_duplicate_endpoints(observed_source_db):
+    from process.registry_fhir_catalog_sources import iter_fhir_catalog_sources
+
+    fixture = observed_source_db
+    expected = await _observe(fixture)
+    reader = await fixture.connect()
+
+    async def paged():
+        async with reader.transaction(isolation="repeatable_read", readonly=True):
+            return [
+                item async for page in iter_fhir_catalog_sources(reader, fixture.profile, page_size=1) for item in page
+            ]
+
+    assert await paged() == [expected]
+    await fixture.admin.execute(
+        f'INSERT INTO "{fixture.catalog}".provider_directory_api_endpoint SELECT * FROM "{fixture.catalog}".provider_directory_api_endpoint'
+    )
+    (rejected,) = await paged()
+    assert rejected.status == "unavailable" and rejected.reason == "catalog_observation_unavailable"
+
+
+@pytest.mark.parametrize("observed_source_db", [("heap", None)], indirect=True)
+@pytest.mark.parametrize("damage", ["duplicate", "null_id", "inherited_duplicate"])
+async def test_relations_without_global_primary_keys_refuse_ambiguous_ids(observed_source_db, damage):
+    fixture = observed_source_db
+    relation = f'"{fixture.schema}".provider_directory_dataset_resource'
+    target = relation
+    if damage == "inherited_duplicate":
+        target = f'"{fixture.schema}".extra_resources'
+        await fixture.admin.execute(f"ALTER TABLE {relation} ADD PRIMARY KEY(dataset_id,resource_type,resource_id)")
+        await fixture.admin.execute(f"CREATE TABLE {target} () INHERITS({relation})")
+    await fixture.admin.execute(
+        f"INSERT INTO {target}(dataset_id,resource_type,resource_id) VALUES ('dataset-one','Organization',$1)",
+        None if damage == "null_id" else "network",
+    )
+    with pytest.raises(FHIRCatalogObservedSourceError, match="resource_count_changed"):
+        await _observe(fixture)
+
+
 @pytest.mark.parametrize("observed_source_db", [("HASH", 2), ("SCOPED", 2)], indirect=True)
 async def test_repeatable_snapshot_pins_facts_while_other_authorized_writer_changes_them(observed_source_db):
     fixture = observed_source_db

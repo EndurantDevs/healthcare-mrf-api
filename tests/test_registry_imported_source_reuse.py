@@ -56,7 +56,10 @@ async def test_unchanged_source_keeps_its_capture_on_a_later_day(prepared_case, 
     graph["origin"]["semantic_projection_as_of"] = None
     assert graph["membership_as_of"] == "2026-10-01"
     monkeypatch.setattr(preparation, "predecessor_recipes", AsyncMock(return_value=(retained,)))
+    boundary_check = AsyncMock(return_value=True)
+    monkeypatch.setattr(preparation, "can_reuse_imported_capture_date", boundary_check)
     result = await prepare(prepared_case)
+    boundary_check.assert_awaited_once_with(prepared_case.connection, retained.source_pin.capture, "2026-11-01")
     assert result.recipes[0] is retained and result.created_schemas == ()
     assert not reuse.is_compatible_typed_recipe(retained, retained.source_pin.catalog_descriptor, "2026-11-01")
     preparation.capture_typed_source_graph.assert_not_awaited()

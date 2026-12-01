@@ -120,15 +120,20 @@ async def test_native_inventory_groups_aliases_and_reports_legacy_and_missing_he
         published_row(endpoint_id="endpoint-two", dataset_id="legacy-dataset", aliases=("legacy-alias",)),
     )
 
-    async def observation(_connection, _profile, *, endpoint_id, dataset_id):
+    async def observation(_connection, _profile, endpoint_id, dataset_id, require_current, header_schema, registration):
         # The observation boundary is replaced; inventory paging and refusal reasons stay native.
+        assert (
+            require_current
+            and header_schema == fixture.catalog
+            and registration["source_uri"] == "https://example.test/fhir"
+        )
         if endpoint_id != "endpoint-one":
             raise ValueError("synthetic observation unavailable")
         return sources.FHIRCatalogSourceDisposition(
             endpoint_id, dataset_id, (), 0, "accepted", None, {"dataset_id": dataset_id}, None
         )
 
-    monkeypatch.setattr(observed_source, "collect_fhir_catalog_observation", observation)
+    monkeypatch.setattr(observed_source, "_observe_registered_edition", observation)
     async with fixture.connection.transaction(isolation="repeatable_read", readonly=True):
         pages = [
             page async for page in sources.iter_fhir_catalog_sources(fixture.connection, fixture.profile, page_size=1)

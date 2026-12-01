@@ -1065,17 +1065,25 @@ def _observe_typed_accounting(monkeypatch):
 
 
 async def _assert_typed_candidate_counts(context):
+    from process.registry_source_retention import SOURCE_TABLE, resolve_retained_source
+
     candidate = context.ready_targets[-1]
-    estimates = await context.worker.fixture.connection.fetch(
+    connection = context.worker.fixture.connection
+    retained_sql, relations = await resolve_retained_source(connection, candidate.schema_name)
+    assert (
+        retained_sql is not None
+        and await connection.fetchval(f"SELECT count(*) FROM {retained_sql} AS source_rows") == 1
+    )
+    estimates_by_table = {"network_membership": 1}
+    if f'"{candidate.schema_name}".{SOURCE_TABLE}' in relations:
+        estimates_by_table[SOURCE_TABLE] = 1
+    estimates = await connection.fetch(
         "SELECT c.relname,c.reltuples FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         "WHERE n.nspname=$1 AND c.relname=ANY($2::text[])",
         candidate.schema_name,
-        ["network_membership", "network_membership_source"],
+        list(estimates_by_table),
     )
-    assert {row["relname"]: row["reltuples"] for row in estimates} == {
-        "network_membership": 1,
-        "network_membership_source": 1,
-    }
+    assert {estimate["relname"]: estimate["reltuples"] for estimate in estimates} == estimates_by_table
     assert (
         await context.worker.fixture.connection.fetchval(
             'SELECT count(*) FROM "' + candidate.schema_name + '".network_membership'

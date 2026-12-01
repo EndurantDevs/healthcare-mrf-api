@@ -517,6 +517,80 @@ async def _initial_catalog(fixture, grant):
 
 
 @pytest.mark.asyncio
+async def test_reuse_after_fresh_binding_resolution_matches_full_source_projection(metadata_custody):
+    fixture = metadata_custody
+    grant = await _registry(fixture)
+    original = await _initial_catalog(fixture, grant)
+    descriptor = _edition_descriptor("edition-one")
+    disposition = FHIRCatalogSourceDisposition(
+        descriptor["endpoint_id"],
+        "edition-one",
+        tuple(descriptor["source_aliases"]),
+        len(descriptor["source_aliases"]),
+        "accepted",
+        None,
+        descriptor,
+        ACCEPTED_AT,
+    )
+    candidate = await _new_catalog_target(fixture)
+    snapshot = await _snapshot(fixture, candidate, grant, original.snapshot["source_vector_json"])
+    await _copy_catalog(fixture, original.sealed, candidate, snapshot)
+    options_by_name = dict(grant=grant, loader_role=fixture.roles["loader"])
+    async with fixture.connection.transaction():
+        full = await project_fhir_catalog_source(
+            fixture.connection, candidate, disposition, snapshot, **options_by_name
+        )
+        query = f"SELECT * FROM {candidate.schema_name}.registry_fhir_catalog_relationship ORDER BY relationship_id"
+        expected = await fixture.connection.fetch(query)
+        with sync._catalog_projection_inputs(fixture.connection, candidate, original.sealed, snapshot):
+            reused = await project_fhir_catalog_source(
+                fixture.connection, candidate, disposition, snapshot, **options_by_name
+            )
+        assert reused["reused_relationships"] == reused["relationships"] == full["relationships"] == 6
+        assert await fixture.connection.fetch(query) == expected
+        await fixture.connection.execute(
+            f"UPDATE {candidate.schema_name}.registry_fhir_catalog_binding SET network_id=12345 "
+            "WHERE document_json->>'source_key'='network-old'"
+        )
+        assert (
+            await sync._copy_matching_source_relationships(
+                fixture.connection,
+                candidate,
+                fixture.target.schema_name,
+                descriptor,
+                snapshot,
+                grant,
+                fixture.roles["loader"],
+            )
+            is None
+        )
+        assert await fixture.connection.fetch(query) == expected
+
+
+def test_derived_projection_reuse_requires_exact_inputs_and_an_exclusive_source_domain():
+    entry_by_field = {"source_generation": "a" * 64, "source_id": "test", "status": "current"}
+    previous_by_field = dict(
+        as_of="2026-01-01",
+        mapping_sha256="m",
+        membership_mapping_sha256="n",
+        metadata_approved_revision=1,
+        projector_version="v",
+        standing_grant_sha256="g",
+    )
+    snapshot = previous_by_field | {"source_vector_json": [entry_by_field]}
+    assert sync._reusable_projection_generations(snapshot, snapshot) == {entry_by_field["source_generation"]}
+    for pin in previous_by_field:
+        assert not sync._reusable_projection_generations(snapshot, snapshot | {pin: None})
+    for extra in ({"status": "last_good"}, {"network_hygiene": "policy"}, {"extraction_transform": "v"}):
+        changed = snapshot | {"source_vector_json": [entry_by_field | extra]}
+        assert not sync._reusable_projection_generations(snapshot, changed)
+        assert not sync._reusable_projection_generations(changed, changed)
+    overlapping = snapshot | {"source_vector_json": [entry_by_field, entry_by_field | {"source_generation": "b" * 64}]}
+    assert not sync._reusable_projection_generations(snapshot, overlapping)
+    assert not sync._reusable_projection_generations(overlapping, snapshot)
+
+
+@pytest.mark.asyncio
 async def test_automatic_network_limit_refuses_before_allocation(metadata_custody, monkeypatch):
     fixture = metadata_custody
     grant = await _registry(fixture)

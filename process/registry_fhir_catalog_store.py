@@ -297,13 +297,19 @@ async def _unregistered(connection, target, control_schema):
         _invalid("snapshot_immutable")
 
 
-async def _mutable(connection, target, loader_role, control_schema):
+async def _lock_candidate_heaps(connection, target):
     namespace = _target(target)
+    heaps = ",".join(namespace + "." + table for table in sorted(PHYSICAL_TABLES))
+    await connection.execute("LOCK TABLE " + heaps + " IN ROW EXCLUSIVE MODE")
+
+
+async def _mutable(connection, target, loader_role, control_schema):
     storage_identifier(loader_role)
     if not connection.is_in_transaction():
         _invalid("transaction_required")
-    heaps = ",".join(namespace + "." + table for table in sorted(PHYSICAL_TABLES))
-    await connection.execute("LOCK TABLE " + heaps + " IN ROW EXCLUSIVE MODE")
+    scope = _COPY_LANDINGS.get()
+    if not (scope and scope["writer"] is connection and scope["candidate"] is target):
+        await _lock_candidate_heaps(connection, target)
     await _unregistered(connection, target, control_schema)
 
 
@@ -440,6 +446,7 @@ async def fhir_catalog_copy_landings(connection, target):
     """Create this private candidate's COPY tables in its outer transaction, before any per-write savepoints."""
     _transaction(connection)
     namespace = _target(target)
+    await _lock_candidate_heaps(connection, target)
     landings_by_table = {table: "fhir_landing_" + uuid4().hex for table in TABLE_COLUMNS}
     await connection.execute(
         ";".join(_create_landing_sql(name, namespace, table) for table, name in landings_by_table.items())

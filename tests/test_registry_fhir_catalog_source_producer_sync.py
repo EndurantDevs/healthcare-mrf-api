@@ -193,6 +193,28 @@ async def test_approved_mapping_batch_bound_refuses_instead_of_partial_projectio
         await sync._approved_maps(connection, "catalog_control", 6)
 
 
+@pytest.mark.asyncio
+async def test_approved_projection_inputs_are_read_once_per_candidate_reader_and_revision():
+    loader = SimpleNamespace(
+        fetch=AsyncMock(return_value=[{"record_kind": "company", "document": '{"company_id":"a"}'}])
+    )
+    other = SimpleNamespace(fetch=AsyncMock(return_value=[]))
+    candidate, snapshot = object(), {}
+    with sync._catalog_projection_inputs(loader, candidate, None, snapshot):
+        assert sync._candidate_projection(loader, candidate, snapshot) is not None
+        assert sync._candidate_projection(loader, candidate, snapshot.copy()) is None
+        assert sync._candidate_projection(loader, object(), snapshot) is None
+        first = await sync._approved_maps(loader, "catalog_control", 6)
+        assert await sync._approved_maps(loader, "catalog_control", 6) == first
+        loader.fetch.assert_awaited_once()
+        assert await sync._approved_maps(other, "catalog_control", 6) == ((), ())
+        loader.fetch.return_value = []
+        assert await sync._approved_maps(loader, "catalog_control", 7) == ((), ())
+        assert await sync._approved_maps(loader, "other_control", 6) == ((), ())
+    assert await sync._approved_maps(loader, "catalog_control", 6) == ((), ())
+    assert loader.fetch.await_count == 4
+
+
 @asynccontextmanager
 async def _scope(value=None):
     yield value

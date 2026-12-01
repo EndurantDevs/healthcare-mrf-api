@@ -228,10 +228,10 @@ def _alter_catalog_binding(row, forgery):
         row["source_id" if forgery == "source" else "dataset_schema"] = "other_source"
 
 
-async def test_published_catalog_refuses_unsealed_custody(published_case):
+async def test_published_catalog_refuses_invalid_preparation_metadata(published_case):
     case = published_case
     await _save(case, case.rows)
-    with pytest.raises(ValueError, match="registry_fhir_catalog_custody_invalid"):
+    with pytest.raises(ValueError, match="registry_fhir_catalog_store_preparation_invalid"):
         async with case.connection.transaction(isolation="repeatable_read"):
             await case.connection.execute(
                 f'UPDATE "{case.schema}".registry_fhir_catalog_snapshot '

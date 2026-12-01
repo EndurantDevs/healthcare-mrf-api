@@ -3,6 +3,7 @@
 
 import asyncio
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from uuid import UUID
 
@@ -17,8 +18,13 @@ from process.network_fhir_typed_capture import (
 from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
 from process.registry_fhir_catalog_sources import is_delta_positive_catalog_descriptor
 from process.registry_imported_catalog_bindings import PublishedFHIRCatalogBindingScope
+from process.registry_imported_effective_date import can_reuse_imported_capture_date
 from process.registry_imported_membership_refresh import require_imported_catalog_inputs
-from process.registry_imported_source_inventory import is_practitioner_enrichment
+from process.registry_imported_source_inventory import (
+    current_imported_checkpoint_date,
+    current_imported_effective_date,
+    is_practitioner_enrichment,
+)
 from process.registry_imported_source_reuse import (
     ImportedSourcePreparation,
     completed_capture,
@@ -70,28 +76,46 @@ async def _reviewed_origin(runtime, profile, descriptor):
     return origin
 
 
+async def _recover_dated_capture(connection, descriptor, effective_date, checkpoint_date):
+    recovered = await completed_capture(connection, descriptor, effective_date)
+    if recovered is None and checkpoint_date and checkpoint_date < effective_date:
+        recovered = await completed_capture(connection, descriptor, checkpoint_date)
+        if recovered is not None and not await can_reuse_imported_capture_date(
+            connection, recovered.source_pin.capture, effective_date
+        ):
+            return None
+    return recovered
+
+
 async def _prepare_recipe(connection, runtime, descriptor, observed_at):
     profile = _source_profile(runtime, descriptor)
-    # Source owns a one-slot pool: release metadata before the capture reopens its resource stream.
-    origin = await _reviewed_origin(runtime, profile, descriptor)
-    from process.registry_imported_source_inventory import (
-        current_imported_checkpoint_date,
-        current_imported_effective_date,
-    )
-
     effective_date = current_imported_effective_date(observed_at[:10])
-    membership_as_of = origin.semantic_projection_as_of or effective_date
-    recovered = await completed_capture(connection, descriptor, membership_as_of)
     checkpoint_date = current_imported_checkpoint_date()
-    if (
-        recovered is None
-        and origin.semantic_projection_as_of is None
-        and checkpoint_date
-        and checkpoint_date < effective_date
-    ):
-        recovered = await completed_capture(connection, descriptor, checkpoint_date)
-    if recovered is not None:
-        return recovered, False
+    admission = descriptor["admission"]
+    publication = admission.get("publication", {})
+    # Transport publications have no semantic projection date. Their capture name is known before export.
+    uses_run_date = admission["kind"] == "catalog_observation" and publication.get("resource_hash_contract", "") in (
+        None,
+        "transport_bound_v1",
+        "transport_neutral_v2",
+    )
+    if uses_run_date:
+        recovered = await _recover_dated_capture(connection, descriptor, effective_date, checkpoint_date)
+        if (
+            recovered is not None
+            and recovered.source_pin.capture["graph"]["origin"]["semantic_projection_as_of"] is None
+        ):
+            return recovered, False
+
+    # Release the one-slot Source export before the capture reopens its resource stream.
+    origin = await _reviewed_origin(runtime, profile, descriptor)
+    membership_as_of = origin.semantic_projection_as_of or effective_date
+    if not uses_run_date or origin.semantic_projection_as_of is not None:
+        recovered = await _recover_dated_capture(
+            connection, descriptor, membership_as_of, None if origin.semantic_projection_as_of else checkpoint_date
+        )
+        if recovered is not None:
+            return recovered, False
     identity = imported_source_capture_id(descriptor, membership_as_of)
     anchor = TypedGraphAnchor(str(identity), observed_at)
     captured = await capture_typed_source_graph(
@@ -206,21 +230,32 @@ async def _capture_or_reuse_fhir(capture_transaction, runtime, descriptor, obser
     matching_recipes = [recipe for recipe in previous if is_compatible_typed_recipe(recipe, descriptor, None)]
     if len(matching_recipes) > 1:
         raise ValueError("registry_imported_preparation_predecessor_ambiguous")
-    if matching_recipes:
-        recipe = matching_recipes[0]
-        if is_delta_positive_catalog_descriptor(descriptor):
-            async with capture_transaction() as connection:
-                await _require_cumulative_delta_pairs(connection, recipe, previous)
-        return recipe, False
+    recipe = matching_recipes[0] if matching_recipes else None
+    effective_date = current_imported_effective_date(observed_at[:10])
+    if recipe is not None:
+        graph = recipe.source_pin.capture["graph"]
+        is_current_date = (
+            graph["origin"]["semantic_projection_as_of"] is not None or graph["membership_as_of"] == effective_date
+        )
+        if is_current_date and not is_delta_positive_catalog_descriptor(descriptor):
+            return recipe, False
     async with capture_transaction() as connection:
-        recipe, is_new = await _prepare_recipe(connection, runtime, descriptor, observed_at)
+        if recipe is not None and await can_reuse_imported_capture_date(
+            connection, recipe.source_pin.capture, effective_date
+        ):
+            is_new = False
+        else:
+            recipe, is_new = await _prepare_recipe(connection, runtime, descriptor, observed_at)
         await _require_cumulative_delta_pairs(connection, recipe, previous)
     return recipe, is_new
 
 
 def _capture_size(descriptor):
     """Start larger published editions first to reduce the serial tail."""
-    return descriptor["admission"].get("publication", {}).get("claimed_resource_count", 0)
+    admission = descriptor["admission"]
+    return admission.get("publication", {}).get("claimed_resource_count") or sum(
+        family["rows"] for family in admission.get("families", {}).values()
+    )
 
 
 async def _cancel_capture_workers(workers):
@@ -281,6 +316,40 @@ async def _prepare_fhir_recipes(capture_transaction, runtime, descriptors, obser
     return tuple(recipes_by_index[index] for index in range(len(indexed_descriptors)))
 
 
+async def _prepare_source_families(capture_transaction, runtime, generation, descriptors, observed_at, previous):
+    async def prepare_fhir(transaction):
+        """Advance progress after every FHIR capture has finished."""
+        result = await _prepare_fhir_recipes(transaction, runtime, descriptors, observed_at, previous)
+        await network_import_stage("Native source preparation")
+        return result
+
+    if not runtime.capture_source_exports or runtime.catalog_bindings.prepared_inventory_token is None:
+        return await prepare_fhir(capture_transaction), await _prepare_native_recipes(
+            capture_transaction, runtime, generation, previous
+        )
+
+    # Native batch writers and FHIR captures share the configured pool. Queue here without a checkout timeout.
+    slots = asyncio.Semaphore(len(runtime.capture_source_exports))
+
+    @asynccontextmanager
+    async def bounded_transaction():
+        """Acquire a worker slot before opening its database transaction."""
+        async with slots, capture_transaction() as connection:
+            yield connection
+
+    workers = (
+        asyncio.create_task(prepare_fhir(bounded_transaction)),
+        asyncio.create_task(_prepare_native_recipes(bounded_transaction, runtime, generation, previous)),
+    )
+    try:
+        return await asyncio.gather(*(asyncio.shield(worker) for worker in workers))
+    except BaseException as error:
+        await drain_operation(_cancel_capture_workers(workers), preserve_cancellation=True)
+        if not workers[1].cancelled() and workers[1].exception() is error:
+            await network_import_stage("Native source preparation")
+        raise
+
+
 async def prepare_imported_source_recipes(capture_transaction, *, request_id, envelope, source_runtime, control_schema):
     """Checkpoint each changed source and retain compatible recipes for the selected inventory."""
     if (
@@ -304,9 +373,9 @@ async def prepare_imported_source_recipes(capture_transaction, *, request_id, en
         previous = await predecessor_recipes(connection, envelope["command"], control_schema)
         observed_at = canonical_timestamp(await connection.fetchval("SELECT transaction_timestamp()"))
 
-    fhir_recipes = await _prepare_fhir_recipes(capture_transaction, source_runtime, descriptors, observed_at, previous)
-    await network_import_stage("Native source preparation")
-    native_recipes = await _prepare_native_recipes(capture_transaction, source_runtime, generation, previous)
+    fhir_recipes, native_recipes = await _prepare_source_families(
+        capture_transaction, source_runtime, generation, descriptors, observed_at, previous
+    )
     recipes, created, reused = [], [], []
     for recipe, is_new in (*fhir_recipes, *native_recipes):
         recipes.append(recipe)
