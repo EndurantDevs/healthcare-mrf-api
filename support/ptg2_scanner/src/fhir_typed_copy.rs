@@ -19,6 +19,16 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 
+#[path = "fhir_typed_role_npi.rs"]
+mod role_npi;
+use role_npi::{RoleIdentifierNpi, RoleIdentifiersSeed};
+
+#[derive(Clone, Copy, Default)]
+pub struct TypedCellPolicy {
+    pub affiliation_primary_org_fallback: bool,
+    pub role_npi_policy: bool,
+}
+
 const CELL_FIELD_COUNT: i16 = 18;
 const PG_TEXT_OID: i32 = 25;
 pub(crate) const PARALLEL_THRESHOLD: usize = 16;
@@ -39,6 +49,7 @@ pub(crate) enum CellKind {
 #[derive(Default)]
 pub(crate) struct TypedCellFields<'de> {
     pub(crate) npi: Option<Cow<'de, str>>,
+    pub(crate) role_identifier_npi: RoleIdentifierNpi,
     pub(crate) active: Option<bool>,
     pub(crate) practitioner_ref: Option<Cow<'de, str>>,
     pub(crate) participating_organization_ref: Option<Cow<'de, str>>,
@@ -228,7 +239,7 @@ pub(crate) fn parse_raw_npi<'de, E: de::Error>(
 
 struct TypedCellFieldsSeed {
     kind: CellKind,
-    affiliation_primary_org_fallback: bool,
+    policy: TypedCellPolicy,
 }
 
 impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
@@ -240,7 +251,7 @@ impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
     ) -> Result<Self::Value, D::Error> {
         struct FieldsVisitor {
             kind: CellKind,
-            affiliation_primary_org_fallback: bool,
+            policy: TypedCellPolicy,
         }
         impl<'de> Visitor<'de> for FieldsVisitor {
             type Value = TypedCellFields<'de>;
@@ -289,6 +300,12 @@ impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
                         (CellKind::Location, "country_code") => {
                             fields.address[5] = map.next_value_seed(OptTextSeed)?;
                         }
+                        (CellKind::PractitionerRole, "identifiers")
+                            if self.policy.role_npi_policy =>
+                        {
+                            fields.role_identifier_npi =
+                                map.next_value_seed(RoleIdentifiersSeed)?;
+                        }
                         (
                             CellKind::PractitionerRole | CellKind::OrganizationAffiliation,
                             "practitioner_ref",
@@ -303,7 +320,7 @@ impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
                                 map.next_value_seed(OptTextSeed)?;
                         }
                         (CellKind::OrganizationAffiliation, "organization_ref")
-                            if self.affiliation_primary_org_fallback =>
+                            if self.policy.affiliation_primary_org_fallback =>
                         {
                             fields.organization_ref = map.next_value_seed(OptTextSeed)?;
                         }
@@ -341,7 +358,7 @@ impl<'de> DeserializeSeed<'de> for TypedCellFieldsSeed {
         }
         deserializer.deserialize_map(FieldsVisitor {
             kind: self.kind,
-            affiliation_primary_org_fallback: self.affiliation_primary_org_fallback,
+            policy: self.policy,
         })
     }
 }
@@ -407,15 +424,12 @@ fn write_text_array(items: &[Cow<'_, str>], out: &mut Vec<u8>) -> Result<(), Cel
 fn deserialize_object_fields<'de>(
     raw: &'de str,
     kind: CellKind,
-    affiliation_primary_org_fallback: bool,
+    policy: TypedCellPolicy,
 ) -> Result<TypedCellFields<'de>, CellExtractError> {
     let mut deserializer = serde_json::Deserializer::from_str(raw);
-    let fields = TypedCellFieldsSeed {
-        kind,
-        affiliation_primary_org_fallback,
-    }
-    .deserialize(&mut deserializer)
-    .map_err(|_| CellExtractError::Fallback)?;
+    let fields = TypedCellFieldsSeed { kind, policy }
+        .deserialize(&mut deserializer)
+        .map_err(|_| CellExtractError::Fallback)?;
     deserializer.end().map_err(|_| CellExtractError::Fallback)?;
     Ok(fields)
 }
@@ -442,12 +456,16 @@ pub(crate) fn encode_cell_fields(
         }
         CellKind::Entity | CellKind::Location => None,
     };
+    let effective_npi = match (kind, &fields.role_identifier_npi) {
+        (CellKind::PractitionerRole, RoleIdentifierNpi::Resolved(npi)) => npi.as_deref(),
+        _ => fields.npi.as_deref(),
+    };
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&CELL_FIELD_COUNT.to_be_bytes());
     write_opt_text(Some(row.resource_type), &mut out)?;
     write_opt_text(Some(row.resource_id), &mut out)?;
     write_opt_text(Some(row.payload_hash), &mut out)?;
-    write_opt_text(fields.npi.as_deref(), &mut out)?;
+    write_opt_text(effective_npi, &mut out)?;
     write_opt_bool(fields.active, &mut out);
     write_opt_text(subject_ref, &mut out)?;
     write_text_array(&fields.network_refs, &mut out)?;
@@ -470,6 +488,21 @@ pub(crate) fn encode_cell_row(
     source_id: &str,
     affiliation_primary_org_fallback: bool,
 ) -> Result<Vec<u8>, CellExtractError> {
+    encode_cell_row_with_policy(
+        row,
+        source_id,
+        TypedCellPolicy {
+            affiliation_primary_org_fallback,
+            role_npi_policy: false,
+        },
+    )
+}
+
+fn encode_cell_row_with_policy(
+    row: &WitnessPageRow<'_>,
+    source_id: &str,
+    policy: TypedCellPolicy,
+) -> Result<Vec<u8>, CellExtractError> {
     let kind = match row.resource_type {
         "Organization" | "Practitioner" => CellKind::Entity,
         "Location" => CellKind::Location,
@@ -487,13 +520,13 @@ pub(crate) fn encode_cell_row(
     };
     let trimmed = row.payload_json.trim_start();
     if trimmed.starts_with('{') {
-        let fields = deserialize_object_fields(trimmed, kind, affiliation_primary_org_fallback)?;
+        let fields = deserialize_object_fields(trimmed, kind, policy)?;
         return encode_cell_fields(
             row,
             kind,
             site_id,
             &fields,
-            affiliation_primary_org_fallback,
+            policy.affiliation_primary_org_fallback,
         );
     }
     Err(CellExtractError::Fallback)
@@ -510,6 +543,25 @@ pub fn prepare_typed_page_copy(
     project_kinds: &BTreeSet<String>,
     affiliation_primary_org_fallback: bool,
 ) -> Result<Option<PreparedTypedCopy>, &'static str> {
+    prepare_typed_page_copy_with_policy(
+        rows,
+        options,
+        source_id,
+        project_kinds,
+        TypedCellPolicy {
+            affiliation_primary_org_fallback,
+            role_npi_policy: false,
+        },
+    )
+}
+
+pub fn prepare_typed_page_copy_with_policy(
+    rows: &[WitnessPageRow<'_>],
+    options: &WitnessValidationOptions<'_>,
+    source_id: &str,
+    project_kinds: &BTreeSet<String>,
+    policy: TypedCellPolicy,
+) -> Result<Option<PreparedTypedCopy>, &'static str> {
     let summary = validate_witness_page(rows, options)?;
     let projected: Vec<&WitnessPageRow<'_>> = rows
         .iter()
@@ -522,12 +574,12 @@ pub fn prepare_typed_page_copy(
         if projected.len() >= PARALLEL_THRESHOLD {
             projected
                 .par_iter()
-                .map(|row| encode_cell_row(row, source_id, affiliation_primary_org_fallback))
+                .map(|row| encode_cell_row_with_policy(row, source_id, policy))
                 .collect()
         } else {
             projected
                 .iter()
-                .map(|row| encode_cell_row(row, source_id, affiliation_primary_org_fallback))
+                .map(|row| encode_cell_row_with_policy(row, source_id, policy))
                 .collect()
         };
     let mut total_bytes = COPY_HEADER.len() + 2;
@@ -748,5 +800,115 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn resolves_practitioner_role_npi_from_labeled_identifiers() {
+        let hash = "a".repeat(64);
+        let allowed = BTreeSet::from([
+            "PractitionerRole".to_owned(),
+            "OrganizationAffiliation".to_owned(),
+        ]);
+        let project = allowed.clone();
+        let options = sample_options("ds-1", &allowed);
+        let rows = [
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "OrganizationAffiliation",
+                resource_id: "aff-1",
+                payload_hash: &hash,
+                payload_json: "{\"npi\":1000000004,\"active\":true,\"participating_organization_ref\":\"Organization/org-1\",\"identifiers\":[{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1000000004\",\"type_codes\":[{\"code\":\"NPI\",\"text\":\"Organization National Provider Identifier\"}]}]}",
+                acquired_resource_sha256: None,
+            },
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "PractitionerRole",
+                resource_id: "role-dual",
+                payload_hash: &hash,
+                payload_json: "{\"npi\":1000000004,\"active\":true,\"practitioner_ref\":\"Practitioner/p1\",\"identifiers\":[{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1000000004\",\"type_codes\":[{\"code\":\"NPI\",\"text\":\"Organization National Provider Identifier\"}]},{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1234567893\",\"type_codes\":[{\"code\":\"NPI\",\"text\":\"Practitioner National Provider Identifier\"}]}]}",
+                acquired_resource_sha256: None,
+            },
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "PractitionerRole",
+                resource_id: "role-invalid-luhn-fallback",
+                payload_hash: &hash,
+                payload_json: "{\"npi\":1234567893,\"active\":true,\"practitioner_ref\":\"Practitioner/p1\",\"identifiers\":[{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1234567890\",\"type_codes\":[{\"code\":\"NPI\",\"text\":\"Practitioner National Provider Identifier\"}]}]}",
+                acquired_resource_sha256: None,
+            },
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "PractitionerRole",
+                resource_id: "role-invalid-luhn-first",
+                payload_hash: &hash,
+                payload_json: "{\"npi\":1000000004,\"active\":true,\"practitioner_ref\":\"Practitioner/p1\",\"identifiers\":[{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1234567890\",\"type_codes\":[{\"code\":\"NPI\",\"text\":\"Practitioner National Provider Identifier\"}]},{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1234567893\",\"type_codes\":[{\"code\":\"NPI\",\"text\":\"Practitioner National Provider Identifier\"}]}]}",
+                acquired_resource_sha256: None,
+            },
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "PractitionerRole",
+                resource_id: "role-org-only",
+                payload_hash: &hash,
+                payload_json: "{\"npi\":1000000491,\"active\":true,\"practitioner_ref\":\"Practitioner/p1\",\"identifiers\":[{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1000000491\",\"type_codes\":[{\"code\":\"NPI\",\"text\":\"Organization National Provider Identifier\"}]}]}",
+                acquired_resource_sha256: None,
+            },
+            WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: "PractitionerRole",
+                resource_id: "role-unlabeled",
+                payload_hash: &hash,
+                payload_json: "{\"npi\":1234567893,\"active\":true,\"practitioner_ref\":\"Practitioner/p1\",\"identifiers\":[{\"system\":\"http://hl7.org/fhir/sid/us-npi\",\"value\":\"1234567893\"}]}",
+                acquired_resource_sha256: None,
+            },
+        ];
+        let (legacy_bytes, legacy_count, _) =
+            prepare_typed_page_copy(&rows, &options, "source-one", &project, false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(legacy_count, 6);
+        assert_eq!(
+            legacy_bytes
+                .windows(b"1000000004".len())
+                .filter(|w| *w == b"1000000004")
+                .count(),
+            3
+        );
+        assert!(legacy_bytes
+            .windows(b"1000000491".len())
+            .any(|w| w == b"1000000491"));
+
+        let (copy_bytes, count, _) = prepare_typed_page_copy_with_policy(
+            &rows,
+            &options,
+            "source-one",
+            &project,
+            TypedCellPolicy {
+                affiliation_primary_org_fallback: false,
+                role_npi_policy: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(count, 6);
+        assert!(
+            copy_bytes
+                .windows(b"1234567893".len())
+                .filter(|w| *w == b"1234567893")
+                .count()
+                == 4
+        );
+        assert!(!copy_bytes
+            .windows(b"1234567890".len())
+            .any(|w| w == b"1234567890"));
+        assert!(
+            copy_bytes
+                .windows(b"1000000004".len())
+                .filter(|w| *w == b"1000000004")
+                .count()
+                == 1
+        );
+        assert!(!copy_bytes
+            .windows(b"1000000491".len())
+            .any(|w| w == b"1000000491"));
     }
 }

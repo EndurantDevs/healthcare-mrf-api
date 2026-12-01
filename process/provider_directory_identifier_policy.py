@@ -47,33 +47,60 @@ def identifier_value(resource: dict[str, Any], *tokens: str, allow_systemless: b
     return systemless_value
 
 
-def explicit_npi(resource: dict[str, Any], *, valid_only: bool = False) -> int | None:
+def _identifier_type_label(identifier: dict[str, Any]) -> str:
+    """Describe only the identifier type labels, excluding system URLs."""
+    identifier_type = identifier.get("type") if isinstance(identifier.get("type"), dict) else {}
+    label_parts = [identifier_type.get("text")]
+    for coding in identifier_type.get("coding") or []:
+        if isinstance(coding, dict):
+            label_parts.extend((coding.get("code"), coding.get("display")))
+    return " ".join([str(part).lower() for part in label_parts if part])
+
+
+def _practitioner_role_npi_rank(type_label: str) -> int | None:
+    """Exclude organization-only NPI labels on PractitionerRole and prefer explicit practitioner labels."""
+    has_practitioner = "practitioner" in type_label
+    has_organization = "organization" in type_label
+    if has_organization and not has_practitioner:
+        return None
+    return 0 if has_practitioner and not has_organization else 1
+
+
+def explicit_npi(resource: dict[str, Any], *, valid_only: bool = False, resource_type: str | None = None) -> int | None:
     """Prefer the declared NPI system; CMS additionally requires checksum validity."""
     recognized_system = "http://hl7.org/fhir/sid/us-npi"
-    best_candidate: tuple[int, int, int] | None = None
+    resolved_resource_type = resource_type if resource_type is not None else _clean_text(resource.get("resourceType"))
+    is_practitioner_role = resolved_resource_type == "PractitionerRole"
+    best_candidate: tuple[int, int, int, int] | None = None
     for index, identifier in enumerate(resource.get("identifier") or []):
         if not isinstance(identifier, dict):
             continue
-        value = _clean_text(identifier.get("value"))
-        if not value:
+        identifier_value = _clean_text(identifier.get("value"))
+        if not identifier_value:
             continue
         descriptor = identifier_descriptor(identifier)
         if not any(token in descriptor for token in ("us-npi", "npi", "national provider")):
             continue
-        if valid_only and any(ch.isnumeric() and not ch.isascii() for ch in value):
+        if valid_only and any(ch.isnumeric() and not ch.isascii() for ch in identifier_value):
             continue
-        digits = "".join(ch for ch in value if ch.isdigit())
+        digits = "".join(ch for ch in identifier_value if ch.isdigit())
         if len(digits) != 10 or (valid_only and not is_valid_npi(digits)):
             continue
         try:
             numeric_npi = int(digits)
         except ValueError:
             continue
+        role_rank = 1
+        if is_practitioner_role:
+            role_npi_rank = _practitioner_role_npi_rank(_identifier_type_label(identifier))
+            if role_npi_rank is None:
+                continue
+            role_rank = role_npi_rank
         priority = int((_clean_text(identifier.get("system")) or "").lower() != recognized_system)
-        candidate = (priority, index, numeric_npi)
+        candidate = (role_rank, priority, index, numeric_npi)
         if best_candidate is None or candidate < best_candidate:
             best_candidate = candidate
-    return best_candidate[2] if best_candidate is not None else None
+    return best_candidate[3] if best_candidate is not None else None
 
 
 def npi_from_resource_id(resource_id: str | None) -> int | None:
@@ -84,11 +111,13 @@ def npi_from_resource_id(resource_id: str | None) -> int | None:
     return int(text)
 
 
-def resource_npi(resource: dict[str, Any], *, source_id: str, resource_id: str | None) -> int | None:
+def resource_npi(
+    resource: dict[str, Any], *, source_id: str, resource_id: str | None, resource_type: str | None = None
+) -> int | None:
     """Never infer a CMS NPI from a numeric FHIR resource ID."""
     if source_id == CMS_NPD_SOURCE_ID:
-        return explicit_npi(resource, valid_only=True)
-    return explicit_npi(resource) or npi_from_resource_id(resource_id)
+        return explicit_npi(resource, valid_only=True, resource_type=resource_type)
+    return explicit_npi(resource, resource_type=resource_type) or npi_from_resource_id(resource_id)
 
 
 def tax_id(resource: dict[str, Any], *, source_id: str = "") -> str | None:

@@ -282,6 +282,26 @@ fn identifier_descriptor(identifier: &Fields) -> Result<String, Unsupported> {
             ]);
         }
     }
+    lowered_identifier_parts(&parts)
+}
+
+/// `_identifier_type_label` for role-aware NPI ranking, excluding system URLs.
+fn identifier_type_label(identifier: &Fields) -> Result<String, Unsupported> {
+    let identifier_type = get(identifier, "type");
+    let identifier_type = identifier_type
+        .as_object()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut parts: Vec<&Value> = vec![get(identifier_type, "text")];
+    for coding in loop_items(get(identifier_type, "coding"))? {
+        if let Value::Object(coding) = coding {
+            parts.extend([get(coding, "code"), get(coding, "display")]);
+        }
+    }
+    lowered_identifier_parts(&parts)
+}
+
+fn lowered_identifier_parts(parts: &[&Value]) -> Result<String, Unsupported> {
     let mut lowered = Vec::new();
     for part in parts {
         if part.truthy()? {
@@ -298,6 +318,15 @@ fn identifier_descriptor(identifier: &Fields) -> Result<String, Unsupported> {
         }
     }
     Ok(lowered.join(" "))
+}
+
+fn practitioner_role_npi_rank(type_label: &str) -> Option<u8> {
+    let has_practitioner = type_label.contains("practitioner");
+    let has_organization = type_label.contains("organization");
+    if has_organization && !has_practitioner {
+        return None;
+    }
+    Some(u8::from(!has_practitioner || has_organization))
 }
 
 /// `is_valid_npi` for ten ASCII digits.
@@ -321,9 +350,13 @@ fn valid_npi_checksum(digits: &str) -> bool {
     digit_sum.is_multiple_of(10)
 }
 
-/// `explicit_npi`: the declared NPI system first, then input order; checksum only when `valid_only`.
-pub fn explicit_npi(resource: &Fields, valid_only: bool) -> Result<Option<u64>, Unsupported> {
-    let mut best: Option<(bool, usize, u64)> = None;
+/// `explicit_npi`: role specificity, declared NPI system, then input order; checksum only when `valid_only`.
+pub fn explicit_npi(
+    resource: &Fields,
+    valid_only: bool,
+    is_practitioner_role: bool,
+) -> Result<Option<u64>, Unsupported> {
+    let mut best: Option<(u8, bool, usize, u64)> = None;
     for (index, identifier) in loop_items(get(resource, "identifier"))?.iter().enumerate() {
         let Value::Object(identifier) = identifier else {
             continue;
@@ -347,14 +380,23 @@ pub fn explicit_npi(resource: &Fields, valid_only: bool) -> Result<Option<u64>, 
             continue;
         }
         let number: u64 = digits.parse().map_err(|_| unsupported("npi_digits"))?;
+        let role_rank = if is_practitioner_role {
+            let type_label = identifier_type_label(identifier)?;
+            let Some(rank) = practitioner_role_npi_rank(&type_label) else {
+                continue;
+            };
+            rank
+        } else {
+            1
+        };
         let system = clean_text(get(identifier, "system"))?.unwrap_or_default();
         let declared = ascii_lower(&system)?.as_deref() == Some("http://hl7.org/fhir/sid/us-npi");
-        let candidate = (!declared, index, number);
+        let candidate = (role_rank, !declared, index, number);
         if best.is_none_or(|current| candidate < current) {
             best = Some(candidate);
         }
     }
-    Ok(best.map(|candidate| candidate.2))
+    Ok(best.map(|candidate| candidate.3))
 }
 
 /// The parts of `urllib.parse.urlsplit` the importer reads.
@@ -731,5 +773,56 @@ mod tests {
         assert!(valid_npi_checksum("1234567893"));
         assert!(!valid_npi_checksum("1234567890"));
         assert!(!valid_npi_checksum("0234567893"));
+    }
+
+    #[test]
+    fn practitioner_role_npi_prefers_practitioner_and_excludes_organization_label() {
+        let org_id = Value::Object(vec![
+            (
+                "system".to_owned(),
+                Value::Str("http://hl7.org/fhir/sid/us-npi".to_owned()),
+            ),
+            ("value".to_owned(), Value::Str("1000000004".to_owned())),
+            (
+                "type".to_owned(),
+                Value::Object(vec![(
+                    "text".to_owned(),
+                    Value::Str("Organization National Provider Identifier".to_owned()),
+                )]),
+            ),
+        ]);
+        let prac_id = Value::Object(vec![
+            (
+                "system".to_owned(),
+                Value::Str("http://hl7.org/fhir/sid/us-npi".to_owned()),
+            ),
+            ("value".to_owned(), Value::Str("1234567893".to_owned())),
+            (
+                "type".to_owned(),
+                Value::Object(vec![(
+                    "text".to_owned(),
+                    Value::Str("Practitioner National Provider Identifier".to_owned()),
+                )]),
+            ),
+        ]);
+        let dual_role = vec![(
+            "identifier".to_owned(),
+            Value::List(vec![org_id.clone(), prac_id]),
+        )];
+        assert_eq!(
+            explicit_npi(&dual_role, false, true).unwrap(),
+            Some(1_234_567_893)
+        );
+        assert_eq!(
+            explicit_npi(&dual_role, false, false).unwrap(),
+            Some(1_000_000_004)
+        );
+
+        let org_only_role = vec![("identifier".to_owned(), Value::List(vec![org_id]))];
+        assert_eq!(explicit_npi(&org_only_role, false, true).unwrap(), None);
+        assert_eq!(
+            explicit_npi(&org_only_role, false, false).unwrap(),
+            Some(1_000_000_004)
+        );
     }
 }

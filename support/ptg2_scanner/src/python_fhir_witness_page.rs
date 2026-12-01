@@ -107,6 +107,7 @@ type PreparedTypedCopyResult = (Py<PyBytes>, usize, String, String, BTreeMap<Str
 enum TypedCopyFlags {
     CompletionOnly(bool),
     WithPrimaryOrgFallback(bool, bool),
+    WithRoleNpiPolicy(bool, bool, bool),
 }
 
 #[pyfunction]
@@ -225,9 +226,14 @@ fn prepare_typed_fhir_copy_page(
     flags: TypedCopyFlags,
     max_bytes: usize,
 ) -> PyResult<Option<PreparedTypedCopyResult>> {
-    let (completion_v3, affiliation_primary_org_fallback) = match flags {
-        TypedCopyFlags::CompletionOnly(completion) => (completion, false),
-        TypedCopyFlags::WithPrimaryOrgFallback(completion, fallback) => (completion, fallback),
+    let (completion_v3, affiliation_primary_org_fallback, role_npi_policy) = match flags {
+        TypedCopyFlags::CompletionOnly(completion) => (completion, false, false),
+        TypedCopyFlags::WithPrimaryOrgFallback(completion, fallback) => {
+            (completion, fallback, false)
+        }
+        TypedCopyFlags::WithRoleNpiPolicy(completion, fallback, role_npi) => {
+            (completion, fallback, role_npi)
+        }
     };
     let extracted = match extract_witness_rows(py, rows)? {
         ExtractWitnessRows::Extracted(items) => items,
@@ -262,12 +268,15 @@ fn prepare_typed_fhir_copy_page(
                     validate_hashes: true,
                     max_bytes,
                 };
-                crate::fhir_typed_copy::prepare_typed_page_copy(
+                crate::fhir_typed_copy::prepare_typed_page_copy_with_policy(
                     &borrowed,
                     &options,
                     source_id,
                     &project_set,
-                    affiliation_primary_org_fallback,
+                    crate::fhir_typed_copy::TypedCellPolicy {
+                        affiliation_primary_org_fallback,
+                        role_npi_policy,
+                    },
                 )
             })
         })

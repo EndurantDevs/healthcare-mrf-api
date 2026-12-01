@@ -314,6 +314,50 @@ def test_prepare_typed_fhir_copy_page_primary_organization_fallback():
     )
 
 
+def test_prepare_typed_fhir_copy_page_role_npi_policy():
+    """Verify PractitionerRole labeled-identifier NPI recovery only activates when requested."""
+    native = _native()
+    if not hasattr(native, "prepare_typed_fhir_copy_page"):
+        pytest.skip("prepare_typed_fhir_copy_page not built in active extension")
+    role_rows = (
+        {
+            "dataset_id": "ds-1",
+            "resource_type": "PractitionerRole",
+            "resource_id": "role-dual",
+            "payload_hash": "a" * 64,
+            "payload_json": json.dumps(
+                {
+                    "npi": 1000000004,
+                    "active": True,
+                    "practitioner_ref": "Practitioner/prac-1",
+                    "identifiers": [
+                        {
+                            "system": "http://hl7.org/fhir/sid/us-npi",
+                            "value": "1000000004",
+                            "type_codes": [{"code": "NPI", "text": "Organization National Provider Identifier"}],
+                        },
+                        {
+                            "system": "http://hl7.org/fhir/sid/us-npi",
+                            "value": "1234567893",
+                            "type_codes": [{"code": "NPI", "text": "Practitioner National Provider Identifier"}],
+                        },
+                    ],
+                },
+                separators=(",", ":"),
+            ),
+            "acquired_resource_sha256": None,
+        },
+    )
+    kinds = (["PractitionerRole"], ["PractitionerRole"])
+    legacy_copy = native.prepare_typed_fhir_copy_page(role_rows, ("ds-1", "src-1"), kinds, None, False, 65536)
+    policy_copy = native.prepare_typed_fhir_copy_page(
+        role_rows, ("ds-1", "src-1"), kinds, None, (False, False, True), 65536
+    )
+    assert legacy_copy is not None and policy_copy is not None
+    assert b"1000000004" in legacy_copy[0] and b"1234567893" not in legacy_copy[0]
+    assert b"1234567893" in policy_copy[0] and b"1000000004" not in policy_copy[0]
+
+
 @pytest.mark.parametrize("completion_v3", [False, True])
 def test_validate_and_prepare_typed_fhir_page_match_python_semantics(completion_v3):
     native = _native()
