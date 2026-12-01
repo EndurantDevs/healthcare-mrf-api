@@ -30,6 +30,7 @@ class NativeNetworkImportRuntime:
 
 FREEZE_ATTEMPTS = 40
 FREEZE_RETRY_SECONDS = 30
+VACUUM_LOCK_TIMEOUT_MS = 1000
 _CONTENTION_SQLSTATES = frozenset({"55P03", "57014", "40P01"})  # lock not available, statement timeout, deadlock
 
 
@@ -51,6 +52,75 @@ async def _retried_freeze(freeze_preparation, handoff, preparation_roles):
             if attempt == FREEZE_ATTEMPTS or not _is_lock_contention(error):
                 raise
             await asyncio.sleep(FREEZE_RETRY_SECONDS)
+
+
+async def _read_lock_timeout_state(connection):
+    """Read the session's current lock_timeout text and millisecond limit before capping it."""
+    if not callable(getattr(connection, "fetchval", None)):
+        return None, None
+    previous_setting = await connection.fetchval("SELECT current_setting('lock_timeout')")
+    current_ms = await connection.fetchval("SELECT setting::bigint FROM pg_settings WHERE name='lock_timeout'")
+    bounded_ms = (
+        VACUUM_LOCK_TIMEOUT_MS
+        if type(current_ms) is not int or current_ms <= 0
+        else min(current_ms, VACUUM_LOCK_TIMEOUT_MS)
+    )
+    return previous_setting, bounded_ms
+
+
+async def _restore_vacuum_lock_timeout(connection, previous_setting):
+    if previous_setting is None:
+        return
+    if callable(getattr(connection, "is_closed", None)) and connection.is_closed():
+        return
+    await connection.execute("SELECT set_config('lock_timeout', $1::text, false)", previous_setting)
+
+
+async def _vacuum_freeze_target(connection, target):
+    """Run optional pre-freeze VACUUM with a bounded lock wait, deferring on contention so mandatory freeze runs."""
+    from db.plan_release_storage import storage_relation
+
+    qualified_table = storage_relation(*target)
+    previous_setting, bounded_ms = await _read_lock_timeout_state(connection)
+    try:
+        if bounded_ms is not None:
+            await connection.execute("SELECT set_config('lock_timeout', $1::text, false)", f"{bounded_ms}ms")
+        await connection.execute(f"VACUUM (FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF) {qualified_table}")
+        return target
+    except (TimeoutError, DBAPIError, asyncpg.PostgresError) as error:
+        if not _is_lock_contention(error):
+            raise
+        return None
+    finally:
+        await _restore_vacuum_lock_timeout(connection, previous_setting)
+
+
+async def vacuum_freeze_handoff_tables(connection, handoff):
+    """Freeze visibility maps and refresh planner stats on closed immutable tables before ownership transfer."""
+    if (
+        connection is None
+        or type(handoff) is not dict
+        or not callable(getattr(connection, "is_in_transaction", None))
+        or not callable(getattr(connection, "execute", None))
+        or connection.is_in_transaction()
+    ):
+        return ()
+    raw_tables = handoff.get("tables")
+    if type(raw_tables) is not list:
+        return ()
+    targets = sorted(
+        {
+            (entry["schema"], entry["name"])
+            for entry in raw_tables
+            if type(entry) is dict and type(entry.get("schema")) is str and type(entry.get("name")) is str
+        }
+    )
+    frozen_targets = []
+    for target in targets:
+        frozen_target = await _vacuum_freeze_target(connection, target)
+        if frozen_target is not None:
+            frozen_targets.append(frozen_target)
+    return tuple(frozen_targets)
 
 
 async def freeze_network_import_preparation(freeze_preparation, handoff, preparation_roles):
@@ -173,7 +243,7 @@ async def prepare_network_import_catalog(catalog, runtime, cleanup):
                 source_export=runtime.catalog_export,
                 inventory=inventory,
             )
-            finished = await _finish_import_catalog(catalog, runtime, prepared, sealer_pool)
+            finished = await _finish_import_catalog(catalog, runtime, prepared, sealer_pool, loader=loader)
             if finished.inventory_token != inventory.token:
                 runtime.inventory.observed[0] = inventory.at_date(finished.snapshot["as_of"].isoformat())
             return finished
@@ -181,7 +251,7 @@ async def prepare_network_import_catalog(catalog, runtime, cleanup):
             await loader.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", key)
 
 
-async def _finish_import_catalog(catalog, runtime, prepared, sealer_pool):
+async def _finish_import_catalog(catalog, runtime, prepared, sealer_pool, *, loader=None):
     from process.registry_fhir_catalog_custody import FHIRCatalogTarget
     from process.registry_fhir_catalog_store import (
         catalog_snapshot_preparation,
@@ -193,6 +263,7 @@ async def _finish_import_catalog(catalog, runtime, prepared, sealer_pool):
     if prepared.accounting.get("preparation_state") != "handed_off":
         return prepared
     handoff = named_catalog_preparation(prepared.snapshot, catalog.consumer.control_schema)
+    await vacuum_freeze_handoff_tables(loader, handoff)
     await freeze_network_import_preparation(
         runtime.freeze_preparation, handoff, named_catalog_preparation_roles(catalog)
     )

@@ -112,18 +112,19 @@ async def _create_raw_membership(
         provider_id TEXT NOT NULL CHECK (btrim(provider_id) <> '' AND octet_length(provider_id) <= 1024),
         location_id UUID NOT NULL CHECK (location_id <> '00000000-0000-0000-0000-000000000000'::uuid),
         evidence_id TEXT NOT NULL CHECK (btrim(evidence_id) <> '' AND octet_length(evidence_id) <= 1024)
-        )"""
+        ) WITH (autovacuum_enabled = false)"""
     )
     if retention is not None:
         for table_name in retention_tables(validate_registry_source_retention_receipt(retention)):
             await connection.execute(
-                f"CREATE TABLE {namespace}.{table_name} (LIKE {namespace}.network_membership INCLUDING CONSTRAINTS)"
+                f"CREATE TABLE {namespace}.{table_name} "
+                f"(LIKE {namespace}.network_membership INCLUDING CONSTRAINTS) WITH (autovacuum_enabled = false)"
             )
     if contributions is not None:
         await connection.execute(f"""CREATE TABLE {namespace}.network_source_contribution(
           recipe_sha256 text NOT NULL CHECK(recipe_sha256 ~ '^[0-9a-f]{{64}}$'),
           ordinal bigint NOT NULL CHECK(ordinal>0),fact_json jsonb NOT NULL,
-          PRIMARY KEY(recipe_sha256,ordinal))""")
+          PRIMARY KEY(recipe_sha256,ordinal)) WITH (autovacuum_enabled = false)""")
         await connection.execute(f"""CREATE INDEX source_provider_only_idx ON {namespace}.network_source_contribution
           (recipe_sha256,(fact_json->>'source_key'),(fact_json->>'provider_system'),(fact_json->>'provider_id'))
           WHERE fact_json->'location_id'='null'::jsonb AND fact_json->'omission_reason'='null'::jsonb""")

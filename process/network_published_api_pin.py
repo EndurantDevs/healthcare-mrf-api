@@ -1,6 +1,10 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Read published network routing using schema-qualified relation names."""
 
+import re
+
+import asyncpg
+
 from process.network_address_projection import _identifier
 from process.network_approved_membership_source import ApprovedMembershipSource
 from process.network_compact_layout import (
@@ -10,6 +14,11 @@ from process.network_compact_layout import (
     is_independent_network_candidate,
 )
 from process.network_serving_read import NetworkServingReadUnavailable, _object, _pinned_manifest
+
+_PIN_TABLE_CASE = (
+    "CASE WHEN candidate.validation_json#>>'{{serving_readiness,component}}'='compact_network_serving' "
+    "THEN 'network_slice_ref' ELSE 'network_membership' END"
+)
 
 _PUBLISHED_SQL = """SELECT jsonb_build_object(
  'candidate_id',candidate.candidate_id,'dataset_id',candidate.dataset_id,
@@ -28,11 +37,17 @@ _PUBLISHED_SQL = """SELECT jsonb_build_object(
  {approved_rows} AS approved_rows,
  (SELECT {address_heap} FROM (SELECT candidate.validation_json#>'{{serving_readiness,address_artifact}}' AS artifact) a
   WHERE a.artifact->>'contract'='network_address_artifact.postgres.v1' AND a.artifact->>'revision'='2') AS address_heap
- FROM {control}.network_serving_manifest manifest
+ FROM (
+  SELECT manifest.* FROM {control}.network_serving_manifest manifest
+  WHERE manifest.generation_id=coalesce($1::bigint,
+   (SELECT generation_id FROM {control}.network_serving_control WHERE id=1))
+  AND manifest.eligible
+  OFFSET 0
+ ) manifest
  JOIN {control}.network_membership_candidate candidate USING(candidate_id)
- WHERE manifest.generation_id=coalesce($1::bigint,
-  (SELECT generation_id FROM {control}.network_serving_control WHERE id=1))
- AND manifest.eligible AND candidate.state='published'
+ WHERE manifest.eligible AND candidate.state='published'
+ AND CASE WHEN current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN true
+  ELSE query_to_xml(format('SELECT 1 FROM ONLY %I.%I WHERE false',candidate.schema_name,{pin_table}),true,true,'') IS NOT NULL END
  AND coalesce(octet_length(candidate.validation_json::text),0)<=1048576
  AND octet_length(candidate.source_generations::text)<=1048576
  AND coalesce(octet_length(candidate.source_recipes_json::text),0)<=1048576
@@ -64,7 +79,12 @@ def published_api_pin_statement(control_schema, *, approved=True):
     """Select the published pointer, optionally including its approved membership rows."""
     control = _identifier(control_schema)
     approved_rows = _APPROVED_ROWS_SQL.format(control=control) if approved else "NULL::bigint"
-    return _PUBLISHED_SQL.format(control=control, approved_rows=approved_rows, address_heap=_ADDRESS_HEAP_SQL)
+    return _PUBLISHED_SQL.format(
+        control=control,
+        approved_rows=approved_rows,
+        address_heap=_ADDRESS_HEAP_SQL,
+        pin_table=_PIN_TABLE_CASE,
+    )
 
 
 def _named_relation(document):
@@ -203,11 +223,28 @@ def _decode_published_pin(entry, schema, *, approved=True, retained_base_name=No
     return manifest, approved, relation
 
 
+_RETIRED_SNAPSHOT_PATTERN = re.compile(r'(?:\.|")network_(?:slice_ref|membership)"|\bnetwork_candidate_[0-9a-f]{32}\b')
+
+
+def _is_retired_snapshot_error(error):
+    if isinstance(error, asyncpg.LockNotAvailableError):
+        return True
+    return (
+        isinstance(error, (asyncpg.UndefinedTableError, asyncpg.InvalidSchemaNameError))
+        and _RETIRED_SNAPSHOT_PATTERN.search(str(error)) is not None
+    )
+
+
 async def read_published_api_pin(connection, generation_id, schema, *, approved=True):
     """Read the requested or current logical generation in the caller's snapshot."""
     if generation_id is not None and (type(generation_id) is not int or not 0 < generation_id < 2**63):
         raise NetworkServingReadUnavailable("Published network generation selector is invalid")
-    entry = await connection.fetchrow(published_api_pin_statement(schema, approved=approved), generation_id)
+    try:
+        entry = await connection.fetchrow(published_api_pin_statement(schema, approved=approved), generation_id)
+    except (asyncpg.UndefinedTableError, asyncpg.InvalidSchemaNameError, asyncpg.LockNotAvailableError) as error:
+        if _is_retired_snapshot_error(error):
+            raise NetworkServingReadUnavailable("Published network generation is unavailable") from None
+        raise
     # Publication refuses row filtered address heaps and they stay frozen, so reads need no re-check.
     return _decode_published_pin(
         entry, schema, approved=approved, retained_base_name=await _rotated_base_name(connection, entry)

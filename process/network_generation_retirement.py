@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -17,11 +18,15 @@ from process.network_compact_retention import _MAX_METADATA_BYTES, _candidate_de
 
 _TYPED_SCHEMA_PATTERN = re.compile(r"registry_fhir_typed_([0-9a-f]{32})")
 _BOOTSTRAP_SCHEMA_PATTERN = re.compile(r"network_bootstrap_([0-9a-f]{32})")
+_NATIVE_PROVIDER_SCHEMA_PATTERN = re.compile(r"registry_native_provider_([0-9a-f]{32})")
+_FHIR_CAPTURE_SCHEMA_PATTERN = re.compile(r"registry_fhir_capture_([0-9a-f]{32})")
 _TYPED_COMMENT_PREFIXES = (
     "registry_fhir_typed_capture:6:",
     "registry_fhir_typed_capture:5:",
     "registry_fhir_typed_capture:4:",
 )
+_NATIVE_PROVIDER_COMMENT_PREFIXES = ("registry-native-provider-capture-v1:",)
+_FHIR_CAPTURE_COMMENT_PREFIXES = ("retained-normalized-fhir-v1:",)
 _MAX_TYPED_COMMENT_BYTES = 262144
 
 
@@ -34,16 +39,31 @@ def _require(condition, reason):
         raise NetworkGenerationRetirementError("network_retirement_" + reason)
 
 
+async def _has_network_binding_table(connection, control):
+    return bool(
+        await connection.fetchval(
+            "SELECT pg_catalog.to_regclass($1) IS NOT NULL", f"{control}.registry_network_binding"
+        )
+    )
+
+
 async def _control_versions(connection, control):
     # Compare MVCC row versions only across this inventory and its final locked check.
+    binding_union = (
+        f"UNION ALL SELECT 'binding',binding_id::text,xmin::text FROM {control}.registry_network_binding WHERE NOT archived"
+        if await _has_network_binding_table(connection, control)
+        else ""
+    )
     return await connection.fetch(
         f"""SELECT 'candidate' AS source,candidate_id::text AS key,xmin::text AS version
         FROM {control}.network_membership_candidate WHERE state<>'rejected'
         UNION ALL SELECT 'manifest',generation_id::text,xmin::text FROM {control}.network_serving_manifest
         UNION ALL SELECT 'catalog',metadata_generation,xmin::text FROM {control}.registry_fhir_catalog_snapshot
         UNION ALL SELECT 'head',id::text,xmin::text FROM {control}.network_serving_control
+        UNION ALL SELECT 'revision',id::text,approved_revision::text FROM {control}.registry_revision_control
         UNION ALL SELECT 'request',request_id::text,xmin::text FROM {control}.registry_publication_request
         WHERE state IN ('queued','running')
+        {binding_union}
         ORDER BY source,key"""
     )
 
@@ -78,7 +98,8 @@ async def _selection(connection, control, generations, expected_head):
         f"""SELECT s.metadata_generation,s.schema_name,s.manifest_sha256=m.manifest_sha256 AS paired
         FROM {control}.registry_fhir_catalog_snapshot s JOIN {control}.network_serving_manifest m
         ON m.generation_id=s.network_generation WHERE s.network_generation=ANY($1::bigint[])
-        AND s.published_at IS NOT NULL ORDER BY s.metadata_generation""",
+        AND (s.published_at IS NOT NULL OR (NOT m.eligible AND s.accounting_json ? 'retirement_withdrawn_published_at'))
+        ORDER BY s.metadata_generation""",
         generations,
     )
     _require(all(catalog["paired"] is True for catalog in catalogs), "catalog_pair_changed")
@@ -135,7 +156,8 @@ async def _require_consumers(connection, control, generations, candidates, manif
                AND c.source_generations->>'retained_network_source'=ANY($3::text[]))))
           THEN 'generation_referenced'
         WHEN EXISTS(SELECT FROM {control}.registry_fhir_catalog_snapshot
-          WHERE published_at IS NULL AND custody_json#>>'{{preparation,previous_metadata_generation}}'=ANY($4::text[]))
+          WHERE published_at IS NULL AND NOT(metadata_generation=ANY($4::text[]))
+            AND custody_json#>>'{{preparation,previous_metadata_generation}}'=ANY($4::text[]))
           THEN 'catalog_preparation_referenced'
         WHEN EXISTS(SELECT FROM {control}.registry_publication_request q
           LEFT JOIN {control}.registry_publication_request preview ON preview.request_id::text=q.command_json->>'preview_request_id'
@@ -201,40 +223,121 @@ async def _preparations(connection, schema, networks, catalogs, schemas):
     return ids
 
 
-async def _lock_retirement(connection, control, relations):
-    # Both normal pin statements read these controls before their first data query. Their ACCESS SHARE
-    # locks last through that transaction, so NOWAIT also protects a reader paused between those statements.
-    await connection.execute(
-        "SELECT set_config('lock_timeout',LEAST(CASE WHEN setting::bigint=0 THEN 1000 ELSE setting::bigint END,1000)::text,true) "
-        "FROM pg_settings WHERE name='lock_timeout'"
+async def _require_no_legacy_readers(connection, control, *, check_catalogs):
+    """Defer retirement if another transaction pinned control metadata without locking its snapshot table."""
+    has_legacy_network_reader = await connection.fetchval(
+        """SELECT EXISTS(
+            SELECT 1 FROM pg_catalog.pg_locks l
+            WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+              AND l.locktype='relation'
+              AND l.relation=pg_catalog.to_regclass($1::text)
+              AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
+              AND (
+                NOT EXISTS(
+                  SELECT 1 FROM pg_catalog.pg_locks p
+                  JOIN pg_catalog.pg_class c ON c.oid=p.relation
+                  JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                  WHERE p.database=l.database AND p.pid=l.pid AND p.locktype='relation' AND p.granted
+                    AND (n.nspname LIKE 'network_candidate_%' OR n.nspname LIKE 'fhir_catalog_%')
+                )
+                OR (
+                  EXISTS(
+                    SELECT 1 FROM pg_catalog.pg_locks cand
+                    WHERE cand.database=l.database AND cand.pid=l.pid AND cand.locktype='relation'
+                      AND cand.relation=pg_catalog.to_regclass($2::text) AND cand.granted
+                  )
+                  AND NOT EXISTS(
+                    SELECT 1 FROM pg_catalog.pg_locks p
+                    JOIN pg_catalog.pg_class c ON c.oid=p.relation
+                    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    WHERE p.database=l.database AND p.pid=l.pid AND p.locktype='relation' AND p.granted
+                      AND n.nspname LIKE 'network_candidate_%'
+                  )
+                )
+              )
+        )""",
+        f"{control}.network_serving_manifest",
+        f"{control}.network_membership_candidate",
     )
-    await connection.execute(
-        f"LOCK TABLE {control}.network_serving_manifest,{control}.registry_fhir_catalog_snapshot IN ACCESS EXCLUSIVE MODE NOWAIT"
+    _require(not has_legacy_network_reader, "pin_or_writer_active")
+    if not check_catalogs:
+        return
+    has_legacy_catalog_reader = await connection.fetchval(
+        """SELECT EXISTS(
+            SELECT 1 FROM pg_catalog.pg_locks l
+            WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+              AND l.locktype='relation'
+              AND l.relation=pg_catalog.to_regclass($1::text)
+              AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
+              AND NOT EXISTS(
+                SELECT 1 FROM pg_catalog.pg_locks p
+                JOIN pg_catalog.pg_class c ON c.oid=p.relation
+                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE p.database=l.database AND p.pid=l.pid AND p.locktype='relation' AND p.granted
+                  AND n.nspname LIKE 'fhir_catalog_%'
+              )
+        )""",
+        f"{control}.registry_fhir_catalog_snapshot",
     )
-    controls = (
-        "network_serving_control",
-        "network_membership_candidate",
-        "registry_publication_request",
-        "registry_site_binding",
-        "registry_approved_record",
-        "registry_revision_control",
-        "registry_ptg_office_hold",
-        "registry_ptg_office_approval",
-    )
-    reservations = ("preparation", "preparation_relation", "preparation_claim", "relation")
-    await connection.execute(
-        "LOCK TABLE "
-        + ",".join(
-            [f"{control}.{name}" for name in controls] + [f"hp_snapshot_retention.{name}" for name in reservations]
-        )
-        + " IN SHARE ROW EXCLUSIVE MODE NOWAIT"
-    )
-    tables = ",".join("ONLY " + storage_relation(*relation) for relation in sorted(relations))
-    await connection.execute("LOCK TABLE " + tables + " IN ACCESS EXCLUSIVE MODE NOWAIT")
+    _require(not has_legacy_catalog_reader, "pin_or_writer_active")
 
 
-async def _retire(connection, control, preparation_ids, candidates, metadata, relations, schemas):
-    # Dropping a partitioned parent would implicitly remove its partitions even under RESTRICT.
+async def _require_no_target_locks(connection, relations):
+    """Fail fast without taking ACCESS EXCLUSIVE if another session holds any lock on a retiring table."""
+    sorted_relations = sorted(relations)
+    has_target_lock = await connection.fetchval(
+        """SELECT EXISTS(
+            SELECT 1 FROM pg_catalog.pg_locks l
+            JOIN pg_catalog.pg_class c ON c.oid=l.relation
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+              AND l.locktype='relation' AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
+              AND (n.nspname,c.relname) IN (
+                SELECT schema_name,table_name FROM unnest($1::text[],$2::text[]) AS t(schema_name,table_name)
+              )
+        )""",
+        [schema_name for schema_name, _ in sorted_relations],
+        [table_name for _, table_name in sorted_relations],
+    )
+    _require(not has_target_lock, "pin_or_writer_active")
+
+
+async def _require_no_pre_withdrawal_snapshots(connection, withdraw_xid, retiring_schemas):
+    """Defer physical drop while any client snapshot older than visibility withdrawal could still read retiring rows."""
+    has_pre_withdrawal_snapshot = await connection.fetchval(
+        """SELECT EXISTS(
+            SELECT 1 FROM pg_catalog.pg_stat_activity a
+            WHERE a.datname=current_database()
+              AND a.usesysid IS NOT NULL
+              AND a.pid<>pg_catalog.pg_backend_pid()
+              AND a.backend_xmin IS NOT NULL
+              AND pg_catalog.age(a.backend_xmin)>=pg_catalog.age($1::text::xid)
+              AND NOT EXISTS(
+                SELECT 1 FROM pg_catalog.pg_locks w
+                JOIN pg_catalog.pg_class wc ON wc.oid=w.relation
+                JOIN pg_catalog.pg_namespace wn ON wn.oid=wc.relnamespace
+                WHERE w.database=a.datid AND w.pid=a.pid AND w.locktype='relation' AND w.granted
+                  AND w.mode<>'AccessShareLock'
+                  AND (
+                    wn.nspname LIKE 'network_candidate_%'
+                    OR wn.nspname LIKE 'fhir_catalog_%'
+                    OR wn.nspname LIKE 'registry_fhir_typed_%'
+                    OR wn.nspname LIKE 'registry_fhir_capture_%'
+                    OR wn.nspname LIKE 'registry_native_provider_%'
+                    OR wn.nspname LIKE 'network_bootstrap_%'
+                    OR wn.nspname LIKE 'network_composition_%'
+                  )
+                  AND NOT (wn.nspname=ANY($2::text[]))
+              )
+        )""",
+        withdraw_xid,
+        retiring_schemas,
+    )
+    _require(not has_pre_withdrawal_snapshot, "pin_or_writer_active")
+
+
+async def _require_no_external_partitions(connection, schemas):
+    """Refuse to drop a partitioned parent whose partitions live outside the retiring schema set."""
     external_child = await connection.fetchval(
         """SELECT EXISTS(SELECT FROM pg_catalog.pg_class p JOIN pg_catalog.pg_namespace pn ON pn.oid=p.relnamespace
         CROSS JOIN LATERAL pg_catalog.pg_partition_tree(p.oid) branch
@@ -244,12 +347,47 @@ async def _retire(connection, control, preparation_ids, candidates, metadata, re
         schemas,
     )
     _require(not external_child, "external_partition")
+
+
+async def _lock_controls(connection, control):
+    """Acquire SHARE ROW EXCLUSIVE NOWAIT on control and retention tables without blocking live API SELECTs."""
+    await connection.execute(
+        "SELECT set_config('lock_timeout',LEAST(CASE WHEN setting::bigint=0 THEN 1000 ELSE setting::bigint END,1000)::text,true) "
+        "FROM pg_settings WHERE name='lock_timeout'"
+    )
+    controls = (
+        "network_serving_manifest",
+        "registry_fhir_catalog_snapshot",
+        "network_serving_control",
+        "network_membership_candidate",
+        "registry_publication_request",
+        "registry_site_binding",
+        "registry_approved_record",
+        "registry_revision_control",
+        "registry_ptg_office_hold",
+        "registry_ptg_office_approval",
+    )
+    if await _has_network_binding_table(connection, control):
+        controls = (*controls, "registry_network_binding")
+    reservations = ("preparation", "preparation_relation", "preparation_claim", "relation")
+    await connection.execute(
+        "LOCK TABLE "
+        + ",".join(
+            [f"{control}.{name}" for name in controls] + [f"hp_snapshot_retention.{name}" for name in reservations]
+        )
+        + " IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+    )
+
+
+async def _retire(connection, control, preparation_ids, selection, relations):
+    await _require_no_external_partitions(connection, selection.schemas)
     for table in ("preparation_relation", "preparation_claim", "preparation"):
         await connection.execute(
             f"DELETE FROM hp_snapshot_retention.{table} WHERE preparation_id=ANY($1::uuid[])", preparation_ids
         )
     await connection.execute(
-        f"DELETE FROM {control}.registry_fhir_catalog_snapshot WHERE metadata_generation=ANY($1::text[])", metadata
+        f"DELETE FROM {control}.registry_fhir_catalog_snapshot WHERE metadata_generation=ANY($1::text[])",
+        selection.metadata,
     )
     for table in (
         "network_membership_batch",
@@ -257,11 +395,15 @@ async def _retire(connection, control, preparation_ids, candidates, metadata, re
         "network_serving_manifest",
         "network_membership_candidate",
     ):
-        await connection.execute(f"DELETE FROM {control}.{table} WHERE candidate_id=ANY($1::uuid[])", candidates)
+        await connection.execute(
+            f"DELETE FROM {control}.{table} WHERE candidate_id=ANY($1::uuid[])", selection.candidates
+        )
     await connection.execute(
         "DROP TABLE " + ",".join(storage_relation(*relation) for relation in sorted(relations)) + " RESTRICT"
     )
-    await connection.execute("DROP SCHEMA " + ",".join(storage_identifier(schema) for schema in schemas) + " RESTRICT")
+    await connection.execute(
+        "DROP SCHEMA " + ",".join(storage_identifier(schema) for schema in selection.schemas) + " RESTRICT"
+    )
 
 
 def _composition_schemas(networks):
@@ -275,12 +417,15 @@ def _composition_schemas(networks):
 
 
 def _classify_optional_schema(schema_name):
-    if schema_name.startswith("registry_fhir_typed_"):
-        _require(_TYPED_SCHEMA_PATTERN.fullmatch(schema_name) is not None, "schema_invalid")
-        return "typed"
-    if schema_name.startswith("network_bootstrap_"):
-        _require(_BOOTSTRAP_SCHEMA_PATTERN.fullmatch(schema_name) is not None, "schema_invalid")
-        return "bootstrap"
+    for prefix, pattern, kind in (
+        ("registry_fhir_typed_", _TYPED_SCHEMA_PATTERN, "typed"),
+        ("network_bootstrap_", _BOOTSTRAP_SCHEMA_PATTERN, "bootstrap"),
+        ("registry_native_provider_", _NATIVE_PROVIDER_SCHEMA_PATTERN, "native_provider"),
+        ("registry_fhir_capture_", _FHIR_CAPTURE_SCHEMA_PATTERN, "fhir_capture"),
+    ):
+        if schema_name.startswith(prefix):
+            _require(pattern.fullmatch(schema_name) is not None, "schema_invalid")
+            return kind
     return None
 
 
@@ -293,35 +438,26 @@ def _address_schema_from_candidate(candidate_row):
     return address_source.get("schema_name") if type(address_source) is dict else None
 
 
-def _record_candidate_schemas(
-    candidate_by_field,
-    row_schemas,
-    *,
-    is_retiring,
-    retiring_typed,
-    retiring_bootstrap,
-    surviving_schemas,
-):
+def _record_candidate_schemas(row_schemas, *, is_retiring, retiring_by_kind, surviving_schemas):
     """Classify candidate schemas into retiring vs surviving dependency sets."""
     if not is_retiring:
         surviving_schemas.update(row_schemas)
         return
     for candidate_schema in sorted(row_schemas):
         kind = _classify_optional_schema(candidate_schema)
-        if kind == "typed":
-            retiring_typed.add(candidate_schema)
-        elif kind == "bootstrap":
-            retiring_bootstrap.add(candidate_schema)
+        if kind is not None:
+            retiring_by_kind[kind].add(candidate_schema)
 
 
 async def _collect_candidate_schema_sets(connection, control, schema, retiring_candidates, retiring_generations):
-    """Collect typed and bootstrap schemas referenced only by retiring generations."""
-    retiring_typed, retiring_bootstrap, surviving_schemas = set(), set(), set()
+    """Collect optional dependency schemas referenced only by retiring generations."""
+    retiring_by_kind = {"typed": set(), "bootstrap": set(), "native_provider": set(), "fhir_capture": set()}
+    surviving_schemas = set()
     after = None
     while True:
         candidate_rows = await connection.fetch(_page_sql(control), after, _MAX_METADATA_BYTES)
         if not candidate_rows:
-            return retiring_typed - surviving_schemas, retiring_bootstrap - surviving_schemas
+            return {kind: names - surviving_schemas for kind, names in retiring_by_kind.items()}
         for candidate_row in candidate_rows:
             _require(candidate_row["bounded"] is True, "schema_invalid")
             candidate_by_field = dict(candidate_row)
@@ -337,11 +473,9 @@ async def _collect_candidate_schema_sets(connection, control, schema, retiring_c
             if type(addr_schema) is str:
                 row_schemas.add(addr_schema)
             _record_candidate_schemas(
-                candidate_by_field,
                 row_schemas,
                 is_retiring=is_retiring,
-                retiring_typed=retiring_typed,
-                retiring_bootstrap=retiring_bootstrap,
+                retiring_by_kind=retiring_by_kind,
                 surviving_schemas=surviving_schemas,
             )
         after = candidate_rows[-1]["candidate_id"]
@@ -381,19 +515,22 @@ async def _unrequested_existing_schemas(connection, control, candidate_schemas):
     return kept_schemas
 
 
-def _typed_source_key(metadata):
+def _parse_prefixed_comment(metadata, prefixes):
     if type(metadata) is not str:
         return None
-    for prefix in _TYPED_COMMENT_PREFIXES:
+    for prefix in prefixes:
         if metadata.startswith(prefix):
             try:
                 document = json.loads(metadata[len(prefix) :])
             except ValueError:
                 return None
-            break
-    else:
-        return None
-    descriptor = document.get("catalog_descriptor") if type(document) is dict else None
+            return document if type(document) is dict else None
+    return None
+
+
+def _typed_source_key(metadata):
+    document = _parse_prefixed_comment(metadata, _TYPED_COMMENT_PREFIXES)
+    descriptor = document.get("catalog_descriptor") if document is not None else None
     coords = descriptor.get("coordinates") if type(descriptor) is dict else None
     if type(descriptor) is not dict or type(coords) is not dict:
         return None
@@ -406,20 +543,49 @@ def _typed_source_key(metadata):
     return key_parts if all(type(part) is str for part in key_parts) else None
 
 
-async def _filter_reusable_typed_schemas(connection, control, retired_metadata, typed_schemas):
-    """Exclude typed schemas whose source edition still matches a surviving catalog snapshot."""
-    if not typed_schemas:
+def _native_provider_source_key(metadata):
+    document = _parse_prefixed_comment(metadata, _NATIVE_PROVIDER_COMMENT_PREFIXES)
+    source_data = document.get("source_data") if document is not None else None
+    coords = source_data.get("coordinates") if type(source_data) is dict else None
+    if type(coords) is not dict:
+        return None
+    key_parts = (
+        coords.get("source_id"),
+        coords.get("dataset_schema"),
+        coords.get("dataset_id"),
+        coords.get("edition_id"),
+    )
+    return key_parts if all(type(part) is str for part in key_parts) else None
+
+
+def _fhir_capture_source_key(metadata):
+    document = _parse_prefixed_comment(metadata, _FHIR_CAPTURE_COMMENT_PREFIXES)
+    origin = document.get("origin") if document is not None else None
+    if type(origin) is not dict:
+        return None
+    key_parts = (
+        origin.get("source_id"),
+        origin.get("schema_name"),
+        origin.get("dataset_id"),
+        origin.get("dataset_sha256"),
+    )
+    return key_parts if all(type(part) is str for part in key_parts) else None
+
+
+async def _filter_reusable_catalog_schemas(connection, control, retired_metadata, schemas, *, key_parser, extra_expr):
+    """Exclude capture schemas whose source edition still matches a surviving catalog snapshot."""
+    if not schemas:
         return []
     comment_rows = await connection.fetch(
         """SELECT n.nspname,
           CASE WHEN pg_catalog.octet_length(pg_catalog.obj_description(n.oid,'pg_namespace'))<=$2
                THEN pg_catalog.obj_description(n.oid,'pg_namespace') END AS metadata
         FROM pg_catalog.pg_namespace n WHERE n.nspname=ANY($1::text[]) ORDER BY n.nspname""",
-        typed_schemas,
+        schemas,
         _MAX_TYPED_COMMENT_BYTES,
     )
-    key_by_schema = {comment_row["nspname"]: _typed_source_key(comment_row["metadata"]) for comment_row in comment_rows}
-    valid_schemas = [schema_item for schema_item in typed_schemas if key_by_schema.get(schema_item) is not None]
+    key_by_schema = {comment_row["nspname"]: key_parser(comment_row["metadata"]) for comment_row in comment_rows}
+    valid_schemas = [schema_item for schema_item in schemas if key_by_schema.get(schema_item) is not None]
     if not valid_schemas:
         return []
     survivors = await connection.fetch(
@@ -433,14 +599,14 @@ async def _filter_reusable_typed_schemas(connection, control, retired_metadata, 
     for survivor in survivors:
         catalog_table = storage_relation(survivor["schema_name"], "registry_fhir_catalog_source")
         matched_entries = await connection.fetch(
-            f"""SELECT k.source_id,k.dataset_schema,k.dataset_id,k.dataset_sha256
+            f"""SELECT k.source_id,k.dataset_schema,k.dataset_id,k.extra_key
             FROM unnest($1::text[],$2::text[],$3::text[],$4::text[])
-              AS k(source_id,dataset_schema,dataset_id,dataset_sha256)
+              AS k(source_id,dataset_schema,dataset_id,extra_key)
             WHERE EXISTS(SELECT FROM {catalog_table} s
               WHERE s.descriptor_json#>>'{{coordinates,source_id}}'=k.source_id
                 AND s.descriptor_json#>>'{{coordinates,dataset_schema}}'=k.dataset_schema
                 AND s.descriptor_json#>>'{{coordinates,dataset_id}}'=k.dataset_id
-                AND s.descriptor_json->>'dataset_sha256'=k.dataset_sha256)""",
+                AND {extra_expr}=k.extra_key)""",
             [entry[0] for entry in distinct_keys],
             [entry[1] for entry in distinct_keys],
             [entry[2] for entry in distinct_keys],
@@ -452,43 +618,181 @@ async def _filter_reusable_typed_schemas(connection, control, retired_metadata, 
                     match_entry["source_id"],
                     match_entry["dataset_schema"],
                     match_entry["dataset_id"],
-                    match_entry["dataset_sha256"],
+                    match_entry["extra_key"],
                 )
             )
     return [schema_item for schema_item in valid_schemas if key_by_schema[schema_item] not in reusable_keys]
 
 
+def _collect_nested_schema_names(value, found_schemas):
+    """Collect every schema or schema_name string nested anywhere inside a canonical recipe document."""
+    if type(value) is dict:
+        for key, item in value.items():
+            if key in {"schema", "schema_name"} and type(item) is str:
+                found_schemas.add(item)
+            else:
+                _collect_nested_schema_names(item, found_schemas)
+    elif type(value) is list:
+        for item in value:
+            _collect_nested_schema_names(item, found_schemas)
+
+
+def _standing_grant_capture_schemas(standing_grants):
+    """Return every physical schema referenced by enumerated standing grant recipes, or None when not enumerated."""
+    if standing_grants is None:
+        return None
+    from process.registry_fhir_catalog_grant import FHIRCatalogStandingGrant
+    from process.registry_source_recipe_store import canonical_registry_source_recipes
+
+    _require(
+        type(standing_grants) in (tuple, list)
+        and all(type(grant) is FHIRCatalogStandingGrant for grant in standing_grants),
+        "standing_grants_invalid",
+    )
+    protected_schemas = set()
+    for grant in standing_grants:
+        if grant.retained_sources:
+            _collect_nested_schema_names(
+                json.loads(canonical_registry_source_recipes(grant.retained_sources)),
+                protected_schemas,
+            )
+    return frozenset(protected_schemas)
+
+
+async def _approved_generic_capture_schemas(connection, control, retiring_candidates):
+    """Collect FHIR capture schemas still referenced by surviving approved or active generic network bindings."""
+    edition_rows = await connection.fetch(
+        f"""SELECT DISTINCT r.record_json->>'edition_id' AS edition_id
+        FROM {control}.registry_approved_record r
+        WHERE r.record_kind='network_binding'
+          AND r.record_json->'archived'='false'::jsonb
+          AND r.record_json->>'source_system'='fhir'
+          AND r.record_json->>'producer_id'='registry-retained-normalized-fhir-v1'
+          AND (
+            r.approved_revision=(SELECT approved_revision FROM {control}.registry_revision_control WHERE id=1)
+            OR EXISTS(
+              SELECT FROM {control}.network_membership_candidate c
+              WHERE c.state<>'rejected' AND NOT(c.candidate_id=ANY($1::uuid[]))
+                AND c.approved_custom_revision=r.approved_revision
+            )
+          )""",
+        list(retiring_candidates),
+    )
+    edition_ids = [entry["edition_id"] for entry in edition_rows if type(entry["edition_id"]) is str]
+    if await _has_network_binding_table(connection, control):
+        head_rows = await connection.fetch(
+            f"""SELECT DISTINCT edition_id
+            FROM {control}.registry_network_binding
+            WHERE NOT archived AND source_system='fhir'
+              AND producer_id='registry-retained-normalized-fhir-v1'"""
+        )
+        edition_ids.extend(entry["edition_id"] for entry in head_rows if type(entry["edition_id"]) is str)
+    protected_schemas = set()
+    for edition_id in edition_ids:
+        try:
+            parsed = UUID(edition_id)
+        except ValueError:
+            continue
+        if parsed.int and str(parsed) == edition_id:
+            protected_schemas.add("registry_fhir_capture_" + parsed.hex)
+    return frozenset(protected_schemas)
+
+
+async def _filter_catalog_referenced_schemas(connection, control, retired_metadata, schemas):
+    """Exclude candidate schemas referenced anywhere inside surviving catalog snapshot descriptors."""
+    if not schemas:
+        return []
+    survivors = await connection.fetch(
+        f"SELECT schema_name FROM {control}.registry_fhir_catalog_snapshot WHERE NOT(metadata_generation=ANY($1::text[]))",
+        retired_metadata,
+    )
+    if not survivors:
+        return list(schemas)
+    referenced_schemas = set()
+    for survivor in survivors:
+        catalog_table = storage_relation(survivor["schema_name"], "registry_fhir_catalog_source")
+        matched_rows = await connection.fetch(
+            f"""SELECT candidate_schema FROM unnest($1::text[]) AS candidate_schema
+            WHERE EXISTS(
+              SELECT FROM {catalog_table} s
+              WHERE jsonb_path_exists(s.descriptor_json,'$.**.schema ? (@ == $name)',
+                  jsonb_build_object('name',candidate_schema))
+                OR jsonb_path_exists(s.descriptor_json,'$.**.schema_name ? (@ == $name)',
+                  jsonb_build_object('name',candidate_schema))
+            )""",
+            list(schemas),
+        )
+        referenced_schemas.update(match_row["candidate_schema"] for match_row in matched_rows)
+    return [schema_item for schema_item in schemas if schema_item not in referenced_schemas]
+
+
 async def _retirable_dependency_schemas(
-    connection, control, schema, retiring_candidates, retiring_generations, metadata
+    connection, control, schema, retiring_candidates, retiring_generations, metadata, *, grant_capture_schemas=None
 ):
-    raw_typed, raw_bootstrap = await _collect_candidate_schema_sets(
+    raw_by_kind = await _collect_candidate_schema_sets(
         connection, control, schema, retiring_candidates, retiring_generations
     )
-    typed_existing = await _unrequested_existing_schemas(connection, control, raw_typed)
-    typed_schemas = await _filter_reusable_typed_schemas(connection, control, metadata, typed_existing)
-    bootstrap_schemas = await _unrequested_existing_schemas(connection, control, raw_bootstrap)
-    return typed_schemas, bootstrap_schemas
+    grant_protected = frozenset() if grant_capture_schemas is None else grant_capture_schemas
+    typed_existing = await _unrequested_existing_schemas(connection, control, raw_by_kind["typed"] - grant_protected)
+    typed_unreferenced = await _filter_catalog_referenced_schemas(connection, control, metadata, typed_existing)
+    typed_schemas = await _filter_reusable_catalog_schemas(
+        connection,
+        control,
+        metadata,
+        typed_unreferenced,
+        key_parser=_typed_source_key,
+        extra_expr="s.descriptor_json->>'dataset_sha256'",
+    )
+    bootstrap_existing = await _unrequested_existing_schemas(
+        connection, control, raw_by_kind["bootstrap"] - grant_protected
+    )
+    bootstrap_schemas = await _filter_catalog_referenced_schemas(connection, control, metadata, bootstrap_existing)
+    native_existing = await _unrequested_existing_schemas(
+        connection, control, raw_by_kind["native_provider"] - grant_protected
+    )
+    native_unreferenced = await _filter_catalog_referenced_schemas(connection, control, metadata, native_existing)
+    native_provider_schemas = await _filter_reusable_catalog_schemas(
+        connection,
+        control,
+        metadata,
+        native_unreferenced,
+        key_parser=_native_provider_source_key,
+        extra_expr="s.descriptor_json#>>'{coordinates,edition_id}'",
+    )
+    if grant_capture_schemas is None:
+        fhir_capture_schemas = []
+    else:
+        binding_protected = await _approved_generic_capture_schemas(connection, control, retiring_candidates)
+        capture_candidates = raw_by_kind["fhir_capture"] - grant_protected - binding_protected
+        capture_existing = await _unrequested_existing_schemas(connection, control, capture_candidates)
+        capture_unreferenced = await _filter_catalog_referenced_schemas(connection, control, metadata, capture_existing)
+        fhir_capture_schemas = await _filter_reusable_catalog_schemas(
+            connection,
+            control,
+            metadata,
+            capture_unreferenced,
+            key_parser=_fhir_capture_source_key,
+            extra_expr="s.descriptor_json->>'dataset_sha256'",
+        )
+    return typed_schemas, bootstrap_schemas, native_provider_schemas, fhir_capture_schemas
 
 
-def _retirement_report(
-    execute,
-    generations,
-    network_schemas,
-    metadata,
-    catalog_schemas,
-    composition_schemas,
-    typed_schemas=(),
-    bootstrap_schemas=(),
-):
+def _retirement_report(execute, generations, selection):
     return {
         "state": "retired" if execute else "listed",
         "generation_ids": generations,
-        "network_schemas": network_schemas,
-        "metadata_generations": metadata,
-        "catalog_schemas": catalog_schemas,
-        **({"composition_schemas": composition_schemas} if composition_schemas else {}),
-        **({"typed_schemas": list(typed_schemas)} if typed_schemas else {}),
-        **({"bootstrap_schemas": list(bootstrap_schemas)} if bootstrap_schemas else {}),
+        "network_schemas": selection.network_schemas,
+        "metadata_generations": selection.metadata,
+        "catalog_schemas": selection.catalog_schemas,
+        **({"composition_schemas": selection.composition_schemas} if selection.composition_schemas else {}),
+        **({"typed_schemas": list(selection.typed_schemas)} if selection.typed_schemas else {}),
+        **({"bootstrap_schemas": list(selection.bootstrap_schemas)} if selection.bootstrap_schemas else {}),
+        **(
+            {"native_provider_schemas": list(selection.native_provider_schemas)}
+            if selection.native_provider_schemas
+            else {}
+        ),
+        **({"fhir_capture_schemas": list(selection.fhir_capture_schemas)} if selection.fhir_capture_schemas else {}),
     }
 
 
@@ -506,10 +810,12 @@ class _RetirementTargets:
     composition_schemas: list
     typed_schemas: list
     bootstrap_schemas: list
+    native_provider_schemas: list
+    fhir_capture_schemas: list
     schemas: list
 
 
-async def _retirement_targets(connection, control, schema, generations, expected_head):
+async def _retirement_targets(connection, control, schema, generations, expected_head, *, grant_capture_schemas=None):
     networks, catalogs = await _selection(connection, control, generations, expected_head)
     candidates = [network["candidate_id"] for network in networks]
     manifests = [network["manifest_sha256"] for network in networks]
@@ -517,10 +823,29 @@ async def _retirement_targets(connection, control, schema, generations, expected
     network_schemas = [network["schema_name"] for network in networks]
     catalog_schemas = [catalog["schema_name"] for catalog in catalogs]
     composition_schemas = _composition_schemas(networks)
-    typed_schemas, bootstrap_schemas = await _retirable_dependency_schemas(
-        connection, control, schema, set(candidates), set(generations), metadata
+    (
+        typed_schemas,
+        bootstrap_schemas,
+        native_provider_schemas,
+        fhir_capture_schemas,
+    ) = await _retirable_dependency_schemas(
+        connection,
+        control,
+        schema,
+        set(candidates),
+        set(generations),
+        metadata,
+        grant_capture_schemas=grant_capture_schemas,
     )
-    schemas = network_schemas + catalog_schemas + composition_schemas + typed_schemas + bootstrap_schemas
+    schemas = (
+        network_schemas
+        + catalog_schemas
+        + composition_schemas
+        + typed_schemas
+        + bootstrap_schemas
+        + native_provider_schemas
+        + fhir_capture_schemas
+    )
     return _RetirementTargets(
         networks=networks,
         catalogs=catalogs,
@@ -532,12 +857,73 @@ async def _retirement_targets(connection, control, schema, generations, expected
         composition_schemas=composition_schemas,
         typed_schemas=typed_schemas,
         bootstrap_schemas=bootstrap_schemas,
+        native_provider_schemas=native_provider_schemas,
+        fhir_capture_schemas=fhir_capture_schemas,
         schemas=schemas,
     )
 
 
-async def _verify_and_execute_retirement(connection, control, schema, generations, versions, selection, execute):
-    """Verify catalog, reader, and consumer invariants, then retire selected generations."""
+@dataclass(frozen=True)
+class _RetirementPlan:
+    """Validated target batch carried across visibility withdrawal and physical drop phases."""
+
+    control: str
+    schema: str
+    generations: list
+    selection: _RetirementTargets
+    relations: set
+
+
+@dataclass(frozen=True)
+class _WithdrawnVisibility:
+    """Committed Phase 1 withdrawal receipt used to gate pre-withdrawal snapshots or restore on abort."""
+
+    withdraw_xid: str
+    versions: list
+    manifests: list
+    catalogs: list
+
+
+@asynccontextmanager
+async def _catalog_advisory_lock(connection, schema):
+    """Serialize retirement against catalog builds across both visibility withdrawal and physical drop."""
+    lock_key = "registry-fhir-catalog:" + schema
+    _require(
+        await connection.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", lock_key),
+        "catalog_build_active",
+    )
+    try:
+        yield
+    finally:
+        if not connection.is_closed():
+            await connection.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", lock_key)
+
+
+async def _verify_plan_invariants(connection, plan, expected_versions):
+    """Re-verify control versions, storage relations, consumers, generic bindings, and preparations."""
+    selection = plan.selection
+    _require(await _control_versions(connection, plan.control) == expected_versions, "controls_changed")
+    _require(await _target_relations(connection, selection.schemas) == plan.relations, "storage_changed")
+    await _require_consumers(
+        connection, plan.control, plan.generations, selection.candidates, selection.manifests, selection.metadata
+    )
+    if selection.fhir_capture_schemas:
+        protected_bindings = await _approved_generic_capture_schemas(connection, plan.control, selection.candidates)
+        _require(not set(selection.fhir_capture_schemas).intersection(protected_bindings), "capture_binding_referenced")
+    return await _preparations(connection, plan.schema, selection.networks, selection.catalogs, selection.schemas)
+
+
+async def _prepare_retirement_plan(connection, control, schema, generations, expected_head, grant_capture_schemas):
+    """Build and verify the read-only retirement plan inside the caller's transaction."""
+    versions = await _control_versions(connection, control)
+    selection = await _retirement_targets(
+        connection,
+        control,
+        schema,
+        generations,
+        expected_head,
+        grant_capture_schemas=grant_capture_schemas,
+    )
     _require(schema not in selection.schemas, "schema_invalid")
     relations = await _target_relations(connection, selection.schemas)
     await _walk_references(
@@ -548,33 +934,157 @@ async def _verify_and_execute_retirement(connection, control, schema, generation
         retiring_generations=set(generations),
     )
     await _require_catalog_sources(connection, control, selection.metadata, generations, selection.schemas)
-    if execute:
-        _require(
-            await connection.fetchval(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", "registry-fhir-catalog:" + schema
-            ),
-            "catalog_build_active",
-        )
-        await _lock_retirement(connection, control, relations)
-    _require(await _control_versions(connection, control) == versions, "controls_changed")
-    _require(await _target_relations(connection, selection.schemas) == relations, "storage_changed")
-    await _require_consumers(
-        connection, control, generations, selection.candidates, selection.manifests, selection.metadata
+    return _RetirementPlan(control, schema, generations, selection, relations), versions
+
+
+async def _withdraw_retiring_visibility(connection, plan, versions):
+    """Phase 1: hide retiring generations and catalogs under SHARE ROW EXCLUSIVE so no new reader can pin them."""
+    selection = plan.selection
+    await _lock_controls(connection, plan.control)
+    await _verify_plan_invariants(connection, plan, versions)
+    await _require_no_external_partitions(connection, selection.schemas)
+    await _require_no_target_locks(connection, plan.relations)
+    await _require_no_legacy_readers(connection, plan.control, check_catalogs=bool(selection.metadata))
+    prior_manifests = await connection.fetch(
+        f"SELECT candidate_id,eligible FROM {plan.control}.network_serving_manifest WHERE candidate_id=ANY($1::uuid[])",
+        selection.candidates,
     )
-    preparation_ids = await _preparations(connection, schema, selection.networks, selection.catalogs, selection.schemas)
-    if execute:
-        await _retire(
-            connection,
-            control,
-            preparation_ids,
-            selection.candidates,
+    prior_catalogs = (
+        await connection.fetch(
+            f"SELECT metadata_generation,published_at FROM {plan.control}.registry_fhir_catalog_snapshot "
+            "WHERE metadata_generation=ANY($1::text[])",
             selection.metadata,
-            relations,
-            selection.schemas,
         )
+        if selection.metadata
+        else []
+    )
+    manifest_xids = await connection.fetch(
+        f"UPDATE {plan.control}.network_serving_manifest SET eligible=false "
+        "WHERE candidate_id=ANY($1::uuid[]) RETURNING xmin::text AS xid",
+        selection.candidates,
+    )
+    _require(bool(manifest_xids), "target_unavailable")
+    if selection.metadata:
+        await connection.execute(
+            f"UPDATE {plan.control}.registry_fhir_catalog_snapshot "
+            "SET published_at=NULL,"
+            "accounting_json=jsonb_set("
+            "coalesce(accounting_json,'{}'::jsonb),"
+            "'{retirement_withdrawn_published_at}',"
+            "to_jsonb(published_at)) "
+            "WHERE metadata_generation=ANY($1::text[]) AND published_at IS NOT NULL",
+            selection.metadata,
+        )
+    withdrawn_versions = await _control_versions(connection, plan.control)
+    return _WithdrawnVisibility(manifest_xids[0]["xid"], withdrawn_versions, prior_manifests, prior_catalogs)
 
 
-async def retire_network_generations(connection, *, generation_ids, expected_head, control_schema=None, execute=False):
+async def _restore_withdrawn_visibility(connection, control, withdrawn):
+    """Restore manifest eligibility and catalog publication timestamps if Phase 2 aborts before physical drop."""
+    if connection.is_closed():
+        return
+    async with connection.transaction(isolation="read_committed"):
+        for manifest_row in withdrawn.manifests:
+            await connection.execute(
+                f"UPDATE {control}.network_serving_manifest SET eligible=$2 WHERE candidate_id=$1",
+                manifest_row["candidate_id"],
+                manifest_row["eligible"],
+            )
+        for catalog_row in withdrawn.catalogs:
+            if catalog_row["published_at"] is None:
+                continue
+            await connection.execute(
+                f"UPDATE {control}.registry_fhir_catalog_snapshot "
+                "SET published_at=$2,"
+                "accounting_json=coalesce(accounting_json,'{}'::jsonb)-'retirement_withdrawn_published_at' "
+                "WHERE metadata_generation=$1",
+                catalog_row["metadata_generation"],
+                catalog_row["published_at"],
+            )
+
+
+async def _finalize_withdrawn_retirement(connection, plan, withdrawn):
+    """Phase 2: after pre-withdrawal readers have drained, lock only withdrawn tables and drop their storage."""
+    selection = plan.selection
+    async with connection.transaction(isolation="read_committed"):
+        await _lock_controls(connection, plan.control)
+        preparation_ids = await _verify_plan_invariants(connection, plan, withdrawn.versions)
+        await _require_no_legacy_readers(connection, plan.control, check_catalogs=bool(selection.metadata))
+        await _require_no_pre_withdrawal_snapshots(connection, withdrawn.withdraw_xid, selection.schemas)
+        tables = ",".join("ONLY " + storage_relation(*relation) for relation in sorted(plan.relations))
+        await connection.execute("LOCK TABLE " + tables + " IN ACCESS EXCLUSIVE MODE NOWAIT")
+        await _retire(connection, plan.control, preparation_ids, selection, plan.relations)
+
+
+async def _execute_retirement(connection, control, schema, generations, expected_head, grant_capture_schemas):
+    """Run lock-free two-phase retirement with automatic visibility restore if physical drop defers or fails."""
+    async with _catalog_advisory_lock(connection, schema):
+        async with connection.transaction(isolation="read_committed"):
+            plan, versions = await _prepare_retirement_plan(
+                connection, control, schema, generations, expected_head, grant_capture_schemas
+            )
+            withdrawn = await _withdraw_retiring_visibility(connection, plan, versions)
+        try:
+            await _finalize_withdrawn_retirement(connection, plan, withdrawn)
+        except BaseException:
+            await _restore_withdrawn_visibility(connection, control, withdrawn)
+            raise
+        return plan.selection
+
+
+async def select_retirable_network_generations(connection, *, keep_recent=2, control_schema=None):
+    """Return (expected_head, generation_ids) older than the newest keep_recent published generations."""
+    _require(not connection.is_in_transaction(), "invalid_call")
+    _require(type(keep_recent) is int and 1 <= keep_recent < 1000, "keep_recent_invalid")
+    schema = registry_schema() if control_schema is None else control_schema
+    control = storage_identifier(schema)
+    head = await connection.fetchval(f"SELECT generation_id FROM {control}.network_serving_control WHERE id=1")
+    _require(type(head) is int and 0 < head < 2**63, "head_changed")
+    rows = await connection.fetch(
+        f"""SELECT m.generation_id
+        FROM {control}.network_serving_manifest m
+        JOIN {control}.network_membership_candidate c USING(candidate_id)
+        WHERE c.state='published' AND m.generation_id<=$1
+        ORDER BY m.generation_id DESC""",
+        head,
+    )
+    published_ids = [row["generation_id"] for row in rows]
+    _require(head in published_ids, "head_changed")
+    kept_ids = set(published_ids[:keep_recent])
+    return head, sorted(generation for generation in published_ids if generation < head and generation not in kept_ids)
+
+
+async def retire_superseded_network_generations(
+    connection, *, keep_recent=2, control_schema=None, execute=False, standing_grants=None
+):
+    """List or retire published generations outside the newest keep_recent window."""
+    _require(type(execute) is bool, "invalid_call")
+    expected_head, generation_ids = await select_retirable_network_generations(
+        connection, keep_recent=keep_recent, control_schema=control_schema
+    )
+    if not generation_ids:
+        return {
+            "state": "noop",
+            "expected_head": expected_head,
+            "keep_recent": keep_recent,
+            "generation_ids": [],
+            "network_schemas": [],
+            "metadata_generations": [],
+            "catalog_schemas": [],
+        }
+    return await retire_network_generations(
+        connection,
+        generation_ids=generation_ids,
+        expected_head=expected_head,
+        control_schema=control_schema,
+        execute=execute,
+        standing_grants=standing_grants,
+    )
+
+
+async def retire_network_generations(
+    connection, *, generation_ids, expected_head, control_schema=None, execute=False, standing_grants=None
+):
     """List or atomically retire an explicit older batch. The administrative caller owns authorization."""
     _require(not connection.is_in_transaction() and type(execute) is bool, "invalid_call")
     _require(type(expected_head) is int and 0 < expected_head < 2**63, "head_invalid")
@@ -585,26 +1095,25 @@ async def retire_network_generations(connection, *, generation_ids, expected_hea
         and len(set(generation_ids)) == len(generation_ids),
         "selection_invalid",
     )
+    grant_capture_schemas = _standing_grant_capture_schemas(standing_grants)
     generations = sorted(generation_ids)
     schema = registry_schema() if control_schema is None else control_schema
     control = storage_identifier(schema)
     try:
-        async with connection.transaction(isolation="read_committed"):
-            versions = await _control_versions(connection, control)
-            selection = await _retirement_targets(connection, control, schema, generations, expected_head)
-            await _verify_and_execute_retirement(connection, control, schema, generations, versions, selection, execute)
+        if execute:
+            selection = await _execute_retirement(
+                connection, control, schema, generations, expected_head, grant_capture_schemas
+            )
+        else:
+            async with connection.transaction(isolation="read_committed"):
+                plan, versions = await _prepare_retirement_plan(
+                    connection, control, schema, generations, expected_head, grant_capture_schemas
+                )
+                await _verify_plan_invariants(connection, plan, versions)
+                selection = plan.selection
     except asyncpg.LockNotAvailableError as error:
         raise NetworkGenerationRetirementError("network_retirement_pin_or_writer_active") from error
-    return _retirement_report(
-        execute,
-        generations,
-        selection.network_schemas,
-        selection.metadata,
-        selection.catalog_schemas,
-        selection.composition_schemas,
-        selection.typed_schemas,
-        selection.bootstrap_schemas,
-    )
+    return _retirement_report(execute, generations, selection)
 
 
 async def _main(arguments):
@@ -613,12 +1122,17 @@ async def _main(arguments):
     await db.connect()
     try:
         async with db.acquire_driver() as connection:
-            report = await retire_network_generations(
-                connection,
-                generation_ids=arguments.generation,
-                expected_head=arguments.expected_head,
-                execute=arguments.execute,
-            )
+            if arguments.keep_recent is not None:
+                report = await retire_superseded_network_generations(
+                    connection, keep_recent=arguments.keep_recent, execute=arguments.execute
+                )
+            else:
+                report = await retire_network_generations(
+                    connection,
+                    generation_ids=arguments.generation,
+                    expected_head=arguments.expected_head,
+                    execute=arguments.execute,
+                )
     finally:
         await db.disconnect()
     print(json.dumps(report, sort_keys=True))
@@ -627,12 +1141,23 @@ async def _main(arguments):
 def main(argv=None):
     """Run the explicit retirement command against the configured registry."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--generation", type=int, action="append", help="older generation ID; repeat for each target")
+    parser.add_argument("--expected-head", type=int)
     parser.add_argument(
-        "--generation", required=True, type=int, action="append", help="older generation ID; repeat for each target"
+        "--keep-recent", type=int, help="automatically select published generations older than the newest K"
     )
-    parser.add_argument("--expected-head", required=True, type=int)
-    parser.add_argument("--execute", action="store_true", help="retire all selected generations in one transaction")
-    asyncio.run(_main(parser.parse_args(argv)))
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="withdraw publication visibility, then drop storage for all selected generations (safe to retry)",
+    )
+    arguments = parser.parse_args(argv)
+    if arguments.keep_recent is not None:
+        if arguments.generation is not None or arguments.expected_head is not None:
+            parser.error("--keep-recent cannot be combined with --generation or --expected-head")
+    elif not arguments.generation or arguments.expected_head is None:
+        parser.error("provide either --keep-recent or both --generation and --expected-head")
+    asyncio.run(_main(arguments))
 
 
 if __name__ == "__main__":

@@ -465,7 +465,10 @@ async def _materialize(connection, copy_target, physical, addresses, bindings, a
     address_relation, _ = await _target_relations(connection, copy_target)
     if carrier_rows and address_relation is None:
         base = _identifier(physical.schema_name) + "." + _identifier(physical.table_name)
-        await connection.execute(f"CREATE TABLE {namespace}.entity_address_unified(LIKE {base} INCLUDING DEFAULTS)")
+        await connection.execute(
+            f"CREATE TABLE {namespace}.entity_address_unified(LIKE {base} INCLUDING DEFAULTS) "
+            "WITH (autovacuum_enabled = false)"
+        )
         await connection.execute(f"ALTER TABLE {namespace}.entity_address_unified ADD PRIMARY KEY(location_key)")
     if carrier_rows:
         conflict = await connection.fetchval(
@@ -481,6 +484,7 @@ async def _materialize(connection, copy_target, physical, addresses, bindings, a
             f"INSERT INTO {namespace}.entity_address_unified({names}) SELECT {names} FROM ({addresses}) expected ON CONFLICT(location_key) DO NOTHING",
             approved.approved_revision,
         )
+        await connection.execute(f"ANALYZE {namespace}.entity_address_unified")
     conflict = await connection.fetchval(
         f"""WITH expected AS ({bindings}) SELECT EXISTS(
       SELECT FROM expected JOIN {namespace}.provider_location_binding actual

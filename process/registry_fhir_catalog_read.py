@@ -447,12 +447,22 @@ async def _validated_snapshot(connection, snapshot):
 
 
 async def _metadata_pin(connection, query, namespace):
-    snapshot = await connection.fetchrow(
-        f"SELECT {','.join(SNAPSHOT_COLUMNS)} "
-        f"FROM {namespace}.registry_fhir_catalog_snapshot WHERE metadata_generation=coalesce($1::text,"
-        f"(SELECT metadata_generation FROM {namespace}.network_serving_control WHERE id=1)) AND published_at IS NOT NULL",
-        query.metadata_generation,
-    )
+    columns = ",".join(SNAPSHOT_COLUMNS)
+    try:
+        snapshot = await connection.fetchrow(
+            f"SELECT {columns} FROM ("
+            f"SELECT {columns} FROM {namespace}.registry_fhir_catalog_snapshot "
+            f"WHERE metadata_generation=coalesce($1::text,"
+            f"(SELECT metadata_generation FROM {namespace}.network_serving_control WHERE id=1)) "
+            f"AND published_at IS NOT NULL OFFSET 0) selected "
+            "WHERE CASE WHEN current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN true "
+            "ELSE query_to_xml(format('SELECT 1 FROM ONLY %I.%I WHERE false',selected.schema_name,"
+            "CASE WHEN to_regclass(format('%I.registry_fhir_catalog_network',selected.schema_name)) IS NOT NULL "
+            "THEN 'registry_fhir_catalog_network' ELSE 'registry_fhir_catalog_source' END),true,true,'') IS NOT NULL END",
+            query.metadata_generation,
+        )
+    except asyncpg.UndefinedTableError, asyncpg.InvalidSchemaNameError, asyncpg.LockNotAvailableError:
+        _invalid("source_changed")
     if snapshot is None:
         _invalid("source_changed")
     if query.generation_id is not None and snapshot["network_generation"] != query.generation_id:

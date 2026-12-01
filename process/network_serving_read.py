@@ -100,8 +100,13 @@ def _object(value):
 
 
 async def _read_manifest(connection, namespace, generation_id, *, include_ineligible=False):
-    return await connection.fetchrow(
-        """SELECT jsonb_build_object(
+    pin_table = (
+        "CASE WHEN candidate.validation_json#>>'{serving_readiness,component}'='compact_network_serving' "
+        "THEN 'network_slice_ref' ELSE 'network_membership' END"
+    )
+    try:
+        return await connection.fetchrow(
+            """SELECT jsonb_build_object(
  'candidate_id',candidate.candidate_id,'dataset_id',candidate.dataset_id,
  'schema_id',candidate.schema_id,'producer_id',candidate.producer_id,
  'schema_name',candidate.schema_name,'schema_revision',candidate.schema_revision,
@@ -115,18 +120,26 @@ async def _read_manifest(connection, namespace, generation_id, *, include_inelig
  'schema_revision',manifest.schema_revision,'source_generations',manifest.source_generations,
  'approved_custom_revision',manifest.approved_custom_revision,
  'manifest_sha256',manifest.manifest_sha256,'eligible',manifest.eligible)::text AS manifest_json
- FROM {namespace}.network_serving_manifest manifest
+ FROM (
+  SELECT manifest.* FROM {namespace}.network_serving_manifest manifest
+  WHERE manifest.generation_id=coalesce($1::bigint,
+   (SELECT generation_id FROM {namespace}.network_serving_control WHERE id=1))
+  AND ($2::boolean OR manifest.eligible)
+  OFFSET 0
+ ) manifest
  JOIN {namespace}.network_membership_candidate candidate USING(candidate_id)
- WHERE manifest.generation_id=coalesce($1::bigint,
-  (SELECT generation_id FROM {namespace}.network_serving_control WHERE id=1))
- AND ($2::boolean OR manifest.eligible) AND candidate.state='published'
+ WHERE ($2::boolean OR manifest.eligible) AND candidate.state='published'
+ AND CASE WHEN NOT $2::boolean AND current_setting('transaction_isolation') IN ('repeatable read','serializable') THEN true
+  ELSE query_to_xml(format('SELECT 1 FROM ONLY %I.%I WHERE false',candidate.schema_name,{pin_table}),true,true,'') IS NOT NULL END
  AND coalesce(octet_length(candidate.validation_json::text),0)<=1048576
  AND octet_length(candidate.source_generations::text)<=1048576
  AND coalesce(octet_length(candidate.source_recipes_json::text),0)<=1048576
- AND octet_length(manifest.source_generations::text)<=1048576""".format(namespace=namespace),
-        generation_id,
-        include_ineligible,
-    )
+ AND octet_length(manifest.source_generations::text)<=1048576""".format(namespace=namespace, pin_table=pin_table),
+            generation_id,
+            include_ineligible,
+        )
+    except asyncpg.UndefinedTableError, asyncpg.InvalidSchemaNameError, asyncpg.LockNotAvailableError:
+        return None
 
 
 def _manifest_readiness(candidate, manifest):
