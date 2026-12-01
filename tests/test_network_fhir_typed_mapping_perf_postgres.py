@@ -263,24 +263,33 @@ async def _run_office_lookup_mode(connection, graphs, address_source, *, owned_w
         await connection.execute("TRUNCATE " + selected.relation("bindings"))
     office_names = [selected.table_names["offices"] for selected in graphs]
     async with lookup.typed_office_lookup(
-        connection, office_names, address_source, owned_workspace=owned_workspace
+        connection,
+        office_names,
+        address_source,
+        owned_workspace=owned_workspace,
     ) as matches:
         expected_type = lookup.VerifiedOfficeMatches if owned_workspace else str
         assert isinstance(matches, expected_type)
+        if owned_workspace:
+            has_primary_key = await connection.fetchval(
+                "SELECT EXISTS(SELECT FROM pg_index WHERE indrelid=to_regclass($1) AND indisprimary)",
+                matches.relation,
+            )
+            assert has_primary_key is True
         for selected in graphs:
             await mapping._match_offices(connection, selected, address_source, matches)
         verified_relation = matches.relation if owned_workspace else None
     if verified_relation is not None:
         assert await connection.fetchval("SELECT to_regclass($1)", verified_relation) is None
-    results = []
+    graph_bindings = []
     for selected in graphs:
-        rows = await connection.fetch(
+        binding_entries = await connection.fetch(
             "SELECT provider_id,location_id,location_key FROM "
             + selected.relation("bindings")
             + " ORDER BY provider_id,location_id"
         )
-        results.append([tuple(row) for row in rows])
-    return results
+        graph_bindings.append([tuple(binding_entry) for binding_entry in binding_entries])
+    return graph_bindings
 
 
 async def test_verified_office_lookup_paged_and_scan_modes_match_standalone_parity(monkeypatch):

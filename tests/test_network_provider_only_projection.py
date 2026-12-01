@@ -309,9 +309,9 @@ async def test_preparation_ddl_contains_only_real_rows_and_native_constraints():
     )
     await projection.create_provider_only_projection(connection, target, control_schema="controls")
     statements = [call.args[0] for call in connection.execute.await_args_list]
-    assert len(statements) == 2 and all("INSERT" not in statement for statement in statements)
+    assert len(statements) == 1 and all("INSERT" not in statement for statement in statements)
     assert "PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)" in statements[0]
-    assert "(provider_system,provider_id,network_id,evidence_id)" in statements[1]
+    assert "autovacuum_enabled = false" in statements[0]
     assert all(
         forbidden not in " ".join(statements)
         for forbidden in (

@@ -8,7 +8,7 @@ from process.network_compact_offices import compact_bound_office_sql
 from process.network_typed_slice_native import build_matched_facts
 from process.registry_typed_office_parity import _KEYS, _has_pair_key_index, _upper_bound
 
-_ORPHAN_KEY_PAGE_ROWS = 100_000
+_ORPHAN_KEY_PAGE_ROWS = 500_000
 _BOUND_OFFICE_PREDICATE = "(a.location_key,a.entity_type,a.entity_id)=(b.location_key,b.entity_type,b.entity_id)"
 
 

@@ -161,23 +161,22 @@ async def _candidate(connection, target, approved, control_schema, *, preparing)
 async def _create_evidence_heap(connection, relation, *, temporary=False, unindexed=False):
     # Independent expected rows must never inherit producer constraints or indexes.
     pk_clause = "" if unindexed else ",\n      PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
+    storage_options = "" if temporary else " WITH (autovacuum_enabled = false)"
     await connection.execute(f"""CREATE {"TEMP " if temporary else ""}TABLE {relation}(
       network_id integer NOT NULL CHECK(network_id>0),
       provider_system text COLLATE "C" NOT NULL CHECK(provider_system IN ('npi','provider_directory')),
       provider_id text COLLATE "C" NOT NULL CHECK(btrim(provider_id)<>'' AND octet_length(provider_id)<=1024),
-      evidence_id text COLLATE "C" NOT NULL CHECK(evidence_id ~ '^[0-9a-f]{{64}}$'){pk_clause})""")
+      evidence_id text COLLATE "C" NOT NULL CHECK(evidence_id ~ '^[0-9a-f]{{64}}$'){pk_clause}){storage_options}""")
 
 
 async def create_provider_only_projection(
     connection, copy_target, *, control_schema=None, defer_secondary_index=False, defer_primary_key=False
 ):
     """Create an empty preparation heap for the exact open candidate, never a sentinel."""
+    del defer_secondary_index
     await _candidate(connection, copy_target, None, control_schema, preparing=True)
     relation = _relation(copy_target.schema_name)
     await _create_evidence_heap(connection, relation, unindexed=defer_primary_key)
-    if not defer_secondary_index:
-        await connection.execute(f"""CREATE INDEX provider_only_identity_idx ON {relation}
-          (provider_system,provider_id,network_id,evidence_id)""")
 
 
 async def _finish_provider_only_projection(connection, relation, *, stage_relation=None, needs_primary_key=False):
@@ -194,8 +193,6 @@ async def _finish_provider_only_projection(connection, relation, *, stage_relati
             await connection.execute(
                 f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
             )
-        await connection.execute(f"""CREATE INDEX IF NOT EXISTS provider_only_identity_idx ON {relation}
-          (provider_system,provider_id,network_id,evidence_id)""")
         await connection.execute(f"ANALYZE {relation}")
 
 

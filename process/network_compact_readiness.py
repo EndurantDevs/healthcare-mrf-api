@@ -227,5 +227,4 @@ def _inventory_indexes():
         (INVENTORY_TABLE, ["recipe_sha256"], False, True),
         (INVENTORY_TABLE, [*_SCOPE_FIELDS, "fhir_scope_key", "fhir_scope_value"], False, False),
         (TABLE_NAME, ["network_id", "provider_system", "provider_id", "evidence_id"], True, True),
-        (TABLE_NAME, ["provider_system", "provider_id", "network_id", "evidence_id"], False, False),
     )

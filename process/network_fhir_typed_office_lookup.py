@@ -227,9 +227,15 @@ async def _relation_block_count(connection, relation):
     return (rel_bytes + block_size - 1) // block_size if rel_bytes > 0 else 0
 
 
-async def _scan_address_partition(connection, address_source, ranges, address_cols, verifier):
-    """Stream all Tid Range chunks of the address heap through one bounded requested-key partition."""
-    async with optional_build_settings_scope(connection):
+async def _scan_address_partition(connection, address_source, ranges, address_cols, verifier, requested, bounds):
+    """Stream matched Tid Range chunks via an in-PostgreSQL Hash Join against the requested partition."""
+    join_sql = (
+        f"JOIN (SELECT provider_id,address_key FROM {requested} "
+        "WHERE (provider_id,address_key)>($1::text,$2::uuid) "
+        "AND (provider_id,address_key)<=($3::text,$4::uuid)) req "
+        "ON a.address_key=req.address_key AND a.npi=btrim(req.provider_id)::bigint AND a.entity_id=req.provider_id"
+    )
+    async with optional_build_settings_scope(connection, extra_settings=(("enable_nestloop", "off"),)):
         for start_block, end_block in ranges:
             address = await phase_source_sql(connection, address_source)
             if start_block is None:
@@ -240,12 +246,14 @@ async def _scan_address_partition(connection, address_source, ranges, address_co
                 tid_clause = f"a.ctid>='({start_block},0)'::tid AND a.ctid<'({end_block},0)'::tid AND "
             scan_query = (
                 f"SELECT a.entity_id::text,a.npi::bigint,a.address_key::uuid,a.location_key::text,{address_cols} "
-                f"FROM {address} a WHERE {tid_clause}"
+                f"FROM {address} a {join_sql} WHERE {tid_clause}"
                 "a.entity_type='npi' AND a.type='practice' AND a.address_precision='street' "
                 "AND a.inferred_npi IS NULL AND a.address_key IS NOT NULL AND a.npi IS NOT NULL"
             )
             verifier.reset_scan_chunk()
-            await copy_from_query_to_consumer(connection, scan_query, consume=verifier.feed_address_scan_copy_bytes)
+            await copy_from_query_to_consumer(
+                connection, scan_query, *bounds, consume=verifier.feed_address_scan_copy_bytes
+            )
             await drain_operation(asyncio.to_thread(verifier.finish_scan_chunk), preserve_cancellation=True)
             if phase_address_descriptor(connection, address_source) is not None:
                 await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
@@ -280,7 +288,9 @@ async def _verified_address_matches_scan(connection, address_source, requested, 
             consume=verifier.feed_requested_copy_bytes,
         )
         verifier.finish_requested()
-        await _scan_address_partition(connection, address_source, ranges, address_cols, verifier)
+        await _scan_address_partition(
+            connection, address_source, ranges, address_cols, verifier, requested, (*after, *following)
+        )
         copy_bytes, accepted_count = await drain_operation(
             asyncio.to_thread(verifier.finish_scan_copy_bytes), preserve_cancellation=True
         )
@@ -304,7 +314,7 @@ async def _verified_office_lookup(connection, office_names, address_source, requ
     await connection.execute(
         f"CREATE TEMP TABLE {_identifier(verified_name)}"
         "(provider_id text NOT NULL,address_key uuid NOT NULL,location_key text NOT NULL,"
-        "canonical_identity text NOT NULL,PRIMARY KEY(provider_id,address_key))"
+        "canonical_identity text NOT NULL)"
     )
     has_failed = False
     try:
@@ -313,7 +323,9 @@ async def _verified_office_lookup(connection, office_names, address_source, requ
             await _verified_address_matches_scan(connection, address_source, requested, verified_name, verifier_cls)
         elif requested_count > 0:
             await _verified_address_matches_paged(connection, address_source, requested, verified_name, verifier_cls())
-        await connection.execute(f"ANALYZE {verified_relation}")
+        async with optional_build_settings_scope(connection):
+            await connection.execute(f"ALTER TABLE {verified_relation} ADD PRIMARY KEY(provider_id,address_key)")
+            await connection.execute(f"ANALYZE {verified_relation}")
         yield VerifiedOfficeMatches(verified_relation)
         await connection.execute(f"TRUNCATE {matches},{requested}")
     except BaseException:
