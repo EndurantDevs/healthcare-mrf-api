@@ -532,3 +532,149 @@ async def test_discarded_tail_is_eventually_validated_before_stage_exposure(refe
         )
         == 0
     )
+
+
+def _mixed_rollup_resources():
+    from tests.test_registry_fhir_plan_tier_pipeline import plan_tier_rows
+
+    tier_payload = next(
+        candidate["payload_json"]
+        for candidate in plan_tier_rows(1, "dataset")
+        if candidate["resource_type"] == "PractitionerRole"
+    )
+    resources = [
+        resource_row(
+            "OrganizationAffiliation",
+            f"aff-{index:03}",
+            {"network_refs": [f"Organization/net-{index % 4}", "Organization/shared", None]},
+        )
+        for index in range(12)
+    ]
+    resources.extend(
+        resource_row(
+            "PractitionerRole",
+            f"role-{index:03}",
+            (tier_payload if index % 3 == 0 else {})
+            | {
+                "network_refs": [
+                    f"Organization/net-{index % 5}",
+                    "https://foreign.test/Organization/ext",
+                    f"Organization/net-{index % 5}",
+                ]
+            },
+        )
+        for index in range(15)
+    )
+    resources.append(resource_row("PractitionerRole", "role-empty", {"network_refs": []}))
+    return resources
+
+
+async def _collect_staged_rollup(fixture, stage_references):
+    async with stage_references(
+        fixture.connection,
+        schema_name=fixture.schema,
+        dataset_id="dataset",
+        page_rows=4,
+        source_uri="https://example.test/fhir",
+    ) as stage:
+        pages_rows = await fixture.connection.fetchval(
+            f'SELECT count(*) FROM pg_temp."{rollup._pages_table(stage.table_name)}"'
+        )
+        edges = [edge async for batch in stage.iter_batches(page_rows=3) for edge in batch]
+        return pages_rows, stage.accounting, edges
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan_tiers", [False, True])
+async def test_in_memory_and_spilled_rollups_match_bit_for_bit(reference_database, monkeypatch, plan_tiers):
+    """In-memory accumulation skips temp-page writes and matches spilled SQL folding exactly."""
+    fixture = reference_database
+    await copy_resources(fixture, _mixed_rollup_resources())
+    stage_references = rollup.staged_plan_tier_references if plan_tiers else rollup.staged_fhir_catalog_references
+    async with fixture.connection.transaction(isolation="repeatable_read"):
+        in_memory_pages_rows, in_memory_accounting, in_memory_edges = await _collect_staged_rollup(
+            fixture, stage_references
+        )
+        monkeypatch.setattr(rollup, "MAX_MEMORY_DISTINCT_REFERENCES", 2)
+        monkeypatch.setattr(rollup, "_FLUSH_CHUNK_ROWS", 2)
+        spilled_pages_rows, spilled_accounting, spilled_edges = await _collect_staged_rollup(fixture, stage_references)
+    assert in_memory_pages_rows == 0
+    assert spilled_pages_rows > 0
+    assert in_memory_accounting == spilled_accounting
+    assert in_memory_edges == spilled_edges
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload,plan_tiers",
+    [
+        ({"network_refs": ["Organization/bad\tref"]}, False),
+        ({"network_refs": ["界" * 683]}, False),
+        ({"network_refs": [123]}, False),
+        (
+            {
+                "network_refs": [
+                    {
+                        "kind": "uhc_plan_tier_v1",
+                        "plan_scope": None,
+                        "network_tier": "preferred",
+                        "network_key_id": "key-1",
+                        "insurance_plan_refs": None,
+                    }
+                ],
+                "network_tier": "preferred",
+                "network_key_id": "key-1",
+            },
+            True,
+        ),
+        ({"network_refs": [], "network_tier": "x" * 2048, "network_key_id": "key-1"}, True),
+    ],
+)
+async def test_post_group_validation_refuses_malformed_raw_and_plan_tier_references(
+    reference_database, payload, plan_tiers
+):
+    fixture = reference_database
+    await copy_resources(fixture, [resource_row("PractitionerRole", "role-bad", payload)])
+    stage_references = rollup.staged_plan_tier_references if plan_tiers else rollup.staged_fhir_catalog_references
+    async with fixture.connection.transaction(isolation="repeatable_read"):
+        with pytest.raises(rollup.FHIRCatalogReferenceRollupError, match="source_page_invalid"):
+            async with stage_references(fixture.connection, schema_name=fixture.schema, dataset_id="dataset"):
+                pytest.fail("malformed reference passed post-group validation")
+
+
+@pytest.mark.asyncio
+async def test_adaptive_mixed_density_pages_match_single_row_reference_rollup(reference_database, monkeypatch):
+    fixture = reference_database
+    dense_rows = [
+        resource_row(
+            "PractitionerRole",
+            f"role-0-dense-{index:02}",
+            {"network_refs": [f"Organization/net-{ref % 4}" for ref in range(12)], "padding": "x" * 1200},
+        )
+        for index in range(5)
+    ]
+    sparse_rows = [
+        resource_row(
+            "PractitionerRole",
+            f"role-1-sparse-{index:02}",
+            {"network_refs": [f"Organization/net-{index % 4}", "Organization/tail"]},
+        )
+        for index in range(30)
+    ]
+    await copy_resources(fixture, dense_rows + sparse_rows)
+    monkeypatch.setattr(rollup, "MAX_PAGE_REFERENCES", 25)
+    async with fixture.connection.transaction(isolation="repeatable_read"):
+        async with rollup.staged_fhir_catalog_references(
+            fixture.connection, schema_name=fixture.schema, dataset_id="dataset", page_rows=20, page_bytes=5000
+        ) as adaptive_stage:
+            adaptive_accounting = adaptive_stage.accounting
+            adaptive_edges = [edge async for batch in adaptive_stage.iter_batches() for edge in batch]
+
+        async with rollup.staged_fhir_catalog_references(
+            fixture.connection, schema_name=fixture.schema, dataset_id="dataset", page_rows=1, page_bytes=5000
+        ) as baseline_stage:
+            baseline_accounting = baseline_stage.accounting
+            baseline_edges = [edge async for batch in baseline_stage.iter_batches() for edge in batch]
+
+    assert adaptive_accounting == baseline_accounting
+    assert adaptive_edges == baseline_edges

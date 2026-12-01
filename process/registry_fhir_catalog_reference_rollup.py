@@ -24,7 +24,9 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 RESOURCE_TYPES = ("OrganizationAffiliation", "PractitionerRole")
 MAX_SOURCE_ROWS = 5000
 MAX_PAGE_REFERENCES = 100_000
+MAX_MEMORY_DISTINCT_REFERENCES = 200_000
 MAX_OUTPUT_ROWS = 1000
+_FLUSH_CHUNK_ROWS = 10_000
 _COLUMNS = """resource_type varchar(64) COLLATE "C" NOT NULL,
 reference_key text COLLATE "C" NOT NULL,network_ref text,
 resource_id varchar(256) COLLATE "C" NOT NULL,payload_hash varchar(64) NOT NULL,reference_ordinal integer NOT NULL,
@@ -89,8 +91,8 @@ def _identifier(value):
 
 
 def _pages_table(table_name):
-    # Pages append partial counts and fold once per dataset: upserting hot keys page by page inside one
-    # snapshot transaction leaves a row version per page that every later page walks again.
+    # Partial counts spill here only when distinct references exceed MAX_MEMORY_DISTINCT_REFERENCES, then fold once:
+    # upserting hot keys page by page inside one snapshot transaction leaves dead versions every later page walks.
     return table_name + "_pages"
 
 
@@ -113,6 +115,8 @@ _PAGE_SQL = """WITH page AS (
  row_number() OVER(ORDER BY resource_type COLLATE "C",resource_id COLLATE "C") AS ordinal FROM page
 ), selected AS MATERIALIZED (
  SELECT resource_type,resource_id,payload_hash,parsed.payload->'network_refs' AS raw_refs,
+ CASE WHEN jsonb_typeof(parsed.payload->'network_refs')='array'
+   THEN jsonb_array_length(parsed.payload->'network_refs') ELSE 0 END AS raw_ref_count,
  CASE WHEN $8::boolean AND (parsed.payload->>'network_key_id' IS NOT NULL OR parsed.payload->>'network_tier' IS NOT NULL)
  THEN (CASE WHEN jsonb_typeof(parsed.payload->'network_refs')='array' THEN parsed.payload->'network_refs' ELSE '[]'::jsonb END)
  ||jsonb_build_array(jsonb_build_object(
@@ -131,42 +135,51 @@ _PAGE_SQL = """WITH page AS (
    OR resource_id ~ '[^A-Za-z0-9.-]'
    OR payload_kind IS DISTINCT FROM 'object'
    OR length(payload_hash)<>64 OR payload_hash ~ '[^0-9a-f]' OR payload_hash IS NULL
-   OR (raw_refs IS NOT NULL AND raw_refs<>'null'::jsonb AND jsonb_typeof(raw_refs)<>'array')
-   OR EXISTS(SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(raw_refs)='array' THEN raw_refs ELSE '[]'::jsonb END) item
-     WHERE jsonb_typeof(item) NOT IN ('string','null')))::bigint AS invalid_rows,
+   OR (raw_refs IS NOT NULL AND raw_refs<>'null'::jsonb AND jsonb_typeof(raw_refs)<>'array'))::bigint AS invalid_rows,
  coalesce(sum(CASE WHEN jsonb_typeof(refs)='array' THEN jsonb_array_length(refs) ELSE 0 END),0)::bigint AS reference_rows
  FROM selected
-), expanded AS MATERIALIZED (
- SELECT selected.resource_type,resource_id,payload_hash,reference.value AS reference_json,
+), expanded AS (
+ SELECT selected.resource_type,selected.ordinal,selected.raw_ref_count,reference.value AS reference_json,
  reference.ordinality-1 AS reference_ordinal
  FROM selected,accounting CROSS JOIN LATERAL jsonb_array_elements(
    CASE WHEN jsonb_typeof(refs)='array' AND accounting.invalid_rows=0 AND accounting.reference_rows<=$7
      THEN refs ELSE '[]'::jsonb END) WITH ORDINALITY reference(value,ordinality)
+), grouped AS MATERIALIZED (
+ SELECT resource_type,reference_json::text AS reference_key,count(*)::bigint AS reference_rows,
+ min(ordinal*4294967296+reference_ordinal) AS min_pos,
+ bool_or(reference_ordinal<raw_ref_count) AS has_raw
+ FROM expanded GROUP BY resource_type,reference_json::text
+), decoded AS MATERIALIZED (
+ SELECT resource_type,reference_key,reference_key::jsonb AS reference_json,reference_rows,min_pos,has_raw
+ FROM grouped
 ), invalid_references AS MATERIALIZED (
- SELECT count(*)::bigint AS invalid FROM expanded WHERE jsonb_typeof(reference_json) NOT IN ('string','null','object')
- OR (jsonb_typeof(reference_json)='object' AND octet_length(reference_json::text)>2048)
+ SELECT count(*)::bigint AS invalid FROM decoded
+ WHERE jsonb_typeof(reference_json) NOT IN ('string','null','object')
+ OR (has_raw AND jsonb_typeof(reference_json) NOT IN ('string','null'))
+ OR (jsonb_typeof(reference_json)='object' AND octet_length(reference_key)>2048)
  OR (jsonb_typeof(reference_json)='string' AND
    (octet_length(reference_json#>>'{{}}')>2048 OR (reference_json#>>'{{}}') ~ '[[:cntrl:]]'))
-), counts AS MATERIALIZED (
- SELECT resource_type,reference_json::text AS reference_key,count(*)::bigint AS reference_rows
- FROM expanded GROUP BY resource_type,reference_json::text
-), representatives AS (
- SELECT DISTINCT ON(resource_type COLLATE "C",reference_json::text COLLATE "C")
- resource_type,reference_json::text AS reference_key,reference_json#>>'{{}}' AS network_ref,
- resource_id,payload_hash,reference_ordinal
- FROM expanded ORDER BY resource_type COLLATE "C",reference_json::text COLLATE "C",resource_id COLLATE "C",reference_ordinal
-), staged AS (
- INSERT INTO {pages}(resource_type,reference_key,network_ref,resource_id,payload_hash,reference_ordinal,reference_rows)
- SELECT r.resource_type,r.reference_key,r.network_ref,r.resource_id,r.payload_hash,r.reference_ordinal,c.reference_rows
- FROM representatives r JOIN counts c USING(resource_type,reference_key),invalid_references invalid WHERE invalid.invalid=0
- RETURNING 1
 )
-SELECT accounting.*,invalid_references.invalid AS invalid_references,(SELECT count(*) FROM staged) AS staged_rows,
+SELECT accounting.*,invalid_references.invalid AS invalid_references,
+ coalesce((SELECT json_agg(json_build_array(
+   d.resource_type,d.reference_key,d.reference_json#>>'{{}}',
+   s.resource_id,s.payload_hash,(d.min_pos%4294967296)::integer,d.reference_rows))
+   FROM decoded d JOIN selected s ON s.ordinal=d.min_pos/4294967296
+   WHERE invalid_references.invalid=0),'[]'::json)::text AS page_refs,
  (SELECT resource_type FROM selected ORDER BY resource_type COLLATE "C" DESC,resource_id COLLATE "C" DESC LIMIT 1) AS last_type,
  (SELECT resource_id FROM selected ORDER BY resource_type COLLATE "C" DESC,resource_id COLLATE "C" DESC LIMIT 1) AS last_id,
  (SELECT coalesce(jsonb_object_agg(resource_type,source_rows),'{{}}'::jsonb)::text FROM
    (SELECT resource_type,count(*)::bigint AS source_rows FROM selected GROUP BY resource_type) groups) AS resource_counts
 FROM accounting,invalid_references"""
+
+_INSERT_SQL = """WITH inserted AS (
+ INSERT INTO {target}
+ (resource_type,reference_key,network_ref,resource_id,payload_hash,reference_ordinal,reference_rows)
+ SELECT * FROM unnest(
+  $1::varchar(64)[],$2::text[],$3::text[],$4::varchar(256)[],$5::varchar(64)[],$6::integer[],$7::bigint[]
+ )
+ RETURNING 1
+) SELECT count(*)::bigint FROM inserted"""
 
 # One representative per reference: the smallest owner id and ordinal, with counts summed over every page.
 _FOLD_SQL = """WITH folded AS (
@@ -262,38 +275,100 @@ class FHIRCatalogReferenceStage:
             yield tuple(_edge(record, self.source_uri) for record in records)
 
 
+async def _merge_page_references(connection, pages, accumulator, page_refs_json):
+    is_spilled = False
+    for row in json.loads(page_refs_json):
+        key = (row[0], row[1])
+        existing = accumulator.get(key)
+        if existing is not None:
+            existing[6] += row[6]
+            continue
+        if len(accumulator) >= MAX_MEMORY_DISTINCT_REFERENCES:
+            await _flush_accumulator(connection, pages, accumulator)
+            is_spilled = True
+        accumulator[key] = row
+    return is_spilled
+
+
+async def _flush_accumulator(connection, target, accumulator):
+    if not accumulator:
+        return 0
+    rows = list(accumulator.values())
+    accumulator.clear()
+    query = _INSERT_SQL.format(target=target)
+    inserted = 0
+    for start in range(0, len(rows), _FLUSH_CHUNK_ROWS):
+        columns = tuple(list(column) for column in zip(*rows[start : start + _FLUSH_CHUNK_ROWS], strict=True))
+        inserted += await drain_operation(connection.fetchval(query, *columns), preserve_cancellation=True)
+    return inserted
+
+
+def _shrink_fetch_rows(fetch_rows, report):
+    effective_rows = min(fetch_rows, max(1, report["source_rows"]))
+    if effective_rows <= 1:
+        _fail("expansion_bounds")
+    scaled = (effective_rows * MAX_PAGE_REFERENCES) // report["reference_rows"]
+    return max(1, min(effective_rows - 1, scaled))
+
+
+def _next_fetch_rows(fetch_rows, max_page_rows, calm_pages, report, page_bytes):
+    source_rows = report["source_rows"]
+    if source_rows < fetch_rows and report["source_bytes"] * (source_rows + 1) > page_bytes * source_rows:
+        return min(max_page_rows, max(source_rows + 1, (source_rows * 5) // 4 + 4)), 0
+    if (
+        fetch_rows < max_page_rows
+        and source_rows == fetch_rows
+        and report["reference_rows"] <= MAX_PAGE_REFERENCES // 2
+    ):
+        if calm_pages + 1 >= 2:
+            return min(max_page_rows, max(fetch_rows + 1, fetch_rows * 2)), 0
+        return fetch_rows, calm_pages + 1
+    return fetch_rows, 0
+
+
 async def _fill_stage(connection, resources, table_name, dataset_id, page_rows, page_bytes, *, plan_tiers=False):
     stage = "pg_temp." + _identifier(table_name)
     pages = "pg_temp." + _identifier(_pages_table(table_name))
-    query = _PAGE_SQL.format(resources=resources, pages=pages)
+    query = _PAGE_SQL.format(resources=resources)
     totals_by_kind = {"source_rows": 0, "reference_rows": 0, "without_refs": 0, "source_bytes": 0}
     counts_by_type, cursor = {kind: 0 for kind in RESOURCE_TYPES}, ("", "")
+    accumulator, use_fold = {}, False
+    fetch_rows, calm_pages = page_rows, 0
     while True:
         report = await drain_operation(
             connection.fetchrow(
-                query, dataset_id, RESOURCE_TYPES, *cursor, page_rows, page_bytes, MAX_PAGE_REFERENCES, plan_tiers
+                query, dataset_id, RESOURCE_TYPES, *cursor, fetch_rows, page_bytes, MAX_PAGE_REFERENCES, plan_tiers
             ),
             preserve_cancellation=True,
         )
-        if report["reference_rows"] > MAX_PAGE_REFERENCES and page_rows > 1:
-            page_rows = max(1, page_rows // 2)
-            continue
         if report["reference_rows"] > MAX_PAGE_REFERENCES:
-            _fail("expansion_bounds")
+            fetch_rows = _shrink_fetch_rows(fetch_rows, report)
+            calm_pages = 0
+            continue
         if report["source_rows"] == 1 and report["source_bytes"] > page_bytes:
             _fail("source_page_bounds")
         if report["invalid_rows"] or report["invalid_references"]:
             _fail("source_page_invalid")
+        page_refs = report.get("page_refs")
+        if page_refs is None:
+            use_fold = True
         if report["source_rows"] == 0:
             break
         for name in totals_by_kind:
             totals_by_kind[name] += report[name]
         for kind, count in json.loads(report["resource_counts"]).items():
             counts_by_type[kind] += count
+        if page_refs not in (None, "[]") and await _merge_page_references(connection, pages, accumulator, page_refs):
+            use_fold = True
         cursor = (report["last_type"], report["last_id"])
-    distinct = await drain_operation(
-        connection.fetchval(_FOLD_SQL.format(staging=stage, pages=pages)), preserve_cancellation=True
-    )
+        fetch_rows, calm_pages = _next_fetch_rows(fetch_rows, page_rows, calm_pages, report, page_bytes)
+    if use_fold:
+        await _flush_accumulator(connection, pages, accumulator)
+        distinct = await drain_operation(
+            connection.fetchval(_FOLD_SQL.format(staging=stage, pages=pages)), preserve_cancellation=True
+        )
+    else:
+        distinct = await _flush_accumulator(connection, stage, accumulator)
     return FHIRCatalogReferenceAccounting(
         totals_by_kind["source_rows"],
         totals_by_kind["reference_rows"],

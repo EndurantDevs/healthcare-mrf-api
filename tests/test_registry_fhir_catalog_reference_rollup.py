@@ -285,3 +285,130 @@ async def test_one_source_record_cannot_exceed_reference_expansion_budget():
             pytest.fail("unbounded reference expansion yielded a stage")
     assert connection.execute.await_args.args[0].startswith("DROP TABLE IF EXISTS pg_temp.")
     connection.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_single_oversized_record_fails_immediately_even_with_large_page_rows():
+    selected_report_by_field = {**report(1, last_id="role-one"), "reference_rows": rollup.MAX_PAGE_REFERENCES + 1}
+    connection = connection_mock(reports=[selected_report_by_field])
+    with pytest.raises(rollup.FHIRCatalogReferenceRollupError, match="expansion_bounds"):
+        async with rollup.staged_fhir_catalog_references(
+            connection, schema_name="source_schema", dataset_id="dataset", page_rows=5000
+        ):
+            pytest.fail("oversized single record did not fail immediately")
+    assert connection.fetchrow.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_adaptive_fetch_rows_shrinks_proportionally_and_recovers_after_calm_pages(monkeypatch):
+    monkeypatch.setattr(rollup, "MAX_PAGE_REFERENCES", 10)
+    page_ref = json.dumps([["PractitionerRole", '"Organization/net"', "Organization/net", "role-01", "a" * 64, 0, 4]])
+    reports = [
+        {**report(8, last_id="role-08"), "reference_rows": 40, "page_refs": "[]"},
+        {**report(2, last_id="role-02"), "reference_rows": 4, "page_refs": page_ref},
+        {**report(2, last_id="role-04"), "reference_rows": 4, "page_refs": page_ref},
+        {**report(4, last_id="role-08"), "reference_rows": 4, "page_refs": page_ref},
+        {**report(4, last_id="role-12"), "reference_rows": 4, "page_refs": page_ref},
+        {**report(), "page_refs": "[]"},
+    ]
+    connection = connection_mock(reports=reports)
+    connection.fetchval.return_value = 1
+    async with rollup.staged_fhir_catalog_references(
+        connection, schema_name="source_schema", dataset_id="dataset", page_rows=8, page_bytes=4096
+    ) as stage:
+        assert stage.accounting.source_rows == 12
+        assert stage.accounting.reference_rows == 16
+        assert stage.accounting.distinct_references == 1
+    requested_rows = [call.args[-4] for call in connection.fetchrow.await_args_list[1:]]
+    assert requested_rows == [8, 2, 2, 4, 4, 8]
+    assert connection.fetchval.await_count == 1
+    insert_sql, *columns = connection.fetchval.await_args.args
+    assert "unnest(" in insert_sql and "_pages" not in insert_sql
+    assert columns[-1] == [16]
+
+
+@pytest.mark.asyncio
+async def test_adaptive_fetch_rows_tracks_byte_capped_pages_without_overfetching():
+    reports = [
+        {**report(40, last_id="role-40"), "source_bytes": 9900, "page_refs": "[]"},
+        {**report(), "page_refs": "[]"},
+    ]
+    connection = connection_mock(reports=reports)
+    async with rollup.staged_fhir_catalog_references(
+        connection, schema_name="source_schema", dataset_id="dataset", page_rows=500, page_bytes=10_000
+    ) as stage:
+        assert stage.accounting.source_rows == 40
+        assert stage.accounting.distinct_references == 0
+    requested_rows = [call.args[-4] for call in connection.fetchrow.await_args_list[1:]]
+    assert requested_rows == [500, 54]
+    connection.fetchval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_accumulator_spills_to_pages_table_when_distinct_limit_exceeded(monkeypatch):
+    monkeypatch.setattr(rollup, "MAX_MEMORY_DISTINCT_REFERENCES", 2)
+    monkeypatch.setattr(rollup, "_FLUSH_CHUNK_ROWS", 2)
+    first_refs = json.dumps(
+        [
+            [
+                "PractitionerRole",
+                f'"Organization/net-{index}"',
+                f"Organization/net-{index}",
+                "role-01",
+                "a" * 64,
+                index,
+                1,
+            ]
+            for index in range(3)
+        ]
+    )
+    second_refs = json.dumps(
+        [
+            ["PractitionerRole", '"Organization/net-0"', "Organization/net-0", "role-02", "b" * 64, 0, 2],
+            ["PractitionerRole", '"Organization/net-3"', "Organization/net-3", "role-02", "b" * 64, 1, 1],
+        ]
+    )
+    connection = connection_mock(
+        reports=[
+            {**report(1, last_id="role-01"), "reference_rows": 3, "page_refs": first_refs},
+            {**report(1, last_id="role-02"), "reference_rows": 3, "page_refs": second_refs},
+            {**report(), "page_refs": "[]"},
+        ]
+    )
+    connection.fetchval.side_effect = [2, 2, 1, 4]
+    async with rollup.staged_fhir_catalog_references(
+        connection, schema_name="source_schema", dataset_id="dataset", page_rows=4, page_bytes=4096
+    ) as stage:
+        assert stage.accounting.distinct_references == 4
+    sql_calls = [call.args[0] for call in connection.fetchval.await_args_list]
+    assert len(sql_calls) == 4
+    assert all("_pages" in sql and "unnest(" in sql for sql in sql_calls[:3])
+    assert all(len(call.args[1]) <= 2 for call in connection.fetchval.await_args_list[:3])
+    assert "DISTINCT ON(resource_type,reference_key)" in sql_calls[3]
+
+
+@pytest.mark.asyncio
+async def test_accumulator_keeps_repeated_keys_in_memory_at_limit(monkeypatch):
+    monkeypatch.setattr(rollup, "MAX_MEMORY_DISTINCT_REFERENCES", 2)
+    page_refs = json.dumps(
+        [
+            ["PractitionerRole", '"Organization/net-0"', "Organization/net-0", "role-01", "a" * 64, 0, 1],
+            ["PractitionerRole", '"Organization/net-1"', "Organization/net-1", "role-01", "a" * 64, 1, 2],
+        ]
+    )
+    connection = connection_mock(
+        reports=[
+            {**report(1, last_id="role-01"), "reference_rows": 3, "page_refs": page_refs},
+            {**report(1, last_id="role-02"), "reference_rows": 3, "page_refs": page_refs},
+            {**report(), "page_refs": "[]"},
+        ]
+    )
+    connection.fetchval.return_value = 2
+    async with rollup.staged_fhir_catalog_references(
+        connection, schema_name="source_schema", dataset_id="dataset", page_rows=4, page_bytes=4096
+    ) as stage:
+        assert stage.accounting.distinct_references == 2
+    assert connection.fetchval.await_count == 1
+    insert_sql, *columns = connection.fetchval.await_args.args
+    assert "unnest(" in insert_sql and "_pages" not in insert_sql
+    assert columns[-1] == [2, 4]
