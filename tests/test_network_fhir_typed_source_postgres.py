@@ -36,7 +36,10 @@ async def _stages(connection):
 @asynccontextmanager
 async def _replayed_graph(case):
     """Produce the graph and compare it with an independent replay of the same Source edition."""
-    async with typed._workspace(case.writer) as producer, typed._workspace(case.writer) as checker:
+    async with (
+        typed._workspace(case.writer, factored=False) as producer,
+        typed._workspace(case.writer, factored=False) as checker,
+    ):
         arguments = _arguments(case)
         document = await typed.produce_typed_source_graph(case.source_export, case.writer, producer, **arguments)
         replayed_rows = await typed.verify_typed_source_graph(
@@ -296,32 +299,31 @@ async def test_practitioner_role_labeled_identifier_npi_recovery_replays_cleanly
     from process import network_fhir_typed_contract as typed_contract
 
     monkeypatch.setattr(source, "_edition_rows", _labeled_npi_rows)
-    monkeypatch.setattr(
-        typed_contract,
-        "ROLE_NPI_POLICY_SOURCE_IDS",
-        frozenset({source.SOURCE}),
-    )
     if force_sql_fallback:
         monkeypatch.setattr(typed, "_prepare_typed_copy_page_fast", lambda *_args, **_kwargs: None)
     async with (
-        source_witness_case(monkeypatch, named=True) as case,
+        # Publish the historical normalized payload, including its stale top-level NPI and original labels.
+        source_witness_case(monkeypatch) as case,
         case.writer.transaction(isolation="repeatable_read"),
-        _replayed_graph(case) as stage,
     ):
-        assert stage.document["role_npi_policy"] == typed_contract.ROLE_NPI_POLICY
-        actual = await case.writer.fetch(
-            "SELECT resource_id,provider_id,reference_rows FROM " + stage.relation("pairs") + " ORDER BY resource_id"
-        )
-        assert [tuple(pair_row) for pair_row in actual] == [
-            ("absolute", "1234567893", 1),
-            ("invalid-prac-fallback-npi", "1234567893", 1),
-            ("invalid-then-valid-prac-npi", "1234567893", 1),
-            ("legacy-dual-npi", "1234567893", 1),
-            ("legacy-org-only-npi", "1234567893", 1),
-            ("mixed-locations", "1234567893", 2),
-            ("participant", "1000000004", 1),
-            ("role-office", "1234567893", 1),
-        ]
+        monkeypatch.setattr(typed_contract, "ROLE_NPI_POLICY_SOURCE_IDS", frozenset({case.origin.source_id}))
+        async with _replayed_graph(case) as stage:
+            assert stage.document["role_npi_policy"] == typed_contract.ROLE_NPI_POLICY
+            actual = await case.writer.fetch(
+                "SELECT resource_id,provider_id,reference_rows FROM "
+                + stage.relation("pairs")
+                + " ORDER BY resource_id"
+            )
+            assert [tuple(pair_row) for pair_row in actual] == [
+                ("absolute", "1234567893", 1),
+                ("invalid-prac-fallback-npi", "1234567893", 1),
+                ("invalid-then-valid-prac-npi", "1234567893", 1),
+                ("legacy-dual-npi", "1234567893", 1),
+                ("legacy-org-only-npi", "1234567893", 1),
+                ("mixed-locations", "1234567893", 2),
+                ("participant", "1000000004", 1),
+                ("role-office", "1234567893", 1),
+            ]
 
 
 @pytest.mark.parametrize("force_sql_fallback", [False, True])
@@ -331,7 +333,7 @@ async def test_unstamped_source_preserves_legacy_role_npi_and_replays_cleanly(mo
     if force_sql_fallback:
         monkeypatch.setattr(typed, "_prepare_typed_copy_page_fast", lambda *_args, **_kwargs: None)
     async with (
-        source_witness_case(monkeypatch, named=True) as case,
+        source_witness_case(monkeypatch) as case,
         case.writer.transaction(isolation="repeatable_read"),
         _replayed_graph(case) as stage,
     ):
@@ -644,7 +646,7 @@ async def _assert_invalid_locations_retained(connection, stage):
     assert await connection.fetchval("SELECT count(*) FROM " + stage.relation("addresses")) == 2
     assert (
         await connection.fetchval(
-            "SELECT count(*) FROM " + stage.relation("pairs") + " WHERE resource_id='invalid-addresses'"
+            "SELECT count(*) FROM " + stage.relation("roles") + " WHERE resource_id='invalid-addresses'"
         )
         == 0
     )
@@ -724,7 +726,7 @@ async def _make_persistent_capture(case):
             ),
             catalog_descriptor=descriptor,
         )
-        assert document["descriptor_version"] == 5
+        assert document["descriptor_version"] == 6
         assert document["tables"] == {kind: {"schema": schema, "name": name} for kind, name in custody.TABLES.items()}
     return document, anchor, descriptor, schema
 
@@ -735,7 +737,7 @@ async def _assert_closed_capture_writes(case, schema):
     async with case.reader.transaction():
         with pytest.raises(asyncpg.InsufficientPrivilegeError):
             async with case.reader.transaction():
-                await case.reader.execute('DELETE FROM "' + schema + '".source_pairs')
+                await case.reader.execute('DELETE FROM "' + schema + '".source_roles')
     writer = await asyncpg.connect(
         case.fixture.component.admin_engine.url.set(
             drivername="postgresql", username=case.fixture.component.retained_publisher
@@ -1052,7 +1054,7 @@ def _observe_typed_accounting(monkeypatch):
     work_builds = []
     original_build = native.build_matched_facts
 
-    async def observe(connection, schema, addresses, work, affected):
+    async def observe(connection, schema, addresses, work, affected, *, bindings_verified=False):
         result = await original_build(connection, schema, addresses, work, affected)
         work_builds.append((schema, work))
         return result

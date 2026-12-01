@@ -17,7 +17,11 @@ from process.network_compact_retention import _MAX_METADATA_BYTES, _candidate_de
 
 _TYPED_SCHEMA_PATTERN = re.compile(r"registry_fhir_typed_([0-9a-f]{32})")
 _BOOTSTRAP_SCHEMA_PATTERN = re.compile(r"network_bootstrap_([0-9a-f]{32})")
-_TYPED_COMMENT_PREFIXES = ("registry_fhir_typed_capture:5:", "registry_fhir_typed_capture:4:")
+_TYPED_COMMENT_PREFIXES = (
+    "registry_fhir_typed_capture:6:",
+    "registry_fhir_typed_capture:5:",
+    "registry_fhir_typed_capture:4:",
+)
 _MAX_TYPED_COMMENT_BYTES = 262144
 
 

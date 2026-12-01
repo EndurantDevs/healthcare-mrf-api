@@ -13,10 +13,12 @@ from process.network_fhir_source_witness_contract import canonical, canonical_ti
 from process.network_fhir_typed_contract import (
     ADDRESS_FIELDS,
     CELL_COLUMNS,
+    HYPEREDGE_KINDS,
     PAIR_COLUMNS,
     require,
     validate_graph_document,
 )
+from process.network_fhir_typed_hyperedge import HYPEREDGE_COLUMNS, HYPEREDGE_KEYS
 from process.network_fhir_typed_source import (
     _UNINDEXED_DDL,
     bind_typed_graph_stage,
@@ -27,19 +29,54 @@ from process.provider_directory_generic_source_provision import freeze_fhir_sour
 
 PREFIX = "registry_fhir_typed_"
 COMPONENT = "registry_fhir_typed_capture"
-COMMENT = COMPONENT + ":5:"
+COMMENT = COMPONENT + ":6:"
+V5_COMMENT = COMPONENT + ":5:"
 LEGACY_COMMENT = COMPONENT + ":4:"
-TABLES = {"cells": "source_cells", "addresses": "source_addresses", "pairs": "source_pairs"}
+COMMENT_PREFIXES = (COMMENT, V5_COMMENT, LEGACY_COMMENT)
+LEGACY_TABLES = {"cells": "source_cells", "addresses": "source_addresses", "pairs": "source_pairs"}
+TABLES = {
+    "cells": "source_cells",
+    "addresses": "source_addresses",
+    "networks": "source_networks",
+    "locations": "source_locations",
+    "network_sets": "source_network_sets",
+    "location_sets": "source_location_sets",
+    "roles": "source_roles",
+}
 COLUMNS = {
     "cells": CELL_COLUMNS,
     "addresses": ("raw_key", *ADDRESS_FIELDS, "address_key", "canonical_identity"),
     "pairs": PAIR_COLUMNS,
+    **HYPEREDGE_COLUMNS,
 }
 KEYS = {
     "cells": ("resource_type", "resource_id"),
     "addresses": ("raw_key",),
     "pairs": ("resource_type", "resource_id", "network_source_key", "location_resource_id"),
+    **HYPEREDGE_KEYS,
 }
+
+
+def _tables_for_version(descriptor_version):
+    return LEGACY_TABLES if descriptor_version in {4, 5} else TABLES
+
+
+def _is_valid_capture_counts(version, content_by_kind, graph_counts):
+    if content_by_kind["cells"]["rows"] != graph_counts["projected_rows"]:
+        return False
+    if version in {4, 5}:
+        return content_by_kind["pairs"]["rows"] == graph_counts["pair_rows"]
+    pair_rows = graph_counts["pair_rows"]
+    hyperedge_rows = [content_by_kind[kind]["rows"] for kind in HYPEREDGE_KINDS]
+    if pair_rows == 0:
+        return all(count == 0 for count in hyperedge_rows)
+    role_rows = content_by_kind["roles"]["rows"]
+    return (
+        all(count > 0 for count in hyperedge_rows)
+        and role_rows <= pair_rows
+        and content_by_kind["network_sets"]["rows"] <= role_rows
+        and content_by_kind["location_sets"]["rows"] <= role_rows
+    )
 
 
 @dataclass(frozen=True)
@@ -75,7 +112,7 @@ def _typed_capture_document(capture_by_field):
     if set(capture_by_field) == legacy_fields and capture_by_field["descriptor_version"] == 4:
         capture_by_field = {key: capture_by_field[key] for key in fields - {"tables"}}
         capture_by_field["tables"] = {
-            kind: {"schema": capture_by_field["schema_name"], "name": name} for kind, name in TABLES.items()
+            kind: {"schema": capture_by_field["schema_name"], "name": name} for kind, name in LEGACY_TABLES.items()
         }
         capture_by_field["graph"] = validate_graph_document(capture_by_field["graph"])
     allowed_fields = (
@@ -85,12 +122,15 @@ def _typed_capture_document(capture_by_field):
     require(
         capture_by_field["component"] == COMPONENT
         and type(capture_by_field["descriptor_version"]) is int
-        and capture_by_field["descriptor_version"] in {4, 5},
+        and capture_by_field["descriptor_version"] in {4, 5, 6},
         "capture_document",
     )
     TypedGraphAnchor(capture_by_field["capture_id"], capture_by_field["observed_at"])
     require(capture_by_field["schema_name"] == PREFIX + UUID(capture_by_field["capture_id"]).hex, "capture_schema")
-    tables_by_kind = {kind: {"schema": capture_by_field["schema_name"], "name": name} for kind, name in TABLES.items()}
+    expected_tables = _tables_for_version(capture_by_field["descriptor_version"])
+    tables_by_kind = {
+        kind: {"schema": capture_by_field["schema_name"], "name": name} for kind, name in expected_tables.items()
+    }
     require(capture_by_field["tables"] == tables_by_kind, "capture_tables")
     return capture_by_field
 
@@ -135,16 +175,18 @@ def validate_typed_capture(document):
         RegistryNetworkSourceCoordinates(**descriptor["coordinates"]),
         descriptor,
     )
+    version = capture_by_field["descriptor_version"]
+    expected_tables = _tables_for_version(version)
     require(
-        type(capture_by_field["content"]) is dict and set(capture_by_field["content"]) == set(TABLES), "capture_content"
+        type(capture_by_field["content"]) is dict and set(capture_by_field["content"]) == set(expected_tables),
+        "capture_content",
     )
     for content in capture_by_field["content"].values():
         require(type(content) is dict and set(content) == {"rows", "sha256"}, "capture_content")
         require(type(content["rows"]) is int and 0 <= content["rows"] < 2**63, "capture_content")
         require(type(content["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", content["sha256"]), "capture_content")
     require(
-        capture_by_field["content"]["cells"]["rows"] == capture_by_field["graph"]["counts"]["projected_rows"]
-        and capture_by_field["content"]["pairs"]["rows"] == capture_by_field["graph"]["counts"]["pair_rows"],
+        _is_valid_capture_counts(version, capture_by_field["content"], capture_by_field["graph"]["counts"]),
         "capture_counts",
     )
     origin = source_origin(capture_by_field["graph"]["origin"])
@@ -154,7 +196,7 @@ def validate_typed_capture(document):
         and re.fullmatch(r"[0-9a-f]{64}", capture_by_field["capture_sha256"]),
         "capture_content",
     )
-    if capture_by_field["descriptor_version"] == 5:
+    if version in {5, 6}:
         require(
             capture_by_field["capture_sha256"]
             == digest({key: field_value for key, field_value in capture_by_field.items() if key != "capture_sha256"}),
@@ -178,10 +220,12 @@ async def _content_rows(connection, stage):
     """Count rows per graph table in one set-based SQL query without copying rows."""
     from process.network_phase_transactions import optional_build_settings_scope
 
-    selects = ",".join(f"(SELECT count(*)::bigint FROM {stage.relation(kind)}) AS {kind}" for kind in TABLES)
+    stage_names = getattr(stage, "names", TABLES)
+    stage_kinds = tuple(kind for kind in stage_names if kind in COLUMNS)
+    selects = ",".join(f"(SELECT count(*)::bigint FROM {stage.relation(kind)}) AS {kind}" for kind in stage_kinds)
     async with optional_build_settings_scope(connection):
         counts_summary = await connection.fetchrow("SELECT " + selects)
-    return {kind: int(counts_summary[kind]) for kind in TABLES}
+    return {kind: int(counts_summary[kind]) for kind in stage_kinds}
 
 
 async def _content_summary(connection, stage, *, graph, catalog_descriptor):
@@ -213,15 +257,15 @@ class TypedGraphCaptureOptions:
     runtime_roles: tuple
 
 
-async def _create_typed_capture_stage(writer, schema):
+async def _create_typed_capture_stage(writer, schema, *, table_names=TABLES):
     """Create unindexed graph tables inside the caller's transaction; indexes build after bulk loads."""
     await writer.execute("CREATE SCHEMA " + _identifier(schema))
-    for kind, name in TABLES.items():
+    for kind, name in table_names.items():
         await writer.execute(
             "CREATE TABLE " + _identifier(schema) + "." + _identifier(name) + "(" + _UNINDEXED_DDL[kind] + ")"
         )
-    stage = await bind_typed_graph_stage(writer, schema_name=schema, table_names=TABLES)
-    stage.deferred_indexes.update(TABLES)
+    stage = await bind_typed_graph_stage(writer, schema_name=schema, table_names=table_names)
+    stage.deferred_indexes.update(table_names)
     return stage
 
 
@@ -265,7 +309,7 @@ async def capture_typed_source_graph(
         content_by_kind = await _content_summary(writer, stage, graph=graph, catalog_descriptor=catalog_descriptor)
         capture_by_field = {
             "component": COMPONENT,
-            "descriptor_version": 5,
+            "descriptor_version": 6,
             "capture_id": anchor.capture_id,
             "observed_at": anchor.observed_at,
             "schema_name": schema,
@@ -297,8 +341,9 @@ async def require_typed_graph_capture(connection, document, *, expected_anchor):
         == (expected_anchor.capture_id, expected_anchor.observed_at),
         "anchor",
     )
+    table_names = _tables_for_version(document["descriptor_version"])
     return await bind_typed_graph_stage(
-        connection, schema_name=document["schema_name"], table_names=TABLES, document=document["graph"]
+        connection, schema_name=document["schema_name"], table_names=table_names, document=document["graph"]
     )
 
 
@@ -317,7 +362,8 @@ async def verify_typed_graph_capture(
         membership_as_of=document["graph"]["membership_as_of"],
         replay_stage=replay_stage,
     )
-    expected_rows_by_kind = {kind: document["content"][kind]["rows"] for kind in TABLES}
+    table_names = _tables_for_version(document["descriptor_version"])
+    expected_rows_by_kind = {kind: document["content"][kind]["rows"] for kind in table_names}
     require(await _content_rows(connection, stage) == expected_rows_by_kind, "content_changed")
     stage.require_ready()
     return stage
@@ -341,8 +387,8 @@ async def resolve_typed_graph_capture_reference(connection, *, expected_anchor, 
         "THEN obj_description(n.oid,'pg_namespace') END FROM pg_namespace n WHERE n.nspname=$1",
         schema,
     )
-    require(type(metadata) is str and metadata.startswith((COMMENT, LEGACY_COMMENT)), "reference_metadata")
-    prefix = COMMENT if metadata.startswith(COMMENT) else LEGACY_COMMENT
+    require(type(metadata) is str and metadata.startswith(COMMENT_PREFIXES), "reference_metadata")
+    prefix = next(candidate for candidate in COMMENT_PREFIXES if metadata.startswith(candidate))
     try:
         document = validate_typed_capture(json.loads(metadata[len(prefix) :]))
     except (TypeError, ValueError, KeyError) as error:
@@ -381,6 +427,7 @@ async def load_typed_graph_capture(connection, document, *, expected_anchor):
     """Check table counts on an edition frozen against application writes."""
     document = validate_typed_capture(document)
     stage = await require_typed_graph_capture(connection, document, expected_anchor=expected_anchor)
-    expected_rows_by_kind = {kind: document["content"][kind]["rows"] for kind in TABLES}
+    table_names = _tables_for_version(document["descriptor_version"])
+    expected_rows_by_kind = {kind: document["content"][kind]["rows"] for kind in table_names}
     require(await _content_rows(connection, stage) == expected_rows_by_kind, "content_changed")
     return TypedGraphRead(stage, document, expected_anchor)

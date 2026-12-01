@@ -13,7 +13,7 @@ import asyncpg
 import pytest
 
 from process.network_fhir_plan_tier_graph import PLAN_EVIDENCE_DDL
-from process.network_fhir_typed_capture import TABLES, _content_summary, _create_typed_capture_stage
+from process.network_fhir_typed_capture import LEGACY_TABLES, _content_summary, _create_typed_capture_stage
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, CELL_COLUMNS, PAIR_COLUMNS
 from process.network_fhir_typed_source import (
     _canonicalize,
@@ -139,7 +139,7 @@ async def _index_count(connection, schema_name):
 
 
 async def _assert_matches_raw_replay(connection, stage, origin, wire_rows, *, plan_tiers):
-    async with _workspace(connection, plan_tiers=plan_tiers) as replay:
+    async with _workspace(connection, plan_tiers=plan_tiers, factored=False) as replay:
         replay_rows = [{**entry, "plan_network_refs": []} for entry in wire_rows] if plan_tiers else wire_rows
         await _check_page(connection, replay, replay_rows, _BASE_URI, _AS_OF, plan_tiers=plan_tiers)
         await _canonicalize(connection, replay, checker=True)
@@ -198,8 +198,8 @@ async def test_deferred_capture_indexes_and_lookup_pairs_match_raw_replay(monkey
     connection = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
     try:
         async with connection.transaction():
-            stage = await _create_typed_capture_stage(connection, schema_name)
-            assert stage.deferred_indexes == set(TABLES)
+            stage = await _create_typed_capture_stage(connection, schema_name, table_names=LEGACY_TABLES)
+            assert stage.deferred_indexes == set(LEGACY_TABLES)
             assert await _index_count(connection, schema_name) == 0
             plan_table = "plan_evidence_" + uuid4().hex if plan_tiers else None
             if plan_table:
@@ -375,8 +375,8 @@ async def test_native_pair_producer_matches_sql(monkeypatch, plan_tiers):
     connection = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
     try:
         async with connection.transaction():
-            native_stage = await _create_typed_capture_stage(connection, native_schema)
-            sql_stage = await _create_typed_capture_stage(connection, sql_schema)
+            native_stage = await _create_typed_capture_stage(connection, native_schema, table_names=LEGACY_TABLES)
+            sql_stage = await _create_typed_capture_stage(connection, sql_schema, table_names=LEGACY_TABLES)
             plan_table = "plan_evidence_" + uuid4().hex if plan_tiers else None
             if plan_table:
                 await connection.execute(f'CREATE TEMP TABLE "{plan_table}" ({PLAN_EVIDENCE_DDL}) ON COMMIT DROP')
@@ -432,7 +432,7 @@ async def test_plan_tier_copy_matches_replay(monkeypatch):
     connection = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
     try:
         async with connection.transaction():
-            stage = await _create_typed_capture_stage(connection, schema_name)
+            stage = await _create_typed_capture_stage(connection, schema_name, table_names=LEGACY_TABLES)
             total = await _consume(
                 export, connection, stage, "published_normalized", origin, checker=False, as_of=_AS_OF, plan_tiers=True
             )
@@ -444,7 +444,7 @@ async def test_plan_tier_copy_matches_replay(monkeypatch):
             counts = await _counts(connection, stage, total)
             stage.document = graph_document(origin, _AS_OF.isoformat(), counts, plan_tiers=True)
             assert len(fast_hit_pages) >= 4
-            async with _workspace(connection, plan_tiers=True) as replay:
+            async with _workspace(connection, plan_tiers=True, factored=False) as replay:
                 verified = await verify_typed_source_graph(
                     export,
                     connection,
@@ -469,7 +469,7 @@ async def test_capture_summary_skips_copy_hash():
         fetchrow=AsyncMock(return_value={"cells": 10, "addresses": 4, "pairs": 12}),
         copy_from_query=AsyncMock(side_effect=AssertionError("full-table COPY hash must not run")),
     )
-    stage = SimpleNamespace(relation=lambda kind: f'"synthetic".source_{kind}')
+    stage = SimpleNamespace(names=LEGACY_TABLES, relation=lambda kind: f'"synthetic".source_{kind}')
     first = await _content_summary(connection, stage, graph={"counts": {"pair_rows": 12}}, catalog_descriptor={"id": 1})
     second = await _content_summary(
         connection, stage, graph={"counts": {"pair_rows": 12}}, catalog_descriptor={"id": 1}
@@ -549,7 +549,7 @@ async def test_high_fanout_role_streams_bounded(monkeypatch):
     connection = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
     try:
         async with connection.transaction():
-            stage = await _create_typed_capture_stage(connection, schema_name)
+            stage = await _create_typed_capture_stage(connection, schema_name, table_names=LEGACY_TABLES)
             await _project_page(connection, stage, wire_rows)
             await _finalize_stage_table(connection, stage, "cells")
             await _canonicalize(connection, stage)

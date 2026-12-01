@@ -418,7 +418,7 @@ async def test_independent_network_storage_metadata_includes_composition_tables(
 
 
 def _typed_capture_doc(capture_num, catalog, graph_doc):
-    """Build one v5 typed capture document for a synthetic fixture schema."""
+    """Build one v6 typed capture document for a synthetic fixture schema."""
     from process.network_fhir_source_witness_contract import digest
     from process.network_fhir_typed_capture import PREFIX, TypedGraphAnchor
 
@@ -428,7 +428,7 @@ def _typed_capture_doc(capture_num, catalog, graph_doc):
     content_by_kind = {kind: {"rows": 1, "sha256": "b" * 64} for kind in TYPED_TABLES}
     capture_by_field = {
         "component": "registry_fhir_typed_capture",
-        "descriptor_version": 5,
+        "descriptor_version": 6,
         "capture_id": anchor.capture_id,
         "observed_at": anchor.observed_at,
         "schema_name": typed_schema,

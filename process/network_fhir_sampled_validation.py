@@ -145,6 +145,11 @@ class SampledTypedGraphRead:
     receipt_json: str
 
     @property
+    def stage(self):
+        """Expose the selected graph layout for membership mapping."""
+        return self.graph_read.stage
+
+    @property
     def document(self):
         """Return the selected logical graph description."""
         return self.graph_read.document

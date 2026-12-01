@@ -192,17 +192,11 @@ async def _require_cumulative_delta_pairs(connection, recipe, previous):
         or predecessor.catalog_descriptor["coordinates"]["dataset_id"] == descriptor["previous_dataset_id"]
     ):
         return
+    from process.network_fhir_typed_hyperedge import has_lost_cumulative_delta_positives
+
     old_stage = await require_typed_graph_capture(connection, predecessor.capture, expected_anchor=predecessor.anchor)
     new_stage = await require_typed_graph_capture(connection, successor.capture, expected_anchor=successor.anchor)
-    before, after = old_stage.relation("pairs"), new_stage.relation("pairs")
-    lost = await connection.fetchval(
-        f"""SELECT EXISTS (SELECT 1 FROM {before} AS old
-            WHERE NOT EXISTS (SELECT 1 FROM {after} AS new
-              WHERE (new.resource_type,new.resource_id,new.network_source_key,new.location_resource_id)
-                  = (old.resource_type,old.resource_id,old.network_source_key,old.location_resource_id)
-                AND (new.provider_system,new.provider_id,new.address_key,new.canonical_identity)
-                  = (old.provider_system,old.provider_id,old.address_key,old.canonical_identity)))"""
-    )
+    lost = await has_lost_cumulative_delta_positives(connection, old_stage, new_stage)
     if lost:
         raise ValueError("registry_delta_predecessor_positives_lost")
 

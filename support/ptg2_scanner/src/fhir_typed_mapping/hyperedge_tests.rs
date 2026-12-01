@@ -1,0 +1,366 @@
+// Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+
+use super::array_codec::{
+    decode_pg_i32_array, decode_pg_i64_array, require_bool_field, write_bool_field,
+    write_i32_array_field, write_i64_array_field,
+};
+use super::*;
+use crate::network_membership_codec::COPY_HEADER;
+
+fn write_opt_field(out: &mut Vec<u8>, value: Option<&[u8]>) {
+    match value {
+        Some(bytes) => write_field(out, bytes),
+        None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+    }
+}
+
+fn encode_text_array(items: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1i32.to_be_bytes());
+    out.extend_from_slice(&0i32.to_be_bytes());
+    out.extend_from_slice(&25i32.to_be_bytes());
+    out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+    out.extend_from_slice(&1i32.to_be_bytes());
+    for item in items {
+        let bytes = item.as_bytes();
+        out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+fn encode_subjects(rows: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for (rtype, rid, npi) in rows {
+        out.extend_from_slice(&3i16.to_be_bytes());
+        write_field(&mut out, rtype.as_bytes());
+        write_field(&mut out, rid.as_bytes());
+        write_field(&mut out, npi.as_bytes());
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn encode_networks(ids: &[&str]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for id in ids {
+        out.extend_from_slice(&1i16.to_be_bytes());
+        write_field(&mut out, id.as_bytes());
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn encode_locations(rows: &[(&str, [u8; 16], [u8; 16], &str)]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for (rid, site_id, addr_key, ident) in rows {
+        out.extend_from_slice(&4i16.to_be_bytes());
+        write_field(&mut out, rid.as_bytes());
+        write_field(&mut out, site_id);
+        write_field(&mut out, addr_key);
+        write_field(&mut out, ident.as_bytes());
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+type RoleFixtureRow<'a> = (
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    &'a str,
+    &'a [&'a str],
+    &'a [&'a str],
+);
+
+fn encode_roles(rows: &[RoleFixtureRow<'_>]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for (rtype, rid, npi, subject_ref, net_refs, loc_refs) in rows {
+        out.extend_from_slice(&6i16.to_be_bytes());
+        write_field(&mut out, rtype.as_bytes());
+        write_field(&mut out, rid.as_bytes());
+        write_opt_field(&mut out, npi.map(str::as_bytes));
+        write_field(&mut out, subject_ref.as_bytes());
+        let nets = encode_text_array(net_refs);
+        write_field(&mut out, &nets);
+        let locs = encode_text_array(loc_refs);
+        write_field(&mut out, &locs);
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn encode_approved(rows: &[(&str, i32)]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for (key, net_id) in rows {
+        out.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut out, key.as_bytes());
+        write_field(&mut out, &net_id.to_be_bytes());
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn encode_office_bindings(rows: &[(&str, [u8; 16])]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for (provider_id, loc_id) in rows {
+        out.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut out, provider_id.as_bytes());
+        write_field(&mut out, loc_id);
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn strip_locations_to_3cols(loc_5col_copy: &[u8]) -> Vec<u8> {
+    // Convert 5-column source_locations COPY stream into the 3-column dictionary stream expected by TypedHyperedgeMapper.
+    let mut out = Vec::from(COPY_HEADER);
+    let mut pos = COPY_HEADER.len();
+    loop {
+        let ncols = read_be_i16(loc_5col_copy, pos);
+        pos += 2;
+        if ncols == -1 {
+            break;
+        }
+        assert_eq!(ncols, 5);
+        let seq = require_non_null_field(loc_5col_copy, &mut pos)
+            .unwrap()
+            .unwrap();
+        let rid = require_non_null_field(loc_5col_copy, &mut pos)
+            .unwrap()
+            .unwrap();
+        let loc_id = require_non_null_field(loc_5col_copy, &mut pos)
+            .unwrap()
+            .unwrap();
+        let _addr = require_non_null_field(loc_5col_copy, &mut pos)
+            .unwrap()
+            .unwrap();
+        let _ident = require_non_null_field(loc_5col_copy, &mut pos)
+            .unwrap()
+            .unwrap();
+        out.extend_from_slice(&3i16.to_be_bytes());
+        write_field(&mut out, seq);
+        write_field(&mut out, rid);
+        write_field(&mut out, loc_id);
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn decode_membership_rows(copy_bytes: &[u8]) -> Vec<(i32, String, [u8; 16], String)> {
+    let mut rows = Vec::new();
+    let mut pos = COPY_HEADER.len();
+    loop {
+        let ncols = read_be_i16(copy_bytes, pos);
+        pos += 2;
+        if ncols == -1 {
+            break;
+        }
+        assert_eq!(ncols, 5);
+        let net_id = require_i32_field(copy_bytes, &mut pos).unwrap().unwrap();
+        let system = require_non_null_field(copy_bytes, &mut pos)
+            .unwrap()
+            .unwrap();
+        assert_eq!(system, b"npi");
+        let prov = std::str::from_utf8(
+            require_non_null_field(copy_bytes, &mut pos)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+        .to_owned();
+        let loc_id = require_uuid_field(copy_bytes, &mut pos).unwrap().unwrap();
+        let ev = std::str::from_utf8(
+            require_non_null_field(copy_bytes, &mut pos)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+        .to_owned();
+        rows.push((net_id, prov, loc_id, ev));
+    }
+    rows
+}
+
+#[test]
+fn array_codec_round_trips_bool_i32_and_i64_arrays_and_rejects_empty() {
+    let mut buf = Vec::new();
+    write_bool_field(&mut buf, true);
+    write_bool_field(&mut buf, false);
+    let mut pos = 0usize;
+    assert_eq!(require_bool_field(&buf, &mut pos).unwrap(), Some(true));
+    assert_eq!(require_bool_field(&buf, &mut pos).unwrap(), Some(false));
+    assert_eq!(pos, buf.len());
+
+    let mut i32_field = Vec::new();
+    write_i32_array_field(&mut i32_field, &[0, 42, 7]).unwrap();
+    let mut decoded_i32 = Vec::new();
+    decode_pg_i32_array(&i32_field[4..], &mut decoded_i32).unwrap();
+    assert_eq!(decoded_i32, vec![0, 42, 7]);
+    assert!(write_i32_array_field(&mut Vec::new(), &[]).is_err());
+
+    let mut i64_field = Vec::new();
+    write_i64_array_field(&mut i64_field, &[1, 3, 9_000_000_000]).unwrap();
+    let mut decoded_i64 = Vec::new();
+    decode_pg_i64_array(&i64_field[4..], &mut decoded_i64).unwrap();
+    assert_eq!(decoded_i64, vec![1, 3, 9_000_000_000]);
+    assert!(write_i64_array_field(&mut Vec::new(), &[]).is_err());
+}
+
+#[test]
+fn hyperedge_producer_and_mapper_preserve_counts_duplicates_and_bounded_batches() {
+    let base_uri = "https://fhir.example.test/r4";
+    let loc_a = [0x11u8; 16];
+    let loc_b = [0x22u8; 16];
+    let loc_c = [0x33u8; 16];
+    let addr_a = [0xaau8; 16];
+    let addr_b = [0xbbu8; 16];
+
+    let mut producer = TypedHyperedgeProducer::new_inner(base_uri.to_owned(), true);
+    producer
+        .feed_subjects_bytes(&encode_subjects(&[
+            ("Practitioner", "prac-1", "1234567893"),
+            ("Organization", "org-1", "1000000004"),
+        ]))
+        .unwrap();
+    assert_eq!(producer.finish_subjects_inner().unwrap(), 2);
+    producer
+        .feed_networks_bytes(&encode_networks(&["net-b", "net-a", "net-unapproved"]))
+        .unwrap();
+    assert_eq!(producer.finish_networks_inner().unwrap(), 3);
+    producer
+        .feed_locations_bytes(&encode_locations(&[
+            ("loc-b", loc_b, addr_b, "b|street"),
+            ("loc-a", loc_a, addr_a, "a|street"),
+            ("loc-c", loc_c, addr_b, "c|street"),
+        ]))
+        .unwrap();
+    assert_eq!(producer.finish_locations_inner().unwrap(), 3);
+
+    let tier_key = format!("UHCPlanTier/{}", "a".repeat(64));
+    let net_refs_role = [
+        "Organization/net-b",
+        "https://fhir.example.test/r4/Organization/net-a",
+        "Organization/net-a",
+        "Organization/net-unapproved",
+        tier_key.as_str(),
+    ];
+    let loc_refs_role = [
+        "Location/loc-b",
+        "Location/loc-a",
+        "Location/loc-a",
+        "Location/loc-c",
+    ];
+    producer.reset_chunk_inner();
+    producer
+        .feed_roles_bytes(&encode_roles(&[
+            (
+                "PractitionerRole",
+                "role-1",
+                Some("1234567893"),
+                "Practitioner/prac-1",
+                &net_refs_role,
+                &loc_refs_role,
+            ),
+            (
+                "OrganizationAffiliation",
+                "aff-1",
+                None,
+                "Organization/org-1",
+                &["Organization/net-a"],
+                &["Location/loc-a"],
+            ),
+        ]))
+        .unwrap();
+    assert_eq!(producer.finish_role_chunk_inner().unwrap(), 2);
+    // role-1: 4 distinct nets (mults 2+1+1+1=5) x 3 distinct locs (mults 2+1+1=4) => 12 pairs, 20 refs
+    // aff-1: 1 net (mult 1) x 1 loc (mult 1) => 1 pair, 1 ref
+    let (pair_rows, ref_rows) = producer.finalize_inner().unwrap();
+    assert_eq!((pair_rows, ref_rows), (13, 21));
+
+    let (nets_bytes, nets_cnt) = producer.next_table_batch_bytes("networks", 100).unwrap();
+    let (locs_bytes, locs_cnt) = producer.next_table_batch_bytes("locations", 100).unwrap();
+    let (nsets_bytes, nsets_cnt) = producer
+        .next_table_batch_bytes("network_sets", 100)
+        .unwrap();
+    let (lsets_bytes, lsets_cnt) = producer
+        .next_table_batch_bytes("location_sets", 100)
+        .unwrap();
+    let (roles_bytes, roles_cnt) = producer.next_table_batch_bytes("roles", 100).unwrap();
+    assert_eq!(
+        (nets_cnt, locs_cnt, nsets_cnt, lsets_cnt, roles_cnt),
+        (4, 3, 2, 2, 2)
+    );
+
+    // Feed produced streams directly into TypedHyperedgeMapper with duplicate approved ID for net-a and partial offices.
+    let mut mapper = TypedHyperedgeMapper::new_inner("gen-1".to_owned());
+    mapper
+        .feed_approved_inner(&encode_approved(&[
+            ("net-a", 10),
+            ("net-a", 11),
+            ("net-b", 20),
+            (tier_key.as_str(), 30),
+        ]))
+        .unwrap();
+    mapper.finish_approved_inner().unwrap();
+    mapper
+        .feed_offices_inner(&encode_office_bindings(&[
+            ("1234567893", loc_a),
+            ("1234567893", loc_b),
+            ("1000000004", loc_a),
+        ]))
+        .unwrap();
+    mapper.finish_offices_inner().unwrap();
+
+    mapper
+        .feed_dictionary_inner("networks", &nets_bytes)
+        .unwrap();
+    mapper
+        .feed_dictionary_inner("locations", &strip_locations_to_3cols(&locs_bytes))
+        .unwrap();
+    mapper
+        .feed_dictionary_inner("network_sets", &nsets_bytes)
+        .unwrap();
+    mapper
+        .feed_dictionary_inner("location_sets", &lsets_bytes)
+        .unwrap();
+    mapper.finish_dictionaries_inner().unwrap();
+    // Repeated finish_dictionaries must be idempotent without clearing evaluated sets.
+    mapper.finish_dictionaries_inner().unwrap();
+    assert!(mapper
+        .feed_dictionary_inner("networks", &nets_bytes)
+        .is_err());
+
+    mapper.reset_chunk_inner();
+    mapper.feed_roles_inner(&roles_bytes).unwrap();
+    mapper.finish_roles_chunk_inner().unwrap();
+
+    // Drain in tiny batches of 3 rows to exercise the mid-role cursor across approved nets x matched locs.
+    let mut emitted_rows = Vec::new();
+    let mut batch_counts = Vec::new();
+    loop {
+        let (batch_bytes, count) = mapper.next_membership_batch_bytes(3).unwrap();
+        if count == 0 {
+            break;
+        }
+        batch_counts.push(count);
+        emitted_rows.extend(decode_membership_rows(&batch_bytes));
+    }
+    // Repeated finish_roles_chunk after draining must not rewind the cursor or double-count totals.
+    mapper.finish_roles_chunk_inner().unwrap();
+    let (_, after_repeat) = mapper.next_membership_batch_bytes(3).unwrap();
+    assert_eq!(after_repeat, 0);
+    // aff-1: net-a (2 approved IDs) x loc-a (1 matched) = 2 rows, 2 refs
+    // role-1: approved IDs = net-a(2 IDs, mult 2 => 4 refs) + net-b(1 ID, mult 1 => 1 ref) + tier(1 ID, mult 1 => 1 ref) = 4 IDs, 6 refs
+    //         matched locs = loc-a(mult 2) + loc-b(mult 1) = 2 locs, 3 refs => 8 mapped rows, 18 refs
+    //         unmatched locs = loc-c(mult 1) = 1 loc, 1 ref => 4 unmatched rows, 6 refs
+    //         unapproved nets = net-unapproved(1 net, mult 1) x 3 locs(mult 4) => 3 unapproved rows, 4 refs
+    assert_eq!(batch_counts, vec![2, 3, 3, 2]);
+    assert_eq!(emitted_rows.len(), 10);
+    assert_eq!(mapper.totals.mapped_pair_rows, 10);
+    assert_eq!(mapper.totals.mapped_reference_rows, 20);
+    assert_eq!(mapper.totals.unapproved_pair_rows, 3);
+    assert_eq!(mapper.totals.unapproved_reference_rows, 4);
+    assert_eq!(mapper.totals.unmatched_office_pair_rows, 4);
+    assert_eq!(mapper.totals.unmatched_office_reference_rows, 6);
+}

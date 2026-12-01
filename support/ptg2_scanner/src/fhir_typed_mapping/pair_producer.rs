@@ -34,10 +34,10 @@ struct ActiveRoleStream {
     loc_cursor: usize,
 }
 
-struct LocationEntry {
-    site_id: [u8; 16],
-    address_key: [u8; 16],
-    canonical_identity: Vec<u8>,
+pub(super) struct LocationEntry {
+    pub(super) site_id: [u8; 16],
+    pub(super) address_key: [u8; 16],
+    pub(super) canonical_identity: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +65,7 @@ struct RoleRecord {
 }
 
 #[inline]
-fn is_uhc_plan_tier_ref(raw: &[u8]) -> bool {
+pub(super) fn is_uhc_plan_tier_ref(raw: &[u8]) -> bool {
     raw.len() == UHC_PLAN_TIER_PREFIX.len() + 64
         && raw.starts_with(UHC_PLAN_TIER_PREFIX)
         && std::str::from_utf8(&raw[UHC_PLAN_TIER_PREFIX.len()..]).is_ok_and(is_lower_hex_64)
@@ -81,7 +81,7 @@ fn strip_source_prefix<'a>(raw: &'a [u8], prefix: &[u8]) -> &'a [u8] {
 }
 
 #[inline]
-fn strip_typed_ref<'a>(
+pub(super) fn strip_typed_ref<'a>(
     raw: &'a [u8],
     source_prefix: &[u8],
     kind_prefix: &[u8],
@@ -94,7 +94,7 @@ fn strip_typed_ref<'a>(
     Some(target)
 }
 
-fn feed_copy_rows<F>(
+pub(super) fn feed_copy_rows<F>(
     state: &mut CopyStreamState,
     chunk: &[u8],
     expected_cols: i16,
@@ -133,7 +133,7 @@ fn push_arena(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<Span, &'static str> {
     Ok(Span { off, len })
 }
 
-fn run_length_encode<'a>(sorted: &[&'a [u8]], out: &mut Vec<(&'a [u8], i64)>) {
+pub(super) fn run_length_encode<'a>(sorted: &[&'a [u8]], out: &mut Vec<(&'a [u8], i64)>) {
     out.clear();
     let mut iter = sorted.iter().copied();
     let Some(mut current) = iter.next() else {

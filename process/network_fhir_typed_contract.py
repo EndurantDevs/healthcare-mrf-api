@@ -60,6 +60,12 @@ PAIR_COLUMNS = (
     "evidence_basis",
     "reference_rows",
 )
+NETWORK_COLUMNS = ("network_seq", "network_source_key")
+LOCATION_COLUMNS = ("location_seq", "location_resource_id", "location_id", "address_key", "canonical_identity")
+NETWORK_SET_COLUMNS = ("network_set_id", "network_seqs", "network_multiplicities")
+LOCATION_SET_COLUMNS = ("location_set_id", "location_seqs", "location_multiplicities")
+ROLE_COLUMNS = ("provider_id", "is_affiliation", "resource_id", "network_set_id", "location_set_id")
+HYPEREDGE_KINDS = ("networks", "locations", "network_sets", "location_sets", "roles")
 
 
 class TypedFHIRGraphError(ValueError):

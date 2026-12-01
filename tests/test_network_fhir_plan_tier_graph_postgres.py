@@ -108,32 +108,42 @@ async def test_canonical_plan_tier_maps_exact_provider_office_and_independent_ch
             CELL_COLUMNS,
             ("resource_type", "resource_id"),
         )
-        await typed._same_rows(
-            connection,
-            producer.relation("pairs"),
-            checker.relation("pairs"),
-            PAIR_COLUMNS,
-            ("resource_type", "resource_id", "network_source_key", "location_resource_id"),
+        from process.network_fhir_typed_contract import HYPEREDGE_KINDS
+        from process.network_fhir_typed_hyperedge import HYPEREDGE_COLUMNS, HYPEREDGE_KEYS, hyperedge_pair_counts
+
+        for kind in HYPEREDGE_KINDS:
+            await typed._same_rows(
+                connection,
+                producer.relation(kind),
+                checker.relation(kind),
+                HYPEREDGE_COLUMNS[kind],
+                HYPEREDGE_KEYS[kind],
+            )
+        pair = await connection.fetchrow(
+            f"SELECT n.network_source_key,r.provider_id,l.location_id FROM {producer.relation('roles')} r "
+            f"JOIN {producer.relation('network_sets')} ns USING(network_set_id) "
+            f"JOIN {producer.relation('networks')} n ON n.network_seq=ns.network_seqs[1] "
+            f"JOIN {producer.relation('location_sets')} ls USING(location_set_id) "
+            f"JOIN {producer.relation('locations')} l ON l.location_seq=ls.location_seqs[1]"
         )
-        pair = await connection.fetchrow("SELECT * FROM " + producer.relation("pairs"))
         assert (pair["network_source_key"], pair["provider_id"], pair["location_id"]) == (
             source_key(tier_document()),
             "1234567893",
             registry_location_id(UHC_PROVIDER_FILE_SOURCE_ID, "office-one"),
         )
-        assert await connection.fetchval("SELECT count(*) FROM " + producer.relation("pairs")) == 1
+        assert (await hyperedge_pair_counts(connection, producer))["rows"] == 1
         assert not await connection.fetchval(
             "SELECT EXISTS(SELECT FROM " + producer.relation("cells") + " WHERE resource_type='Organization')"
         )
         assert source_rows == before
-        await connection.execute("UPDATE " + producer.relation("pairs") + " SET provider_id='1999999999'")
+        await connection.execute("UPDATE " + producer.relation("roles") + " SET provider_id='1999999999'")
         with pytest.raises(ValueError, match="raw_graph_differs"):
             await typed._same_rows(
                 connection,
-                producer.relation("pairs"),
-                checker.relation("pairs"),
-                PAIR_COLUMNS,
-                ("resource_type", "resource_id", "network_source_key", "location_resource_id"),
+                producer.relation("roles"),
+                checker.relation("roles"),
+                HYPEREDGE_COLUMNS["roles"],
+                HYPEREDGE_KEYS["roles"],
             )
 
 
@@ -191,7 +201,7 @@ async def test_plan_tier_checker_rejects_inactive_organization_network(native_co
     for checker in (False, True):
         async with typed._workspace(native_connection) as stage:
             await _project(native_connection, stage, source_rows, checker=checker)
-            keys = await native_connection.fetch("SELECT network_source_key FROM " + stage.relation("pairs"))
+            keys = await native_connection.fetch("SELECT network_source_key FROM " + stage.relation("networks"))
             assert sorted(row["network_source_key"] for row in keys) == [
                 source_key(tier_document()),
                 "current",
@@ -223,7 +233,7 @@ async def test_provider_only_tier_is_retained_and_legacy_v3_stays_unchanged(nati
         assert [(source_row["network_source_key"], source_row["provider_id"]) for source_row in providers] == [
             (source_key(tier_document()), "1234567893")
         ]
-        assert await connection.fetchval("SELECT count(*) FROM " + legacy.relation("pairs")) == 0
+        assert await connection.fetchval("SELECT count(*) FROM " + legacy.relation("roles")) == 0
         assert (
             await connection.fetchval(
                 "SELECT network_refs FROM " + legacy.relation("cells") + " WHERE resource_type='PractitionerRole'"
@@ -242,7 +252,7 @@ async def test_precreated_plan_scratch_keeps_raw_checker_read_only(native_connec
             await connection.execute("SET LOCAL transaction_read_only=on")
             await _project(connection, checker, plan_tier_rows(1, "dataset-one"), checker=True)
             assert await connection.fetchval("SHOW transaction_read_only") == "on"
-            assert await connection.fetchval("SELECT count(*) FROM " + checker.relation("pairs")) == 1
+            assert await connection.fetchval("SELECT count(*) FROM " + checker.relation("roles")) == 1
             assert await connection.fetchval("SELECT count(*) FROM " + checker.relation("plans")) == 0
         finally:
             await snapshot.rollback()
@@ -269,7 +279,7 @@ async def test_changed_plan_or_tier_cannot_produce_graph(native_connection, dama
     async with typed._workspace(native_connection) as stage:
         with pytest.raises(ValueError):
             await _project(native_connection, stage, source_rows)
-        assert await native_connection.fetchval("SELECT count(*) FROM " + stage.relation("pairs")) == 0
+        assert await native_connection.fetchval("SELECT count(*) FROM " + stage.relation("roles")) == 0
 
 
 async def _assert_prepared_tier(connection, bindings, arguments, expected_key):

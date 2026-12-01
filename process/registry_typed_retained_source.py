@@ -40,6 +40,11 @@ class RetainedTypedGraphRead:
     proof: RetainedTypedSourceProof
 
     @property
+    def stage(self):
+        """Expose the selected graph layout for membership mapping."""
+        return self.loaded.stage
+
+    @property
     def document(self):
         """Expose the selected retained graph descriptor."""
         return self.loaded.document

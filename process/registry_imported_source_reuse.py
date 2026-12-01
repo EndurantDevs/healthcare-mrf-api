@@ -164,7 +164,7 @@ async def completed_capture(connection, descriptor, membership_as_of):
     if metadata_record is None:
         return None
     metadata = metadata_record["metadata"]
-    prefixes = (COMPONENT + ":4:", COMPONENT + ":5:")
+    prefixes = (COMPONENT + ":4:", COMPONENT + ":5:", COMPONENT + ":6:")
     if type(metadata) is not str or not metadata.startswith(prefixes):
         raise ValueError("registry_imported_preparation_existing_artifact_invalid")
     try:

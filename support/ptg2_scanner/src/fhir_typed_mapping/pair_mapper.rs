@@ -27,7 +27,7 @@ pub(super) struct OfficeKeySet {
 }
 
 impl OfficeKeySet {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             arena: Vec::new(),
             entries: Vec::new(),
@@ -60,7 +60,7 @@ impl OfficeKeySet {
     }
 
     #[inline]
-    fn contains(&self, provider_id: &[u8], location_id: &[u8; 16]) -> bool {
+    pub(super) fn contains(&self, provider_id: &[u8], location_id: &[u8; 16]) -> bool {
         if self.entries.is_empty() {
             return false;
         }
@@ -82,7 +82,11 @@ impl OfficeKeySet {
         false
     }
 
-    fn insert(&mut self, provider_id: &[u8], location_id: [u8; 16]) -> Result<(), &'static str> {
+    pub(super) fn insert(
+        &mut self,
+        provider_id: &[u8],
+        location_id: [u8; 16],
+    ) -> Result<(), &'static str> {
         if self.contains(provider_id, &location_id) {
             return Ok(());
         }
@@ -145,7 +149,7 @@ pub struct PairMappingTotals {
 }
 
 impl PairMappingTotals {
-    fn add_assign(&mut self, other: &Self) {
+    pub(super) fn add_assign(&mut self, other: &Self) {
         self.mapped_pair_rows += other.mapped_pair_rows;
         self.mapped_reference_rows += other.mapped_reference_rows;
         self.unapproved_pair_rows += other.unapproved_pair_rows;
