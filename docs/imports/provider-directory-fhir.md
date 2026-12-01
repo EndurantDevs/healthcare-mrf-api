@@ -1954,8 +1954,10 @@ renewing an expired selection releases capacity and preserves the one 401 retry.
 The source follows server-issued REST next links using the shared durable
 checkpoints. Full refreshes prefer 1,000 rows per page for all seven collections;
 bounded probes preserve their requested page size. These exact-source caps
-remain subject to the shared page and response-body limits. Requests negotiate
-gzip for this source while decoded responses retain the same body limit.
+remain subject to the shared page and wire response-body limits. Requests
+negotiate gzip for this source; `PractitionerRole` allows larger decoded gzip
+bundles up to 64 MiB while preserving the 20 MiB wire bound, and all other
+collections retain the 20 MiB wire and decoded bounds.
 Unsorted production pages were
 observed to overlap. Starts therefore require `_sort=_id`; continuations must
 retain the sort and page count and advance a server-issued `_offset` on the
@@ -1963,7 +1965,7 @@ exact collection by the returned entry count. Saved cursors undergo separate
 scope validation on resume. The importer preserves the issued URL unchanged and refuses
 malformed, unsorted or overlapping resource IDs before staging the page. The
 last sorted ID is committed with each page's existing checkpoint and checked
-again on resume. Retained PractitionerRole checkpoints keep their issued
+again on resume. Retained legacy PractitionerRole checkpoints keep their issued
 500-entry URL, original start hash and sorted boundary; the current full-refresh
 preference does not resize a saved continuation. Earlier committed transitions
 to 1,000 entries retain their validated transition proof, and native 1,000-entry
@@ -1971,10 +1973,24 @@ checkpoints resume without creating one. Each accepted page commits its sorted
 boundary, rows and new issued continuation together. Failures retain the previous
 checkpoint. Fresh-start preferences, lower request counts and other metadata
 caps remain unchanged. A worker with the older 500-entry cap refuses a saved
-1,000-entry cursor. Network-filtered parallel partitions remain unqualified.
+1,000-entry cursor.
+
+For fresh full checkpointed refreshes of this source:
+- `PractitionerRole` enumerates network `Organization` resources (`type=ntwk`),
+  verifies `network:missing=true` is zero and reconciles the sum of per-network
+  `_summary=count` totals against the unfiltered `_summary=count` total before
+  scanning nonzero network partitions in parallel (largest first, configurable
+  via `HLTHPRT_ANTHEM_NETWORK_PARTITION_CONCURRENCY`, default 10, max 16) with
+  strict per-network sorted-ID and network-reference validation, durable
+  per-partition checkpoints, AIMD concurrency recovery after transient throttling,
+  and isolated single-network reset on live mid-scan drift.
+- `Location` scans concurrently from both ends (`_sort=_id` ascending and
+  `_sort=-_id` descending) with an atomic meeting-point cutoff so both arms
+  stop without gaps or duplicate rows while halving maximum `_offset` depth.
+
 Sorted page pairs for all seven collections had strictly
-increasing IDs and retained the issued sort. No reliable collection totals were
-observed. The sampled plans included
+increasing IDs and retained the issued sort. Exact collection counts are
+queried via `_summary=count` during partitioned pre-census and post-checks. The sampled plans included
 Medicare, Medicaid and other product codes and multiple insurer brands; those
 samples do not establish complete product or geographic coverage.
 Bulk Data export and Endpoint are not advertised. Metadata also advertises

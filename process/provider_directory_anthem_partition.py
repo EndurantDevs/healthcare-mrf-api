@@ -1,0 +1,1101 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Network-partitioned PractitionerRole and bidirectional Location scanners for Anthem."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import datetime
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from process import provider_directory_anthem as anthem
+from process.provider_directory_fetch_types import ResourceFetchResult
+
+_LOGGER = logging.getLogger(__name__)
+_TRANSIENT_COOLDOWN_DELAYS = (2.0, 5.0, 15.0, 30.0, 60.0)
+_MAX_NETWORK_DRIFT_RESETS = 2
+_MAX_COMMIT_BATCH_ROWS = 5000
+_CENSUS_COUNT_CONCURRENCY = 6
+_PROGRESS_LOG_NETWORK_INTERVAL = 25
+_PROGRESS_LOG_ROW_INTERVAL = 500_000
+
+
+@dataclass(frozen=True)
+class AnthemPartitionRequest:
+    """Immutable call parameters for partitioned Anthem acquisition."""
+
+    source_record: dict[str, Any]
+    resource_type: str
+    model: Any
+    checkpoint_context: Any
+    checkpoint_start_url: str
+    resume_state: Any
+    page_count: int
+    timeout: int
+    deadline_at: float | None
+    run_id: str | None
+    row_batch_handler: Any
+    row_batch_size: int = _MAX_COMMIT_BATCH_ROWS
+    retain_rows: bool = False
+    cancel_ctx: Any = None
+    cancel_task: Any = None
+    timing_progress_callback: Any = None
+
+
+@dataclass(frozen=True)
+class PageFetchOutcome:
+    """Result of fetching a single Anthem FHIR URL with bounded backoff."""
+
+    status_code: int | None
+    bundle: dict[str, Any] | None
+    error: str | None
+    elapsed_ms: int
+    is_deadline: bool = False
+    retry_not_before: str | None = None
+    diagnostic_by_field: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class CountFetchOutcome:
+    """Result of one Anthem `_summary=count` query."""
+
+    total: int | None
+    elapsed_ms: int
+    error: str | None = None
+    is_deadline: bool = False
+    retry_not_before: str | None = None
+    diagnostic_by_field: dict[str, Any] | None = None
+
+
+@dataclass
+class PartitionCursorBuffer:
+    """In-flight uncommitted progress for one network partition."""
+
+    partition_by_field: dict[str, Any]
+    next_url: str | None
+    buffered_rows: list[dict[str, Any]] = field(default_factory=list)
+    offset: int = 0
+    pages: int = 0
+    row_count: int = 0
+    last_id: str | None = None
+    added_pages: int = 0
+    added_rows: int = 0
+    seen_urls: set[str] = field(default_factory=set)
+
+    @classmethod
+    def from_partition(cls, partition_by_field: dict[str, Any], plan_page_count: int) -> PartitionCursorBuffer:
+        """Create an active cursor from a persisted partition entry."""
+        network_id = partition_by_field["n"]
+        start_cursor = partition_by_field["u"] or anthem.network_start_url(network_id, plan_page_count)
+        return cls(
+            partition_by_field=partition_by_field,
+            next_url=start_cursor,
+            offset=int(partition_by_field["o"]),
+            pages=int(partition_by_field["p"]),
+            row_count=int(partition_by_field["r"]),
+            last_id=partition_by_field["l"],
+        )
+
+    def record_page(
+        self,
+        entries: list[dict[str, Any]],
+        parsed_rows: list[dict[str, Any]],
+        new_last_id: str | None,
+    ) -> None:
+        """Append validated page rows and advance in-memory cursor counters."""
+        self.buffered_rows.extend(parsed_rows)
+        self.offset += len(entries)
+        self.pages += 1
+        self.row_count += len(parsed_rows)
+        self.last_id = new_last_id
+        self.added_pages += 1
+        self.added_rows += len(parsed_rows)
+
+    def reset_for_retry(self, plan_page_count: int) -> None:
+        """Clear uncommitted state when restarting a drifted network partition."""
+        self.buffered_rows.clear()
+        self.next_url = anthem.network_start_url(self.partition_by_field["n"], plan_page_count)
+        self.offset = 0
+        self.pages = 0
+        self.row_count = 0
+        self.last_id = None
+        self.added_pages = 0
+        self.added_rows = 0
+        self.seen_urls.clear()
+
+
+def _parse_bundle_rows(
+    directory,
+    request: AnthemPartitionRequest,
+    entries: list[dict[str, Any]],
+    page_url: str,
+    *,
+    should_normalize_contacts: bool,
+) -> list[dict[str, Any]]:
+    parsed_rows: list[dict[str, Any]] = []
+    source_id = request.source_record["source_id"]
+    for entry in entries:
+        parsed_tuple = directory.parse_fhir_resource(
+            source_id,
+            entry["resource"],
+            resource_url=directory._clean_text(entry.get("fullUrl")),
+            acquisition=directory._rest_bundle_acquisition(entry, page_url, request.source_record),
+            run_id=request.run_id,
+            normalize_location_contacts=should_normalize_contacts,
+        )
+        if not parsed_tuple:
+            continue
+        parsed_model, parsed_entity = parsed_tuple
+        if parsed_model is request.model:
+            parsed_rows.append(parsed_entity)
+    return parsed_rows
+
+
+def _build_fetch_failure_diagnostic(directory, source_record: dict[str, Any], url: str, status_code, error):
+    return directory._terminal_source_fetch_diagnostic(source_record, url) or {
+        "status": status_code,
+        "response_class": directory._source_fetch_response_class(status_code, error),
+    }
+
+
+async def _fetch_single_attempt(directory, request: AnthemPartitionRequest, url: str, request_timeout: int):
+    remaining = request.deadline_at - time.monotonic() if request.deadline_at is not None else None
+    try:
+        async with asyncio.timeout(remaining) as page_deadline:
+            status_code, bundle, error, elapsed_ms = await directory._fetch_source_json(
+                request.source_record,
+                url,
+                timeout=request_timeout,
+            )
+            return status_code, bundle, error, max(0, int(elapsed_ms or 0)), False
+    except TimeoutError:
+        if request.deadline_at is not None and page_deadline.expired():
+            return None, None, None, 0, True
+        raise
+
+
+async def _fetch_anthem_page(directory, request: AnthemPartitionRequest, url: str) -> PageFetchOutcome:
+    """Fetch one Anthem URL with bounded transient backoff and cancellation checks."""
+    total_elapsed_ms = 0
+    retry_not_before: str | None = None
+    request_timeout = max(request.timeout, 90)
+    for attempt in range(len(_TRANSIENT_COOLDOWN_DELAYS) + 1):
+        if request.cancel_ctx is not None:
+            await directory._raise_if_resource_import_cancelled(request.cancel_ctx, request.cancel_task)
+        if request.deadline_at is not None and time.monotonic() >= request.deadline_at:
+            return PageFetchOutcome(None, None, None, total_elapsed_ms, is_deadline=True)
+        status_code, bundle, error, elapsed_ms, is_deadline = await _fetch_single_attempt(
+            directory, request, url, request_timeout
+        )
+        total_elapsed_ms += elapsed_ms
+        if is_deadline:
+            return PageFetchOutcome(None, None, None, total_elapsed_ms, is_deadline=True)
+        if status_code == 200 and not error and isinstance(bundle, dict):
+            return PageFetchOutcome(status_code, bundle, None, total_elapsed_ms)
+        is_transient = status_code in {429, 500, 502, 503, 504} or directory._is_transient_source_fetch_failure(
+            status_code, error
+        )
+        if not is_transient or attempt >= len(_TRANSIENT_COOLDOWN_DELAYS):
+            diagnostic_by_field = _build_fetch_failure_diagnostic(
+                directory, request.source_record, url, status_code, error
+            )
+            retry_not_before = directory._transient_source_retry_not_before(
+                status_code,
+                bundle,
+                error,
+                retry_count=attempt,
+                max_delay_seconds=None,
+                fallback_seconds=directory.SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS,
+            )
+            return PageFetchOutcome(
+                status_code, bundle, error, total_elapsed_ms, False, retry_not_before, diagnostic_by_field
+            )
+        retry_after = directory._source_retry_after_seconds(bundle, max_delay_seconds=None)
+        delay = retry_after if retry_after is not None and retry_after > 0 else _TRANSIENT_COOLDOWN_DELAYS[attempt]
+        if request.deadline_at is not None and time.monotonic() + delay >= request.deadline_at:
+            retry_not_before = directory._retry_not_before_timestamp(datetime.datetime.now(datetime.UTC), delay)
+            return PageFetchOutcome(None, None, None, total_elapsed_ms, True, retry_not_before)
+        await asyncio.sleep(delay)
+    return PageFetchOutcome(None, None, "anthem_transient_exhausted", total_elapsed_ms, False, retry_not_before)
+
+
+async def _fetch_summary_count(
+    directory,
+    request: AnthemPartitionRequest,
+    resource_type: str,
+    *,
+    network_id: str | None = None,
+    is_network_missing: bool = False,
+) -> CountFetchOutcome:
+    url = anthem.summary_count_url(resource_type, network_id=network_id, network_missing=is_network_missing)
+    page_outcome = await _fetch_anthem_page(directory, request, url)
+    if page_outcome.is_deadline:
+        return CountFetchOutcome(
+            None, page_outcome.elapsed_ms, is_deadline=True, retry_not_before=page_outcome.retry_not_before
+        )
+    if page_outcome.status_code != 200 or page_outcome.error or page_outcome.bundle is None:
+        return CountFetchOutcome(
+            None,
+            page_outcome.elapsed_ms,
+            error=page_outcome.error or f"http_{page_outcome.status_code}",
+            retry_not_before=page_outcome.retry_not_before,
+            diagnostic_by_field=page_outcome.diagnostic_by_field,
+        )
+    try:
+        return CountFetchOutcome(anthem.parse_summary_count(page_outcome.bundle), page_outcome.elapsed_ms)
+    except ValueError as exc:
+        return CountFetchOutcome(None, page_outcome.elapsed_ms, error=str(exc))
+
+
+async def _discover_network_ids(
+    directory,
+    request: AnthemPartitionRequest,
+    page_count: int,
+) -> tuple[list[str] | None, int, str | None, bool, str | None, dict[str, Any] | None]:
+    url: str | None = anthem.organization_networks_start_url(page_count)
+    prev_id: str | None = None
+    network_ids: list[str] = []
+    elapsed_ms = 0
+    seen_urls: set[str] = set()
+    while url:
+        if url in seen_urls:
+            return None, elapsed_ms, "anthem_network_discovery_loop", False, None, None
+        seen_urls.add(url)
+        page_outcome = await _fetch_anthem_page(directory, request, url)
+        elapsed_ms += page_outcome.elapsed_ms
+        if page_outcome.is_deadline:
+            return None, elapsed_ms, None, True, page_outcome.retry_not_before, None
+        if page_outcome.status_code != 200 or page_outcome.error or page_outcome.bundle is None:
+            return (
+                None,
+                elapsed_ms,
+                page_outcome.error or f"http_{page_outcome.status_code}",
+                False,
+                page_outcome.retry_not_before,
+                page_outcome.diagnostic_by_field,
+            )
+        try:
+            prev_id = anthem.page_boundary(page_outcome.bundle, "Organization", prev_id, page_count)
+            entries = directory._bundle_entries(page_outcome.bundle)
+            next_cursor = anthem.organization_networks_next_url(
+                url, anthem.next_link(page_outcome.bundle), page_count, len(entries)
+            )
+        except ValueError as exc:
+            return None, elapsed_ms, str(exc), False, None, None
+        network_ids.extend(entry["resource"]["id"] for entry in entries)
+        url = next_cursor
+    if not network_ids:
+        return None, elapsed_ms, "anthem_network_discovery_empty", False, None, None
+    return network_ids, elapsed_ms, None, False, None, None
+
+
+async def _count_networks_in_parallel(
+    directory,
+    request: AnthemPartitionRequest,
+    network_ids: list[str],
+) -> tuple[dict[str, int] | None, int, CountFetchOutcome | None]:
+    semaphore = asyncio.Semaphore(min(_CENSUS_COUNT_CONCURRENCY, anthem.network_partition_concurrency()))
+    counts_by_network: dict[str, int] = {}
+    failed_outcomes: list[CountFetchOutcome] = []
+    elapsed_ms_list: list[int] = []
+
+    async def _fetch_network_count(network_id: str) -> None:
+        if failed_outcomes:
+            return
+        async with semaphore:
+            if failed_outcomes:
+                return
+            count_outcome = await _fetch_summary_count(directory, request, "PractitionerRole", network_id=network_id)
+            elapsed_ms_list.append(count_outcome.elapsed_ms)
+            if count_outcome.error or count_outcome.is_deadline or count_outcome.total is None:
+                failed_outcomes.append(count_outcome)
+                return
+            counts_by_network[network_id] = count_outcome.total
+
+    await asyncio.gather(*(_fetch_network_count(network_id) for network_id in network_ids))
+    total_elapsed = sum(elapsed_ms_list)
+    if failed_outcomes:
+        return None, total_elapsed, failed_outcomes[0]
+    return counts_by_network, total_elapsed, None
+
+
+def _build_network_plan(
+    page_count: int,
+    global_pre: int,
+    global_post: int,
+    counts_by_network: dict[str, int],
+) -> dict[str, Any]:
+    ordered_pairs = sorted(counts_by_network.items(), key=lambda pair: (-pair[1], pair[0]))
+    partitions = [
+        {
+            "n": network_id,
+            "e": expected_total,
+            "s": "c" if expected_total == 0 else "a",
+            "o": 0,
+            "p": 0,
+            "r": 0,
+            "l": None,
+            "u": None,
+            "x": 0,
+        }
+        for network_id, expected_total in ordered_pairs
+    ]
+    plan_by_field = {
+        "version": 1,
+        "page_count": page_count,
+        "global_pre": global_pre,
+        "global_post": global_post,
+        "network_count": len(ordered_pairs),
+        "partitions": partitions,
+    }
+    _LOGGER.info(
+        "Anthem PractitionerRole network census complete: networks=%s nonzero=%s total_rows=%s",
+        len(ordered_pairs),
+        sum(1 for _, expected_total in ordered_pairs if expected_total > 0),
+        sum(counts_by_network.values()),
+    )
+    return plan_by_field
+
+
+def _count_failure_tuple(
+    elapsed_ms: int,
+    count_outcome: CountFetchOutcome,
+) -> tuple[dict[str, Any] | None, int, str | None, bool, str | None, dict[str, Any] | None]:
+    return (
+        None,
+        elapsed_ms,
+        count_outcome.error,
+        count_outcome.is_deadline,
+        count_outcome.retry_not_before,
+        count_outcome.diagnostic_by_field,
+    )
+
+
+async def _initialize_network_partition_plan(
+    directory,
+    request: AnthemPartitionRequest,
+    page_count: int,
+) -> tuple[dict[str, Any] | None, int, str | None, bool, str | None, dict[str, Any] | None]:
+    """Discover Anthem network IDs and validate exact PractitionerRole census totals."""
+    network_ids, elapsed_ms, error, is_deadline, retry_not_before, diagnostic_by_field = await _discover_network_ids(
+        directory, request, page_count
+    )
+    if error or is_deadline or network_ids is None:
+        return None, elapsed_ms, error, is_deadline, retry_not_before, diagnostic_by_field
+    pre_outcome = await _fetch_summary_count(directory, request, "PractitionerRole")
+    elapsed_ms += pre_outcome.elapsed_ms
+    if pre_outcome.error or pre_outcome.is_deadline or pre_outcome.total is None:
+        return _count_failure_tuple(elapsed_ms, pre_outcome)
+    missing_outcome = await _fetch_summary_count(directory, request, "PractitionerRole", is_network_missing=True)
+    elapsed_ms += missing_outcome.elapsed_ms
+    if missing_outcome.error or missing_outcome.is_deadline or missing_outcome.total is None:
+        return _count_failure_tuple(elapsed_ms, missing_outcome)
+    if missing_outcome.total != 0:
+        return None, elapsed_ms, "anthem_network_partition_unnetworked_roles", False, None, None
+    counts_by_network, count_ms, failed_count = await _count_networks_in_parallel(directory, request, network_ids)
+    elapsed_ms += count_ms
+    if failed_count is not None or counts_by_network is None:
+        assert failed_count is not None
+        return _count_failure_tuple(elapsed_ms, failed_count)
+    post_outcome = await _fetch_summary_count(directory, request, "PractitionerRole")
+    elapsed_ms += post_outcome.elapsed_ms
+    if post_outcome.error or post_outcome.is_deadline or post_outcome.total is None:
+        return _count_failure_tuple(elapsed_ms, post_outcome)
+    network_sum = sum(counts_by_network.values())
+    if not (min(pre_outcome.total, post_outcome.total) <= network_sum <= max(pre_outcome.total, post_outcome.total)):
+        return None, elapsed_ms, "anthem_network_partition_census_mismatch", False, None, None
+    plan_by_field = _build_network_plan(page_count, pre_outcome.total, post_outcome.total, counts_by_network)
+    return plan_by_field, elapsed_ms, None, False, None, None
+
+
+class NetworkPartitionRunner:
+    """Coordinate parallel Anthem PractitionerRole network workers and atomic checkpoints."""
+
+    def __init__(self, directory, request: AnthemPartitionRequest) -> None:
+        self.directory = directory
+        self.request = request
+        self.started_at = time.monotonic()
+        self.page_count_cap = directory._source_resource_page_count(
+            request.source_record, "PractitionerRole", directory._max_page_count()
+        )
+        self.effective_page_count = min(request.page_count, self.page_count_cap)
+        self.commit_batch_rows = max(1, min(request.row_batch_size or _MAX_COMMIT_BATCH_ROWS, _MAX_COMMIT_BATCH_ROWS))
+        self.plan_by_field: dict[str, Any] = {}
+        self.active_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.checkpoint_lock = asyncio.Lock()
+        self.stop_event = asyncio.Event()
+        self.retained_rows: list[dict[str, Any]] = []
+        self.source_fetch_elapsed_ms = 0
+        self.checkpoint_persist_elapsed_seconds = 0.0
+        self.stream_write_elapsed_seconds = 0.0
+        self.rows_written = 0
+        self.attempt_pages = 0
+        self.attempt_rows = 0
+        self.nonzero_total = 0
+        self.completed_nonzero = 0
+        self.next_row_log = _PROGRESS_LOG_ROW_INTERVAL
+        self.fatal_error: str | None = None
+        self.fatal_diagnostic_by_field: dict[str, Any] | None = None
+        self.is_deadline_reached = False
+        self.retry_not_before: str | None = None
+
+    def _plan_totals(self) -> tuple[int, int]:
+        partitions = self.plan_by_field["partitions"]
+        return sum(part["p"] for part in partitions), sum(part["r"] for part in partitions)
+
+    def _report_timing(self) -> None:
+        callback = self.request.timing_progress_callback
+        if callback is None:
+            return
+        total_pages, total_rows = self._plan_totals()
+        callback(
+            {
+                "fetch_mode": "checkpointed_paged",
+                "pages_fetched": total_pages,
+                "rows_fetched": total_rows,
+                "rows_written": self.rows_written,
+                "attempt_pages_fetched": self.attempt_pages,
+                "attempt_rows_fetched": self.attempt_rows,
+                "attempt_rows_written": self.rows_written,
+                "source_fetch_elapsed_ms": self.source_fetch_elapsed_ms,
+                "stream_write_elapsed_seconds": self.stream_write_elapsed_seconds,
+                "checkpoint_persist_elapsed_seconds": self.checkpoint_persist_elapsed_seconds,
+                "elapsed_seconds": max(0.0, time.monotonic() - self.started_at),
+            }
+        )
+
+    def _build_outcome(self, *, is_complete: bool) -> ResourceFetchResult:
+        total_pages, total_rows = (
+            self._plan_totals()
+            if self.plan_by_field
+            else (
+                self.request.resume_state.pages_processed if self.request.resume_state else 0,
+                self.request.resume_state.rows_processed if self.request.resume_state else 0,
+            )
+        )
+        return ResourceFetchResult(
+            model=self.request.model,
+            rows=self.retained_rows if self.request.retain_rows else [],
+            rows_fetched=total_rows,
+            rows_written=self.rows_written,
+            pages_fetched=total_pages,
+            complete=is_complete,
+            row_limit_reached=False,
+            page_limit_reached=False,
+            hard_page_limit_reached=False,
+            next_url_remaining=not is_complete,
+            error=self.fatal_error,
+            deadline_reached=self.is_deadline_reached,
+            retry_not_before=self.retry_not_before,
+            fetch_mode="checkpointed_paged",
+            fetch_diagnostic=self.fatal_diagnostic_by_field,
+            source_fetch_elapsed_ms=self.source_fetch_elapsed_ms,
+            stream_write_elapsed_seconds=self.stream_write_elapsed_seconds,
+            checkpoint_persist_elapsed_seconds=self.checkpoint_persist_elapsed_seconds,
+        )
+
+    async def _persist_checkpoint(self, next_url: str | None) -> None:
+        total_pages, total_rows = self._plan_totals()
+        await self.directory._save_pagination_checkpoint(
+            self.request.checkpoint_context,
+            "PractitionerRole",
+            next_url=next_url,
+            pages_processed=total_pages,
+            rows_processed=total_rows,
+            recent_url_hashes=[],
+            completeness={anthem.NETWORK_PARTITION_PLAN_KEY: self.plan_by_field},
+        )
+
+    async def _prepare_plan(self) -> ResourceFetchResult | None:
+        resume = self.request.resume_state
+        completeness_by_key = dict(resume.completeness) if resume and resume.completeness else {}
+        if anthem.NETWORK_PARTITION_PLAN_KEY in completeness_by_key:
+            validated = anthem.validate_network_partition_plan(
+                completeness_by_key[anthem.NETWORK_PARTITION_PLAN_KEY], self.page_count_cap
+            )
+            self.plan_by_field = copy.deepcopy(validated)
+            return None
+        (
+            plan_by_field,
+            init_ms,
+            error,
+            is_deadline,
+            retry_not_before,
+            diagnostic_by_field,
+        ) = await _initialize_network_partition_plan(self.directory, self.request, self.effective_page_count)
+        self.source_fetch_elapsed_ms += init_ms
+        if error or is_deadline or plan_by_field is None:
+            self.fatal_error = error
+            self.is_deadline_reached = is_deadline
+            self.retry_not_before = retry_not_before
+            self.fatal_diagnostic_by_field = diagnostic_by_field
+            return self._build_outcome(is_complete=False)
+        self.plan_by_field = plan_by_field
+        is_all_empty = all(part["s"] == "c" for part in self.plan_by_field["partitions"])
+        cp_started = time.monotonic()
+        async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+            await self._persist_checkpoint(None if is_all_empty else self.request.checkpoint_start_url)
+        self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+        if is_all_empty:
+            return self._build_outcome(is_complete=True)
+        return None
+
+    async def _write_batch_rows(self, batch_rows: list[dict[str, Any]]) -> None:
+        if not batch_rows:
+            return
+        if self.request.retain_rows:
+            self.retained_rows.extend(batch_rows)
+        if self.request.row_batch_handler:
+            wr_started = time.monotonic()
+            try:
+                written = await self.request.row_batch_handler(self.request.model, batch_rows)
+                self.rows_written += int(written or 0)
+            finally:
+                self.stream_write_elapsed_seconds += max(0.0, time.monotonic() - wr_started)
+
+    def _maybe_log_progress(self, *, is_marked_complete: bool) -> None:
+        total_pages, total_rows = self._plan_totals()
+        is_network_milestone = is_marked_complete and self.completed_nonzero % _PROGRESS_LOG_NETWORK_INTERVAL == 0
+        if not is_network_milestone and total_rows < self.next_row_log:
+            return
+        elapsed = max(0.001, time.monotonic() - self.started_at)
+        _LOGGER.info(
+            "Anthem PractitionerRole progress: networks=%s/%s rows=%s pages=%s rate=%.0f rows/s",
+            self.completed_nonzero,
+            self.nonzero_total,
+            total_rows,
+            total_pages,
+            self.attempt_rows / elapsed,
+        )
+        while total_rows >= self.next_row_log:
+            self.next_row_log += _PROGRESS_LOG_ROW_INTERVAL
+
+    async def _commit_cursor(
+        self,
+        cursor: PartitionCursorBuffer,
+        *,
+        next_url: str | None,
+        should_mark_complete: bool,
+        updated_expected: int | None = None,
+    ) -> None:
+        batch_rows = list(cursor.buffered_rows)
+        part = cursor.partition_by_field
+        async with self.checkpoint_lock:
+            cp_started = time.monotonic()
+            async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+                await self._write_batch_rows(batch_rows)
+                is_already_complete = part["s"] == "c"
+                if updated_expected is not None:
+                    part["e"] = updated_expected
+                part["o"] = cursor.offset
+                part["p"] = cursor.pages
+                part["r"] = cursor.row_count
+                part["l"] = cursor.last_id
+                part["u"] = None if should_mark_complete else next_url
+                part["s"] = "c" if should_mark_complete else "a"
+                await self._persist_checkpoint(self.request.checkpoint_start_url)
+            self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+            self.attempt_pages += cursor.added_pages
+            self.attempt_rows += cursor.added_rows
+            if should_mark_complete and not is_already_complete and part["e"] > 0:
+                self.completed_nonzero += 1
+            self._maybe_log_progress(is_marked_complete=should_mark_complete)
+            self._report_timing()
+        cursor.buffered_rows.clear()
+        cursor.added_pages = 0
+        cursor.added_rows = 0
+
+    async def _reset_partition(self, cursor: PartitionCursorBuffer, *, updated_expected: int | None = None) -> None:
+        part = cursor.partition_by_field
+        async with self.checkpoint_lock:
+            cp_started = time.monotonic()
+            async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+                if updated_expected is not None:
+                    part["e"] = updated_expected
+                part["o"] = 0
+                part["p"] = 0
+                part["r"] = 0
+                part["l"] = None
+                part["u"] = None
+                part["s"] = "a"
+                part["x"] = int(part.get("x", 0)) + 1
+                await self._persist_checkpoint(self.request.checkpoint_start_url)
+            self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+        cursor.reset_for_retry(int(self.plan_by_field["page_count"]))
+
+    async def _flush_and_halt(
+        self,
+        cursor: PartitionCursorBuffer,
+        page_url: str,
+        *,
+        error: str | None = None,
+        is_deadline: bool = False,
+        retry_not_before: str | None = None,
+        diagnostic_by_field: dict[str, Any] | None = None,
+    ) -> None:
+        if cursor.buffered_rows:
+            await self._commit_cursor(cursor, next_url=page_url, should_mark_complete=False)
+        if is_deadline:
+            self.is_deadline_reached = True
+        elif error:
+            self.fatal_error = self.fatal_error or error
+            self.fatal_diagnostic_by_field = self.fatal_diagnostic_by_field or diagnostic_by_field
+        self.retry_not_before = self.retry_not_before or retry_not_before
+        self.stop_event.set()
+
+    async def _finalize_partition_end(self, cursor: PartitionCursorBuffer) -> str:
+        part = cursor.partition_by_field
+        network_id = part["n"]
+        updated_expected: int | None = None
+        if cursor.row_count != int(part["e"]):
+            live_outcome = await _fetch_summary_count(
+                self.directory, self.request, "PractitionerRole", network_id=network_id
+            )
+            self.source_fetch_elapsed_ms += live_outcome.elapsed_ms
+            if live_outcome.is_deadline:
+                self.is_deadline_reached = True
+                self.retry_not_before = self.retry_not_before or live_outcome.retry_not_before
+                self.stop_event.set()
+                return "stop"
+            if live_outcome.error is None and live_outcome.total == cursor.row_count:
+                updated_expected = cursor.row_count
+            elif int(part.get("x", 0)) < _MAX_NETWORK_DRIFT_RESETS:
+                _LOGGER.warning(
+                    "Anthem network %s count drifted (%s vs expected=%s live=%s); resetting partition",
+                    network_id,
+                    cursor.row_count,
+                    part["e"],
+                    live_outcome.total,
+                )
+                await self._reset_partition(cursor, updated_expected=live_outcome.total)
+                return "reset"
+            else:
+                self.fatal_error = self.fatal_error or "anthem_network_partition_count_mismatch"
+                self.stop_event.set()
+                return "stop"
+        await self._commit_cursor(cursor, next_url=None, should_mark_complete=True, updated_expected=updated_expected)
+        cursor.next_url = None
+        return "done"
+
+    async def _advance_partition_page(self, cursor: PartitionCursorBuffer) -> str:
+        page_url = cursor.next_url
+        assert page_url is not None
+        if page_url in cursor.seen_urls:
+            await self._flush_and_halt(cursor, page_url, error="pagination loop detected")
+            return "stop"
+        cursor.seen_urls.add(page_url)
+        page_outcome = await _fetch_anthem_page(self.directory, self.request, page_url)
+        self.source_fetch_elapsed_ms += page_outcome.elapsed_ms
+        if (
+            page_outcome.is_deadline
+            or page_outcome.status_code != 200
+            or page_outcome.error
+            or page_outcome.bundle is None
+        ):
+            await self._flush_and_halt(
+                cursor,
+                page_url,
+                error=page_outcome.error or f"http_{page_outcome.status_code}",
+                is_deadline=page_outcome.is_deadline,
+                retry_not_before=page_outcome.retry_not_before,
+                diagnostic_by_field=page_outcome.diagnostic_by_field,
+            )
+            return "stop"
+        network_id = cursor.partition_by_field["n"]
+        try:
+            new_last_id = anthem.network_page_boundary(
+                page_outcome.bundle, network_id, cursor.last_id, self.page_count_cap
+            )
+            entries = self.directory._bundle_entries(page_outcome.bundle)
+            resolved_next = anthem.network_next_url(
+                page_url, anthem.next_link(page_outcome.bundle), network_id, self.page_count_cap, len(entries)
+            )
+        except ValueError as exc:
+            if (
+                str(exc) == "anthem_sorted_id_page_invalid"
+                and int(cursor.partition_by_field.get("x", 0)) < _MAX_NETWORK_DRIFT_RESETS
+            ):
+                _LOGGER.warning("Anthem network %s drifted mid-scan; resetting single network partition", network_id)
+                await self._reset_partition(cursor)
+                return "continue"
+            await self._flush_and_halt(cursor, page_url, error=str(exc))
+            return "stop"
+        parsed_rows = _parse_bundle_rows(
+            self.directory, self.request, entries, page_url, should_normalize_contacts=True
+        )
+        cursor.record_page(entries, parsed_rows, new_last_id)
+        if resolved_next is None:
+            end_action = await self._finalize_partition_end(cursor)
+            return "continue" if end_action == "reset" else "stop"
+        if len(cursor.buffered_rows) >= self.commit_batch_rows:
+            await self._commit_cursor(cursor, next_url=resolved_next, should_mark_complete=False)
+        cursor.next_url = resolved_next
+        return "continue"
+
+    async def _run_worker(self) -> None:
+        plan_page_count = int(self.plan_by_field["page_count"])
+        while not self.stop_event.is_set():
+            try:
+                partition_by_field = self.active_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            cursor = PartitionCursorBuffer.from_partition(partition_by_field, plan_page_count)
+            while cursor.next_url and not self.stop_event.is_set():
+                step_action = await self._advance_partition_page(cursor)
+                if step_action != "continue":
+                    break
+            if cursor.buffered_rows and cursor.next_url is not None:
+                await self._commit_cursor(cursor, next_url=cursor.next_url, should_mark_complete=False)
+
+    async def _is_post_completion_verified(self) -> bool:
+        post_outcome = await _fetch_summary_count(
+            self.directory, self.request, "PractitionerRole", is_network_missing=True
+        )
+        self.source_fetch_elapsed_ms += post_outcome.elapsed_ms
+        if post_outcome.is_deadline:
+            self.is_deadline_reached = True
+            self.retry_not_before = post_outcome.retry_not_before
+            return False
+        if post_outcome.error or post_outcome.total != 0:
+            self.fatal_error = post_outcome.error or "anthem_network_partition_unnetworked_roles"
+            self.fatal_diagnostic_by_field = self.fatal_diagnostic_by_field or post_outcome.diagnostic_by_field
+            return False
+        cp_started = time.monotonic()
+        async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+            await self._persist_checkpoint(None)
+        self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+        self._report_timing()
+        return True
+
+    async def execute_scan(self) -> ResourceFetchResult:
+        """Run the census, parallel network workers, and final completeness check."""
+        early_outcome = await self._prepare_plan()
+        if early_outcome is not None:
+            return early_outcome
+        partitions = self.plan_by_field["partitions"]
+        self.nonzero_total = sum(1 for part in partitions if part["e"] > 0)
+        self.completed_nonzero = sum(1 for part in partitions if part["e"] > 0 and part["s"] == "c")
+        _, existing_rows = self._plan_totals()
+        self.next_row_log = ((existing_rows // _PROGRESS_LOG_ROW_INTERVAL) + 1) * _PROGRESS_LOG_ROW_INTERVAL
+        for part in partitions:
+            if part["s"] == "a":
+                self.active_queue.put_nowait(part)
+        worker_count = max(1, min(anthem.network_partition_concurrency(), self.active_queue.qsize() or 1))
+        worker_tasks = [
+            asyncio.create_task(self._run_worker(), name=f"anthem-network-worker-{i}") for i in range(worker_count)
+        ]
+        try:
+            await asyncio.gather(*worker_tasks)
+        finally:
+            for worker_task in worker_tasks:
+                if not worker_task.done():
+                    worker_task.cancel()
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
+        is_all_complete = (
+            self.fatal_error is None and not self.is_deadline_reached and all(part["s"] == "c" for part in partitions)
+        )
+        if is_all_complete:
+            is_all_complete = await self._is_post_completion_verified()
+        return self._build_outcome(is_complete=is_all_complete)
+
+
+class BidirectionalLocationRunner:
+    """Coordinate ascending and descending Anthem Location scans until cursors meet."""
+
+    def __init__(self, directory, request: AnthemPartitionRequest) -> None:
+        self.directory = directory
+        self.request = request
+        self.started_at = time.monotonic()
+        self.page_count_cap = directory._source_resource_page_count(
+            request.source_record, "Location", directory._max_page_count()
+        )
+        self.effective_page_count = min(request.page_count, self.page_count_cap)
+        self.plan_by_field: dict[str, Any] = {}
+        self.checkpoint_lock = asyncio.Lock()
+        self.stop_event = asyncio.Event()
+        self.retained_rows: list[dict[str, Any]] = []
+        self.source_fetch_elapsed_ms = 0
+        self.checkpoint_persist_elapsed_seconds = 0.0
+        self.stream_write_elapsed_seconds = 0.0
+        self.rows_written = 0
+        self.attempt_pages = 0
+        self.attempt_rows = 0
+        self.fatal_error: str | None = None
+        self.fatal_diagnostic_by_field: dict[str, Any] | None = None
+        self.is_deadline_reached = False
+        self.retry_not_before: str | None = None
+
+    def _plan_totals(self) -> tuple[int, int]:
+        asc_arm = self.plan_by_field["asc"]
+        desc_arm = self.plan_by_field["desc"]
+        return int(asc_arm["p"]) + int(desc_arm["p"]), int(asc_arm["r"]) + int(desc_arm["r"])
+
+    def _report_timing(self) -> None:
+        callback = self.request.timing_progress_callback
+        if callback is None:
+            return
+        total_pages, total_rows = self._plan_totals()
+        callback(
+            {
+                "fetch_mode": "checkpointed_paged",
+                "pages_fetched": total_pages,
+                "rows_fetched": total_rows,
+                "rows_written": self.rows_written,
+                "attempt_pages_fetched": self.attempt_pages,
+                "attempt_rows_fetched": self.attempt_rows,
+                "attempt_rows_written": self.rows_written,
+                "source_fetch_elapsed_ms": self.source_fetch_elapsed_ms,
+                "stream_write_elapsed_seconds": self.stream_write_elapsed_seconds,
+                "checkpoint_persist_elapsed_seconds": self.checkpoint_persist_elapsed_seconds,
+                "elapsed_seconds": max(0.0, time.monotonic() - self.started_at),
+            }
+        )
+
+    def _build_outcome(self, *, is_complete: bool) -> ResourceFetchResult:
+        total_pages, total_rows = (
+            self._plan_totals()
+            if self.plan_by_field
+            else (
+                self.request.resume_state.pages_processed if self.request.resume_state else 0,
+                self.request.resume_state.rows_processed if self.request.resume_state else 0,
+            )
+        )
+        return ResourceFetchResult(
+            model=self.request.model,
+            rows=self.retained_rows if self.request.retain_rows else [],
+            rows_fetched=total_rows,
+            rows_written=self.rows_written,
+            pages_fetched=total_pages,
+            complete=is_complete,
+            row_limit_reached=False,
+            page_limit_reached=False,
+            hard_page_limit_reached=False,
+            next_url_remaining=not is_complete,
+            error=self.fatal_error,
+            deadline_reached=self.is_deadline_reached,
+            retry_not_before=self.retry_not_before,
+            fetch_mode="checkpointed_paged",
+            fetch_diagnostic=self.fatal_diagnostic_by_field,
+            source_fetch_elapsed_ms=self.source_fetch_elapsed_ms,
+            stream_write_elapsed_seconds=self.stream_write_elapsed_seconds,
+            checkpoint_persist_elapsed_seconds=self.checkpoint_persist_elapsed_seconds,
+        )
+
+    async def _persist_checkpoint(self, next_url: str | None) -> None:
+        total_pages, total_rows = self._plan_totals()
+        await self.directory._save_pagination_checkpoint(
+            self.request.checkpoint_context,
+            "Location",
+            next_url=next_url,
+            pages_processed=total_pages,
+            rows_processed=total_rows,
+            recent_url_hashes=[],
+            completeness={anthem.BIDIRECTIONAL_PLAN_KEY: self.plan_by_field},
+        )
+
+    async def _prepare_plan(self) -> ResourceFetchResult | None:
+        resume = self.request.resume_state
+        completeness_by_key = dict(resume.completeness) if resume and resume.completeness else {}
+        if anthem.BIDIRECTIONAL_PLAN_KEY in completeness_by_key:
+            validated = anthem.validate_bidirectional_plan(
+                completeness_by_key[anthem.BIDIRECTIONAL_PLAN_KEY], "Location", self.page_count_cap
+            )
+            self.plan_by_field = copy.deepcopy(validated)
+            if self.plan_by_field["met"]:
+                return self._build_outcome(is_complete=True)
+            return None
+        count_outcome = await _fetch_summary_count(self.directory, self.request, "Location")
+        self.source_fetch_elapsed_ms += count_outcome.elapsed_ms
+        if count_outcome.error or count_outcome.is_deadline or count_outcome.total is None:
+            self.fatal_error = count_outcome.error
+            self.is_deadline_reached = count_outcome.is_deadline
+            self.retry_not_before = count_outcome.retry_not_before
+            self.fatal_diagnostic_by_field = count_outcome.diagnostic_by_field
+            return self._build_outcome(is_complete=False)
+        is_empty = count_outcome.total == 0
+        state_code = "c" if is_empty else "a"
+        self.plan_by_field = {
+            "version": 1,
+            "page_count": self.effective_page_count,
+            "total_pre": count_outcome.total,
+            "asc": {"o": 0, "p": 0, "r": 0, "l": None, "u": None, "s": state_code},
+            "desc": {"o": 0, "p": 0, "r": 0, "l": None, "u": None, "s": state_code},
+            "met": is_empty,
+        }
+        cp_started = time.monotonic()
+        async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+            await self._persist_checkpoint(None if is_empty else self.request.checkpoint_start_url)
+        self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+        if is_empty:
+            return self._build_outcome(is_complete=True)
+        return None
+
+    async def _write_batch_rows(self, batch_rows: list[dict[str, Any]]) -> None:
+        if not batch_rows:
+            return
+        if self.request.retain_rows:
+            self.retained_rows.extend(batch_rows)
+        if self.request.row_batch_handler:
+            wr_started = time.monotonic()
+            try:
+                written = await self.request.row_batch_handler(self.request.model, batch_rows)
+                self.rows_written += int(written or 0)
+            finally:
+                self.stream_write_elapsed_seconds += max(0.0, time.monotonic() - wr_started)
+
+    async def _commit_arm_page(
+        self,
+        *,
+        is_descending: bool,
+        entries: list[dict[str, Any]],
+        page_url: str,
+        resolved_next: str | None,
+    ) -> str:
+        arm_key = "desc" if is_descending else "asc"
+        other_key = "asc" if is_descending else "desc"
+        async with self.checkpoint_lock:
+            if self.plan_by_field["met"] or self.stop_event.is_set():
+                return "done"
+            arm = self.plan_by_field[arm_key]
+            other_last: str | None = self.plan_by_field[other_key]["l"]
+            if other_last is not None:
+                kept_entries = [
+                    entry
+                    for entry in entries
+                    if (entry["resource"]["id"] > other_last if is_descending else entry["resource"]["id"] < other_last)
+                ]
+                is_crossed = len(kept_entries) < len(entries) or resolved_next is None
+            else:
+                kept_entries = entries
+                is_crossed = resolved_next is None
+            parsed_rows = _parse_bundle_rows(
+                self.directory,
+                self.request,
+                kept_entries,
+                page_url,
+                should_normalize_contacts=not bool(self.request.row_batch_handler),
+            )
+            cp_started = time.monotonic()
+            async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+                await self._write_batch_rows(parsed_rows)
+                arm["o"] = int(arm["o"]) + len(entries)
+                arm["p"] = int(arm["p"]) + 1
+                arm["r"] = int(arm["r"]) + len(parsed_rows)
+                if kept_entries:
+                    arm["l"] = kept_entries[-1]["resource"]["id"]
+                if is_crossed:
+                    self.plan_by_field["met"] = True
+                    self.plan_by_field["asc"]["s"] = "c"
+                    self.plan_by_field["desc"]["s"] = "c"
+                    self.plan_by_field["asc"]["u"] = None
+                    self.plan_by_field["desc"]["u"] = None
+                else:
+                    arm["u"] = resolved_next
+                await self._persist_checkpoint(None if self.plan_by_field["met"] else self.request.checkpoint_start_url)
+            self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+            self.attempt_pages += 1
+            self.attempt_rows += len(parsed_rows)
+            self._report_timing()
+            if self.plan_by_field["met"]:
+                self.stop_event.set()
+                return "done"
+            return "continue"
+
+    async def _run_arm(self, *, is_descending: bool) -> None:
+        arm_key = "desc" if is_descending else "asc"
+        arm = self.plan_by_field[arm_key]
+        if arm["s"] == "c":
+            return
+        plan_page_count = int(self.plan_by_field["page_count"])
+        url: str | None = arm["u"] or anthem.bidirectional_start_url(
+            "Location", plan_page_count, descending=is_descending
+        )
+        seen_urls: set[str] = set()
+        while url and not self.stop_event.is_set() and not self.plan_by_field["met"]:
+            if url in seen_urls:
+                self.fatal_error = "pagination loop detected"
+                self.stop_event.set()
+                return
+            seen_urls.add(url)
+            page_outcome = await _fetch_anthem_page(self.directory, self.request, url)
+            self.source_fetch_elapsed_ms += page_outcome.elapsed_ms
+            if self.plan_by_field["met"] or self.stop_event.is_set():
+                return
+            if (
+                page_outcome.is_deadline
+                or page_outcome.status_code != 200
+                or page_outcome.error
+                or page_outcome.bundle is None
+            ):
+                if page_outcome.is_deadline:
+                    self.is_deadline_reached = True
+                else:
+                    self.fatal_error = self.fatal_error or (page_outcome.error or f"http_{page_outcome.status_code}")
+                    self.fatal_diagnostic_by_field = self.fatal_diagnostic_by_field or page_outcome.diagnostic_by_field
+                self.retry_not_before = self.retry_not_before or page_outcome.retry_not_before
+                self.stop_event.set()
+                return
+            try:
+                anthem.bidirectional_page_boundary(
+                    page_outcome.bundle, "Location", arm["l"], self.page_count_cap, descending=is_descending
+                )
+                entries = self.directory._bundle_entries(page_outcome.bundle)
+                resolved_next = anthem.bidirectional_next_url(
+                    url,
+                    anthem.next_link(page_outcome.bundle),
+                    "Location",
+                    self.page_count_cap,
+                    len(entries),
+                    descending=is_descending,
+                )
+            except ValueError as exc:
+                self.fatal_error = self.fatal_error or str(exc)
+                self.stop_event.set()
+                return
+            commit_status = await self._commit_arm_page(
+                is_descending=is_descending, entries=entries, page_url=url, resolved_next=resolved_next
+            )
+            if commit_status == "done":
+                return
+            url = resolved_next
+
+    async def execute_scan(self) -> ResourceFetchResult:
+        """Run both Location arms concurrently until they meet cleanly."""
+        early_outcome = await self._prepare_plan()
+        if early_outcome is not None:
+            return early_outcome
+        arm_tasks = [
+            asyncio.create_task(self._run_arm(is_descending=False), name="anthem-location-asc"),
+            asyncio.create_task(self._run_arm(is_descending=True), name="anthem-location-desc"),
+        ]
+        try:
+            await asyncio.gather(*arm_tasks)
+        finally:
+            for arm_task in arm_tasks:
+                if not arm_task.done():
+                    arm_task.cancel()
+            await asyncio.gather(*arm_tasks, return_exceptions=True)
+        is_complete = bool(self.plan_by_field["met"]) and self.fatal_error is None and not self.is_deadline_reached
+        return self._build_outcome(is_complete=is_complete)
+
+
+async def fetch_network_partitioned_roles(directory, request: AnthemPartitionRequest) -> ResourceFetchResult:
+    """Acquire Anthem PractitionerRole across disjoint network partitions in parallel."""
+    return await NetworkPartitionRunner(directory, request).execute_scan()
+
+
+async def fetch_bidirectional_locations(directory, request: AnthemPartitionRequest) -> ResourceFetchResult:
+    """Acquire Anthem Location concurrently from both ID ends until the cursors meet."""
+    return await BidirectionalLocationRunner(directory, request).execute_scan()
+
+
+async def maybe_fetch_partitioned(directory, request: AnthemPartitionRequest) -> ResourceFetchResult | None:
+    """Dispatch Anthem PractitionerRole or Location to partitioned execution when eligible."""
+    if anthem.uses_network_partition_plan(request.resource_type, request.resume_state):
+        return await fetch_network_partitioned_roles(directory, request)
+    if anthem.uses_bidirectional_plan(request.resource_type, request.resume_state):
+        return await fetch_bidirectional_locations(directory, request)
+    return None

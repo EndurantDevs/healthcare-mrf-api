@@ -87,6 +87,7 @@ from db.plan_release_storage import storage_relation
 from process import provider_directory_address_batch as overlay_batch
 from process import provider_directory_address_overlay_keys as overlay_keys
 from process import provider_directory_anthem as anthem
+from process import provider_directory_anthem_partition as anthem_partition
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bulk_parallel as bulk_parallel
 from process import provider_directory_capped_partition as capped_partition
@@ -40546,15 +40547,7 @@ async def _probe_resource_access(
     except ValueError as exc:
         if str(exc) != "untrusted_anthem_start_url":
             raise
-        return {
-            "status": "resource_error",
-            "http_status": None,
-            "response_time_ms": 0,
-            "url": None,
-            "resource_type": resource_type,
-            "error": str(exc),
-            "search_bundle_valid": False,
-        }
+        return anthem.probe_start_refusal(resource_type, str(exc))
     if not resource_url:
         return None
     targeted_search_error = _aetna_medicaid_targeted_search_error(
@@ -51299,26 +51292,11 @@ async def _fetch_resource_rows(
     supported_resource_types = _source_supported_resource_types(source_record)
     if supported_resource_types is not None and resource_type not in supported_resource_types:
         return None
-    if _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base")) == anthem.API_BASE:
-        try:
-            _resource_start_url(source_record, resource_type, page_count=page_count)
-        except ValueError as exc:
-            if str(exc) != "untrusted_anthem_start_url":
-                raise
-            return ResourceFetchResult(
-                model=model,
-                rows=[],
-                rows_fetched=0,
-                rows_written=0,
-                pages_fetched=0,
-                complete=False,
-                row_limit_reached=False,
-                page_limit_reached=False,
-                hard_page_limit_reached=False,
-                next_url_remaining=True,
-                error=str(exc),
-                fetch_mode="source_start_refused",
-            )
+    anthem_start_refusal = anthem.start_refusal_result(
+        sys.modules[__name__], source_record, resource_type, model, page_count
+    )
+    if anthem_start_refusal is not None:
+        return anthem_start_refusal
     resource_timeout = _source_resource_timeout(source_record, resource_type, timeout)
     raw_partition_config = _source_metadata(source_record).get(LAST_UPDATED_PARTITION_METADATA_KEY)
     partition_acquisition_declared = (
@@ -51617,7 +51595,6 @@ async def _fetch_resource_rows(
         if is_minnesota_cache and resume_state is not None
         else None
     )
-    previous_anthem_id, anthem_resume_url, anthem_proof_by_field = None, None, {}
     synthetic_resume_guard_error = molina.healthcare_service_resume_error(
         _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base")),
         resource_type,
@@ -51636,16 +51613,17 @@ async def _fetch_resource_rows(
         )
     ):
         synthetic_resume_guard_error = "untrusted_pagination_link"
-    if is_anthem_source:
-        try:
-            previous_anthem_id, anthem_resume_url, anthem_proof_by_field = anthem.prepare_acquisition(
-                checkpoint_start_url,
-                resource_type,
-                _source_resource_page_count(source_record, resource_type, _max_page_count()),
-                resume_state,
-            )
-        except ValueError as exc:
-            synthetic_resume_guard_error = str(exc)
+    previous_anthem_id, anthem_resume_url, anthem_proof_by_field, synthetic_resume_guard_error = (
+        anthem.prepare_source_acquisition(
+            sys.modules[__name__],
+            source_record,
+            checkpoint_start_url,
+            resource_type,
+            resume_state,
+            is_anthem_source=is_anthem_source,
+            existing_error=synthetic_resume_guard_error,
+        )
+    )
     if is_minnesota_cache and resume_state is not None and resume_state.complete and not synthetic_resume_guard_error:
         synthetic_resume_guard_error = await bcbs_minnesota.completion_error(
             sys.modules[__name__], checkpoint_context, resource_type, cached_total, resume_state.rows_processed
@@ -51758,6 +51736,30 @@ async def _fetch_resource_rows(
         if checkpoint_context or is_uhc_partition_scan
         else _env_int("HLTHPRT_PROVIDER_DIRECTORY_MAX_FULL_PAGES", DEFAULT_FULL_REFRESH_MAX_PAGES)
     )
+    if is_anthem_source and checkpoint_context and checkpoint_start_url and per_resource_limit <= 0 and page_limit <= 0:
+        anthem_partitioned = await anthem_partition.maybe_fetch_partitioned(
+            sys.modules[__name__],
+            anthem_partition.AnthemPartitionRequest(
+                source_record=source_record,
+                resource_type=resource_type,
+                model=model,
+                checkpoint_context=checkpoint_context,
+                checkpoint_start_url=checkpoint_start_url,
+                resume_state=resume_state,
+                page_count=page_count,
+                timeout=resource_timeout,
+                deadline_at=deadline_at,
+                run_id=run_id,
+                row_batch_handler=row_batch_handler,
+                row_batch_size=row_batch_size,
+                retain_rows=retain_rows,
+                cancel_ctx=cancel_ctx,
+                cancel_task=cancel_task,
+                timing_progress_callback=timing_progress_callback,
+            ),
+        )
+        if anthem_partitioned is not None:
+            return anthem_partitioned
     pending_start_urls = [resume_state.next_url] if resume_state and resume_state.next_url else list(start_urls)
     if anthem_resume_url is not None:
         pending_start_urls = [anthem_resume_url]
@@ -52325,18 +52327,12 @@ async def _fetch_resource_rows(
                 error_message = f"uhc_{resource_type.lower()}_partition_cap_exhausted"
             if is_anthem_source:
                 try:
-                    previous_anthem_id = anthem.page_boundary(
+                    previous_anthem_id = anthem.validate_page(
                         response_payload,
+                        url,
                         resource_type,
                         previous_anthem_id,
                         _source_resource_page_count(source_record, resource_type, page_count),
-                    )
-                    anthem.next_url(
-                        url,
-                        anthem.next_link(response_payload),
-                        resource_type,
-                        _source_resource_page_count(source_record, resource_type, page_count),
-                        len(response_payload.get("entry", [])),
                     )
                 except ValueError as exc:
                     error_message = str(exc)
@@ -66171,6 +66167,7 @@ async def _import_resources(
                         resource_scan_concurrency,
                         min(100, max(1, linked_resource_concurrency)) if linked_resource_limit > 0 else 1,
                         uhc_scan.request_concurrency(sys.modules[__name__], source_records),
+                        anthem.request_concurrency(sys.modules[__name__], source_records),
                     ),
                 ),
             ):

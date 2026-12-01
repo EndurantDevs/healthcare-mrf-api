@@ -27,8 +27,9 @@ SOURCE_HTTP_REQUEST_SLOTS: contextvars.ContextVar[dict | None] = contextvars.Con
 )
 
 
-def decode_bounded_response_body(body, encoding, max_bytes):
+def decode_bounded_response_body(body, encoding, max_bytes, max_decoded_bytes=None):
     """Bound both wire bytes and inflation while verifying every gzip member."""
+    decoded_limit = max_bytes if max_decoded_bytes is None else max_decoded_bytes
     if len(body) > max_bytes:
         raise ValueError("provider_directory_response_wire_limit_exceeded")
     encoding = (encoding or "").strip().lower()
@@ -37,10 +38,10 @@ def decode_bounded_response_body(body, encoding, max_bytes):
     if encoding == "gzip":
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
-                body = stream.read(max_bytes + 1)
+                body = stream.read(decoded_limit + 1)
         except (OSError, EOFError, zlib.error) as exc:
             raise ValueError("provider_directory_response_gzip_invalid") from exc
-        if len(body) > max_bytes:
+        if len(body) > decoded_limit:
             raise ValueError("provider_directory_response_decoded_limit_exceeded")
     return body
 
@@ -84,6 +85,40 @@ class AdaptiveRequestSlots:
             previous = self.limit
             self.reduce()
             self._log_limit_change(directory, previous)
+        return response
+
+
+class _AnthemRequestSlots(AdaptiveRequestSlots):
+    """Halve concurrency on transient throttling and recover gradually after clean responses."""
+
+    RECOVERY_CLEAN_RESPONSES = 40
+
+    def __init__(self, capacity):
+        super().__init__(capacity)
+        self.capacity = capacity
+        self.consecutive_clean = 0
+
+    async def _record_clean_response(self):
+        if self.limit >= self.capacity:
+            return
+        self.consecutive_clean += 1
+        if self.consecutive_clean < self.RECOVERY_CLEAN_RESPONSES:
+            return
+        self.consecutive_clean = 0
+        self.limit = min(self.capacity, self.limit + 1)
+        async with self.condition:
+            self.condition.notify_all()
+
+    async def send(self, directory, send, _pacing_state):
+        """Apply AIMD concurrency adaptation for long-running Anthem partitioned scans."""
+        response = await send()
+        previous = self.limit
+        if _response_limits_concurrency(response):
+            self.consecutive_clean = 0
+            self.reduce()
+        elif response is not None and response[0] == 200 and not response[2]:
+            await self._record_clean_response()
+        self._log_limit_change(directory, previous)
         return response
 
 
@@ -509,6 +544,8 @@ def _source_response_slots(directory, source_record, url):
                 url, directory.UHC_PROVIDER_DIRECTORY_BASE
             ):
                 slots_type = _OptumRequestSlots
+            elif directory._is_url_within_api_base(url, directory.anthem.API_BASE):
+                slots_type = _AnthemRequestSlots
             slot_map[slot_key] = slots_type(max(1, capacity))
         request_slots = slot_map[slot_key]
         if isinstance(request_slots, _OptumRequestSlots):
@@ -689,6 +726,12 @@ async def read_source_http_payload(directory, response, *, timeout, allow_gzip=F
     """Read JSON while retaining status metadata when an error body stalls."""
     is_error_response = not 200 <= response.status < 300
     max_bytes = 1024 * 1024 if is_error_response else directory.MAX_FHIR_JSON_BODY_BYTES
+    response_url = str(getattr(response, "url", "") or "")
+    max_decoded_bytes = (
+        max_bytes
+        if is_error_response or not response_url
+        else directory.anthem.decoded_body_limit(response_url, max_bytes)
+    )
     try:
         async with directory.asyncio.timeout(max(1, timeout)) if allow_gzip else directory.contextlib.nullcontext():
             body = await directory._read_source_http_response_body(
@@ -702,6 +745,7 @@ async def read_source_http_payload(directory, response, *, timeout, allow_gzip=F
                     body,
                     response.headers.get("Content-Encoding"),
                     max_bytes,
+                    max_decoded_bytes,
                 )
     except Exception:
         if not is_error_response:
@@ -799,11 +843,11 @@ def fetch_json_sync(directory, url, *, timeout, extra_headers=None, query_params
     try:
         with directory.source_selection.open_source_request(directory, request, timeout=timeout) as response:
             if allow_gzip:
-                body = directory._read_response_body_with_deadline(
-                    response, timeout=timeout, max_bytes=directory.MAX_FHIR_JSON_BODY_BYTES + 1
-                )
+                max_wire = directory.MAX_FHIR_JSON_BODY_BYTES
+                max_decoded = directory.anthem.decoded_body_limit(fetch_url, max_wire)
+                body = directory._read_response_body_with_deadline(response, timeout=timeout, max_bytes=max_wire + 1)
                 body = directory.fhir_response.decode_bounded_response_body(
-                    body, response.headers.get("Content-Encoding"), directory.MAX_FHIR_JSON_BODY_BYTES
+                    body, response.headers.get("Content-Encoding"), max_wire, max_decoded
                 )
             else:
                 body = directory._read_response_body_with_deadline(response, timeout=timeout)
