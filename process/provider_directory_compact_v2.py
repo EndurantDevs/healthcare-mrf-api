@@ -15,7 +15,7 @@ POINT_BLOCK_ROWS = 16
 _SEQ_TYPES = frozenset({"PractitionerRole", "OrganizationAffiliation"})
 _MAX_CACHED_BODIES = 2_000_000
 _MAX_CACHED_REFS = 250_000
-_MAX_CACHED_TOKENS = 250_000
+_MAX_CACHED_TOKENS = 3_000_000
 
 V2_ALIAS_COLUMNS = (
     "dataset_id",
