@@ -10,12 +10,14 @@
 mod office_inputs;
 mod office_verifier;
 mod pair_mapper;
+mod pair_producer;
 #[cfg(test)]
 mod tests;
 
 pub use office_inputs::TypedOfficeInputCollector;
 pub use office_verifier::TypedOfficeMatchVerifier;
 pub use pair_mapper::{PairMappingTotals, TypedPairMapper};
+pub use pair_producer::TypedPairProducer;
 
 use crate::network_membership_codec::write_field as write_codec_field;
 use sha2::{Digest, Sha256};
@@ -473,4 +475,72 @@ pub fn pair_evidence_id(
     let mut hex = [0u8; 64];
     write_hex_digest(&mut hex, &digest);
     hex
+}
+
+const PG_TEXT_OID: i32 = 25;
+
+pub(crate) fn pg_text_array_len(field: &[u8]) -> Result<usize, &'static str> {
+    if field.len() < 12 {
+        return Err("truncated PostgreSQL binary text[] header");
+    }
+    let ndim = read_be_i32(field, 0);
+    let elem_oid = read_be_i32(field, 8);
+    if elem_oid != PG_TEXT_OID {
+        return Err("unexpected PostgreSQL binary array element OID");
+    }
+    if ndim == 0 {
+        if field.len() != 12 {
+            return Err("trailing bytes in empty PostgreSQL binary text[]");
+        }
+        return Ok(0);
+    }
+    if ndim != 1 {
+        return Err("unsupported PostgreSQL binary text[] dimensionality");
+    }
+    if field.len() < 20 {
+        return Err("truncated PostgreSQL binary 1D text[] dimensions");
+    }
+    let dim_len = read_be_i32(field, 12);
+    if dim_len < 0 {
+        return Err("negative PostgreSQL binary text[] length");
+    }
+    Ok(dim_len as usize)
+}
+
+pub(crate) fn decode_pg_text_array<'a>(
+    field: &'a [u8],
+    out: &mut Vec<&'a [u8]>,
+) -> Result<(), &'static str> {
+    out.clear();
+    let count = pg_text_array_len(field)?;
+    if count == 0 && read_be_i32(field, 0) == 0 {
+        return Ok(());
+    }
+    out.reserve(count);
+    let mut pos = 20usize;
+    for _ in 0..count {
+        if field.len() - pos < 4 {
+            return Err("truncated PostgreSQL binary text[] element length");
+        }
+        let item_len = read_be_i32(field, pos);
+        pos += 4;
+        if item_len == -1 {
+            continue;
+        }
+        if item_len < 0 {
+            return Err("invalid negative PostgreSQL binary text[] element length");
+        }
+        let end = pos
+            .checked_add(item_len as usize)
+            .ok_or("PostgreSQL binary text[] element overflow")?;
+        if end > field.len() {
+            return Err("truncated PostgreSQL binary text[] element payload");
+        }
+        out.push(&field[pos..end]);
+        pos = end;
+    }
+    if pos != field.len() {
+        return Err("trailing bytes in PostgreSQL binary text[] payload");
+    }
+    Ok(())
 }
