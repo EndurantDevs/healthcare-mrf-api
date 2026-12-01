@@ -19,6 +19,7 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import principal_directory_integration as principal_directory
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
@@ -344,6 +345,7 @@ def requires_verified_session(directory, source_record):
     return bool(
         vsp_directory.is_source(source_record)
         or beam_directory.is_source(source_record)
+        or principal_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE}
         or directory.current_version_census_contract(source_record) is not None
@@ -462,6 +464,7 @@ LOCATOR_ADAPTERS = (
     beam_directory,
     ameritas_directory,
     davis_vision_directory,
+    principal_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
