@@ -263,6 +263,22 @@ async def _office_inputs_sql(connection, stage, mapping, approved):
 
 async def _office_inputs(connection, stage, mapping, approved):
     """Group the approved pairs once per office, reject any office with two addresses, then add new offices."""
+    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
+    if "roles" in stage_names:
+        from process.network_fhir_typed_hyperedge_mapping import (
+            hyperedge_office_inputs_native,
+            hyperedge_office_inputs_sql,
+        )
+
+        collector_cls = _native_mapping_class("TypedOfficeInputCollector")
+        if collector_cls is not None and isinstance(connection, asyncpg.Connection):
+            approved_keys = await _approved_office_keys(connection, approved)
+            if not approved_keys:
+                return
+            await hyperedge_office_inputs_native(connection, stage, mapping, approved_keys, collector_cls)
+            return
+        await hyperedge_office_inputs_sql(connection, stage, mapping, approved, _PreparedBindingRows)
+        return
     collector_cls = _native_mapping_class("TypedOfficeInputCollector")
     if collector_cls is not None and isinstance(connection, asyncpg.Connection):
         approved_keys = await _approved_office_keys(connection, approved)
@@ -621,6 +637,23 @@ async def _map_pair_rows_native(connection, stage, mapping, bindings, arguments,
 
 
 async def _map_pair_rows(connection, stage, mapping, bindings, arguments):
+    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
+    if "roles" in stage_names:
+        from process.network_fhir_typed_hyperedge_mapping import map_hyperedge_rows_native, map_hyperedge_rows_sql
+
+        async with connection.transaction():
+            mapper_cls = _native_mapping_class("TypedHyperedgeMapper")
+            if mapper_cls is not None and isinstance(connection, asyncpg.Connection):
+                return await map_hyperedge_rows_native(
+                    connection, stage, mapping, bindings, arguments, mapper_cls, _load_pair_mapper_inputs
+                )
+            if isinstance(bindings, _PreparedBindingRows):
+                return await map_hyperedge_rows_sql(connection, stage, mapping, bindings, arguments, _pair_binding_join)
+            original = await connection.fetchval("SHOW enable_nestloop")
+            await connection.execute("SET LOCAL enable_nestloop=off")
+            totals = await map_hyperedge_rows_sql(connection, stage, mapping, bindings, arguments, _pair_binding_join)
+            await connection.execute("SELECT set_config('enable_nestloop',$1,true)", original)
+            return totals
     async with connection.transaction():
         mapper_cls = _native_mapping_class("TypedPairMapper")
         if mapper_cls is not None and isinstance(connection, asyncpg.Connection):

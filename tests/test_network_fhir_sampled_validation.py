@@ -117,8 +117,8 @@ def _capture(graph):
         "capture_id": capture_id,
         "observed_at": "2026-01-02T00:00:00.000000+00:00",
         "schema_name": schema,
-        "tables": {kind: {"schema": schema, "name": name} for kind, name in capture.TABLES.items()},
-        "content": {kind: {"rows": 0, "sha256": "a" * 64} for kind in capture.TABLES},
+        "tables": {kind: {"schema": schema, "name": name} for kind, name in capture.LEGACY_TABLES.items()},
+        "content": {kind: {"rows": 0, "sha256": "a" * 64} for kind in capture.LEGACY_TABLES},
         "graph": graph,
         "catalog_descriptor": descriptor,
     }
@@ -247,7 +247,7 @@ def test_receipt_is_closed_bound_and_contains_no_provider_payload():
 async def test_read_preserves_sampling_mode_and_checks_logical_content_bindings():
     graph = _graph()
     document = _capture(graph)
-    stage = TypedFHIRGraphStage(dict(capture.TABLES), schema_name=document["schema_name"], document=graph)
+    stage = TypedFHIRGraphStage(dict(capture.LEGACY_TABLES), schema_name=document["schema_name"], document=graph)
     graph_read = capture.TypedGraphRead(
         stage, document, capture.TypedGraphAnchor(document["capture_id"], document["observed_at"])
     )

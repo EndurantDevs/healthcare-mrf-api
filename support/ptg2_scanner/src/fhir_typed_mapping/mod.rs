@@ -7,6 +7,13 @@
 //! - `TypedPairMapper`: parallel binding/office resolution, exact PostgreSQL `jsonb_build_array::text` SHA-256
 //!   evidence hashing, and binary COPY membership encoding across bounded `Tid Range Scan` chunks.
 
+mod array_codec;
+mod hyperedge_mapper;
+mod hyperedge_producer;
+#[cfg(feature = "python")]
+mod hyperedge_py;
+#[cfg(test)]
+mod hyperedge_tests;
 mod office_inputs;
 mod office_verifier;
 mod pair_mapper;
@@ -14,6 +21,8 @@ mod pair_producer;
 #[cfg(test)]
 mod tests;
 
+pub use hyperedge_mapper::TypedHyperedgeMapper;
+pub use hyperedge_producer::TypedHyperedgeProducer;
 pub use office_inputs::TypedOfficeInputCollector;
 pub use office_verifier::TypedOfficeMatchVerifier;
 pub use pair_mapper::{PairMappingTotals, TypedPairMapper};

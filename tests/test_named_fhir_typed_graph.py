@@ -160,7 +160,7 @@ def _legacy_typed_recipe():
     from process.registry_fhir_catalog_sources import fhir_catalog_source_digest
     from tests.test_registry_typed_source_recipe import _recipe
 
-    recipe = _recipe()
+    recipe = _recipe(descriptor_version=5)
     recipe_by_field = {
         "source_kind": "fhir_typed",
         "source_pin": asdict(recipe.source_pin),
@@ -357,7 +357,7 @@ def test_new_typed_capture_rejects_a_declared_catalog_generation_override():
     from tests.test_registry_typed_source_recipe import _recipe
 
     capture = _recipe().source_pin.capture
-    assert capture["descriptor_version"] == 5
+    assert capture["descriptor_version"] == 6
     with pytest.raises(TypedFHIRGraphError, match="capture_document"):
         validate_typed_capture({**capture, "catalog_generation": "a" * 64})
 
@@ -386,7 +386,7 @@ async def test_load_typed_graph_capture_accepts_legacy_digest_via_row_counts():
     from process.network_fhir_typed_capture import LEGACY_COMMENT, TypedGraphAnchor, load_typed_graph_capture
     from tests.test_registry_typed_source_recipe import _recipe
 
-    capture = _recipe().source_pin.capture
+    capture = _recipe(descriptor_version=5).source_pin.capture
     legacy_capture_by_field = {**capture, "descriptor_version": 4}
     legacy_capture_by_field["content"] = {
         kind: {**entry, "sha256": "9" * 64} for kind, entry in capture["content"].items()

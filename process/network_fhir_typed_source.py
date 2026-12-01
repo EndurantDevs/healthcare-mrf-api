@@ -26,6 +26,7 @@ from process.network_fhir_source_witness_contract import (
 from process.network_fhir_typed_contract import (
     ADDRESS_FIELDS,
     CELL_COLUMNS,
+    HYPEREDGE_KINDS,
     KINDS,
     PAIR_COLUMNS,
     PLAN_TIER_CONTRACT,
@@ -37,6 +38,17 @@ from process.network_fhir_typed_contract import (
     uses_primary_organization_affiliation,
     uses_role_npi_policy,
     validate_graph_document,
+)
+from process.network_fhir_typed_hyperedge import (
+    HYPEREDGE_COLUMNS,
+    HYPEREDGE_DDL,
+    HYPEREDGE_KEYS,
+    HYPEREDGE_PRIMARY_KEYS,
+    HYPEREDGE_UNINDEXED_DDL,
+    HYPEREDGE_UNIQUE_CONSTRAINTS,
+    check_hyperedges_in_replay,
+    hyperedge_pair_counts,
+    produce_stage_hyperedges,
 )
 from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 from process.network_fhir_typed_sql import (
@@ -81,10 +93,17 @@ _RESOURCE_FIELDS = {
     "payload_json",
     "acquired_resource_sha256",
 }
-_DDL = {
+_LEGACY_DDL = {
     "cells": CELL_DDL,
     "addresses": ADDRESS_DDL,
     "pairs": PAIR_DDL,
+    "checks": CHECKER_DDL,
+    "plans": PLAN_EVIDENCE_DDL,
+}
+_DDL = {
+    "cells": CELL_DDL,
+    "addresses": ADDRESS_DDL,
+    **HYPEREDGE_DDL,
     "checks": CHECKER_DDL,
     "plans": PLAN_EVIDENCE_DDL,
 }
@@ -92,12 +111,22 @@ _UNINDEXED_DDL = {
     "cells": CELL_UNINDEXED_DDL,
     "addresses": ADDRESS_UNINDEXED_DDL,
     "pairs": PAIR_UNINDEXED_DDL,
+    **HYPEREDGE_UNINDEXED_DDL,
 }
 _STAGE_PRIMARY_KEYS = {
     "cells": "resource_type,resource_id",
     "addresses": "raw_key",
     "pairs": "resource_type,resource_id,network_source_key,location_resource_id",
+    **HYPEREDGE_PRIMARY_KEYS,
 }
+_VALID_STAGE_TABLE_SETS = (
+    {"cells", "addresses", "pairs"},
+    {"cells", "addresses", "pairs", "checks"},
+    set(_LEGACY_DDL),
+    {"cells", "addresses", *HYPEREDGE_KINDS},
+    {"cells", "addresses", *HYPEREDGE_KINDS, "checks"},
+    set(_DDL),
+)
 _DATE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2}))?"
 )
@@ -119,11 +148,7 @@ async def bind_typed_graph_stage(connection, *, schema_name, table_names, docume
     """Bind the qualified graph names used by the caller's transaction."""
     require(connection.is_in_transaction(), "transaction_required")
     _identifier(schema_name)
-    require(
-        type(table_names) is dict
-        and set(table_names) in ({"cells", "addresses", "pairs"}, {"cells", "addresses", "pairs", "checks"}, set(_DDL)),
-        "tables",
-    )
+    require(type(table_names) is dict and set(table_names) in _VALID_STAGE_TABLE_SETS, "tables")
     for name in table_names.values():
         _identifier(name)
     return TypedFHIRGraphStage(
@@ -139,10 +164,13 @@ def _raw_key(prefix=""):
 
 
 @asynccontextmanager
-async def _workspace(connection, *, plan_tiers=False):
+async def _workspace(connection, *, plan_tiers=False, factored=True):
     """A savepoint owns every temporary object; any incomplete pass restarts from zero."""
     require(connection.is_in_transaction(), "transaction_required")
-    definitions_by_kind = {kind: definition for kind, definition in _DDL.items() if plan_tiers or kind != "plans"}
+    definitions = _DDL if factored else _LEGACY_DDL
+    definitions_by_kind = {
+        kind: definition for kind, definition in definitions.items() if plan_tiers or kind != "plans"
+    }
     names_by_kind = {kind: "fhir_typed_" + kind + "_" + uuid4().hex for kind in definitions_by_kind}
     stage, transaction = None, connection.transaction()
     await drain_operation(transaction.start(), preserve_cancellation=True)
@@ -854,6 +882,10 @@ async def _finalize_stage_table(connection, stage, kind):
     has_deferred_index = kind in stage.deferred_indexes
     if has_deferred_index:
         await connection.execute("ALTER TABLE " + relation + " ADD PRIMARY KEY(" + _STAGE_PRIMARY_KEYS[kind] + ")")
+        if kind in HYPEREDGE_UNIQUE_CONSTRAINTS:
+            await connection.execute(
+                "ALTER TABLE " + relation + " ADD UNIQUE(" + HYPEREDGE_UNIQUE_CONSTRAINTS[kind] + ")"
+            )
         if kind == "addresses":
             await connection.execute("CREATE INDEX ON " + relation + "(address_key)")
         stage.deferred_indexes.discard(kind)
@@ -1216,6 +1248,12 @@ async def _produce_pairs(connection, stage, origin, as_of, *, plan_tiers=False):
 
 
 async def _pairs(connection, stage, origin, as_of, *, checker=False, plan_tiers=False):
+    if "roles" in stage.names:
+        if checker:
+            await check_hyperedges_in_replay(connection, stage, plan_tiers=plan_tiers)
+        else:
+            await produce_stage_hyperedges(connection, stage, origin, as_of, plan_tiers=plan_tiers)
+        return
     if not checker:
         await _produce_pairs(connection, stage, origin, as_of, plan_tiers=plan_tiers)
         return
@@ -1267,6 +1305,39 @@ async def _same_rows(connection, left, right, columns, keys):
     require(await connection.fetchval(query), "raw_graph_differs")
 
 
+async def _verify_flat_against_factored_replay(connection, stage, replay):
+    """Check each stored flat key against its independently derived factors without expanding their product."""
+    expected = await hyperedge_pair_counts(connection, replay)
+    require(expected["rows"] == stage.document["counts"]["pair_rows"], "raw_graph_differs")
+    # All flat keys are unique. Containment and equal cardinality also rule out missing keys.
+    matches = await connection.fetchval(f"""
+        WITH net_members AS MATERIALIZED (
+          SELECT ns.network_set_id,n.network_source_key,e.mult
+          FROM {replay.relation("network_sets")} ns
+          CROSS JOIN LATERAL unnest(ns.network_seqs,ns.network_multiplicities) AS e(seq,mult)
+          JOIN {replay.relation("networks")} n ON n.network_seq=e.seq
+        ),
+        loc_members AS MATERIALIZED (
+          SELECT ls.location_set_id,l.location_resource_id,l.location_id,l.address_key,l.canonical_identity,e.mult
+          FROM {replay.relation("location_sets")} ls
+          CROSS JOIN LATERAL unnest(ls.location_seqs,ls.location_multiplicities) AS e(seq,mult)
+          JOIN {replay.relation("locations")} l ON l.location_seq=e.seq
+        )
+        SELECT NOT EXISTS (
+          SELECT FROM {stage.relation("pairs")} p
+          LEFT JOIN {replay.relation("roles")} r ON r.resource_id=p.resource_id
+            AND r.is_affiliation=(p.resource_type='OrganizationAffiliation')
+          LEFT JOIN net_members nm ON (nm.network_set_id,nm.network_source_key)=(r.network_set_id,p.network_source_key)
+          LEFT JOIN loc_members lm ON (lm.location_set_id,lm.location_resource_id)=(r.location_set_id,p.location_resource_id)
+          WHERE (p.resource_type,p.provider_system,p.provider_id,p.location_id,p.address_key,
+            p.canonical_identity,p.evidence_basis,p.reference_rows) IS DISTINCT FROM
+            (CASE WHEN r.is_affiliation THEN 'OrganizationAffiliation' ELSE 'PractitionerRole' END,
+             'npi',r.provider_id,lm.location_id,lm.address_key,lm.canonical_identity,
+             CASE WHEN r.is_affiliation THEN 'affiliation_network_participant_location' ELSE 'role_network_direct_location' END,
+             nm.mult * lm.mult))""")
+    require(matches, "raw_graph_differs")
+
+
 async def _verify_in_replay(source_export, connection, stage, replay, source_profile, reviewed_origin, as_of):
     origin = source_origin(reviewed_origin)
     has_plan_tiers = stage.document["contract"] == PLAN_TIER_CONTRACT
@@ -1296,6 +1367,10 @@ async def _verify_in_replay(source_export, connection, stage, replay, source_pro
         ("raw_key", *ADDRESS_FIELDS, "address_key", "canonical_identity"),
         ("raw_key",),
     )
+    if "roles" in stage.names and "roles" not in replay.names:
+        # A read-only caller may have precreated only legacy scratch. Compare raw factors directly.
+        await check_hyperedges_in_replay(connection, replay, plan_tiers=has_plan_tiers, compare_to=stage)
+        return total
     await _pairs(
         connection,
         replay,
@@ -1304,13 +1379,21 @@ async def _verify_in_replay(source_export, connection, stage, replay, source_pro
         checker=True,
         **({"plan_tiers": True} if has_plan_tiers else {}),
     )
-    await _same_rows(
-        connection,
-        stage.relation("pairs"),
-        replay.relation("pairs"),
-        PAIR_COLUMNS,
-        ("resource_type", "resource_id", "network_source_key", "location_resource_id"),
-    )
+    if "roles" in stage.names:
+        for kind in HYPEREDGE_KINDS:
+            await _same_rows(
+                connection, stage.relation(kind), replay.relation(kind), HYPEREDGE_COLUMNS[kind], HYPEREDGE_KEYS[kind]
+            )
+    elif "roles" in replay.names:
+        await _verify_flat_against_factored_replay(connection, stage, replay)
+    else:
+        await _same_rows(
+            connection,
+            stage.relation("pairs"),
+            replay.relation("pairs"),
+            PAIR_COLUMNS,
+            ("resource_type", "resource_id", "network_source_key", "location_resource_id"),
+        )
     return total
 
 
@@ -1351,8 +1434,12 @@ async def _empty_tables(connection, stage):
 
 
 async def _counts(connection, stage, total):
-    pair_counts = await connection.fetchrow(
-        "SELECT count(*)::bigint rows,coalesce(sum(reference_rows),0)::bigint refs FROM " + stage.relation("pairs")
+    pair_counts = (
+        await hyperedge_pair_counts(connection, stage)
+        if "roles" in stage.names
+        else await connection.fetchrow(
+            "SELECT count(*)::bigint rows,coalesce(sum(reference_rows),0)::bigint refs FROM " + stage.relation("pairs")
+        )
     )
     cell_counts = await connection.fetchrow(
         "SELECT count(*)::bigint AS projected_rows,"
@@ -1398,7 +1485,8 @@ async def produce_typed_source_graph(
     await _canonicalize(connection, stage)
     await _finalize_stage_table(connection, stage, "addresses")
     await _pairs(connection, stage, origin, as_of, **({"plan_tiers": True} if has_plan_tiers else {}))
-    await _finalize_stage_table(connection, stage, "pairs")
+    for kind in HYPEREDGE_KINDS if "roles" in stage.names else ("pairs",):
+        await _finalize_stage_table(connection, stage, kind)
     counts = await _counts(connection, stage, total)
     role_npi_policy = ROLE_NPI_POLICY if cell_policy.has_role_npi_policy else None
     stage.document = graph_document(
@@ -1414,7 +1502,7 @@ async def produce_typed_source_graph(
 @asynccontextmanager
 async def typed_source_graph(source_export, connection, *, source_profile, reviewed_origin, membership_as_of):
     """Produce and independently verify one transient Source graph; failed/lost scopes restart at zero."""
-    async with _workspace(connection) as stage:
+    async with _workspace(connection, factored=False) as stage:
         document = await produce_typed_source_graph(
             source_export,
             connection,

@@ -43,12 +43,13 @@ from tests.test_network_fhir_source_witness_contract import origin_fields
 from tests.test_registry_fhir_catalog_sources import descriptor as catalog_descriptor
 
 
-def _recipe(*, capture_id=5, tables=None):
-    from process.network_fhir_typed_capture import TABLES
+def _recipe(*, capture_id=5, tables=None, descriptor_version=6):
+    from process.network_fhir_typed_capture import LEGACY_TABLES, TABLES
     from process.registry_fhir_catalog_extraction import RESOURCE_TYPES
     from process.registry_fhir_catalog_observed_source import build_fhir_catalog_observation_descriptor
     from tests.test_registry_fhir_catalog_sources import published_row, read_profile
 
+    capture_tables = LEGACY_TABLES if descriptor_version in {4, 5} else TABLES
     families_by_type = {kind: {"rows": 1 if kind == "PractitionerRole" else 0} for kind in RESOURCE_TYPES}
     catalog = build_fhir_catalog_observation_descriptor(
         read_profile(),
@@ -79,12 +80,12 @@ def _recipe(*, capture_id=5, tables=None):
     schema = PREFIX + UUID(anchor.capture_id).hex
     capture_by_field = {
         "component": "registry_fhir_typed_capture",
-        "descriptor_version": 5,
+        "descriptor_version": descriptor_version,
         "capture_id": anchor.capture_id,
         "observed_at": anchor.observed_at,
         "schema_name": schema,
-        "tables": {kind: {"schema": schema, "name": name} for kind, name in TABLES.items()},
-        "content": {kind: {"rows": 1, "sha256": "b" * 64} for kind in TABLES},
+        "tables": {kind: {"schema": schema, "name": name} for kind, name in capture_tables.items()},
+        "content": {kind: {"rows": 1, "sha256": "b" * 64} for kind in capture_tables},
         "graph": graph,
         "catalog_descriptor": catalog,
     }
@@ -165,7 +166,7 @@ def _typed_v4_document(recipe):
 def test_mixed_retained_inventory_preserves_legacy_wire_bytes():
     tables = catalog_descriptor()["tables"]
     tables["resource"]["name"] = "provider_directory_dataset_resource"
-    retained = _typed_v4_document(_recipe(capture_id=7, tables=tables))
+    retained = _typed_v4_document(_recipe(capture_id=7, tables=tables, descriptor_version=5))
     pin = retained["source_pin"]
     legacy_catalog_by_field = dict(pin["catalog_descriptor"])
     legacy_catalog_by_field["catalog_schema"] = legacy_catalog_by_field.pop("tables")["header"]["schema"]
@@ -173,7 +174,7 @@ def test_mixed_retained_inventory_preserves_legacy_wire_bytes():
     pin["capture"]["catalog_descriptor"] = legacy_catalog_by_field
 
     current = json.loads(canonical_registry_source_recipes((_example(), _recipe())))
-    current.append(_typed_v4_document(_recipe(capture_id=6)))
+    current.append(_typed_v4_document(_recipe(capture_id=6, descriptor_version=5)))
     current.append(retained)
     transport = canonical(sorted(current, key=canonical))
 
@@ -184,7 +185,7 @@ def test_mixed_retained_inventory_preserves_legacy_wire_bytes():
 
 
 def test_retained_inventory_rejects_other_decodable_normalization():
-    document = _typed_v4_document(_recipe())
+    document = _typed_v4_document(_recipe(descriptor_version=5))
     del document["source_pin"]["capture"]["catalog_generation"]
     transport = canonical([document])
 
@@ -427,6 +428,7 @@ async def test_failed_typed_workspace_closes_named_stage_and_terminates_after_fa
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
+    from process.network_fhir_typed_contract import HYPEREDGE_KINDS
     from process.network_fhir_typed_source import _workspace
 
     transaction = SimpleNamespace(
@@ -443,7 +445,7 @@ async def test_failed_typed_workspace_closes_named_stage_and_terminates_after_fa
     with pytest.raises(type(failure)) as raised:
         async with _workspace(connection) as stage:
             assert stage.schema_name == "pg_temp" and stage.active
-            assert set(stage.names) == {"cells", "addresses", "pairs", "checks"}
+            assert set(stage.names) == {"cells", "addresses", *HYPEREDGE_KINDS, "checks"}
             assert all(name.startswith("fhir_typed_" + kind + "_") for kind, name in stage.names.items())
             raise failure
     assert raised.value is failure and stage.active is False
