@@ -652,3 +652,82 @@ async def test_drain_prefetch_task_cancels_in_flight_fetch():
     await asyncio.sleep(0)
     await _drain_prefetch_task(pending_task)
     assert pending_task.cancelled()
+
+
+def _plan_tier_role_witness_row(key_id, payload_extra=None):
+    scope_by_field = {"plan_id": "plan-one", "year": 2026}
+    payload_by_field = {
+        "active": True,
+        "practitioner_ref": "Practitioner/prac-1",
+        "network_refs": ["Organization/net-1", "Organization/net-1"],
+        "location_refs": ["Location/loc-1"],
+        "insurance_plan_refs": ["InsurancePlan/uhcplan-1"],
+        "network_key_id": key_id,
+        "network_tier": "preferred",
+        "plan_scope": scope_by_field,
+        "ignored_blob": {"nested": [1, 2, 3]},
+        **(payload_extra or {}),
+    }
+    selector_by_field = {
+        "insurance_plan_refs": payload_by_field["insurance_plan_refs"],
+        "network_key_id": payload_by_field["network_key_id"],
+        "network_tier": payload_by_field["network_tier"],
+        "plan_scope": payload_by_field["plan_scope"],
+    }
+    encoded_selector = json.dumps(selector_by_field, sort_keys=True, separators=(",", ":"))
+    encoded_payload = json.dumps(payload_by_field, separators=(",", ":"))
+    witness_by_field = {
+        "dataset_id": "ds-1",
+        "resource_type": "PractitionerRole",
+        "resource_id": "role-1",
+        "payload_hash": "a" * 64,
+        "payload_json": encoded_payload,
+        "acquired_resource_sha256": None,
+    }
+    return witness_by_field, encoded_selector
+
+
+def test_plan_tier_copy_cache_paths():
+    """Verify native plan-tier COPY hits cached selectors and falls back cleanly on misses or edge cases."""
+    native = _native()
+    if not hasattr(native, "prepare_typed_plan_tier_copy"):
+        pytest.skip("prepare_typed_plan_tier_copy not built in active extension")
+    key_id = "b" * 64
+    witness_by_field, encoded_selector = _plan_tier_role_witness_row(key_id)
+    scope = ("ds-1", "src-1")
+    kinds = (["InsurancePlan", "PractitionerRole"], ["PractitionerRole"])
+    limits = (False, 8 * 1024**2)
+    selector_cache = native.PlanTierSelectorCache()
+
+    assert native.prepare_typed_plan_tier_copy((witness_by_field,), scope, kinds, None, limits, selector_cache) is None
+    selector_cache.insert(encoded_selector, ["Organization/net-1", "Organization/net-2"])
+    assert len(selector_cache) == 1
+
+    prepared = native.prepare_typed_plan_tier_copy((witness_by_field,), scope, kinds, None, limits, selector_cache)
+    assert prepared is not None
+    copy_bytes, projected_count, last_type, last_id, page_counts = prepared
+    assert projected_count == 1 and (last_type, last_id) == ("PractitionerRole", "role-1")
+    assert page_counts == {"PractitionerRole": 1}
+    assert b"Organization/net-2" in copy_bytes and f"UHCPlanTier/{key_id}".encode() in copy_bytes
+
+    plan_by_field = {
+        **witness_by_field,
+        "resource_type": "InsurancePlan",
+        "resource_id": "uhcplan-1",
+        "payload_json": "{}",
+    }
+    assert native.prepare_typed_plan_tier_copy((plan_by_field,), scope, kinds, None, limits, selector_cache) is None
+
+    forged_by_field, _ = _plan_tier_role_witness_row(key_id, {"network_refs": [f"UHCPlanTier/{key_id}"]})
+    assert native.prepare_typed_plan_tier_copy((forged_by_field,), scope, kinds, None, limits, selector_cache) is None
+
+    non_ascii_by_field, non_ascii_selector = _plan_tier_role_witness_row(key_id, {"network_tier": "tier-\u00e9"})
+    selector_cache.insert(non_ascii_selector, ["Organization/net-2"])
+    assert (
+        native.prepare_typed_plan_tier_copy((non_ascii_by_field,), scope, kinds, None, limits, selector_cache) is None
+    )
+
+    selector_cache.remove(encoded_selector)
+    assert native.prepare_typed_plan_tier_copy((witness_by_field,), scope, kinds, None, limits, selector_cache) is None
+    selector_cache.clear()
+    assert len(selector_cache) == 0

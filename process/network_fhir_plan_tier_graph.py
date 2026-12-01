@@ -56,10 +56,20 @@ def semantic_network_references(payload, plan_references):
     return selected
 
 
+def _native_selector_cache():
+    try:
+        import ptg2_address_canon as native
+    except ImportError:
+        return None
+    cache_cls = getattr(native, "PlanTierSelectorCache", None)
+    return cache_cls() if cache_cls is not None else None
+
+
 class _PlanProjection:
     def __init__(self, connection, table):
         self.connection, self.table = connection, table
         self.cache = OrderedDict()
+        self.native_cache = _native_selector_cache()
 
     async def _plans(self, page):
         records = []
@@ -82,6 +92,12 @@ class _PlanProjection:
             )
         if records:
             await self.connection.copy_records_to_table(self.table, schema_name="pg_temp", records=records)
+
+    def _evict_overflow(self):
+        while len(self.cache) > 4096:
+            evicted_key, _ = self.cache.popitem(last=False)
+            if self.native_cache is not None:
+                self.native_cache.remove(evicted_key)
 
     async def prepare(self, page, source_rows, *, include_references=True):
         """Validate distinct role selectors against original plan evidence before adding references."""
@@ -122,7 +138,10 @@ class _PlanProjection:
                     and _decoded(canonical_plan["plan_scope"]) == scope,
                     "plan_tier_plan_changed",
                 )
-                self.cache[encoded] = _references(_decoded(canonical_plan["network_refs"]))
+                plan_refs = _references(_decoded(canonical_plan["network_refs"]))
+                self.cache[encoded] = plan_refs
+                if self.native_cache is not None:
+                    self.native_cache.insert(encoded, list(plan_refs))
         prepared_rows = source_rows
         if include_references:
             prepared_rows = []
@@ -131,8 +150,7 @@ class _PlanProjection:
                 prepared_rows.append(
                     {**source_row, "plan_network_refs": list(self.cache[selected]) if selected is not None else []}
                 )
-        while len(self.cache) > 4096:
-            self.cache.popitem(last=False)
+        self._evict_overflow()
         return prepared_rows
 
 

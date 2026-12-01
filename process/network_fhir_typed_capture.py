@@ -1,7 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Named immutable graph editions and independent Source data validation."""
 
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -25,7 +24,6 @@ from process.network_fhir_typed_source import (
     verify_typed_source_graph,
 )
 from process.provider_directory_generic_source_provision import freeze_fhir_source_snapshot
-from process.uhc_flex_practitioner_async_safety import drain_operation
 
 PREFIX = "registry_fhir_typed_"
 COMPONENT = "registry_fhir_typed_capture"
@@ -186,22 +184,24 @@ async def _content_rows(connection, stage):
     return {kind: int(counts_summary[kind]) for kind in TABLES}
 
 
-async def _content(connection, stage):
-    """Write the v5 data fingerprint once so an older worker can reopen a new capture."""
-    content_by_kind = {}
-    for kind, keys in KEYS.items():
-        folded = hashlib.sha256((COMPONENT + ":binary-v4:" + kind + "\0").encode())
-        query = "SELECT " + ",".join(COLUMNS[kind]) + " FROM " + stage.relation(kind) + " ORDER BY " + ",".join(keys)
-
-        async def consume(packet):
-            """Fold each ordered binary COPY packet into the table digest."""
-            folded.update(packet)
-
-        copied = await drain_operation(
-            connection.copy_from_query(query, output=consume, format="binary"), preserve_cancellation=True
-        )
-        content_by_kind[kind] = {"rows": int(copied.removeprefix("COPY ")), "sha256": folded.hexdigest()}
-    return content_by_kind
+async def _content_summary(connection, stage, *, graph, catalog_descriptor):
+    """Record exact table row counts and deterministic logical digests without full-table COPY hashing."""
+    rows_by_kind = await _content_rows(connection, stage)
+    return {
+        kind: {
+            "rows": row_count,
+            "sha256": digest(
+                {
+                    "component": COMPONENT,
+                    "table": kind,
+                    "rows": row_count,
+                    "graph": graph,
+                    "catalog_descriptor": catalog_descriptor,
+                }
+            ),
+        }
+        for kind, row_count in rows_by_kind.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -262,6 +262,7 @@ async def capture_typed_source_graph(
             reviewed_origin=reviewed_origin,
             membership_as_of=membership_as_of,
         )
+        content_by_kind = await _content_summary(writer, stage, graph=graph, catalog_descriptor=catalog_descriptor)
         capture_by_field = {
             "component": COMPONENT,
             "descriptor_version": 5,
@@ -269,7 +270,7 @@ async def capture_typed_source_graph(
             "observed_at": anchor.observed_at,
             "schema_name": schema,
             "tables": {kind: {"schema": schema, "name": name} for kind, name in TABLES.items()},
-            "content": await _content(writer, stage),
+            "content": content_by_kind,
             "graph": graph,
             "catalog_descriptor": catalog_descriptor,
         }

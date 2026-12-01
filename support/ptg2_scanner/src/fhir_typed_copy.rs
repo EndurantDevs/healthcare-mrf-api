@@ -21,15 +21,15 @@ use std::fmt;
 
 const CELL_FIELD_COUNT: i16 = 18;
 const PG_TEXT_OID: i32 = 25;
-const PARALLEL_THRESHOLD: usize = 16;
+pub(crate) const PARALLEL_THRESHOLD: usize = 16;
 
-enum CellExtractError {
+pub(crate) enum CellExtractError {
     Fallback,
     Hard(&'static str),
 }
 
 #[derive(Clone, Copy)]
-enum CellKind {
+pub(crate) enum CellKind {
     Entity,
     Location,
     PractitionerRole,
@@ -37,18 +37,18 @@ enum CellKind {
 }
 
 #[derive(Default)]
-struct TypedCellFields<'de> {
-    npi: Option<Cow<'de, str>>,
-    active: Option<bool>,
-    practitioner_ref: Option<Cow<'de, str>>,
-    participating_organization_ref: Option<Cow<'de, str>>,
-    organization_ref: Option<Cow<'de, str>>,
-    network_refs: Vec<Cow<'de, str>>,
-    location_refs: Vec<Cow<'de, str>>,
-    period_start: Option<Cow<'de, str>>,
-    period_end: Option<Cow<'de, str>>,
-    status: Option<Cow<'de, str>>,
-    address: [Option<Cow<'de, str>>; 6],
+pub(crate) struct TypedCellFields<'de> {
+    pub(crate) npi: Option<Cow<'de, str>>,
+    pub(crate) active: Option<bool>,
+    pub(crate) practitioner_ref: Option<Cow<'de, str>>,
+    pub(crate) participating_organization_ref: Option<Cow<'de, str>>,
+    pub(crate) organization_ref: Option<Cow<'de, str>>,
+    pub(crate) network_refs: Vec<Cow<'de, str>>,
+    pub(crate) location_refs: Vec<Cow<'de, str>>,
+    pub(crate) period_start: Option<Cow<'de, str>>,
+    pub(crate) period_end: Option<Cow<'de, str>>,
+    pub(crate) status: Option<Cow<'de, str>>,
+    pub(crate) address: [Option<Cow<'de, str>>; 6],
 }
 
 fn is_pg_exact_int(text: &str) -> bool {
@@ -64,7 +64,7 @@ fn has_nul(text: &str) -> bool {
     text.as_bytes().contains(&0)
 }
 
-struct OptTextSeed;
+pub(crate) struct OptTextSeed;
 
 impl<'de> DeserializeSeed<'de> for OptTextSeed {
     type Value = Option<Cow<'de, str>>;
@@ -105,7 +105,7 @@ impl<'de> DeserializeSeed<'de> for OptTextSeed {
     }
 }
 
-struct OptBoolSeed;
+pub(crate) struct OptBoolSeed;
 
 impl<'de> DeserializeSeed<'de> for OptBoolSeed {
     type Value = Option<bool>;
@@ -131,7 +131,7 @@ impl<'de> DeserializeSeed<'de> for OptBoolSeed {
     }
 }
 
-struct OptTextArraySeed;
+pub(crate) struct OptTextArraySeed;
 
 impl<'de> DeserializeSeed<'de> for OptTextArraySeed {
     type Value = Vec<Cow<'de, str>>;
@@ -199,7 +199,9 @@ impl<'de> DeserializeSeed<'de> for TextItemSeed {
     }
 }
 
-fn parse_raw_npi<'de, E: de::Error>(raw: &'de RawValue) -> Result<Option<Cow<'de, str>>, E> {
+pub(crate) fn parse_raw_npi<'de, E: de::Error>(
+    raw: &'de RawValue,
+) -> Result<Option<Cow<'de, str>>, E> {
     let token = raw.get();
     if token == "null" {
         return Ok(None);
@@ -418,7 +420,7 @@ fn deserialize_object_fields<'de>(
     Ok(fields)
 }
 
-fn encode_cell_fields(
+pub(crate) fn encode_cell_fields(
     row: &WitnessPageRow<'_>,
     kind: CellKind,
     site_id: Option<[u8; 16]>,
@@ -463,7 +465,7 @@ fn encode_cell_fields(
     Ok(out)
 }
 
-fn encode_cell_row(
+pub(crate) fn encode_cell_row(
     row: &WitnessPageRow<'_>,
     source_id: &str,
     affiliation_primary_org_fallback: bool,

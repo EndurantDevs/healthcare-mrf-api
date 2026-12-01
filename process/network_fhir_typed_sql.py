@@ -223,6 +223,31 @@ LOCATION_LOOKUP_INSERT_SQL = (
     "WHERE l.resource_type='Location' AND l.location_status IS DISTINCT FROM 'inactive' "
     "AND a.canonical_identity LIKE '%|street'"
 )
+SUBJECT_STREAM_SQL = (
+    "SELECT p.resource_type::text,p.resource_id::text,p.npi::text FROM {cells} p "
+    "WHERE p.resource_type IN ('Practitioner','Organization') "
+    "AND p.active IS DISTINCT FROM false AND " + _NPI
+)
+NETWORK_STREAM_SQL = (
+    "SELECT resource_id::text FROM {cells} WHERE resource_type='Organization' AND active IS DISTINCT FROM false"
+)
+LOCATION_STREAM_SQL = (
+    "SELECT l.resource_id::text,l.site_id::uuid,a.address_key::uuid,a.canonical_identity::text "
+    "FROM {cells} l JOIN {addresses} a ON " + _ADDRESS_JOIN + " "
+    "WHERE l.resource_type='Location' AND l.location_status IS DISTINCT FROM 'inactive' "
+    "AND a.canonical_identity LIKE '%|street'"
+)
+ROLE_STREAM_SQL = (
+    "SELECT r.resource_type::text,r.resource_id::text,r.npi::text,r.subject_ref::text,"
+    "r.network_refs::text[],r.location_refs::text[] "
+    "FROM {cells} r "
+    "WHERE r.resource_type=$1::text AND r.resource_id>$3::text AND r.resource_id<=$4::text "
+    "AND r.active IS DISTINCT FROM false "
+    "AND r.subject_ref IS NOT NULL "
+    "AND cardinality(r.network_refs)>0 "
+    "AND cardinality(r.location_refs)>0 "
+    "AND " + _ROLE_SCOPE + ' ORDER BY r.resource_id COLLATE "C"'
+)
 
 
 def _producer_role_cte_sql():

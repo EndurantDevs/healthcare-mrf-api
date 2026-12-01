@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import date, datetime
 from uuid import UUID, uuid4
 
+import asyncpg
+
 from process.network_address_projection import _identifier
 from process.network_fhir_plan_tier_graph import PLAN_EVIDENCE_DDL
 from process.network_fhir_retained_capture_contract import registry_location_id
@@ -33,6 +35,7 @@ from process.network_fhir_typed_contract import (
     uses_primary_organization_affiliation,
     validate_graph_document,
 )
+from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 from process.network_fhir_typed_sql import (
     ADDRESS_DDL,
     ADDRESS_UNINDEXED_DDL,
@@ -42,8 +45,10 @@ from process.network_fhir_typed_sql import (
     CHECKER_PAIR_SQL,
     LOCATION_LOOKUP_DDL,
     LOCATION_LOOKUP_INSERT_SQL,
+    LOCATION_STREAM_SQL,
     NETWORK_LOOKUP_DDL,
     NETWORK_LOOKUP_INSERT_SQL,
+    NETWORK_STREAM_SQL,
     PAIR_BULK_ROLE_PAGE_SIZE,
     PAIR_DDL,
     PAIR_ROLE_PAGE_SIZE,
@@ -54,8 +59,10 @@ from process.network_fhir_typed_sql import (
     PRODUCER_PAIR_SQL,
     PRODUCER_PLAN_TIER_PAIR_SQL,
     PROJECT_SQL,
+    ROLE_STREAM_SQL,
     SUBJECT_LOOKUP_DDL,
     SUBJECT_LOOKUP_INSERT_SQL,
+    SUBJECT_STREAM_SQL,
 )
 from process.provider_directory_projection_fhir_values import is_valid_npi
 from process.registry_fhir_catalog_extraction import SOURCE_RESOURCE_ID
@@ -188,7 +195,34 @@ def _page_rows(page, origin, counts, after):
     return wire_rows, after
 
 
-def _call_typed_page_native(native_name, page, origin, counts, after, *, use_primary_org_fallback=False):
+def _typed_page_native_args(native_name, page, origin, counts, after, *, use_primary_org_fallback, extra_args):
+    is_completion_v3 = is_completion_v3_origin(origin)
+    if native_name == "prepare_typed_plan_tier_copy":
+        return (
+            page,
+            (origin.dataset_id, origin.source_id),
+            (list(counts), list(KINDS)),
+            after,
+            (is_completion_v3, 8 * 1024**2),
+            *extra_args,
+        )
+    copy_flags = (
+        (is_completion_v3, True)
+        if native_name == "prepare_typed_fhir_copy_page" and use_primary_org_fallback
+        else is_completion_v3
+    )
+    return (
+        page,
+        (origin.dataset_id, origin.source_id),
+        (list(counts), list(KINDS)),
+        after,
+        copy_flags,
+        8 * 1024**2,
+        *extra_args,
+    )
+
+
+def _call_typed_page_native(native_name, page, origin, counts, after, *, use_primary_org_fallback=False, extra_args=()):
     """Run one native typed-page helper and translate contract errors into `TypedFHIRGraphError`."""
     require(type(page) is tuple and 0 < len(page) <= 1000, "page_bounds")
     try:
@@ -199,21 +233,17 @@ def _call_typed_page_native(native_name, page, origin, counts, after, *, use_pri
         prepare = None
     if prepare is None:
         return None
-    is_completion_v3 = is_completion_v3_origin(origin)
-    copy_flags = (
-        (is_completion_v3, True)
-        if native_name == "prepare_typed_fhir_copy_page" and use_primary_org_fallback
-        else is_completion_v3
+    call_args = _typed_page_native_args(
+        native_name,
+        page,
+        origin,
+        counts,
+        after,
+        use_primary_org_fallback=use_primary_org_fallback,
+        extra_args=extra_args,
     )
     try:
-        prepared = prepare(
-            page,
-            (origin.dataset_id, origin.source_id),
-            (list(counts), list(KINDS)),
-            after,
-            copy_flags,
-            8 * 1024**2,
-        )
+        prepared = prepare(*call_args)
     except TypeError as error:
         if native_name == "prepare_typed_fhir_copy_page" and use_primary_org_fallback and "bool" in str(error):
             return None
@@ -255,6 +285,21 @@ def _prepare_typed_copy_page_fast(page, origin, counts, after, *, use_primary_or
         counts,
         after,
         use_primary_org_fallback=use_primary_org_fallback,
+    )
+
+
+def _prepare_plan_tier_copy_fast(page, origin, counts, after, plan_projection):
+    """Build binary COPY bytes for cached plan-tier role pages in parallel Rust."""
+    native_cache = getattr(plan_projection, "native_cache", None)
+    if native_cache is None:
+        return None
+    return _call_typed_page_native(
+        "prepare_typed_plan_tier_copy",
+        page,
+        origin,
+        counts,
+        after,
+        extra_args=(native_cache,),
     )
 
 
@@ -458,28 +503,35 @@ async def _check_page(connection, stage, rows, base, as_of, *, plan_tiers=False,
             require(copied == "COPY " + str(len(rows)), "copy_count")
 
 
-async def _consume_page(connection, stage, page, origin, counts, after, options):
+def _prepare_copy_page(page, origin, counts, after, options):
+    plan_projection, use_primary_org_fallback = options[3], options[4]
+    if plan_projection is not None:
+        return _prepare_plan_tier_copy_fast(page, origin, counts, after, plan_projection)
+    return _prepare_typed_copy_page_fast(page, origin, counts, after, use_primary_org_fallback=use_primary_org_fallback)
+
+
+async def _consume_page(connection, stage, page, origin, counts, after, options, *, try_fast_copy=True):
     checker, as_of, plan_tiers, plan_projection, use_primary_org_fallback = options
     stage.require_ready(complete=False)
-    if not checker and plan_projection is None:
-        fast_copy = _prepare_typed_copy_page_fast(
-            page, origin, counts, after, use_primary_org_fallback=use_primary_org_fallback
-        )
-        if fast_copy is not None:
-            copy_bytes, projected_count, next_after = fast_copy
-            await _copy_projected_page(connection, stage, copy_bytes, projected_count)
-            return next_after
-        fast = _prepare_typed_page_fast(page, origin, counts, after)
-        if fast is not None:
-            projected_json, projected_count, next_after = fast
-            await _project_page_json(
-                connection,
-                stage,
-                projected_json,
-                projected_count,
-                use_primary_org_fallback=use_primary_org_fallback,
-            )
-            return next_after
+    if not checker:
+        if try_fast_copy:
+            fast_copy = _prepare_copy_page(page, origin, counts, after, options)
+            if fast_copy is not None:
+                copy_bytes, projected_count, next_after = fast_copy
+                await _copy_projected_page(connection, stage, copy_bytes, projected_count)
+                return next_after
+        if plan_projection is None:
+            fast = _prepare_typed_page_fast(page, origin, counts, after)
+            if fast is not None:
+                projected_json, projected_count, next_after = fast
+                await _project_page_json(
+                    connection,
+                    stage,
+                    projected_json,
+                    projected_count,
+                    use_primary_org_fallback=use_primary_org_fallback,
+                )
+                return next_after
     source_rows, next_after = _page_rows(page, origin, counts, after)
     if plan_projection is not None:
         source_rows = await plan_projection.prepare(page, source_rows, include_references=checker)
@@ -534,14 +586,11 @@ async def _drain_prefetch_task(prefetch_task):
 async def _consume_pipelined(iterator, connection, stage, origin, counts, options):
     """Overlap next-page witness fetch/hashing with binary COPY writes after page validation."""
     after, prefetch_task = None, None
-    use_primary_org_fallback = options[4]
     try:
         page = await _next_witness_page(iterator)
         while page is not _STREAM_END:
             stage.require_ready(complete=False)
-            fast_copy = _prepare_typed_copy_page_fast(
-                page, origin, counts, after, use_primary_org_fallback=use_primary_org_fallback
-            )
+            fast_copy = _prepare_copy_page(page, origin, counts, after, options)
             if fast_copy is not None:
                 copy_bytes, projected_count, next_after = fast_copy
                 prefetch_task = asyncio.create_task(_next_witness_page(iterator))
@@ -550,7 +599,7 @@ async def _consume_pipelined(iterator, connection, stage, origin, counts, option
                 page = await prefetch_task
                 prefetch_task = None
                 continue
-            after = await _consume_page(connection, stage, page, origin, counts, after, options)
+            after = await _consume_page(connection, stage, page, origin, counts, after, options, try_fast_copy=False)
             page = await _next_witness_page(iterator)
     finally:
         await _drain_prefetch_task(prefetch_task)
@@ -581,7 +630,7 @@ async def _consume(source_export, connection, stage, profile, reviewed, *, check
         iterator = export["resources"]()
         options = (checker, as_of, plan_tiers, plan_projection, use_primary_org_fallback)
         try:
-            if not checker and plan_projection is None:
+            if not checker:
                 after = await _consume_pipelined(iterator, connection, stage, origin, counts, options)
             else:
                 async for page in iterator:
@@ -889,8 +938,117 @@ async def _pair_lookup_tables(connection, stage):
         yield lookup_relation_by_kind
 
 
+_NATIVE_PAIR_TARGET = 250_000
+_NATIVE_ROLE_INITIAL_LIMIT = 1024
+_NATIVE_ROLE_MIN_LIMIT = 256
+
+
+def _native_pair_producer_cls():
+    try:
+        import ptg2_address_canon as native
+    except ImportError:
+        return None
+    return getattr(native, "TypedPairProducer", None)
+
+
+def _next_native_role_limit(page_limit, pair_count):
+    if pair_count <= 0:
+        return min(PAIR_BULK_ROLE_PAGE_SIZE, page_limit * 2)
+    if pair_count > _NATIVE_PAIR_TARGET:
+        scaled = (page_limit * _NATIVE_PAIR_TARGET) // pair_count
+        return max(_NATIVE_ROLE_MIN_LIMIT, min(page_limit, scaled))
+    if pair_count < _NATIVE_PAIR_TARGET // 2 and page_limit < PAIR_BULK_ROLE_PAGE_SIZE:
+        return min(PAIR_BULK_ROLE_PAGE_SIZE, page_limit * 2)
+    return page_limit
+
+
+async def _has_pair_producer_inputs(connection, stage, producer, *, plan_tiers):
+    relations_by_kind = {"cells": stage.relation("cells"), "addresses": stage.relation("addresses")}
+    await copy_from_query_to_consumer(
+        connection,
+        _bind_sql_relations(SUBJECT_STREAM_SQL, relations_by_kind),
+        consume=producer.feed_subjects_copy_bytes,
+    )
+    if producer.finish_subjects() == 0:
+        return False
+    await copy_from_query_to_consumer(
+        connection,
+        _bind_sql_relations(NETWORK_STREAM_SQL, relations_by_kind),
+        consume=producer.feed_networks_copy_bytes,
+    )
+    if producer.finish_networks() == 0 and not plan_tiers:
+        return False
+    await copy_from_query_to_consumer(
+        connection,
+        _bind_sql_relations(LOCATION_STREAM_SQL, relations_by_kind),
+        consume=producer.feed_locations_copy_bytes,
+    )
+    return producer.finish_locations() > 0
+
+
+async def _copy_native_pair_batches(connection, stage, producer):
+    producer.finish_roles()
+    chunk_pairs = 0
+    while True:
+        copy_bytes, pair_count = await drain_operation(
+            asyncio.to_thread(producer.next_pair_batch_copy_bytes, _NATIVE_PAIR_TARGET),
+            preserve_cancellation=True,
+        )
+        if not pair_count:
+            return chunk_pairs
+        copied = await drain_operation(
+            connection.copy_to_table(
+                stage.names["pairs"],
+                schema_name=stage.schema_name,
+                columns=PAIR_COLUMNS,
+                source=memoryview(copy_bytes),
+                format="binary",
+            ),
+            preserve_cancellation=True,
+        )
+        require(copied == "COPY " + str(pair_count), "pair_copy_count")
+        chunk_pairs += pair_count
+
+
+async def _produce_pairs_native(connection, stage, origin, as_of, *, plan_tiers, producer_cls):
+    """Stream subjects, networks, locations, and roles through Rust into PK-ordered `source_pairs`."""
+    producer = producer_cls(origin.source_uri.rstrip("/"), plan_tiers)
+    if not await _has_pair_producer_inputs(connection, stage, producer, plan_tiers=plan_tiers):
+        return
+    cells_relation = stage.relation("cells")
+    boundary = (
+        "SELECT max(resource_id) FROM (SELECT resource_id FROM "
+        + cells_relation
+        + " WHERE resource_type=$1 AND resource_id>$2 ORDER BY resource_id LIMIT $3) page"
+    )
+    role_stream = _bind_sql_relations(ROLE_STREAM_SQL, {"cells": cells_relation})
+    for resource_type in ("OrganizationAffiliation", "PractitionerRole"):
+        after, page_limit = "", _NATIVE_ROLE_INITIAL_LIMIT
+        while True:
+            last_id = await connection.fetchval(boundary, resource_type, after, page_limit)
+            if last_id is None:
+                break
+            producer.reset_chunk()
+            await copy_from_query_to_consumer(
+                connection,
+                role_stream,
+                resource_type,
+                as_of,
+                after,
+                last_id,
+                consume=producer.feed_roles_copy_bytes,
+            )
+            chunk_pairs = await _copy_native_pair_batches(connection, stage, producer)
+            after = last_id
+            page_limit = _next_native_role_limit(page_limit, chunk_pairs)
+
+
 async def _produce_pairs(connection, stage, origin, as_of, *, plan_tiers=False):
-    """Populate `source_pairs` in bounded role pages against pre-materialized lookup tables."""
+    """Populate `source_pairs` in bounded role pages via Rust binary COPY or pre-materialized SQL lookups."""
+    producer_cls = _native_pair_producer_cls()
+    if producer_cls is not None and isinstance(connection, asyncpg.Connection):
+        await _produce_pairs_native(connection, stage, origin, as_of, plan_tiers=plan_tiers, producer_cls=producer_cls)
+        return
     template = PRODUCER_PLAN_TIER_PAIR_SQL if plan_tiers else PRODUCER_PAIR_SQL
     arguments = (origin.source_uri.rstrip("/"), as_of)
     boundary = (

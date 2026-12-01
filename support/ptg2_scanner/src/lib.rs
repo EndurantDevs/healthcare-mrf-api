@@ -22,6 +22,7 @@ pub mod custom_import_v2_family;
 pub mod dedupe;
 pub mod entity_address_rows;
 pub mod fhir_network_identity;
+pub mod fhir_plan_tier_copy;
 pub mod fhir_typed_copy;
 pub mod fhir_typed_mapping;
 pub mod fhir_witness_page;
@@ -792,6 +793,8 @@ mod python_api {
         m.add_function(wrap_pyfunction!(validate_fhir_witness_page, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_typed_fhir_page, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_typed_fhir_copy_page, m)?)?;
+        m.add_function(wrap_pyfunction!(prepare_typed_plan_tier_copy, m)?)?;
+        m.add_class::<crate::fhir_plan_tier_copy::PlanTierSelectorCache>()?;
         m.add_function(wrap_pyfunction!(fold_stored_resource_roots_page, m)?)?;
         m.add_function(wrap_pyfunction!(compact_json_utf8_len_fits, m)?)?;
         m.add_function(wrap_pyfunction!(canon_version, m)?)?;
@@ -832,6 +835,7 @@ mod python_api {
         m.add_class::<crate::fhir_typed_mapping::TypedOfficeInputCollector>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedOfficeMatchVerifier>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedPairMapper>()?;
+        m.add_class::<crate::fhir_typed_mapping::TypedPairProducer>()?;
         m.add_class::<crate::network_stats::NetworkStatsAggregator>()?;
         m.add_class::<crate::native_provider_mapping::AcaBinaryDemuxer>()?;
         m.add_class::<crate::native_provider_mapping::AcaDemuxSlotReader>()?;

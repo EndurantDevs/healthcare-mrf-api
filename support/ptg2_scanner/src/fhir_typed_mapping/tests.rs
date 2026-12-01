@@ -292,3 +292,346 @@ fn pair_mapper_maps_counts_and_duplicates_identically() {
     assert_eq!(mapper.totals.unmatched_office_pair_rows, 1);
     assert_eq!(mapper.totals.unmatched_office_reference_rows, 5);
 }
+
+fn encode_pg_text_array(items: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if items.is_empty() {
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&25i32.to_be_bytes());
+        return out;
+    }
+    out.extend_from_slice(&1i32.to_be_bytes());
+    out.extend_from_slice(&0i32.to_be_bytes());
+    out.extend_from_slice(&25i32.to_be_bytes());
+    out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+    out.extend_from_slice(&1i32.to_be_bytes());
+    for item in items {
+        write_field(&mut out, item);
+    }
+    out
+}
+
+fn encode_copy_stream(rows: &[Vec<Option<&[u8]>>]) -> Vec<u8> {
+    let mut out = Vec::from(COPY_HEADER);
+    for row in rows {
+        out.extend_from_slice(&(row.len() as i16).to_be_bytes());
+        for field in row {
+            match field {
+                Some(bytes) => write_field(&mut out, bytes),
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn decode_producer_pairs(bytes: &[u8]) -> Vec<(String, String, String, String, String, i64)> {
+    let mut pos = COPY_HEADER.len();
+    let mut decoded = Vec::new();
+    while read_be_i16(bytes, pos) != -1 {
+        assert_eq!(read_be_i16(bytes, pos), 11);
+        pos += 2;
+        let net = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let _sys = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let npi = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let _sid = require_uuid_field(bytes, &mut pos).unwrap().unwrap();
+        let _ak = require_uuid_field(bytes, &mut pos).unwrap().unwrap();
+        let _cid = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let rtype = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let rid = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let loc = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let _ev = require_non_null_field(bytes, &mut pos).unwrap().unwrap();
+        let mult = require_i64_field(bytes, &mut pos).unwrap().unwrap();
+        decoded.push((
+            String::from_utf8(rtype.to_vec()).unwrap(),
+            String::from_utf8(rid.to_vec()).unwrap(),
+            String::from_utf8(net.to_vec()).unwrap(),
+            String::from_utf8(loc.to_vec()).unwrap(),
+            String::from_utf8(npi.to_vec()).unwrap(),
+            mult,
+        ));
+    }
+    decoded
+}
+
+#[test]
+fn pair_producer_expands_sorted_pairs_and_multiplicities() {
+    let site = [1u8; 16];
+    let addr = [2u8; 16];
+    let tier_key = format!("UHCPlanTier/{}", "a".repeat(64));
+    let mut producer = TypedPairProducer::new_inner("https://example.test/fhir/".to_owned(), true);
+    let subjects = encode_copy_stream(&[
+        vec![Some(b"Practitioner"), Some(b"prac-1"), Some(b"1234567893")],
+        vec![Some(b"Organization"), Some(b"org-1"), Some(b"1000000004")],
+    ]);
+    for chunk in subjects.chunks(7) {
+        producer.feed_subjects_bytes(chunk).unwrap();
+    }
+    producer.finish_subjects_inner().unwrap();
+
+    let networks = encode_copy_stream(&[vec![Some(b"net-b")], vec![Some(b"net-a")]]);
+    producer.feed_networks_bytes(&networks).unwrap();
+    producer.finish_networks_inner().unwrap();
+
+    let locations = encode_copy_stream(&[
+        vec![
+            Some(b"loc-2"),
+            Some(&site),
+            Some(&addr),
+            Some(b"v2|l2|street"),
+        ],
+        vec![
+            Some(b"loc-1"),
+            Some(&site),
+            Some(&addr),
+            Some(b"v2|l1|street"),
+        ],
+    ]);
+    producer.feed_locations_bytes(&locations).unwrap();
+    producer.finish_locations_inner().unwrap();
+
+    let net_arr = encode_pg_text_array(&[
+        b"Organization/net-b",
+        b"https://example.test/fhir/Organization/net-b",
+        b"Organization/net-a",
+        b"Organization/missing",
+        tier_key.as_bytes(),
+    ]);
+    let loc_arr = encode_pg_text_array(&[
+        b"Location/loc-2",
+        b"https://example.test/fhir/Location/loc-1",
+        b"Location/loc-1",
+    ]);
+    let roles = encode_copy_stream(&[
+        vec![
+            Some(b"OrganizationAffiliation"),
+            Some(b"aff-1"),
+            Some(b"1000000004"),
+            Some(b"Organization/org-1"),
+            Some(&encode_pg_text_array(&[b"Organization/net-a"])),
+            Some(&encode_pg_text_array(&[b"Location/loc-1"])),
+        ],
+        vec![
+            Some(b"PractitionerRole"),
+            Some(b"role-1"),
+            None,
+            Some(b"https://example.test/fhir/Practitioner/prac-1"),
+            Some(&net_arr),
+            Some(&loc_arr),
+        ],
+        vec![
+            Some(b"PractitionerRole"),
+            Some(b"role-mismatch-npi"),
+            Some(b"1000000004"),
+            Some(b"Practitioner/prac-1"),
+            Some(&net_arr),
+            Some(&loc_arr),
+        ],
+    ]);
+    producer.reset_chunk_inner();
+    for chunk in roles.chunks(13) {
+        producer.feed_roles_bytes(chunk).unwrap();
+    }
+    producer.finish_roles_inner().unwrap();
+    let (bytes, count) = producer.next_batch_bytes(250_000).unwrap();
+    assert_eq!(count, 7);
+    assert!(bytes.starts_with(COPY_HEADER));
+    assert!(bytes.ends_with(&(-1i16).to_be_bytes()));
+    assert_eq!(producer.next_batch_bytes(250_000).unwrap(), (Vec::new(), 0));
+    assert_eq!(
+        decode_producer_pairs(&bytes),
+        vec![
+            (
+                "OrganizationAffiliation".to_owned(),
+                "aff-1".to_owned(),
+                "net-a".to_owned(),
+                "loc-1".to_owned(),
+                "1000000004".to_owned(),
+                1,
+            ),
+            (
+                "PractitionerRole".to_owned(),
+                "role-1".to_owned(),
+                tier_key.clone(),
+                "loc-1".to_owned(),
+                "1234567893".to_owned(),
+                2,
+            ),
+            (
+                "PractitionerRole".to_owned(),
+                "role-1".to_owned(),
+                tier_key,
+                "loc-2".to_owned(),
+                "1234567893".to_owned(),
+                1,
+            ),
+            (
+                "PractitionerRole".to_owned(),
+                "role-1".to_owned(),
+                "net-a".to_owned(),
+                "loc-1".to_owned(),
+                "1234567893".to_owned(),
+                2,
+            ),
+            (
+                "PractitionerRole".to_owned(),
+                "role-1".to_owned(),
+                "net-a".to_owned(),
+                "loc-2".to_owned(),
+                "1234567893".to_owned(),
+                1,
+            ),
+            (
+                "PractitionerRole".to_owned(),
+                "role-1".to_owned(),
+                "net-b".to_owned(),
+                "loc-1".to_owned(),
+                "1234567893".to_owned(),
+                4,
+            ),
+            (
+                "PractitionerRole".to_owned(),
+                "role-1".to_owned(),
+                "net-b".to_owned(),
+                "loc-2".to_owned(),
+                "1234567893".to_owned(),
+                2,
+            ),
+        ]
+    );
+}
+
+#[test]
+fn pair_producer_ignores_plan_tier_refs_when_disabled() {
+    let site = [1u8; 16];
+    let addr = [2u8; 16];
+    let tier_key = format!("UHCPlanTier/{}", "b".repeat(64));
+    let mut producer = TypedPairProducer::new_inner("https://example.test/fhir".to_owned(), false);
+    producer
+        .feed_subjects_bytes(&encode_copy_stream(&[vec![
+            Some(b"Practitioner"),
+            Some(b"prac-1"),
+            Some(b"1234567893"),
+        ]]))
+        .unwrap();
+    producer.finish_subjects_inner().unwrap();
+    producer
+        .feed_networks_bytes(&encode_copy_stream(&[vec![Some(b"net-a")]]))
+        .unwrap();
+    producer.finish_networks_inner().unwrap();
+    producer
+        .feed_locations_bytes(&encode_copy_stream(&[vec![
+            Some(b"loc-1"),
+            Some(&site),
+            Some(&addr),
+            Some(b"v2|l1|street"),
+        ]]))
+        .unwrap();
+    producer.finish_locations_inner().unwrap();
+    let roles = encode_copy_stream(&[vec![
+        Some(b"PractitionerRole"),
+        Some(b"role-1"),
+        None,
+        Some(b"Practitioner/prac-1"),
+        Some(&encode_pg_text_array(&[tier_key.as_bytes()])),
+        Some(&encode_pg_text_array(&[b"Location/loc-1"])),
+    ]]);
+    producer.reset_chunk_inner();
+    producer.feed_roles_bytes(&roles).unwrap();
+    producer.finish_roles_inner().unwrap();
+    let (bytes, count) = producer.next_batch_bytes(250_000).unwrap();
+    assert_eq!(count, 0);
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn pair_producer_streams_single_high_fanout_role_in_bounded_batches() {
+    let site = [5u8; 16];
+    let addr = [6u8; 16];
+    let mut producer = TypedPairProducer::new_inner("https://example.test/fhir".to_owned(), false);
+    producer
+        .feed_subjects_bytes(&encode_copy_stream(&[vec![
+            Some(b"Practitioner"),
+            Some(b"prac-1"),
+            Some(b"1234567893"),
+        ]]))
+        .unwrap();
+    producer.finish_subjects_inner().unwrap();
+
+    let net_ids: Vec<String> = (0..10).map(|idx| format!("net-{idx:02}")).collect();
+    let loc_ids: Vec<String> = (0..10).map(|idx| format!("loc-{idx:02}")).collect();
+    let net_rows: Vec<Vec<Option<&[u8]>>> =
+        net_ids.iter().map(|id| vec![Some(id.as_bytes())]).collect();
+    producer
+        .feed_networks_bytes(&encode_copy_stream(&net_rows))
+        .unwrap();
+    producer.finish_networks_inner().unwrap();
+
+    let loc_rows: Vec<Vec<Option<&[u8]>>> = loc_ids
+        .iter()
+        .map(|id| {
+            vec![
+                Some(id.as_bytes()),
+                Some(&site[..]),
+                Some(&addr[..]),
+                Some(b"v2|addr|street"),
+            ]
+        })
+        .collect();
+    producer
+        .feed_locations_bytes(&encode_copy_stream(&loc_rows))
+        .unwrap();
+    producer.finish_locations_inner().unwrap();
+
+    let net_refs: Vec<String> = net_ids
+        .iter()
+        .map(|id| format!("Organization/{id}"))
+        .collect();
+    let loc_refs: Vec<String> = loc_ids.iter().map(|id| format!("Location/{id}")).collect();
+    let net_slices: Vec<&[u8]> = net_refs.iter().map(String::as_bytes).collect();
+    let loc_slices: Vec<&[u8]> = loc_refs.iter().map(String::as_bytes).collect();
+    let roles = encode_copy_stream(&[vec![
+        Some(b"PractitionerRole"),
+        Some(b"role-high-fanout"),
+        None,
+        Some(b"Practitioner/prac-1"),
+        Some(&encode_pg_text_array(&net_slices)),
+        Some(&encode_pg_text_array(&loc_slices)),
+    ]]);
+    producer.reset_chunk_inner();
+    producer.feed_roles_bytes(&roles).unwrap();
+    producer.finish_roles_inner().unwrap();
+
+    let mut batch_counts = Vec::new();
+    let mut all_decoded = Vec::new();
+    loop {
+        let (bytes, count) = producer.next_batch_bytes(17).unwrap();
+        if count == 0 {
+            assert!(bytes.is_empty());
+            break;
+        }
+        assert!(count <= 17);
+        assert!(bytes.starts_with(COPY_HEADER));
+        assert!(bytes.ends_with(&(-1i16).to_be_bytes()));
+        batch_counts.push(count);
+        all_decoded.extend(decode_producer_pairs(&bytes));
+    }
+    assert_eq!(batch_counts, vec![17, 17, 17, 17, 17, 15]);
+    assert_eq!(all_decoded.len(), 100);
+    let mut expected = Vec::new();
+    for net in &net_ids {
+        for loc in &loc_ids {
+            expected.push((
+                "PractitionerRole".to_owned(),
+                "role-high-fanout".to_owned(),
+                net.clone(),
+                loc.clone(),
+                "1234567893".to_owned(),
+                1,
+            ));
+        }
+    }
+    assert_eq!(all_decoded, expected);
+}
