@@ -87,6 +87,16 @@ class CompactNetworkLayout:
         """Return network_stats_schema only when GIN state array indexes are published."""
         return self.network_stats_schema if getattr(self, "_network_stats_state_gin", False) else None
 
+    @property
+    def slice_contract_version(self) -> int:
+        """Return the published slice storage contract version (1=edge heap, 2=office dict + int4[])."""
+        return getattr(self, "_slice_contract_version", 1)
+
+    @property
+    def edge_table_name(self) -> str:
+        """Return the per-artifact companion relation name for the active slice contract."""
+        return "network_office_dict" if self.slice_contract_version == 2 else "network_office_edge"
+
     def __post_init__(self):
         if (
             type(self.ref_map) is not CompactAddressRelation
@@ -99,7 +109,7 @@ class CompactNetworkLayout:
             raise ValueError("Compact layout relation roles are invalid")
         candidates = tuple(artifact.candidate_id for artifact in self.artifacts)
         relations = [(self.ref_map.schema_name, self.ref_map.table_name), (self.base.schema_name, self.base.table_name)]
-        relations.extend((artifact.schema_name, "network_office_edge") for artifact in self.artifacts)
+        relations.extend((artifact.schema_name, self.edge_table_name) for artifact in self.artifacts)
         if self.custom is not None:
             relations.append((self.custom.schema_name, self.custom.table_name))
         if candidates != tuple(sorted(set(candidates))) or len(relations) != len(set(relations)):
@@ -162,11 +172,43 @@ def _rotated_search_sources(sources, layout, candidate):
     return {**sources, "base": asdict(layout.base)} if {built_from, layout.base} <= names else sources
 
 
+def bind_compact_slice_contract(layout, version: int):
+    """Attach the verified slice storage contract version without altering layout serialization."""
+    if type(layout) is not CompactNetworkLayout:
+        raise ValueError("Compact layout is required")
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Compact slice contract version is invalid")
+    if version == 2 and len(layout.artifacts) > 1:
+        raise ValueError("Compact slice contract v2 requires a single self-contained artifact")
+    object.__setattr__(layout, "_slice_contract_version", version)
+    return layout
+
+
+def replace_compact_layout_base(layout, base):
+    """Return a copy of layout with a rotated base while preserving bound side-channel attributes."""
+    from dataclasses import replace
+
+    updated = replace(layout, base=base)
+    for attr in (
+        "_slice_contract_version",
+        "_geo_search",
+        "_city_search",
+        "_network_search",
+        "_network_stats_schema",
+        "_network_stats_state_gin",
+    ):
+        if hasattr(layout, attr):
+            object.__setattr__(updated, attr, getattr(layout, attr))
+    return updated
+
+
 def bind_compact_geo_search_candidate(layout, candidate):
     """Bind an optional receipt after the caller authenticates candidate custody."""
+    from process.network_compact_readiness import slice_contract_version
     from process.network_geo_search import geo_search_receipt, geo_search_relation
     from process.network_stats_contract import has_network_stats_state_gin, network_stats_receipt, network_stats_schema
 
+    bind_compact_slice_contract(layout, slice_contract_version(candidate))
     search = geo_search_receipt(candidate)
     sources = None
     if search is not None:

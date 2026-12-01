@@ -238,8 +238,14 @@ async def _build_npi_stage(
         await connection.execute(f"ANALYZE {npi_stage}")
 
 
-async def _office_county_projection(connection, layout: CompactNetworkLayout) -> tuple[str, str]:
+async def _office_county_projection(connection, schema_name: str, layout: CompactNetworkLayout) -> tuple[str, str]:
     """Build the optional county_fips expression and LEFT JOIN clause for practice offices."""
+    geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
+    if await _has_column(connection, geo_table, "county_fips"):
+        county_expr = """CASE
+            WHEN NULLIF(btrim(g.county_fips), '') ~ '^[0-9]{5}$' THEN btrim(g.county_fips) COLLATE "C"
+        END"""
+        return county_expr, ""
     base_table = _qualified(layout.base.schema_name, layout.base.table_name)
     has_base_county = await _has_column(connection, base_table, "county_fips")
     if has_base_county and layout.custom is not None:
@@ -264,7 +270,7 @@ async def _office_county_projection(connection, layout: CompactNetworkLayout) ->
 async def _build_office_stage(connection, schema_name: str, layout: CompactNetworkLayout) -> None:
     """Stage practice office coordinates, county FIPS and deduplicated specialty IDs."""
     geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
-    county_expr, county_join = await _office_county_projection(connection, layout)
+    county_expr, county_join = await _office_county_projection(connection, schema_name, layout)
     await connection.execute(office_stage_sql(schema_name, geo_table, county_expr, county_join))
     office_stage = _qualified(schema_name, OFFICE_STAGE)
     await connection.execute(f"ALTER TABLE {office_stage} ADD PRIMARY KEY (location_key)")
@@ -312,7 +318,7 @@ async def _stream_native_reference_inputs(
     tax_map = _qualified(schema_name, TAX_MAP_STAGE)
     npi_stage = _qualified(schema_name, NPI_STAGE)
     geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
-    county_expr, county_join = await _office_county_projection(connection, layout)
+    county_expr, county_join = await _office_county_projection(connection, schema_name, layout)
     await copy_from_query_to_consumer(
         connection,
         f"SELECT int_code, specialty_ids FROM {tax_map} WHERE int_code IS NOT NULL",
@@ -328,6 +334,13 @@ async def _stream_native_reference_inputs(
         office_stream_query_sql(geo_table, county_expr, county_join),
         consume=aggregator.feed_office_copy_bytes,
     )
+    if layout.slice_contract_version == 2:
+        dict_table = _qualified(schema_name, "network_office_dict")
+        await copy_from_query_to_consumer(
+            connection,
+            f"SELECT office_id, location_key FROM ONLY {dict_table}",
+            consume=aggregator.feed_office_dict_copy_bytes,
+        )
 
 
 async def _stream_native_batch_inputs(
@@ -343,17 +356,24 @@ async def _stream_native_batch_inputs(
     ref_table = _qualified(schema_name, "network_slice_ref")
     po_stage = _qualified(schema_name, PO_NPI_STAGE)
     range_filter = "" if net_range is None else f" WHERE network_id BETWEEN {int(net_range[0])} AND {int(net_range[1])}"
-    await copy_from_query_to_consumer(
-        connection,
-        f"SELECT network_id, artifact_candidate_id, slice_id FROM ONLY {ref_table}{range_filter}",
-        consume=aggregator.feed_slice_ref_copy_bytes,
-    )
     if has_provider_only:
         await copy_from_query_to_consumer(
             connection,
             f"SELECT network_id, npi FROM {po_stage}{range_filter}",
             consume=aggregator.feed_po_copy_bytes,
         )
+    if layout.slice_contract_version == 2:
+        await copy_from_query_to_consumer(
+            connection,
+            f"SELECT network_id, office_ids FROM ONLY {ref_table}{range_filter}",
+            consume=aggregator.feed_slice_v2_copy_bytes,
+        )
+        return
+    await copy_from_query_to_consumer(
+        connection,
+        f"SELECT network_id, artifact_candidate_id, slice_id FROM ONLY {ref_table}{range_filter}",
+        consume=aggregator.feed_slice_ref_copy_bytes,
+    )
     for artifact_idx, artifact in enumerate(layout.artifacts):
         artifact_edges = _qualified(artifact.schema_name, "network_office_edge")
         if net_range is None:
@@ -507,6 +527,23 @@ async def _populate_network_batch(
         await connection.execute(sql_by_step["net_spec"])
 
 
+def _batch_edge_arms_sql(ref_table: str, layout: CompactNetworkLayout) -> str:
+    if layout.slice_contract_version == 2:
+        return " UNION ALL ".join(
+            f"""SELECT r.network_id, d.location_key FROM ONLY {ref_table} r
+                CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id)
+                JOIN ONLY {_qualified(artifact.schema_name, "network_office_dict")} d ON d.office_id = o.office_id
+                WHERE r.artifact_candidate_id = ${idx}::uuid AND r.network_id BETWEEN $1::integer AND $2::integer"""
+            for idx, artifact in enumerate(layout.artifacts, 3)
+        )
+    return " UNION ALL ".join(
+        f"""SELECT r.network_id, e.location_key FROM ONLY {ref_table} r
+            JOIN ONLY {_qualified(artifact.schema_name, "network_office_edge")} e ON e.slice_id = r.slice_id
+            WHERE r.artifact_candidate_id = ${idx}::uuid AND r.network_id BETWEEN $1::integer AND $2::integer"""
+        for idx, artifact in enumerate(layout.artifacts, 3)
+    )
+
+
 async def _aggregate_all_network_batches(
     connection, schema_name: str, layout: CompactNetworkLayout, *, has_provider_only: bool
 ) -> None:
@@ -521,12 +558,7 @@ async def _aggregate_all_network_batches(
     office_stage = _qualified(schema_name, OFFICE_STAGE)
     batch_nets = _qualified(schema_name, BATCH_NETWORKS_STAGE)
     batch_offices = _qualified(schema_name, BATCH_OFFICES_STAGE)
-    edge_arms = " UNION ALL ".join(
-        f"""SELECT r.network_id, e.location_key FROM ONLY {ref_table} r
-            JOIN ONLY {_qualified(artifact.schema_name, "network_office_edge")} e ON e.slice_id = r.slice_id
-            WHERE r.artifact_candidate_id = ${idx}::uuid AND r.network_id BETWEEN $1::integer AND $2::integer"""
-        for idx, artifact in enumerate(layout.artifacts, 3)
-    )
+    edge_arms = _batch_edge_arms_sql(ref_table, layout)
     po_net_union = (
         f"UNION SELECT DISTINCT network_id FROM {po_stage} WHERE network_id BETWEEN $1::integer AND $2::integer"
         if has_provider_only
@@ -602,8 +634,35 @@ async def _index_and_verify(connection, schema_name: str) -> dict[str, int]:
     }
 
 
+async def _build_stats_tables(connection, schema_name: str, layout: CompactNetworkLayout, native_aggregator_cls):
+    from process.network_phase_transactions import build_settings_scope, commit_phase
+
+    async with build_settings_scope(connection):
+        # Partial stats tables from an interrupted phased build are rebuilt from scratch.
+        await connection.execute(
+            "DROP TABLE IF EXISTS " + ",".join(_qualified(schema_name, name) for name in STATS_TABLE_ORDER)
+        )
+        for table_sql in create_stats_tables_sql(schema_name):
+            await connection.execute(table_sql)
+        await _populate_specialty_dimension(connection, schema_name, layout)
+        has_provider_only = await _has_prepared_provider_only_stage(
+            connection, schema_name, layout, is_native_mode=native_aggregator_cls is not None
+        )
+        # Release any shared reference table locks before heavy aggregation and index builds.
+        await commit_phase(connection)
+        if native_aggregator_cls is not None:
+            await _aggregate_native_stats(
+                connection, schema_name, layout, native_aggregator_cls, has_provider_only=has_provider_only
+            )
+        else:
+            await _aggregate_all_network_batches(connection, schema_name, layout, has_provider_only=has_provider_only)
+        await _drop_stage_tables(connection, schema_name)
+        return await _index_and_verify(connection, schema_name)
+
+
 async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, layout: CompactNetworkLayout) -> dict:
     """Build precomputed per-network statistics inside the caller's open candidate transaction."""
+    from process.network_phase_transactions import phase_savepoint
     from process.registry_network_import_progress import network_publication_step
 
     require_stats_condition(
@@ -617,28 +676,16 @@ async def prepare_network_stats(connection, copy_target: MembershipCopyTarget, l
         await connection.fetchval("SELECT to_regclass($1::text) IS NOT NULL", _qualified(schema_name, GEO_SEARCH_TABLE))
     )
     require_stats_condition(has_geo, "network_geo_search is required before preparing network_stats")
-    from process.network_phase_transactions import build_settings_scope
-
     await network_publication_step("Building network statistics")
     native_aggregator_cls = _select_native_stats_aggregator(connection)
-    async with connection.transaction():
-        async with build_settings_scope(connection):
-            for table_sql in create_stats_tables_sql(schema_name):
-                await connection.execute(table_sql)
-            await _populate_specialty_dimension(connection, schema_name, layout)
-            has_provider_only = await _has_prepared_provider_only_stage(
-                connection, schema_name, layout, is_native_mode=native_aggregator_cls is not None
-            )
-            if native_aggregator_cls is not None:
-                await _aggregate_native_stats(
-                    connection, schema_name, layout, native_aggregator_cls, has_provider_only=has_provider_only
-                )
-            else:
-                await _aggregate_all_network_batches(
-                    connection, schema_name, layout, has_provider_only=has_provider_only
-                )
-            await _drop_stage_tables(connection, schema_name)
-            counts_by_name = await _index_and_verify(connection, schema_name)
+    if (
+        native_aggregator_cls is not None
+        and layout.slice_contract_version == 2
+        and not hasattr(native_aggregator_cls, "feed_office_dict_copy_bytes")
+    ):
+        native_aggregator_cls = None
+    async with phase_savepoint(connection):
+        counts_by_name = await _build_stats_tables(connection, schema_name, layout, native_aggregator_cls)
         index_entries = await fetch_network_stats_index_records(connection, schema_name)
         descriptor_by_field = {
             "contract": CONTRACT,

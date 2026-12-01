@@ -437,3 +437,110 @@ fn multi_batch_aggregation_matches_single_pass_across_shared_slices() {
         parse_copy_tuples(&expected.state_specialty_copy)
     );
 }
+
+#[test]
+fn v2_office_dict_and_slice_arrays_match_v1_outputs() {
+    let art_id = "00000000-0000-4000-8000-000000000001";
+    let art_bytes = crate::fhir_typed_mapping::parse_uuid_str(art_id).unwrap();
+    let shared_slice =
+        crate::fhir_typed_mapping::parse_uuid_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let tax_stream = build_copy_stream(vec![vec![
+        Some(101i32.to_be_bytes().to_vec()),
+        Some(encode_int4_array(&[Some(1), Some(20001)])),
+    ]]);
+    let npi_stream = build_copy_stream(vec![vec![
+        Some(1_000_000_001i64.to_be_bytes().to_vec()),
+        Some(1i16.to_be_bytes().to_vec()),
+        Some(encode_int4_array(&[Some(1), Some(20001)])),
+        Some(encode_int4_array(&[Some(1)])),
+    ]]);
+    let office_stream = build_copy_stream(vec![vec![
+        Some(b"loc_shared".to_vec()),
+        Some(1_000_000_001i64.to_be_bytes().to_vec()),
+        Some([0x55u8; 16].to_vec()),
+        Some(b"CA".to_vec()),
+        Some(b"90210".to_vec()),
+        Some(b"06037".to_vec()),
+        Some(encode_int4_array(&[Some(101)])),
+    ]]);
+    let edge_stream = build_copy_stream(vec![vec![
+        Some(shared_slice.to_vec()),
+        Some(b"loc_shared".to_vec()),
+    ]]);
+
+    let mut v1 = NetworkStatsAggregator::new_inner(&[art_id.to_string()]).unwrap();
+    v1.feed_tax_map_inner(&tax_stream).unwrap();
+    v1.feed_npi_inner(&npi_stream).unwrap();
+    v1.feed_office_inner(&office_stream).unwrap();
+    v1.feed_slice_ref_inner(&build_copy_stream(vec![
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(art_bytes.to_vec()),
+            Some(shared_slice.to_vec()),
+        ],
+        vec![
+            Some(20i32.to_be_bytes().to_vec()),
+            Some(art_bytes.to_vec()),
+            Some(shared_slice.to_vec()),
+        ],
+    ]))
+    .unwrap();
+    v1.begin_edge_artifact_inner(0).unwrap();
+    v1.feed_edge_inner(&edge_stream).unwrap();
+    v1.finish_edge_artifact_inner().unwrap();
+    let expected = v1.finish_inner().unwrap();
+
+    // v2 single pass + multi-batch pass using office dictionary + int4[] slice arrays.
+    let dict_stream = build_copy_stream(vec![
+        vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(b"loc_shared".to_vec()),
+        ],
+        vec![
+            Some(2i32.to_be_bytes().to_vec()),
+            Some(b"loc_unlisted".to_vec()),
+        ],
+    ]);
+    let mut v2 = NetworkStatsAggregator::new_inner(&[art_id.to_string()]).unwrap();
+    v2.feed_tax_map_inner(&tax_stream).unwrap();
+    v2.feed_npi_inner(&npi_stream).unwrap();
+    v2.feed_office_inner(&office_stream).unwrap();
+    v2.feed_office_dict_inner(&dict_stream).unwrap();
+    v2.feed_slice_v2_inner(&build_copy_stream(vec![
+        vec![
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(1), Some(2)])),
+        ],
+        vec![
+            Some(20i32.to_be_bytes().to_vec()),
+            Some(encode_int4_array(&[Some(1)])),
+        ],
+    ]))
+    .unwrap();
+    let actual_v2 = v2.finish_inner().unwrap();
+    assert_eq!(actual_v2.summary_copy, expected.summary_copy);
+    assert_eq!(actual_v2.state_copy, expected.state_copy);
+    assert_eq!(actual_v2.specialty_copy, expected.specialty_copy);
+    assert_eq!(
+        actual_v2.state_specialty_copy,
+        expected.state_specialty_copy
+    );
+
+    let mut v2_batched = NetworkStatsAggregator::new_inner(&[art_id.to_string()]).unwrap();
+    v2_batched.feed_tax_map_inner(&tax_stream).unwrap();
+    v2_batched.feed_npi_inner(&npi_stream).unwrap();
+    v2_batched.feed_office_inner(&office_stream).unwrap();
+    v2_batched.feed_office_dict_inner(&dict_stream).unwrap();
+    let mut summary_rows = Vec::new();
+    for net_id in [10i32, 20i32] {
+        v2_batched
+            .feed_slice_v2_inner(&build_copy_stream(vec![vec![
+                Some(net_id.to_be_bytes().to_vec()),
+                Some(encode_int4_array(&[Some(1)])),
+            ]]))
+            .unwrap();
+        let batch_out = v2_batched.finish_batch_inner().unwrap();
+        summary_rows.extend(parse_copy_tuples(&batch_out.summary_copy));
+    }
+    assert_eq!(summary_rows, parse_copy_tuples(&expected.summary_copy));
+}

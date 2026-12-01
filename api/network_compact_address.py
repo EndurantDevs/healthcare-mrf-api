@@ -32,18 +32,40 @@ def compact_address_read_relations(layout):
     if layout.artifacts:
         relations.append(layout.ref_map)
         relations.extend(
-            CompactAddressRelation(artifact.schema_name, "network_office_edge") for artifact in layout.artifacts
+            CompactAddressRelation(artifact.schema_name, layout.edge_table_name) for artifact in layout.artifacts
         )
     return tuple(relations)
 
 
 def _membership_arms(layout, *, selected, location_lookup=False):
     arms = []
+    ref_map = _relation(layout.ref_map)
+    selector = "AND ref.network_id=ANY(CAST(:_canonical_network_ids AS integer[]))" if selected else ""
     for index, artifact in enumerate(layout.artifacts):
-        ref_map = _relation(layout.ref_map)
-        edge = compact_identifier(artifact.schema_name) + ".network_office_edge"
-        selector = "AND ref.network_id=ANY(CAST(:_canonical_network_ids AS integer[]))" if selected else ""
         artifact_filter = f"ref.artifact_candidate_id=CAST(:_compact_artifact_{index} AS uuid)"
+        if layout.slice_contract_version == 2:
+            dict_table = compact_identifier(artifact.schema_name) + ".network_office_dict"
+            if selected and location_lookup:
+                arms.append(f"""SELECT d.location_key FROM ONLY {dict_table} d
+                    WHERE d.location_key=office.location_key AND EXISTS(
+                        SELECT 1 FROM ONLY {ref_map} ref
+                        WHERE {artifact_filter} {selector}
+                        AND ref.office_bucket=(get_byte(sha256(convert_to(office.location_key,'UTF8')),0)&63)
+                        AND d.office_id=ANY(ref.office_ids)
+                    )""")
+            elif selected:
+                arms.append(f"""SELECT d.location_key FROM ONLY {ref_map} ref
+                    CROSS JOIN LATERAL unnest(ref.office_ids) AS o(office_id)
+                    JOIN ONLY {dict_table} d ON d.office_id=o.office_id
+                    WHERE {artifact_filter} {selector}""")
+            else:
+                arms.append(f"""SELECT ref.network_id FROM ONLY {dict_table} d
+                    JOIN ONLY {ref_map} ref
+                      ON ref.office_bucket=(get_byte(sha256(convert_to(office.location_key,'UTF8')),0)&63)
+                     AND d.office_id=ANY(ref.office_ids)
+                    WHERE d.location_key=office.location_key AND {artifact_filter}""")
+            continue
+        edge = compact_identifier(artifact.schema_name) + ".network_office_edge"
         if selected and location_lookup:
             # Probe the location index once with all selected slices in its bucket.
             arms.append(f"""SELECT edge.location_key FROM ONLY {edge} edge

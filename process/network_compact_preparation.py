@@ -78,6 +78,7 @@ async def _save_address_artifact(connection, copy_target, candidate, artifact, c
 _UNFINISHED_OUTPUTS = (
     "network_slice_ref",
     "network_office_edge",
+    "network_office_dict",
     "network_slice_ref_stage",
     "network_geo_search",
     "network_geo_search_staged",
@@ -137,15 +138,24 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
 
         await _build_serving_indexes(connection, copy_target.schema_name, _serving_plan(copy_target.schema_name))
         await _require_address_search_indexes(connection, offices.custom)
-    from process.network_compact_layout import CompactAddressRelation, CompactEdgeArtifact, CompactNetworkLayout
+    from process.network_compact_layout import (
+        CompactAddressRelation,
+        CompactEdgeArtifact,
+        CompactNetworkLayout,
+        bind_compact_slice_contract,
+        replace_compact_layout_base,
+    )
     from process.network_geo_search import prepare_network_geo_search
 
     edge_artifacts = await capture_compact_edge_artifacts(connection, copy_target, control_schema=control_schema)
-    layout = CompactNetworkLayout(
-        CompactAddressRelation(copy_target.schema_name, "network_slice_ref"),
-        offices.physical_base,
-        tuple(CompactEdgeArtifact(entry["candidate_id"], entry["schema_name"]) for entry in edge_artifacts),
-        offices.custom,
+    layout = bind_compact_slice_contract(
+        CompactNetworkLayout(
+            CompactAddressRelation(copy_target.schema_name, "network_slice_ref"),
+            offices.physical_base,
+            tuple(CompactEdgeArtifact(entry["candidate_id"], entry["schema_name"]) for entry in edge_artifacts),
+            offices.custom,
+        ),
+        getattr(slices, "slice_contract_version", 1),
     )
     geo_search = await prepare_network_geo_search(connection, copy_target, layout)
     network_stats = None
@@ -153,7 +163,7 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
         from process.network_stats import prepare_network_stats
 
         # The search projection committed; read the pinned heap under its current name.
-        layout = replace(layout, base=await phase_address_heap(connection, layout.base))
+        layout = replace_compact_layout_base(layout, await phase_address_heap(connection, layout.base))
         network_stats = await prepare_network_stats(connection, copy_target, layout)
     return edge_artifacts, geo_search, network_stats
 
@@ -162,12 +172,12 @@ async def _serving_readiness_document(
     connection,
     copy_target,
     candidate,
-    scope,
-    artifact,
-    search_outputs,
-    physical,
+    readiness_inputs,
     control_schema,
+    *,
+    slice_version=1,
 ):
+    scope, artifact, search_outputs, physical = readiness_inputs
     edge_artifacts, geo_search, network_stats = search_outputs
     has_typed_memberships = is_typed_candidate(candidate)
     return {
@@ -177,12 +187,15 @@ async def _serving_readiness_document(
         "scope": scope,
         "index_profile": "compact_membership",
         "index_definition_revision": 2,
-        "index_definition_sha256": await compact_index_digest(connection, copy_target.schema_name, candidate=candidate),
+        "index_definition_sha256": await compact_index_digest(
+            connection, copy_target.schema_name, candidate=candidate, slice_version=slice_version
+        ),
         "address_artifact": artifact,
         "edge_artifacts": edge_artifacts,
         "slice_ref_sha256": await compact_slice_ref_digest(
             connection, copy_target.schema_name, include_reuse_keys=has_typed_memberships
         ),
+        **({"slice_contract_version": 2} if slice_version == 2 else {}),
         **({"slice_ref_revision": 2} if has_typed_memberships else {}),
         **({"geo_search": geo_search, "city_search": True, "network_search": True} if geo_search is not None else {}),
         **({"network_stats": network_stats} if network_stats is not None else {}),
@@ -229,11 +242,9 @@ async def prepare_compact_network_readiness(
         connection,
         copy_target,
         candidate,
-        scope,
-        artifact,
-        search_outputs,
-        physical,
+        (scope, artifact, search_outputs, physical),
         control_schema,
+        slice_version=slices.slice_contract_version,
     )
     await connection.execute(
         f"UPDATE {_identifier(control_schema)}.network_membership_candidate "

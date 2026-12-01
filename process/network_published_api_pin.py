@@ -91,6 +91,29 @@ def _named_relation(document):
     return CompactAddressRelation(document["schema_name"], document["table_name"])
 
 
+def _bind_layout_extensions(layout, schema, serving, search):
+    slice_version = serving.get("slice_contract_version", 1)
+    if slice_version != 1:
+        from process.network_compact_layout import bind_compact_slice_contract
+
+        bind_compact_slice_contract(layout, slice_version)
+    if type(search) is dict:
+        from process.network_compact_layout import bind_compact_geo_search
+
+        bind_compact_geo_search(layout, CompactAddressRelation(schema, search["table_name"]))
+        object.__setattr__(layout, "_city_search", serving.get("city_search") is True)
+        object.__setattr__(layout, "_network_search", serving.get("network_search") is True)
+    if type(serving.get("network_stats")) is dict:
+        from process.network_compact_layout import bind_compact_network_stats
+        from process.network_stats_contract import SUMMARY_TABLE
+
+        raw_indexes = serving["network_stats"].get("indexes") or ()
+        present_names = {entry.get("name") for entry in raw_indexes if type(entry) is dict}
+        has_gin = {f"{SUMMARY_TABLE}_states_gin_idx", f"{SUMMARY_TABLE}_core_states_gin_idx"} <= present_names
+        bind_compact_network_stats(layout, schema, state_gin=has_gin)
+    return layout
+
+
 def published_network_layout(candidate, *, retained_base_name=None):
     """Decode the published layout while accepting historical metadata's extra fields."""
     if candidate["validation_json"] is None:
@@ -130,27 +153,8 @@ def published_network_layout(candidate, *, retained_base_name=None):
         or (custom is not None and custom.schema_name != schema)
     ):
         raise NetworkServingReadUnavailable("Independent network generation references predecessor serving data")
-    layout = CompactNetworkLayout(
-        CompactAddressRelation(schema, "network_slice_ref"),
-        base,
-        edges,
-        custom,
-    )
-    if type(search) is dict:
-        from process.network_compact_layout import bind_compact_geo_search
-
-        bind_compact_geo_search(layout, CompactAddressRelation(schema, search["table_name"]))
-        object.__setattr__(layout, "_city_search", serving.get("city_search") is True)
-        object.__setattr__(layout, "_network_search", serving.get("network_search") is True)
-    if type(serving.get("network_stats")) is dict:
-        from process.network_compact_layout import bind_compact_network_stats
-        from process.network_stats_contract import SUMMARY_TABLE
-
-        raw_indexes = serving["network_stats"].get("indexes") or ()
-        present_names = {entry.get("name") for entry in raw_indexes if type(entry) is dict}
-        has_gin = {f"{SUMMARY_TABLE}_states_gin_idx", f"{SUMMARY_TABLE}_core_states_gin_idx"} <= present_names
-        bind_compact_network_stats(layout, schema, state_gin=has_gin)
-    return layout
+    layout = CompactNetworkLayout(CompactAddressRelation(schema, "network_slice_ref"), base, edges, custom)
+    return _bind_layout_extensions(layout, schema, serving, search)
 
 
 def _saved_address_artifact(candidate):

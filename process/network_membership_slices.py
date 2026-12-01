@@ -12,6 +12,7 @@ from process.network_compact_layout import CompactAddressRelation, is_independen
 from process.network_membership_copy import MembershipCopyTarget
 
 SLICE_CONTRACT_VERSION = 1
+SLICE_CONTRACT_VERSION_V2 = 2
 OFFICE_BUCKET_COUNT = 64
 _BATCH_ROWS = 4096
 _METADATA_BATCH_ROWS = 256
@@ -168,6 +169,22 @@ async def _matched_facts(
 
 
 async def _create_slice_relations(connection, candidate_schema, *, typed=False, independent=False):
+    if independent:
+        await connection.execute(f"""CREATE TABLE {candidate_schema}.network_slice_ref(
+            network_id integer NOT NULL CHECK(network_id>0),
+            office_bucket integer NOT NULL CHECK(office_bucket BETWEEN 0 AND 63),
+            artifact_candidate_id uuid NOT NULL CHECK(artifact_candidate_id<>'00000000-0000-0000-0000-000000000000'),
+            slice_id uuid NOT NULL CHECK(slice_id<>'00000000-0000-0000-0000-000000000000'),
+            row_count bigint NOT NULL CHECK(row_count>0),
+            content_sha256 varchar(64) NOT NULL CHECK(content_sha256~'^[0-9a-f]{{64}}$'),
+            office_ids integer[] NOT NULL CHECK(cardinality(office_ids)=row_count AND array_position(office_ids,NULL) IS NULL),
+            PRIMARY KEY(network_id,office_bucket)) WITH (autovacuum_enabled = false)
+        """)
+        await connection.execute(f"""CREATE TABLE {candidate_schema}.network_office_dict(
+            office_id integer NOT NULL CHECK(office_id>0),
+            location_key varchar(64) NOT NULL CHECK(length(location_key)>0)) WITH (autovacuum_enabled = false)
+        """)
+        return
     await connection.execute(f"""CREATE TABLE {candidate_schema}.network_slice_ref(
         network_id integer NOT NULL CHECK(network_id>0),
         office_bucket integer NOT NULL CHECK(office_bucket BETWEEN 0 AND 63),
@@ -175,22 +192,17 @@ async def _create_slice_relations(connection, candidate_schema, *, typed=False, 
         slice_id uuid NOT NULL CHECK(slice_id<>'00000000-0000-0000-0000-000000000000'),
         row_count bigint NOT NULL CHECK(row_count>0),
         content_sha256 varchar(64) NOT NULL CHECK(content_sha256~'^[0-9a-f]{{64}}$'),
-        PRIMARY KEY(network_id,office_bucket))
+        PRIMARY KEY(network_id,office_bucket)) WITH (autovacuum_enabled = false)
     """)
-    if independent:
-        await connection.execute(f"""CREATE TABLE {candidate_schema}.network_office_edge(
-            slice_id uuid NOT NULL CHECK(slice_id<>'00000000-0000-0000-0000-000000000000'),
-            location_key varchar(64) NOT NULL CHECK(length(location_key)>0))
-        """)
-    else:
-        await connection.execute(f"""CREATE TABLE {candidate_schema}.network_office_edge(
-            slice_id uuid NOT NULL CHECK(slice_id<>'00000000-0000-0000-0000-000000000000'),
-            location_key varchar(64) NOT NULL CHECK(length(location_key)>0), PRIMARY KEY(slice_id,location_key))
-        """)
-        await connection.execute(
-            f"CREATE INDEX network_office_edge_location_idx ON {candidate_schema}.network_office_edge(location_key,slice_id)"
-        )
-    if typed and not independent:
+    await connection.execute(f"""CREATE TABLE {candidate_schema}.network_office_edge(
+        slice_id uuid NOT NULL CHECK(slice_id<>'00000000-0000-0000-0000-000000000000'),
+        location_key varchar(64) NOT NULL CHECK(length(location_key)>0),
+        PRIMARY KEY(slice_id,location_key)) WITH (autovacuum_enabled = false)
+    """)
+    await connection.execute(
+        f"CREATE INDEX network_office_edge_location_idx ON {candidate_schema}.network_office_edge(location_key,slice_id)"
+    )
+    if typed:
         await connection.execute(
             f'CREATE INDEX network_office_edge_c_order_idx ON {candidate_schema}.network_office_edge(slice_id,location_key COLLATE "C")'
         )
@@ -348,19 +360,20 @@ async def _finish_slice_relations(connection, copy_target, work_table, *, typed=
     extra = (("max_parallel_maintenance_workers", "4"),) if independent or not typed else ()
     async with build_settings_scope(connection, extra_settings=extra):
         if independent:
+            await connection.execute(f"ALTER TABLE {schema}.network_office_dict ADD PRIMARY KEY (office_id)")
             await connection.execute(
-                f"ALTER TABLE {schema}.network_office_edge ADD PRIMARY KEY (slice_id,location_key)"
+                f"CREATE UNIQUE INDEX network_office_dict_location_idx ON {schema}.network_office_dict(location_key)"
             )
-            await connection.execute(
-                f"CREATE INDEX network_office_edge_location_idx ON {schema}.network_office_edge(location_key,slice_id)"
-            )
-        if independent or not typed:
-            await connection.execute(
-                f"CREATE INDEX IF NOT EXISTS network_slice_ref_slice_lookup_idx ON {schema}.network_slice_ref "
-                "(slice_id,artifact_candidate_id) INCLUDE(network_id)"
-            )
-        await connection.execute(f"ANALYZE {schema}.network_slice_ref")
-        await connection.execute(f"ANALYZE {schema}.network_office_edge")
+            await connection.execute(f"ANALYZE {schema}.network_slice_ref")
+            await connection.execute(f"ANALYZE {schema}.network_office_dict")
+        else:
+            if not typed:
+                await connection.execute(
+                    f"CREATE INDEX IF NOT EXISTS network_slice_ref_slice_lookup_idx ON {schema}.network_slice_ref "
+                    "(slice_id,artifact_candidate_id) INCLUDE(network_id)"
+                )
+            await connection.execute(f"ANALYZE {schema}.network_slice_ref")
+            await connection.execute(f"ANALYZE {schema}.network_office_edge")
     await connection.execute(f"DROP TABLE {work_table}")
 
 
@@ -402,6 +415,42 @@ async def _carry_slice_refs(connection, schema, previous_table, affected_table):
     return await connection.fetchval(f"SELECT count(*) FROM {schema}.network_slice_ref")
 
 
+async def _populate_slice_storage(
+    connection, copy_target, work_table, previous_table, *, affected_table, is_typed, is_independent
+):
+    schema = _identifier(copy_target.schema_name)
+    await _create_slice_relations(connection, schema, typed=is_typed, independent=is_independent)
+    if is_independent:
+        from process.network_typed_slice_native import prepare_v2_slices
+
+        total_slices, copied_rows = await prepare_v2_slices(connection, copy_target, work_table)
+        return 0, total_slices, 0, copied_rows
+    carried_slices = await _carry_slice_refs(connection, schema, previous_table, affected_table)
+    total_slices, reused_slices = await _prepared_slice_refs(
+        connection, copy_target, work_table, previous_table, is_typed
+    )
+    copied_rows = await _copy_changed_edges(connection, copy_target, work_table, independent=False)
+    return carried_slices, total_slices, reused_slices, copied_rows
+
+
+async def _slice_accounting_summary(connection, schema, copy_target, previous_table, copied_rows):
+    counts = await connection.fetchrow(
+        "SELECT COALESCE(sum(row_count) FILTER(WHERE artifact_candidate_id=$1),0)::bigint AS changed_rows,"
+        f"COALESCE(sum(row_count),0)::bigint AS distinct_memberships FROM {schema}.network_slice_ref",
+        UUID(copy_target.candidate_id),
+    )
+    if copied_rows != counts["changed_rows"]:
+        raise NetworkMembershipSliceError("Changed edge COPY accounting differs")
+    removed_slices = (
+        0
+        if previous_table is None
+        else await connection.fetchval(f"""SELECT count(*) FROM {previous_table} p
+        WHERE NOT EXISTS(SELECT 1 FROM {schema}.network_slice_ref r
+            WHERE r.network_id=p.network_id AND r.office_bucket=p.office_bucket)""")
+    )
+    return counts["distinct_memberships"], removed_slices
+
+
 async def _prepare_slices(
     connection, copy_target, address_source, previous, affected, control_schema, office_sources, prepared_work=None
 ):
@@ -425,33 +474,27 @@ async def _prepare_slices(
             office_sources,
             prepared_work,
         )
-        await _create_slice_relations(connection, schema, typed=is_typed, independent=is_independent)
-        carried_slices = await _carry_slice_refs(connection, schema, previous_table, affected_table)
-        total_slices, reused_slices = await _prepared_slice_refs(
-            connection, copy_target, work_table, previous_table, is_typed
+        carried_slices, total_slices, reused_slices, copied_rows = await _populate_slice_storage(
+            connection,
+            copy_target,
+            work_table,
+            previous_table,
+            affected_table=affected_table,
+            is_typed=is_typed,
+            is_independent=is_independent,
         )
-        copied_rows = await _copy_changed_edges(connection, copy_target, work_table, independent=is_independent)
-        counts = await connection.fetchrow(
-            "SELECT COALESCE(sum(row_count) FILTER(WHERE artifact_candidate_id=$1),0)::bigint AS changed_rows,"
-            f"COALESCE(sum(row_count),0)::bigint AS distinct_memberships FROM {schema}.network_slice_ref",
-            UUID(copy_target.candidate_id),
-        )
-        if copied_rows != counts["changed_rows"]:
-            raise NetworkMembershipSliceError("Changed edge COPY accounting differs")
-        removed_slices = (
-            0
-            if previous_table is None
-            else await connection.fetchval(f"""SELECT count(*) FROM {previous_table} p
-            WHERE NOT EXISTS(SELECT 1 FROM {schema}.network_slice_ref r
-                WHERE r.network_id=p.network_id AND r.office_bucket=p.office_bucket)""")
+        distinct_memberships, removed_slices = await _slice_accounting_summary(
+            connection, schema, copy_target, previous_table, copied_rows
         )
         await _finish_slice_relations(connection, copy_target, work_table, typed=is_typed, independent=is_independent)
+    contract_version = SLICE_CONTRACT_VERSION_V2 if is_independent else SLICE_CONTRACT_VERSION
+    edge_table = "network_office_dict" if is_independent else "network_office_edge"
     return NetworkMembershipSliceReceipt(
         copy_target.candidate_id,
         address_source.generation_id,
-        SLICE_CONTRACT_VERSION,
+        contract_version,
         candidate["accepted_rows"],
-        counts["distinct_memberships"],
+        distinct_memberships,
         accounting["matched_locations"],
         total_slices + carried_slices,
         reused_slices + carried_slices,
@@ -459,7 +502,7 @@ async def _prepare_slices(
         removed_slices,
         copied_rows,
         CompactAddressRelation(copy_target.schema_name, "network_slice_ref"),
-        CompactAddressRelation(copy_target.schema_name, "network_office_edge"),
+        CompactAddressRelation(copy_target.schema_name, edge_table),
     )
 
 

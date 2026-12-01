@@ -8,8 +8,49 @@ const COPY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\x00";
 const BUCKET_COUNT: usize = 64;
 const MAX_KEY_BYTES: usize = 1024;
 const EMPTY_SLOT: u32 = u32::MAX;
+const PG_INT4_OID: i32 = 23;
+const SLICE_ID_V2_DOMAIN: &[u8] = b"network-slice-id-v2\0";
 
 pub type SliceRefRow = (i32, i32, i64, String);
+
+struct SliceRefV2Row {
+    network_id: i32,
+    office_bucket: i32,
+    slice_id: [u8; 16],
+    row_count: i64,
+    content_sha256: String,
+    office_ids: Vec<i32>,
+}
+
+fn deterministic_slice_uuid_v2(
+    artifact_uuid: &[u8; 16],
+    network_id: i32,
+    office_bucket: i32,
+    content_digest: &[u8],
+) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(SLICE_ID_V2_DOMAIN);
+    hasher.update(artifact_uuid);
+    hasher.update(network_id.to_be_bytes());
+    hasher.update(office_bucket.to_be_bytes());
+    hasher.update(content_digest);
+    let digest = hasher.finalize();
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&digest[..16]);
+    uuid[6] = (uuid[6] & 0x0f) | 0x40;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    uuid
+}
+
+fn push_copy_header(out: &mut Vec<u8>) {
+    out.extend_from_slice(COPY_SIGNATURE);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+}
+
+fn push_copy_trailer(out: &mut Vec<u8>) {
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+}
 
 #[derive(Default)]
 struct KeyInterner {
@@ -124,6 +165,11 @@ pub struct NetworkSliceRefHasher {
     pending: Vec<u8>,
     interner: KeyInterner,
     buckets: Vec<Vec<u64>>,
+    v2_artifact_uuid: [u8; 16],
+    v2_sorted_ids: Vec<u32>,
+    v2_dict_cursor: usize,
+    v2_slices: Vec<SliceRefV2Row>,
+    v2_slice_cursor: usize,
 }
 
 impl Default for NetworkSliceRefHasher {
@@ -141,6 +187,11 @@ impl NetworkSliceRefHasher {
             pending: Vec::new(),
             interner: KeyInterner::new(),
             buckets: (0..BUCKET_COUNT).map(|_| Vec::new()).collect(),
+            v2_artifact_uuid: [0u8; 16],
+            v2_sorted_ids: Vec::new(),
+            v2_dict_cursor: 0,
+            v2_slices: Vec::new(),
+            v2_slice_cursor: 0,
         }
     }
 
@@ -319,6 +370,205 @@ impl NetworkSliceRefHasher {
         all_rows.sort_unstable_by_key(|row| (row.0, row.1));
         Ok(all_rows)
     }
+
+    pub fn finish_v2_inner(
+        &mut self,
+        domain: &[u8],
+        artifact_uuid: [u8; 16],
+    ) -> Result<(i64, i64), &'static str> {
+        if self.finished {
+            return Err("slice ref hasher already finished");
+        }
+        if !self.eof || !self.pending.is_empty() {
+            return Err("incomplete PostgreSQL binary COPY stream");
+        }
+        if artifact_uuid == [0u8; 16] {
+            return Err("artifact_candidate_id must be non-nil");
+        }
+        self.finished = true;
+        self.interner.drop_index();
+
+        let key_count = self.interner.key_count();
+        if key_count >= i32::MAX as usize {
+            return Err("slice office dictionary capacity exceeded");
+        }
+        let mut sorted_ids: Vec<u32> = (0..key_count as u32).collect();
+        let arena = &self.interner.arena;
+        let offsets = &self.interner.offsets;
+        sorted_ids.par_sort_unstable_by(|&left, &right| {
+            let left_idx = left as usize;
+            let right_idx = right as usize;
+            arena[offsets[left_idx]..offsets[left_idx + 1]]
+                .cmp(&arena[offsets[right_idx]..offsets[right_idx + 1]])
+        });
+
+        let mut rank_by_old_id = vec![0u32; key_count];
+        for (rank, &old_id) in sorted_ids.iter().enumerate() {
+            rank_by_old_id[old_id as usize] = rank as u32;
+        }
+
+        let mut buckets = std::mem::take(&mut self.buckets);
+        let per_bucket_results: Result<Vec<Vec<SliceRefV2Row>>, &'static str> = buckets
+            .par_iter_mut()
+            .enumerate()
+            .map(|(bucket_idx, entries)| {
+                for entry in entries.iter_mut() {
+                    let net = *entry >> 32;
+                    let old_id = (*entry & 0xFFFF_FFFF) as usize;
+                    *entry = (net << 32) | (rank_by_old_id[old_id] as u64);
+                }
+                entries.sort_unstable();
+                let mut rows = Vec::new();
+                let mut cursor = 0usize;
+                while cursor < entries.len() {
+                    let net_u32 = (entries[cursor] >> 32) as u32;
+                    let mut hasher = Sha256::new();
+                    hasher.update(domain);
+                    let mut office_ids = Vec::new();
+                    let mut prev_rank: Option<u32> = None;
+                    while cursor < entries.len() && (entries[cursor] >> 32) as u32 == net_u32 {
+                        let rank = (entries[cursor] & 0xFFFF_FFFF) as u32;
+                        if prev_rank == Some(rank) {
+                            return Err("duplicate location_key inside slice");
+                        }
+                        prev_rank = Some(rank);
+                        let old_id = sorted_ids[rank as usize] as usize;
+                        let key_bytes = &arena[offsets[old_id]..offsets[old_id + 1]];
+                        hasher.update((key_bytes.len() as u32).to_be_bytes());
+                        hasher.update(key_bytes);
+                        office_ids.push((rank + 1) as i32);
+                        cursor += 1;
+                    }
+                    let digest = hasher.finalize();
+                    let row_count = office_ids.len() as i64;
+                    let slice_id = deterministic_slice_uuid_v2(
+                        &artifact_uuid,
+                        net_u32 as i32,
+                        bucket_idx as i32,
+                        &digest,
+                    );
+                    rows.push(SliceRefV2Row {
+                        network_id: net_u32 as i32,
+                        office_bucket: bucket_idx as i32,
+                        slice_id,
+                        row_count,
+                        content_sha256: hex_digest(&digest),
+                        office_ids,
+                    });
+                }
+                Ok(rows)
+            })
+            .collect();
+
+        let mut all_slices: Vec<SliceRefV2Row> =
+            per_bucket_results?.into_iter().flatten().collect();
+        all_slices.sort_unstable_by_key(|row| (row.network_id, row.office_bucket));
+        let total_slices = all_slices.len() as i64;
+        let total_edges: i64 = all_slices.iter().map(|row| row.row_count).sum();
+        self.v2_artifact_uuid = artifact_uuid;
+        self.v2_sorted_ids = sorted_ids;
+        self.v2_dict_cursor = 0;
+        self.v2_slices = all_slices;
+        self.v2_slice_cursor = 0;
+        Ok((total_slices, total_edges))
+    }
+
+    pub fn take_v2_dict_copy_chunk_inner(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        if !self.finished {
+            return Err("slice ref hasher is not finished");
+        }
+        if self.v2_dict_cursor >= self.v2_sorted_ids.len() {
+            return Ok(None);
+        }
+        let budget = max_bytes.max(128);
+        let mut out = Vec::with_capacity(budget.min(4 * 1024 * 1024));
+        push_copy_header(&mut out);
+        let mut emitted = 0usize;
+        while self.v2_dict_cursor < self.v2_sorted_ids.len() {
+            let old_id = self.v2_sorted_ids[self.v2_dict_cursor] as usize;
+            let key_bytes = self.interner.key_slice(old_id);
+            let row_bytes = 2 + 8 + 4 + key_bytes.len();
+            if emitted > 0 && out.len() + row_bytes + 2 > budget {
+                break;
+            }
+            let office_id = (self.v2_dict_cursor + 1) as i32;
+            out.extend_from_slice(&2i16.to_be_bytes());
+            out.extend_from_slice(&4i32.to_be_bytes());
+            out.extend_from_slice(&office_id.to_be_bytes());
+            out.extend_from_slice(&(key_bytes.len() as i32).to_be_bytes());
+            out.extend_from_slice(key_bytes);
+            self.v2_dict_cursor += 1;
+            emitted += 1;
+        }
+        push_copy_trailer(&mut out);
+        if self.v2_dict_cursor >= self.v2_sorted_ids.len() {
+            self.v2_sorted_ids = Vec::new();
+            self.interner = KeyInterner::default();
+        }
+        Ok(Some(out))
+    }
+
+    pub fn take_v2_ref_copy_chunk_inner(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        if !self.finished {
+            return Err("slice ref hasher is not finished");
+        }
+        if self.v2_slice_cursor >= self.v2_slices.len() {
+            return Ok(None);
+        }
+        let budget = max_bytes.max(256);
+        let mut out = Vec::with_capacity(budget.min(4 * 1024 * 1024));
+        push_copy_header(&mut out);
+        let mut emitted = 0usize;
+        while self.v2_slice_cursor < self.v2_slices.len() {
+            let row = &self.v2_slices[self.v2_slice_cursor];
+            let array_bytes = 20 + 8 * row.office_ids.len();
+            let row_bytes =
+                2 + 8 + 8 + 20 + 20 + 12 + 4 + row.content_sha256.len() + 4 + array_bytes;
+            if emitted > 0 && out.len() + row_bytes + 2 > budget {
+                break;
+            }
+            let row = &mut self.v2_slices[self.v2_slice_cursor];
+            let office_ids = std::mem::take(&mut row.office_ids);
+            out.extend_from_slice(&7i16.to_be_bytes());
+            out.extend_from_slice(&4i32.to_be_bytes());
+            out.extend_from_slice(&row.network_id.to_be_bytes());
+            out.extend_from_slice(&4i32.to_be_bytes());
+            out.extend_from_slice(&row.office_bucket.to_be_bytes());
+            out.extend_from_slice(&16i32.to_be_bytes());
+            out.extend_from_slice(&self.v2_artifact_uuid);
+            out.extend_from_slice(&16i32.to_be_bytes());
+            out.extend_from_slice(&row.slice_id);
+            out.extend_from_slice(&8i32.to_be_bytes());
+            out.extend_from_slice(&row.row_count.to_be_bytes());
+            let digest_bytes = row.content_sha256.as_bytes();
+            out.extend_from_slice(&(digest_bytes.len() as i32).to_be_bytes());
+            out.extend_from_slice(digest_bytes);
+            let array_len = (20 + 8 * office_ids.len()) as i32;
+            out.extend_from_slice(&array_len.to_be_bytes());
+            out.extend_from_slice(&1i32.to_be_bytes());
+            out.extend_from_slice(&0i32.to_be_bytes());
+            out.extend_from_slice(&PG_INT4_OID.to_be_bytes());
+            out.extend_from_slice(&(office_ids.len() as i32).to_be_bytes());
+            out.extend_from_slice(&1i32.to_be_bytes());
+            for office_id in office_ids {
+                out.extend_from_slice(&4i32.to_be_bytes());
+                out.extend_from_slice(&office_id.to_be_bytes());
+            }
+            self.v2_slice_cursor += 1;
+            emitted += 1;
+        }
+        push_copy_trailer(&mut out);
+        if self.v2_slice_cursor >= self.v2_slices.len() {
+            self.v2_slices = Vec::new();
+        }
+        Ok(Some(out))
+    }
 }
 
 #[cfg(feature = "python")]
@@ -355,6 +605,41 @@ impl NetworkSliceRefHasher {
     fn finish(&mut self, py: pyo3::Python<'_>, domain: &[u8]) -> pyo3::PyResult<Vec<SliceRefRow>> {
         py.detach(|| self.finish_inner(domain))
             .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn finish_v2(
+        &mut self,
+        py: pyo3::Python<'_>,
+        domain: &[u8],
+        artifact_uuid: &[u8],
+    ) -> pyo3::PyResult<(i64, i64)> {
+        let uuid: [u8; 16] = artifact_uuid.try_into().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("artifact_uuid must be 16 bytes")
+        })?;
+        py.detach(|| self.finish_v2_inner(domain, uuid))
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn take_v2_dict_copy_chunk<'py>(
+        &mut self,
+        py: pyo3::Python<'py>,
+        max_bytes: usize,
+    ) -> pyo3::PyResult<Option<pyo3::Bound<'py, pyo3::types::PyBytes>>> {
+        let chunk = py
+            .detach(|| self.take_v2_dict_copy_chunk_inner(max_bytes))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(chunk.map(|bytes| pyo3::types::PyBytes::new(py, &bytes)))
+    }
+
+    fn take_v2_ref_copy_chunk<'py>(
+        &mut self,
+        py: pyo3::Python<'py>,
+        max_bytes: usize,
+    ) -> pyo3::PyResult<Option<pyo3::Bound<'py, pyo3::types::PyBytes>>> {
+        let chunk = py
+            .detach(|| self.take_v2_ref_copy_chunk_inner(max_bytes))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(chunk.map(|bytes| pyo3::types::PyBytes::new(py, &bytes)))
     }
 }
 
@@ -441,6 +726,122 @@ mod tests {
                 .finish_inner(b"network-office-slice-v1\0")
                 .unwrap_err(),
             "duplicate location_key inside slice"
+        );
+    }
+
+    #[test]
+    fn emits_v2_dictionary_and_int4_array_copy_chunks_matching_v1_digests() {
+        let domain = b"network-office-slice-v1\0";
+        let rows = [
+            (20, 7, "loc-z"),
+            (10, 3, "loc-b"),
+            (10, 3, "loc-a"),
+            (10, 5, "loc-a"),
+            (20, 7, "loc-1"),
+        ];
+        let payload = encode_copy_stream(&rows);
+        let artifact_uuid = [0x11u8; 16];
+        let mut v2 = NetworkSliceRefHasher::new_inner();
+        v2.feed_bytes_inner(&payload).unwrap();
+        let (slice_count, edge_count) = v2.finish_v2_inner(domain, artifact_uuid).unwrap();
+        assert_eq!((slice_count, edge_count), (3, 5));
+
+        // Force tiny chunks so chunk splitting exercises header/trailer boundaries.
+        let mut dict_entries: Vec<(i32, String)> = Vec::new();
+        while let Some(chunk) = v2.take_v2_dict_copy_chunk_inner(1).unwrap() {
+            assert_eq!(&chunk[..11], COPY_SIGNATURE);
+            let mut pos = 19usize;
+            loop {
+                let ncols = read_be_i16(&chunk, pos);
+                pos += 2;
+                if ncols == -1 {
+                    break;
+                }
+                assert_eq!(ncols, 2);
+                assert_eq!(read_be_i32(&chunk, pos), 4);
+                let office_id = read_be_i32(&chunk, pos + 4);
+                pos += 8;
+                let key_len = read_be_i32(&chunk, pos) as usize;
+                pos += 4;
+                let key = std::str::from_utf8(&chunk[pos..pos + key_len])
+                    .unwrap()
+                    .to_string();
+                pos += key_len;
+                dict_entries.push((office_id, key));
+            }
+            assert_eq!(pos, chunk.len());
+        }
+        assert_eq!(
+            dict_entries,
+            vec![
+                (1, "loc-1".to_string()),
+                (2, "loc-a".to_string()),
+                (3, "loc-b".to_string()),
+                (4, "loc-z".to_string()),
+            ]
+        );
+
+        let mut ref_entries: Vec<(i32, i32, i64, String, Vec<i32>)> = Vec::new();
+        while let Some(chunk) = v2.take_v2_ref_copy_chunk_inner(1).unwrap() {
+            assert_eq!(&chunk[..11], COPY_SIGNATURE);
+            let mut pos = 19usize;
+            loop {
+                let ncols = read_be_i16(&chunk, pos);
+                pos += 2;
+                if ncols == -1 {
+                    break;
+                }
+                assert_eq!(ncols, 7);
+                assert_eq!(read_be_i32(&chunk, pos), 4);
+                let net_id = read_be_i32(&chunk, pos + 4);
+                pos += 8;
+                assert_eq!(read_be_i32(&chunk, pos), 4);
+                let bucket = read_be_i32(&chunk, pos + 4);
+                pos += 8;
+                assert_eq!(read_be_i32(&chunk, pos), 16);
+                assert_eq!(&chunk[pos + 4..pos + 20], &artifact_uuid);
+                pos += 20;
+                assert_eq!(read_be_i32(&chunk, pos), 16);
+                assert_ne!(&chunk[pos + 4..pos + 20], &[0u8; 16]);
+                pos += 20;
+                assert_eq!(read_be_i32(&chunk, pos), 8);
+                let row_count = i64::from_be_bytes(chunk[pos + 4..pos + 12].try_into().unwrap());
+                pos += 12;
+                let digest_len = read_be_i32(&chunk, pos) as usize;
+                pos += 4;
+                let digest_hex = std::str::from_utf8(&chunk[pos..pos + digest_len])
+                    .unwrap()
+                    .to_string();
+                pos += digest_len;
+                let arr_len = read_be_i32(&chunk, pos) as usize;
+                pos += 4;
+                let arr_slice = &chunk[pos..pos + arr_len];
+                pos += arr_len;
+                let mut ids = Vec::new();
+                crate::network_stats::decode_pg_int4_array(arr_slice, &mut ids).unwrap();
+                ref_entries.push((net_id, bucket, row_count, digest_hex, ids));
+            }
+            assert_eq!(pos, chunk.len());
+        }
+        assert_eq!(
+            ref_entries,
+            vec![
+                (
+                    10,
+                    3,
+                    2,
+                    expected_sha256(domain, &["loc-a", "loc-b"]),
+                    vec![2, 3]
+                ),
+                (10, 5, 1, expected_sha256(domain, &["loc-a"]), vec![2]),
+                (
+                    20,
+                    7,
+                    2,
+                    expected_sha256(domain, &["loc-1", "loc-z"]),
+                    vec![1, 4]
+                ),
+            ]
         );
     }
 }

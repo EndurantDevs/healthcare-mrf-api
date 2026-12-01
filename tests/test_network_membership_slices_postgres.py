@@ -345,25 +345,25 @@ async def test_reuse_add_remove_move_and_empty_bucket(slice_db):
 
 
 async def _assert_independent_edge_collation_and_indexes(db, schema_name):
-    """Verify independent office edges match the address collation and expected indexes."""
-    edge_collation = await db.connection.fetchval(
+    """Verify independent v2 office dict matches the address collation and expected indexes."""
+    dict_collation = await db.connection.fetchval(
         "SELECT attcollation FROM pg_attribute "
         "WHERE attrelid=to_regclass($1) AND attname='location_key' AND NOT attisdropped",
-        f'"{schema_name}".network_office_edge',
+        f'"{schema_name}".network_office_dict',
     )
     address_collation = await db.connection.fetchval(
         "SELECT attcollation FROM pg_attribute "
         "WHERE attrelid=to_regclass($1) AND attname='location_key' AND NOT attisdropped",
         f'"{db.source.schema_name}"."{db.source.table_name}"',
     )
-    assert edge_collation == address_collation
+    assert dict_collation == address_collation
     index_rows = await db.connection.fetch(
-        "SELECT indexname FROM pg_indexes WHERE schemaname=$1 AND tablename='network_office_edge'",
+        "SELECT indexname FROM pg_indexes WHERE schemaname=$1 AND tablename='network_office_dict'",
         schema_name,
     )
     assert {index_row["indexname"] for index_row in index_rows} == {
-        "network_office_edge_pkey",
-        "network_office_edge_location_idx",
+        "network_office_dict_pkey",
+        "network_office_dict_location_idx",
     }
 
 
@@ -399,11 +399,15 @@ async def test_independent_copy_restarts_and_keeps_only_local_edges(slice_db):
             await _prepare(db, next_target, previous=previous)
             raise RuntimeError("interrupted independent build")
     assert (
-        await db.connection.fetchval("SELECT to_regclass($1)", next_target.schema_name + ".network_office_edge") is None
+        await db.connection.fetchval("SELECT to_regclass($1)", next_target.schema_name + ".network_office_dict") is None
     )
     async with db.connection.transaction():
         receipt = await _prepare(db, next_target, previous=previous)
+    assert receipt.slice_contract_version == 2
     assert (receipt.reused_slices, receipt.copied_edge_rows) == (0, len(pairs))
+    assert (
+        await db.connection.fetchval("SELECT to_regclass($1)", next_target.schema_name + ".network_office_edge") is None
+    )
     assert {ref["artifact_candidate_id"] for ref in (await _refs(db, next_target)).values()} == {
         UUID(next_target.candidate_id)
     }
@@ -414,8 +418,9 @@ async def test_independent_copy_restarts_and_keeps_only_local_edges(slice_db):
     )
     await db.connection.execute(f"DROP SCHEMA {old_schema}")
     edge_rows = await db.connection.fetch(
-        f'SELECT r.network_id,e.location_key FROM "{next_target.schema_name}".network_slice_ref r '
-        f'JOIN "{next_target.schema_name}".network_office_edge e USING(slice_id)'
+        f'SELECT r.network_id,d.location_key FROM "{next_target.schema_name}".network_slice_ref r '
+        "CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id) "
+        f'JOIN "{next_target.schema_name}".network_office_dict d ON d.office_id=o.office_id'
     )
     assert {(edge["network_id"], edge["location_key"]) for edge in edge_rows} == {
         (network, db.keys[office]) for network, office in pairs

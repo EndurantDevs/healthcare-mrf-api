@@ -56,7 +56,7 @@ class PinnedNetworkServingManifest:
             CompactNetworkLayout.__post_init__(layout)
             relations.extend((layout.ref_map, layout.base))
             relations.extend(
-                CompactAddressRelation(artifact.schema_name, "network_office_edge") for artifact in layout.artifacts
+                CompactAddressRelation(artifact.schema_name, layout.edge_table_name) for artifact in layout.artifacts
             )
             if layout.custom is not None:
                 relations.append(layout.custom)

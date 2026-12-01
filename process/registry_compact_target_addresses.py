@@ -11,13 +11,23 @@ from process.network_serving_read import PinnedNetworkServingManifest
 
 def _projected_edges(layout, first_parameter):
     refs = compact_identifier(layout.ref_map.schema_name) + "." + compact_identifier(layout.ref_map.table_name)
-    arms = [
-        f"SELECT ref.network_id,edge.location_key FROM {refs} ref "
-        f"JOIN {compact_identifier(artifact.schema_name)}.network_office_edge edge USING(slice_id) "
-        "JOIN networks selected ON selected.network_id=ref.network_id "
-        f"WHERE ref.artifact_candidate_id=${first_parameter + index}::uuid"
-        for index, artifact in enumerate(layout.artifacts)
-    ]
+    if layout.slice_contract_version == 2:
+        arms = [
+            f"SELECT ref.network_id,d.location_key FROM {refs} ref "
+            "CROSS JOIN LATERAL unnest(ref.office_ids) AS o(office_id) "
+            f"JOIN {compact_identifier(artifact.schema_name)}.network_office_dict d ON d.office_id=o.office_id "
+            "JOIN networks selected ON selected.network_id=ref.network_id "
+            f"WHERE ref.artifact_candidate_id=${first_parameter + index}::uuid"
+            for index, artifact in enumerate(layout.artifacts)
+        ]
+    else:
+        arms = [
+            f"SELECT ref.network_id,edge.location_key FROM {refs} ref "
+            f"JOIN {compact_identifier(artifact.schema_name)}.network_office_edge edge USING(slice_id) "
+            "JOIN networks selected ON selected.network_id=ref.network_id "
+            f"WHERE ref.artifact_candidate_id=${first_parameter + index}::uuid"
+            for index, artifact in enumerate(layout.artifacts)
+        ]
     return (
         " UNION ALL ".join(arms)
         if arms

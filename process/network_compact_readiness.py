@@ -11,10 +11,21 @@ from process.network_membership_validation import _json_object
 
 COMPONENT = "compact_network_serving"
 SLICE_HEAPS = frozenset({"network_slice_ref", "network_office_edge"})
+SLICE_HEAPS_V2 = frozenset({"network_slice_ref", "network_office_dict"})
 
 
 class NetworkCompactReadinessError(ValueError):
     """A compact generation lacks exact native storage or retained dependencies."""
+
+
+def slice_contract_version(candidate) -> int:
+    """Read the verified slice storage contract version (default 1 for historical generations)."""
+    report = _json_object(candidate.get("validation_json")) if type(candidate) is dict else None
+    serving = report.get("serving_readiness") if type(report) is dict else None
+    version = serving.get("slice_contract_version", 1) if type(serving) is dict else 1
+    if type(version) is not int or version not in (1, 2):
+        raise NetworkCompactReadinessError("Compact network readiness differs")
+    return version
 
 
 def is_compact_candidate(candidate):
@@ -36,8 +47,9 @@ def compact_serving_heaps(candidate):
     from process.network_geo_search import TABLE, geo_search_receipt
     from process.network_stats_contract import STATS_TABLES, network_stats_receipt
 
+    base_heaps = SLICE_HEAPS_V2 if slice_contract_version(candidate) == 2 else SLICE_HEAPS
     return (
-        SLICE_HEAPS
+        base_heaps
         | ({"entity_address_unified"} if has_rows else set())
         | ({TABLE} if geo_search_receipt(candidate) is not None else set())
         | (STATS_TABLES if network_stats_receipt(candidate) is not None else set())
@@ -62,9 +74,41 @@ def has_named_compact_index_proof(serving):
     return revision == 2
 
 
+def _normalized_slice_relations(candidate, canonical_by_field):
+    version = slice_contract_version(candidate)
+    if type(canonical_by_field.get("slices")) is dict:
+        recorded_version = canonical_by_field["slices"].get("slice_contract_version", 1)
+        _require(type(recorded_version) is int and recorded_version == version)
+    edge_heap_name = "network_office_dict" if version == 2 else "network_office_edge"
+    relations_by_kind = {
+        "ref_map": {"schema_name": candidate["schema_name"], "table_name": "network_slice_ref"},
+        "edge_heap": {"schema_name": candidate["schema_name"], "table_name": edge_heap_name},
+    }
+    if "ref_map" in canonical_by_field or "edge_heap" in canonical_by_field:
+        _require(all(canonical_by_field.get(kind) == relation for kind, relation in relations_by_kind.items()))
+    else:
+        _require({"ref_map_oid", "edge_heap_oid"} <= set(canonical_by_field))
+    normalized_by_field = {
+        key: field_value
+        for key, field_value in canonical_by_field.items()
+        if key not in {"ref_map_oid", "edge_heap_oid"}
+    }
+    normalized_by_field.update(relations_by_kind)
+    if type(normalized_by_field.get("slices")) is dict:
+        normalized_by_field["slices"] = {
+            key: field_value
+            for key, field_value in normalized_by_field["slices"].items()
+            if key not in {"ref_map_oid", "edge_heap_oid"}
+        }
+        normalized_by_field["slices"].update(relations_by_kind)
+    return normalized_by_field
+
+
 def compact_readiness(candidate, report, scope):
     """Validate the compact branch without accepting an old address-copy receipt."""
     from process.network_compact_custom_offices import logical_compact_custom_scope
+    from process.network_geo_search import geo_search_receipt
+    from process.network_stats_contract import network_stats_receipt
 
     canonical_by_field = report.get("candidate_readiness")
     serving = report.get("serving_readiness")
@@ -79,9 +123,6 @@ def compact_readiness(candidate, report, scope):
         )
     _require(serving.get("index_profile") == "compact_membership")
     has_named_compact_index_proof(serving)
-    from process.network_geo_search import geo_search_receipt
-    from process.network_stats_contract import network_stats_receipt
-
     geo_search_receipt(candidate)
     network_stats_receipt(candidate)
     _require(
@@ -99,31 +140,10 @@ def compact_readiness(candidate, report, scope):
             for field in counts
         )
     )
-    relations_by_kind = {
-        "ref_map": {"schema_name": candidate["schema_name"], "table_name": "network_slice_ref"},
-        "edge_heap": {"schema_name": candidate["schema_name"], "table_name": "network_office_edge"},
-    }
-    if "ref_map" in canonical_by_field or "edge_heap" in canonical_by_field:
-        _require(all(canonical_by_field.get(kind) == relation for kind, relation in relations_by_kind.items()))
-    else:
-        _require({"ref_map_oid", "edge_heap_oid"} <= set(canonical_by_field))
-    canonical_by_field = {
-        key: field_value
-        for key, field_value in canonical_by_field.items()
-        if key not in {"ref_map_oid", "edge_heap_oid"}
-    }
-    canonical_by_field.update(relations_by_kind)
-    if type(canonical_by_field.get("slices")) is dict:
-        canonical_by_field["slices"] = {
-            key: field_value
-            for key, field_value in canonical_by_field["slices"].items()
-            if key not in {"ref_map_oid", "edge_heap_oid"}
-        }
-        canonical_by_field["slices"].update(relations_by_kind)
-    return canonical_by_field, serving
+    return _normalized_slice_relations(candidate, canonical_by_field), serving
 
 
-async def compact_index_digest(connection, schema_name, *, candidate=None):
+async def compact_index_digest(connection, schema_name, *, candidate=None, slice_version=None):
     """Bind every native candidate index and require the two compact lookup paths."""
     from process.network_membership_serving_indexes import _OPTIONAL_ADDRESS_INDEXES
 
@@ -156,52 +176,73 @@ async def compact_index_digest(connection, schema_name, *, candidate=None):
             for index_record in indexes
         )
     )
-    _require_index_paths(indexes, candidate)
+    if slice_version is None:
+        _require_index_paths(indexes, candidate)
+    else:
+        _require_index_paths(indexes, candidate, slice_version=slice_version)
     return _digest([dict(index_record) for index_record in indexes])
 
 
-def _require_index_paths(indexes, candidate):
-    required_paths = [
-        ("network_slice_ref", ["network_id", "office_bucket"], True, True),
-        ("network_office_edge", ["slice_id", "location_key"], True, True),
-        ("network_office_edge", ["location_key", "slice_id"], False, False),
-    ]
-    if candidate is not None:
-        from process.network_geo_search import geo_search_receipt, require_geo_search_index_records
-        from process.network_stats_contract import (
-            STATS_GIN_INDEX_PATHS,
-            STATS_INDEX_PATHS,
-            has_network_stats_state_gin,
-            network_stats_receipt,
-            require_network_stats_index_records,
-        )
-        from process.registry_source_inventory_reference import source_inventory_heaps
+def _require_candidate_auxiliary_indexes(indexes, candidate, required_paths):
+    """Validate geo_search, network_stats, and source-inventory indexes for a candidate."""
+    from process.network_geo_search import geo_search_receipt, require_geo_search_index_records
+    from process.network_stats_contract import (
+        STATS_GIN_INDEX_PATHS,
+        STATS_INDEX_PATHS,
+        has_network_stats_state_gin,
+        network_stats_receipt,
+        require_network_stats_index_records,
+    )
+    from process.registry_source_inventory_reference import source_inventory_heaps
 
-        named_indexes = [{**index_record, "name": index_record["index_name"]} for index_record in indexes]
-        search = geo_search_receipt(candidate)
-        if search is not None:
-            require_geo_search_index_records(named_indexes, search)
-        stats_descriptor = network_stats_receipt(candidate)
-        if stats_descriptor is not None:
-            require_network_stats_index_records(named_indexes, stats_descriptor)
-            required_paths.extend(STATS_INDEX_PATHS)
-            if has_network_stats_state_gin(stats_descriptor):
-                for gin_table, gin_columns in STATS_GIN_INDEX_PATHS:
-                    _require(
-                        any(
-                            index_record["table_name"] == gin_table
-                            and index_record["columns"] == gin_columns
-                            and index_record["indnkeyatts"] == index_record["indnatts"] == len(gin_columns)
-                            and index_record["amname"] == "gin"
-                            and index_record["no_predicate"] is True
-                            and index_record["no_expressions"] is True
-                            and index_record["indisprimary"] is False
-                            and index_record["indisunique"] is False
-                            for index_record in indexes
-                        )
+    named_indexes = [{**index_record, "name": index_record["index_name"]} for index_record in indexes]
+    search = geo_search_receipt(candidate)
+    if search is not None:
+        require_geo_search_index_records(named_indexes, search)
+    stats_descriptor = network_stats_receipt(candidate)
+    if stats_descriptor is not None:
+        require_network_stats_index_records(named_indexes, stats_descriptor)
+        required_paths.extend(STATS_INDEX_PATHS)
+        if has_network_stats_state_gin(stats_descriptor):
+            for gin_table, gin_columns in STATS_GIN_INDEX_PATHS:
+                _require(
+                    any(
+                        index_record["table_name"] == gin_table
+                        and index_record["columns"] == gin_columns
+                        and index_record["indnkeyatts"] == index_record["indnatts"] == len(gin_columns)
+                        and index_record["amname"] == "gin"
+                        and index_record["no_predicate"] is True
+                        and index_record["no_expressions"] is True
+                        and index_record["indisprimary"] is False
+                        and index_record["indisunique"] is False
+                        for index_record in indexes
                     )
-        if source_inventory_heaps(candidate):
-            required_paths.extend(_inventory_indexes())
+                )
+    if source_inventory_heaps(candidate):
+        required_paths.extend(_inventory_indexes())
+
+
+def _require_index_paths(indexes, candidate, *, slice_version=None):
+    """Verify all mandatory btree and auxiliary serving index paths for slice contract v1 or v2."""
+    version = (
+        slice_version
+        if slice_version is not None
+        else (slice_contract_version(candidate) if candidate is not None else 1)
+    )
+    if version == 2:
+        required_paths = [
+            ("network_slice_ref", ["network_id", "office_bucket"], True, True),
+            ("network_office_dict", ["office_id"], True, True),
+            ("network_office_dict", ["location_key"], False, True),
+        ]
+    else:
+        required_paths = [
+            ("network_slice_ref", ["network_id", "office_bucket"], True, True),
+            ("network_office_edge", ["slice_id", "location_key"], True, True),
+            ("network_office_edge", ["location_key", "slice_id"], False, False),
+        ]
+    if candidate is not None:
+        _require_candidate_auxiliary_indexes(indexes, candidate, required_paths)
     for table, columns, primary, unique in required_paths:
         _require(
             any(
