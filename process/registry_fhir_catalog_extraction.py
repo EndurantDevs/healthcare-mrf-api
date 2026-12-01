@@ -17,6 +17,7 @@ PROFILES = ("raw_fhir", "published_normalized", "retained_normalized")
 _FHIR_ID = re.compile(r"[A-Za-z0-9.-]{1,64}\Z")
 # Source rows keep publisher ids up to their 256-character column; some exceed FHIR's 64-character limit.
 SOURCE_RESOURCE_ID = re.compile(r"[A-Za-z0-9.-]{1,256}\Z")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
 _NETWORK_EXTENSIONS = {
     "http://hl7.org/fhir/us/davinci-pdex-plan-net/structuredefinition/network-reference",
     "https://hl7.org/fhir/us/davinci-pdex-plan-net/structuredefinition/network-reference",
@@ -124,6 +125,15 @@ def fhir_catalog_text(value, maximum, *, strip=True):
 
 
 _text = fhir_catalog_text
+
+
+def _display_name(value, maximum):
+    if value is None:
+        return None
+    if type(value) is not str:
+        _fail()
+    # Replace ASCII control runs in optional source display names so dirty publisher text does not abort extraction.
+    return _text(_CONTROL_CHARS.sub(" ", value), maximum)
 
 
 def _items(value):
@@ -241,7 +251,7 @@ def _organization(row, payload, is_normalized):
         _fail()
     return FHIRCatalogOrganization(
         resource_id=row["resource_id"],
-        name=_text(payload.get("name"), 512),
+        name=_display_name(payload.get("name"), 512),
         aliases=_aliases(payload.get("aliases" if is_normalized else "alias")),
         declared_network=declared,
         status="active" if active is True else "inactive" if active is False else "unknown",
@@ -260,7 +270,7 @@ def _edge_context(row, payload, is_normalized):
         "owner_resource_type": row["resource_type"],
         "owner_resource_id": row["resource_id"],
         "plan_resource_id": row["resource_id"] if is_plan else None,
-        "plan_name": _text(payload.get("name"), 512) if is_plan else None,
+        "plan_name": _display_name(payload.get("name"), 512) if is_plan else None,
         "plan_aliases": _aliases(payload.get("aliases" if is_normalized else "alias")) if is_plan else (),
         "plan_identifiers": _documents(payload.get("product_identifiers" if is_normalized else "identifier"))
         if is_plan

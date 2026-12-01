@@ -11,6 +11,7 @@ import pytest
 from process.registry_fhir_catalog_extraction import (
     FHIRCatalogExtractionError,
     extract_fhir_catalog_batch,
+    fhir_catalog_text,
     fhir_source_uri,
     iter_fhir_catalog_pages,
 )
@@ -215,9 +216,22 @@ def test_optional_alias_filter_retains_collection_input_and_primary_name_guards(
     for aliases in (["Good"] * 101, ["x" * 513] * 101, "Good", {"alias": "Good"}):
         with pytest.raises(FHIRCatalogExtractionError):
             extract(aliases)
-    for name in ("é" * 257, "bad\nname", "bad\x7fname"):
+    for name in ("é" * 257, 7, {"name": "Example"}):
         with pytest.raises(FHIRCatalogExtractionError):
             extract(["Good"], name=name)
+    for raw_name, expected in (
+        ("Example\rHealth", "Example Health"),
+        ("Sample\x1aClinic", "Sample Clinic"),
+        ("Example\r\n\tPlan", "Example Plan"),
+        ("Example\x7fName", "Example Name"),
+        (" \r\n\x1a\x7f ", None),
+    ):
+        batch = extract(["Good"], name=raw_name)
+        extracted_name = batch.organizations[0].name if resource_type == "Organization" else batch.edges[0].plan_name
+        assert extracted_name == expected
+    for strict_bad in ("bad\nname", "bad\x7fname"):
+        with pytest.raises(FHIRCatalogExtractionError):
+            fhir_catalog_text(strict_bad, 512)
     with pytest.raises(FHIRCatalogExtractionError, match="input_bounds"):
         extract(["x" * 2048], max_input_bytes=1024)
 
