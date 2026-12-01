@@ -14,12 +14,20 @@ DERIVATION_VERSION = 3
 CONTRACT = "registry-fhir-typed-graph-v3"
 PLAN_TIER_CONTRACT = "registry-fhir-typed-graph-v4"
 PLAN_TIER_NETWORK_POLICY = "uhc-plan-tier-network-v1"
+ROLE_NPI_POLICY = "practitioner-role-npi-v1"
+AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID = "pdfhir_d68a896335981928bdbbb80e"
 PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset({ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID})
+ROLE_NPI_POLICY_SOURCE_IDS = frozenset({AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID})
 
 
 def uses_primary_organization_affiliation(source_id):
     """Allow OrganizationAffiliation.organization fallback only for verified sources that omit participatingOrganization."""
     return type(source_id) is str and source_id in PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS
+
+
+def uses_role_npi_policy(source_id):
+    """Force a fresh named typed capture for sources whose historical editions stored organization NPIs on PractitionerRole."""
+    return type(source_id) is str and source_id in ROLE_NPI_POLICY_SOURCE_IDS
 
 
 KINDS = ("Location", "Organization", "OrganizationAffiliation", "Practitioner", "PractitionerRole")
@@ -75,7 +83,7 @@ def policy_date(value):
     return parsed
 
 
-def graph_document(origin, membership_as_of, counts, *, plan_tiers=False):
+def graph_document(origin, membership_as_of, counts, *, plan_tiers=False, role_npi_policy=None):
     """Describe the logical Source edition and the complete graph accounting."""
     policy_date(membership_as_of)
     require(
@@ -87,6 +95,8 @@ def graph_document(origin, membership_as_of, counts, *, plan_tiers=False):
         from process.uhc_provider_file_source_identity import UHC_PROVIDER_FILE_SOURCE_ID
 
         require(source_origin(origin).source_id == UHC_PROVIDER_FILE_SOURCE_ID, "plan_tier_source")
+    if role_npi_policy is not None:
+        require(role_npi_policy == ROLE_NPI_POLICY, "role_npi_policy")
     return {
         "contract": PLAN_TIER_CONTRACT if plan_tiers else CONTRACT,
         "derivation_version": 4 if plan_tiers else DERIVATION_VERSION,
@@ -96,24 +106,36 @@ def graph_document(origin, membership_as_of, counts, *, plan_tiers=False):
         "origin": json.loads(json.dumps(asdict(source_origin(origin)))),
         "counts": dict(counts),
         **({"network_policy": PLAN_TIER_NETWORK_POLICY} if plan_tiers else {}),
+        **({"role_npi_policy": ROLE_NPI_POLICY} if role_npi_policy is not None else {}),
     }
 
 
 def validate_graph_document(document):
     """Validate graph data and project historical documents to named Source scope."""
     has_plan_tiers = type(document) is dict and document.get("contract") == PLAN_TIER_CONTRACT
-    fields = {
-        "contract",
-        "derivation_version",
-        "office_policy",
-        "canonicalizer_version",
-        "membership_as_of",
-        "origin",
-        "counts",
-    } | ({"network_policy"} if has_plan_tiers else set())
+    has_role_npi_policy = type(document) is dict and "role_npi_policy" in document
+    fields = (
+        {
+            "contract",
+            "derivation_version",
+            "office_policy",
+            "canonicalizer_version",
+            "membership_as_of",
+            "origin",
+            "counts",
+        }
+        | ({"network_policy"} if has_plan_tiers else set())
+        | ({"role_npi_policy"} if has_role_npi_policy else set())
+    )
     require(type(document) is dict and set(document) in (fields, fields | {"database_identity"}))
+    if has_role_npi_policy:
+        require(document["role_npi_policy"] == ROLE_NPI_POLICY, "role_npi_policy")
     rebuilt = graph_document(
-        document["origin"], document["membership_as_of"], document["counts"], plan_tiers=has_plan_tiers
+        document["origin"],
+        document["membership_as_of"],
+        document["counts"],
+        plan_tiers=has_plan_tiers,
+        role_npi_policy=document["role_npi_policy"] if has_role_npi_policy else None,
     )
     require(
         all(document[field] == rebuilt[field] for field in fields - {"origin"})

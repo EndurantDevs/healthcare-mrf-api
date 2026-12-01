@@ -211,7 +211,7 @@ fn reviewed_boolean(resource: &Fields, url: &str) -> Result<Value, Unsupported> 
 /// The PractitionerRole fields that follow the shared base fields, in Python's dict order.
 pub fn fields(resource: &Fields, source_id: &str) -> Result<Fields, Unsupported> {
     // `explicit_npi(resource) or npi_from_resource_id(None)`: Python reads a zero NPI as none.
-    let npi = explicit_npi(resource, source_id == CMS_NPD_SOURCE_ID)?.filter(|npi| *npi != 0);
+    let npi = explicit_npi(resource, source_id == CMS_NPD_SOURCE_ID, true)?.filter(|npi| *npi != 0);
     let active = match get(resource, "active") {
         Value::Bool(flag) => Value::Bool(*flag),
         _ => Value::Null,

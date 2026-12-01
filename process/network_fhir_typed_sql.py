@@ -48,6 +48,75 @@ _ROLE_FIELDS = (
     "period_end",
 )
 
+_LUHN_DOUBLE = "(ARRAY[0,2,4,6,8,1,3,5,7,9])"
+
+
+def _valid_npi_sql(expression, *, escape_braces=False):
+    quantifier = "{{9}}" if escape_braces else "{9}"
+    return (
+        f"CASE WHEN {expression} ~ '^[12][0-9]{quantifier}$' THEN (24"
+        + "".join(
+            f"+{_LUHN_DOUBLE}[ascii(substr({expression},{pos},1))-47]"
+            if pos % 2 == 1
+            else f"+(ascii(substr({expression},{pos},1))-48)"
+            for pos in range(1, 11)
+        )
+        + ")%10=0 ELSE false END"
+    )
+
+
+_PRACTITIONER_ROLE_NPI_SQL = (
+    """CASE
+ WHEN resource_type='PractitionerRole' AND jsonb_typeof(p->'identifiers')='array' THEN (
+  SELECT CASE
+   WHEN coalesce(bool_or(c.labeled),false) THEN
+    (array_agg(c.digits ORDER BY c.role_rank,c.system_rank,c.ordinal) FILTER (WHERE NOT c.is_org))[1]
+   ELSE p->>'npi'
+  END
+  FROM (
+   SELECT id_elem.ordinal,
+    d.digits,
+    (strpos(tc.label_text,'organization')>0 AND strpos(tc.label_text,'practitioner')=0) AS is_org,
+    ((strpos(tc.label_text,'organization')>0) <> (strpos(tc.label_text,'practitioner')>0)) AS labeled,
+    CASE WHEN strpos(tc.label_text,'practitioner')>0 AND strpos(tc.label_text,'organization')=0 THEN 0 ELSE 1 END AS role_rank,
+    CASE WHEN lower(btrim(coalesce(CASE WHEN jsonb_typeof(id_elem.item->'system')='string' THEN id_elem.item->>'system' END,''),E' \\t\\r\\n'))='http://hl7.org/fhir/sid/us-npi' THEN 0 ELSE 1 END AS system_rank
+   FROM jsonb_array_elements(p->'identifiers') WITH ORDINALITY AS id_elem(item,ordinal)
+   CROSS JOIN LATERAL (
+    SELECT regexp_replace(id_elem.item->>'value','[^0-9]','','g') AS digits
+   ) d
+   CROSS JOIN LATERAL (
+    SELECT lower(coalesce(string_agg(part,' '),'')) AS full_text,
+           lower(coalesce(string_agg(label_part,' '),'')) AS label_text
+    FROM (
+     SELECT CASE WHEN jsonb_typeof(id_elem.item->'system')='string' THEN id_elem.item->>'system' END AS part,
+            NULL::text AS label_part
+     UNION ALL
+     SELECT concat_ws(' ',
+              CASE WHEN jsonb_typeof(code_item->'system')='string' THEN code_item->>'system' END,
+              CASE WHEN jsonb_typeof(code_item->'code')='string' THEN code_item->>'code' END,
+              CASE WHEN jsonb_typeof(code_item->'display')='string' THEN code_item->>'display' END,
+              CASE WHEN jsonb_typeof(code_item->'text')='string' THEN code_item->>'text' END),
+            concat_ws(' ',
+              CASE WHEN jsonb_typeof(code_item->'code')='string' THEN code_item->>'code' END,
+              CASE WHEN jsonb_typeof(code_item->'display')='string' THEN code_item->>'display' END,
+              CASE WHEN jsonb_typeof(code_item->'text')='string' THEN code_item->>'text' END)
+     FROM jsonb_array_elements(CASE WHEN jsonb_typeof(id_elem.item->'type_codes')='array' THEN id_elem.item->'type_codes' ELSE '[]'::jsonb END) AS code_item
+     WHERE jsonb_typeof(code_item)='object'
+    ) parts
+   ) tc
+   WHERE jsonb_typeof(id_elem.item)='object'
+     AND jsonb_typeof(id_elem.item->'value')='string'
+     AND (id_elem.item->>'value') ~ '^[ -~]+$'
+     AND """
+    + _valid_npi_sql("d.digits", escape_braces=True)
+    + """
+     AND (strpos(tc.full_text,'npi')>0 OR strpos(tc.full_text,'national provider')>0)
+  ) c
+ )
+ ELSE p->>'npi'
+END"""
+)
+
 
 def _selected_json(fields):
     return "jsonb_build_object(" + ",".join("'" + key + "',raw->'" + key + "'" for key in fields) + ")"
@@ -62,7 +131,26 @@ def _affiliation_projection_clauses(role_fields, use_primary_org_fallback):
     )
 
 
-def _project_sql(plan_tiers=False, *, use_primary_org_fallback=False):
+def _parsed_payload_case(role_fields, affiliation_branch, *, use_role_npi_policy=False):
+    role_branch = (
+        "\n WHEN resource_type='PractitionerRole' THEN " + _selected_json(role_fields + ("identifiers",))
+        if use_role_npi_policy
+        else ""
+    )
+    return (
+        "CASE\n WHEN resource_type IN ('Organization','Practitioner') THEN "
+        + _selected_json(("npi", "active"))
+        + "\n WHEN resource_type='Location' THEN "
+        + _selected_json(("status", *ADDRESS_FIELDS))
+        + role_branch
+        + affiliation_branch
+        + "\n ELSE "
+        + _selected_json(role_fields)
+        + " END p"
+    )
+
+
+def _project_sql(plan_tiers=False, *, use_primary_org_fallback=False, use_role_npi_policy=False):
     """Build the SQL projection template for one typed FHIR cell capture mode."""
     # The plan pass has already validated the selector and stored its deduplicated references.
     plan_references = ",plan.network_refs AS plan_network_refs" if plan_tiers else ""
@@ -74,6 +162,7 @@ def _project_sql(plan_tiers=False, *, use_primary_org_fallback=False):
     )
     role_fields = _ROLE_FIELDS + (("network_key_id",) if plan_tiers else ())
     affiliation_branch, affiliation_subject_sql = _affiliation_projection_clauses(role_fields, use_primary_org_fallback)
+    npi_sql = _PRACTITIONER_ROLE_NPI_SQL if use_role_npi_policy else "p->>'npi'"
     extra_references = (
         "||ARRAY(SELECT ref FROM jsonb_array_elements_text(coalesce(plan_network_refs,'[]'::jsonb)) ref "
         "WHERE NOT coalesce(nullif(p->'network_refs','null'::jsonb),'[]'::jsonb) ? ref) "
@@ -91,23 +180,17 @@ def _project_sql(plan_tiers=False, *, use_primary_org_fallback=False):
 ) , parsed AS MATERIALIZED (
  SELECT resource_type,raw_page.resource_id,payload_hash,site_id"""
         + plan_references
-        + """,CASE
- WHEN resource_type IN ('Organization','Practitioner') THEN """
-        + _selected_json(("npi", "active"))
-        + """
- WHEN resource_type='Location' THEN """
-        + _selected_json(("status", *ADDRESS_FIELDS))
-        + affiliation_branch
-        + """
- ELSE """
-        + _selected_json(role_fields)
-        + " END p FROM raw_page"
+        + ","
+        + _parsed_payload_case(role_fields, affiliation_branch, use_role_npi_policy=use_role_npi_policy)
+        + " FROM raw_page"
         + plan_join
         + """
 ) INSERT INTO {cells}("""
         + ",".join(CELL_COLUMNS)
         + """ )
-SELECT resource_type,resource_id,payload_hash,p->>'npi',(p->>'active')::boolean,
+SELECT resource_type,resource_id,payload_hash,"""
+        + npi_sql
+        + """,(p->>'active')::boolean,
 CASE WHEN resource_type='PractitionerRole' THEN p->>'practitioner_ref'
  WHEN resource_type='OrganizationAffiliation' THEN """
         + affiliation_subject_sql
@@ -126,6 +209,8 @@ FROM parsed WHERE """
 
 PROJECT_SQL = _project_sql()
 PRIMARY_ORG_PROJECT_SQL = _project_sql(use_primary_org_fallback=True)
+ROLE_NPI_PROJECT_SQL = _project_sql(use_role_npi_policy=True)
+PRIMARY_ORG_ROLE_NPI_PROJECT_SQL = _project_sql(use_primary_org_fallback=True, use_role_npi_policy=True)
 PLAN_TIER_PROJECT_SQL = _project_sql(True)
 
 DATE_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2}))?$"
@@ -144,15 +229,7 @@ def reference_sql(expression):
     )
 
 
-_LUHN_DOUBLE = "(ARRAY[0,2,4,6,8,1,3,5,7,9])"
-_NPI = (
-    "CASE WHEN p.npi ~ '^[12][0-9]{9}$' THEN (24"
-    + "".join(
-        f"+{_LUHN_DOUBLE}[ascii(substr(p.npi,{pos},1))-47]" if pos % 2 == 1 else f"+(ascii(substr(p.npi,{pos},1))-48)"
-        for pos in range(1, 11)
-    )
-    + ")%10=0 ELSE false END"
-)
+_NPI = _valid_npi_sql("p.npi")
 
 _ROLE_SCOPE = " AND ".join((_period("r.period_start", "<="), _period("r.period_end", ">=")))
 _ROLE_SCOPE += " AND CASE WHEN r.period_start IS NULL OR r.period_end IS NULL THEN true WHEN pg_input_is_valid(left(r.period_start,10),'date') AND pg_input_is_valid(left(r.period_end,10),'date') THEN left(r.period_start,10)::date<=left(r.period_end,10)::date ELSE false END"

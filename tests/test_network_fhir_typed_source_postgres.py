@@ -226,6 +226,139 @@ async def test_primary_organization_affiliation_fallback_replays_cleanly(monkeyp
         assert stage.document["counts"]["provider_only_roles"] == 1
 
 
+def _labeled_npi_identifier(npi_value, type_text):
+    return {
+        "system": "http://hl7.org/fhir/sid/us-npi",
+        "value": npi_value,
+        "type_codes": [{"code": "NPI", "text": type_text}],
+    }
+
+
+def _labeled_npi_rows(edition, dataset):
+    resource_rows = _strict_rows(edition, dataset)
+    template = copy.deepcopy(
+        next(
+            resource_row["payload_json"]
+            for resource_row in resource_rows
+            if resource_row["resource_id"] == "role-office"
+        )
+    )
+    org_identifier_by_field = _labeled_npi_identifier("1000000004", "Organization National Provider Identifier")
+    prac_identifier_by_field = _labeled_npi_identifier("1234567893", "Practitioner National Provider Identifier")
+    invalid_prac_identifier_by_field = _labeled_npi_identifier(
+        "1234567890", "Practitioner National Provider Identifier"
+    )
+    wrong_identifier_by_field = _labeled_npi_identifier("1000000491", "Practitioner National Provider Identifier")
+    resource_rows.extend(
+        [
+            _resource(
+                "PractitionerRole",
+                "legacy-dual-npi",
+                {**template, "npi": "1000000004", "identifiers": [org_identifier_by_field, prac_identifier_by_field]},
+                dataset,
+            ),
+            _resource(
+                "PractitionerRole",
+                "legacy-org-only-npi",
+                {**template, "npi": "1000000004", "identifiers": [org_identifier_by_field]},
+                dataset,
+            ),
+            _resource(
+                "PractitionerRole",
+                "mismatched-prac-npi",
+                {**template, "npi": "1000000004", "identifiers": [org_identifier_by_field, wrong_identifier_by_field]},
+                dataset,
+            ),
+            _resource(
+                "PractitionerRole",
+                "invalid-then-valid-prac-npi",
+                {
+                    **template,
+                    "npi": "1000000004",
+                    "identifiers": [invalid_prac_identifier_by_field, prac_identifier_by_field],
+                },
+                dataset,
+            ),
+            _resource(
+                "PractitionerRole",
+                "invalid-prac-fallback-npi",
+                {**template, "npi": "1234567893", "identifiers": [invalid_prac_identifier_by_field]},
+                dataset,
+            ),
+        ]
+    )
+    return resource_rows
+
+
+@pytest.mark.parametrize("force_sql_fallback", [False, True])
+async def test_practitioner_role_labeled_identifier_npi_recovery_replays_cleanly(monkeypatch, force_sql_fallback):
+    """Verify Rust binary COPY, SQL fallback, and Python replay agree on labeled PractitionerRole NPIs."""
+    from process import network_fhir_typed_contract as typed_contract
+
+    monkeypatch.setattr(source, "_edition_rows", _labeled_npi_rows)
+    monkeypatch.setattr(
+        typed_contract,
+        "ROLE_NPI_POLICY_SOURCE_IDS",
+        frozenset({source.SOURCE}),
+    )
+    if force_sql_fallback:
+        monkeypatch.setattr(typed, "_prepare_typed_copy_page_fast", lambda *_args, **_kwargs: None)
+    async with (
+        source_witness_case(monkeypatch, named=True) as case,
+        case.writer.transaction(isolation="repeatable_read"),
+        _replayed_graph(case) as stage,
+    ):
+        assert stage.document["role_npi_policy"] == typed_contract.ROLE_NPI_POLICY
+        actual = await case.writer.fetch(
+            "SELECT resource_id,provider_id,reference_rows FROM " + stage.relation("pairs") + " ORDER BY resource_id"
+        )
+        assert [tuple(pair_row) for pair_row in actual] == [
+            ("absolute", "1234567893", 1),
+            ("invalid-prac-fallback-npi", "1234567893", 1),
+            ("invalid-then-valid-prac-npi", "1234567893", 1),
+            ("legacy-dual-npi", "1234567893", 1),
+            ("legacy-org-only-npi", "1234567893", 1),
+            ("mixed-locations", "1234567893", 2),
+            ("participant", "1000000004", 1),
+            ("role-office", "1234567893", 1),
+        ]
+
+
+@pytest.mark.parametrize("force_sql_fallback", [False, True])
+async def test_unstamped_source_preserves_legacy_role_npi_and_replays_cleanly(monkeypatch, force_sql_fallback):
+    """Verify unstamped non-Aetna captures keep top-level role NPI and replay without mismatch."""
+    monkeypatch.setattr(source, "_edition_rows", _labeled_npi_rows)
+    if force_sql_fallback:
+        monkeypatch.setattr(typed, "_prepare_typed_copy_page_fast", lambda *_args, **_kwargs: None)
+    async with (
+        source_witness_case(monkeypatch, named=True) as case,
+        case.writer.transaction(isolation="repeatable_read"),
+        _replayed_graph(case) as stage,
+    ):
+        assert "role_npi_policy" not in stage.document
+        role_npis = await case.writer.fetch(
+            "SELECT resource_id,npi FROM "
+            + stage.relation("cells")
+            + " WHERE resource_id IN ('legacy-dual-npi','legacy-org-only-npi','invalid-prac-fallback-npi')"
+            + " ORDER BY resource_id"
+        )
+        assert [tuple(cell_row) for cell_row in role_npis] == [
+            ("invalid-prac-fallback-npi", "1234567893"),
+            ("legacy-dual-npi", "1000000004"),
+            ("legacy-org-only-npi", "1000000004"),
+        ]
+        actual = await case.writer.fetch(
+            "SELECT resource_id,provider_id,reference_rows FROM " + stage.relation("pairs") + " ORDER BY resource_id"
+        )
+        assert [tuple(pair_row) for pair_row in actual] == [
+            ("absolute", "1234567893", 1),
+            ("invalid-prac-fallback-npi", "1234567893", 1),
+            ("mixed-locations", "1234567893", 2),
+            ("participant", "1000000004", 1),
+            ("role-office", "1234567893", 1),
+        ]
+
+
 def _role_page_boundary_rows(edition, dataset, *, role_count=_BOUNDARY_ROLES):
     resource_rows = _ORIGINAL_ROWS(edition, dataset) + _affiliation_fixture_rows(dataset)
     resource_rows.extend(

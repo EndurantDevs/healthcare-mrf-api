@@ -716,3 +716,36 @@ def test_conflicting_native_role_is_refused_at_completion_not_grouping(tmp_path)
         for native_role in reduced_row["payload_json"]["native_roles"]:
             contents_by_native_role.setdefault(native_role[:24], set()).add(native_role)
     assert [len(contents) for contents in contents_by_native_role.values()] == [2]
+
+
+def test_practitioner_role_labeled_npi_native_parity():
+    dual_role_by_field = {
+        **cases._plan_net_role("r-dual", "n1"),
+        "identifier": [
+            {
+                "system": "http://hl7.org/fhir/sid/us-npi",
+                "type": {"text": "Organization National Provider Identifier"},
+                "value": "1000000004",
+            },
+            {
+                "system": "http://hl7.org/fhir/sid/us-npi",
+                "type": {"text": "Practitioner National Provider Identifier"},
+                "value": "1234567893",
+            },
+        ],
+    }
+    org_only_role_by_field = {
+        **cases._plan_net_role("r-org-only", "n1"),
+        "identifier": [
+            {
+                "system": "http://hl7.org/fhir/sid/us-npi",
+                "type": {"text": "Organization National Provider Identifier"},
+                "value": "1000000004",
+            }
+        ],
+    }
+    lines = [json.dumps(dual_role_by_field).encode(), json.dumps(org_only_role_by_field).encode()]
+    assert assert_batch_parity(lines, CONTRACTS[0], False) is None
+    assert assert_batch_parity(lines, CONTRACTS[0], True) is None
+    prepared = seam.prepare_directory_rows(lines, _context(CONTRACTS[0], False), payload_text=True)
+    assert [prepared_row["payload_json"]["npi"] for prepared_row in prepared.rows] == [1234567893, None]

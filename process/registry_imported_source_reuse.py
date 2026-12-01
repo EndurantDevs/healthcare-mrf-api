@@ -13,7 +13,9 @@ from process.network_fhir_typed_contract import (
     PLAN_TIER_CONTRACT,
     PLAN_TIER_NETWORK_POLICY,
     POLICY,
+    ROLE_NPI_POLICY,
     policy_date,
+    uses_role_npi_policy,
 )
 from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
 from process.network_serving_read import resolve_network_serving_manifest
@@ -68,6 +70,7 @@ def graph_policy(source_id):
         "office_policy": POLICY,
         "canonicalizer_version": 2,
         **({"network_policy": PLAN_TIER_NETWORK_POLICY} if is_plan_tier_graph else {}),
+        **({"role_npi_policy": ROLE_NPI_POLICY} if uses_role_npi_policy(source_id) else {}),
     }
 
 
@@ -96,6 +99,8 @@ def has_imported_capture_policy_date(capture):
     }
     if "network_policy" in graph:
         policy_by_field["network_policy"] = graph["network_policy"]
+    if "role_npi_policy" in graph:
+        policy_by_field["role_npi_policy"] = graph["role_npi_policy"]
     expected = _imported_capture_identity(capture["catalog_descriptor"], graph["membership_as_of"], policy_by_field)
     return capture["capture_id"] == str(expected)
 

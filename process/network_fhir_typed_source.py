@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import date, datetime
 from uuid import UUID, uuid4
 
@@ -28,11 +29,13 @@ from process.network_fhir_typed_contract import (
     KINDS,
     PAIR_COLUMNS,
     PLAN_TIER_CONTRACT,
+    ROLE_NPI_POLICY,
     TypedFHIRGraphStage,
     graph_document,
     policy_date,
     require,
     uses_primary_organization_affiliation,
+    uses_role_npi_policy,
     validate_graph_document,
 )
 from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
@@ -56,9 +59,11 @@ from process.network_fhir_typed_sql import (
     PLAN_TIER_CHECKER_PAIR_SQL,
     PLAN_TIER_PROJECT_SQL,
     PRIMARY_ORG_PROJECT_SQL,
+    PRIMARY_ORG_ROLE_NPI_PROJECT_SQL,
     PRODUCER_PAIR_SQL,
     PRODUCER_PLAN_TIER_PAIR_SQL,
     PROJECT_SQL,
+    ROLE_NPI_PROJECT_SQL,
     ROLE_STREAM_SQL,
     SUBJECT_LOOKUP_DDL,
     SUBJECT_LOOKUP_INSERT_SQL,
@@ -96,6 +101,18 @@ _STAGE_PRIMARY_KEYS = {
 _DATE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2}))?"
 )
+
+
+@dataclass(frozen=True)
+class _TypedCellPolicy:
+    """Per-capture typed cell projection switches."""
+
+    has_plan_tiers: bool = False
+    has_primary_org_fallback: bool = False
+    has_role_npi_policy: bool = False
+
+
+_DEFAULT_CELL_POLICY = _TypedCellPolicy()
 
 
 async def bind_typed_graph_stage(connection, *, schema_name, table_names, document=None):
@@ -195,7 +212,7 @@ def _page_rows(page, origin, counts, after):
     return wire_rows, after
 
 
-def _typed_page_native_args(native_name, page, origin, counts, after, *, use_primary_org_fallback, extra_args):
+def _typed_page_native_args(native_name, page, origin, counts, after, *, cell_policy, extra_args):
     is_completion_v3 = is_completion_v3_origin(origin)
     if native_name == "prepare_typed_plan_tier_copy":
         return (
@@ -206,11 +223,12 @@ def _typed_page_native_args(native_name, page, origin, counts, after, *, use_pri
             (is_completion_v3, 8 * 1024**2),
             *extra_args,
         )
-    copy_flags = (
-        (is_completion_v3, True)
-        if native_name == "prepare_typed_fhir_copy_page" and use_primary_org_fallback
-        else is_completion_v3
-    )
+    if native_name == "prepare_typed_fhir_copy_page" and cell_policy.has_role_npi_policy:
+        copy_flags = (is_completion_v3, cell_policy.has_primary_org_fallback, True)
+    elif native_name == "prepare_typed_fhir_copy_page" and cell_policy.has_primary_org_fallback:
+        copy_flags = (is_completion_v3, True)
+    else:
+        copy_flags = is_completion_v3
     return (
         page,
         (origin.dataset_id, origin.source_id),
@@ -222,7 +240,9 @@ def _typed_page_native_args(native_name, page, origin, counts, after, *, use_pri
     )
 
 
-def _call_typed_page_native(native_name, page, origin, counts, after, *, use_primary_org_fallback=False, extra_args=()):
+def _call_typed_page_native(
+    native_name, page, origin, counts, after, *, cell_policy=_DEFAULT_CELL_POLICY, extra_args=()
+):
     """Run one native typed-page helper and translate contract errors into `TypedFHIRGraphError`."""
     require(type(page) is tuple and 0 < len(page) <= 1000, "page_bounds")
     try:
@@ -239,13 +259,17 @@ def _call_typed_page_native(native_name, page, origin, counts, after, *, use_pri
         origin,
         counts,
         after,
-        use_primary_org_fallback=use_primary_org_fallback,
+        cell_policy=cell_policy,
         extra_args=extra_args,
     )
     try:
         prepared = prepare(*call_args)
     except TypeError as error:
-        if native_name == "prepare_typed_fhir_copy_page" and use_primary_org_fallback and "bool" in str(error):
+        if (
+            native_name == "prepare_typed_fhir_copy_page"
+            and (cell_policy.has_primary_org_fallback or cell_policy.has_role_npi_policy)
+            and ("bool" in str(error) or "tuple" in str(error))
+        ):
             return None
         raise
     except UnicodeError:
@@ -276,7 +300,9 @@ def _call_typed_page_native(native_name, page, origin, counts, after, *, use_pri
     return encoded_output, projected_count, (last_type, last_id)
 
 
-def _prepare_typed_copy_page_fast(page, origin, counts, after, *, use_primary_org_fallback=False):
+def _prepare_typed_copy_page_fast(
+    page, origin, counts, after, *, use_primary_org_fallback=False, has_role_npi_policy=False
+):
     """Validate a typed page and build binary COPY bytes for `source_cells` in parallel Rust."""
     return _call_typed_page_native(
         "prepare_typed_fhir_copy_page",
@@ -284,7 +310,10 @@ def _prepare_typed_copy_page_fast(page, origin, counts, after, *, use_primary_or
         origin,
         counts,
         after,
-        use_primary_org_fallback=use_primary_org_fallback,
+        cell_policy=_TypedCellPolicy(
+            has_primary_org_fallback=use_primary_org_fallback,
+            has_role_npi_policy=has_role_npi_policy,
+        ),
     )
 
 
@@ -324,15 +353,28 @@ async def _copy_projected_page(connection, stage, copy_bytes, row_count):
     require(copied == "COPY " + str(row_count), "projected_shape")
 
 
+def _projection_query(plan_table, cell_policy):
+    if plan_table:
+        return PLAN_TIER_PROJECT_SQL
+    if cell_policy.has_primary_org_fallback and cell_policy.has_role_npi_policy:
+        return PRIMARY_ORG_ROLE_NPI_PROJECT_SQL
+    if cell_policy.has_role_npi_policy:
+        return ROLE_NPI_PROJECT_SQL
+    if cell_policy.has_primary_org_fallback:
+        return PRIMARY_ORG_PROJECT_SQL
+    return PROJECT_SQL
+
+
 async def _project_page_json(
-    connection, stage, encoded_json, row_count, *, plan_table=None, use_primary_org_fallback=False
+    connection, stage, encoded_json, row_count, *, plan_table=None, cell_policy=_DEFAULT_CELL_POLICY
 ):
     if not row_count:
         return
-    require(not (plan_table and use_primary_org_fallback), "source_profile")
-    query = (
-        PLAN_TIER_PROJECT_SQL if plan_table else (PRIMARY_ORG_PROJECT_SQL if use_primary_org_fallback else PROJECT_SQL)
+    require(
+        not (plan_table and (cell_policy.has_primary_org_fallback or cell_policy.has_role_npi_policy)),
+        "source_profile",
     )
+    query = _projection_query(plan_table, cell_policy)
     inserted = await connection.execute(
         query.format(cells=stage.relation("cells"), plans="pg_temp." + _identifier(plan_table) if plan_table else None),
         encoded_json,
@@ -341,7 +383,7 @@ async def _project_page_json(
     require(inserted == "INSERT 0 " + str(row_count), "projected_shape")
 
 
-async def _project_page(connection, stage, rows, *, plan_table=None, use_primary_org_fallback=False):
+async def _project_page(connection, stage, rows, *, plan_table=None, cell_policy=_DEFAULT_CELL_POLICY):
     if not rows:
         return
     await _project_page_json(
@@ -350,7 +392,7 @@ async def _project_page(connection, stage, rows, *, plan_table=None, use_primary
         json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
         len(rows),
         plan_table=plan_table,
-        use_primary_org_fallback=use_primary_org_fallback,
+        cell_policy=cell_policy,
     )
 
 
@@ -429,7 +471,79 @@ def _decode_raw_payload(resource_row):
     return raw_payload
 
 
-def _raw_projection(resource_row, base, as_of, *, plan_tiers=False, use_primary_org_fallback=False):
+def _identifier_type_texts(identifier_entry):
+    system = identifier_entry.get("system") if type(identifier_entry.get("system")) is str else None
+    full_parts = [system] if system is not None else []
+    label_parts = []
+    type_codes = identifier_entry.get("type_codes")
+    if type(type_codes) is list:
+        for code_item in type_codes:
+            if type(code_item) is not dict:
+                continue
+            code_full_parts = [
+                code_item[field] for field in ("system", "code", "display", "text") if type(code_item.get(field)) is str
+            ]
+            code_label_parts = [
+                code_item[field] for field in ("code", "display", "text") if type(code_item.get(field)) is str
+            ]
+            if code_full_parts:
+                full_parts.append(" ".join(code_full_parts))
+            if code_label_parts:
+                label_parts.append(" ".join(code_label_parts))
+    return " ".join(full_parts).lower(), " ".join(label_parts).lower(), system
+
+
+def _practitioner_role_npi_from_identifiers(raw_payload, fallback_npi):
+    identifiers = raw_payload.get("identifiers")
+    if type(identifiers) is not list:
+        return fallback_npi
+    has_labeled_role_npi = False
+    best_candidate = None
+    for index, identifier_entry in enumerate(identifiers):
+        if type(identifier_entry) is not dict:
+            continue
+        identifier_value = identifier_entry.get("value")
+        if (
+            type(identifier_value) is not str
+            or not identifier_value
+            or any(not (0x20 <= ord(ch) <= 0x7E) for ch in identifier_value)
+        ):
+            continue
+        digits = "".join(ch for ch in identifier_value if "0" <= ch <= "9")
+        if len(digits) != 10 or not is_valid_npi(digits):
+            continue
+        full_text, label_text, system = _identifier_type_texts(identifier_entry)
+        if "npi" not in full_text and "national provider" not in full_text:
+            continue
+        has_practitioner = "practitioner" in label_text
+        has_organization = "organization" in label_text
+        if has_organization != has_practitioner:
+            has_labeled_role_npi = True
+        if has_organization and not has_practitioner:
+            continue
+        role_rank = 0 if has_practitioner and not has_organization else 1
+        normalized_system = (system or "").strip(" \t\r\n").lower()
+        system_rank = 0 if normalized_system == "http://hl7.org/fhir/sid/us-npi" else 1
+        candidate = (role_rank, system_rank, index, digits)
+        if best_candidate is None or candidate < best_candidate:
+            best_candidate = candidate
+    if not has_labeled_role_npi:
+        return fallback_npi
+    return best_candidate[3] if best_candidate is not None else None
+
+
+def _raw_npi_value(raw_payload, kind, *, has_role_npi_policy):
+    raw_npi = raw_payload.get("npi")
+    require(raw_npi is None or type(raw_npi) in {str, int}, "raw_npi")
+    npi = str(raw_npi) if raw_npi is not None else None
+    if kind == "PractitionerRole" and has_role_npi_policy:
+        return _practitioner_role_npi_from_identifiers(raw_payload, npi)
+    return npi
+
+
+def _raw_projection(
+    resource_row, base, as_of, *, plan_tiers=False, use_primary_org_fallback=False, has_role_npi_policy=False
+):
     """Independent raw parser: no producer cells, overlay NPI or Source record-id cache is consulted."""
     raw_payload = _decode_raw_payload(resource_row)
     kind = resource_row["resource_type"]
@@ -441,9 +555,7 @@ def _raw_projection(resource_row, base, as_of, *, plan_tiers=False, use_primary_
     networks, locations, start, end, status = [], [], None, None, None
     address = [None] * len(ADDRESS_FIELDS)
     if is_entity or is_role:
-        raw_npi = raw_payload.get("npi")
-        require(raw_npi is None or type(raw_npi) in {str, int}, "raw_npi")
-        npi = str(raw_npi) if raw_npi is not None else None
+        npi = _raw_npi_value(raw_payload, kind, has_role_npi_policy=has_role_npi_policy)
         active = raw_payload.get("active")
         require(active is None or type(active) is bool, "raw_active")
     if is_role:
@@ -486,9 +598,17 @@ def _raw_projection(resource_row, base, as_of, *, plan_tiers=False, use_primary_
     return cells, checks
 
 
-async def _check_page(connection, stage, rows, base, as_of, *, plan_tiers=False, use_primary_org_fallback=False):
+async def _check_page(connection, stage, rows, base, as_of, *, plan_tiers=False, cell_policy=_DEFAULT_CELL_POLICY):
+    has_plan_tiers = plan_tiers or cell_policy.has_plan_tiers
     projected_rows = [
-        _raw_projection(row, base, as_of, plan_tiers=plan_tiers, use_primary_org_fallback=use_primary_org_fallback)
+        _raw_projection(
+            row,
+            base,
+            as_of,
+            plan_tiers=has_plan_tiers,
+            use_primary_org_fallback=cell_policy.has_primary_org_fallback,
+            has_role_npi_policy=cell_policy.has_role_npi_policy,
+        )
         for row in rows
     ]
     if projected_rows:
@@ -504,14 +624,21 @@ async def _check_page(connection, stage, rows, base, as_of, *, plan_tiers=False,
 
 
 def _prepare_copy_page(page, origin, counts, after, options):
-    plan_projection, use_primary_org_fallback = options[3], options[4]
+    plan_projection, cell_policy = options[2], options[3]
     if plan_projection is not None:
         return _prepare_plan_tier_copy_fast(page, origin, counts, after, plan_projection)
-    return _prepare_typed_copy_page_fast(page, origin, counts, after, use_primary_org_fallback=use_primary_org_fallback)
+    return _prepare_typed_copy_page_fast(
+        page,
+        origin,
+        counts,
+        after,
+        use_primary_org_fallback=cell_policy.has_primary_org_fallback,
+        has_role_npi_policy=cell_policy.has_role_npi_policy,
+    )
 
 
 async def _consume_page(connection, stage, page, origin, counts, after, options, *, try_fast_copy=True):
-    checker, as_of, plan_tiers, plan_projection, use_primary_org_fallback = options
+    checker, as_of, plan_projection, cell_policy = options
     stage.require_ready(complete=False)
     if not checker:
         if try_fast_copy:
@@ -529,7 +656,7 @@ async def _consume_page(connection, stage, page, origin, counts, after, options,
                     stage,
                     projected_json,
                     projected_count,
-                    use_primary_org_fallback=use_primary_org_fallback,
+                    cell_policy=cell_policy,
                 )
                 return next_after
     source_rows, next_after = _page_rows(page, origin, counts, after)
@@ -542,16 +669,15 @@ async def _consume_page(connection, stage, page, origin, counts, after, options,
             source_rows,
             origin.source_uri.rstrip("/"),
             as_of,
-            **({"plan_tiers": True} if plan_tiers else {}),
-            use_primary_org_fallback=use_primary_org_fallback,
+            cell_policy=cell_policy,
         )
         return next_after
     await _project_page(
         connection,
         stage,
         source_rows,
-        **({"plan_table": plan_projection.table} if plan_tiers else {}),
-        use_primary_org_fallback=use_primary_org_fallback,
+        **({"plan_table": plan_projection.table} if cell_policy.has_plan_tiers else {}),
+        cell_policy=cell_policy,
     )
     return next_after
 
@@ -606,9 +732,8 @@ async def _consume_pipelined(iterator, connection, stage, origin, counts, option
     return after
 
 
-async def _consume(source_export, connection, stage, profile, reviewed, *, checker, as_of, plan_tiers=False):
+async def _consume_with_policy(source_export, connection, stage, profile, reviewed, *, checker, as_of, cell_policy):
     origin = source_origin(reviewed)
-    use_primary_org_fallback = uses_primary_organization_affiliation(origin.source_id)
     counts, after = dict.fromkeys(dict(origin.resource_counts), 0), None
     selection = (
         {"origin": reviewed}
@@ -619,7 +744,7 @@ async def _consume(source_export, connection, stage, profile, reviewed, *, check
 
     async with (
         plan_tier_source_projection(connection, table_name=stage.names.get("plans"))
-        if plan_tiers
+        if cell_policy.has_plan_tiers
         else nullcontext(None) as plan_projection,
         source_export(source_profile=profile, **selection) as export,
     ):
@@ -628,7 +753,7 @@ async def _consume(source_export, connection, stage, profile, reviewed, *, check
         require(export["contract"] == contract and source_origin(export["origin"]) == origin, "source_origin")
         require(callable(export["resources"]), "source_export")
         iterator = export["resources"]()
-        options = (checker, as_of, plan_tiers, plan_projection, use_primary_org_fallback)
+        options = (checker, as_of, plan_projection, cell_policy)
         try:
             if not checker:
                 after = await _consume_pipelined(iterator, connection, stage, origin, counts, options)
@@ -640,6 +765,25 @@ async def _consume(source_export, connection, stage, profile, reviewed, *, check
         require(counts == dict(origin.resource_counts), "source_counts")
     # Only normal return after true iterator EOF and successful Source context exit is accepted.
     return sum(counts.values())
+
+
+async def _consume(source_export, connection, stage, profile, reviewed, *, checker, as_of, plan_tiers=False):
+    origin = source_origin(reviewed)
+    cell_policy = _TypedCellPolicy(
+        has_plan_tiers=plan_tiers,
+        has_primary_org_fallback=uses_primary_organization_affiliation(origin.source_id),
+        has_role_npi_policy=uses_role_npi_policy(origin.source_id),
+    )
+    return await _consume_with_policy(
+        source_export,
+        connection,
+        stage,
+        profile,
+        reviewed,
+        checker=checker,
+        as_of=as_of,
+        cell_policy=cell_policy,
+    )
 
 
 def _valid_canonical_address_records(pending_by_key, canonical):
@@ -1124,8 +1268,14 @@ async def _same_rows(connection, left, right, columns, keys):
 
 
 async def _verify_in_replay(source_export, connection, stage, replay, source_profile, reviewed_origin, as_of):
+    origin = source_origin(reviewed_origin)
     has_plan_tiers = stage.document["contract"] == PLAN_TIER_CONTRACT
-    total = await _consume(
+    cell_policy = _TypedCellPolicy(
+        has_plan_tiers=has_plan_tiers,
+        has_primary_org_fallback=uses_primary_organization_affiliation(origin.source_id),
+        has_role_npi_policy=stage.document.get("role_npi_policy") == ROLE_NPI_POLICY,
+    )
+    total = await _consume_with_policy(
         source_export,
         connection,
         replay,
@@ -1133,7 +1283,7 @@ async def _verify_in_replay(source_export, connection, stage, replay, source_pro
         reviewed_origin,
         checker=True,
         as_of=as_of,
-        plan_tiers=has_plan_tiers,
+        cell_policy=cell_policy,
     )
     await _same_rows(
         connection, stage.relation("cells"), replay.relation("cells"), CELL_COLUMNS, ("resource_type", "resource_id")
@@ -1226,10 +1376,15 @@ async def produce_typed_source_graph(
 
     origin, as_of = source_origin(reviewed_origin), policy_date(membership_as_of)
     has_plan_tiers = origin.source_id == UHC_PROVIDER_FILE_SOURCE_ID
+    cell_policy = _TypedCellPolicy(
+        has_plan_tiers=has_plan_tiers,
+        has_primary_org_fallback=uses_primary_organization_affiliation(origin.source_id),
+        has_role_npi_policy=uses_role_npi_policy(origin.source_id),
+    )
     require(is_profile_header_schema(source_profile, origin), "source_profile")
     stage.require_ready(complete=False)
     await _empty_tables(connection, stage)
-    total = await _consume(
+    total = await _consume_with_policy(
         source_export,
         connection,
         stage,
@@ -1237,7 +1392,7 @@ async def produce_typed_source_graph(
         reviewed_origin,
         checker=False,
         as_of=as_of,
-        plan_tiers=has_plan_tiers,
+        cell_policy=cell_policy,
     )
     await _finalize_stage_table(connection, stage, "cells")
     await _canonicalize(connection, stage)
@@ -1245,7 +1400,14 @@ async def produce_typed_source_graph(
     await _pairs(connection, stage, origin, as_of, **({"plan_tiers": True} if has_plan_tiers else {}))
     await _finalize_stage_table(connection, stage, "pairs")
     counts = await _counts(connection, stage, total)
-    stage.document = graph_document(reviewed_origin, membership_as_of, counts, plan_tiers=has_plan_tiers)
+    role_npi_policy = ROLE_NPI_POLICY if cell_policy.has_role_npi_policy else None
+    stage.document = graph_document(
+        reviewed_origin,
+        membership_as_of,
+        counts,
+        plan_tiers=has_plan_tiers,
+        role_npi_policy=role_npi_policy,
+    )
     return stage.document
 
 
