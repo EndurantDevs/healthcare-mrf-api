@@ -22,6 +22,7 @@ from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import principal_directory_integration as principal_directory
 from process import provider_directory_allcare as allcare
 from process import provider_directory_alliant as alliant
 from process import provider_directory_bcbs_la as bcbs_la
@@ -566,6 +567,7 @@ def requires_verified_session(directory, source_record):
         or beam_directory.is_source(source_record)
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
+        or principal_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -727,6 +729,7 @@ LOCATOR_ADAPTERS = (
     canopy_dental_directory,
     cofinity_directory,
     first_health_directory,
+    principal_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
