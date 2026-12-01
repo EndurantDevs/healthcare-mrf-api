@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 
 import pytest
 
+from db.registry_fhir_catalog import table_sql
 from process import registry_fhir_plan_tier_catalog as catalog
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.registry_fhir_catalog_extraction import extract_fhir_catalog_batch
@@ -126,6 +127,48 @@ async def test_oversized_native_plan_page_refuses_before_decoding_or_advancing()
         [page async for page in catalog.plan_tier_pages(connection, "synthetic_catalog", "b" * 64)]
     assert connection.fetch.await_count == 1
     assert connection.fetch.await_args.args[1:] == ("b" * 64, "")
+
+
+@pytest.mark.asyncio
+async def test_plan_tier_pages_keep_exact_representatives_plans_and_surviving_keys(reference_database):
+    fixture = reference_database
+    connection, schema = fixture.connection, fixture.schema
+    generation = "a" * 64
+    table = f"{schema}.registry_fhir_catalog_observation"
+    bindings = f"{schema}.bindings"
+    await connection.execute(table_sql(schema, "registry_fhir_catalog_observation")[0])
+    await connection.execute(f"CREATE TABLE {bindings} (document_json jsonb NOT NULL)")
+    await connection.execute(
+        f"INSERT INTO {table} SELECT $1,kind,'role-'||i,'edge',ordinal, "
+        "jsonb_build_object('plan_tier',jsonb_build_object('network_key_id',lpad(i::text,4,'0'),"
+        "'plan_resource_id',CASE WHEN i=1002 THEN 'missing' ELSE 'plan' END),"
+        "'representative',kind||ordinal,'i',i) FROM generate_series(1,1002) i "
+        "CROSS JOIN (VALUES ('PractitionerRole',0),('InsurancePlan',2),('InsurancePlan',1)) roles(kind,ordinal)",
+        generation,
+    )
+    await connection.execute(
+        f"INSERT INTO {table} VALUES "
+        "($1,'InsurancePlan','plan','edge',0,'{\"name\":\"matched plan\"}'),"
+        "($2,'InsurancePlan','missing','edge',0,'{\"name\":\"other generation\"}'),"
+        "($1,'InsurancePlan','missing','organization',0,'{\"name\":\"wrong observation kind\"}')",
+        generation,
+        "b" * 64,
+    )
+    pages = [page async for page in catalog.plan_tier_pages(connection, schema, generation)]
+    assert [len(page) for page in pages] == [1000, 2]
+    pairs = [pair for page in pages for pair in page]
+    assert [pair["edge"]["i"] for pair in pairs] == list(range(1, 1003))
+    assert all(pair["edge"]["representative"] == "InsurancePlan1" for pair in pairs)
+    assert all(pair["plan"] == {"name": "matched plan"} for pair in pairs[:-1])
+    assert pairs[-1]["plan"] is None
+    await connection.execute(
+        f"INSERT INTO {bindings} SELECT jsonb_build_object('evidence_id',id) FROM unnest($1::text[]) id",
+        [generation + ":UHCPlanTier/0002", generation + ":UHCPlanTier/1002", "b" * 64 + ":UHCPlanTier/0001"],
+    )
+    surviving_pages = [
+        page async for page in catalog.plan_tier_pages(connection, schema, generation, surviving_bindings=bindings)
+    ]
+    assert surviving_pages == [(pairs[1], pairs[-1])]
 
 
 @pytest.mark.parametrize("fault", ["profile", "display-bytes"])

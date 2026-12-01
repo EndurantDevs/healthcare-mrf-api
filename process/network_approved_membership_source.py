@@ -121,17 +121,9 @@ _SCOPE_SQL = (
 ), bounded AS (
   SELECT fingerprints.* FROM fingerprints,bounds WHERE bounds.is_bounded
 ), tokens AS (
-  SELECT encode(sha256(convert_to(jsonb_build_array($3::text,$1::bigint,aggregate)::text,'UTF8')),'hex') AS current,
-    -- shortcut: the pre-upgrade formula with the namespace OID; drop it once no open candidate predates the upgrade.
-    encode(sha256(convert_to(jsonb_build_array($3::text,(SELECT oid FROM pg_namespace WHERE nspname=$3),
-      $1::bigint,aggregate)::text,'UTF8')),'hex') AS previous
+  SELECT encode(sha256(convert_to(jsonb_build_array($3::text,$1::bigint,aggregate)::text,'UTF8')),'hex') AS current
   FROM (SELECT coalesce(string_agg(fingerprint,'' ORDER BY record_kind COLLATE "C",record_key COLLATE "C"),'')
     AS aggregate FROM bounded) fingerprint_aggregate
-), open_edition AS (
-  SELECT min(tokens.previous) AS token FROM tokens
-  WHERE EXISTS(SELECT 1 FROM {namespace}.network_membership_candidate candidate
-    WHERE candidate.state='open' AND candidate.approved_custom_revision=$1
-      AND candidate.source_generations->>'custom_membership'=tokens.previous)
 ), published_editions AS (
   SELECT manifest.source_generations->>'custom_membership' AS token,
     coalesce(candidate.state='published'
@@ -182,9 +174,9 @@ SELECT current_setting('transaction_isolation') AS isolation,
   (SELECT count(*) FROM documents WHERE command_mode) AS command_documents,
   (SELECT count(*) FROM active WHERE record_kind='membership'
     AND jsonb_typeof(record_json->'memberships_json') IS DISTINCT FROM 'array') AS invalid_documents,
-  coalesce(published_edition.token,open_edition.token,tokens.current) AS generation_id
+  coalesce(published_edition.token,tokens.current) AS generation_id
 FROM {control_source} control
-CROSS JOIN diagnostics CROSS JOIN bounds CROSS JOIN published_edition CROSS JOIN tokens CROSS JOIN open_edition
+CROSS JOIN diagnostics CROSS JOIN bounds CROSS JOIN published_edition CROSS JOIN tokens
 WHERE control.id=1
 """
 )

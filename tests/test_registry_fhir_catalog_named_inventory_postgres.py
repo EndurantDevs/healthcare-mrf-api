@@ -98,13 +98,15 @@ async def _point(fixture, endpoint_id, dataset_id):
 async def _inventory(fixture, monkeypatch):
     observed_by_endpoint = {}
 
-    async def accept(connection, profile, *, endpoint_id, dataset_id):
+    async def accept(connection, profile, endpoint_id, dataset_id, require_current, header_schema, registration):
+        assert require_current and registration["source_uri"] == "https://example.test/fhir"
+        assert header_schema == (fixture.edition if endpoint_id == "named-endpoint" else fixture.catalog)
         observed_by_endpoint[endpoint_id] = dataset_id
         return sources.FHIRCatalogSourceDisposition(
             endpoint_id, dataset_id, (endpoint_id + "-alias",), 1, "accepted", None, None, None
         )
 
-    monkeypatch.setattr(observed, "collect_fhir_catalog_observation", accept)
+    monkeypatch.setattr(observed, "_observe_registered_edition", accept)
     async with fixture.connection.transaction(isolation="repeatable_read", readonly=True):
         pages = [page async for page in sources.iter_fhir_catalog_sources(fixture.connection, fixture.profile)]
     return {disposition.endpoint_id: disposition for page in pages for disposition in page}, observed_by_endpoint

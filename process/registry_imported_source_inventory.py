@@ -150,7 +150,7 @@ class ImportedSourceInventory:
             json.dumps(document_by_field, sort_keys=True, separators=(",", ":")), checkpoint_date=self.checkpoint_date
         )
 
-    @property
+    @cached_property
     def token(self):
         """Bind logical source heads, effective date and transformation policies."""
         document = self.document

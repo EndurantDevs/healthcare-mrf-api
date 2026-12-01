@@ -497,7 +497,7 @@ async def test_source_count_and_input_tamper_refuse(metadata_custody):
 
 
 @pytest.mark.asyncio
-async def test_set_validation_counts_resources_by_type_and_id(metadata_custody, monkeypatch):
+async def test_set_validation_counts_resources_by_type_and_id(metadata_custody):
     fixture = metadata_custody
     snapshot = await seed_observations(fixture, 1)
     namespace = f'"{fixture.target.schema_name}"'
@@ -514,7 +514,6 @@ async def test_set_validation_counts_resources_by_type_and_id(metadata_custody, 
         f"FROM {observation} WHERE ordinal=0"
     )
     await fixture.connection.execute(f"UPDATE {source} SET source_rows=2,observation_rows=3")
-    monkeypatch.setattr(validation, "_OBSERVATION_PAGE_ROWS", 1)
     arguments = (fixture.connection, namespace, snapshot["metadata_generation"], snapshot, fixture.control_schema)
     await validation._validate_sets(*arguments)
     for assignment in ("source_rows=1,observation_rows=3", "source_rows=2,observation_rows=2"):

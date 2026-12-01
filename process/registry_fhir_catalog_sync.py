@@ -3,7 +3,8 @@
 
 import hashlib
 import json
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from collections import Counter
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import date, datetime, timezone
@@ -107,11 +108,15 @@ from process.registry_fhir_catalog_store import (
 )
 from process.registry_fhir_catalog_validation import canonical_json, metadata_generation, snapshot_inputs
 from process.registry_fhir_plan_tier import extraction_transform, needs_plan_tier_refresh, supports_plan_tiers
+from process.registry_imported_effective_date import has_same_dated_catalog_inputs, published_date_accounting
 from process.registry_publication_consumer import consume_registry_publication_once
 
 PAGE_ROWS = 1000
-EDGE_ROWS = 100
+EDGE_ROWS = 2000
+EDGE_PAGE_BYTES = 8 * 1024 * 1024
+_EDGE_PROJECTION_ROWS = 100
 _AUTOMATIC_NETWORKS_REMAINING = ContextVar("catalog_automatic_networks_remaining", default=None)
+_CANDIDATE_PROJECTION = ContextVar("catalog_candidate_projection", default=None)
 
 
 def _snapshot(record):
@@ -413,7 +418,9 @@ async def _stage_catalog_candidate(config, loader, source_reads, staged, disposi
         "publication_approved_revision": head["approved_revision"],
         "mapping_approved_revision": snapshot["metadata_approved_revision"],
     }
-    if previous and snapshot["metadata_generation"] == previous["metadata_generation"]:
+    reuse = await published_date_accounting(loader, config.grant, manifest, previous, snapshot, imported_inventory)
+    if reuse is not None:
+        accounting_by_phase.update(reuse)
         return None, previous, accounting_by_phase, None
     if manifest is not None and imported_inventory is None:
         await require_fhir_catalog_membership_reuse(
@@ -725,15 +732,7 @@ def _validate_catalog_sources(accepted, previous):
 
 def _is_pending_catalog_reusable(pending, expected, imported_inventory):
     if imported_inventory is not None:
-        from process.registry_imported_catalog_preparation import imported_catalog_accounting
-
-        dated = imported_inventory.at_date(pending["as_of"].isoformat())
-        expected_by_field = {
-            **expected,
-            "as_of": pending["as_of"],
-            "accounting_json": imported_catalog_accounting(dated),
-        }
-        return metadata_generation(expected_by_field) == pending["metadata_generation"]
+        return has_same_dated_catalog_inputs(pending, expected, imported_inventory)
     expected_inputs, pending_inputs = snapshot_inputs(expected), snapshot_inputs(pending)
     expected_inputs.pop("as_of")
     pending_inputs.pop("as_of")
@@ -916,6 +915,7 @@ async def _copy_previous_catalog(
 async def _build_source_catalog_candidate(
     config, loader, source_reads, copy_target, snapshot, previous, current_by_generation, *, source_companies_only=False
 ):
+    """Build a new isolated candidate from its retained facts and current admitted sources."""
     options_by_name = {"loader_role": config.loader_role, "control_schema": config.grant.control_schema}
     accounting_by_phase = {}
     if previous:
@@ -936,6 +936,7 @@ async def _build_source_catalog_candidate(
     async with AsyncExitStack() as writes:
         await writes.enter_async_context(fhir_catalog_copy_landings(loader, copy_target))
         writes.enter_context(_AUTOMATIC_NETWORKS_REMAINING.set(AUTOMATIC_NETWORKS_PER_CATALOG))
+        writes.enter_context(_catalog_projection_inputs(loader, copy_target, previous, snapshot))
         accounting_by_phase["manual"] = await project_manual_fhir_catalog(
             loader, copy_target, snapshot, **options_by_name
         )
@@ -1096,6 +1097,7 @@ async def _stage_native_catalog_batch(config, loader, copy_target, ordered_entri
     ]
     if not native_indices:
         return {}
+    scope = _candidate_projection(loader, copy_target, snapshot)
     native_receipts = await stage_native_catalog_sources_batch(
         loader,
         copy_target,
@@ -1103,8 +1105,62 @@ async def _stage_native_catalog_batch(config, loader, copy_target, ordered_entri
         snapshot,
         loader_role=config.loader_role,
         control_schema=config.grant.control_schema,
+        **({"reusable_generations": scope["generations"]} if scope else {}),
     )
     return dict(zip(native_indices, native_receipts, strict=True))
+
+
+@contextmanager
+def _catalog_projection_inputs(loader, copy_target, previous, snapshot):
+    """Share pinned records and eligible sources only while writing this isolated candidate."""
+    generations = _reusable_projection_generations(previous, snapshot)
+    inputs_by_name = {
+        "loader": loader,
+        "candidate": copy_target,
+        "snapshot": snapshot,
+        "records": {},
+        "generations": generations,
+        "previous_schema": previous["schema_name"] if generations else None,
+    }
+    with _CANDIDATE_PROJECTION.set(inputs_by_name):
+        try:
+            yield
+        finally:
+            inputs_by_name.clear()
+
+
+def _candidate_projection(loader, copy_target, snapshot):
+    scope = _CANDIDATE_PROJECTION.get()
+    if scope and scope["loader"] is loader and scope["candidate"] is copy_target and scope["snapshot"] is snapshot:
+        return scope
+    return None
+
+
+def _reusable_projection_generations(previous, snapshot):
+    """Select exact, singly owned source domains under identical projection inputs."""
+    pins = (
+        "as_of",
+        "mapping_sha256",
+        "membership_mapping_sha256",
+        "metadata_approved_revision",
+        "projector_version",
+        "standing_grant_sha256",
+    )
+    if not previous or any(pin not in snapshot or previous.get(pin) != snapshot[pin] for pin in pins):
+        return set()
+    prior_by_generation = {entry["source_generation"]: entry for entry in previous["source_vector_json"]}
+    current = snapshot["source_vector_json"]
+    prior_sources = Counter(entry["source_id"] for entry in prior_by_generation.values())
+    current_sources = Counter(entry["source_id"] for entry in current)
+    return {
+        entry["source_generation"]
+        for entry in current
+        if entry == prior_by_generation.get(entry["source_generation"])
+        and entry["status"] == "current"
+        and prior_sources[entry["source_id"]] == current_sources[entry["source_id"]] == 1
+        and "network_hygiene" not in entry
+        and "extraction_transform" not in entry
+    }
 
 
 async def _project_catalog_sources(
@@ -1682,6 +1738,13 @@ async def _stage_reference_observations(
 
 
 async def _approved_maps(connection, control_schema, revision):
+    # The candidate's repeatable-read transaction pins the input records. Each source still computes
+    # its own as-of enrichment, including its crosswalk, alias scope and surviving bindings.
+    scope = _CANDIDATE_PROJECTION.get()
+    cache = scope["records"] if scope and scope["loader"] is connection else None
+    key = (control_schema, revision)
+    if cache is not None and key in cache:
+        return cache[key]
     records = await connection.fetch(
         f"SELECT record_kind,record_json::text AS document FROM {storage_identifier(control_schema)}.registry_approved_record "
         "WHERE approved_revision=$1 AND record_kind=ANY($2::text[]) "
@@ -1694,7 +1757,10 @@ async def _approved_maps(connection, control_schema, revision):
         by_kind[record["record_kind"]].append(json.loads(record["document"]))
     if any(len(values) > PAGE_ROWS for values in by_kind.values()):
         raise ValueError("registry_fhir_catalog_mapping_batch_bounds")
-    return tuple(by_kind["company"]), tuple(by_kind["group"])
+    records_by_kind = tuple(by_kind["company"]), tuple(by_kind["group"])
+    if cache is not None:
+        cache[key] = records_by_kind
+    return records_by_kind
 
 
 async def _project_source_organizations(
@@ -1743,7 +1809,15 @@ async def _project_source_organizations(
 
 
 async def project_fhir_catalog_source(
-    connection, copy_target, disposition, snapshot, *, grant, loader_role, source_connection=None, source_export=None
+    connection,
+    copy_target,
+    disposition,
+    snapshot,
+    *,
+    grant,
+    loader_role,
+    source_connection=None,
+    source_export=None,
 ):
     """Allocate identities and project one staged source without row-wise SQL."""
     descriptor = disposition.descriptor
@@ -1758,15 +1832,34 @@ async def project_fhir_catalog_source(
         source_connection=source_connection,
         source_export=source_export,
     )
-    counts_by_kind["relationships"] = await project_fhir_catalog_relationships(
-        connection,
-        copy_target,
-        disposition,
-        snapshot,
-        grant=grant,
-        loader_role=loader_role,
-        status="last_good" if descriptor["profile"] == "retained_normalized" else "current",
+    reused = None
+    scope = _candidate_projection(connection, copy_target, snapshot)
+    if (
+        scope
+        and scope["generations"]
+        and descriptor["profile"] == "published_normalized"
+        and automatic_network_hygiene_kind(descriptor) is None
+        and not supports_plan_tiers(descriptor)
+        and fhir_catalog_source_generation(descriptor) in scope["generations"]
+    ):
+        reused = await _copy_matching_source_relationships(
+            connection, copy_target, scope["previous_schema"], descriptor, snapshot, grant, loader_role
+        )
+    counts_by_kind["relationships"] = (
+        reused
+        if reused is not None
+        else await project_fhir_catalog_relationships(
+            connection,
+            copy_target,
+            disposition,
+            snapshot,
+            grant=grant,
+            loader_role=loader_role,
+            status="last_good" if descriptor["profile"] == "retained_normalized" else "current",
+        )
     )
+    if reused is not None:
+        counts_by_kind["reused_relationships"] = reused
     if supports_plan_tiers(descriptor):
         typed_counts = await _project_plan_tier_source(
             connection, copy_target, disposition, snapshot, grant, loader_role
@@ -1775,6 +1868,43 @@ async def project_fhir_catalog_source(
             counts_by_kind[kind] += count
     counts_by_kind["seconds"] = perf_counter() - started
     return counts_by_kind
+
+
+async def _copy_matching_source_relationships(
+    connection, copy_target, previous_schema, descriptor, snapshot, grant, loader_role
+):
+    """Restore derived edges that _replace_observed_bindings deleted during fresh network/alias resolution."""
+    generation = fhir_catalog_source_generation(descriptor)
+    prior, candidate = storage_identifier(previous_schema), storage_identifier(copy_target.schema_name)
+    if prior == candidate:
+        return None
+
+    def bindings(schema):
+        """Select this source’s complete normalized Organization binding assignments."""
+        return (
+            f"SELECT binding_id,network_id FROM {schema}.registry_fhir_catalog_binding "
+            "WHERE source_id=$2 AND document_json->'source_scope'->>'source_generation'=$1"
+        )
+
+    if await connection.fetchval(
+        f"SELECT EXISTS(SELECT FROM ({bindings(prior)}) p FULL JOIN ({bindings(candidate)}) c USING(binding_id) "
+        "WHERE p.network_id IS DISTINCT FROM c.network_id)",
+        generation,
+        descriptor["coordinates"]["source_id"],
+    ):
+        return None
+    await replace_fhir_catalog_relationships(
+        connection, copy_target, (generation,), loader_role=loader_role, control_schema=grant.control_schema
+    )
+    table = "registry_fhir_catalog_relationship"
+    columns = ",".join(TABLE_COLUMNS[table][1:])
+    insert_status = await connection.execute(
+        f"INSERT INTO {candidate}.{table}(metadata_generation,{columns}) "
+        f"SELECT $1,{columns} FROM {prior}.{table} WHERE source_generation=$2",
+        snapshot["metadata_generation"],
+        generation,
+    )
+    return int(insert_status.rsplit(" ", 1)[-1])
 
 
 async def _create_network_targets(connection, namespace, generation):
@@ -2018,24 +2148,7 @@ async def project_fhir_catalog_relationships(
         descriptor["source_uri"],
     )
     count = 0
-    cursor_values = ("", "", -1)
-    while True:
-        edge_records = await connection.fetch(
-            f"SELECT resource_type,resource_id,ordinal,document_json::text AS document "
-            f"FROM {namespace}.registry_fhir_catalog_observation o "
-            "WHERE source_generation=$1 AND observation_kind='edge' "
-            f"AND COALESCE((SELECT true FROM {namespace}.registry_fhir_catalog_binding b "
-            "WHERE b.document_json->>'evidence_id'=o.source_generation||':Organization/'||"
-            "(o.document_json->>'network_resource_id') LIMIT 1),false) "
-            'AND (resource_type COLLATE "C",resource_id COLLATE "C",ordinal)>($2 COLLATE "C",$3 COLLATE "C",$4) '
-            'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",ordinal LIMIT $5',
-            generation,
-            *cursor_values,
-            EDGE_ROWS,
-        )
-        if not edge_records:
-            break
-        edges = tuple(_edge(json.loads(edge_record["document"])) for edge_record in edge_records)
+    async for edges in _relationship_edge_pages(connection, namespace, generation):
         organizations, ids = await _edge_organizations(connection, namespace, generation, edges)
         relationships = enrich_fhir_catalog_edges(organizations, edges, enrichment)
         # Keep projection's linkage checks without rewriting names or surviving bindings.
@@ -2048,12 +2161,43 @@ async def project_fhir_catalog_relationships(
             **options_by_name,
         )
         count += len(projection.relationship_rows)
-        cursor_values = tuple(edge_records[-1][key] for key in ("resource_type", "resource_id", "ordinal"))
     if status == "last_good" and supports_plan_tiers(descriptor):
         count += await _carried_plan_tier_relationships(
             connection, copy_target, descriptor, context, snapshot, grant, options_by_name
         )
     return count
+
+
+async def _relationship_edge_pages(connection, namespace, generation):
+    """Fetch larger bounded pages while preserving the enrichmenter's original validation groups."""
+    cursor_values = ("", "", -1)
+    pending_edges = []
+    order = 'resource_type COLLATE "C",resource_id COLLATE "C",ordinal'
+    query = (
+        "WITH page AS MATERIALIZED (SELECT resource_type,resource_id,ordinal,document_json "
+        f"FROM {namespace}.registry_fhir_catalog_observation o WHERE source_generation=$1 AND observation_kind='edge' "
+        "AND o.document_json->>'network_resource_id' IS NOT NULL "
+        f"AND COALESCE((SELECT true FROM {namespace}.registry_fhir_catalog_binding b "
+        "WHERE (b.document_json->>'evidence_id') COLLATE \"C\"=o.source_generation||':Organization/'||"
+        "(o.document_json->>'network_resource_id') LIMIT 1),false) "
+        'AND (resource_type,resource_id,ordinal)>($2 COLLATE "C",$3 COLLATE "C",$4) '
+        f"ORDER BY {order} LIMIT $5), sized AS ("
+        "SELECT *,row_number() OVER ordered AS position,sum(octet_length(document_json::text)"
+        "+octet_length(resource_type)+octet_length(resource_id)+4) OVER ordered AS bytes "
+        f"FROM page WINDOW ordered AS (ORDER BY {order})) "
+        "SELECT resource_type,resource_id,ordinal,document_json::text AS document FROM sized "
+        # A single larger legacy record still advances; the observation table bounds its JSON at 32 MiB.
+        f"WHERE bytes<=$6 OR position=1 ORDER BY {order}"
+    )
+    while edge_records := await connection.fetch(query, generation, *cursor_values, EDGE_ROWS, EDGE_PAGE_BYTES):
+        for edge_record in edge_records:
+            pending_edges.append(_edge(json.loads(edge_record["document"])))
+            if len(pending_edges) == _EDGE_PROJECTION_ROWS:
+                yield tuple(pending_edges)
+                pending_edges.clear()
+        cursor_values = tuple(edge_records[-1][key] for key in ("resource_type", "resource_id", "ordinal"))
+    if pending_edges:
+        yield tuple(pending_edges)
 
 
 async def _carried_plan_tier_relationships(

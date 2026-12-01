@@ -39,8 +39,7 @@ def _legacy_aca_identity_sql(manual_json, imported_json):
       AND coalesce(({_native_aca_identity_sql(manual_json, imported_json)}),false)"""
 
 
-def binding_override_identity_sql(manual_json, imported_json, source_aliases):
-    """Render only application-owned expressions; values remain native JSON data."""
+def _exact_key_override_sql(manual_json, imported_json, source_aliases):
     coordinates = ("source_id", "dataset_schema", "dataset_id", "producer_id", "edition_id")
     manual_coordinates = ",".join(f"{manual_json}->>'{field}'" for field in coordinates)
     imported_coordinates = ",".join(f"{imported_json}->>'{field}'" for field in coordinates)
@@ -48,12 +47,24 @@ def binding_override_identity_sql(manual_json, imported_json, source_aliases):
     native_key = f"""(({imported_json}->>'source_system'='ptg'
         AND {source_key}='PTGProviderSet/'||({imported_json}->>'source_id'))
       OR ({imported_json}->>'source_system'='aca' AND ({_native_aca_identity_sql(manual_json, imported_json)})))"""
-    return f"""{manual_json}->>'source_system'={imported_json}->>'source_system'
-      AND (({manual_json}->>'source_key'={source_key} AND (
+    return f"""{manual_json}->>'source_key'={source_key} AND (
         ({imported_json}->>'producer_id'<>'registry-native-network-source-v1' AND (
           ARRAY[{manual_coordinates}]=ARRAY[{imported_coordinates}]
           OR {imported_json}->>'source_system'='fhir' AND {source_aliases} ? ({manual_json}->>'source_id')))
         OR {manual_json}->>'producer_id'='registry-native-network-source-v1'
           AND {imported_json}->>'producer_id'='registry-native-network-source-v1'
-          AND {manual_json}->>'source_id'={imported_json}->>'source_id' AND coalesce({native_key},false)))
-        OR coalesce(({_legacy_aca_identity_sql(manual_json, imported_json)}),false))"""
+          AND {manual_json}->>'source_id'={imported_json}->>'source_id' AND coalesce({native_key},false))"""
+
+
+def binding_override_join_arms(manual_json, imported_json, source_aliases):
+    """An exact imported key and a legacy HIOS plan ID match mutually exclusive manual rows."""
+    same_system = f"{manual_json}->>'source_system'={imported_json}->>'source_system'"
+    exact = _exact_key_override_sql(manual_json, imported_json, source_aliases)
+    return f"{same_system} AND ({exact})", _legacy_aca_identity_sql(manual_json, imported_json)
+
+
+def binding_override_identity_sql(manual_json, imported_json, source_aliases):
+    """Render only application-owned expressions; values remain native JSON data."""
+    exact = _exact_key_override_sql(manual_json, imported_json, source_aliases)
+    legacy = _legacy_aca_identity_sql(manual_json, imported_json)
+    return f"{manual_json}->>'source_system'={imported_json}->>'source_system' AND (({exact}) OR coalesce(({legacy}),false))"

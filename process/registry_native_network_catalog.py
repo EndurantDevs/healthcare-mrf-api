@@ -211,6 +211,7 @@ def native_catalog_rows(
 
     source_document = descriptor["input"]
     definitions_by_key = native_network_definitions(descriptor)
+    metadata_digest = digest(descriptor)
     network_rows, binding_rows, relationship_rows = [], [], []
     accepted = accepted_at.isoformat().replace("+00:00", "Z") if isinstance(accepted_at, datetime) else accepted_at
     for source_key, definition_by_field in definitions_by_key.items():
@@ -220,7 +221,9 @@ def native_catalog_rows(
             network_rows.append((metadata_generation, network_id, display, "[]", False, 1, None, display.casefold()))
         plans = definition_by_field["plans"] if source_document["source_system"] == "aca" else [None]
         for ordinal, plan in enumerate(plans):
-            binding_by_field = _native_binding(descriptor, source_key, plan, generation, accepted, status)
+            binding_by_field = _native_binding(
+                descriptor, source_key, plan, generation, accepted, status, metadata_digest
+            )
             binding_id = UUID(binding_by_field["binding_id"])
             binding_rows.append(
                 (
@@ -242,7 +245,12 @@ def native_catalog_rows(
     )
 
 
-def _native_binding(descriptor, source_key, plan, generation, accepted, status):
+def native_binding_key(source_key, plan):
+    """Return the exact ACA plan key or native provider-set key used for binding identity."""
+    return source_key if plan is None else "ACAPlan/" + plan["plan_id"] + "/" + str(plan["checksum_network"])
+
+
+def _native_binding(descriptor, source_key, plan, generation, accepted, status, metadata_digest):
     """Bind one actual native source selector to its published data generation."""
     from process.registry_fhir_catalog_read import fhir_catalog_binding_document
 
@@ -257,7 +265,6 @@ def _native_binding(descriptor, source_key, plan, generation, accepted, status):
             "snapshot_key": native_input["graph"]["snapshot_key"],
         }
     else:
-        source_key = "ACAPlan/" + plan["plan_id"] + "/" + str(plan["checksum_network"])
         scope_by_field = {
             "issuer_id": plan["issuer_id"],
             "plan_id": plan["plan_id"],
@@ -266,6 +273,7 @@ def _native_binding(descriptor, source_key, plan, generation, accepted, status):
             "checksum_network": plan["checksum_network"],
             "source_generation": generation,
         }
+    source_key = native_binding_key(source_key, plan)
     binding_id = uuid5(_NAMESPACE, json.dumps([*(coordinates[name] for name in _COORDINATES), source_key]))
     evidence_by_field = {"source_key": source_key, "source_scope": scope_by_field}
     binding_by_field = {
@@ -276,7 +284,7 @@ def _native_binding(descriptor, source_key, plan, generation, accepted, status):
         **evidence_by_field,
         "evidence_id": generation + ":" + source_key,
         "evidence_sha256": digest(evidence_by_field),
-        "metadata_sha256": digest(descriptor),
+        "metadata_sha256": metadata_digest,
         "accepted_at": accepted,
         "status": status,
     }

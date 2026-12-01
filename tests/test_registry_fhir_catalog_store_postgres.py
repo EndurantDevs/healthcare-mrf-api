@@ -28,12 +28,14 @@ class CountConnection:
         self.statements = 0
         self.copies = 0
         self.copy_tables = []
+        self.heap_locks = 0
 
     def __getattr__(self, name):
         return getattr(self.connection, name)
 
     async def execute(self, *arguments, **keywords):
         self.statements += 1
+        self.heap_locks += arguments[0].startswith("LOCK TABLE ")
         return await self.connection.execute(*arguments, **keywords)
 
     async def fetchrow(self, *arguments, **keywords):
@@ -616,6 +618,7 @@ async def test_reused_landing_keeps_each_write_atomic_and_mutable(storage_databa
             await register(fixture, candidate)
             with pytest.raises(ValueError, match="snapshot_immutable"):
                 await write([first])
+    assert connection.heap_locks == 1
     assert len(set(connection.copy_tables)) == 1
     assert await connection.fetchval("SELECT to_regclass($1)", "pg_temp." + connection.copy_tables[0]) is None
 

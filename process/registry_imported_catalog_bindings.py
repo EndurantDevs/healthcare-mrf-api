@@ -4,6 +4,7 @@
 import json
 import re
 from dataclasses import dataclass
+from uuid import uuid4
 
 from db.plan_release_storage import storage_identifier
 from process.network_approved_membership_source import ApprovedMembershipSource, pin_approved_membership_source
@@ -59,8 +60,6 @@ async def published_fhir_catalog_bindings_sql(connection, scope, approved, coord
 
 async def current_catalog_descriptor(connection, scope, approved, descriptor, *, control_schema):
     """Use the catalog's own descriptor when a retained capture recorded the same edition in an older form."""
-    from process.registry_imported_source_reuse import compatible_source_edition
-
     snapshot = await _catalog_snapshot(connection, scope, approved, storage_identifier(control_schema))
     catalog = storage_identifier(snapshot["schema_name"])
     stored_rows = await connection.fetch(
@@ -69,6 +68,12 @@ async def current_catalog_descriptor(connection, scope, approved, descriptor, *,
         "WHERE profile='published_normalized' AND descriptor_json->'coordinates'=$1::jsonb",
         json.dumps(descriptor["coordinates"]),
     )
+    return _compatible_catalog_descriptor(descriptor, stored_rows)
+
+
+def _compatible_catalog_descriptor(descriptor, stored_rows):
+    from process.registry_imported_source_reuse import compatible_source_edition
+
     wanted = compatible_source_edition(descriptor)
     candidates = [_document(stored["descriptor"]) for stored in stored_rows if stored["descriptor"] is not None]
     matches = [candidate for candidate in candidates if compatible_source_edition(candidate) == wanted]
@@ -115,8 +120,7 @@ def _validate_catalog_entry_metadata(coordinates, descriptor, entries_by_generat
     return generation, validated
 
 
-async def resolve_published_catalog_batch(connection, scope, approved, coordinate_descriptors, *, control_schema):
-    """Authenticate a batch of native catalog sources with one revision pin, snapshot read and descriptor query."""
+async def _batch_snapshot(connection, scope, approved, coordinate_descriptors, control_schema):
     if (
         type(scope) is not PublishedFHIRCatalogBindingScope
         or type(approved) is not ApprovedMembershipSource
@@ -138,16 +142,24 @@ async def resolve_published_catalog_batch(connection, scope, approved, coordinat
     entries_by_generation = {}
     if type(vector) is list:
         for entry in vector:
-            if type(entry) is dict and "source_generation" in entry:
+            if type(entry) is dict and type(entry.get("source_generation")) is str:
                 entries_by_generation.setdefault(entry["source_generation"], []).append(entry)
     allowed_statuses = {"current", "last_good"} if scope.prepared_inventory_token is not None else {"current"}
+    return control, storage_identifier(snapshot["schema_name"]), entries_by_generation, allowed_statuses
+
+
+async def resolve_published_catalog_batch(connection, scope, approved, coordinate_descriptors, *, control_schema):
+    """Authenticate a batch of native catalog sources with one revision pin, snapshot read and descriptor query."""
+    coordinate_descriptors = tuple(coordinate_descriptors)
+    control, catalog, entries_by_generation, allowed_statuses = await _batch_snapshot(
+        connection, scope, approved, coordinate_descriptors, control_schema
+    )
     validated_by_generation = {}
     for coordinates, descriptor in coordinate_descriptors:
         generation, validated = _validate_catalog_entry_metadata(
             coordinates, descriptor, entries_by_generation, allowed_statuses
         )
         validated_by_generation[generation] = validated
-    catalog = storage_identifier(snapshot["schema_name"])
     if validated_by_generation:
         stored_entries = await connection.fetch(
             "SELECT source_generation,"
@@ -164,7 +176,7 @@ async def resolve_published_catalog_batch(connection, scope, approved, coordinat
     return control, catalog
 
 
-_BATCH_NATIVE_BINDING_SQL = """WITH src_inputs AS MATERIALIZED (
+_BATCH_BINDINGS = """WITH src_inputs AS MATERIALIZED (
       SELECT slot,source_system,source_id,dataset_schema,dataset_id,producer_id,edition_id,source_generation
       FROM unnest($2::integer[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[])
         AS s(slot,source_system,source_id,dataset_schema,dataset_id,producer_id,edition_id,source_generation)
@@ -184,19 +196,17 @@ _BATCH_NATIVE_BINDING_SQL = """WITH src_inputs AS MATERIALIZED (
         WHERE n.metadata_generation=b.metadata_generation AND n.network_id=b.network_id OFFSET 0) n
       CROSS JOIN LATERAL (SELECT s.descriptor_json FROM {catalog}.registry_fhir_catalog_source s
         WHERE s.source_generation=b.document_json->'source_scope'->>'source_generation' OFFSET 0) s
+    ), manual_matches AS (
+      {manual_matches}
     ), manual_bindings AS MATERIALIZED (
-      SELECT c.slot,c.binding_id,m.record_json->>'network_id' AS manual_id,
-        m.record_json->>'archived' AS manual_archived,m.custom_revision,
-        max(m.custom_revision) OVER(PARTITION BY c.slot,c.binding_id) AS latest
-      FROM catalog_bindings c JOIN {control}.registry_approved_record m
-        ON m.approved_revision=$1 AND m.record_kind='network_binding' AND {override_identity}
+      SELECT manual_matches.*,max(custom_revision) OVER(PARTITION BY slot,binding_id) AS latest FROM manual_matches
     ), overrides AS MATERIALIZED (
       SELECT slot,binding_id,min(manual_id::integer) AS network_id,
         bool_or(manual_archived::boolean) AS archived,
         count(DISTINCT (manual_id,manual_archived))>1 AS conflicting
       FROM manual_bindings WHERE custom_revision=latest GROUP BY slot,binding_id
     ), effective_bindings AS MATERIALIZED (
-      SELECT c.slot,c.document_json->>'source_key' AS source_key,
+      SELECT c.slot,{effective_document}c.document_json->>'source_key' AS source_key,
         c.document_json->'source_scope' AS source_scope,c.catalog_network_archived,
         coalesce(o.network_id,c.network_id) AS effective_network_id,
         coalesce(o.archived,false) AS excluded,coalesce(o.conflicting,false) AS conflicting,
@@ -207,14 +217,16 @@ _BATCH_NATIVE_BINDING_SQL = """WITH src_inputs AS MATERIALIZED (
         ON n.approved_revision=$1 AND n.record_kind='network'
        AND n.record_key=coalesce(o.network_id,c.network_id)::text
     ), approved_network_bindings AS MATERIALIZED (
-      SELECT slot,source_key,source_scope,effective_network_id AS network_id
+      SELECT slot,{approved_document}source_key,source_scope,effective_network_id AS network_id
       FROM effective_bindings
       WHERE NOT excluded AND NOT coalesce(network_archived::boolean,catalog_network_archived) AND NOT conflicting
     ), binding_check AS MATERIALIZED (
       SELECT EXISTS(SELECT FROM effective_bindings WHERE conflicting
         OR (overridden AND NOT excluded AND manual_network_key IS NULL))
         OR EXISTS(SELECT FROM approved_network_bindings GROUP BY slot,source_key HAVING count(*)>1) AS invalid
-    ), wanted_defs AS MATERIALIZED (
+    )"""
+
+_BATCH_NATIVE_SELECTION = """, wanted_defs AS MATERIALIZED (
       SELECT slot,source_key,checksum,is_aca
       FROM unnest($10::integer[],$11::text[],$12::bigint[],$13::boolean[]) AS w(slot,source_key,checksum,is_aca)
     ), selected AS MATERIALIZED (
@@ -234,14 +246,135 @@ _BATCH_NATIVE_BINDING_SQL = """WITH src_inputs AS MATERIALIZED (
       coalesce((SELECT jsonb_object_agg(slot::text,mapping_sha256) FROM mapping_hashes),'{{}}'::jsonb)::text AS hashes_json"""
 
 
+def _batch_manual_matches(control, *, fhir_only):
+    from process.registry_binding_override_sql import binding_override_join_arms
+
+    exact, legacy = binding_override_join_arms("m.record_json", "c.document_json", "c.source_aliases")
+    select = (
+        "SELECT c.slot,c.binding_id,m.record_json->>'network_id' AS manual_id,"
+        "m.record_json->>'archived' AS manual_archived,m.custom_revision "
+        f"FROM catalog_bindings c JOIN {control}.registry_approved_record m ON "
+        "m.approved_revision=$1 AND m.record_kind='network_binding' AND "
+    )
+    return select + exact if fhir_only else select + exact + " UNION ALL " + select + legacy
+
+
 def batch_native_binding_sql(control, catalog, metadata_generation):
     """Build one set-based SQL query resolving bindings and mapping hashes for a batch of native sources."""
-    return _BATCH_NATIVE_BINDING_SQL.format(
+    return (_BATCH_BINDINGS + _BATCH_NATIVE_SELECTION).format(
+        effective_document="",
+        approved_document="",
         control=control,
         catalog=catalog,
         metadata_generation=metadata_generation,
-        override_identity=_override_match(None),
+        manual_matches=_batch_manual_matches(control, fhir_only=False),
     )
+
+
+@dataclass(frozen=True)
+class _FHIRBindingSlot:
+    relation: str
+    slot: int
+    scope: PublishedFHIRCatalogBindingScope
+    approved: ApprovedMembershipSource
+    coordinates: RegistryNetworkSourceCoordinates
+    control_schema: str
+    recorded_descriptor: dict
+    descriptor: dict
+
+    def binding_sql(self, *, typed):
+        """Keep the input parameters and projected columns used by direct, sampled and plan-tier mapping."""
+        coords = ("source_system", "source_id", "dataset_schema", "dataset_id", "producer_id", "edition_id")
+        match = " AND ".join(f"document_json->>'{field}'=${offset}::text" for offset, field in enumerate(coords, 2))
+        fields = _approved_fields(typed)
+        return (
+            f"approved_network_bindings AS MATERIALIZED (SELECT {fields} FROM {self.relation} "
+            f"WHERE slot={self.slot} AND $1::bigint={self.approved.approved_revision} AND {match})"
+            + (", binding_check AS (SELECT false AS invalid)" if typed else "")
+        )
+
+
+def require_fhir_binding_slot(slot, scope, approved, coordinates, descriptor, control_schema):
+    """A prepared slot can supply bindings only for the exact published input that produced it."""
+    if (
+        type(slot) is not _FHIRBindingSlot
+        or (scope, approved, coordinates, control_schema)
+        != (slot.scope, slot.approved, slot.coordinates, slot.control_schema)
+        or descriptor not in (slot.recorded_descriptor, slot.descriptor)
+    ):
+        raise ValueError("registry_imported_catalog_source_changed")
+
+
+async def _batch_fhir_descriptors(connection, catalog, coordinate_descriptors, entries_by_generation, statuses):
+    candidates = [[] for _ in coordinate_descriptors]
+    rows = await connection.fetch(
+        "SELECT (w.ordinal-1)::integer AS slot,s.source_generation,"
+        "CASE WHEN octet_length(s.descriptor_json::text)<=8388608 THEN s.descriptor_json::text END AS descriptor "
+        "FROM unnest($1::jsonb[]) WITH ORDINALITY w(coordinates,ordinal) "
+        f"JOIN {catalog}.registry_fhir_catalog_source s ON s.profile='published_normalized' "
+        "AND s.descriptor_json->'coordinates'=w.coordinates",
+        [json.dumps(descriptor["coordinates"]) for _, descriptor in coordinate_descriptors],
+    )
+    for row in rows:
+        candidates[row["slot"]].append(row)
+    resolved_editions = []
+    for (coordinates, recorded), stored in zip(coordinate_descriptors, candidates, strict=True):
+        descriptor = _compatible_catalog_descriptor(recorded, stored)
+        generation, validated = _validate_catalog_entry_metadata(
+            coordinates, descriptor, entries_by_generation, statuses
+        )
+        matching_rows = [row for row in stored if row["source_generation"] == generation]
+        if len(matching_rows) != 1 or _document(matching_rows[0]["descriptor"]) != validated:
+            raise ValueError("registry_imported_catalog_source_changed")
+        resolved_editions.append((generation, descriptor))
+    return resolved_editions
+
+
+async def prepare_published_fhir_binding_slots(connection, scope, approved, coordinate_descriptors, *, control_schema):
+    """Resolve compatible FHIR editions and their effective bindings once in the mapping transaction."""
+    coordinate_descriptors = tuple(coordinate_descriptors)
+    control, catalog, entries, statuses = await _batch_snapshot(
+        connection, scope, approved, coordinate_descriptors, control_schema
+    )
+    if any(coords.source_system != "fhir" for coords, _ in coordinate_descriptors):
+        raise ValueError("registry_imported_catalog_scope_invalid")
+    resolved = await _batch_fhir_descriptors(connection, catalog, coordinate_descriptors, entries, statuses)
+    relation = "pg_temp." + storage_identifier("fhir_binding_batch_" + uuid4().hex)
+    slots, arguments = [], tuple([] for _ in range(8))
+    for slot, ((coords, recorded), (generation, descriptor)) in enumerate(
+        zip(coordinate_descriptors, resolved, strict=True)
+    ):
+        for column, field_value in zip(arguments, (slot, *coords.sql_parameters, generation), strict=True):
+            column.append(field_value)
+        slots.append(_FHIRBindingSlot(relation, slot, scope, approved, coords, control_schema, recorded, descriptor))
+    sql = _BATCH_BINDINGS.format(
+        control=control,
+        catalog=catalog,
+        metadata_generation=scope.metadata_generation,
+        manual_matches=_batch_manual_matches(control, fhir_only=True),
+        effective_document="c.binding_id,c.document_json,",
+        approved_document="binding_id,document_json,",
+    )
+    async with connection.transaction():
+        await connection.execute(
+            f"CREATE TEMP TABLE {relation}(slot integer,binding_id uuid,document_json jsonb,source_key text,"
+            "source_scope jsonb,effective_network_id integer) ON COMMIT DROP"
+        )
+        counts = await connection.fetchrow(
+            sql
+            + f", stored AS (INSERT INTO {relation} SELECT slot,binding_id,document_json,source_key,source_scope,network_id "
+            "FROM approved_network_bindings WHERE NOT (SELECT invalid FROM binding_check) RETURNING 1) "
+            "SELECT invalid,(SELECT count(*) FROM stored) AS stored_rows,"
+            "(SELECT count(*) FROM approved_network_bindings) AS approved_rows FROM binding_check",
+            approved.approved_revision,
+            *arguments,
+        )
+        require_valid_catalog_bindings(counts["invalid"])
+        if counts["stored_rows"] != counts["approved_rows"]:
+            raise ValueError("registry_imported_catalog_binding_count")
+        await connection.execute(f"CREATE INDEX ON {relation}(slot,source_key)")
+        await connection.execute(f"ANALYZE {relation}")
+    return slots
 
 
 async def _published_catalog_scope(connection, scope, approved, coordinates, descriptor, *, control_schema):

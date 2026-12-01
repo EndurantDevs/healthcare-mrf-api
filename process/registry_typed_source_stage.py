@@ -200,8 +200,9 @@ def _typed_mapping_documents(recipe, mapped):
 
 
 async def _read_mapping_recipe(
-    connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema
+    connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema, catalog_slot=None
 ):
+    catalog_inputs = {"catalog_slot": catalog_slot} if catalog_slot is not None else {}
     recipe_sha256 = hashlib.sha256(canonical_registry_source_recipes((recipe,)).encode()).hexdigest()
     if retained_proofs and await _has_retained_sample_coverage(
         connection,
@@ -210,12 +211,13 @@ async def _read_mapping_recipe(
         control_schema,
         retained_proofs.get(recipe_sha256),
         catalog_bindings=read_context.source_witness_runtime.catalog_bindings,
+        **catalog_inputs,
     ):
         from process.registry_source_recipe_composition import load_typed_source_read
         from process.registry_typed_retained_source import RetainedTypedGraphRead
 
         loaded = await load_typed_source_read(
-            connection, recipe, approved, control_schema, read_context.source_witness_runtime
+            connection, recipe, approved, control_schema, read_context.source_witness_runtime, **catalog_inputs
         )
         read = RetainedTypedGraphRead(loaded, retained_proofs[recipe_sha256])
         read.require_ready()
@@ -223,7 +225,9 @@ async def _read_mapping_recipe(
         if sampling is not None:
             await sampling.record_retained(read.proof, connection)
     else:
-        read = await source_reader(connection, recipe, approved, control_schema, read_context.source_witness_runtime)
+        read = await source_reader(
+            connection, recipe, approved, control_schema, read_context.source_witness_runtime, **catalog_inputs
+        )
     return read
 
 
@@ -232,22 +236,34 @@ async def _map_typed_recipes(
 ):
     address_source, roles = read_context.verified_office_inputs
     inputs, contributions, derivations, generations = [], [], [], []
-    for recipe in recipes:
-        read = await _read_mapping_recipe(
-            connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema
+    catalog_bindings = read_context.source_witness_runtime.catalog_bindings
+    slots = [None] * len(recipes)
+    if catalog_bindings is not None and len(recipes) > 1:
+        from process.registry_imported_catalog_bindings import prepare_published_fhir_binding_slots
+
+        slots = await prepare_published_fhir_binding_slots(
+            connection,
+            catalog_bindings,
+            approved,
+            [(recipe.binding_coordinates, recipe.source_pin.catalog_descriptor) for recipe in recipes],
+            control_schema=control_schema,
         )
-        catalog_bindings = read_context.source_witness_runtime.catalog_bindings
+    for recipe, slot in zip(recipes, slots, strict=True):
+        read = await _read_mapping_recipe(
+            connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema, slot
+        )
         inputs.append(
             (
                 read,
                 TypedGraphApproval(
                     approved_source=approved,
                     binding_coordinates=recipe.binding_coordinates,
-                    catalog_descriptor=await _catalog_descriptor(
-                        connection, recipe, approved, catalog_bindings, control_schema
-                    ),
+                    catalog_descriptor=slot.descriptor
+                    if slot is not None
+                    else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema),
                     catalog_generation=recipe.source_pin.catalog_generation,
-                    catalog_bindings=read_context.source_witness_runtime.catalog_bindings,
+                    catalog_bindings=catalog_bindings,
+                    catalog_slot=slot,
                 ),
                 None,
             )
@@ -268,7 +284,9 @@ async def _map_typed_recipes(
     return mappings, contributions, derivations, generations
 
 
-async def _has_retained_sample_coverage(connection, recipe, approved, control_schema, proof, *, catalog_bindings=None):
+async def _has_retained_sample_coverage(
+    connection, recipe, approved, control_schema, proof, *, catalog_bindings=None, catalog_slot=None
+):
     """A widened approval requires fresh samples for previously uncovered Source networks."""
     if proof is None:
         return False
@@ -277,7 +295,11 @@ async def _has_retained_sample_coverage(connection, recipe, approved, control_sc
     from process.network_fhir_typed_mapping import _approved_graph_keys, typed_graph_bindings
     from process.registry_fhir_catalog_sources import fhir_catalog_source_generation
 
-    descriptor = await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema)
+    descriptor = (
+        catalog_slot.descriptor
+        if catalog_slot is not None
+        else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema)
+    )
     generation = (
         recipe.source_pin.catalog_generation
         if descriptor is recipe.source_pin.catalog_descriptor
@@ -288,6 +310,7 @@ async def _has_retained_sample_coverage(connection, recipe, approved, control_sc
         recipe.binding_coordinates,
         descriptor,
         catalog_bindings=catalog_bindings,
+        catalog_slot=catalog_slot,
         catalog_generation=recipe.source_pin.catalog_generation,
     )
     bindings = await typed_graph_bindings(connection, approval, control_schema=control_schema)
@@ -570,8 +593,7 @@ async def rebind_typed_producer_stage(connection, stage, *, catalog_bindings=Non
     from process.network_fhir_typed_capture import (
         TypedGraphRead,
         load_typed_graph_capture,
-        resolve_typed_graph_capture_reference,
-        typed_capture_catalog_generation,
+        require_frozen_typed_capture,
     )
 
     require(is_typed_source_stage(stage), "stage_kind")
@@ -581,19 +603,7 @@ async def rebind_typed_producer_stage(connection, stage, *, catalog_bindings=Non
         require(type(source_read) is TypedGraphRead, "producer_rebind")
         source_read.require_ready()
         if catalog_bindings is not None and catalog_bindings.prepared_inventory_token is not None:
-            try:
-                capture = await resolve_typed_graph_capture_reference(
-                    connection,
-                    expected_anchor=source_read.anchor,
-                    capture_sha256=source_read.capture["capture_sha256"],
-                    catalog_generation=typed_capture_catalog_generation(source_read.capture),
-                )
-            except ValueError as error:
-                if str(error) == "registry_fhir_typed_reference_metadata":
-                    # A capture lost between transactions leaves its publication request retryable.
-                    raise RuntimeError("registry_fhir_typed_reference_unavailable") from error
-                raise
-            require(capture == source_read.capture, "reference_context")
+            await require_frozen_typed_capture(connection, source_read.capture, source_read.anchor)
         else:
             mapping.source_stage = await load_typed_graph_capture(
                 connection, source_read.capture, expected_anchor=source_read.anchor

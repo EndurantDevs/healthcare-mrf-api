@@ -71,7 +71,7 @@ async def test_observation_inventory_keeps_unsupported_registration_explicit_wit
     monkeypatch, changes, reason
 ):
     collect = AsyncMock(side_effect=AssertionError("unavailable inventory must not collect Source facts"))
-    monkeypatch.setattr(observed, "collect_fhir_catalog_observation", collect)
+    monkeypatch.setattr(observed, "_observe_registered_edition", collect)
     disposition = await sources._observed_disposition(object(), read_profile(), published_row() | changes)
     assert disposition.status == "unavailable" and disposition.reason == reason
     assert disposition.descriptor is None
@@ -81,14 +81,16 @@ async def test_observation_inventory_keeps_unsupported_registration_explicit_wit
 @pytest.mark.asyncio
 async def test_observation_collection_drift_does_not_fall_back_to_semantic_admission(monkeypatch):
     collect = AsyncMock(side_effect=ValueError("source changed during collection"))
-    monkeypatch.setattr(observed, "collect_fhir_catalog_observation", collect)
+    monkeypatch.setattr(observed, "_observe_registered_edition", collect)
 
     @asynccontextmanager
     async def transaction():
         yield
 
     connection = SimpleNamespace(transaction=transaction)
-    disposition = await sources._observed_disposition(connection, read_profile(), published_row())
+    disposition = await sources._observed_disposition(
+        connection, read_profile(), published_row(header_schema=read_profile().catalog_schema)
+    )
     assert disposition.status == "unavailable" and disposition.reason == "catalog_observation_unavailable"
     assert disposition.descriptor is None
     collect.assert_awaited_once()

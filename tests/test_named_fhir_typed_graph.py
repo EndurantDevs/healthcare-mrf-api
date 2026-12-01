@@ -382,6 +382,25 @@ def test_legacy_capture_projection_preserves_source_data_scope_validation():
         validate_typed_capture(capture)
 
 
+@pytest.mark.parametrize("version", [5, 6])
+async def test_frozen_typed_capture_reads_named_metadata_without_scanning_graph_rows(version):
+    from process import network_fhir_typed_capture as captures
+    from process.network_fhir_source_witness_contract import canonical
+    from tests.test_registry_typed_source_recipe import _recipe
+
+    pin = _recipe(descriptor_version=version).source_pin
+    prefix = captures.COMPONENT + f":{version}:"
+    connection = SimpleNamespace(
+        is_in_transaction=lambda: True, fetchval=AsyncMock(return_value=prefix + canonical(pin.capture))
+    )
+    read = await captures.load_typed_graph_capture(connection, pin.capture, expected_anchor=pin.anchor, frozen=True)
+    assert read.capture == pin.capture
+    connection.fetchval.assert_awaited_once()
+    connection.fetchval.return_value = None
+    with pytest.raises(RuntimeError, match="reference_unavailable"):
+        await captures.load_typed_graph_capture(connection, pin.capture, expected_anchor=pin.anchor, frozen=True)
+
+
 async def test_load_typed_graph_capture_accepts_legacy_digest_via_row_counts():
     from process.network_fhir_typed_capture import LEGACY_COMMENT, TypedGraphAnchor, load_typed_graph_capture
     from tests.test_registry_typed_source_recipe import _recipe

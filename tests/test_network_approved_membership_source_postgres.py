@@ -116,40 +116,24 @@ async def test_unpublished_candidate_does_not_establish_an_approved_edition(appr
     assert current == original and current.generation_id != "e" * 64
 
 
-# Independent restatement of the pre-upgrade generation formula, which hashed the namespace OID.
-_PREVIOUS_TOKEN_SQL = """SELECT encode(sha256(convert_to(jsonb_build_array($1::text,
-  (SELECT oid FROM pg_namespace WHERE nspname=$1),$2::bigint,
-  coalesce((SELECT string_agg(encode(sha256(convert_to(jsonb_build_array(record_kind,record_key,record_revision,
-    custom_revision,record_json)::text,'UTF8')),'hex'),'' ORDER BY record_kind COLLATE "C",record_key COLLATE "C")
-  FROM "{schema}".registry_approved_record WHERE approved_revision=$2),''))::text,'UTF8')),'hex')"""
-
-
-async def _previous_formula_candidate(fixture):
-    """Register an open candidate as it was registered before the upgrade."""
-    connection, schema, source, *_ = fixture
-    previous = await connection.fetchval(_PREVIOUS_TOKEN_SQL.format(schema=schema), schema, source.approved_revision)
-    assert previous != source.generation_id
-    return previous, await _candidate(fixture, source_generations={"custom_membership": previous})
-
-
-async def test_open_candidate_registered_before_the_upgrade_resumes_over_unchanged_rows(approved_source):
+async def test_open_candidate_resumes_with_its_logical_generation(approved_source):
     connection, schema, source, *_ = approved_source
-    previous, target = await _previous_formula_candidate(approved_source)
+    target = await _candidate(approved_source)
     try:
         async with connection.transaction(isolation="repeatable_read"):
             pinned = await pin_approved_membership_source(
                 connection, approved_revision=source.approved_revision, control_schema=schema
             )
-            assert pinned == replace(source, generation_id=previous)
+            assert pinned == source
             receipt = await copy_approved_membership_batch(connection, pinned, target, control_schema=schema)
         assert receipt.row_count == source.total_rows
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{target.schema_name}" CASCADE')
 
 
-async def test_open_candidate_registered_before_the_upgrade_is_refused_after_rows_change(approved_source):
+async def test_open_candidate_is_refused_after_approved_rows_change(approved_source):
     connection, schema, source, *_ = approved_source
-    previous, target = await _previous_formula_candidate(approved_source)
+    target = await _candidate(approved_source)
     try:
         await connection.execute(
             f'UPDATE "{schema}".registry_approved_record SET record_json=jsonb_set(record_json,'
@@ -160,7 +144,7 @@ async def test_open_candidate_registered_before_the_upgrade_is_refused_after_row
             pinned = await pin_approved_membership_source(
                 connection, approved_revision=source.approved_revision, control_schema=schema
             )
-            assert pinned.generation_id not in {previous, source.generation_id}
+            assert pinned.generation_id != source.generation_id
             with pytest.raises(ApprovedMembershipSourceError, match="does not match the pin"):
                 await copy_approved_membership_batch(connection, pinned, target, control_schema=schema)
     finally:

@@ -196,3 +196,62 @@ async def test_legacy_aca_override_is_exact_in_read_and_writer_mapping(effective
         "WITH " + writer_sql + " SELECT network_id FROM approved_network_bindings", *arguments
     )
     assert [row["network_id"] for row in mapped] == ([] if expected is None else [int(expected)])
+
+
+@pytest.mark.parametrize("exact_revision,conflict,expected", [(1, True, None), (2, False, 9)])
+async def test_batched_override_combines_exact_and_legacy_aca_revisions_across_source_slots(
+    effective_catalog_db, exact_revision, conflict, expected
+):
+    from process.registry_imported_catalog_bindings import batch_native_binding_sql
+    from tests.effective_catalog_support import GENERATION, SOURCE_GENERATION
+
+    db = effective_catalog_db
+    aca = await legacy_aca_override_case(db, False, None)
+    await manual_record(db, "network", 9, {"network_id": 9, "archived": False})
+    await manual_record(
+        db,
+        "network_binding",
+        uuid4(),
+        {
+            **aca,
+            "archived": False,
+            "network_id": 9,
+            "source_scope_json": aca["source_scope"],
+        },
+        custom=exact_revision,
+    )
+    ptg_by_field = {
+        **aca,
+        "source_id": "directory",
+        "source_system": "ptg",
+        "source_key": "PTGProviderSet/directory",
+        "source_scope": {"source_generation": SOURCE_GENERATION},
+    }
+    await db.connection.execute(
+        f'INSERT INTO "{db.catalog}".registry_fhir_catalog_binding(metadata_generation,network_id,binding_id,source_id,document_json) '
+        "VALUES($1,7,$2,$3,$4::jsonb)",
+        GENERATION,
+        uuid4(),
+        ptg_by_field["source_id"],
+        json.dumps(ptg_by_field),
+    )
+    coord_columns = [
+        [doc[k] for doc in (aca, ptg_by_field)]
+        for k in ("source_system", "source_id", "dataset_schema", "dataset_id", "producer_id", "edition_id")
+    ]
+    query = batch_native_binding_sql('"' + db.control + '"', '"' + db.catalog + '"', GENERATION)
+    binding_summary = await db.connection.fetchrow(
+        query,
+        db.manifest.approved_custom_revision,
+        [0, 1],
+        *coord_columns,
+        [SOURCE_GENERATION] * 2,
+        [0, 1],
+        ["aca-key", "ptg-key"],
+        [17, 0],
+        [True, False],
+    )
+    assert binding_summary["invalid"] is conflict
+    selected = sorted(json.loads(binding_summary["selected_json"]))
+    assert selected == ([] if conflict else [[0, "aca-key", expected], [1, "ptg-key", 7]])
+    assert set(json.loads(binding_summary["hashes_json"])) == (set() if conflict else {"0", "1"})

@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
+import asyncpg
+
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.registry_fhir_catalog_extraction import (
     DEFAULT_BYTES,
@@ -454,10 +456,11 @@ def _header_query(schema):
 
 
 _PAGE_SQL = """WITH endpoint_page AS MATERIALIZED (
- SELECT e.endpoint_id FROM {catalog}.provider_directory_api_endpoint e
+ SELECT e.endpoint_id,CASE WHEN count(*)=1 THEN min(left(e.canonical_api_base,2049)) END AS source_uri
+ FROM {catalog}.provider_directory_api_endpoint e
  WHERE e.endpoint_id>$1::text AND ($5::text[] IS NULL OR e.endpoint_id=ANY($5::text[]))
  AND EXISTS(SELECT FROM {catalog}.provider_directory_source s WHERE s.endpoint_id=e.endpoint_id)
- ORDER BY e.endpoint_id LIMIT $2
+ GROUP BY e.endpoint_id ORDER BY e.endpoint_id LIMIT $2
 ), registered AS MATERIALIZED (
  SELECT s.endpoint_id,s.source_id,row_number() OVER(PARTITION BY s.endpoint_id ORDER BY s.source_id COLLATE "C") AS ordinal,
  count(*) OVER(PARTITION BY s.endpoint_id) AS alias_count
@@ -469,13 +472,13 @@ _PAGE_SQL = """WITH endpoint_page AS MATERIALIZED (
  SELECT *,count(*) OVER(PARTITION BY endpoint_id) AS current_count,
  row_number() OVER(PARTITION BY endpoint_id ORDER BY dataset_id COLLATE "C") AS preference FROM headers
 ), inventory AS MATERIALIZED (
- SELECT p.endpoint_id,a.source_aliases,a.alias_count,d.dataset_id,d.status,d.is_current,d.current_count,
- octet_length(a.source_aliases::text)+4096 AS row_bytes
+ SELECT p.endpoint_id,p.source_uri,a.source_aliases,a.alias_count,d.dataset_id,d.status,d.is_current,d.current_count,
+ octet_length(a.source_aliases::text)+coalesce(octet_length(p.source_uri),0)+4096 AS row_bytes
  FROM endpoint_page p JOIN aliases a USING(endpoint_id) LEFT JOIN ranked d ON d.endpoint_id=p.endpoint_id AND d.preference=1
 ), bounded AS (
  SELECT *,sum(row_bytes) OVER(ORDER BY endpoint_id) AS page_bytes,
  row_number() OVER(ORDER BY endpoint_id) AS ordinal FROM inventory
-) SELECT endpoint_id,source_aliases,alias_count,dataset_id,status,is_current,current_count,row_bytes
+) SELECT endpoint_id,source_uri,source_aliases,alias_count,dataset_id,status,is_current,current_count,row_bytes
  FROM bounded WHERE ordinal=1 OR page_bytes<=$4 ORDER BY endpoint_id"""
 
 
@@ -517,6 +520,7 @@ async def _with_named_headers(connection, profile, records):
     for record in records:
         inventory_by_field = dict(record)
         pointer = pointer_by_endpoint.get(record["endpoint_id"])
+        inventory_by_field["header_schema"] = pointer["schema_name"] if pointer is not None else profile.catalog_schema
         if pointer is not None:
             headers = await _edition_headers(connection, pointer["schema_name"], record["endpoint_id"]) or ()
             current_headers = [header for header in headers if header["dataset_id"] == pointer["dataset_id"]]
@@ -623,16 +627,16 @@ def _unavailable_catalog_source_reason(row, page_bytes):
 
 
 async def _observed_disposition(connection, profile, row, page_bytes=DEFAULT_BYTES):
-    from process.registry_fhir_catalog_observed_source import collect_fhir_catalog_observation
+    from process.registry_fhir_catalog_observed_source import _observe_registered_edition
 
     reason = _unavailable_catalog_source_reason(row, page_bytes)
     if reason is None:
         try:
             async with connection.transaction():
-                return await collect_fhir_catalog_observation(
-                    connection, profile, endpoint_id=row["endpoint_id"], dataset_id=row["dataset_id"]
+                return await _observe_registered_edition(
+                    connection, profile, row["endpoint_id"], row["dataset_id"], True, row["header_schema"], row
                 )
-        except ValueError, KeyError, TypeError:
+        except ValueError, KeyError, TypeError, asyncpg.PostgresError:
             reason = "catalog_observation_unavailable"
     return FHIRCatalogSourceDisposition(
         row["endpoint_id"],

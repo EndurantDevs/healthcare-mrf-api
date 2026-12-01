@@ -40,7 +40,6 @@ INPUT_FIELDS = (
 )
 PAGE_ROWS = 1000
 PAGE_BYTES = 34 * 1024 * 1024
-_OBSERVATION_PAGE_ROWS = 50_000
 _TABLES = (
     "registry_fhir_catalog_binding",
     "registry_fhir_catalog_network",
@@ -357,59 +356,18 @@ OR EXISTS(SELECT FROM {namespace}.registry_fhir_catalog_source s
    OR (v.status='current' AND s.descriptor_json->'complete'<>'true'::jsonb
      AND NOT(s.source_generation=ANY($5::text[]))))
 OR EXISTS(SELECT FROM vector v LEFT JOIN {namespace}.registry_fhir_catalog_source s USING(source_generation)
- WHERE s.source_generation IS NULL) AS invalid,
- (SELECT coalesce(jsonb_object_agg(source_generation,jsonb_build_array(observation_rows,source_rows)),'{{}}'::jsonb)
-  FROM {namespace}.registry_fhir_catalog_source) AS observation_totals"""
-
-
-_OBSERVATION_COUNTS_SQL = """WITH page AS MATERIALIZED (
- SELECT source_generation,resource_type,resource_id,observation_kind,ordinal
- FROM {namespace}.registry_fhir_catalog_observation
- {after_key}
- ORDER BY source_generation,resource_type,resource_id,observation_kind,ordinal LIMIT $1
-), counts AS (
- SELECT source_generation,sum(observations)::bigint AS observations,count(*) AS resources
- FROM (
+ WHERE s.source_generation IS NULL)
+OR EXISTS (
+ WITH resources AS (
    SELECT source_generation,resource_type,resource_id,count(*) AS observations
-   FROM page GROUP BY source_generation,resource_type,resource_id
- ) resources GROUP BY source_generation
-)
-SELECT jsonb_object_agg(source_generation,jsonb_build_array(observations,resources)) AS counts,
- sum(observations) AS page_rows,
- (SELECT ARRAY[source_generation,resource_type,resource_id] FROM page
-  ORDER BY source_generation,resource_type,resource_id,observation_kind,ordinal LIMIT 1) AS first_resource,
- (SELECT jsonb_build_array(source_generation,resource_type,resource_id,observation_kind,ordinal) FROM page
-  ORDER BY source_generation DESC,resource_type DESC,resource_id DESC,observation_kind DESC,ordinal DESC LIMIT 1) AS last_key
-FROM counts"""
-
-
-async def _validate_observation_counts(connection, namespace, expected_by_source):
-    """Compare exact row and resource totals with bounded primary-key pages."""
-    counts_by_source = {source_generation: [0, 0] for source_generation in expected_by_source}
-    first_query = _OBSERVATION_COUNTS_SQL.format(namespace=namespace, after_key="")
-    next_query = _OBSERVATION_COUNTS_SQL.format(
-        namespace=namespace,
-        after_key="WHERE (source_generation,resource_type,resource_id,observation_kind,ordinal)>($2,$3,$4,$5,$6)",
-    )
-    page = await connection.fetchrow(first_query, _OBSERVATION_PAGE_ROWS)
-    key_parts = ()
-    while page["last_key"] is not None:
-        first_resource = page["first_resource"]
-        continued_source = first_resource[0] if tuple(first_resource) == key_parts[:3] else None
-        for source_generation, (observations, resources) in json.loads(page["counts"]).items():
-            if source_generation not in counts_by_source:
-                _invalid("set_validation_failed")
-            totals = counts_by_source[source_generation]
-            totals[0] += observations
-            totals[1] += resources - (source_generation == continued_source)
-        if page["page_rows"] < _OBSERVATION_PAGE_ROWS:
-            break
-        key_parts = tuple(json.loads(page["last_key"]))
-        page = await connection.fetchrow(next_query, _OBSERVATION_PAGE_ROWS, *key_parts)
-    for source_generation, (observation_rows, source_rows) in expected_by_source.items():
-        observations, resources = counts_by_source[source_generation]
-        if observations != observation_rows or resources > source_rows:
-            _invalid("set_validation_failed")
+   FROM {namespace}.registry_fhir_catalog_observation GROUP BY source_generation,resource_type,resource_id
+ ), totals AS (
+   SELECT source_generation,sum(observations) AS observations,count(*) AS resources
+   FROM resources GROUP BY source_generation
+ )
+ SELECT FROM {namespace}.registry_fhir_catalog_source s FULL JOIN totals t USING(source_generation)
+ WHERE s.source_generation IS NULL OR coalesce(t.observations,0)<>s.observation_rows
+    OR coalesce(t.resources,0)>s.source_rows) AS invalid"""
 
 
 # Every approved retained product projects at least its binding row (keyed by the approved record key);
@@ -424,7 +382,7 @@ _PRODUCTS_SQL = """SELECT EXISTS(SELECT FROM {control}.registry_approved_record 
 
 async def _validate_sets(connection, namespace, generation, inputs, control_schema, delta_positive_generations=()):
     control = storage_identifier(control_schema)
-    result = await connection.fetchrow(
+    invalid = await connection.fetchval(
         _SET_SQL.format(namespace=namespace, control=control),
         generation,
         inputs["metadata_approved_revision"],
@@ -432,11 +390,10 @@ async def _validate_sets(connection, namespace, generation, inputs, control_sche
         inputs["mapping_sha256"],
         delta_positive_generations,
     )
-    if result["invalid"] or await connection.fetchval(
+    if invalid or await connection.fetchval(
         _PRODUCTS_SQL.format(namespace=namespace, control=control), generation, inputs["metadata_approved_revision"]
     ):
         _invalid("set_validation_failed")
-    await _validate_observation_counts(connection, namespace, json.loads(result["observation_totals"]))
 
 
 def _content_digest(tables):

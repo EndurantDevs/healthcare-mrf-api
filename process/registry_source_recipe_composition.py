@@ -263,7 +263,9 @@ async def require_source_witness_read(
     return await pin_source_fhir_witness_read(connection, capture)
 
 
-async def _typed_source_read_scope(connection, recipe, approved, control_schema, runtime, retained_approval):
+async def _typed_source_read_scope(
+    connection, recipe, approved, control_schema, runtime, retained_approval, *, catalog_slot=None
+):
     """Authenticate configured actors and current or retained approved scope before any typed read."""
     from process.network_approved_source_bindings import (
         require_approved_network_source_bindings,
@@ -290,6 +292,17 @@ async def _typed_source_read_scope(connection, recipe, approved, control_schema,
     )
     if runtime.catalog_bindings is None:
         await require_bindings(connection, approved, recipe.binding_coordinates, control_schema=control_schema)
+    elif catalog_slot is not None:
+        from process.registry_imported_catalog_bindings import require_fhir_binding_slot
+
+        require_fhir_binding_slot(
+            catalog_slot,
+            runtime.catalog_bindings,
+            approved,
+            recipe.binding_coordinates,
+            pin.catalog_descriptor,
+            control_schema,
+        )
     else:
         from process.registry_imported_catalog_bindings import (
             current_catalog_descriptor,
@@ -311,25 +324,36 @@ async def _typed_source_read_scope(connection, recipe, approved, control_schema,
     return pin, profiles[0], origin
 
 
-async def load_typed_source_read(connection, recipe, approved, control_schema, runtime, *, retained_approval=False):
+async def load_typed_source_read(
+    connection, recipe, approved, control_schema, runtime, *, retained_approval=False, catalog_slot=None
+):
     """E consumes only a natively closed typed capture; this never marks raw Source as checked."""
     from process.network_fhir_typed_capture import load_typed_graph_capture
 
     pin, _profile, _origin = await _typed_source_read_scope(
-        connection, recipe, approved, control_schema, runtime, retained_approval
+        connection, recipe, approved, control_schema, runtime, retained_approval, catalog_slot=catalog_slot
     )
-    return await load_typed_graph_capture(connection, pin.capture, expected_anchor=pin.anchor)
+    is_frozen = runtime.catalog_bindings is not None and runtime.catalog_bindings.prepared_inventory_token is not None
+    return await load_typed_graph_capture(connection, pin.capture, expected_anchor=pin.anchor, frozen=is_frozen)
 
 
 async def require_typed_source_read(
-    connection, recipe, approved, control_schema, runtime, *, retained_approval=False, replay_stage=None
+    connection,
+    recipe,
+    approved,
+    control_schema,
+    runtime,
+    *,
+    retained_approval=False,
+    replay_stage=None,
+    catalog_slot=None,
 ):
     """K independently reopens original Source; a sealed producer capture alone cannot satisfy this gate."""
     from process.network_fhir_source_witness_contract import SourceWitnessCompletionOrigin
     from process.network_fhir_typed_capture import verify_typed_graph_capture
 
     pin, profile, origin = await _typed_source_read_scope(
-        connection, recipe, approved, control_schema, runtime, retained_approval
+        connection, recipe, approved, control_schema, runtime, retained_approval, catalog_slot=catalog_slot
     )
     try:
         from directory_membership_runtime import FHIRSourceMembershipCompletionInput, FHIRSourceMembershipInput

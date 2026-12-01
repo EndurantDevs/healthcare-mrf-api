@@ -805,9 +805,10 @@ class TypedGraphApproval:
     catalog_descriptor: dict
     catalog_generation: str | None = None
     catalog_bindings: object = None
+    catalog_slot: object = None
 
 
-async def typed_graph_bindings(connection, approval, *, control_schema):
+async def typed_graph_bindings(connection, approval, *, control_schema, typed=False):
     """Select explicit imported authority, preserving the legacy manual approval path."""
     if approval.catalog_bindings is None:
         from process import network_approved_source_bindings
@@ -816,9 +817,24 @@ async def typed_graph_bindings(connection, approval, *, control_schema):
             connection, approval.approved_source, approval.binding_coordinates, control_schema=control_schema
         )
         return APPROVED_NETWORK_BINDINGS_SQL.format(namespace=_control_namespace(control_schema))
-    from process.registry_imported_catalog_bindings import published_fhir_catalog_bindings_sql
+    from process.registry_imported_catalog_bindings import (
+        published_catalog_binding_query,
+        published_fhir_catalog_bindings_sql,
+        require_fhir_binding_slot,
+    )
 
-    return await published_fhir_catalog_bindings_sql(
+    if approval.catalog_slot is not None:
+        require_fhir_binding_slot(
+            approval.catalog_slot,
+            approval.catalog_bindings,
+            approval.approved_source,
+            approval.binding_coordinates,
+            approval.catalog_descriptor,
+            control_schema,
+        )
+        return approval.catalog_slot.binding_sql(typed=typed)
+    query = published_catalog_binding_query if typed else published_fhir_catalog_bindings_sql
+    return await query(
         connection,
         approval.catalog_bindings,
         approval.approved_source,
@@ -865,19 +881,7 @@ async def _prepare_mapping_offices(
     arguments = (approved_source.approved_revision, *binding_coordinates.sql_parameters, generation)
     is_plan_tier = stage.document["contract"] == PLAN_TIER_CONTRACT
     use_typed_rows = approval.catalog_bindings is not None and table_names is None and not is_plan_tier
-    if use_typed_rows:
-        from process.registry_imported_catalog_bindings import published_catalog_binding_query
-
-        bindings = await published_catalog_binding_query(
-            connection,
-            approval.catalog_bindings,
-            approved_source,
-            binding_coordinates,
-            catalog_descriptor,
-            control_schema=control_schema,
-        )
-    else:
-        bindings = await typed_graph_bindings(connection, approval, control_schema=control_schema)
+    bindings = await typed_graph_bindings(connection, approval, control_schema=control_schema, typed=use_typed_rows)
     mapping = await _mapping_workspace(
         connection, stage, table_names, membership_table=membership_table, shared_office=shared_office
     )

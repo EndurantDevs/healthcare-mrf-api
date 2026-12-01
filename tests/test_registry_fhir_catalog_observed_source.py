@@ -128,15 +128,16 @@ async def test_header_reads_canonical_name_and_rejects_ambiguous_current_generat
 @pytest.mark.asyncio
 async def test_registration_requires_exact_ordered_aliases_and_source_uri():
     connection = connection_mock()
-    connection.fetch.side_effect = [
-        [{"endpoint_id": "endpoint-one", "source_uri": "https://directory.example.test/fhir/"}],
-        [
-            {"endpoint_id": "endpoint-one", "source_id": "alias-a"},
-            {"endpoint_id": "endpoint-one", "source_id": "alias-a"},
-        ],
+    connection.fetch.return_value = [
+        {
+            "endpoint_id": "endpoint-one",
+            "source_uri": "https://directory.example.test/fhir/",
+            "source_aliases": ["alias-a", "alias-a"],
+        },
     ]
     with pytest.raises(ValueError, match="registration_invalid"):
         await observed.read_fhir_catalog_observation_registration(connection, read_profile(), "endpoint-one")
+    connection.fetch.assert_awaited_once()
 
 
 @pytest.mark.asyncio

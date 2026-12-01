@@ -31,29 +31,29 @@ from process.registry_fhir_plan_tier import source_key, supports_plan_tiers, val
 async def plan_tier_pages(connection, schema_name, generation, *, surviving_bindings=None):
     """Join bounded compact role observations to their exact observed InsurancePlan."""
     namespace = storage_identifier(schema_name)
+    observations = f"{namespace}.registry_fhir_catalog_observation"
     surviving = (
         ""
         if surviving_bindings is None
         else (
-            f"AND EXISTS (SELECT FROM {surviving_bindings} b WHERE "
-            "b.document_json->>'evidence_id'=observed.source_generation||':UHCPlanTier/'||"
-            "(observed.document_json->'plan_tier'->>'network_key_id')) "
+            f"WHERE EXISTS (SELECT FROM {surviving_bindings} b WHERE "
+            "b.document_json->>'evidence_id'=$1||':UHCPlanTier/'||r.key) "
         )
     )
     after = ""
     while True:
         projection_rows = await connection.fetch(
-            "WITH keys AS MATERIALIZED (SELECT DISTINCT (document_json->'plan_tier'->>'network_key_id') COLLATE \"C\" AS key "
-            f"FROM {namespace}.registry_fhir_catalog_observation observed WHERE source_generation=$1 "
-            "AND observation_kind='edge' AND document_json->'plan_tier'->>'network_key_id'>$2 COLLATE \"C\" "
-            + surviving
-            + "ORDER BY key LIMIT 1000), selected AS (SELECT k.key,"
+            "WITH representatives AS (SELECT DISTINCT ON (key) "
+            "(document_json->'plan_tier'->>'network_key_id') COLLATE \"C\" AS key,resource_type,resource_id,ordinal "
+            f"FROM {observations} WHERE source_generation=$1 AND observation_kind='edge' "
+            "AND document_json->'plan_tier'->>'network_key_id'>$2 COLLATE \"C\" "
+            'ORDER BY key,resource_type COLLATE "C",resource_id COLLATE "C",ordinal), '
+            f"keys AS MATERIALIZED (SELECT r.* FROM representatives r {surviving}ORDER BY r.key LIMIT 1000), "
+            "selected AS (SELECT k.key,"
             "jsonb_build_object('edge',e.document_json,'plan',p.document_json)::text AS document "
-            "FROM keys k CROSS JOIN LATERAL (SELECT document_json "
-            f"FROM {namespace}.registry_fhir_catalog_observation o WHERE o.source_generation=$1 "
-            "AND o.observation_kind='edge' AND o.document_json->'plan_tier'->>'network_key_id'=k.key "
-            'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",ordinal LIMIT 1) e '
-            f"LEFT JOIN {namespace}.registry_fhir_catalog_observation p ON p.source_generation=$1 "
+            f"FROM keys k JOIN {observations} e ON e.source_generation=$1 AND e.observation_kind='edge' "
+            "AND (e.resource_type,e.resource_id,e.ordinal)=(k.resource_type,k.resource_id,k.ordinal) "
+            f"LEFT JOIN {observations} p ON p.source_generation=$1 "
             "AND p.resource_type='InsurancePlan' AND p.resource_id=e.document_json->'plan_tier'->>'plan_resource_id' "
             "AND p.observation_kind='edge' AND p.ordinal=0), bounded AS (SELECT *,"
             "sum(octet_length(document)+1) OVER() AS bytes FROM selected) "
@@ -212,5 +212,8 @@ async def replace_plan_tier_bindings(connection, relations, descriptor, keys):
     )
     source_id = descriptor["endpoint_id"] if is_named else descriptor["coordinates"]["source_id"]
     arguments = (source_id, catalog_replacement_scope(descriptor), keys)
-    await connection.execute(f"DELETE FROM {relations['relationship']} WHERE binding_id IN ({selection})", *arguments)
-    await connection.execute(f"DELETE FROM {relations['binding']} WHERE binding_id IN ({selection})", *arguments)
+    await connection.execute(
+        f"WITH replaced AS (DELETE FROM {relations['binding']} WHERE binding_id IN ({selection}) RETURNING binding_id) "
+        f"DELETE FROM {relations['relationship']} WHERE binding_id IN (SELECT binding_id FROM replaced)",
+        *arguments,
+    )
