@@ -20,6 +20,7 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import principal_directory_integration as principal_directory
 from process import provider_directory_profile as profile_artifact
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
 from process.delta_dental_directory_json import SOURCE_ID as DELTA_DENTAL_SOURCE_ID
@@ -169,46 +170,55 @@ def _append_observation_entries(items, observations):
     )
 
 
+_LOCATOR_CATALOG_SPECS = (
+    (
+        nomi_directory,
+        "nomi-health",
+        "Nomi Health",
+        "Provider and facility results are scoped to the configured group and searches.",
+    ),
+    (
+        guardian_directory,
+        "guardian",
+        "Guardian Dental",
+        "Employer dental directory. Membership comes from provider and facility details.",
+    ),
+    (
+        eyemed_directory,
+        "eyemed",
+        "EyeMed",
+        "Network memberships come from ranked searches for the configured ZIP codes.",
+    ),
+    (
+        beam_directory,
+        "beam-benefits",
+        "Beam Benefits",
+        None,
+    ),
+    (
+        ameritas_directory,
+        "ameritas",
+        "Ameritas Dental",
+        "Dental network directory. Membership comes from network flags on provider-location records.",
+    ),
+    (
+        davis_vision_directory,
+        "davis-vision",
+        "Davis Vision",
+        "Vision network directory. Membership comes from panel codes on provider-location records.",
+    ),
+    (
+        principal_directory,
+        "principal",
+        "Principal Dental",
+        "Dental network directory. Membership comes from network flags on provider-location records.",
+    ),
+)
+
+
 def _append_locator_sources(catalog_items):
     """Expose search directories only when their named routes are available."""
-    for adapter, owner, name, warning in (
-        (
-            nomi_directory,
-            "nomi-health",
-            "Nomi Health",
-            "Provider and facility results are scoped to the configured group and searches.",
-        ),
-        (
-            guardian_directory,
-            "guardian",
-            "Guardian Dental",
-            "Employer dental directory. Membership comes from provider and facility details.",
-        ),
-        (
-            eyemed_directory,
-            "eyemed",
-            "EyeMed",
-            "Network memberships come from ranked searches for the configured ZIP codes.",
-        ),
-        (
-            beam_directory,
-            "beam-benefits",
-            "Beam Benefits",
-            None,
-        ),
-        (
-            ameritas_directory,
-            "ameritas",
-            "Ameritas Dental",
-            "Dental network directory. Membership comes from network flags on provider-location records.",
-        ),
-        (
-            davis_vision_directory,
-            "davis-vision",
-            "Davis Vision",
-            "Vision network directory. Membership comes from panel codes on provider-location records.",
-        ),
-    ):
+    for adapter, owner, name, warning in _LOCATOR_CATALOG_SPECS:
         if has_fresh_source_route(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):
             catalog_entry_map = {
                 "entry_id": adapter.ENTRY_ID,
