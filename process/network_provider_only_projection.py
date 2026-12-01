@@ -180,7 +180,7 @@ async def create_provider_only_projection(
           (provider_system,provider_id,network_id,evidence_id)""")
 
 
-async def _finish_provider_only_projection(connection, relation, *, stage_relation=None):
+async def _finish_provider_only_projection(connection, relation, *, stage_relation=None, needs_primary_key=False):
     from process.network_phase_transactions import build_settings_scope
 
     async with build_settings_scope(connection):
@@ -189,6 +189,8 @@ async def _finish_provider_only_projection(connection, relation, *, stage_relati
                 f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {COLUMNS} FROM {stage_relation}"
             )
             await connection.execute(f"DROP TABLE {stage_relation}")
+            needs_primary_key = True
+        if needs_primary_key:
             await connection.execute(
                 f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
             )
@@ -197,8 +199,66 @@ async def _finish_provider_only_projection(connection, relation, *, stage_relati
         await connection.execute(f"ANALYZE {relation}")
 
 
+async def _native_provider_only_arms(connection, recipes, stage, control_schema):
+    """Validate staged native provider tables and return direct SELECT arms plus optional batch IDs."""
+    native_stages = getattr(stage, "native_provider_stages", ())
+    if not native_stages:
+        return [], None
+    from process.registry_native_provider_source import is_native_provider_batch, native_provider_batch_keys
+
+    await _native_projection_inputs(connection, recipes, native_stages, control_schema, False)
+    first_relation = native_stages[0].provider_only_table
+    if is_native_provider_batch(first_relation):
+        _require(all(native.provider_only_table == first_relation for native in native_stages))
+        native_ids = [bytes.fromhex(native.recipe_sha256) for native in native_stages]
+        keys_relation = native_provider_batch_keys(first_relation)
+        is_complete = await connection.fetchval(
+            f"""WITH selected AS MATERIALIZED (SELECT source_slot,recipe_sha256 FROM {keys_relation}
+                WHERE recipe_sha256=ANY($1::bytea[]))
+              SELECT count(*)=cardinality($1) AND count(DISTINCT recipe_sha256)=cardinality($1)
+                AND (SELECT count(*)=count(DISTINCT source_slot) FROM {keys_relation}) FROM selected""",
+            native_ids,
+        )
+        _require(is_complete is True)
+        arm = (
+            f"SELECT {COLUMNS} FROM {first_relation} JOIN {keys_relation} USING(source_slot) "
+            "WHERE recipe_sha256=ANY($1::bytea[])"
+        )
+        return [arm], native_ids
+    arms = []
+    for native in native_stages:
+        mapped_relation = native.provider_only_table
+        _require(
+            type(mapped_relation) is str
+            and re.fullmatch(r'pg_temp\."native_provider_mapped_[0-9a-f]{32}"', mapped_relation) is not None
+        )
+        arms.append(f"SELECT {COLUMNS} FROM {mapped_relation}")
+    return arms, None
+
+
+async def _prepare_direct_typed_provider_only(connection, relation, recipes, stage, approved, control_schema):
+    """Deduplicate typed and native provider-only rows directly into the target heap without a staging copy."""
+    from process.network_phase_transactions import build_settings_scope
+
+    matches = stage.office_matches
+    matches.require_ready(matches.address_source, approved)
+    typed_arms = [f"SELECT {COLUMNS} FROM {mapping.relation('provider_only')}" for mapping in matches.mappings]
+    native_arms, native_ids = await _native_provider_only_arms(connection, recipes, stage, control_schema)
+    all_arms = [*typed_arms, *native_arms]
+    if all_arms:
+        union_sql = " UNION ALL ".join(all_arms)
+        statement = f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {COLUMNS} FROM ({union_sql}) combined"
+        async with build_settings_scope(connection):
+            if native_ids is not None:
+                await connection.execute(statement, native_ids)
+            else:
+                await connection.execute(statement)
+    await _finish_provider_only_projection(connection, relation, needs_primary_key=True)
+
+
 async def prepare_provider_only_projection(connection, copy_target, recipes, stage, approved, *, control_schema=None):
     """Project producer facts without reopening SOURCE; independent custody still checks every row."""
+    from process.network_phase_transactions import build_settings_scope
     from process.registry_typed_source_stage import is_typed_source_stage
 
     relation = _relation(copy_target.schema_name)
@@ -211,6 +271,9 @@ async def prepare_provider_only_projection(connection, copy_target, recipes, sta
             defer_secondary_index=True,
             defer_primary_key=True,
         )
+        if not stage.office_matches.legacy_stages:
+            await _prepare_direct_typed_provider_only(connection, relation, recipes, stage, approved, control_schema)
+            return
         stage_relation = _identifier(copy_target.schema_name) + ".network_provider_only_evidence_stage"
         await connection.execute(f"DROP TABLE IF EXISTS {stage_relation}")
         await connection.execute(
@@ -218,12 +281,13 @@ async def prepare_provider_only_projection(connection, copy_target, recipes, sta
             'network_id integer NOT NULL,provider_system text COLLATE "C" NOT NULL,'
             'provider_id text COLLATE "C" NOT NULL,evidence_id text COLLATE "C" NOT NULL)'
         )
-        await _append_typed_staged_sources(
-            connection, stage_relation, recipes, stage, approved, control_schema, deduplicate=False
-        )
-        await _append_native_staged_sources(
-            connection, stage_relation, recipes, stage, approved, control_schema, deduplicate=False
-        )
+        async with build_settings_scope(connection):
+            await _append_typed_staged_sources(
+                connection, stage_relation, recipes, stage, approved, control_schema, deduplicate=False
+            )
+            await _append_native_staged_sources(
+                connection, stage_relation, recipes, stage, approved, control_schema, deduplicate=False
+            )
         await _finish_provider_only_projection(connection, relation, stage_relation=stage_relation)
         return
     recipes_by_identity, descriptors_by_identity = _staged_sources(recipes, stage)

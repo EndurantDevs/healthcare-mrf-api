@@ -100,29 +100,32 @@ async def _orphan_bindings_audit(connection, bindings, addresses, repin=None):
 
     repin, when given, may commit between pages and returns new address SQL after a rotation.
     """
+    from process.network_phase_transactions import optional_build_settings_scope
+
     if not await _has_pair_key_index(connection, bindings, primary=True):
         raise ValueError("registry_typed_binding_domain_index_required")
-    if await _has_location_key_btree(connection, bindings):
-        orphan_count, has_duplicates = await _audit_bindings_by_location_key(connection, bindings, addresses, repin)
-        return orphan_count, orphan_count == 0 and not has_duplicates
-    after, total = None, 0
-    while (upper := await _upper_bound(connection, [f"SELECT {_KEYS} FROM {bindings}"], after)) is not None:
-        low = "TRUE" if after is None else f"({_KEYS})>($1::text,$2::text,$3::uuid)"
-        offset = 1 if after is None else 4
-        scope = low + f" AND ({_KEYS})<=(${offset}::text,${offset + 1}::text,${offset + 2}::uuid)"
-        total += await connection.fetchval(
-            f"""WITH page AS MATERIALIZED (
-              SELECT location_key,entity_type,entity_id FROM {bindings}
-              WHERE {scope} ORDER BY {_KEYS})
-            SELECT count(*) FROM page b WHERE NOT EXISTS(
-              SELECT FROM {addresses} a WHERE
-              (a.location_key,a.entity_type,a.entity_id)=(b.location_key,b.entity_type,b.entity_id))""",
-            *((() if after is None else after) + upper),
-        )
-        after = upper
-        if repin is not None and (rotated := await repin()) is not None:
-            addresses = rotated
-    return total, False
+    async with optional_build_settings_scope(connection):
+        if await _has_location_key_btree(connection, bindings):
+            orphan_count, has_duplicates = await _audit_bindings_by_location_key(connection, bindings, addresses, repin)
+            return orphan_count, orphan_count == 0 and not has_duplicates
+        after, total = None, 0
+        while (upper := await _upper_bound(connection, [f"SELECT {_KEYS} FROM {bindings}"], after)) is not None:
+            low = "TRUE" if after is None else f"({_KEYS})>($1::text,$2::text,$3::uuid)"
+            offset = 1 if after is None else 4
+            scope = low + f" AND ({_KEYS})<=(${offset}::text,${offset + 1}::text,${offset + 2}::uuid)"
+            total += await connection.fetchval(
+                f"""WITH page AS MATERIALIZED (
+                  SELECT location_key,entity_type,entity_id FROM {bindings}
+                  WHERE {scope} ORDER BY {_KEYS})
+                SELECT count(*) FROM page b WHERE NOT EXISTS(
+                  SELECT FROM {addresses} a WHERE
+                  (a.location_key,a.entity_type,a.entity_id)=(b.location_key,b.entity_type,b.entity_id))""",
+                *((() if after is None else after) + upper),
+            )
+            after = upper
+            if repin is not None and (rotated := await repin()) is not None:
+                addresses = rotated
+        return total, False
 
 
 async def _orphan_bindings(connection, bindings, addresses, repin=None):

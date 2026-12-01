@@ -259,6 +259,21 @@ async def _prepared_slice_refs(connection, copy_target, work_table, previous_tab
     return await _prepare_refs(connection, copy_target, work_table, previous_table)
 
 
+async def _copy_independent_edges(connection, schema, ref_table, work_table, candidate_id):
+    """Copy every changed edge for an independent candidate without parallel Gather IPC ahead of INSERT."""
+    from process.network_phase_transactions import build_settings_scope
+
+    async with build_settings_scope(connection, extra_settings=(("max_parallel_workers_per_gather", "0"),)):
+        status = await connection.execute(
+            f"INSERT INTO {schema}.network_office_edge (slice_id,location_key) "
+            f"SELECT r.slice_id,f.location_key FROM {ref_table} r "
+            f"JOIN {work_table} f ON (f.network_id,f.office_bucket)=(r.network_id,r.office_bucket) "
+            "WHERE r.artifact_candidate_id=$1",
+            UUID(candidate_id),
+        )
+    return int(status.removeprefix("INSERT 0 "))
+
+
 async def _copy_changed_edges(connection, copy_target, work_table, *, independent=False):
     from process.network_bootstrap_sources import NetworkBootstrapSourceError, _copy_native_batch
 
@@ -266,14 +281,7 @@ async def _copy_changed_edges(connection, copy_target, work_table, *, independen
     ref_table = schema + ".network_slice_ref"
     await connection.execute(f"ANALYZE {ref_table}")
     if independent:
-        status = await connection.execute(
-            f"INSERT INTO {schema}.network_office_edge (slice_id,location_key) "
-            f"SELECT r.slice_id,f.location_key FROM {ref_table} r "
-            f"JOIN {work_table} f ON (f.network_id,f.office_bucket)=(r.network_id,r.office_bucket) "
-            "WHERE r.artifact_candidate_id=$1",
-            UUID(copy_target.candidate_id),
-        )
-        return int(status.removeprefix("INSERT 0 "))
+        return await _copy_independent_edges(connection, schema, ref_table, work_table, copy_target.candidate_id)
     if not await connection.fetchval(
         f"SELECT EXISTS(SELECT FROM {ref_table} WHERE artifact_candidate_id=$1)", UUID(copy_target.candidate_id)
     ):
@@ -334,27 +342,25 @@ async def _office_relation(connection, copy_target, address_source, office_sourc
 
 async def _finish_slice_relations(connection, copy_target, work_table, *, typed=False, independent=False):
     """Index and analyze only the completed candidate before recording its relations."""
-    schema = _identifier(copy_target.schema_name)
-    if independent or not typed:
-        await connection.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-    if independent:
-        from process.network_phase_transactions import with_build_settings
+    from process.network_phase_transactions import build_settings_scope
 
-        # Both sort every edge; the build settings add a larger sort budget to the parallel workers.
-        await with_build_settings(
-            connection, f"ALTER TABLE {schema}.network_office_edge ADD PRIMARY KEY (slice_id,location_key)"
-        )
-        await with_build_settings(
-            connection,
-            f"CREATE INDEX network_office_edge_location_idx ON {schema}.network_office_edge(location_key,slice_id)",
-        )
-    if independent or not typed:
-        await connection.execute(
-            f"CREATE INDEX IF NOT EXISTS network_slice_ref_slice_lookup_idx ON {schema}.network_slice_ref "
-            "(slice_id,artifact_candidate_id) INCLUDE(network_id)"
-        )
-    await connection.execute(f"ANALYZE {schema}.network_slice_ref")
-    await connection.execute(f"ANALYZE {schema}.network_office_edge")
+    schema = _identifier(copy_target.schema_name)
+    extra = (("max_parallel_maintenance_workers", "4"),) if independent or not typed else ()
+    async with build_settings_scope(connection, extra_settings=extra):
+        if independent:
+            await connection.execute(
+                f"ALTER TABLE {schema}.network_office_edge ADD PRIMARY KEY (slice_id,location_key)"
+            )
+            await connection.execute(
+                f"CREATE INDEX network_office_edge_location_idx ON {schema}.network_office_edge(location_key,slice_id)"
+            )
+        if independent or not typed:
+            await connection.execute(
+                f"CREATE INDEX IF NOT EXISTS network_slice_ref_slice_lookup_idx ON {schema}.network_slice_ref "
+                "(slice_id,artifact_candidate_id) INCLUDE(network_id)"
+            )
+        await connection.execute(f"ANALYZE {schema}.network_slice_ref")
+        await connection.execute(f"ANALYZE {schema}.network_office_edge")
     await connection.execute(f"DROP TABLE {work_table}")
 
 

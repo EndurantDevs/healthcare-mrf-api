@@ -30,6 +30,54 @@ STAGE_TABLES = (
     BATCH_STATES_STAGE,
 )
 
+SUMMARY_COLUMNS = (
+    "network_id",
+    "total_npi_count",
+    "office_npi_count",
+    "provider_only_npi_count",
+    "individual_npi_count",
+    "organization_npi_count",
+    "unique_address_count",
+    "unique_location_count",
+    "state_count",
+    "states",
+    "core_state_count",
+    "core_states",
+    "county_count",
+    "zip5_count",
+)
+STATE_COLUMNS = (
+    "network_id",
+    "state_code",
+    "is_core_state",
+    "office_npi_count",
+    "individual_npi_count",
+    "organization_npi_count",
+    "unique_address_count",
+    "unique_location_count",
+    "county_count",
+    "zip5_count",
+)
+SPECIALTY_COLUMNS = (
+    "network_id",
+    "specialty_id",
+    "total_npi_count",
+    "office_npi_count",
+    "primary_office_npi_count",
+    "unique_address_count",
+    "unique_location_count",
+    "state_count",
+)
+STATE_SPECIALTY_COLUMNS = (
+    "network_id",
+    "state_code",
+    "specialty_id",
+    "office_npi_count",
+    "primary_office_npi_count",
+    "unique_address_count",
+    "unique_location_count",
+)
+
 _TABLE_DDL_TEMPLATES = (
     (
         DIM_TABLE,
@@ -520,6 +568,27 @@ def fallback_dim_and_map_sql(schema_name: str, geo_table: str) -> tuple[str, str
         WHERE d.specialty_kind = 'taxonomy' AND d.taxonomy_int_code IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM {tax_map} m WHERE m.int_code = d.taxonomy_int_code)"""
     return insert_fallback, insert_fallback_map
+
+
+def office_stream_query_sql(geo_table: str, county_expr: str, county_join: str) -> str:
+    """SQL streaming practice office attributes directly into the native statistics aggregator."""
+    return f"""SELECT
+            g.location_key COLLATE "C" AS location_key,
+            COALESCE(g.npi, g.inferred_npi) AS effective_npi,
+            g.address_key,
+            CASE
+                WHEN g.state_name IS NOT NULL AND upper(btrim(g.state_name)) ~ '^[A-Z0-9]{{2,8}}$'
+                THEN upper(btrim(g.state_name)) COLLATE "C"
+            END AS state_code,
+            CASE
+                WHEN COALESCE(NULLIF(btrim(g.zip5), ''), left(COALESCE(btrim(g.postal_code), ''), 5)) ~ '^[0-9]{{5}}$'
+                THEN COALESCE(NULLIF(btrim(g.zip5), ''), left(COALESCE(btrim(g.postal_code), ''), 5)) COLLATE "C"
+            END AS zip5,
+            {county_expr} AS county_fips,
+            g.taxonomy_array
+        FROM ONLY {geo_table} g
+        {county_join}
+        WHERE g.type IN ('primary', 'secondary', 'practice', 'site')"""
 
 
 def office_stage_sql(schema_name: str, geo_table: str, county_expr: str, county_join: str) -> str:

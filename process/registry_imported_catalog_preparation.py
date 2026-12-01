@@ -21,7 +21,12 @@ from process.registry_imported_source_inventory import (
     select_fhir_editions,
 )
 from process.registry_imported_source_reuse import compatible_source_edition, source_edition
-from process.registry_native_network_catalog import native_catalog_descriptor, native_catalog_rows, native_network_ids
+from process.registry_native_network_catalog import (
+    native_catalog_descriptor,
+    native_catalog_rows,
+    native_network_ids,
+    native_network_ids_batch,
+)
 
 _INVENTORY = ContextVar("registry_imported_catalog_preparation", default=None)
 INPUT_KEY = "imported_source_inventory"
@@ -341,6 +346,111 @@ async def stage_native_catalog_source(connection, copy_target, disposition, snap
         "bindings": len(projection.binding_rows),
         "relationships": len(projection.relationship_rows),
     }
+
+
+def _collect_native_catalog_batch_rows(
+    dispositions, generations, accepted_by_generation, networks_by_disposition, snapshot, manual_ids
+):
+    """Assemble bulk source, network, binding and relationship tuples plus per-source receipts."""
+    from process.registry_fhir_catalog_validation import canonical_json
+
+    table_batches_by_name = {
+        "registry_fhir_catalog_source": [],
+        "registry_fhir_catalog_network": [],
+        "registry_fhir_catalog_binding": [],
+        "registry_fhir_catalog_relationship": [],
+    }
+    receipts = []
+    for disposition, generation, networks_map in zip(dispositions, generations, networks_by_disposition, strict=True):
+        descriptor = disposition.descriptor
+        accepted = accepted_by_generation.get(generation) or disposition.accepted_at
+        table_batches_by_name["registry_fhir_catalog_source"].append(
+            (
+                generation,
+                descriptor["coordinates"]["source_id"],
+                canonical_json(descriptor),
+                descriptor["profile"],
+                len(descriptor["input"]["definitions"]),
+                0,
+                accepted,
+            )
+        )
+        projection = native_catalog_rows(
+            descriptor,
+            generation=generation,
+            accepted_at=accepted,
+            metadata_generation=snapshot["metadata_generation"],
+            networks=networks_map,
+            manual_network_ids=manual_ids,
+        )
+        table_batches_by_name["registry_fhir_catalog_network"].extend(projection.network_rows)
+        table_batches_by_name["registry_fhir_catalog_binding"].extend(projection.binding_rows)
+        table_batches_by_name["registry_fhir_catalog_relationship"].extend(projection.relationship_rows)
+        receipts.append(
+            {
+                "native": True,
+                "networks": len(projection.network_rows),
+                "bindings": len(projection.binding_rows),
+                "relationships": len(projection.relationship_rows),
+            }
+        )
+    return table_batches_by_name, receipts
+
+
+async def stage_native_catalog_sources_batch(
+    connection, copy_target, dispositions, snapshot, *, loader_role, control_schema
+):
+    """Write a batch of frozen native catalog sources with bulk identity allocation and 4 COPY upserts."""
+    from process.registry_fhir_catalog_store import TABLE_COLUMNS, write_fhir_catalog_rows
+
+    if not dispositions:
+        return []
+    descriptors = [disposition.descriptor for disposition in dispositions]
+    generations = [digest(descriptor) for descriptor in descriptors]
+    accepted_entries = await connection.fetch(
+        f"SELECT source_generation,accepted_at FROM {storage_identifier(copy_target.schema_name)}.registry_fhir_catalog_source "
+        "WHERE source_generation=ANY($1::text[])",
+        generations,
+    )
+    accepted_by_generation = {entry["source_generation"]: entry["accepted_at"] for entry in accepted_entries}
+    networks_by_disposition = await native_network_ids_batch(
+        connection, descriptors, control_schema=control_schema, allocate=True
+    )
+    all_network_ids = sorted(
+        {network_id for networks_map in networks_by_disposition for network_id in networks_map.values()}
+    )
+    manual_ids = (
+        set(await native_manual_network_ids(connection, snapshot, dict(enumerate(all_network_ids)), control_schema))
+        if all_network_ids
+        else set()
+    )
+    table_batches_by_name, receipts = _collect_native_catalog_batch_rows(
+        dispositions, generations, accepted_by_generation, networks_by_disposition, snapshot, manual_ids
+    )
+    await write_fhir_catalog_rows(
+        connection,
+        copy_target,
+        "registry_fhir_catalog_source",
+        table_batches_by_name["registry_fhir_catalog_source"],
+        columns=TABLE_COLUMNS["registry_fhir_catalog_source"][:-1],
+        loader_role=loader_role,
+        control_schema=control_schema,
+    )
+    for table_name in (
+        "registry_fhir_catalog_network",
+        "registry_fhir_catalog_binding",
+        "registry_fhir_catalog_relationship",
+    ):
+        if table_batches_by_name[table_name]:
+            await write_fhir_catalog_rows(
+                connection,
+                copy_target,
+                table_name,
+                table_batches_by_name[table_name],
+                loader_role=loader_role,
+                control_schema=control_schema,
+            )
+    return receipts
 
 
 async def native_manual_network_ids(connection, snapshot, networks, control_schema):

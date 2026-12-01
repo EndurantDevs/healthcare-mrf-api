@@ -1086,6 +1086,27 @@ async def _project_native_catalog_source(config, loader, copy_target, dispositio
     )
 
 
+async def _stage_native_catalog_batch(config, loader, copy_target, ordered_entries, snapshot):
+    """Batch-stage all native catalog dispositions and return their receipts keyed by position."""
+    from process.registry_imported_catalog_preparation import stage_native_catalog_sources_batch
+    from process.registry_native_network_catalog import is_native_catalog_source
+
+    native_indices = [
+        idx for idx, (_gen, disp) in enumerate(ordered_entries) if is_native_catalog_source(disp.descriptor)
+    ]
+    if not native_indices:
+        return {}
+    native_receipts = await stage_native_catalog_sources_batch(
+        loader,
+        copy_target,
+        [ordered_entries[idx][1] for idx in native_indices],
+        snapshot,
+        loader_role=config.loader_role,
+        control_schema=config.grant.control_schema,
+    )
+    return dict(zip(native_indices, native_receipts, strict=True))
+
+
 async def _project_catalog_sources(
     config, loader, source_reads, copy_target, snapshot, previous, current_by_generation, *, source_companies_only=False
 ):
@@ -1099,11 +1120,10 @@ async def _project_catalog_sources(
     donor_by_generation = await _reuse_catalog_observations(
         config, loader, copy_target, snapshot, previous, current_by_generation
     )
-    projection_receipts = []
-    for generation, disposition in current_by_generation.items():
-        native_projection = await _project_native_catalog_source(config, loader, copy_target, disposition, snapshot)
-        if native_projection is not None:
-            projection_receipts.append(native_projection)
+    ordered_entries = list(current_by_generation.items())
+    receipts_by_index = await _stage_native_catalog_batch(config, loader, copy_target, ordered_entries, snapshot)
+    for idx, (generation, disposition) in enumerate(ordered_entries):
+        if idx in receipts_by_index:
             continue
         export = _source_catalog_export(disposition.descriptor, exports_by_profile)
         if export is None and source_connection is None:
@@ -1141,10 +1161,10 @@ async def _project_catalog_sources(
             source_connection=source_connection,
             **export_options,
         )
-        projection_receipts.append({"extraction": extraction_by_kind, "projection": projection})
+        receipts_by_index[idx] = {"extraction": extraction_by_kind, "projection": projection}
         if report:
             report.source_prepared(generation, extraction_by_kind, projection)
-    return projection_receipts
+    return [receipts_by_index[idx] for idx in range(len(ordered_entries))]
 
 
 async def _reuse_catalog_observations(config, loader, copy_target, snapshot, previous, current_by_generation):

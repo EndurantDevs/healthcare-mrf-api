@@ -136,20 +136,24 @@ async def _insert_and_index_source_retention(
     *,
     stage,
 ):
-    from process.network_phase_transactions import build_settings_scope
+    from process.network_phase_transactions import optional_build_settings_scope
     from process.registry_typed_membership_parity import is_typed_candidate
 
     has_typed_memberships = is_typed_candidate(candidate)
     projection = _stage_projection(stage_relation, stage=stage)
-    inserted = await connection.execute(f"INSERT INTO {source_relation} {projection}")
-    if inserted != f"INSERT 0 {receipt['source_rows']}":
-        raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
     if has_typed_memberships:
         from process.registry_typed_office_parity import create_source_pair_index
 
-        async with build_settings_scope(connection):
+        async with optional_build_settings_scope(connection):
+            inserted = await connection.execute(f"INSERT INTO {source_relation} {projection}")
+            if inserted != f"INSERT 0 {receipt['source_rows']}":
+                raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
             await create_source_pair_index(connection, source_relation, allow_populated=True)
             await connection.execute(f"ANALYZE {source_relation}")
+        return
+    inserted = await connection.execute(f"INSERT INTO {source_relation} {projection}")
+    if inserted != f"INSERT 0 {receipt['source_rows']}":
+        raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
 
 
 async def retain_registry_source_memberships(connection, copy_target, stage, *, control_schema=None):
@@ -207,10 +211,13 @@ async def verify_registry_source_retention_rows(connection, copy_target, candida
     source_relation = f'"{copy_target.schema_name}".{SOURCE_TABLE}'
     if candidate["state"] == "open" and source_stage is None:
         raise RegistrySourceRetentionError("registry_source_retention_stage_required")
+    from process.network_phase_transactions import optional_build_settings_scope
+
     try:
         await _require_source_retention_lock(connection, source_relation)
-        if await connection.fetchval(f"SELECT count(*) FROM {source_relation}") != receipt["source_rows"]:
-            raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
+        async with optional_build_settings_scope(connection):
+            if await connection.fetchval(f"SELECT count(*) FROM {source_relation}") != receipt["source_rows"]:
+                raise RegistrySourceRetentionError("registry_source_retention_accounting_invalid")
     except asyncpg.PostgresError as error:
         raise RegistrySourceRetentionError("registry_source_retention_source_invalid") from error
     return receipt

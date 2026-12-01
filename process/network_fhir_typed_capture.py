@@ -237,17 +237,20 @@ async def capture_typed_source_graph(
     require(type(readers) is tuple and bool(readers) and tuple(sorted(set(readers))) == readers, "capture_roles")
     for role in readers:
         _identifier(role)
+    from process.network_phase_transactions import optional_build_settings_scope
+
     schema = PREFIX + UUID(anchor.capture_id).hex
     async with writer.transaction():
         stage = await _create_typed_capture_stage(writer, schema)
-        graph = await produce_typed_source_graph(
-            source_export,
-            writer,
-            stage,
-            source_profile=source_profile,
-            reviewed_origin=reviewed_origin,
-            membership_as_of=membership_as_of,
-        )
+        async with optional_build_settings_scope(writer):
+            graph = await produce_typed_source_graph(
+                source_export,
+                writer,
+                stage,
+                source_profile=source_profile,
+                reviewed_origin=reviewed_origin,
+                membership_as_of=membership_as_of,
+            )
         await freeze_fhir_source_snapshot(
             writer, schema, namespace_owner=owner, reader_roles=readers, application_roles=readers
         )

@@ -94,6 +94,156 @@ async def published_catalog_binding_query(connection, scope, approved, coordinat
     )
 
 
+def _validate_catalog_entry_metadata(coordinates, descriptor, entries_by_generation, allowed_statuses):
+    """Verify one descriptor's coordinates and source-vector membership against the cached snapshot."""
+    validated = validate_fhir_catalog_source_descriptor(descriptor)
+    expected_by_field = dict(zip(coordinates.__dataclass_fields__, coordinates.sql_parameters, strict=True))
+    if (
+        validated["profile"] != "published_normalized"
+        or (validated.get("complete") is not True and not is_delta_positive_catalog_descriptor(validated))
+        or validated["coordinates"] != expected_by_field
+    ):
+        raise ValueError("registry_imported_catalog_source_changed")
+    generation = fhir_catalog_source_generation(validated)
+    matches = entries_by_generation.get(generation, ())
+    if (
+        len(matches) != 1
+        or matches[0].get("source_id") != coordinates.source_id
+        or matches[0].get("status") not in allowed_statuses
+    ):
+        raise ValueError("registry_imported_catalog_source_changed")
+    return generation, validated
+
+
+async def resolve_published_catalog_batch(connection, scope, approved, coordinate_descriptors, *, control_schema):
+    """Authenticate a batch of native catalog sources with one revision pin, snapshot read and descriptor query."""
+    if (
+        type(scope) is not PublishedFHIRCatalogBindingScope
+        or type(approved) is not ApprovedMembershipSource
+        or not connection.is_in_transaction()
+    ):
+        raise ValueError("registry_imported_catalog_scope_invalid")
+    scope.__post_init__()
+    for coordinates, _descriptor in coordinate_descriptors:
+        if type(coordinates) is not RegistryNetworkSourceCoordinates:
+            raise ValueError("registry_imported_catalog_scope_invalid")
+    current = await pin_approved_membership_source(
+        connection, approved_revision=approved.approved_revision, control_schema=control_schema
+    )
+    if current != approved:
+        raise ValueError("registry_imported_catalog_manual_map_changed")
+    control = storage_identifier(control_schema)
+    snapshot = await _catalog_snapshot(connection, scope, approved, control)
+    vector = _document(snapshot["source_vector"])
+    entries_by_generation = {}
+    if type(vector) is list:
+        for entry in vector:
+            if type(entry) is dict and "source_generation" in entry:
+                entries_by_generation.setdefault(entry["source_generation"], []).append(entry)
+    allowed_statuses = {"current", "last_good"} if scope.prepared_inventory_token is not None else {"current"}
+    validated_by_generation = {}
+    for coordinates, descriptor in coordinate_descriptors:
+        generation, validated = _validate_catalog_entry_metadata(
+            coordinates, descriptor, entries_by_generation, allowed_statuses
+        )
+        validated_by_generation[generation] = validated
+    catalog = storage_identifier(snapshot["schema_name"])
+    if validated_by_generation:
+        stored_entries = await connection.fetch(
+            "SELECT source_generation,"
+            "CASE WHEN octet_length(descriptor_json::text)<=8388608 THEN descriptor_json::text END AS descriptor "
+            f"FROM {catalog}.registry_fhir_catalog_source "
+            "WHERE source_generation=ANY($1::text[]) AND profile='published_normalized'",
+            list(validated_by_generation),
+        )
+        stored_by_generation = {entry["source_generation"]: entry["descriptor"] for entry in stored_entries}
+        for generation, expected_descriptor in validated_by_generation.items():
+            encoded = stored_by_generation.get(generation)
+            if encoded is None or _document(encoded) != expected_descriptor:
+                raise ValueError("registry_imported_catalog_source_changed")
+    return control, catalog
+
+
+_BATCH_NATIVE_BINDING_SQL = """WITH src_inputs AS MATERIALIZED (
+      SELECT slot,source_system,source_id,dataset_schema,dataset_id,producer_id,edition_id,source_generation
+      FROM unnest($2::integer[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[])
+        AS s(slot,source_system,source_id,dataset_schema,dataset_id,producer_id,edition_id,source_generation)
+    ), catalog_bindings AS MATERIALIZED (
+      SELECT src.slot,b.binding_id,b.network_id,b.document_json,n.archived AS catalog_network_archived,
+        coalesce(s.descriptor_json->'source_aliases',jsonb_build_array(s.descriptor_json->'coordinates'->'source_id')) AS source_aliases
+      FROM src_inputs src
+      JOIN {catalog}.registry_fhir_catalog_binding b
+        ON b.metadata_generation='{metadata_generation}'
+       AND b.source_id=src.source_id
+       AND b.document_json->>'source_system'=src.source_system
+       AND b.document_json->>'dataset_schema'=src.dataset_schema
+       AND b.document_json->>'dataset_id'=src.dataset_id
+       AND b.document_json->>'producer_id'=src.producer_id
+       AND b.document_json->>'edition_id'=src.edition_id
+      CROSS JOIN LATERAL (SELECT n.archived FROM {catalog}.registry_fhir_catalog_network n
+        WHERE n.metadata_generation=b.metadata_generation AND n.network_id=b.network_id OFFSET 0) n
+      CROSS JOIN LATERAL (SELECT s.descriptor_json FROM {catalog}.registry_fhir_catalog_source s
+        WHERE s.source_generation=b.document_json->'source_scope'->>'source_generation' OFFSET 0) s
+    ), manual_bindings AS MATERIALIZED (
+      SELECT c.slot,c.binding_id,m.record_json->>'network_id' AS manual_id,
+        m.record_json->>'archived' AS manual_archived,m.custom_revision,
+        max(m.custom_revision) OVER(PARTITION BY c.slot,c.binding_id) AS latest
+      FROM catalog_bindings c JOIN {control}.registry_approved_record m
+        ON m.approved_revision=$1 AND m.record_kind='network_binding' AND {override_identity}
+    ), overrides AS MATERIALIZED (
+      SELECT slot,binding_id,min(manual_id::integer) AS network_id,
+        bool_or(manual_archived::boolean) AS archived,
+        count(DISTINCT (manual_id,manual_archived))>1 AS conflicting
+      FROM manual_bindings WHERE custom_revision=latest GROUP BY slot,binding_id
+    ), effective_bindings AS MATERIALIZED (
+      SELECT c.slot,c.document_json->>'source_key' AS source_key,
+        c.document_json->'source_scope' AS source_scope,c.catalog_network_archived,
+        coalesce(o.network_id,c.network_id) AS effective_network_id,
+        coalesce(o.archived,false) AS excluded,coalesce(o.conflicting,false) AS conflicting,
+        o.binding_id IS NOT NULL AS overridden,n.record_key AS manual_network_key,
+        n.record_json->>'archived' AS network_archived
+      FROM catalog_bindings c LEFT JOIN overrides o USING(slot,binding_id)
+      LEFT JOIN {control}.registry_approved_record n
+        ON n.approved_revision=$1 AND n.record_kind='network'
+       AND n.record_key=coalesce(o.network_id,c.network_id)::text
+    ), approved_network_bindings AS MATERIALIZED (
+      SELECT slot,source_key,source_scope,effective_network_id AS network_id
+      FROM effective_bindings
+      WHERE NOT excluded AND NOT coalesce(network_archived::boolean,catalog_network_archived) AND NOT conflicting
+    ), binding_check AS MATERIALIZED (
+      SELECT EXISTS(SELECT FROM effective_bindings WHERE conflicting
+        OR (overridden AND NOT excluded AND manual_network_key IS NULL))
+        OR EXISTS(SELECT FROM approved_network_bindings GROUP BY slot,source_key HAVING count(*)>1) AS invalid
+    ), wanted_defs AS MATERIALIZED (
+      SELECT slot,source_key,checksum,is_aca
+      FROM unnest($10::integer[],$11::text[],$12::bigint[],$13::boolean[]) AS w(slot,source_key,checksum,is_aca)
+    ), selected AS MATERIALIZED (
+      SELECT DISTINCT src.slot,w.source_key,a.network_id
+      FROM approved_network_bindings a
+      JOIN src_inputs src ON src.slot=a.slot AND a.source_scope->>'source_generation'=src.source_generation
+      JOIN wanted_defs w ON w.slot=a.slot
+        AND ((w.is_aca AND (a.source_scope->>'checksum_network')::bigint=w.checksum) OR NOT w.is_aca)
+      WHERE NOT (SELECT invalid FROM binding_check)
+    ), mapping_hashes AS (
+      SELECT slot,encode(sha256(convert_to(coalesce(jsonb_agg(DISTINCT jsonb_build_array(source_key,network_id)
+        ORDER BY jsonb_build_array(source_key,network_id))::text,'[]'),'UTF8')),'hex') AS mapping_sha256
+      FROM selected GROUP BY slot
+    )
+    SELECT (SELECT invalid FROM binding_check) AS invalid,
+      coalesce((SELECT jsonb_agg(jsonb_build_array(slot,source_key,network_id)) FROM selected),'[]'::jsonb)::text AS selected_json,
+      coalesce((SELECT jsonb_object_agg(slot::text,mapping_sha256) FROM mapping_hashes),'{{}}'::jsonb)::text AS hashes_json"""
+
+
+def batch_native_binding_sql(control, catalog, metadata_generation):
+    """Build one set-based SQL query resolving bindings and mapping hashes for a batch of native sources."""
+    return _BATCH_NATIVE_BINDING_SQL.format(
+        control=control,
+        catalog=catalog,
+        metadata_generation=metadata_generation,
+        override_identity=_override_match(None),
+    )
+
+
 async def _published_catalog_scope(connection, scope, approved, coordinates, descriptor, *, control_schema):
     if (
         type(scope) is not PublishedFHIRCatalogBindingScope

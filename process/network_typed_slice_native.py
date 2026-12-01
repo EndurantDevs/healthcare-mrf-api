@@ -11,8 +11,8 @@ from process.registry_typed_membership_parity import (
     COLUMNS,
     ORDER,
     _last_page_key,
+    has_order_index,
     require_not_null_keys,
-    require_order_index,
 )
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
@@ -122,15 +122,14 @@ async def build_matched_facts(connection, schema, addresses, work, affected, *, 
     session table. Every consumer drops the work table when done.
     """
     membership = schema + ".network_membership"
-    await require_order_index(connection, membership)
     await require_not_null_keys(connection, membership)
     locations = _sibling(work, "_locations")
     kind = "TEMP" if _work_names(work)[0] is None else "UNLOGGED"
     await connection.execute(f"DROP TABLE IF EXISTS {work},{locations}")
     tables = (membership, schema + ".provider_location_binding", addresses, work, locations)
-    is_one_pass = affected is None and bindings_verified
+    is_one_pass = (affected is None and bindings_verified) or not await has_order_index(connection, membership)
     if is_one_pass:
-        await _accumulate_in_one_pass(connection, tables, kind)
+        await _accumulate_in_one_pass(connection, tables, kind, affected=affected, bindings_verified=bindings_verified)
         if kind == "TEMP":
             # Session work is checked by keyset readers, possibly in read-only transactions.
             await ensure_work_index(connection, work)
@@ -153,37 +152,47 @@ async def build_matched_facts(connection, schema, addresses, work, affected, *, 
           count(*) FILTER(WHERE location_key IS NOT NULL) AS distinct_memberships,
           {matched_locations_sql} AS matched_locations FROM {work}""")
         )
+        await connection.execute(f"ANALYZE {work}")
     if not is_one_pass:
         await connection.execute(f"DROP TABLE {locations}")
-    await connection.execute(f"ANALYZE {work}")
     return accounting_by_field
 
 
-async def _accumulate_in_one_pass(connection, tables, kind):
+async def _accumulate_in_one_pass(connection, tables, kind, *, affected=None, bindings_verified=True):
     """Group every membership once with pre-hashed binding buckets and parallel Hash Left Join."""
-    membership, bindings, _, work, _locations = tables
+    membership, bindings, addresses, work, _locations = tables
     binding_buckets = _sibling(work, "_buckets")
+    address_join = (
+        ""
+        if bindings_verified
+        else f"\n          JOIN {addresses} a ON a.location_key=b.location_key AND a.entity_type=b.entity_type AND a.entity_id=b.entity_id"
+    )
+    affected_where = (
+        ""
+        if affected is None
+        else f"\n          WHERE EXISTS(SELECT FROM {affected} changed WHERE changed.network_id=m.network_id AND changed.office_bucket=b.office_bucket)"
+    )
     await connection.execute(f"DROP TABLE IF EXISTS {binding_buckets}")
     try:
-        # Hash each distinct location_key once (~10M keys) instead of per (network_id, location_key) edge (~189M).
+        # Hash each distinct location_key once instead of repeating per membership edge.
         await with_build_settings(
             connection,
             f"""CREATE {kind} TABLE {binding_buckets} AS
           SELECT b.provider_system,b.provider_id,b.location_id,
             b.location_key::text COLLATE "C" AS location_key,k.office_bucket
-          FROM {bindings} b
+          FROM {bindings} b{address_join}
           JOIN (
             SELECT location_key,(get_byte(sha256(convert_to(location_key,'UTF8')),0)&63)::integer AS office_bucket
             FROM (SELECT DISTINCT location_key FROM {bindings}) distinct_keys
           ) k ON k.location_key=b.location_key""",
         )
-        # Disabling mergejoin avoids a single-threaded index Merge Left Join over the 34 GB membership order index.
+        # Disabling mergejoin avoids a single-threaded index Merge Left Join over the membership order index.
         await with_build_settings(
             connection,
             f"""CREATE {kind} TABLE {work} AS
           SELECT m.network_id,b.location_key,b.office_bucket,count(*)::bigint AS membership_rows
           FROM {membership} m LEFT JOIN {binding_buckets} b
-            ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id)
+            ON (b.provider_system,b.provider_id,b.location_id)=(m.provider_system,m.provider_id,m.location_id){affected_where}
           GROUP BY 1,2,3""",
             extra_settings=(("enable_mergejoin", "off"),),
         )
@@ -259,25 +268,31 @@ def _native_slice_ref_hasher_cls():
 
 
 async def _stream_work_to_slice_accumulator(connection, work, accumulator):
-    async def feed(packet):
-        """Forward one binary COPY chunk into the native slice accumulator."""
-        accumulator.feed_copy_bytes(packet)
+    from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 
-    await connection.copy_from_query(
+    await copy_from_query_to_consumer(
+        connection,
         f"SELECT network_id::integer,office_bucket::integer,location_key::text FROM {work}",
-        output=feed,
-        format="binary",
+        consume=accumulator.feed_copy_bytes,
     )
 
 
-async def _prepare_new_refs_native(connection, target, work, hasher_cls):
+async def _prepare_refs_native(connection, copy_target, work, hasher_cls, previous=None):
     """Stream work rows sequentially into the Rust parallel bucket sorter/hasher and COPY refs back."""
     accumulator = hasher_cls()
     await _stream_work_to_slice_accumulator(connection, work, accumulator)
     hashed_refs = await drain_operation(asyncio.to_thread(accumulator.finish, _DOMAIN), preserve_cancellation=True)
     if not hashed_refs:
         return 0, 0
-    candidate_uuid = UUID(target.candidate_id)
+    if previous is not None:
+        from process.network_membership_slices import _copy_ref_page
+
+        reused = 0
+        for offset in range(0, len(hashed_refs), _METADATA_ROWS):
+            batch = hashed_refs[offset : offset + _METADATA_ROWS]
+            reused += await _copy_ref_page(connection, copy_target, batch, previous)
+        return len(hashed_refs), reused
+    candidate_uuid = UUID(copy_target.candidate_id)
     ref_records = [
         (network_id, office_bucket, candidate_uuid, uuid4(), row_count, content_digest)
         for network_id, office_bucket, row_count, content_digest in hashed_refs
@@ -285,7 +300,7 @@ async def _prepare_new_refs_native(connection, target, work, hasher_cls):
     copied = await drain_operation(
         connection.copy_records_to_table(
             "network_slice_ref",
-            schema_name=target.schema_name,
+            schema_name=copy_target.schema_name,
             columns=("network_id", "office_bucket", "artifact_candidate_id", "slice_id", "row_count", "content_sha256"),
             records=ref_records,
         ),
@@ -318,22 +333,30 @@ async def _prepare_new_refs_sql(connection, target, work):
     return int(status.removeprefix("INSERT 0 ")), 0
 
 
-async def _prepare_new_refs(connection, target, work):
-    """Hash every slice of new work via the native streaming hasher when available, else SQL."""
+def _native_slice_hasher_for_connection(connection):
+    """Return the Rust slice hasher class when available and supported by the connection."""
     hasher_cls = _native_slice_ref_hasher_cls()
     if (
         hasher_cls is not None
         and hasattr(connection, "copy_from_query")
         and hasattr(connection, "copy_records_to_table")
     ):
-        return await _prepare_new_refs_native(connection, target, work, hasher_cls)
-    return await _prepare_new_refs_sql(connection, target, work)
+        return hasher_cls
+    return None
+
+
+async def _prepare_new_refs(connection, copy_target, work):
+    """Hash every slice of new work via the native streaming hasher when available, else SQL."""
+    return await prepare_refs(connection, copy_target, work, None)
 
 
 async def prepare_refs(connection, target, work, previous):
-    """Hash C-ordered int4-framed keys in PostgreSQL, returning only slice metadata."""
+    """Hash C-ordered int4-framed keys via the native parallel hasher when available, else SQL."""
+    hasher_cls = _native_slice_hasher_for_connection(connection)
+    if hasher_cls is not None:
+        return await _prepare_refs_native(connection, target, work, hasher_cls, previous=previous)
     if previous is None:
-        return await _prepare_new_refs(connection, target, work)
+        return await _prepare_new_refs_sql(connection, target, work)
     await ensure_work_index(connection, work)
     from process.network_membership_slices import _copy_ref_page
 

@@ -33,9 +33,11 @@ pub mod hospital_price_service_block;
 pub mod input;
 pub mod manifest;
 pub mod naic_company_registry;
+pub mod native_provider_mapping;
 pub mod network_membership_codec;
 pub mod network_slice_hasher;
 pub mod network_source_binding_values;
+pub mod network_stats;
 pub mod network_validation_sample;
 pub mod normalize;
 mod npi_identifier;
@@ -830,6 +832,10 @@ mod python_api {
         m.add_class::<crate::fhir_typed_mapping::TypedOfficeInputCollector>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedOfficeMatchVerifier>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedPairMapper>()?;
+        m.add_class::<crate::network_stats::NetworkStatsAggregator>()?;
+        m.add_class::<crate::native_provider_mapping::AcaBinaryDemuxer>()?;
+        m.add_class::<crate::native_provider_mapping::AcaDemuxSlotReader>()?;
+        m.add_class::<crate::native_provider_mapping::NativeProviderFactMapper>()?;
         Ok(())
     }
 
@@ -1003,6 +1009,10 @@ mod python_api {
                 assert!(module.hasattr("TypedOfficeInputCollector").unwrap());
                 assert!(module.hasattr("TypedOfficeMatchVerifier").unwrap());
                 assert!(module.hasattr("TypedPairMapper").unwrap());
+                assert!(module.hasattr("NetworkStatsAggregator").unwrap());
+                assert!(module.hasattr("AcaBinaryDemuxer").unwrap());
+                assert!(module.hasattr("AcaDemuxSlotReader").unwrap());
+                assert!(module.hasattr("NativeProviderFactMapper").unwrap());
                 let empty_locations = module
                     .getattr("canonicalize_location_batch")
                     .unwrap()
