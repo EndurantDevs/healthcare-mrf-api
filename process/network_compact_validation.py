@@ -5,6 +5,7 @@ from uuid import UUID
 
 from process.network_address_projection import PinnedAddressSource, _has_binding_location_index, _identifier
 from process.network_compact_dependencies import compact_slice_ref_digest
+from process.network_compact_layout import is_independent_network_candidate
 from process.network_compact_offices import CompactOfficeSources
 from process.network_compact_readiness import _require, compact_readiness
 from process.network_compact_slice_validation import verify_compact_slice_contents
@@ -213,8 +214,11 @@ async def _verify_typed_memberships(connection, copy_target, candidate, layout, 
             serving["slice_ref_sha256"]
             == await compact_slice_ref_digest(connection, copy_target.schema_name, include_reuse_keys=True)
         )
-        await require_order_index(connection, namespace + ".network_membership")
         await require_not_null_keys(connection, namespace + ".network_membership")
+        if is_independent_network_candidate(candidate):
+            # Independent candidates verified every binding and slice fact when sealing; avoid redoing full-heap proofs.
+            return
+        await require_order_index(connection, namespace + ".network_membership")
         # A phased owner commits between audit pages and before the set comparison, which reads no addresses.
         repin = OfficeRepin(connection, offices)
         _require(await _orphan_bindings(connection, binding_table, repin.sql, repin) == 0)

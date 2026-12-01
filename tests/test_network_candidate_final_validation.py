@@ -370,3 +370,51 @@ async def test_current_typed_final_proof_rechecks_bindings_against_every_edge(mo
     orphans.assert_awaited_once()
     parity.assert_awaited_once()
     rehash.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_independent_final_proof_skips_recheck(monkeypatch):
+    """Independent candidates keep slice-ref digest and NOT NULL key checks without the legacy order index."""
+    from process import network_compact_validation as compact
+    from process import network_typed_membership_accounting as accounting
+    from process.network_compact_layout import INDEPENDENT_STORAGE, INDEPENDENT_STORAGE_KEY, CompactAddressRelation
+
+    copy_target, candidate = _candidate()
+    candidate.update(
+        accepted_rows=3,
+        expected_rows=3,
+        source_generations={INDEPENDENT_STORAGE_KEY: INDEPENDENT_STORAGE},
+    )
+    serving_by_field = {"slice_ref_revision": 2, "slice_ref_sha256": "a" * 64}
+    layout = SimpleNamespace(
+        artifacts=(SimpleNamespace(candidate_id=copy_target.candidate_id),),
+        base=CompactAddressRelation("addresses", "entity_address_unified"),
+        custom=None,
+    )
+    monkeypatch.setattr(compact, "compact_readiness", lambda *arguments: ({}, serving_by_field))
+    monkeypatch.setattr(compact, "_scope_report", lambda *arguments: {})
+    monkeypatch.setattr(compact, "pinned_candidate_layout", AsyncMock(return_value=layout))
+    monkeypatch.setattr(compact, "is_typed_candidate", lambda actual: True)
+    rehash = AsyncMock()
+    monkeypatch.setattr(compact, "verify_compact_slice_contents", rehash)
+    monkeypatch.setattr(compact, "_has_binding_location_index", AsyncMock(return_value=True))
+    digest_check = AsyncMock(return_value="a" * 64)
+    monkeypatch.setattr(compact, "compact_slice_ref_digest", digest_check)
+    order_check = AsyncMock()
+    monkeypatch.setattr(compact, "require_order_index", order_check)
+    key_check = AsyncMock()
+    monkeypatch.setattr(compact, "require_not_null_keys", key_check)
+    orphans = AsyncMock(return_value=0)
+    monkeypatch.setattr(accounting, "_orphan_bindings", orphans)
+    parity = AsyncMock(return_value=True)
+    monkeypatch.setattr(compact, "_typed_memberships_match", parity)
+    connection = SimpleNamespace(fetchval=AsyncMock(return_value=True), execute=AsyncMock())
+
+    await compact.verify_compact_final_proof(connection, copy_target, candidate, control_schema="control")
+
+    digest_check.assert_awaited_once()
+    key_check.assert_awaited_once()
+    order_check.assert_not_awaited()
+    orphans.assert_not_awaited()
+    parity.assert_not_awaited()
+    rehash.assert_not_awaited()

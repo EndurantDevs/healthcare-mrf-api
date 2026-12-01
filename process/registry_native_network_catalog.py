@@ -167,6 +167,42 @@ async def native_network_ids(connection, descriptor, *, control_schema, allocate
     return {key: by_key[value] for key, value in identities_by_key.items()}
 
 
+async def native_network_ids_batch(connection, descriptors, *, control_schema, allocate=False):
+    """Resolve and optionally allocate logical network IDs for a batch of native descriptors in one round-trip."""
+    per_descriptor_keys = []
+    ordered_unique_keys = []
+    seen_keys = set()
+    for descriptor in descriptors:
+        definitions = native_network_definitions(descriptor)
+        identities_by_key = {key: _allocation_key(descriptor, key) for key in definitions}
+        per_descriptor_keys.append(identities_by_key)
+        for allocation_key in sorted(identities_by_key.values()):
+            if allocation_key not in seen_keys:
+                seen_keys.add(allocation_key)
+                ordered_unique_keys.append(allocation_key)
+    if not ordered_unique_keys:
+        return [{} for _ in descriptors]
+    namespace = storage_identifier(control_schema)
+    if allocate:
+        await connection.execute(
+            f"INSERT INTO {namespace}.network_registry_identity(allocation_key) "
+            "SELECT key FROM unnest($1::uuid[]) WITH ORDINALITY AS u(key,ordinal) "
+            "ORDER BY ordinal ON CONFLICT(allocation_key) DO NOTHING",
+            ordered_unique_keys,
+        )
+    allocated_entries = await connection.fetch(
+        f"SELECT allocation_key,network_id FROM {namespace}.network_registry_identity WHERE allocation_key=ANY($1::uuid[])",
+        ordered_unique_keys,
+    )
+    network_id_by_key = {entry["allocation_key"]: entry["network_id"] for entry in allocated_entries}
+    if set(network_id_by_key) != seen_keys:
+        raise ValueError("registry_native_catalog_identity_unavailable")
+    return [
+        {key: network_id_by_key[alloc_key] for key, alloc_key in identities_by_key.items()}
+        for identities_by_key in per_descriptor_keys
+    ]
+
+
 def native_catalog_rows(
     descriptor, *, generation, accepted_at, metadata_generation, networks, status="current", manual_network_ids=()
 ):

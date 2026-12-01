@@ -292,12 +292,90 @@ async def _insert_projection(connection, target_table, layout):
             statements = _projection_statements(target_table, layout)
 
 
-async def _build_projection(connection, target, layout):
+def _single_artifact_page_sql(target_table, net_agg_table, layout, *, has_after=False):
+    """Project one ordered batch of pre-aggregated location network arrays against pinned addresses."""
+    columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
+    target_columns = ",".join(compact_identifier(name) for name in _COLUMNS)
+    key_predicate = "location_key>$1::text" if has_after else "$1::text IS NULL"
+    base_arm = f"""SELECT {columns} FROM ONLY {_qualified(layout.base)} a
+      WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
+    if layout.custom is None:
+        office_arms = f"({base_arm} OFFSET 0)"
+    else:
+        custom = _qualified(layout.custom)
+        office_arms = (
+            f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
+            f"UNION ALL (SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
+        )
+    return f"""WITH networks AS MATERIALIZED (
+      SELECT location_key,canonical_network_ids FROM {net_agg_table}
+      WHERE {key_predicate} ORDER BY location_key LIMIT {_BATCH_ROWS}
+    ), bounds AS MATERIALIZED (
+      SELECT max(location_key) AS last_key FROM networks
+    ), key_arr AS MATERIALIZED (
+      SELECT coalesce(array_agg(location_key ORDER BY location_key),'{{}}'::text[]) AS keys FROM networks
+    ), addr_page AS (
+      SELECT {columns} FROM key_arr ka CROSS JOIN LATERAL ({office_arms}) a
+    ), expected AS MATERIALIZED (
+      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids
+      FROM networks JOIN addr_page a ON a.location_key=networks.location_key
+    ), inserted AS (
+      INSERT INTO {target_table} ({target_columns}) SELECT {target_columns} FROM expected RETURNING 1
+    )
+    SELECT (SELECT last_key FROM bounds) AS last_key, accepted.row_count,
+      accepted.row_count<>(SELECT count(*) FROM expected) AS differs
+    FROM (SELECT count(*) AS row_count FROM inserted) accepted"""
+
+
+async def _insert_single_artifact_projection(connection, target_schema, target_table, layout):
+    """Aggregate one artifact's edge-to-network arrays in one parallel pass before paging addresses."""
+    from process import network_phase_transactions as phases
+
+    artifact = layout.artifacts[0]
+    edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
+    net_agg = compact_identifier(target_schema) + "." + compact_identifier(TABLE + "_net_agg")
+    await connection.execute(f"DROP TABLE IF EXISTS {net_agg}")
+    try:
+        await connection.execute(
+            f"""CREATE UNLOGGED TABLE {net_agg} AS
+            SELECT e.location_key, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
+            FROM ONLY {edge_table} e
+            JOIN ONLY {_qualified(layout.ref_map)} r ON r.slice_id=e.slice_id
+            WHERE r.artifact_candidate_id=$1::uuid
+            GROUP BY e.location_key""",
+            UUID(artifact.candidate_id),
+        )
+        await connection.execute(f"ALTER TABLE {net_agg} ADD PRIMARY KEY (location_key)")
+        await connection.execute(f"ANALYZE {net_agg}")
+        statements = tuple(
+            _single_artifact_page_sql(target_table, net_agg, layout, has_after=has_after) for has_after in (False, True)
+        )
+        after, total = None, 0
+        while True:
+            outcome = await connection.fetchrow(statements[after is not None], after)
+            _require(outcome["differs"] is False)
+            if outcome["last_key"] is None:
+                return total
+            _require(after is None or outcome["last_key"] != after)
+            after, total = outcome["last_key"], total + outcome["row_count"]
+            await phases.commit_phase(connection, after_seconds=phases.PAGE_COMMIT_SECONDS)
+            base = await phases.phase_address_heap(connection, layout.base)
+            if base != layout.base:
+                layout = replace(layout, base=base)
+                statements = tuple(
+                    _single_artifact_page_sql(target_table, net_agg, layout, has_after=has_after)
+                    for has_after in (False, True)
+                )
+    finally:
+        await connection.execute(f"DROP TABLE IF EXISTS {net_agg}")
+
+
+async def _build_projection(connection, copy_target, layout):
     from process.registry_network_import_progress import network_publication_step
 
     await network_publication_step("Preparing geographic search")
-    table = compact_identifier(target.schema_name) + "." + compact_identifier(TABLE)
-    staged = compact_identifier(target.schema_name) + "." + compact_identifier(TABLE + "_staged")
+    table = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE)
+    staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
     columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
     shape = f"AS SELECT {columns},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids FROM ONLY {_qualified(layout.base)} a WITH NO DATA"
     # Partial output of a build that failed after a phase commit is rebuilt from scratch.
@@ -308,13 +386,17 @@ async def _build_projection(connection, target, layout):
         f"ALTER TABLE {table} ALTER COLUMN canonical_network_ids SET NOT NULL, ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
     async with build_settings_scope(connection):
-        inserted = await _insert_projection(connection, staged, layout)
+        if len(layout.artifacts) == 1:
+            inserted = await _insert_single_artifact_projection(connection, copy_target.schema_name, staged, layout)
+        else:
+            inserted = await _insert_projection(connection, staged, layout)
     # The sort and index builds read no addresses; release the address locks first.
     await commit_phase(connection)
     # Store neighbouring offices on the same heap pages: a radius read then touches far fewer of them.
     copied_status = await with_build_settings(
         connection,
         f"INSERT INTO {table} SELECT * FROM {staged} ORDER BY public.ST_GeoHash(geo::public.geometry),location_key",
+        extra_settings=(("work_mem", "2GB"),),
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     await connection.execute(f"DROP TABLE {staged}")
@@ -328,22 +410,20 @@ async def _build_geo_search_index(connection, qualified_table):
 
     await network_publication_step("Building geographic search index", unit="index", total=1)
     # A larger sort and buffering budget and parallel B-tree and GIN builds; definitions are unchanged.
-    await with_build_settings(
-        connection,
-        f"CREATE INDEX {TABLE}_gn ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) WHERE {_PREDICATE}",
-    )
-    await with_build_settings(
-        connection,
-        f"CREATE INDEX {_CITY_INDEX} ON {qualified_table} (state_name,city_name,(coalesce(npi,inferred_npi)))"
-        " WHERE type IN ('primary','secondary','practice','site')",
-    )
-    # Lets a read fetch every office of a small network selection without touching the other offices.
-    await with_build_settings(
-        connection,
-        f"CREATE INDEX {_NETWORK_INDEX} ON {qualified_table} USING gin (canonical_network_ids public.gin__int_ops)",
-    )
+    async with build_settings_scope(connection, extra_settings=(("maintenance_work_mem", "4GB"),)):
+        await connection.execute(
+            f"CREATE INDEX {TABLE}_gn ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) WHERE {_PREDICATE}"
+        )
+        await connection.execute(
+            f"CREATE INDEX {_CITY_INDEX} ON {qualified_table} (state_name,city_name,(coalesce(npi,inferred_npi)))"
+            " WHERE type IN ('primary','secondary','practice','site')"
+        )
+        # Lets a read fetch every office of a small network selection without touching the other offices.
+        await connection.execute(
+            f"CREATE INDEX {_NETWORK_INDEX} ON {qualified_table} USING gin (canonical_network_ids public.gin__int_ops)"
+        )
+        await connection.execute(f"ANALYZE {qualified_table}")
     await network_publication_step("Building geographic search index", unit="index", done=1, total=1)
-    await connection.execute(f"ANALYZE {qualified_table}")
 
 
 async def prepare_network_geo_search(connection, copy_target, layout):

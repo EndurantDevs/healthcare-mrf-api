@@ -24,12 +24,12 @@ use std::hash::{BuildHasherDefault, Hasher};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 #[inline]
-fn write_field(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_field(out: &mut Vec<u8>, bytes: &[u8]) {
     write_codec_field(bytes, out);
 }
 
 #[cfg(feature = "python")]
-fn feed_py_chunk<F>(
+pub(crate) fn feed_py_chunk<F>(
     py: pyo3::Python<'_>,
     chunk: &pyo3::Bound<'_, pyo3::PyAny>,
     consume: F,
@@ -61,13 +61,13 @@ where
     ))
 }
 
-const COPY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\x00";
+pub(crate) const COPY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\x00";
 const EVIDENCE_DOMAIN: &[u8] = b"fhir-direct-network-office-v3";
 const PAIR_PARALLEL_SLICE_ROWS: usize = 4096;
-const EMPTY_SLOT: u32 = u32::MAX;
+pub(crate) const EMPTY_SLOT: u32 = u32::MAX;
 
 #[derive(Default)]
-struct Xxh3Hasher(u64);
+pub(crate) struct Xxh3Hasher(u64);
 
 impl Hasher for Xxh3Hasher {
     #[inline]
@@ -86,15 +86,15 @@ impl Hasher for Xxh3Hasher {
     }
 }
 
-type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<Xxh3Hasher>>;
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<Xxh3Hasher>>;
 
 #[inline]
-fn read_be_i16(bytes: &[u8], offset: usize) -> i16 {
+pub(crate) fn read_be_i16(bytes: &[u8], offset: usize) -> i16 {
     i16::from_be_bytes([bytes[offset], bytes[offset + 1]])
 }
 
 #[inline]
-fn read_be_i32(bytes: &[u8], offset: usize) -> i32 {
+pub(crate) fn read_be_i32(bytes: &[u8], offset: usize) -> i32 {
     i32::from_be_bytes([
         bytes[offset],
         bytes[offset + 1],
@@ -104,7 +104,7 @@ fn read_be_i32(bytes: &[u8], offset: usize) -> i32 {
 }
 
 #[inline]
-fn read_be_u32(bytes: &[u8], offset: usize) -> u32 {
+pub(crate) fn read_be_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes([
         bytes[offset],
         bytes[offset + 1],
@@ -114,7 +114,7 @@ fn read_be_u32(bytes: &[u8], offset: usize) -> u32 {
 }
 
 #[inline]
-fn read_be_i64(bytes: &[u8], offset: usize) -> i64 {
+pub(crate) fn read_be_i64(bytes: &[u8], offset: usize) -> i64 {
     i64::from_be_bytes([
         bytes[offset],
         bytes[offset + 1],
@@ -127,7 +127,7 @@ fn read_be_i64(bytes: &[u8], offset: usize) -> i64 {
     ])
 }
 
-fn consume_copy_header(buf: &[u8]) -> Result<Option<usize>, &'static str> {
+pub(crate) fn consume_copy_header(buf: &[u8]) -> Result<Option<usize>, &'static str> {
     if buf.len() < 19 {
         return Ok(None);
     }
@@ -149,7 +149,7 @@ fn consume_copy_header(buf: &[u8]) -> Result<Option<usize>, &'static str> {
 }
 
 #[inline]
-fn next_field_slice<'a>(
+pub(crate) fn next_field_slice<'a>(
     buf: &'a [u8],
     pos: &mut usize,
 ) -> Result<Option<Option<&'a [u8]>>, &'static str> {
@@ -177,7 +177,7 @@ fn next_field_slice<'a>(
 }
 
 #[inline]
-fn require_non_null_field<'a>(
+pub(crate) fn require_non_null_field<'a>(
     buf: &'a [u8],
     pos: &mut usize,
 ) -> Result<Option<&'a [u8]>, &'static str> {
@@ -189,7 +189,10 @@ fn require_non_null_field<'a>(
 }
 
 #[inline]
-fn require_uuid_field(buf: &[u8], pos: &mut usize) -> Result<Option<[u8; 16]>, &'static str> {
+pub(crate) fn require_uuid_field(
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<Option<[u8; 16]>, &'static str> {
     match require_non_null_field(buf, pos)? {
         None => Ok(None),
         Some(slice) => {
@@ -204,7 +207,20 @@ fn require_uuid_field(buf: &[u8], pos: &mut usize) -> Result<Option<[u8; 16]>, &
 }
 
 #[inline]
-fn require_i32_field(buf: &[u8], pos: &mut usize) -> Result<Option<i32>, &'static str> {
+pub(crate) fn require_i16_field(buf: &[u8], pos: &mut usize) -> Result<Option<i16>, &'static str> {
+    match require_non_null_field(buf, pos)? {
+        None => Ok(None),
+        Some(slice) => {
+            if slice.len() != 2 {
+                return Err("expected 2-byte smallint in PostgreSQL binary COPY stream");
+            }
+            Ok(Some(read_be_i16(slice, 0)))
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn require_i32_field(buf: &[u8], pos: &mut usize) -> Result<Option<i32>, &'static str> {
     match require_non_null_field(buf, pos)? {
         None => Ok(None),
         Some(slice) => {
@@ -217,7 +233,7 @@ fn require_i32_field(buf: &[u8], pos: &mut usize) -> Result<Option<i32>, &'stati
 }
 
 #[inline]
-fn require_i64_field(buf: &[u8], pos: &mut usize) -> Result<Option<i64>, &'static str> {
+pub(crate) fn require_i64_field(buf: &[u8], pos: &mut usize) -> Result<Option<i64>, &'static str> {
     match require_non_null_field(buf, pos)? {
         None => Ok(None),
         Some(slice) => {
@@ -230,7 +246,7 @@ fn require_i64_field(buf: &[u8], pos: &mut usize) -> Result<Option<i64>, &'stati
 }
 
 #[derive(Default)]
-struct CopyStreamState {
+pub(crate) struct CopyStreamState {
     header_parsed: bool,
     eof: bool,
     failed: bool,
@@ -239,7 +255,7 @@ struct CopyStreamState {
 }
 
 impl CopyStreamState {
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.header_parsed = false;
         self.eof = false;
         self.failed = false;
@@ -247,15 +263,15 @@ impl CopyStreamState {
         self.pending.clear();
     }
 
-    fn is_started(&self) -> bool {
+    pub(crate) fn is_started(&self) -> bool {
         self.started
     }
 
-    fn is_failed(&self) -> bool {
+    pub(crate) fn is_failed(&self) -> bool {
         self.failed
     }
 
-    fn require_complete(&self) -> Result<(), &'static str> {
+    pub(crate) fn require_complete(&self) -> Result<(), &'static str> {
         if self.failed {
             return Err("corrupted PostgreSQL binary COPY stream");
         }
@@ -265,7 +281,7 @@ impl CopyStreamState {
         Ok(())
     }
 
-    fn feed<F>(&mut self, chunk: &[u8], mut parse: F) -> Result<(), &'static str>
+    pub(crate) fn feed<F>(&mut self, chunk: &[u8], mut parse: F) -> Result<(), &'static str>
     where
         F: FnMut(&[u8], &mut usize, &mut bool) -> Result<(), &'static str>,
     {
@@ -348,7 +364,7 @@ fn hash_provider_uuid(provider_id: &[u8], id_bytes: &[u8; 16]) -> u64 {
 }
 
 #[inline]
-fn parse_uuid_str(text: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse_uuid_str(text: &str) -> Option<[u8; 16]> {
     let bytes = text.as_bytes();
     if bytes.len() != 36
         || bytes[8] != b'-'
@@ -386,7 +402,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 #[inline]
-fn write_hex_digest(out: &mut [u8; 64], digest: &[u8]) {
+pub(crate) fn write_hex_digest(out: &mut [u8; 64], digest: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for (idx, &byte) in digest.iter().enumerate() {
         out[idx * 2] = HEX[(byte >> 4) as usize];
@@ -394,33 +410,39 @@ fn write_hex_digest(out: &mut [u8; 64], digest: &[u8]) {
     }
 }
 
+/// Write a single JSONB double-quoted string matching PostgreSQL `jsonb_out`.
+#[inline]
+pub(crate) fn write_pg_jsonb_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    for &byte in bytes {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x00..=0x1f => {
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(byte >> 4) as usize]);
+                out.push(HEX[(byte & 0x0f) as usize]);
+            }
+            _ => out.push(byte),
+        }
+    }
+    out.push(b'"');
+}
+
 /// Format a PostgreSQL `jsonb_build_array(...)::text` string array byte-for-byte identically to PostgreSQL `jsonb_out`.
 pub fn write_pg_jsonb_text_array(out: &mut Vec<u8>, elements: &[&[u8]]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'[');
     for (index, element) in elements.iter().enumerate() {
         if index > 0 {
             out.extend_from_slice(b", ");
         }
-        out.push(b'"');
-        for &byte in *element {
-            match byte {
-                b'"' => out.extend_from_slice(b"\\\""),
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x0c => out.extend_from_slice(b"\\f"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
-                0x00..=0x1f => {
-                    out.extend_from_slice(b"\\u00");
-                    out.push(HEX[(byte >> 4) as usize]);
-                    out.push(HEX[(byte & 0x0f) as usize]);
-                }
-                _ => out.push(byte),
-            }
-        }
-        out.push(b'"');
+        write_pg_jsonb_string(out, element);
     }
     out.push(b']');
 }

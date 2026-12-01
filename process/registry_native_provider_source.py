@@ -3,20 +3,29 @@
 
 import asyncio
 import hashlib
+import importlib
+import io
 import json
 import re
 import struct
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from tempfile import SpooledTemporaryFile
+from types import SimpleNamespace
 from uuid import UUID, uuid4, uuid5
 
 from db.plan_release_storage import storage_identifier
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_fhir_source_witness_contract import digest
-from process.network_phase_transactions import build_settings_scope
+from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
+from process.network_phase_transactions import build_settings_scope, optional_build_settings_scope
 from process.provider_directory_profile import valid_npi_sql
-from process.registry_imported_catalog_bindings import published_catalog_binding_query, require_valid_catalog_bindings
+from process.registry_imported_catalog_bindings import (
+    batch_native_binding_sql,
+    published_catalog_binding_query,
+    require_valid_catalog_bindings,
+    resolve_published_catalog_batch,
+)
 from process.registry_native_network_catalog import native_network_definitions, validate_native_catalog_descriptor
 from process.registry_network_import_progress import network_source_mapped
 from process.uhc_flex_practitioner_async_safety import drain_operation
@@ -29,6 +38,10 @@ _COPY_TRAILER = b"\xff\xff"
 _COPY_SPOOL_MAX_BYTES = 16 * 1024 * 1024
 _BATCH_SPOOL_MAX_BYTES = 4 * 1024 * 1024
 _MAX_CAPTURE_BYTES = 2 * 1024**3
+_EMPTY_MAPPING_SHA256 = hashlib.sha256(b"[]").hexdigest()
+_FACT_STREAM_SCHEMA_CHUNK = 32
+_FACT_DRAIN_BATCH_ROWS = 200_000
+_FACT_COPY_COLUMNS = ("network_id", "provider_system", "provider_id", "evidence_id", "source_slot")
 
 
 @dataclass(frozen=True)
@@ -318,7 +331,7 @@ async def prepare_native_provider_recipe(writer, descriptor, *, owner_role, runt
     )
     if metadata is not None:
         pin = _decode_existing_native_recipe(metadata["metadata"], source_data, coordinates, descriptor)
-        await require_native_provider_capture(writer, pin)
+        await require_native_provider_capture(writer, pin, verify_content=False)
         return RegistrySourceMembershipRecipe(pin, coordinates), False
     async with native_imported_source_reader() as source_connection:
         await require_native_source_head(source_connection, descriptor)
@@ -363,11 +376,25 @@ class _SlotBinarySpool:
         self.spool.close()
 
 
+def _native_extension_class(class_name):
+    """Load an optional compiled Rust extension class from ptg2_address_canon."""
+    try:
+        native_module = importlib.import_module("ptg2_address_canon")
+    except ImportError:
+        return None
+    return getattr(native_module, class_name, None)
+
+
 class _ACABinaryDemuxer:
     """Demultiplex a single 3-column binary COPY stream into per-slot 2-column provider_fact spools."""
 
     def __init__(self, slot_count):
-        self.spools = [_SlotBinarySpool() for _ in range(slot_count)]
+        native_cls = _native_extension_class("AcaBinaryDemuxer")
+        self._slot_count = slot_count
+        self._native = (
+            native_cls(slot_count, _MAX_CAPTURE_BYTES, _BATCH_SPOOL_MAX_BYTES) if native_cls is not None else None
+        )
+        self.spools = [] if self._native is not None else [_SlotBinarySpool() for _ in range(slot_count)]
         self._buffer = bytearray()
         self._is_header_done = False
         self._is_eof = False
@@ -419,6 +446,9 @@ class _ACABinaryDemuxer:
 
     async def consume(self, packet):
         """Ingest one binary COPY packet from the source query into slot spools."""
+        if self._native is not None:
+            self._native.feed_copy_bytes(packet)
+            return
         if self._is_eof and packet:
             raise ValueError("registry_native_provider_copy_changed")
         self._buffer.extend(packet)
@@ -426,12 +456,21 @@ class _ACABinaryDemuxer:
 
     def finish(self):
         """Verify COPY EOF and finalize all slot spools."""
+        if self._native is not None:
+            summaries = self._native.finish()
+            self.spools = [SimpleNamespace(spool=self._native.take_slot_reader(idx)) for idx in range(self._slot_count)]
+            return summaries
         if not self._is_eof or self._buffer:
             raise ValueError("registry_native_provider_copy_changed")
         return [slot_spool.finalize() for slot_spool in self.spools]
 
     def close_all(self):
         """Close every slot spool unconditionally."""
+        if self._native is not None:
+            for slot_holder in self.spools:
+                slot_holder.spool.close()
+            self._native.close_all()
+            return
         for slot_spool in self.spools:
             slot_spool.close()
 
@@ -494,7 +533,7 @@ async def _load_existing_native_schemas(capture_transaction, specs):
                 pin = _decode_existing_native_recipe(
                     metadata_by_schema[spec.schema], spec.source_data, spec.coordinates, spec.descriptor
                 )
-                await require_native_provider_capture(writer, pin)
+                await require_native_provider_capture(writer, pin, verify_content=False)
                 reused_by_index[spec.original_index] = (RegistrySourceMembershipRecipe(pin, spec.coordinates), False)
             else:
                 missing_specs.append(spec)
@@ -857,6 +896,256 @@ async def _project_native_provider(
     )
 
 
+async def _load_batch_native_descriptors(connection, native_recipes, catalog_scope, control_schema):
+    """Fetch and validate all native catalog descriptors in one SQL query."""
+    catalog_entry = await connection.fetchrow(
+        f"SELECT schema_name FROM {storage_identifier(control_schema)}.registry_fhir_catalog_snapshot "
+        "WHERE metadata_generation=$1",
+        catalog_scope.metadata_generation,
+    )
+    if catalog_entry is None:
+        raise ValueError("registry_native_provider_catalog_unavailable")
+    catalog_schema = catalog_entry["schema_name"]
+    generations = list({recipe.source_pin.catalog_generation for recipe in native_recipes})
+    stored_entries = await connection.fetch(
+        f"SELECT source_generation,descriptor_json::text AS encoded "
+        f"FROM {storage_identifier(catalog_schema)}.registry_fhir_catalog_source "
+        "WHERE source_generation=ANY($1::text[])",
+        generations,
+    )
+    encoded_by_generation = {entry["source_generation"]: entry["encoded"] for entry in stored_entries}
+    descriptors = []
+    for recipe in native_recipes:
+        pin = recipe.source_pin
+        if type(pin) is not PinnedNativeProviderMembershipSource:
+            raise ValueError("registry_native_provider_pin_invalid")
+        pin.__post_init__()
+        encoded = encoded_by_generation.get(pin.catalog_generation)
+        if encoded is None:
+            raise ValueError("registry_native_provider_catalog_changed")
+        descriptor = validate_native_catalog_descriptor(json.loads(encoded))
+        expected_by_field = dict(zip(pin.coordinates.__dataclass_fields__, pin.coordinates.sql_parameters, strict=True))
+        if descriptor["coordinates"] != expected_by_field:
+            raise ValueError("registry_native_provider_catalog_changed")
+        if native_provider_source_data(descriptor) != pin.capture["source_data"]:
+            raise ValueError("registry_native_provider_source_changed")
+        descriptors.append(descriptor)
+    return descriptors
+
+
+async def _verify_batch_native_captures(
+    connection, native_recipes, descriptors, *, verify_source, source_manifest, retained_captures
+):
+    """Batch-check schema comments for all native captures and verify unretained sources when requested."""
+    schema_names = list({recipe.source_pin.capture["schema_name"] for recipe in native_recipes})
+    metadata_entries = await connection.fetch(
+        "SELECT n.nspname,"
+        "CASE WHEN octet_length(obj_description(n.oid,'pg_namespace'))<=262144 "
+        "THEN obj_description(n.oid,'pg_namespace') END AS metadata "
+        "FROM pg_namespace n WHERE n.nspname=ANY($1::text[])",
+        schema_names,
+    )
+    metadata_by_schema = {entry["nspname"]: entry["metadata"] for entry in metadata_entries}
+    for recipe, descriptor in zip(native_recipes, descriptors, strict=True):
+        pin = recipe.source_pin
+        encoded = metadata_by_schema.get(pin.capture["schema_name"])
+        if (
+            type(encoded) is not str
+            or not encoded.startswith(CONTRACT + ":")
+            or json.loads(encoded[len(CONTRACT) + 1 :]) != pin.capture
+        ):
+            raise ValueError("registry_native_provider_capture_changed")
+        has_retained = _has_retained_native_capture(pin, retained_captures, source_manifest)
+        if verify_source and not has_retained:
+            await verify_native_provider_source(pin, descriptor)
+
+
+def _build_batch_binding_arguments(native_recipes, descriptors):
+    """Build unnest column arrays for the batched native binding resolution query."""
+    coord_columns = tuple([] for _ in range(8))
+    wanted_columns = tuple([] for _ in range(4))
+    for slot, (recipe, descriptor) in enumerate(zip(native_recipes, descriptors, strict=True)):
+        pin = recipe.source_pin
+        slot_values = (slot, *pin.coordinates.sql_parameters, pin.catalog_generation)
+        for col_list, entry_val in zip(coord_columns, slot_values, strict=True):
+            col_list.append(entry_val)
+        is_aca = descriptor["coordinates"]["source_system"] == "aca"
+        for source_key, definition in native_network_definitions(descriptor).items():
+            for col_list, entry_val in zip(
+                wanted_columns, (slot, source_key, definition.get("checksum"), is_aca), strict=True
+            ):
+                col_list.append(entry_val)
+    return (*coord_columns, *wanted_columns)
+
+
+async def _resolve_batch_native_bindings(
+    connection, native_recipes, descriptors, approved, catalog_scope, control_schema
+):
+    """Resolve approved (slot, source_key, network_id) triples and mapping hashes in one SQL pass."""
+    control, catalog = await resolve_published_catalog_batch(
+        connection,
+        catalog_scope,
+        approved,
+        [(recipe.binding_coordinates, desc) for recipe, desc in zip(native_recipes, descriptors, strict=True)],
+        control_schema=control_schema,
+    )
+    arguments = _build_batch_binding_arguments(native_recipes, descriptors)
+    query = batch_native_binding_sql(control, catalog, catalog_scope.metadata_generation)
+    async with optional_build_settings_scope(connection):
+        binding_summary = await connection.fetchrow(query, approved.approved_revision, *arguments)
+    require_valid_catalog_bindings(binding_summary["invalid"])
+    return json.loads(binding_summary["selected_json"]), json.loads(binding_summary["hashes_json"])
+
+
+async def _copy_mapped_native_facts_rust(connection, relation, native_recipes, selected_triples, mapper_cls):
+    """Stream native provider_fact tables through Rust NativeProviderFactMapper and COPY to pg_temp."""
+    mapper = mapper_cls(True)
+    active_slots = set()
+    for slot, source_key, network_id in selected_triples:
+        mapper.register_binding(slot, source_key, network_id, native_recipes[slot].source_pin.generation_id)
+        active_slots.add(slot)
+    ordered_slots = sorted(active_slots)
+    bare_table = relation.removeprefix('pg_temp."').removesuffix('"')
+    for offset in range(0, len(ordered_slots), _FACT_STREAM_SCHEMA_CHUNK):
+        chunk_slots = ordered_slots[offset : offset + _FACT_STREAM_SCHEMA_CHUNK]
+        union_sql = " UNION ALL ".join(
+            f"SELECT {slot}::integer AS source_slot,source_key,npi "
+            f"FROM {storage_identifier(native_recipes[slot].source_pin.capture['schema_name'])}.provider_fact"
+            for slot in chunk_slots
+        )
+        mapper.begin_stream()
+        await copy_from_query_to_consumer(connection, union_sql, consume=mapper.feed_copy_bytes)
+        while True:
+            copy_bytes, batch_rows = await drain_operation(
+                asyncio.to_thread(mapper.drain_copy_batch, _FACT_DRAIN_BATCH_ROWS),
+                preserve_cancellation=True,
+            )
+            if not batch_rows:
+                break
+            with io.BytesIO(copy_bytes) as copy_stream:
+                status = await drain_operation(
+                    connection.copy_to_table(
+                        bare_table,
+                        schema_name="pg_temp",
+                        columns=_FACT_COPY_COLUMNS,
+                        source=copy_stream,
+                        format="binary",
+                    ),
+                    preserve_cancellation=True,
+                )
+            if status != f"COPY {batch_rows}":
+                raise ValueError("registry_native_provider_copy_changed")
+
+
+async def _insert_mapped_native_facts_sql(connection, relation, native_recipes, selected_triples):
+    """SQL fallback inserting mapped native provider facts when the Rust mapper is unavailable."""
+    pairs_by_slot = {}
+    for slot, source_key, network_id in selected_triples:
+        pairs_by_slot.setdefault(slot, []).append((source_key, network_id))
+    async with optional_build_settings_scope(connection):
+        for slot, pairs in sorted(pairs_by_slot.items()):
+            pin = native_recipes[slot].source_pin
+            capture = storage_identifier(pin.capture["schema_name"]) + ".provider_fact"
+            await connection.execute(
+                f"INSERT INTO {relation} "
+                "SELECT sel.network_id,'npi',fact.npi::text,"
+                "encode(sha256(convert_to(jsonb_build_array($3::text,fact.source_key,'npi',"
+                "fact.npi::text,sel.network_id)::text,'UTF8')),'hex'),$4::integer "
+                f"FROM {capture} fact JOIN unnest($1::text[],$2::integer[]) sel(source_key,network_id) "
+                f"USING(source_key) WHERE {valid_npi_sql('fact.npi')}",
+                [pair[0] for pair in pairs],
+                [pair[1] for pair in pairs],
+                pin.generation_id,
+                slot,
+            )
+
+
+async def _project_native_provider_batch(
+    connection,
+    native_recipes,
+    approved,
+    relation,
+    read_context,
+    *,
+    control_schema,
+    verify_source,
+    retained_captures,
+):
+    """Batch-validate and project all native recipes into the shared pg_temp batch relation."""
+    from process.registry_source_recipe_store import canonical_registry_source_recipes
+
+    catalog_scope = read_context.source_witness_runtime.catalog_bindings
+    source_manifest = read_context.source_manifest
+    descriptors = await _load_batch_native_descriptors(connection, native_recipes, catalog_scope, control_schema)
+    await _verify_batch_native_captures(
+        connection,
+        native_recipes,
+        descriptors,
+        verify_source=verify_source,
+        source_manifest=source_manifest,
+        retained_captures=retained_captures,
+    )
+    selected_triples, hashes_by_slot = await _resolve_batch_native_bindings(
+        connection, native_recipes, descriptors, approved, catalog_scope, control_schema
+    )
+    if selected_triples:
+        mapper_cls = _native_extension_class("NativeProviderFactMapper")
+        if mapper_cls is not None and hasattr(connection, "copy_from_query") and hasattr(connection, "copy_to_table"):
+            await _copy_mapped_native_facts_rust(connection, relation, native_recipes, selected_triples, mapper_cls)
+        else:
+            await _insert_mapped_native_facts_sql(connection, relation, native_recipes, selected_triples)
+    mapped_stages = []
+    for slot, recipe in enumerate(native_recipes):
+        pin = recipe.source_pin
+        recipe_hash = hashlib.sha256(canonical_registry_source_recipes((recipe,)).encode()).hexdigest()
+        mapping_sha256 = hashes_by_slot.get(str(slot), _EMPTY_MAPPING_SHA256)
+        mapped_stages.append(
+            NativeProviderStage(
+                recipe_hash,
+                pin.generation_id,
+                pin.catalog_generation,
+                mapping_sha256,
+                relation,
+                pin.capture["rows"],
+                catalog_scope,
+                source_manifest,
+            )
+        )
+        await network_source_mapped(batch=True)
+    return mapped_stages
+
+
+_DEFAULT_PROJECT_NATIVE_PROVIDER = _project_native_provider
+
+
+def _can_batch_native_provider_stages(connection):
+    """Use batched binding resolution and streaming COPY unless a caller patched per-source projection."""
+    return _project_native_provider is _DEFAULT_PROJECT_NATIVE_PROVIDER and hasattr(connection, "fetchrow")
+
+
+async def _project_native_provider_serial(
+    connection, native_recipes, approved, relation, read_context, *, control_schema, verify_source, retained_captures
+):
+    """Fallback per-source projection used when tests replace _project_native_provider."""
+    mapped_stages = []
+    catalog_schema_by_generation = {}
+    for source_slot, recipe in enumerate(native_recipes):
+        mapped_stages.append(
+            await _project_native_provider(
+                connection,
+                recipe,
+                approved,
+                (relation, source_slot),
+                (read_context.source_witness_runtime.catalog_bindings, control_schema, catalog_schema_by_generation),
+                verify_source=verify_source,
+                source_manifest=read_context.source_manifest,
+                retained_captures=retained_captures,
+            )
+        )
+        await network_source_mapped(batch=True)
+    return mapped_stages
+
+
 async def append_native_provider_stages(
     connection, recipes, approved, base, *, read_context, control_schema, verify_source
 ):
@@ -870,27 +1159,29 @@ async def append_native_provider_stages(
     retained_captures = await load_retained_native_provider_captures(
         connection, read_context.source_manifest, control_schema
     )
-    mapped_stages = []
     native_recipes = tuple(
         recipe for recipe in recipes if type(recipe.source_pin) is PinnedNativeProviderMembershipSource
     )
     table = _native_mapping_table(connection, shared=True) if native_recipes else nullcontext(None)
-    catalog_schema_by_generation = {}
     async with table as relation:
-        for source_slot, recipe in enumerate(native_recipes):
-            mapped_stages.append(
-                await _project_native_provider(
-                    connection,
-                    recipe,
-                    approved,
-                    (relation, source_slot),
-                    (runtime.catalog_bindings, control_schema, catalog_schema_by_generation),
-                    verify_source=verify_source,
-                    source_manifest=read_context.source_manifest,
-                    retained_captures=retained_captures,
-                )
+        if not native_recipes:
+            mapped_stages = []
+        else:
+            projector = (
+                _project_native_provider_batch
+                if _can_batch_native_provider_stages(connection)
+                else _project_native_provider_serial
             )
-            await network_source_mapped(batch=True)
+            mapped_stages = await projector(
+                connection,
+                native_recipes,
+                approved,
+                relation,
+                read_context,
+                control_schema=control_schema,
+                verify_source=verify_source,
+                retained_captures=retained_captures,
+            )
         if mapped_stages:
             await _record_native_provider_batch_keys(connection, relation, mapped_stages)
         _, recipe_hash = _source_stage_recipes(recipes, True)

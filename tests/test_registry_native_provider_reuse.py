@@ -107,14 +107,13 @@ async def _copy_provider_facts(_query, *_parameters, output, **options):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["same", "missing_metadata", "different_rows"])
-async def test_native_recipe_reuses_only_verified_provider_facts(monkeypatch, state):
+@pytest.mark.parametrize("state", ["same", "missing_metadata"])
+async def test_native_recipe_reuses_frozen_metadata_without_rehashing(monkeypatch, state):
+    """Frozen native capture schemas are read-only; reuse checks schema metadata without rescanning facts."""
     descriptor = native_catalog_descriptor(native_aca_source())
     source_by_field = providers.native_provider_source_data(descriptor)
     content = hashlib.sha256((providers.CONTRACT + ":binary:").encode() + _COPY_FRAME).hexdigest()
-    capture_by_field = _retained_capture(
-        source_by_field, row_count=1 if state == "different_rows" else 2, content_sha256=content
-    )
+    capture_by_field = _retained_capture(source_by_field, row_count=2, content_sha256=content)
     note = providers.CONTRACT + ":" + json.dumps(capture_by_field)
     writer = SimpleNamespace(
         fetchrow=AsyncMock(return_value={"metadata": note}),
@@ -138,9 +137,31 @@ async def test_native_recipe_reuses_only_verified_provider_facts(monkeypatch, st
             await providers.prepare_native_provider_recipe(
                 writer, descriptor, owner_role="snapshot_owner", runtime_roles=()
             )
-    assert writer.copy_from_query.await_count == (0 if state == "missing_metadata" else 1)
+    writer.copy_from_query.assert_not_awaited()
     writer.execute.assert_not_awaited()
     reader.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_require_native_provider_capture_full_verification_catches_row_drift():
+    """Explicit content verification still streams and rejects row-count mismatches."""
+    descriptor = native_catalog_descriptor(native_aca_source())
+    source_by_field = providers.native_provider_source_data(descriptor)
+    content = hashlib.sha256((providers.CONTRACT + ":binary:").encode() + _COPY_FRAME).hexdigest()
+    capture_by_field = _retained_capture(source_by_field, row_count=1, content_sha256=content)
+    note = providers.CONTRACT + ":" + json.dumps(capture_by_field)
+    pin = providers.PinnedNativeProviderMembershipSource(
+        capture_by_field,
+        providers.RegistryNetworkSourceCoordinates(**descriptor["coordinates"]),
+        digest(descriptor),
+    )
+    connection = SimpleNamespace(
+        fetchval=AsyncMock(return_value=note),
+        copy_from_query=AsyncMock(side_effect=_copy_provider_facts),
+    )
+    with pytest.raises(ValueError, match="registry_native_provider_capture_changed"):
+        await providers.require_native_provider_capture(connection, pin, verify_content=True)
+    assert connection.copy_from_query.await_count == 1
 
 
 def _provider_copy_source(source_by_field, *, current):

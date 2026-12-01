@@ -88,20 +88,21 @@ async def _bindings(connection, names):
     )
     if len(names) == 1:
         await connection.execute(f"CREATE TEMP TABLE {_identifier(name)}({binding_ddl})")
-        await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {names[0]}")
-        await connection.execute("TRUNCATE " + names[0])
-        await connection.execute(
-            f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
-        )
+        async with build_settings_scope(connection):
+            await connection.execute(f"INSERT INTO {target_relation} SELECT {columns} FROM {names[0]}")
+            await connection.execute("TRUNCATE " + names[0])
+            await connection.execute(
+                f"ALTER TABLE {target_relation} ADD PRIMARY KEY(provider_system,provider_id,location_id)"
+            )
         return name
     stage_name = "typed_office_stage_" + uuid4().hex
     stage_relation = "pg_temp." + _identifier(stage_name)
     await connection.execute(f"CREATE TEMP TABLE {_identifier(stage_name)}({binding_ddl})")
     try:
-        for source_relation in names:
-            await connection.execute(f"INSERT INTO {stage_relation} SELECT {columns} FROM {source_relation}")
-            await connection.execute("TRUNCATE " + source_relation)
         async with build_settings_scope(connection):
+            for source_relation in names:
+                await connection.execute(f"INSERT INTO {stage_relation} SELECT {columns} FROM {source_relation}")
+                await connection.execute("TRUNCATE " + source_relation)
             has_collision = await connection.fetchval(
                 f"SELECT EXISTS(SELECT 1 FROM {stage_relation} "
                 "GROUP BY provider_system,provider_id,location_id "
@@ -504,20 +505,20 @@ async def _copy_typed_offices(connection, copy_target, stage):
                 + target_relation
                 + "(location_key,provider_system,provider_id,entity_type,entity_id)"
             )
-        await connection.execute("ANALYZE " + target_relation)
+            await connection.execute("ANALYZE " + target_relation)
         return
     await _copy_bindings(connection, copy_target, ())
-    require(
-        not await connection.fetchval(
-            "SELECT EXISTS(SELECT FROM "
-            + source_relation
-            + " a JOIN "
-            + target_relation
-            + " b USING(provider_system,provider_id,location_id) WHERE ROW(a.location_key,a.entity_type,a.entity_id) IS DISTINCT FROM ROW(b.location_key,b.entity_type,b.entity_id))"
-        ),
-        "office_collision",
-    )
     async with build_settings_scope(connection):
+        require(
+            not await connection.fetchval(
+                "SELECT EXISTS(SELECT FROM "
+                + source_relation
+                + " a JOIN "
+                + target_relation
+                + " b USING(provider_system,provider_id,location_id) WHERE ROW(a.location_key,a.entity_type,a.entity_id) IS DISTINCT FROM ROW(b.location_key,b.entity_type,b.entity_id))"
+            ),
+            "office_collision",
+        )
         await connection.execute(
             f"INSERT INTO {target_relation} SELECT {columns} FROM {source_relation} ON CONFLICT DO NOTHING"
         )
@@ -527,7 +528,7 @@ async def _copy_typed_offices(connection, copy_target, stage):
                 + target_relation
                 + "(location_key,provider_system,provider_id,entity_type,entity_id)"
             )
-    await connection.execute("ANALYZE " + target_relation)
+        await connection.execute("ANALYZE " + target_relation)
 
 
 async def record_typed_source_offices(
