@@ -138,13 +138,14 @@ from process.registry_source_recipe_store import (
     resolve_retained_registry_source_recipes,
 )
 from process.registry_source_retention import (
-    SOURCE_TABLE,
-    registry_source_retention_sha256,
-    retain_registry_source_memberships,
-    verify_registry_source_retention,
+    SUMMARY_KEY as RETENTION_KEY,
 )
 from process.registry_source_retention import (
-    SUMMARY_KEY as RETENTION_KEY,
+    registry_source_retention_sha256,
+    retain_registry_source_memberships,
+    retained_source_memberships_sql,
+    validate_registry_source_retention_receipt,
+    verify_registry_source_retention,
 )
 
 
@@ -156,7 +157,7 @@ async def _retained_memberships(connection, source_manifest, control_schema):
     retention = verify_registry_source_retention(candidate)
     namespace = _identifier(source_manifest.schema_name)
     if retention is not None:
-        return f"{namespace}.{SOURCE_TABLE}", "TRUE", retention
+        return retained_source_memberships_sql(source_manifest.schema_name, retention), "TRUE", retention
     return f"{namespace}.network_membership", "evidence_id ~ '^[0-9a-f]{64}$'", None
 
 
@@ -329,7 +330,9 @@ async def _copy_composition(connection, copy_target, control_schema, source_stag
         retained_source = await retain_registry_source_memberships(
             connection, copy_target, source_stage, control_schema=control_schema
         )
-        await materialize_registry_composition(connection, copy_target, command_stage, control_schema=control_schema)
+        await materialize_registry_composition(
+            connection, copy_target, command_stage, control_schema=control_schema, source_stage=source_stage
+        )
         if entries is not None:
             await _prepare_provider_only_rows(
                 connection,
@@ -693,9 +696,17 @@ async def _preparation_driver(connection, address_sources, control_schema):
     )
 
 
-async def _composition_retention(connection, approved, request_id, source_stage, control_schema):
+def _retention_for_storage(generations_by_source, retention):
+    if generations_by_source.get(INDEPENDENT_STORAGE_KEY) == INDEPENDENT_STORAGE and retention.get("revision") == 1:
+        return validate_registry_source_retention_receipt(
+            {**retention, "revision": 2, "table_name": "network_membership"}
+        )
+    return retention
+
+
+async def _composition_retention(connection, approved_source, request_id, source_stage, control_schema):
     command_stage = await stage_approved_membership_commands(
-        connection, approved, request_id=request_id, control_schema=control_schema
+        connection, approved_source, request_id=request_id, control_schema=control_schema
     )
     return command_stage, await build_registry_source_retention(connection, source_stage, command_stage)
 
@@ -883,6 +894,7 @@ async def _prepare_composition_snapshot(
     command_stage, retention = await _composition_retention(
         inputs.connection, inputs.approved, request_id, source_stage, control_schema
     )
+    retention = _retention_for_storage(generations_by_source, retention)
     generations_by_source[RETENTION_KEY] = registry_source_retention_sha256(retention)
     return await _register_composition_snapshot(
         inputs,

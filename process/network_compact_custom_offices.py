@@ -343,16 +343,17 @@ async def _expected_rows(connection, receipt, address_table, binding_table, bind
 
 
 async def _expected_bindings(connection, receipt, expected, binding_table, binding_kind):
+    from process.registry_source_retention import resolve_retained_source
+
     if binding_table is None:
         _require(receipt.custom_pair_count == 0, "binding_identity_changed")
         return
-    source_table = _identifier(receipt.target.schema_name) + ".network_membership_source"
-    has_source = await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", source_table)
+    source_sql, _ = await resolve_retained_source(connection, receipt.target.schema_name)
     outside_source = (
-        f"NOT EXISTS(SELECT FROM {source_table} source WHERE "
+        f"NOT EXISTS(SELECT FROM {source_sql} source WHERE "
         "(source.provider_system,source.provider_id,source.location_id)="
         "(binding.provider_system,binding.provider_id,binding.location_id))"
-        if has_source
+        if source_sql is not None
         else "TRUE"
     )
     predicate = (

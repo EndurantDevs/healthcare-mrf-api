@@ -15,9 +15,12 @@ from process.network_approved_membership_source import (
 from process.network_membership_candidate_lifecycle import _control_namespace, _locked_candidate, _require_open
 from process.network_membership_copy import COPY_COLUMNS
 from process.registry_source_retention import (
+    ADDED_MEMBERSHIP_TABLE,
     SOURCE_TABLE,
+    SUPPRESSED_SOURCE_TABLE,
     RegistrySourceRetentionError,
     _stage_projection,
+    _stage_relation,
     verify_registry_source_retention,
 )
 
@@ -110,7 +113,14 @@ def _allowed_source(source_relation, command_stage):
             (source.network_id,source.provider_system,source.provider_id,source.location_id))"""
 
 
-async def build_registry_source_retention(connection, source_stage, command_stage):
+def _suppressed_source(source_relation, command_stage):
+    return f"""SELECT source.* FROM {source_relation} source WHERE EXISTS (
+      SELECT 1 FROM {_relation(command_stage.remove_table)} removed
+      WHERE (removed.network_id,removed.provider_system,removed.provider_id,removed.location_id)=
+            (source.network_id,source.provider_system,source.provider_id,source.location_id))"""
+
+
+async def build_registry_source_retention(connection, source_stage, command_stage, *, delta_only=False):
     """Account for all source observations before applying approved removals."""
     if type(command_stage) is not RegistryMembershipCommandStage or not connection.is_in_transaction():
         raise RegistrySourceRetentionError("registry_composition_command_stage_invalid")
@@ -138,8 +148,8 @@ async def build_registry_source_retention(connection, source_stage, command_stag
         raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
     return {
         "component": "registry_source_retention",
-        "revision": 1,
-        "table_name": SOURCE_TABLE,
+        "revision": 2 if delta_only else 1,
+        "table_name": "network_membership" if delta_only else SOURCE_TABLE,
         "source_generation_sha256": source_stage.generation_sha256,
         **dict(counts),
         "effective_rows": counts["source_rows"] - counts["suppressed_source_rows"] + counts["add_rows"],
@@ -161,7 +171,60 @@ def _command_scope(candidate, command_stage):
     return receipt
 
 
-async def materialize_registry_composition(connection, copy_target, command_stage, *, control_schema=None):
+async def _materialize_delta_tables(connection, schema_name, staged_projection, command_stage, receipt):
+    suppressed_table = f'"{schema_name}".{SUPPRESSED_SOURCE_TABLE}'
+    added_table = f'"{schema_name}".{ADDED_MEMBERSHIP_TABLE}'
+    await connection.execute(f"LOCK TABLE {suppressed_table},{added_table} IN ACCESS EXCLUSIVE MODE")
+    if await connection.fetchval(
+        f"SELECT EXISTS(SELECT 1 FROM {suppressed_table}) OR EXISTS(SELECT 1 FROM {added_table})"
+    ):
+        raise RegistrySourceRetentionError("registry_composition_effective_not_empty")
+    if command_stage.remove_rows:
+        suppressed_sql = _suppressed_source(f"({staged_projection})", command_stage)
+        status = await connection.execute(f"INSERT INTO {suppressed_table} {suppressed_sql}")
+        if status != f"INSERT 0 {receipt['suppressed_source_rows']}":
+            raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
+        if receipt["suppressed_source_rows"]:
+            await connection.execute(
+                f"CREATE INDEX IF NOT EXISTS network_membership_suppressed_pair_idx ON {suppressed_table}"
+                "(provider_system,provider_id,location_id)"
+            )
+            await connection.execute(f"ANALYZE {suppressed_table}")
+    if command_stage.add_rows:
+        status = await connection.execute(
+            f"INSERT INTO {added_table} SELECT * FROM {_relation(command_stage.add_table)}"
+        )
+        if status != f"INSERT 0 {receipt['add_rows']}":
+            raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
+        if receipt["add_rows"]:
+            await connection.execute(
+                f"CREATE INDEX IF NOT EXISTS network_membership_added_pair_idx ON {added_table}"
+                "(provider_system,provider_id,location_id)"
+            )
+            await connection.execute(f"ANALYZE {added_table}")
+
+
+async def _create_typed_effective_indexes(connection, candidate, table):
+    from process.network_compact_layout import is_independent_network_candidate
+    from process.registry_typed_membership_parity import create_order_index
+
+    if is_independent_network_candidate(candidate):
+        await connection.execute(
+            f"CREATE INDEX IF NOT EXISTS network_membership_network_idx ON {table}"
+            '(network_id,provider_system COLLATE "C",provider_id COLLATE "C",location_id)'
+        )
+    else:
+        await create_order_index(connection, table, "typed_effective_membership_order_idx", allow_populated=True)
+    await connection.execute(
+        f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {table}"
+        "(provider_system,provider_id,location_id,network_id)"
+    )
+    await connection.execute(f"ANALYZE {table}")
+
+
+async def materialize_registry_composition(
+    connection, copy_target, command_stage, *, control_schema=None, source_stage=None
+):
     """Set-insert effective output once; the caller seals and closes it atomically."""
     if not connection.is_in_transaction():
         raise RegistrySourceRetentionError("registry_composition_requires_transaction")
@@ -173,35 +236,40 @@ async def materialize_registry_composition(connection, copy_target, command_stag
     await connection.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")
     if candidate["accepted_rows"] or await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {table})"):
         raise RegistrySourceRetentionError("registry_composition_effective_not_empty")
-    from process.network_compact_layout import is_independent_network_candidate
     from process.network_phase_transactions import build_settings_scope
-    from process.registry_typed_membership_parity import create_order_index, is_typed_candidate
+    from process.registry_typed_membership_parity import is_typed_candidate
 
-    source_relation = '"' + copy_target.schema_name + '".' + SOURCE_TABLE
-    base_query = (
-        f"SELECT * FROM {source_relation}"
-        if command_stage.remove_rows == 0
-        else _allowed_source(source_relation, command_stage)
-    )
+    is_delta_retention = receipt.get("revision", 1) == 2
+    if is_delta_retention:
+        staged_projection = _stage_projection(_stage_relation(source_stage, receipt), stage=source_stage)
+        base_query = (
+            staged_projection
+            if command_stage.remove_rows == 0
+            else _allowed_source(f"({staged_projection})", command_stage)
+        )
+    else:
+        source_relation = '"' + copy_target.schema_name + '".' + SOURCE_TABLE
+        staged_projection = None
+        base_query = (
+            f"SELECT * FROM {source_relation}"
+            if command_stage.remove_rows == 0
+            else _allowed_source(source_relation, command_stage)
+        )
     effective_query = (
         base_query
         if command_stage.add_rows == 0
         else base_query + " UNION ALL SELECT * FROM " + _relation(command_stage.add_table)
     )
     async with build_settings_scope(connection):
+        if is_delta_retention:
+            await _materialize_delta_tables(
+                connection, copy_target.schema_name, staged_projection, command_stage, receipt
+            )
         status = await connection.execute(f"INSERT INTO {table} {effective_query}")
         if status != f"INSERT 0 {receipt['effective_rows']}":
             raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
         if is_typed_candidate(candidate):
-            if not is_independent_network_candidate(candidate):
-                await create_order_index(
-                    connection, table, "typed_effective_membership_order_idx", allow_populated=True
-                )
-            await connection.execute(
-                f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {table}"
-                "(provider_system,provider_id,location_id,network_id)"
-            )
-            await connection.execute(f"ANALYZE {table}")
+            await _create_typed_effective_indexes(connection, candidate, table)
     await connection.execute(
         f"UPDATE {namespace}.network_membership_candidate SET accepted_rows=$2 WHERE candidate_id=$1",
         UUID(copy_target.candidate_id),

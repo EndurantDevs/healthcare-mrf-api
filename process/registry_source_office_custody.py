@@ -22,11 +22,16 @@ def _office_inputs(candidate):
 
 
 async def _binding_parity(connection, copy_target, expected, candidate, schema, *, preservation=None):
+    from process.registry_source_retention import resolve_retained_source
+
     if preservation is not None:
         expected = (
             f"(SELECT {_COLUMNS} FROM {expected} UNION SELECT {_COLUMNS} FROM ({preservation.binding_query}) carried)"
         )
     namespace = _identifier(copy_target.schema_name)
+    source_sql, _ = await resolve_retained_source(connection, copy_target.schema_name)
+    if source_sql is None:
+        source_sql = f"{namespace}.network_membership_source"
     differs = await connection.fetchval(
         _APPROVED_CTE.format(control=_identifier(schema))
         + f""",
@@ -37,7 +42,7 @@ async def _binding_parity(connection, copy_target, expected, candidate, schema, 
         CASE WHEN custom.location_key IS NULL THEN expected.entity_id ELSE custom.provider_id END AS entity_id
       FROM {expected} expected LEFT JOIN custom USING(provider_system,provider_id,location_id)
     ), source_pairs AS MATERIALIZED (
-      SELECT DISTINCT provider_system,provider_id,location_id FROM {namespace}.network_membership_source
+      SELECT DISTINCT provider_system,provider_id,location_id FROM {source_sql} retained_source
     ), actual AS MATERIALIZED (
       SELECT binding.* FROM {namespace}.provider_location_binding binding JOIN source_pairs
         USING(provider_system,provider_id,location_id)

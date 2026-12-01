@@ -19,15 +19,15 @@ from process.network_membership_copy import (
     copy_network_membership_batch,
 )
 from process.registry_source_retention import (
-    SOURCE_TABLE,
+    SUMMARY_KEY as RETENTION_KEY,
+)
+from process.registry_source_retention import (
     RegistrySourceRetentionError,
     registry_source_retention_sha256,
+    retention_tables,
     validate_registry_source_retention_receipt,
     verify_registry_source_retention,
     verify_registry_source_retention_rows,
-)
-from process.registry_source_retention import (
-    SUMMARY_KEY as RETENTION_KEY,
 )
 
 
@@ -115,9 +115,10 @@ async def _create_raw_membership(
         )"""
     )
     if retention is not None:
-        await connection.execute(
-            f"CREATE TABLE {namespace}.{SOURCE_TABLE} (LIKE {namespace}.network_membership INCLUDING CONSTRAINTS)"
-        )
+        for table_name in retention_tables(validate_registry_source_retention_receipt(retention)):
+            await connection.execute(
+                f"CREATE TABLE {namespace}.{table_name} (LIKE {namespace}.network_membership INCLUDING CONSTRAINTS)"
+            )
     if contributions is not None:
         await connection.execute(f"""CREATE TABLE {namespace}.network_source_contribution(
           recipe_sha256 text NOT NULL CHECK(recipe_sha256 ~ '^[0-9a-f]{{64}}$'),
@@ -316,10 +317,12 @@ async def create_network_candidate(
             "SELECT to_regclass($1) IS NOT NULL", f'"{copy_target.schema_name}".network_membership'
         ):
             raise MembershipCandidateError("Registered candidate relation is missing")
-        if source_retention is not None and not await connection.fetchval(
-            "SELECT to_regclass($1) IS NOT NULL", f'"{copy_target.schema_name}".{SOURCE_TABLE}'
-        ):
-            raise MembershipCandidateError("Registered source relation is missing")
+        if source_retention is not None:
+            for table_name in retention_tables(validate_registry_source_retention_receipt(source_retention)):
+                if not await connection.fetchval(
+                    "SELECT to_regclass($1) IS NOT NULL", f'"{copy_target.schema_name}".{table_name}'
+                ):
+                    raise MembershipCandidateError("Registered source relation is missing")
         if contributions is not None and not await connection.fetchval(
             "SELECT to_regclass($1) IS NOT NULL", f'"{copy_target.schema_name}".network_source_contribution'
         ):

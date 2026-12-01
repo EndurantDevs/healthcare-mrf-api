@@ -446,16 +446,25 @@ async def _carried_typed_stage(connection, preservation, recipes, candidate, con
 
 async def _carried_typed_mapping_parity(connection, preservation, stage, approved, control_schema):
     """Compare every carried membership and office field with independently rederived rows."""
+    import asyncpg
+
     from process.network_fhir_typed_mapping import BINDING_COLUMNS, MEMBER_COLUMNS
+    from process.registry_source_retention import resolve_retained_source
     from process.registry_typed_membership_parity import has_multiset_difference
 
     namespace = storage_identifier(preservation.predecessor.schema_name)
+    if isinstance(connection, asyncpg.Connection):
+        source_sql, _ = await resolve_retained_source(connection, preservation.predecessor.schema_name)
+        if source_sql is None:
+            _fail("baseline_unavailable")
+    else:
+        source_sql = f"{namespace}.network_membership_source"
     members = ",".join("m." + field for field in MEMBER_COLUMNS)
     selected = preservation.network_table
     expected = (
         f"SELECT {members} FROM pg_temp.{storage_identifier(stage.table_name)} m JOIN {selected} USING(network_id)"
     )
-    actual = f"SELECT {members} FROM {namespace}.network_membership_source m JOIN {selected} USING(network_id)"
+    actual = f"SELECT {members} FROM {source_sql} m JOIN {selected} USING(network_id)"
     if await has_multiset_difference(connection, actual, expected):
         _fail("carried_typed_membership_parity")
     bindings = ",".join("b." + field for field in BINDING_COLUMNS)
@@ -700,15 +709,16 @@ async def _identity_stages(
 
 async def _previous_selection(connection, predecessor, relations, old_receipt):
     """Recover only the predecessor's independently sealed carry set."""
+    from process.registry_source_retention import resolve_retained_source
+
     inventory, coverage, subjects, current_subjects, reviewed_subjects, missing = relations
     prior = storage_identifier(predecessor.schema_name)
-    raw = prior + ".network_membership_source"
+    raw, lock_relations = await resolve_retained_source(connection, predecessor.schema_name)
     effective = prior + ".network_membership"
-    if not await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", raw):
+    if raw is None:
         _fail("baseline_unavailable")
-    await connection.execute(
-        f"LOCK TABLE {raw},{effective},{prior}.provider_location_binding IN ACCESS SHARE MODE NOWAIT"
-    )
+    unique_locks = list(dict.fromkeys([*lock_relations, effective, f"{prior}.provider_location_binding"]))
+    await connection.execute(f"LOCK TABLE {','.join(unique_locks)} IN ACCESS SHARE MODE NOWAIT")
     if await connection.fetchval(f"""SELECT EXISTS(SELECT FROM {subjects} s JOIN {raw} m USING(network_id)
       WHERE s.supported AND s.slot IS NULL)"""):
         _fail("identity_ambiguous")
@@ -1263,9 +1273,19 @@ async def verify_fhir_preservation_target_rows(connection, copy_target, candidat
         generations_by_source = json.loads(generations_by_source)
     if generations_by_source.get("custom_membership") != approved.generation_id:
         _fail("source_changed")
+    import asyncpg
+
+    from process.registry_source_retention import resolve_retained_source
+
     namespace = storage_identifier(copy_target.schema_name)
+    if isinstance(connection, asyncpg.Connection):
+        source_sql, _ = await resolve_retained_source(connection, copy_target.schema_name)
+        if source_sql is None:
+            _fail("membership_parity")
+    else:
+        source_sql = f"{namespace}.network_membership_source"
     if await connection.fetchval(f"""WITH expected AS MATERIALIZED ({preservation.membership_query}),
-      actual AS MATERIALIZED (SELECT m.* FROM {namespace}.network_membership_source m
+      actual AS MATERIALIZED (SELECT m.* FROM {source_sql} m
         JOIN {preservation.network_table} ids USING(network_id))
       SELECT EXISTS((SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
         UNION ALL (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))"""):

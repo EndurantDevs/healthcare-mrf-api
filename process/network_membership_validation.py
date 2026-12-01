@@ -291,12 +291,18 @@ def _carry_prepared_metadata(candidate, report):
 
 
 async def _ensure_validation_indexes(connection, candidate_by_field, membership_table, binding_table):
+    from process.network_compact_layout import is_independent_network_candidate
     from process.registry_typed_membership_parity import is_typed_candidate
 
     await connection.execute(f"LOCK TABLE {membership_table},{binding_table} IN SHARE MODE")
     if not is_typed_candidate(candidate_by_field):
         await connection.execute(
             f"CREATE INDEX IF NOT EXISTS network_membership_network_idx ON {membership_table}(network_id)"
+        )
+    elif is_independent_network_candidate(candidate_by_field):
+        await connection.execute(
+            f"CREATE INDEX IF NOT EXISTS network_membership_network_idx ON {membership_table}"
+            '(network_id,provider_system COLLATE "C",provider_id COLLATE "C",location_id)'
         )
     await connection.execute(
         f"CREATE INDEX IF NOT EXISTS network_membership_projection_idx ON {membership_table}"
