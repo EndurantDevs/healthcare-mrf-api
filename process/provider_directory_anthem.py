@@ -57,7 +57,7 @@ def request_concurrency(directory, source_records) -> int:
         directory._canonical_base(record.get("canonical_api_base") or record.get("api_base")) == API_BASE
         for record in source_records
     )
-    return network_partition_concurrency() + 4 if has_anthem else 1
+    return network_partition_concurrency() + 6 if has_anthem else 1
 
 
 def decoded_body_limit(url: str, wire_limit: int) -> int:

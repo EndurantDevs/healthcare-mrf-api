@@ -89,14 +89,16 @@ class AdaptiveRequestSlots:
 
 
 class _AnthemRequestSlots(AdaptiveRequestSlots):
-    """Halve concurrency on transient throttling and recover gradually after clean responses."""
+    """Halve concurrency on transient throttling with burst cooldown and AIMD recovery."""
 
-    RECOVERY_CLEAN_RESPONSES = 40
+    RECOVERY_CLEAN_RESPONSES = 25
+    REDUCTION_COOLDOWN_SECONDS = 15.0
 
     def __init__(self, capacity):
         super().__init__(capacity)
         self.capacity = capacity
         self.consecutive_clean = 0
+        self.last_reduced_at: float | None = None
 
     async def _record_clean_response(self):
         if self.limit >= self.capacity:
@@ -115,7 +117,10 @@ class _AnthemRequestSlots(AdaptiveRequestSlots):
         previous = self.limit
         if _response_limits_concurrency(response):
             self.consecutive_clean = 0
-            self.reduce()
+            now = directory.time.monotonic()
+            if self.last_reduced_at is None or now - self.last_reduced_at >= self.REDUCTION_COOLDOWN_SECONDS:
+                self.last_reduced_at = now
+                self.reduce()
         elif response is not None and response[0] == 200 and not response[2]:
             await self._record_clean_response()
         self._log_limit_change(directory, previous)

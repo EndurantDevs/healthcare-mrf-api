@@ -1453,15 +1453,7 @@ UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_RESOURCES = ("Practitioner",)
 UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS = {
     "Practitioner": "practitioner",
 }
-SOURCE_RESOURCE_TIMEOUT_MIN_SECONDS = {
-    **{(pacificsource.API_BASE, resource_type): 90 for resource_type in pacificsource.RESOURCES},
-    **{(UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in DEFAULT_RESOURCES},
-    **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
-    (
-        REVIEWED_PRACTITIONER_ROLE_TIMEOUT_BASE,
-        "PractitionerRole",
-    ): REVIEWED_PRACTITIONER_ROLE_TIMEOUT_MIN_SECONDS,
-}
+SOURCE_RESOURCE_TIMEOUT_MIN_SECONDS = source_selection.resource_timeout_mins(sys.modules[__name__])
 PROVIDER_DIRECTORY_RESOURCE_PAGE_COUNT_CAPS = {
     **{(anthem.API_BASE, resource): cap for resource, cap in anthem.PAGE_COUNT_CAPS.items()},
     **{

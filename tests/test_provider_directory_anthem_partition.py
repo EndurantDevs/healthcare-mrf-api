@@ -186,6 +186,7 @@ def test_decoded_body_limit_is_scoped_to_anthem_practitioner_role():
 async def test_anthem_request_slots_halves_on_throttle_and_recovers_after_clean_pages():
     slots = fhir_response._AnthemRequestSlots(capacity=8)
     slots.RECOVERY_CLEAN_RESPONSES = 3
+    slots.REDUCTION_COOLDOWN_SECONDS = 15.0
 
     async def send_503():
         return (503, None, None, 10)
@@ -195,12 +196,16 @@ async def test_anthem_request_slots_halves_on_throttle_and_recovers_after_clean_
 
     await slots.send(importer, send_503, {})
     assert slots.limit == 4
+    # Concurrent throttle responses inside the cooldown window must not cascade reductions.
+    await slots.send(importer, send_503, {})
+    assert slots.limit == 4
     await slots.send(importer, send_200, {})
     await slots.send(importer, send_200, {})
     assert slots.limit == 4
     await slots.send(importer, send_200, {})
     assert slots.limit == 5
     await slots.send(importer, send_200, {})
+    slots.last_reduced_at -= 20.0
     await slots.send(importer, send_503, {})
     assert slots.limit == 2 and slots.consecutive_clean == 0
 
@@ -450,3 +455,74 @@ async def test_bidirectional_location_resumes_cleanly_after_transient_error(monk
     assert second.rows_fetched == 10
     assert len(written_ids) == 10 and sorted(written_ids) == all_ids
     assert saved_checkpoints[-1]["next_url"] is None
+
+
+@pytest.mark.asyncio
+async def test_anthem_outer_session_sizes_request_concurrency_and_resource_timeouts(monkeypatch):
+    """Ensure generic source session sizing includes Anthem concurrency and 120s minimum timeouts."""
+    from contextlib import asynccontextmanager
+
+    from process import provider_directory_generic_source_artifacts as generic_artifacts
+
+    source = _source()
+    assert anthem.request_concurrency(importer, [source]) == anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY + 6
+    for resource_type in anthem.RESOURCES:
+        assert importer._source_resource_timeout(source, resource_type, 60) == 120
+
+    captured_kwargs: list[dict] = []
+
+    @asynccontextmanager
+    async def fake_session_scope(**kwargs):
+        captured_kwargs.append(kwargs)
+        yield
+
+    monkeypatch.setattr(importer, "_source_http_session_scope", fake_session_scope)
+    monkeypatch.setattr(importer, "_import_resources", AsyncMock(return_value={}))
+    await generic_artifacts.import_resources_with_source_session(
+        importer,
+        [source],
+        rest_page_prefetch=None,
+        source_only=False,
+        options={"resource_scan_concurrency": 8, "source_concurrency": 1},
+    )
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["request_concurrency"] == anthem.request_concurrency(importer, [source])
+
+
+@pytest.mark.asyncio
+async def test_network_partition_reports_census_and_network_progress(monkeypatch):
+    """Emit live census progress and completed network counts through timing_progress_callback."""
+    roles_by_network = {
+        "net-a": ["role-1", "role-2"],
+        "net-b": [],
+        "net-c": ["role-3"],
+    }
+    server = _make_mock_anthem_server(roles_by_network)
+
+    async def fetch_fn(source_record, url: str, **kwargs):
+        return server(source_record, url, **kwargs)
+
+    write_batch, _written_ids, _saved_checkpoints = _install_checkpoint_harness(
+        monkeypatch, "PractitionerRole", fetch_fn
+    )
+    timing_events: list[dict] = []
+    outcome = await importer._fetch_resource_rows(
+        _source(),
+        "PractitionerRole",
+        per_resource_limit=0,
+        page_limit=0,
+        page_count=2,
+        timeout=30,
+        run_id="run-progress",
+        row_batch_handler=write_batch,
+        row_batch_size=2,
+        retain_rows=False,
+        pagination_checkpoint=_checkpoint_context(),
+        timing_progress_callback=timing_events.append,
+    )
+    assert outcome is not None and outcome.complete
+    census_events = [event for event in timing_events if event.get("fetch_mode") == "census"]
+    assert census_events and census_events[0]["networks_counted"] == 0 and census_events[0]["networks_total"] == 3
+    assert census_events[-1]["networks_counted"] == 3 and census_events[-1]["networks_total"] == 3
+    paged_events = [event for event in timing_events if event.get("fetch_mode") == "checkpointed_paged"]
+    assert paged_events and paged_events[-1]["networks_completed"] == 2 and paged_events[-1]["networks_total"] == 2
