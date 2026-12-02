@@ -11,9 +11,13 @@ import pytest
 from api.network_compact_address import compact_address_native_sql
 from db.models import EntityAddressUnified
 from process import network_geo_search as search
+from process import network_stats as stats
+from process.network_compact_layout import bind_compact_slice_contract
+from process.network_stats_contract import SUMMARY_TABLE
 from tests.test_network_compact_address_postgres import compact_db as compact_db
 from tests.test_network_geo_search_postgres import search_db as search_db
 from tests.test_network_membership_slices_postgres import slice_db as slice_db
+from tests.test_network_slice_contract_v2_postgres import _prepare_v2_stats_fixture
 
 
 def _bucket_key(prefix, bucket):
@@ -144,3 +148,60 @@ async def test_insert_accounting_rejects_missing_or_extra_rows(search_db, monkey
         await db.connection.fetchval("SELECT to_regclass($1)", db.search_target.schema_name + "." + search.TABLE)
         is None
     )
+
+
+async def _check_geography(db, target, layout, expected_counties):
+    addresses, arguments = compact_address_native_sql(layout, network_ids=(42,), first_parameter=1)
+    rows = await db.connection.fetch(f"SELECT location_key,county_fips FROM {addresses} ORDER BY 1", *arguments)
+    assert [tuple(row) for row in rows] == expected_counties
+    receipt = await search.prepare_network_geo_search(db.connection, target, layout)
+    assert receipt["row_count"] == 3
+    rows = await db.connection.fetch(
+        f'SELECT location_key,county_fips FROM "{target.schema_name}".{search.TABLE} '
+        "WHERE 42=ANY(canonical_network_ids) ORDER BY 1"
+    )
+    assert [tuple(row) for row in rows] == expected_counties
+
+
+async def _check_stats(db, target, layout, expected_counties):
+    await stats.prepare_network_stats(db.connection, target, layout)
+    rows = await db.connection.fetch(
+        f'SELECT network_id,unique_location_count,county_count FROM "{target.schema_name}".{SUMMARY_TABLE} '
+        "WHERE network_id IN (42,99) ORDER BY network_id"
+    )
+    assert [tuple(row) for row in rows] == [
+        (42, 2, sum(county is not None for _, county in expected_counties)),
+        (99, 1, 0),
+    ]
+
+
+@pytest.mark.parametrize("compact_db", [((42, 1),)], indirect=True)
+@pytest.mark.parametrize("base_county,custom_county", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.asyncio
+async def test_county_coverage_on_older_offices(search_db, base_county, custom_county):
+    db = search_db
+    v2_target, v2 = await _prepare_v2_stats_fixture(db)
+    for relation, present in ((v2.base, base_county), (v2.custom, custom_county)):
+        if not present:
+            await db.connection.execute(f"ALTER TABLE {search._qualified(relation)} DROP COLUMN county_fips")
+    if custom_county:
+        custom_table = search._qualified(v2.custom)
+        await db.connection.execute(f"ALTER TABLE {custom_table} ALTER COLUMN county_fips TYPE text")
+        await db.connection.execute(
+            f"UPDATE {custom_table} SET county_fips='invalid' WHERE location_key=$1", db.keys[2]
+        )
+    # The custom row shadows the first base address even when the custom heap has no county.
+    expected_counties = [
+        (db.keys[0], "36061" if custom_county else None),
+        (db.keys[1], "06037" if base_county else None),
+    ]
+    for target, layout in ((db.search_target, db.second_layout), (v2_target, v2)):
+        await _check_geography(db, target, layout, expected_counties)
+        await _check_stats(db, target, layout, expected_counties)
+    # Old two-column dictionaries resolve membership through slice refs instead of dict.network_ids.
+    await db.connection.execute(f'ALTER TABLE "{v2_target.schema_name}".network_office_dict DROP COLUMN network_ids')
+    bind_compact_slice_contract(v2, 2)
+    await _check_geography(db, v2_target, v2, expected_counties)
+    # Earlier geo tables require the statistics builder to recover counties from the address heaps.
+    await db.connection.execute(f'ALTER TABLE "{v2_target.schema_name}".{search.TABLE} DROP COLUMN county_fips')
+    await _check_stats(db, v2_target, v2, expected_counties)
