@@ -18,6 +18,7 @@ from process.network_fhir_typed_contract import ADDRESS_FIELDS, PLAN_TIER_CONTRA
 from process.network_fhir_typed_office_lookup import (
     VerifiedOfficeMatches,
     _relation_block_count,
+    copy_bytes_chunks,
     copy_from_query_to_consumer,
 )
 from process.network_fhir_typed_sql import (
@@ -213,7 +214,7 @@ async def _office_inputs_native(connection, stage, mapping, approved_keys, colle
                 mapping.table_names["offices"],
                 schema_name="pg_temp",
                 columns=_OFFICE_COLUMNS,
-                source=memoryview(copy_bytes),
+                source=copy_bytes_chunks(copy_bytes),
                 format="binary",
             ),
             preserve_cancellation=True,
@@ -627,7 +628,7 @@ async def _map_pair_rows_native(connection, stage, mapping, bindings, arguments,
                     mapping.table_names["memberships"],
                     schema_name="pg_temp",
                     columns=MEMBER_COLUMNS,
-                    source=memoryview(copy_bytes),
+                    source=copy_bytes_chunks(copy_bytes),
                     format="binary",
                 ),
                 preserve_cancellation=True,

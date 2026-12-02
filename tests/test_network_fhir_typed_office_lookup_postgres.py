@@ -411,3 +411,49 @@ async def test_streamed_office_inputs_roll_back_distant_conflicts(office_input_p
         async with connection.transaction(readonly=True):
             await mapping._office_inputs(connection, stage, selected, approved)
     assert await connection.fetchval("SELECT count(*) FROM " + selected.relation("offices")) == 0
+
+
+async def test_copy_bytes_chunks_splits_bounded_memoryviews():
+    empty_chunks = [chunk async for chunk in lookup.copy_bytes_chunks(b"", chunk_bytes=4)]
+    assert empty_chunks == []
+    exact_chunks = [chunk async for chunk in lookup.copy_bytes_chunks(b"abcd", chunk_bytes=4)]
+    assert len(exact_chunks) == 1 and isinstance(exact_chunks[0], memoryview) and bytes(exact_chunks[0]) == b"abcd"
+    split_chunks = [chunk async for chunk in lookup.copy_bytes_chunks(b"abcdefghij", chunk_bytes=4)]
+    assert [bytes(chunk) for chunk in split_chunks] == [b"abcd", b"efgh", b"ij"]
+    assert all(isinstance(chunk, memoryview) for chunk in split_chunks)
+    with pytest.raises(ValueError, match="copy_chunk_bytes_invalid"):
+        await anext(lookup.copy_bytes_chunks(b"abc", chunk_bytes=0))
+
+
+async def test_native_office_inputs_stream_multi_chunk_binary_copy(office_input_pairs, monkeypatch):
+    connection, stage, selected = office_input_pairs
+    collector_cls = mapping._native_mapping_class("TypedOfficeInputCollector")
+    if collector_cls is None:
+        pytest.skip("TypedOfficeInputCollector native extension is unavailable")
+    chunk_counts = []
+    original_copy_to_table = connection.copy_to_table
+
+    async def observed_copy_to_table(*args, source, **kwargs):
+        chunks = [bytes(chunk) async for chunk in source]
+        chunk_counts.append(len(chunks))
+        assert len(chunks) > 1 and max(len(chunk) for chunk in chunks) <= 32
+
+        async def replay():
+            for chunk in chunks:
+                yield memoryview(chunk)
+
+        return await original_copy_to_table(*args, source=replay(), **kwargs)
+
+    monkeypatch.setattr(lookup, "_COPY_IN_CHUNK_BYTES", 32)
+    observed = SimpleNamespace(
+        copy_from_query=connection.copy_from_query,
+        copy_to_table=observed_copy_to_table,
+        fetchval=connection.fetchval,
+    )
+    async with connection.transaction(readonly=True):
+        await mapping._office_inputs_native(observed, stage, selected, ["approved"], collector_cls)
+        office_rows = await connection.fetch(
+            "SELECT provider_id, canonical_identity FROM " + selected.relation("offices") + " ORDER BY location_id"
+        )
+    assert [tuple(office_row) for office_row in office_rows] == [(_PROVIDER, "same"), (_PROVIDER, "same")]
+    assert chunk_counts and all(count > 1 for count in chunk_counts)

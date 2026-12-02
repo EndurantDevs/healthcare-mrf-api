@@ -13,6 +13,7 @@ from uuid import UUID
 
 from process.network_address_projection import _identifier
 from process.network_cms_registry_address_capture import native_driver
+from process.network_fhir_typed_office_lookup import copy_bytes_chunks
 from process.network_serving_read import resolve_network_serving_manifest
 from process.registry_ptg_producer_scope import read_registry_ptg_producer_scope
 from process.registry_ptg_published_office_scope import (
@@ -390,7 +391,7 @@ async def _copy_office_batches(driver, schema_name, batches, encoder, scope, req
                 "office_assertion",
                 schema_name=schema_name,
                 columns=COPY_COLUMNS,
-                source=memoryview(encoded),
+                source=copy_bytes_chunks(encoded),
                 format="binary",
             ),
             preserve_cancellation=True,

@@ -620,7 +620,8 @@ async def test_consume_pipelined_overlaps_prefetch_with_binary_copy():
             if not copy_started.is_set():
                 copy_started.set()
                 await asyncio.wait_for(page_two_fetched.wait(), timeout=2.0)
-            events.append(f"copy:{len(bytes(copy_options['source']))}")
+            payload = b"".join([bytes(chunk) async for chunk in copy_options["source"]])
+            events.append(f"copy:{len(payload)}")
             return "COPY 1"
 
     async def _pages():

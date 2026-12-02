@@ -236,7 +236,7 @@ async def test_load_exhausts_input_and_uses_bounded_native_copy(monkeypatch, fai
     async def copy_to_table(*args, source, **kwargs):
         with pytest.raises(TypeError):
             os.fspath(source)
-        encoded = bytes(memoryview(source))
+        encoded = b"".join([bytes(chunk) async for chunk in source])
         assert encoded.startswith(b"PGCOPY\n\xff\r\n\0")
         assert struct.unpack_from(">h", encoded, 19)[0] == len(capture.COPY_COLUMNS) == 20
         assert encoded[-2:] == struct.pack(">h", -1)

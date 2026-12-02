@@ -50,7 +50,7 @@ from process.network_fhir_typed_hyperedge import (
     hyperedge_pair_counts,
     produce_stage_hyperedges,
 )
-from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
+from process.network_fhir_typed_office_lookup import copy_bytes_chunks, copy_from_query_to_consumer
 from process.network_fhir_typed_sql import (
     ADDRESS_DDL,
     ADDRESS_UNINDEXED_DDL,
@@ -373,7 +373,7 @@ async def _copy_projected_page(connection, stage, copy_bytes, row_count):
             stage.names["cells"],
             schema_name=stage.schema_name,
             columns=CELL_COLUMNS,
-            source=memoryview(copy_bytes),
+            source=copy_bytes_chunks(copy_bytes),
             format="binary",
         ),
         preserve_cancellation=True,
@@ -1177,7 +1177,7 @@ async def _copy_native_pair_batches(connection, stage, producer):
                 stage.names["pairs"],
                 schema_name=stage.schema_name,
                 columns=PAIR_COLUMNS,
-                source=memoryview(copy_bytes),
+                source=copy_bytes_chunks(copy_bytes),
                 format="binary",
             ),
             preserve_cancellation=True,

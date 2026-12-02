@@ -25,6 +25,7 @@ _REQUEST_PAGE_ROWS = 100_000
 _ADDRESS_SCAN_THRESHOLD = 1_000_000
 _ADDRESS_SCAN_CHUNK_BLOCKS = 262_144
 _ADDRESS_SCAN_PARTITION_ROWS = 4_000_000
+_COPY_IN_CHUNK_BYTES = 4 * 1024 * 1024
 _VERIFIED_COLUMNS = ("provider_id", "address_key", "location_key", "canonical_identity")
 
 
@@ -33,6 +34,16 @@ class VerifiedOfficeMatches:
     """Batch-verified unique office matches keyed by (provider_id, address_key)."""
 
     relation: str
+
+
+async def copy_bytes_chunks(copy_bytes, *, chunk_bytes=None):
+    """Stream one in-memory COPY buffer in bounded chunks below PostgreSQL's 1 GiB message cap."""
+    limit = _COPY_IN_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    if limit <= 0:
+        raise ValueError("copy_chunk_bytes_invalid")
+    view = memoryview(copy_bytes)
+    for offset in range(0, len(view), limit):
+        yield view[offset : offset + limit]
 
 
 async def copy_from_query_to_consumer(connection, query, *arguments, consume):
@@ -149,7 +160,7 @@ async def _copy_verified_bytes(connection, verified_name, copy_bytes, accepted_c
             verified_name,
             schema_name="pg_temp",
             columns=_VERIFIED_COLUMNS,
-            source=memoryview(copy_bytes),
+            source=copy_bytes_chunks(copy_bytes),
             format="binary",
         ),
         preserve_cancellation=True,

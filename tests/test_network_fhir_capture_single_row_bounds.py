@@ -100,7 +100,8 @@ class _Writer:
         return f"COPY {len(records) if self.accounting else 0}"
 
     async def copy_to_table(self, table, *, schema_name, source, **copy_options_by_name):
-        data, offset, count = bytes(source), 19, 0
+        data = b"".join([bytes(chunk) async for chunk in source])
+        offset, count = 19, 0
         assert copy_options_by_name == {"format": "binary"} and data.startswith(b"PGCOPY\n\xff\r\n\0")
         while struct.unpack_from("!h", data, offset)[0] != -1:
             columns = struct.unpack_from("!h", data, offset)[0]
