@@ -415,21 +415,167 @@ _SEARCH_PAGE_CLAUSE = re.compile(
     r"c\.type (?:IN \([^()]*\)|= 'primary')|state_name = :state"
     r"|c\.taxonomy_array && (?:q\.int_codes|ARRAY\[:taxonomy_id\]::integer\[\])"
 )
+_COUNT_PROJECTION_CLAUSE = re.compile(
+    r"c\.type (?:IN \([^()]*\)|= 'primary')|state_name = :state|city_name = :city"
+    r"|c\.taxonomy_array && (?:q\.int_codes|ARRAY\[:taxonomy_id\]::integer\[\])"
+)
+_TAXONOMY_PREFIX_CLAUSE = re.compile(r"c\.type (?:IN \([^()]*\)|= 'primary')|state_name = :state")
 
 
-def _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_page):
+_UNSUPPORTED_COUNT_FILTER_KEYS = (
+    "first_name",
+    "last_name",
+    "organization_name",
+    "entity_type_code",
+    "names_like",
+    "plan_release_id",
+    "zip_code",
+    "phone_digits",
+    "plan_network",
+    "has_insurance",
+    "address_key",
+    "address_site_key",
+    "npi",
+    "provider_sex_code",
+    "procedure_internal_codes",
+    "medication_internal_codes",
+)
+
+
+def _single_network_stats_count(layout, network_ids, filters_by_name, *, taxonomy_filter_count):
+    """Return an O(1) network_stats SQL statement and bind parameters when the filter shape matches."""
+    from api.network_compact_address import compact_network_stats_count_sql
+
+    state = filters_by_name.get("state")
+    codes = filters_by_name.get("codes")
+    is_single_code = bool(codes and len(codes) == 1 and taxonomy_filter_count == 1)
+    is_stats_state = state is None or (len(state) == 2 and state.isascii() and state.isalpha())
+    if not is_stats_state or (taxonomy_filter_count > 0 and not is_single_code):
+        return None, {}
+    stats_sql = compact_network_stats_count_sql(
+        layout,
+        network_ids,
+        state=state,
+        taxonomy_code_placeholder=":_stats_taxonomy_code" if is_single_code else None,
+        primary_only=bool(filters_by_name.get("primary_only")),
+    )
+    if stats_sql is None:
+        return None, {}
+    stats_params_by_name = {"state": state.upper() if state else None, "_stats_network_id": network_ids[0]}
+    if is_single_code:
+        stats_params_by_name["_stats_taxonomy_code"] = str(codes[0]).upper()
+    return stats_sql, stats_params_by_name
+
+
+def _provider_network_count_plan(
+    scope,
+    address_sql,
+    filters_by_name,
+    address_clauses,
+    *,
+    taxonomy_filter_count,
+    has_extra_scope=False,
+):
+    """Choose an O(1) network_stats count or compact network_geo_search relation for native counts."""
+    has_unsupported = has_extra_scope or any(filters_by_name.get(key) for key in _UNSUPPORTED_COUNT_FILTER_KEYS)
+    if has_unsupported or scope is None or not scope.is_compact_network_selection:
+        return None, address_sql, {}
+    if not all(_COUNT_PROJECTION_CLAUSE.fullmatch(clause) for clause in address_clauses):
+        return None, address_sql, {}
+    from api.network_compact_address import compact_network_count_relation
+
+    layout = scope.manifest.compact_layout
+    city, state = filters_by_name.get("city"), filters_by_name.get("state")
+    if _is_unified_address_table(address_sql) and "c.type = 'primary'" not in address_clauses and not city:
+        stats_sql, stats_params_by_name = _single_network_stats_count(
+            layout, scope.network_ids, filters_by_name, taxonomy_filter_count=taxonomy_filter_count
+        )
+        if stats_sql is not None:
+            return stats_sql, address_sql, stats_params_by_name
+    count_relation = compact_network_count_relation(layout, scope.network_ids)
+    if count_relation is not None:
+        return None, count_relation, {}
+    if taxonomy_filter_count == 0:
+        return (
+            None,
+            _provider_city_count_address(scope, address_sql, city=city, state=state, address_clauses=address_clauses),
+            {},
+        )
+    return None, address_sql, {}
+
+
+async def _resolve_network_count_or_address(
+    database, request_session, scope, address_sql, count_inputs, *, deadline=None
+):
+    """Run an O(1) network_stats count when eligible, else return the count address relation."""
+    filters_by_name, address_clauses, taxonomy_filter_count, has_extra_scope = count_inputs
+    stats_sql, resolved_address_sql, stats_params_by_name = _provider_network_count_plan(
+        scope,
+        address_sql,
+        filters_by_name,
+        address_clauses,
+        taxonomy_filter_count=taxonomy_filter_count,
+        has_extra_scope=has_extra_scope,
+    )
+    if stats_sql is None:
+        return None, resolved_address_sql
+    bound_params_by_name = _provider_list_parameters(stats_params_by_name, None, native_npis=None)
+    async with _provider_list_connection(database, None, request_session, native_npis=None) as connection:
+        count_value = await _provider_list_count(
+            connection,
+            _provider_list_statement(stats_sql, None),
+            bound_params_by_name,
+            request_session,
+            deadline=deadline,
+        )
+    return count_value, resolved_address_sql
+
+
+def _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_page, page_end=None):
     """Plan a page over a small network selection when its filters only need the search projection."""
     layout = scope.manifest.compact_layout
     if layout.network_search is None or filters.get("city") or filters.get("zip_code"):
         return None
     if not all(_SEARCH_PAGE_CLAUSE.fullmatch(clause) for clause in clauses):
         return None
-    from api.network_compact_address import compact_network_search_page
+    from api.network_compact_address import compact_network_search_page, compact_taxonomy_npi_page
 
-    taxonomy_join, prior_keys = taxonomy_page
+    taxonomy_join, prior_keys, *rest = taxonomy_page
+    raw_placeholders = rest[0] if rest else None
+    taxonomy_code_placeholder = (
+        raw_placeholders[0]
+        if isinstance(raw_placeholders, tuple) and len(raw_placeholders) == 1
+        else raw_placeholders
+        if isinstance(raw_placeholders, str)
+        else None
+    )
     keys, search_page, fallback = compact_network_search_page(layout, scope.network_ids, clauses, taxonomy_join)
     # A larger selection keeps the page plan chosen before, with the key relations that plan reads.
     keys = ",\n".join(part for part in (prior_keys, keys) if part)
+    use_tax_prefix = (
+        taxonomy_code_placeholder is not None
+        and page_end is not None
+        and page_end <= 64
+        and all(_TAXONOMY_PREFIX_CLAUSE.fullmatch(clause) for clause in clauses)
+    )
+    if use_tax_prefix:
+        prefix_clauses = tuple(clauses)
+        primary_only = bool(filters.get("primary_only"))
+
+        def _wrap_taxonomy_page(page_sql):
+            large_page = compact_taxonomy_npi_page(
+                layout,
+                scope.network_ids,
+                prefix_clauses,
+                taxonomy_code_placeholder,
+                taxonomy_join,
+                page_sql,
+                primary_only=primary_only,
+                gate=fallback,
+            )
+            return f"({search_page}) UNION ALL ({large_page})"
+
+        return keys, fallback, _wrap_taxonomy_page, f"{indexed} as c {taxonomy_join}"
     return keys, fallback, lambda page_sql: f"({search_page}) UNION ALL ({page_sql})", f"{indexed} as c {taxonomy_join}"
 
 
@@ -444,12 +590,12 @@ def _provider_plain_network_page(scope, filters, clauses, schema, page_end, *, i
         return None
     indexed = scoped_address_relation_sql(f"{schema}.{EntityAddressUnified.__tablename__}", location_lookup=True)
     compact_page = _provider_compact_page(scope, filters, clauses, indexed, page_end, taxonomy_page[0])
-    return compact_page or _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_page)
+    return compact_page or _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_page, page_end)
 
 
 def _provider_compact_page(scope, filters, clauses, indexed, page_end, taxonomy_join):
     """Plan a compact city page or a bounded NPI page."""
-    from api.network_compact_address import compact_city_page, compact_npi_page
+    from api.network_compact_address import compact_city_page, compact_network_search_page, compact_npi_page
 
     layout = scope.manifest.compact_layout
     is_city_page = len(clauses) == 3 and filters.get("city") and filters.get("state") and not filters.get("zip_code")
@@ -461,6 +607,14 @@ def _provider_compact_page(scope, filters, clauses, indexed, page_end, taxonomy_
     if is_city_page:
         keys, city_page, fallback = compact_city_page(layout, scope.network_ids, clauses[0], taxonomy_join)
         return keys, fallback, lambda page_sql: f"({city_page}) UNION ALL ({page_sql})", f"{indexed} as c"
+    if layout.network_search is not None and _SEARCH_PAGE_CLAUSE.fullmatch(clauses[0]):
+        keys, search_page, fallback = compact_network_search_page(layout, scope.network_ids, clauses, "")
+
+        def _wrap_unfiltered_page(page_sql):
+            large_page = compact_npi_page(layout, scope.network_ids, clauses[0], page_sql, gate=fallback)
+            return f"({search_page}) UNION ALL ({large_page})"
+
+        return keys, fallback, _wrap_unfiltered_page, f"{indexed} as c"
     return None, None, partial(compact_npi_page, layout, scope.network_ids, clauses[0]), f"{indexed} as c"
 
 

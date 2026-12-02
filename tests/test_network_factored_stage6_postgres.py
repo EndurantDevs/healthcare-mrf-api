@@ -505,6 +505,13 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
         assert ".network_membership" not in rewritten
         assert "network_slice_ref" not in rewritten and "network_office_dict" not in rewritten
         assert "network_office_membership" in rewritten and "network_set_dict" in rewritten
+        assert "network_set_id=ANY(ARRAY(" in rewritten
+    index_names = {
+        index_row["indexname"]
+        for index_row in await conn.fetch("SELECT indexname FROM pg_indexes WHERE schemaname=$1", schema_name)
+    }
+    assert f"{FACTORED_SET_DICT_TABLE}_network_ids_idx" in index_names
+    assert f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx" in index_names
     page_sql = _factored_query(_MEMBERSHIP_PROVIDERS_SQL).format(
         namespace=f'"{schema_name}"',
         addresses=f'"{control}".api_addresses',

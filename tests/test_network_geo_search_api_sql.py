@@ -424,8 +424,8 @@ async def _page_only_observations(case, manifest):
             page = await _native_page(case, include_total="false", **filters)
             statements = case.api_session.info["geo_calls"][first_call:]
             assert statements and not any("COUNT(DISTINCT" in sql for sql, _parameters in statements)
-            projected = manifest.compact_layout.geo_search is not None and bool(filters)
-            assert any("network_geo_search" in sql for sql, _parameters in statements) is projected
+            is_projected = manifest.compact_layout.geo_search is not None
+            assert any("network_geo_search" in sql for sql, _parameters in statements) is is_projected
             observations.append((page, statements))
     return observations
 
@@ -459,9 +459,12 @@ async def test_postgres_search_projection_preserves_routes_and_unselected_fallba
     assert any("network_geo_search" in sql for sql, _parameters in sql_calls)
     assert any("a.geo" in sql and "COUNT(DISTINCT" in sql for sql, _parameters in sql_calls)
     assert any("a.geo <->" in sql for sql, _parameters in sql_calls)
+    assert any("set_config('enable_bitmapscan', 'off', true)" in sql for sql, _parameters in sql_calls)
     page_only_after = await _page_only_observations(case, projected_manifest)
     assert [page for page, _statements in page_only_after] == [page for page, _statements in page_only_before]
-    assert page_only_after[0][1] == page_only_before[0][1]
+    assert all(
+        any("network_geo_search" in sql for sql, _parameters in statements) for _page, statements in page_only_after
+    )
     no_network_after = await _native_page(case)
     assert no_network_after == no_network_before
     assert case.api_session.info["geo_calls"][-2:] == no_network_sql_before
