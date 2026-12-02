@@ -12,16 +12,54 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from process import provider_directory_anthem as anthem
+from process import provider_directory_fhir_response as fhir_response
 from process.provider_directory_fetch_types import ResourceFetchResult
 
 _LOGGER = logging.getLogger(__name__)
-_TRANSIENT_COOLDOWN_DELAYS = (2.0, 5.0, 15.0, 30.0, 60.0)
+_TRANSIENT_COOLDOWN_DELAYS = (15.0, 30.0, 60.0, 120.0, 180.0, 300.0)
+_WAF_BLOCK_MIN_COOLDOWN_SECONDS = 60.0
 _MAX_NETWORK_DRIFT_RESETS = 2
 _MAX_COMMIT_BATCH_ROWS = 5000
 _CENSUS_COUNT_CONCURRENCY = 16
 _CENSUS_PROGRESS_INTERVAL = 50
 _PROGRESS_LOG_NETWORK_INTERVAL = 25
 _PROGRESS_LOG_ROW_INTERVAL = 500_000
+
+
+@dataclass
+class _SharedCooldownGate:
+    """Coordinate shared Anthem throttle pauses and single-probe recovery across workers."""
+
+    has_prior_success: bool = False
+    is_recovering: bool = False
+    cooldown_until: float = 0.0
+    throttle_generation: int = 0
+    stop_event: asyncio.Event | None = None
+    probe_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def is_cooldown_active(self) -> bool:
+        """Return whether non-probe workers must defer sends while cooldown or stop is active."""
+        return (
+            self.is_recovering
+            or self.cooldown_until > time.monotonic()
+            or (self.stop_event is not None and self.stop_event.is_set())
+        )
+
+    def record_success(self, *, is_data_page: bool = True, expected_generation: int | None = None) -> None:
+        """Clear throttle recovery unless a newer throttle occurred while the probe was in flight."""
+        if is_data_page:
+            self.has_prior_success = True
+        if expected_generation is not None and self.throttle_generation != expected_generation:
+            return
+        self.is_recovering = False
+        self.cooldown_until = 0.0
+
+    def record_throttle(self, delay_seconds: float) -> None:
+        """Activate shared single-probe cooldown for all workers on this scan."""
+        self.throttle_generation += 1
+        self.is_recovering = True
+        if delay_seconds > 0:
+            self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay_seconds)
 
 
 @dataclass(frozen=True)
@@ -44,6 +82,7 @@ class AnthemPartitionRequest:
     cancel_ctx: Any = None
     cancel_task: Any = None
     timing_progress_callback: Any = None
+    cooldown_gate: _SharedCooldownGate = field(default_factory=_SharedCooldownGate)
 
 
 @dataclass(frozen=True)
@@ -262,8 +301,17 @@ def _build_fetch_failure_diagnostic(directory, source_record: dict[str, Any], ur
     }
 
 
-async def _fetch_single_attempt(directory, request: AnthemPartitionRequest, url: str, request_timeout: int):
+async def _fetch_single_attempt(
+    directory,
+    request: AnthemPartitionRequest,
+    url: str,
+    request_timeout: int,
+    *,
+    is_probe: bool = False,
+):
     remaining = request.deadline_at - time.monotonic() if request.deadline_at is not None else None
+    guard_fn = None if is_probe else request.cooldown_gate.is_cooldown_active
+    guard_token = fhir_response.ANTHEM_COOLDOWN_GUARD.set(guard_fn)
     try:
         async with asyncio.timeout(remaining) as page_deadline:
             status_code, bundle, error, elapsed_ms = await directory._fetch_source_json(
@@ -276,50 +324,201 @@ async def _fetch_single_attempt(directory, request: AnthemPartitionRequest, url:
         if request.deadline_at is not None and page_deadline.expired():
             return None, None, None, 0, True
         raise
+    finally:
+        fhir_response.ANTHEM_COOLDOWN_GUARD.reset(guard_token)
 
 
-async def _fetch_anthem_page(directory, request: AnthemPartitionRequest, url: str) -> PageFetchOutcome:
-    """Fetch one Anthem URL with bounded transient backoff and cancellation checks."""
+def _cooldown_delay_seconds(directory, bundle, attempt: int, *, is_waf_block: bool) -> float:
+    retry_after = directory._source_retry_after_seconds(bundle, max_delay_seconds=None)
+    base_delay = retry_after if retry_after is not None and retry_after > 0 else _TRANSIENT_COOLDOWN_DELAYS[attempt]
+    if is_waf_block and base_delay > 0:
+        return max(base_delay, _WAF_BLOCK_MIN_COOLDOWN_SECONDS)
+    return base_delay
+
+
+def _classify_retryable_failure(
+    directory,
+    request: AnthemPartitionRequest,
+    attempt: int,
+    raw: tuple[int | None, dict[str, Any] | None, str | None, int, bool],
+    *,
+    is_data_page: bool,
+) -> tuple[bool, float]:
+    status_code, bundle, error, _elapsed_ms, _is_deadline = raw
+    gate = request.cooldown_gate
+    is_waf_block = anthem.is_transient_waf_block_status(
+        status_code, has_prior_success=is_data_page and gate.has_prior_success
+    )
+    is_transient = (
+        is_waf_block
+        or status_code in {429, 500, 502, 503, 504}
+        or directory._is_transient_source_fetch_failure(status_code, error)
+    )
+    if not is_transient or attempt >= len(_TRANSIENT_COOLDOWN_DELAYS):
+        return False, 0.0
+    return True, _cooldown_delay_seconds(directory, bundle, attempt, is_waf_block=is_waf_block)
+
+
+def _log_anthem_throttle(
+    request: AnthemPartitionRequest,
+    status_code: int | None,
+    error: str | None,
+    attempt: int,
+    delay: float,
+) -> None:
+    _LOGGER.warning(
+        "Anthem transient throttle: resource=%s status=%s error=%s attempt=%s/%s cooldown=%.1fs",
+        request.resource_type,
+        status_code,
+        error,
+        attempt + 1,
+        len(_TRANSIENT_COOLDOWN_DELAYS),
+        delay,
+    )
+
+
+async def _is_stopped_during_sleep(stop_event: asyncio.Event | None, delay_seconds: float) -> bool:
+    if stop_event is None:
+        await asyncio.sleep(delay_seconds)
+        return False
+    if stop_event.is_set():
+        return True
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=delay_seconds)
+        return True
+    except TimeoutError:
+        return stop_event.is_set()
+
+
+async def _wait_for_cooldown_gate(directory, request: AnthemPartitionRequest) -> tuple[bool, bool, str | None]:
+    """Wait outside probe_lock until shared Anthem cooldown expires or runner stops."""
+    gate = request.cooldown_gate
+    while True:
+        if gate.stop_event is not None and gate.stop_event.is_set():
+            return False, True, None
+        if request.cancel_ctx is not None:
+            await directory._raise_if_resource_import_cancelled(request.cancel_ctx, request.cancel_task)
+        remaining = gate.cooldown_until - time.monotonic()
+        if remaining <= 0:
+            return False, False, None
+        if request.deadline_at is not None and time.monotonic() + remaining >= request.deadline_at:
+            retry_not_before = directory._retry_not_before_timestamp(datetime.datetime.now(datetime.UTC), remaining)
+            return True, False, retry_not_before
+        sleep_slice = min(remaining, 1.0) if request.cancel_ctx is not None else remaining
+        if await _is_stopped_during_sleep(gate.stop_event, sleep_slice):
+            return False, True, None
+
+
+async def _run_gated_attempt(
+    directory,
+    request: AnthemPartitionRequest,
+    url: str,
+    request_timeout: int,
+    attempt: int,
+    *,
+    is_data_page: bool,
+) -> tuple[tuple[int | None, dict[str, Any] | None, str | None, int, bool], bool, float | None, str | None]:
+    """Execute one fetch with single-probe serialization during throttle recovery."""
+    gate = request.cooldown_gate
+    while True:
+        is_deadline, is_stopped, rnb = await _wait_for_cooldown_gate(directory, request)
+        if is_deadline or is_stopped:
+            return (None, None, None, 0, is_deadline), is_stopped, None, rnb
+        if not gate.is_recovering:
+            raw = await _fetch_single_attempt(directory, request, url, request_timeout, is_probe=False)
+            if raw[2] == fhir_response.ANTHEM_COOLDOWN_DEFERRED_ERROR:
+                continue
+            return raw, False, None, None
+        async with gate.probe_lock:
+            if gate.stop_event is not None and gate.stop_event.is_set():
+                return (None, None, None, 0, False), True, None, None
+            if gate.cooldown_until > time.monotonic():
+                continue
+            if not gate.is_recovering:
+                continue
+            probe_generation = gate.throttle_generation
+            raw = await _fetch_single_attempt(directory, request, url, request_timeout, is_probe=True)
+            status_code, bundle, error, _elapsed_ms, is_probe_deadline = raw
+            if not is_probe_deadline and status_code == 200 and not error and isinstance(bundle, dict):
+                gate.record_success(is_data_page=is_data_page, expected_generation=probe_generation)
+                if not gate.is_recovering:
+                    _LOGGER.info("Anthem throttle recovery succeeded: resource=%s", request.resource_type)
+                return raw, False, None, None
+            if not is_probe_deadline:
+                should_retry, delay = _classify_retryable_failure(
+                    directory, request, attempt, raw, is_data_page=is_data_page
+                )
+                if should_retry:
+                    gate.record_throttle(delay)
+                    _log_anthem_throttle(request, status_code, error, attempt, delay)
+                    return raw, False, delay, None
+            return raw, False, None, None
+
+
+def _terminal_fetch_outcome(
+    directory,
+    request: AnthemPartitionRequest,
+    url: str,
+    raw: tuple[int | None, dict[str, Any] | None, str | None, int, bool],
+    attempt: int,
+    total_elapsed_ms: int,
+) -> PageFetchOutcome:
+    status_code, bundle, error, _elapsed_ms, _is_deadline = raw
+    diagnostic_by_field = _build_fetch_failure_diagnostic(directory, request.source_record, url, status_code, error)
+    retry_not_before = directory._transient_source_retry_not_before(
+        status_code,
+        bundle,
+        error,
+        retry_count=attempt,
+        max_delay_seconds=None,
+        fallback_seconds=directory.SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS,
+    )
+    return PageFetchOutcome(status_code, bundle, error, total_elapsed_ms, False, retry_not_before, diagnostic_by_field)
+
+
+async def _fetch_anthem_page(
+    directory,
+    request: AnthemPartitionRequest,
+    url: str,
+    *,
+    is_data_page: bool = True,
+) -> PageFetchOutcome:
+    """Fetch one Anthem URL with shared cooldown, single-probe recovery, and cancellation checks."""
     total_elapsed_ms = 0
     retry_not_before: str | None = None
     request_timeout = max(request.timeout, 180)
+    gate = request.cooldown_gate
     for attempt in range(len(_TRANSIENT_COOLDOWN_DELAYS) + 1):
         if request.cancel_ctx is not None:
             await directory._raise_if_resource_import_cancelled(request.cancel_ctx, request.cancel_task)
         if request.deadline_at is not None and time.monotonic() >= request.deadline_at:
             return PageFetchOutcome(None, None, None, total_elapsed_ms, is_deadline=True)
-        status_code, bundle, error, elapsed_ms, is_deadline = await _fetch_single_attempt(
-            directory, request, url, request_timeout
+        raw, is_stopped, scheduled_delay, wait_rnb = await _run_gated_attempt(
+            directory, request, url, request_timeout, attempt, is_data_page=is_data_page
         )
+        if is_stopped:
+            return PageFetchOutcome(None, None, "anthem_scan_stopped", total_elapsed_ms)
+        status_code, bundle, error, elapsed_ms, is_deadline = raw
         total_elapsed_ms += elapsed_ms
         if is_deadline:
-            return PageFetchOutcome(None, None, None, total_elapsed_ms, is_deadline=True)
+            return PageFetchOutcome(None, None, None, total_elapsed_ms, is_deadline=True, retry_not_before=wait_rnb)
         if status_code == 200 and not error and isinstance(bundle, dict):
+            if is_data_page:
+                gate.has_prior_success = True
             return PageFetchOutcome(status_code, bundle, None, total_elapsed_ms)
-        is_transient = status_code in {429, 500, 502, 503, 504} or directory._is_transient_source_fetch_failure(
-            status_code, error
-        )
-        if not is_transient or attempt >= len(_TRANSIENT_COOLDOWN_DELAYS):
-            diagnostic_by_field = _build_fetch_failure_diagnostic(
-                directory, request.source_record, url, status_code, error
+        if scheduled_delay is None:
+            should_retry, delay = _classify_retryable_failure(
+                directory, request, attempt, raw, is_data_page=is_data_page
             )
-            retry_not_before = directory._transient_source_retry_not_before(
-                status_code,
-                bundle,
-                error,
-                retry_count=attempt,
-                max_delay_seconds=None,
-                fallback_seconds=directory.SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS,
-            )
-            return PageFetchOutcome(
-                status_code, bundle, error, total_elapsed_ms, False, retry_not_before, diagnostic_by_field
-            )
-        retry_after = directory._source_retry_after_seconds(bundle, max_delay_seconds=None)
-        delay = retry_after if retry_after is not None and retry_after > 0 else _TRANSIENT_COOLDOWN_DELAYS[attempt]
+            if not should_retry:
+                return _terminal_fetch_outcome(directory, request, url, raw, attempt, total_elapsed_ms)
+            gate.record_throttle(delay)
+            _log_anthem_throttle(request, status_code, error, attempt, delay)
+        else:
+            delay = scheduled_delay
         if request.deadline_at is not None and time.monotonic() + delay >= request.deadline_at:
             retry_not_before = directory._retry_not_before_timestamp(datetime.datetime.now(datetime.UTC), delay)
             return PageFetchOutcome(None, None, None, total_elapsed_ms, True, retry_not_before)
-        await asyncio.sleep(delay)
     return PageFetchOutcome(None, None, "anthem_transient_exhausted", total_elapsed_ms, False, retry_not_before)
 
 
@@ -332,7 +531,7 @@ async def _fetch_summary_count(
     is_network_missing: bool = False,
 ) -> CountFetchOutcome:
     url = anthem.summary_count_url(resource_type, network_id=network_id, network_missing=is_network_missing)
-    page_outcome = await _fetch_anthem_page(directory, request, url)
+    page_outcome = await _fetch_anthem_page(directory, request, url, is_data_page=False)
     if page_outcome.is_deadline:
         return CountFetchOutcome(
             None, page_outcome.elapsed_ms, is_deadline=True, retry_not_before=page_outcome.retry_not_before
@@ -365,7 +564,7 @@ async def _discover_network_ids(
         if url in seen_urls:
             return None, elapsed_ms, "anthem_network_discovery_loop", False, None, None
         seen_urls.add(url)
-        page_outcome = await _fetch_anthem_page(directory, request, url)
+        page_outcome = await _fetch_anthem_page(directory, request, url, is_data_page=False)
         elapsed_ms += page_outcome.elapsed_ms
         if page_outcome.is_deadline:
             return None, elapsed_ms, None, True, page_outcome.retry_not_before, None
@@ -556,6 +755,9 @@ class NetworkPartitionRunner:
         self.active_queue: asyncio.Queue[tuple[dict[str, Any], bool]] = asyncio.Queue()
         self.checkpoint_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
+        request.cooldown_gate.stop_event = self.stop_event
+        if request.resume_state is not None and request.resume_state.rows_processed > 0:
+            request.cooldown_gate.has_prior_success = True
         self.retained_rows: list[dict[str, Any]] = []
         self.source_fetch_elapsed_ms = 0
         self.checkpoint_persist_elapsed_seconds = 0.0
@@ -1134,6 +1336,9 @@ class BidirectionalLocationRunner:
         self.plan_by_field: dict[str, Any] = {}
         self.checkpoint_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
+        request.cooldown_gate.stop_event = self.stop_event
+        if request.resume_state is not None and request.resume_state.rows_processed > 0:
+            request.cooldown_gate.has_prior_success = True
         self.retained_rows: list[dict[str, Any]] = []
         self.source_fetch_elapsed_ms = 0
         self.checkpoint_persist_elapsed_seconds = 0.0

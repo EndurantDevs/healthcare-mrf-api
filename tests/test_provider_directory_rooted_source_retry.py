@@ -304,6 +304,12 @@ def _apply_anthem_drift(lineage_rows, drift):
         return
     if drift == "bad_fetch_mode":
         group["resource_fetch_timing"]["PractitionerRole"]["fetch_mode"] = "unexpected_mode"
+        return
+    if drift == "incomplete_missing_error":
+        group["resource_scans"]["Location"].update(state="incomplete", complete=False, error=None)
+        return
+    if drift == "incomplete_marked_complete":
+        group["resource_scans"]["Location"].update(state="incomplete", complete=True, error="http_403")
 
 
 @pytest.mark.asyncio
@@ -313,6 +319,9 @@ async def test_started_canceled_anthem_chain_launches_exact_v1_route_after_stop(
     if depth == 2:
         lineage_rows[1]["source_audit"]["active_source_groups"][0]["resource_scans"]["Organization"].update(
             error="http_503", attempt=3, state="fetching", complete=False
+        )
+        lineage_rows[1]["source_audit"]["active_source_groups"][0]["resource_scans"]["Location"].update(
+            error="http_403", attempt=1, state="incomplete", complete=False
         )
     connection, calls, route_by_field = configured_launch(monkeypatch, lineage_rows)
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
@@ -336,6 +345,8 @@ async def test_started_canceled_anthem_chain_launches_exact_v1_route_after_stop(
         "wrong_source",
         "reset_allowed",
         "bad_fetch_mode",
+        "incomplete_missing_error",
+        "incomplete_marked_complete",
     ],
 )
 async def test_anthem_canceled_retry_refuses_changed_or_active_authority(monkeypatch, drift):

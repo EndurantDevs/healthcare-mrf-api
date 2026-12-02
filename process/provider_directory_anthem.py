@@ -26,7 +26,7 @@ NETWORK_PARTITION_PLAN_KEY = "anthem_network_partition_plan"
 BIDIRECTIONAL_PLAN_KEY = "anthem_bidirectional_plan"
 MAX_PRACTITIONER_ROLE_DECODED_BODY_BYTES = 64 * 1024 * 1024
 NETWORK_PARTITION_CONCURRENCY_ENV = "HLTHPRT_ANTHEM_NETWORK_PARTITION_CONCURRENCY"
-DEFAULT_NETWORK_PARTITION_CONCURRENCY = 36
+DEFAULT_NETWORK_PARTITION_CONCURRENCY = 24
 MAX_NETWORK_PARTITION_CONCURRENCY = 64
 BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS = 200_000
 NETWORK_REFERENCE_EXTENSION_URLS = frozenset(
@@ -69,6 +69,11 @@ def is_invalid_token_response(status_code: int | None, payload: object, api_base
         and isinstance(payload, dict)
         and str(payload.get("error") or "").strip().lower() == "invalid_token"
     )
+
+
+def is_transient_waf_block_status(status_code: int | None, *, has_prior_success: bool) -> bool:
+    """Treat mid-run Anthem HTTP 403 responses after proven 200 progress as temporary WAF rate limits."""
+    return status_code == 403 and has_prior_success
 
 
 def decoded_body_limit(url: str, wire_limit: int) -> int:
