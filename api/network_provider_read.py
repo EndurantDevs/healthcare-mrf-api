@@ -267,16 +267,8 @@ _FACTORED_SELECTED_MEMBERSHIPS_SQL = """  SELECT DISTINCT member.provider_system
     WHERE $2::text IS NOT NULL AND (m.provider_system,m.provider_id)=($2,$3)
     UNION ALL
     SELECT m.provider_system,m.provider_id,m.location_id,m.network_set_id
-    FROM (
-      SELECT DISTINCT d.location_key
-      FROM ONLY {namespace}.network_slice_ref ref
-      CROSS JOIN LATERAL unnest(ref.office_ids) AS o(office_id)
-      JOIN ONLY {namespace}.network_office_dict d ON d.office_id=o.office_id
-      WHERE $2::text IS NULL AND ref.network_id=ANY($1::text::integer[])
-    ) keys
-    JOIN ONLY {namespace}.provider_location_binding b ON b.location_key=keys.location_key
-    JOIN ONLY {namespace}.network_office_membership m
-      ON (m.provider_system,m.provider_id,m.location_id)=(b.provider_system,b.provider_id,b.location_id)
+    FROM ONLY {namespace}.network_office_membership m
+    WHERE $2::text IS NULL
   ) member
   JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id
   WHERE nset.network_ids && $1::text::integer[]"""
@@ -292,21 +284,10 @@ _FACTORED_QUERY_REPLACEMENTS = (
     (
         "  SELECT DISTINCT provider_system,provider_id FROM ONLY {namespace}.network_membership\n"
         "  WHERE network_id=ANY($1::text::integer[])",
-        """  SELECT DISTINCT b.provider_system,b.provider_id
-  FROM (
-    SELECT DISTINCT d.location_key
-    FROM ONLY {namespace}.network_slice_ref ref
-    CROSS JOIN LATERAL unnest(ref.office_ids) AS o(office_id)
-    JOIN ONLY {namespace}.network_office_dict d ON d.office_id=o.office_id
-    WHERE ref.network_id=ANY($1::text::integer[])
-  ) keys
-  JOIN ONLY {namespace}.provider_location_binding b ON b.location_key=keys.location_key
-  WHERE EXISTS(
-    SELECT 1 FROM ONLY {namespace}.network_office_membership m
-    JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=m.network_set_id
-    WHERE (m.provider_system,m.provider_id,m.location_id)=(b.provider_system,b.provider_id,b.location_id)
-      AND nset.network_ids && $1::text::integer[]
-  )""",
+        "  SELECT DISTINCT m.provider_system,m.provider_id\n"
+        "  FROM ONLY {namespace}.network_office_membership m\n"
+        "  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=m.network_set_id\n"
+        "  WHERE nset.network_ids && $1::text::integer[]",
     ),
     (
         "  WHERE EXISTS(SELECT 1 FROM ONLY {namespace}.network_membership member\n"

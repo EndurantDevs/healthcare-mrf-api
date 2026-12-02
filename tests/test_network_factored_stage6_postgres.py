@@ -488,7 +488,7 @@ async def _assert_factored_metadata_isolation(connection, control, schema_name, 
     )
 
 
-async def _assert_provider_page_isolation(conn, control, schema_name, expected_npi, expected_loc):
+async def _assert_provider_page_isolation(conn, control, schema_name, expected_npi, other_npi, expected_loc):
     from api.network_provider_read import (
         _MEMBERSHIP_PROVIDERS_SQL,
         _PROVIDER_DETAIL_SQL,
@@ -503,6 +503,7 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
             address_membership="TRUE",
         )
         assert ".network_membership" not in rewritten
+        assert "network_slice_ref" not in rewritten and "network_office_dict" not in rewritten
         assert "network_office_membership" in rewritten and "network_set_dict" in rewritten
     page_sql = _factored_query(_MEMBERSHIP_PROVIDERS_SQL).format(
         namespace=f'"{schema_name}"',
@@ -516,6 +517,24 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
     providers = decoded_page["providers"]
     assert [provider_entry["provider_id"] for provider_entry in providers] == [expected_npi]
     assert [loc["location_id"] for loc in providers[0]["locations"]] == [str(expected_loc)]
+
+    filtered_addresses = f"(SELECT * FROM \"{control}\".api_addresses WHERE entity_id='{expected_npi}') scoped_addr"
+    for template, selector, expected_count in (
+        (_PROVIDERS_SQL, (None, None), 1),
+        (_PROVIDER_DETAIL_SQL, ("npi", expected_npi), 1),
+        (_PROVIDER_DETAIL_SQL, ("npi", other_npi), 0),
+    ):
+        sql = _factored_query(template).format(
+            namespace=f'"{schema_name}"',
+            addresses=filtered_addresses,
+            address_membership="TRUE",
+        )
+        entry = await conn.fetchrow(sql, "{40}", *selector, 10, 0, 100, 1024 * 1024, 100, None, None, None, None)
+        assert entry["valid"] is True and entry["bounded"] is True
+        decoded = json.loads(entry["result"])
+        assert decoded["total_count"] == expected_count
+        if expected_count == 1:
+            assert [loc["location_id"] for loc in decoded["providers"][0]["locations"]] == [str(expected_loc)]
 
 
 @pytest.mark.asyncio
@@ -558,7 +577,7 @@ async def test_factored_live_api_readers_isolate_offices():
             await _assert_factored_metadata_isolation(
                 conn, control, copy_target.schema_name, (npi_1, npi_2, loc_a, loc_b, addr_key_shared, addr_key_other)
             )
-            await _assert_provider_page_isolation(conn, control, copy_target.schema_name, npi_1, loc_b)
+            await _assert_provider_page_isolation(conn, control, copy_target.schema_name, npi_1, npi_2, loc_b)
     finally:
         for schema in reversed(created_schemas):
             await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
