@@ -270,6 +270,51 @@ def _is_partition_route_parent(launch, ancestor_by_field, current_params):
     return True
 
 
+def _is_anthem_route_parent(launch, ancestor_by_field, current_params):
+    """Admit stopped Anthem partitioned runs while Source still validates every checkpoint."""
+    from process import provider_directory_anthem as anthem
+    from process.provider_directory_fhir import _selected_resources
+
+    if launch.source_id != anthem.SOURCE_ID or launch.endpoint_scope != anthem.API_BASE:
+        return False
+    group = _partition_audit_group(launch, ancestor_by_field, current_params)
+    if group is None:
+        return False
+    selected_resources = set(_selected_resources(ancestor_by_field["params"].get("resources")))
+    anthem_resources = selected_resources.intersection(anthem.RESOURCES)
+    timings, scans = group.get("resource_fetch_timing"), group.get("resource_scans")
+    allowed_modes = {"initializing", "census", "checkpointed_paged", "checkpoint_complete", "not_started"}
+    if (
+        not anthem_resources
+        or type(timings) is not dict
+        or type(scans) is not dict
+        or not anthem_resources.issubset(timings)
+        or set(scans) != anthem_resources
+        or any(
+            type(timings[name]) is not dict or timings[name].get("fetch_mode") not in allowed_modes
+            for name in anthem_resources
+        )
+    ):
+        return False
+    for scan in scans.values():
+        if (
+            type(scan) is not dict
+            or scan.get("error") is not None
+            or type(scan.get("complete")) is not bool
+            or scan.get("state") not in {"fetching", "complete"}
+            or scan["complete"] != (scan["state"] == "complete")
+        ):
+            return False
+        if scan["complete"] and (
+            type(scan.get("pages_processed")) is not int
+            or scan["pages_processed"] < 0
+            or type(scan.get("rows_processed")) is not int
+            or scan["rows_processed"] < 0
+        ):
+            return False
+    return True
+
+
 async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, current_params, *, intermediates=()):
     """Admit a checked predecessor only while its exact worker is freshly stopped."""
     from api import control_workers as workers
@@ -304,6 +349,7 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
             type(launch) is FHIRSourceWorkerLaunch
             and _is_rooted_route_parent(launch, params, current_params)
             or _is_partition_route_parent(launch, ancestor_by_field, current_params)
+            or _is_anthem_route_parent(launch, ancestor_by_field, current_params)
         )
     ):
         return False

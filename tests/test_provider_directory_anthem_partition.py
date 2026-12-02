@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Unit coverage for Anthem network-partitioned roles, bidirectional locations, gzip bounds and AIMD slots."""
 
+import asyncio
 import copy
 import gzip
 import json
@@ -306,7 +307,8 @@ def _make_mock_anthem_server(networks_by_id: dict[str, list[str]], *, missing_co
             return 200, _count_bundle(total), None, 1
         if resource == "PractitionerRole" and "network" in query_by_key:
             nid = query_by_key["network"].split("/", 1)[1]
-            role_ids = sorted(networks_by_id[nid])
+            sort_expr = query_by_key.get("_sort", "_id")
+            role_ids = sorted(networks_by_id[nid], reverse=sort_expr == "-_id")
             count = int(query_by_key["_count"])
             offset = int(query_by_key.get("_offset", "0"))
             chunk_ids = role_ids[offset : offset + count]
@@ -318,7 +320,7 @@ def _make_mock_anthem_server(networks_by_id: dict[str, list[str]], *, missing_co
             if offset + len(chunk_ids) < len(role_ids):
                 nxt = (
                     f"{BASE}/PractitionerRole?_count={count}&_offset={offset + len(chunk_ids)}"
-                    f"&_sort=_id&network={quote('Organization/' + nid, safe='')}"
+                    f"&_sort={sort_expr}&network={quote('Organization/' + nid, safe='')}"
                 )
                 bundle_by_field["link"] = [{"relation": "next", "url": nxt}]
             return 200, bundle_by_field, None, 1
@@ -459,15 +461,18 @@ async def test_bidirectional_location_resumes_cleanly_after_transient_error(monk
 
 @pytest.mark.asyncio
 async def test_anthem_outer_session_sizes_request_concurrency_and_resource_timeouts(monkeypatch):
-    """Ensure generic source session sizing includes Anthem concurrency and 120s minimum timeouts."""
+    """Ensure generic source session sizing includes Anthem concurrency and 180s minimum timeouts."""
     from contextlib import asynccontextmanager
 
     from process import provider_directory_generic_source_artifacts as generic_artifacts
 
-    source = _source()
-    assert anthem.request_concurrency(importer, [source]) == anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY + 6
+    source_record = _source()
+    monkeypatch.delenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, raising=False)
+    assert anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY == 36
+    assert anthem.MAX_NETWORK_PARTITION_CONCURRENCY == 64
+    assert anthem.request_concurrency(importer, [source_record]) == anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY + 8
     for resource_type in anthem.RESOURCES:
-        assert importer._source_resource_timeout(source, resource_type, 60) == 120
+        assert importer._source_resource_timeout(source_record, resource_type, 60) == 180
 
     captured_kwargs: list[dict] = []
 
@@ -480,13 +485,13 @@ async def test_anthem_outer_session_sizes_request_concurrency_and_resource_timeo
     monkeypatch.setattr(importer, "_import_resources", AsyncMock(return_value={}))
     await generic_artifacts.import_resources_with_source_session(
         importer,
-        [source],
+        [source_record],
         rest_page_prefetch=None,
         source_only=False,
         options={"resource_scan_concurrency": 8, "source_concurrency": 1},
     )
     assert len(captured_kwargs) == 1
-    assert captured_kwargs[0]["request_concurrency"] == anthem.request_concurrency(importer, [source])
+    assert captured_kwargs[0]["request_concurrency"] == anthem.request_concurrency(importer, [source_record])
 
 
 @pytest.mark.asyncio
@@ -526,3 +531,242 @@ async def test_network_partition_reports_census_and_network_progress(monkeypatch
     assert census_events[-1]["networks_counted"] == 3 and census_events[-1]["networks_total"] == 3
     paged_events = [event for event in timing_events if event.get("fetch_mode") == "checkpointed_paged"]
     assert paged_events and paged_events[-1]["networks_completed"] == 2 and paged_events[-1]["networks_total"] == 2
+
+
+def test_network_descending_url_and_boundary_validation():
+    desc_start = anthem.network_start_url("net-1", 100, descending=True)
+    assert "_sort=-_id" in desc_start
+    desc_next = BASE + "/PractitionerRole?_count=100&_offset=2&_sort=-_id&network=Organization%2Fnet-1"
+    assert anthem.network_next_url(desc_start, desc_next, "net-1", 100, 2, descending=True) is desc_next
+    with pytest.raises(ValueError, match="untrusted_anthem_pagination_link"):
+        anthem.network_next_url(desc_start, desc_next.replace("-_id", "_id"), "net-1", 100, 2, descending=True)
+
+    desc_bundle_by_field = {
+        "resourceType": "Bundle",
+        "type": "searchset",
+        "entry": [_role_entry("r9", "net-1"), _role_entry("r5", "net-1")],
+    }
+    assert anthem.network_page_boundary(desc_bundle_by_field, "net-1", "rz", 100, descending=True) == "r5"
+    with pytest.raises(ValueError, match="anthem_sorted_id_page_invalid"):
+        anthem.network_page_boundary(desc_bundle_by_field, "net-1", "r8", 100, descending=True)
+
+
+def test_network_descending_plan_validation():
+    desc_next = BASE + "/PractitionerRole?_count=100&_offset=2&_sort=-_id&network=Organization%2Fnet-1"
+    valid_plan_by_field = {
+        "version": 1,
+        "page_count": 100,
+        "global_pre": 10,
+        "global_post": 10,
+        "partitions": [
+            {
+                "n": "net-1",
+                "e": 10,
+                "s": "a",
+                "o": 2,
+                "p": 1,
+                "r": 2,
+                "l": "r2",
+                "u": BASE + "/PractitionerRole?_count=100&_offset=2&_sort=_id&network=Organization%2Fnet-1",
+                "x": 0,
+                "d": {
+                    "s": "a",
+                    "o": 2,
+                    "p": 1,
+                    "r": 2,
+                    "l": "r8",
+                    "u": desc_next,
+                },
+                "m": False,
+            }
+        ],
+    }
+    assert anthem.validate_network_partition_plan(valid_plan_by_field, 100)["version"] == 1
+    crossed_plan_by_field = copy.deepcopy(valid_plan_by_field)
+    crossed_plan_by_field["partitions"][0]["d"]["l"] = "r2"
+    with pytest.raises(ValueError, match="anthem_network_partition_checkpoint_invalid"):
+        anthem.validate_network_partition_plan(crossed_plan_by_field, 100)
+    bad_cursor_plan_by_field = copy.deepcopy(valid_plan_by_field)
+    bad_cursor_plan_by_field["partitions"][0]["d"]["u"] = desc_next.replace("-_id", "_id")
+    with pytest.raises(ValueError, match="anthem_network_partition_checkpoint_invalid"):
+        anthem.validate_network_partition_plan(bad_cursor_plan_by_field, 100)
+    active_met_plan_by_field = copy.deepcopy(valid_plan_by_field)
+    active_met_plan_by_field["partitions"][0]["m"] = True
+    with pytest.raises(ValueError, match="anthem_network_partition_checkpoint_invalid"):
+        anthem.validate_network_partition_plan(active_met_plan_by_field, 100)
+    non_str_state_plan_by_field = copy.deepcopy(valid_plan_by_field)
+    non_str_state_plan_by_field["partitions"][0]["d"]["s"] = ["a"]
+    with pytest.raises(ValueError, match="anthem_network_partition_checkpoint_invalid"):
+        anthem.validate_network_partition_plan(non_str_state_plan_by_field, 100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("large_count", [1, 2, 4, 5, 6, 8, 9])
+async def test_bidirectional_network_partition_exact_coverage(monkeypatch, large_count):
+    """Bidirectional large-network scanning produces exact zero-gap, zero-duplicate coverage."""
+    monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
+    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    large_ids = [f"r-big-{i:04d}" for i in range(large_count)]
+    small_ids = ["r-sm-0001", "r-sm-0002"]
+    server = _make_mock_anthem_server({"net-big": large_ids, "net-small": small_ids})
+    requested_urls: list[str] = []
+
+    async def recording_fetch(source_record, url: str, **kwargs):
+        await asyncio.sleep(0)
+        requested_urls.append(url)
+        return server(source_record, url, **kwargs)
+
+    write_batch, written_ids, saved_checkpoints = _install_checkpoint_harness(
+        monkeypatch, "PractitionerRole", recording_fetch
+    )
+    outcome = await _run_full_fetch("PractitionerRole", write_batch, run_id="run-bidir")
+    expected_ids = sorted(large_ids + small_ids)
+    assert outcome.complete and not outcome.next_url_remaining and outcome.error is None
+    assert outcome.rows_fetched == len(expected_ids)
+    assert len(written_ids) == len(expected_ids)
+    assert sorted(written_ids) == expected_ids
+    assert saved_checkpoints[-1]["next_url"] is None
+    if large_count >= 4:
+        assert any("_sort=_id" in url and "net-big" in url for url in requested_urls)
+        assert any("_sort=-_id" in url and "net-big" in url for url in requested_urls)
+        final_plan = saved_checkpoints[-1]["completeness"][anthem.NETWORK_PARTITION_PLAN_KEY]
+        big_part = next(part for part in final_plan["partitions"] if part["n"] == "net-big")
+        assert big_part["s"] == "c" and big_part["m"] is True and big_part["d"]["s"] == "c"
+
+
+@pytest.mark.asyncio
+async def test_bidirectional_network_partition_upgrades_legacy_v1_checkpoint_without_refetch(monkeypatch):
+    """Existing persisted v1 ascending-only checkpoints upgrade cleanly into bidirectional mode."""
+    monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
+    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    all_ids = [f"r-b{i:02d}" for i in range(1, 10)]
+    server = _make_mock_anthem_server({"net-big": all_ids})
+    requested_urls: list[str] = []
+
+    async def recording_fetch(source_record, url: str, **kwargs):
+        await asyncio.sleep(0)
+        requested_urls.append(url)
+        return server(source_record, url, **kwargs)
+
+    legacy_checkpoint_by_field = {
+        "next_url": anthem.start_url("PractitionerRole", 2),
+        "pages_processed": 1,
+        "rows_processed": 2,
+        "completeness": {
+            anthem.NETWORK_PARTITION_PLAN_KEY: {
+                "version": 1,
+                "page_count": 2,
+                "global_pre": 9,
+                "global_post": 9,
+                "network_count": 1,
+                "partitions": [
+                    {
+                        "n": "net-big",
+                        "e": 9,
+                        "s": "a",
+                        "o": 2,
+                        "p": 1,
+                        "r": 2,
+                        "l": "r-b02",
+                        "u": BASE + "/PractitionerRole?_count=2&_offset=2&_sort=_id&network=Organization%2Fnet-big",
+                        "x": 0,
+                    }
+                ],
+            }
+        },
+    }
+    write_batch, written_ids, saved_checkpoints = _install_checkpoint_harness(
+        monkeypatch, "PractitionerRole", recording_fetch
+    )
+    monkeypatch.setattr(
+        importer,
+        "_load_or_initialize_pagination_checkpoint",
+        AsyncMock(return_value=_resumed_state(legacy_checkpoint_by_field)),
+    )
+    outcome = await _run_full_fetch("PractitionerRole", write_batch, run_id="run-upgrade")
+    assert outcome.complete and outcome.error is None
+    assert outcome.rows_fetched == 9
+    assert sorted(written_ids) == all_ids[2:]
+    assert not any(
+        "/PractitionerRole?" in url
+        and "_sort=_id" in url
+        and dict(parse_qsl(urlsplit(url).query, keep_blank_values=True)).get("_offset", "0") == "0"
+        for url in requested_urls
+    )
+    assert any("_sort=-_id" in url and "net-big" in url for url in requested_urls)
+    assert saved_checkpoints[-1]["next_url"] is None
+
+
+@pytest.mark.asyncio
+async def test_bidirectional_network_partition_resumes_after_transient_error(monkeypatch):
+    """Bidirectional networks checkpoint cleanly on 503 and resume with exact zero-duplicate coverage."""
+    monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
+    monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", ())
+    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    big_ids = [f"r-d{i:02d}" for i in range(1, 13)]
+    small_ids = ["r-s01", "r-s02"]
+    server = _make_mock_anthem_server({"net-big": big_ids, "net-small": small_ids})
+    fault_state_by_name = {"err_503": False}
+
+    async def flaky_fetch(source_record, url: str, **kwargs):
+        await asyncio.sleep(0)
+        if "net-big" in url and "_sort=-_id" in url and "_offset=2" in url and not fault_state_by_name["err_503"]:
+            fault_state_by_name["err_503"] = True
+            return 503, None, None, 1
+        return server(source_record, url, **kwargs)
+
+    write_batch, written_ids, saved_checkpoints = _install_checkpoint_harness(
+        monkeypatch, "PractitionerRole", flaky_fetch
+    )
+    first = await _run_full_fetch("PractitionerRole", write_batch, run_id="run-bidir-1")
+    assert not first.complete and first.error == "http_503"
+    last_saved = saved_checkpoints[-1]
+    assert last_saved["next_url"] is not None
+
+    monkeypatch.setattr(
+        importer,
+        "_load_or_initialize_pagination_checkpoint",
+        AsyncMock(return_value=_resumed_state(last_saved)),
+    )
+    second = await _run_full_fetch("PractitionerRole", write_batch, run_id="run-bidir-2")
+    assert second.complete and second.error is None
+    assert second.rows_fetched == len(big_ids) + len(small_ids)
+    assert len(written_ids) == len(big_ids) + len(small_ids)
+    assert sorted(written_ids) == sorted(big_ids + small_ids)
+    final_plan = saved_checkpoints[-1]["completeness"][anthem.NETWORK_PARTITION_PLAN_KEY]
+    big_part = next(part for part in final_plan["partitions"] if part["n"] == "net-big")
+    assert big_part["s"] == "c" and big_part["m"] is True and big_part["d"]["s"] == "c"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_mode", ["desc_committed", "asc_only_committed"])
+async def test_bidirectional_network_partition_fails_closed_on_drift_after_commit(monkeypatch, commit_mode):
+    """Bidirectional drift after either arm commits rows fails closed instead of abandoning writes."""
+    monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
+    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "1" if commit_mode == "asc_only_committed" else "4")
+    big_ids = [f"r-d{i:02d}" for i in range(1, 13)]
+    server = _make_mock_anthem_server({"net-big": big_ids})
+
+    async def drifted_fetch(source_record, url: str, **kwargs):
+        await asyncio.sleep(0)
+        if "net-big" in url and "_sort=_id" in url and "_offset=4" in url:
+            return (
+                200,
+                {"resourceType": "Bundle", "type": "searchset", "entry": [_role_entry("r-d01", "net-big")]},
+                None,
+                1,
+            )
+        return server(source_record, url, **kwargs)
+
+    write_batch, _written_ids, saved_checkpoints = _install_checkpoint_harness(
+        monkeypatch, "PractitionerRole", drifted_fetch
+    )
+    outcome = await _run_full_fetch("PractitionerRole", write_batch, run_id="run-bidir-drift")
+    assert not outcome.complete and outcome.error == "anthem_sorted_id_page_invalid"
+    last_plan = saved_checkpoints[-1]["completeness"][anthem.NETWORK_PARTITION_PLAN_KEY]
+    big_part = next(part for part in last_plan["partitions"] if part["n"] == "net-big")
+    assert big_part["s"] == "a" and big_part["x"] == 0 and big_part["r"] > 0
+    if commit_mode == "desc_committed":
+        assert big_part["d"]["r"] > 0
+    else:
+        assert big_part["d"]["r"] == 0
