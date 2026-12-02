@@ -76,7 +76,7 @@ def _configuration(tmp_path, public_port, upstream_port, *, external_port):
         ("listen       8080 default;", f"listen 127.0.0.1:{public_port} default;"),
         ("listen       8082;", f"listen 127.0.0.1:{external_port};"),
         ("8080 internal;", f"{public_port} internal;"),
-        ("http://127.0.0.1:8081", f"http://127.0.0.1:{upstream_port}"),
+        ("127.0.0.1:8081", f"127.0.0.1:{upstream_port}"),
         ("/etc/nginx/private/*.conf", f"{tmp_path}/private/*.conf"),
     ):
         assert original in configuration

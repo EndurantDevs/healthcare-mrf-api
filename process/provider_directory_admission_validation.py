@@ -273,6 +273,14 @@ def _require_shard_scopes(
     lineage: Any,
     exact_resource_types: set[str],
 ) -> None:
+    if getattr(proof_stream, "is_native_validated", False):
+        if proof_stream.first_shard_error is not None:
+            raise ProviderDirectoryProofStoreError(proof_stream.first_shard_error)
+        if proof_stream.shard_source_ids != lineage.source_ids:
+            raise ProviderDirectoryProofStoreError("provider directory proof shard lineage is invalid")
+        if not set(proof_stream.resource_counts).issubset(exact_resource_types):
+            raise ProviderDirectoryProofStoreError("provider directory proof shard resource scope changed")
+        return
     with proof_stream.descriptor_path.open("rb") as descriptors:
         for line in descriptors:
             descriptor_by_field = proof_store._validated_shard_descriptor(

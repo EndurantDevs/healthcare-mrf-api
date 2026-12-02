@@ -15,6 +15,11 @@ from typing import Any, AsyncIterator, Iterable, Iterator, Mapping, Protocol
 
 from sqlalchemy import text
 
+from api.ptg2_native_decode import (
+    native_decode_dense_source_header,
+    native_decode_dense_source_vector,
+    native_read_strict_uvarint,
+)
 from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_SHARED_FORMAT_VERSION,
@@ -108,10 +113,11 @@ def read_strict_uvarint(
 ) -> tuple[int, int]:
     """Read one canonical unsigned 64-bit varint."""
 
-    cursor = int(offset)
-    start = cursor
-    value = 0
-    shift = 0
+    native_decoded = native_read_strict_uvarint(payload, offset, PTG2SharedBlockError)
+    if native_decoded is not None:
+        return native_decoded
+    cursor = start = int(offset)
+    value = shift = 0
     while True:
         if cursor >= len(payload):
             raise PTG2SharedBlockError("shared PTG payload ended inside a uvarint")
@@ -147,6 +153,11 @@ def decode_dense_source_header(
 ) -> tuple[int, int, int]:
     """Validate a dense-source header and return its count, width, and next offset."""
 
+    native_header = native_decode_dense_source_header(
+        payload, offset, format_version, expected_source_count, PTG2SharedBlockError
+    )
+    if native_header is not None:
+        return native_header
     cursor = int(offset)
     if cursor >= len(payload) or int(payload[cursor]) != int(format_version):
         raise PTG2SharedBlockError("shared PTG payload has an unsupported format version")
@@ -172,18 +183,21 @@ def decode_dense_source_vector(
 ) -> tuple[tuple[int, ...], int]:
     """Decode validated dense source keys and return them with the next offset."""
 
+    native_vector = native_decode_dense_source_vector(
+        encoded_payload, offset, entry_count, source_count, source_bits, PTG2SharedBlockError
+    )
+    if native_vector is not None:
+        return native_vector
     normalized_entry_count = int(entry_count)
     if normalized_entry_count < 0:
         raise PTG2SharedBlockError("shared PTG source vector count is negative")
     if int(source_bits) != dense_source_key_bits(source_count):
         raise PTG2SharedBlockError("shared PTG source vector width is invalid")
     total_bits = normalized_entry_count * int(source_bits)
-    byte_count = (total_bits + 7) // 8
-    cursor = int(offset)
-    end = cursor + byte_count
+    end = int(offset) + (total_bits + 7) // 8
     if end > len(encoded_payload):
         raise PTG2SharedBlockError("shared PTG source vector is truncated")
-    encoded = encoded_payload[cursor:end]
+    encoded = encoded_payload[int(offset) : end]
     if total_bits % 8 and encoded and int(encoded[-1]) >> (total_bits % 8):
         raise PTG2SharedBlockError("shared PTG source vector has non-zero padding bits")
     source_keys: list[int] = []

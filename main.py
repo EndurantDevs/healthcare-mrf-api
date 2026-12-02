@@ -34,6 +34,7 @@ from process.ptg_wave_receipt_process_authority import (
     RECEIPT_AUTHORITY_ROLE_SIGNER,
     receipt_authority_role,
     require_receipt_authority_worker_count,
+    resolve_api_worker_count,
 )
 
 
@@ -52,9 +53,8 @@ init_api(api)
 
 
 def _default_api_workers() -> int:
-    raw = os.getenv("HLTHPRT_API_WORKERS", "1")
     try:
-        return max(int(raw), 1)
+        return max(resolve_api_worker_count(), 1)
     except TypeError, ValueError:
         return 1
 

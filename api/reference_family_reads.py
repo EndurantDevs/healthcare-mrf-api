@@ -2,6 +2,7 @@
 """Transaction-pinned pricing reads across native family and shared code slices."""
 
 import json
+from functools import lru_cache
 
 from sqlalchemy import and_, bindparam, exists, func, select, text, union, union_all
 from sqlalchemy.dialects import postgresql
@@ -26,58 +27,83 @@ _LOCKED_HEAPS_SQL = """SELECT count(*) FROM unnest(CAST(:names AS text[])) reque
   AND NOT a.attisdropped AND a.atttypid=pg_catalog.to_regtype(required.value)))"""
 
 
+@lru_cache(maxsize=1)
+def _claims_receive_metadata():
+    from process.reference_family_archive import (
+        TERMINAL_CAPABILITIES,
+        reference_family_receive_spec,
+    )
+
+    receive_names = tuple(
+        sorted(
+            {name for importer in TERMINAL_CAPABILITIES for name in reference_family_receive_spec(importer).table_names}
+        )
+    )
+    specs_by_importer = {
+        importer: (
+            frozenset(
+                getattr(model, "__tablename__") for model in (*capability.dictionary_models, *capability.effect_models)
+            ),
+            frozenset(reference_family_receive_spec(importer).table_names),
+        )
+        for importer, capability in TERMINAL_CAPABILITIES.items()
+    }
+    return list(receive_names), specs_by_importer
+
+
+@lru_cache(maxsize=8)
+def _compiled_claims_reader_plan(importers: tuple[str, ...]):
+    from db.models import CodeCatalog, CodeCrosswalk
+    from process.reference_family_archive import TERMINAL_CAPABILITIES, reference_family_spec
+
+    pg_dialect = postgresql.dialect()
+    family_names = [name for importer in importers for name in reference_family_spec(importer).table_names]
+    locked_names = (*family_names, "code_catalog", "code_crosswalk")
+    mirrors = (model for importer in importers for model in TERMINAL_CAPABILITIES[importer].dictionary_models)
+    columns_by_table = {
+        getattr(model, "__tablename__"): {
+            column.name: column.type.compile(dialect=pg_dialect) for column in getattr(model, "__table__").columns
+        }
+        for model in (CodeCatalog, CodeCrosswalk, *mirrors)
+    }
+    return locked_names, json.dumps(columns_by_table), _claims_dictionary_overlay(importers)
+
+
 async def pin_claims_reader(session):
     """Share-lock every installed physician/Rx family by name before the request's first data read.
 
     The share locks last until the read ends, so row security or rules cannot be added meanwhile. pg_class is
     read through the snapshot, which can predate the locks; row_security_active reads the current catalog.
     """
-    from db.models import CodeCatalog, CodeCrosswalk
-    from process.reference_family_archive import (
-        TERMINAL_CAPABILITIES,
-        _lock_family,
-        reference_family_receive_spec,
-        reference_family_spec,
-    )
+    from process.reference_family_archive import _lock_family
 
     modes = await session.execute(
         text("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')")
     )
     if tuple(modes.one()) not in (("repeatable read", "on"), ("serializable", "on")):
         raise RuntimeError("claims reader requires a read-only repeatable-read snapshot")
-    receive_names = sorted(
-        {name for importer in TERMINAL_CAPABILITIES for name in reference_family_receive_spec(importer).table_names}
-    )
+    receive_names, specs_by_importer = _claims_receive_metadata()
     present_names = set(await session.scalar(text(_PRESENT_SQL), {"names": receive_names}) or ())
     installed_importers = []
-    for importer, capability in TERMINAL_CAPABILITIES.items():
-        scoped_names = {model.__tablename__ for model in (*capability.dictionary_models, *capability.effect_models)}
+    for importer, (scoped_names, required_names) in specs_by_importer.items():
         if not present_names & scoped_names:
             continue
-        if not set(reference_family_receive_spec(importer).table_names) <= present_names:
+        if not required_names <= present_names:
             raise RuntimeError("installed claims reader family is incomplete")
         installed_importers.append(importer)
     if not installed_importers:
         return None  # Ordinary, uninstalled pricing continues through its existing entrypoint.
     importers = tuple(installed_importers)
-    family_names = [name for importer in importers for name in reference_family_spec(importer).table_names]
-    names = (*family_names, "code_catalog", "code_crosswalk")
+    names, columns_json, overlay_tables = _compiled_claims_reader_plan(importers)
     await _lock_family(session, "mrf", names, "ACCESS SHARE")
-    mirrors = (model for importer in importers for model in TERMINAL_CAPABILITIES[importer].dictionary_models)
-    columns_by_table = {
-        model.__tablename__: {
-            column.name: column.type.compile(dialect=postgresql.dialect()) for column in model.__table__.columns
-        }
-        for model in (CodeCatalog, CodeCrosswalk, *mirrors)
-    }
     admitted = await session.scalar(
         text(_LOCKED_HEAPS_SQL),
-        {"names": list(names), "columns": json.dumps(columns_by_table)},
+        {"names": list(names), "columns": columns_json},
     )
     if admitted != len(names):
         raise RuntimeError("installed claims reader table is refused")
     await _require_dictionary_overlap(session, importers)
-    session.info["snapshot_claims_dictionary_tables"] = _claims_dictionary_overlay(importers)
+    session.info["snapshot_claims_dictionary_tables"] = overlay_tables
     return importers
 
 

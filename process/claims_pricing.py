@@ -24,6 +24,11 @@ from aiocsv import AsyncDictReader
 from aiofile import async_open
 from arq import Retry, create_pool
 
+try:
+    import ptg2_address_canon as _native_csv
+except ImportError:
+    _native_csv = None
+
 from db.connection import db
 from db.models import (
     CodeCatalog,
@@ -1016,6 +1021,26 @@ def _provider_service_bucket_count(source_path: str) -> int:
     return max(1, min(estimated_chunks, CLAIMS_PROVIDER_DRUG_MAX_BUCKETS))
 
 
+def _report_provider_service_chunks(
+    chunk_entries: list[dict[str, Any]],
+    parsed_rows: int,
+    accepted_rows: int,
+    bucket_count: int,
+) -> list[dict[str, Any]]:
+    if not chunk_entries:
+        _safe_print(
+            f"[warn] no chunks generated for provider_service (parsed={parsed_rows:,}, accepted={accepted_rows:,})",
+            flush=True,
+        )
+    else:
+        _safe_print(
+            f"[split:provider_service] chunks={len(chunk_entries)} parsed={parsed_rows:,} "
+            f"accepted={accepted_rows:,} bucketed_by=npi buckets={bucket_count}",
+            flush=True,
+        )
+    return chunk_entries
+
+
 async def _split_provider_service_into_chunks(
     source_path: str,
     chunks_dir: Path,
@@ -1024,10 +1049,24 @@ async def _split_provider_service_into_chunks(
     """Partition provider-service rows by NPI for parallel loading."""
 
     chunks_dir.mkdir(parents=True, exist_ok=True)
-    chunk_buckets = _ProviderChunkBuckets.create(
-        chunks_dir,
-        _provider_service_bucket_count(source_path),
-    )
+    bucket_count = _provider_service_bucket_count(source_path)
+    chunk_buckets = _ProviderChunkBuckets.create(chunks_dir, bucket_count)
+    native_partition: Any = getattr(_native_csv, "csv_partition_by_npi", None)
+    if not test_mode and native_partition is not None:
+        from process.csv_staging_native import run_native_csv_partition
+
+        bucket_counts, parsed_rows, accepted_rows = await run_native_csv_partition(
+            _native_csv,
+            native_partition,
+            source_path,
+            chunks_dir,
+            bucket_count,
+            ["Rndrng_NPI", "PRSCRBR_NPI", "Prscrbr_NPI"],
+            None,
+        )
+        chunk_buckets.row_count_by_bucket.update(dict(bucket_counts))
+        chunk_entries = chunk_buckets.build_chunk_entries(parsed_rows, accepted_rows)
+        return _report_provider_service_chunks(chunk_entries, parsed_rows, accepted_rows, bucket_count)
     row_limit = TEST_PROVIDER_SERVICE_ROW_LIMIT if test_mode else None
     parsed_rows = 0
     accepted_rows = 0
@@ -1048,18 +1087,7 @@ async def _split_provider_service_into_chunks(
         chunk_buckets.close()
 
     chunk_entries = chunk_buckets.build_chunk_entries(parsed_rows, accepted_rows)
-    if not chunk_entries:
-        _safe_print(
-            f"[warn] no chunks generated for provider_service (parsed={parsed_rows:,}, accepted={accepted_rows:,})",
-            flush=True,
-        )
-    else:
-        _safe_print(
-            f"[split:provider_service] chunks={len(chunk_entries)} parsed={parsed_rows:,} "
-            f"accepted={accepted_rows:,} bucketed_by=npi buckets={chunk_buckets.bucket_count}",
-            flush=True,
-        )
-    return chunk_entries
+    return _report_provider_service_chunks(chunk_entries, parsed_rows, accepted_rows, bucket_count)
 
 
 @dataclass

@@ -2,16 +2,15 @@
 
 import asyncio
 import datetime
+import importlib
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import importlib
-import os
-
-from asyncpg.exceptions import DeadlockDetectedError
 import pytest
+from asyncpg.exceptions import DeadlockDetectedError
 from sqlalchemy import BigInteger
 
 os.environ.setdefault("HLTHPRT_REDIS_ADDRESS", "redis://localhost")
@@ -20,6 +19,7 @@ process_pkg = importlib.import_module("process")
 process_initial = importlib.import_module("process.initial")
 process_npi = importlib.import_module("process.npi")
 utils_module = importlib.import_module("process.ext.utils")
+
 
 @pytest.mark.asyncio
 async def test_push_objects_rewrite_respects_parameter_limit(monkeypatch):
@@ -76,9 +76,10 @@ async def test_push_objects_rewrite_prefers_copy_first(monkeypatch):
 
     class _FakeDriver:
         async def copy_records_to_table(self, table_name, schema_name=None, columns=None, records=None):
-            source_rows = []
-            async for row in records:
-                source_rows.append(row)
+            if hasattr(records, "__aiter__"):
+                source_rows = [row async for row in records]
+            else:
+                source_rows = list(records or ())
             copy_calls.append(
                 {
                     "table_name": table_name,
@@ -272,9 +273,7 @@ async def test_push_objects_retries_transient_closed_connection(monkeypatch):
     monkeypatch.setattr(utils_module.asyncio, "sleep", _sleep)
     monkeypatch.setenv("HLTHPRT_DB_DEADLOCK_RETRIES", "2")
 
-    await utils_module.push_objects(
-        [{"id": 1, "value": "a"}], fake_cls, rewrite=True, use_copy=False
-    )
+    await utils_module.push_objects([{"id": 1, "value": "a"}], fake_cls, rewrite=True, use_copy=False)
 
     assert status_attempts == [1, 1]
     assert sleep_calls == [0.5]

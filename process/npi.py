@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path, PurePath
+from typing import Any
 
 import pytz
 from aiocsv import AsyncDictReader
@@ -105,6 +106,11 @@ from process.nppes_public_evidence_scratch import (
 from process.nppes_public_evidence_storage import resolve_nppes_chain_families
 from process.openaddresses import refresh_archive_geocodes_from_openaddresses_sharded
 from process.procedure_taxonomy_signals import mark_procedure_taxonomy_inputs_changed
+
+try:
+    import ptg2_address_canon as _native_csv
+except ImportError:
+    _native_csv = None
 
 latin_pattern = re.compile(r"[^\x00-\x7f]")
 
@@ -275,6 +281,23 @@ def _open_nppes_source(
     if legacy_layout is not None:
         return open_verified_nppes_legacy_text(legacy_layout, member_kind)
     return async_open(source_path, "r")
+
+
+async def _collect_nppes_npi_set(
+    legacy_layout: object | None,
+    member_kind: str,
+    source_path: str,
+) -> set[int]:
+    native_scan: Any = getattr(_native_csv, "csv_scan_int_column", None)
+    if legacy_layout is None and callable(native_scan):
+        scanned_npis: Any = await asyncio.to_thread(native_scan, Path(source_path), "NPI")
+        return set(scanned_npis)
+    found_npis: set[int] = set()
+    async with _open_nppes_source(legacy_layout, member_kind, source_path) as afp:
+        async for source_csv_row in AsyncDictReader(afp, delimiter=","):
+            if source_csv_row.get("NPI"):
+                found_npis.add(int(source_csv_row["NPI"]))
+    return found_npis
 
 
 def _postgres_identifier(value: object) -> str:
@@ -1339,11 +1362,7 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
             if count_files > 1:
                 # Collect all NPIs from npi_file and pl_file
                 current_sql_chunk_size = sql_chunk_size // 26
-                npi_set: set[int] = set()
-                async with _open_nppes_source(legacy_layout, "primary", npi_file) as afp:
-                    async for source_csv_row in AsyncDictReader(afp, delimiter=","):
-                        if source_csv_row.get("NPI"):
-                            npi_set.add(int(source_csv_row["NPI"]))
+                npi_set = await _collect_nppes_npi_set(legacy_layout, "primary", npi_file)
 
                 for cls in (NPIData, NPIDataTaxonomyGroup, NPIDataTaxonomy, NPIAddress):
                     table = _npi_staging_model(cls, import_date)
@@ -1359,12 +1378,7 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
                         await delete_stmt.status()
                 print(f"Cleaned up models for {len(npi_set)} NPIs due to multiple files.")
 
-                npi_set.clear()
-
-                async with _open_nppes_source(legacy_layout, "practice_location", pl_file) as afp:
-                    async for source_csv_row in AsyncDictReader(afp, delimiter=","):
-                        if source_csv_row.get("NPI"):
-                            npi_set.add(int(source_csv_row["NPI"]))
+                npi_set = await _collect_nppes_npi_set(legacy_layout, "practice_location", pl_file)
 
                 table = _npi_staging_model(NPIAddress, import_date)
                 npi_list = list(npi_set)
@@ -1377,12 +1391,7 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
                     delete_stmt = delete_stmt.where(table.type == "secondary")
                     await delete_stmt.status()
 
-                npi_set.clear()
-
-                async with _open_nppes_source(legacy_layout, "other_name", other_file) as afp:
-                    async for source_csv_row in AsyncDictReader(afp, delimiter=","):
-                        if source_csv_row.get("NPI"):
-                            npi_set.add(int(source_csv_row["NPI"]))
+                npi_set = await _collect_nppes_npi_set(legacy_layout, "other_name", other_file)
 
                 table = _npi_staging_model(NPIDataOtherIdentifier, import_date)
                 npi_list = list(npi_set)

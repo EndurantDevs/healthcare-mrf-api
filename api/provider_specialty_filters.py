@@ -8,20 +8,25 @@ import logging
 import os
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Mapping
 
-from api.provider_specialty_static import FAMILY_MEDICINE_TAXONOMY_CODES
-from api.provider_specialty_static import ORTHOPAEDIC_SURGERY_TAXONOMY_CODES
-from api.provider_specialty_static import PRIMARY_CARE_TAXONOMY_CODES
-from api.provider_specialty_static import _CLASSIFICATION_BASE_TAXONOMY_CODE_ALIASES
-from api.provider_specialty_static import _SPECIALTY_CLASSIFICATION_ALIASES
-from api.provider_specialty_static import _SPECIALTY_TAXONOMY_CODE_ALIASES
+from api.provider_specialty_static import (
+    _CLASSIFICATION_BASE_TAXONOMY_CODE_ALIASES,
+    _SPECIALTY_CLASSIFICATION_ALIASES,
+    _SPECIALTY_TAXONOMY_CODE_ALIASES,
+    FAMILY_MEDICINE_TAXONOMY_CODES,
+    ORTHOPAEDIC_SURGERY_TAXONOMY_CODES,
+    PRIMARY_CARE_TAXONOMY_CODES,
+)
 
 logger = logging.getLogger(__name__)
 
 
 PTG2_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
+
 
 def _normalize_specialty_key(value: str) -> str:
     # Same normalization as the terminology_synonym term_key column, so alias
@@ -56,10 +61,13 @@ class SpecialtyResolutionCache:
     # the specialization-empty rows, falling back to all_codes for families
     # with no base row (e.g. Radiology) so the flag never empties a result.
     _RETRY_AFTER_FAILURE_SECONDS = 120.0
+    _SUGGESTION_CACHE_MAX = 2048
 
     def __init__(self, ttl_seconds: float = 900.0) -> None:
         self._ttl_seconds = ttl_seconds
         self._alias_codes: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        self._alias_keys: tuple[str, ...] = ()
+        self._suggestions_by_query: OrderedDict[tuple[str, int], tuple[str, ...]] = OrderedDict()
         self._loaded_at: float | None = None
         self._lock = asyncio.Lock()
         self._rebuild_from_static()
@@ -73,6 +81,8 @@ class SpecialtyResolutionCache:
             for variant in _specialty_key_variants(alias):
                 entries_by_variant[variant] = (codes, codes)
         self._alias_codes = entries_by_variant
+        self._alias_keys = tuple(entries_by_variant)
+        self._suggestions_by_query.clear()
 
     def lookup(self, term: str, include_subspecialties: bool = True) -> tuple[str, ...]:
         """Resolve a specialty term to taxonomy codes from the shared cache."""
@@ -90,7 +100,17 @@ class SpecialtyResolutionCache:
         key = _normalize_specialty_key(term)
         if not key:
             return ()
-        return tuple(difflib.get_close_matches(key, self._alias_codes.keys(), n=count, cutoff=0.75))
+        cache_key = (key, count)
+        cached = self._suggestions_by_query.get(cache_key)
+        if cached is not None:
+            self._suggestions_by_query.move_to_end(cache_key)
+            return cached
+        candidates = self._alias_keys if len(self._alias_keys) == len(self._alias_codes) else self._alias_codes.keys()
+        suggested_aliases = tuple(difflib.get_close_matches(key, candidates, n=count, cutoff=0.75))
+        self._suggestions_by_query[cache_key] = suggested_aliases
+        if len(self._suggestions_by_query) > self._SUGGESTION_CACHE_MAX:
+            self._suggestions_by_query.popitem(last=False)
+        return suggested_aliases
 
     @property
     def is_stale(self) -> bool:
@@ -123,6 +143,7 @@ class SpecialtyResolutionCache:
         from api.provider_specialty_cache_entries import load_dynamic_specialty_entries_by_variant
 
         return await load_dynamic_specialty_entries_by_variant(session, _specialty_key_variants)
+
 
 _SPECIALTY_RESOLUTION_CACHE = SpecialtyResolutionCache()
 
@@ -218,10 +239,20 @@ def _static_specialty_lookup(term: str, include_subspecialties: bool = True) -> 
     return ()
 
 
+_STATIC_ALIAS_KEYS: tuple[str, ...] = tuple(_SPECIALTY_TAXONOMY_CODE_ALIASES)
+
+
+@lru_cache(maxsize=2048)
+def _cached_static_specialty_suggestions(key: str, count: int) -> tuple[str, ...]:
+    return tuple(difflib.get_close_matches(key, _STATIC_ALIAS_KEYS, n=count, cutoff=0.75))
+
+
 def _static_specialty_suggestions(term: str, count: int = 3) -> tuple[str, ...]:
     key = _normalize_specialty_key(term)
     if not key:
         return ()
+    if len(_SPECIALTY_TAXONOMY_CODE_ALIASES) == len(_STATIC_ALIAS_KEYS):
+        return _cached_static_specialty_suggestions(key, count)
     return tuple(difflib.get_close_matches(key, _SPECIALTY_TAXONOMY_CODE_ALIASES.keys(), n=count, cutoff=0.75))
 
 
@@ -300,11 +331,7 @@ async def resolve_ptg_provider_specialty_filter(session, args: Mapping[str, Any]
         specialty_lookup=_static_specialty_lookup,
         specialty_suggestions=_static_specialty_suggestions,
     )
-    if (
-        resolved.is_active
-        or not resolved.specialty
-        or _normalize_taxonomy_codes(args.get("taxonomy_codes"))
-    ):
+    if resolved.is_active or not resolved.specialty or _normalize_taxonomy_codes(args.get("taxonomy_codes")):
         return resolved
 
     try:
@@ -364,9 +391,7 @@ def provider_specialty_taxonomy_semijoin_sql(
             # parameter, never wrap the indexed column.
             params[key] = str(code or "").upper()
             code_placeholders.append(f":{key}")
-        clauses.append(
-            f"{nt}.healthcare_provider_taxonomy_code IN ({', '.join(code_placeholders)})"
-        )
+        clauses.append(f"{nt}.healthcare_provider_taxonomy_code IN ({', '.join(code_placeholders)})")
 
     if specialty_filter.classification and specialty_filter.use_classification_predicate:
         classification_key = f"{param_prefix}_classification"
@@ -414,9 +439,7 @@ def provider_specialty_taxonomy_exists_sql(
             # (taxonomy_code, npi) index and forces a 12M-row scan.
             params[key] = str(code or "").upper()
             code_placeholders.append(f":{key}")
-        clauses.append(
-            f"{nt}.healthcare_provider_taxonomy_code IN ({', '.join(code_placeholders)})"
-        )
+        clauses.append(f"{nt}.healthcare_provider_taxonomy_code IN ({', '.join(code_placeholders)})")
 
     if specialty_filter.classification and specialty_filter.use_classification_predicate:
         classification_key = f"{param_prefix}_classification"

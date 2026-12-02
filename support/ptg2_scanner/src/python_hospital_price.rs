@@ -93,7 +93,7 @@ fn hospital_price_decode_selector_page<'py>(
             "hospital price selector ranges are invalid",
         ));
     }
-    let payload = payload.as_bytes().to_vec();
+    let payload_bytes = payload.as_bytes();
     let (
         page_index,
         page_count,
@@ -105,20 +105,20 @@ fn hospital_price_decode_selector_page<'py>(
         refs,
         truncated,
     ) = py
-        .detach(move || {
-            let page = decode_selector_page(&payload)?;
+        .detach(|| {
+            let page = decode_selector_page(payload_bytes)?;
             let page_refs = page.exact_refs(&key);
             let mut selected = Vec::with_capacity(
                 page_refs.map_or(0, |references| max_refs.min(references.len())),
             );
-            let mut truncated = false;
+            let mut is_truncated = false;
             if let Some(page_refs) = page_refs {
                 'ranges: for (range_start, range_end) in ranges {
                     let start = page_refs.partition_point(|reference| *reference < range_start);
                     let end = page_refs.partition_point(|reference| *reference < range_end);
                     for reference in &page_refs[start..end] {
                         if selected.len() == max_refs {
-                            truncated = true;
+                            is_truncated = true;
                             break 'ranges;
                         }
                         selected.push(*reference);
@@ -134,7 +134,7 @@ fn hospital_price_decode_selector_page<'py>(
                 page_refs.map_or(0, |references| references.len()),
                 page_refs.and_then(|references| references.first().copied()),
                 selected,
-                truncated,
+                is_truncated,
             ))
         })
         .map_err(PyValueError::new_err)?;
@@ -160,9 +160,9 @@ fn hospital_price_decode_payer_plan_keys<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let payload = payload.as_bytes().to_vec();
+    let payload_bytes = payload.as_bytes();
     let mut page = py
-        .detach(move || decode_selector_page(&payload))
+        .detach(|| decode_selector_page(payload_bytes))
         .map_err(PyValueError::new_err)?;
     if page.kind != crate::hospital_price_selector_block::HospitalPriceSelectorKind::PayerPlanToFact
         || page.page_index != 0
@@ -305,9 +305,69 @@ fn hospital_price_decode_service_block<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let payload = payload.as_bytes().to_vec();
+    let payload_bytes = payload.as_bytes();
     let services = py
-        .detach(move || decode_service_block(&payload))
+        .detach(|| decode_service_block(payload_bytes))
+        .map_err(PyValueError::new_err)?;
+    let mut output = services
+        .iter()
+        .map(|service| hospital_price_service_payload(py, service));
+    hospital_price_dict_list(py, &mut output)
+}
+
+fn validate_decoded_service_block_bounds(
+    services: &[crate::hospital_price_service_block::HospitalPriceServiceRow],
+    bounds: (u64, usize, u32, usize),
+) -> Result<(), &'static str> {
+    let (logical_first, logical_count, secondary_first, secondary_count) = bounds;
+    if services.is_empty()
+        || services.len() != logical_count
+        || services[0].service_ordinal != logical_first
+    {
+        return Err("hospital price service block is invalid");
+    }
+    let total_charges: usize = services.iter().map(|service| service.charges.len()).sum();
+    if total_charges != secondary_count {
+        return Err("hospital price service block is invalid");
+    }
+    let mut expected_charge_key = u64::from(secondary_first);
+    for service in services {
+        for charge in &service.charges {
+            if u64::from(charge.charge_key) != expected_charge_key {
+                return Err("hospital price service block is invalid");
+            }
+            expected_charge_key += 1;
+        }
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn hospital_price_decode_selected_service_block<'py>(
+    py: Python<'py>,
+    payload: &Bound<'py, PyBytes>,
+    bounds: (u64, usize, u32, usize),
+    mut selected_charge_keys: Vec<u32>,
+) -> PyResult<Bound<'py, PyList>> {
+    let payload_bytes = payload.as_bytes();
+    let services = py
+        .detach(|| {
+            selected_charge_keys.sort_unstable();
+            selected_charge_keys.dedup();
+            let decoded = decode_service_block(payload_bytes)?;
+            validate_decoded_service_block_bounds(&decoded, bounds)
+                .map_err(str::to_owned)?;
+            let filtered = decoded
+                .into_iter()
+                .filter_map(|mut service| {
+                    service.charges.retain(|charge| {
+                        selected_charge_keys.binary_search(&charge.charge_key).is_ok()
+                    });
+                    (!service.charges.is_empty()).then_some(service)
+                })
+                .collect::<Vec<_>>();
+            Ok::<_, String>(filtered)
+        })
         .map_err(PyValueError::new_err)?;
     let mut output = services
         .iter()
@@ -391,11 +451,11 @@ fn hospital_price_decode_fact_block<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let payload = payload.as_bytes().to_vec();
+    let payload_bytes = payload.as_bytes();
     let facts = py
-        .detach(move || {
+        .detach(|| {
             decode_fact_block(
-                &payload,
+                payload_bytes,
                 None,
                 None,
                 0,
@@ -407,4 +467,57 @@ fn hospital_price_decode_fact_block<'py>(
         .iter()
         .map(|fact| hospital_price_fact_payload(py, fact));
     hospital_price_dict_list(py, &mut output)
+}
+
+#[pyfunction]
+fn hospital_price_decode_selected_fact_block<'py>(
+    py: Python<'py>,
+    payload: &Bound<'py, PyBytes>,
+    expected_count: usize,
+    relative_offsets: Vec<usize>,
+) -> PyResult<Bound<'py, PyList>> {
+    let payload_bytes = payload.as_bytes();
+    let selected_facts = py
+        .detach(|| {
+            let facts = decode_fact_block(
+                payload_bytes,
+                None,
+                None,
+                0,
+                HOSPITAL_PRICE_FACT_BLOCK_MAX_ROWS,
+            )?;
+            if facts.len() != expected_count {
+                return Err("hospital price fact block is invalid".to_owned());
+            }
+            let mut picked = Vec::with_capacity(relative_offsets.len());
+            for offset in relative_offsets {
+                let fact = facts
+                    .get(offset)
+                    .ok_or_else(|| "hospital price fact block is invalid".to_owned())?;
+                picked.push(fact.clone());
+            }
+            Ok::<_, String>(picked)
+        })
+        .map_err(PyValueError::new_err)?;
+    let mut output = selected_facts
+        .iter()
+        .map(|fact| hospital_price_fact_payload(py, fact));
+    hospital_price_dict_list(py, &mut output)
+}
+
+fn register_hospital_price(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(hospital_price_selector_sha256, m)?)?;
+    m.add_function(wrap_pyfunction!(hospital_price_decode_selector_page, m)?)?;
+    m.add_function(wrap_pyfunction!(hospital_price_decode_payer_plan_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(hospital_price_decode_service_block, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        hospital_price_decode_selected_service_block,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(hospital_price_decode_fact_block, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        hospital_price_decode_selected_fact_block,
+        m
+    )?)?;
+    Ok(())
 }
