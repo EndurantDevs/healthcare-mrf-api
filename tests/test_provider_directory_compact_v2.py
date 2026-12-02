@@ -260,3 +260,108 @@ def test_compact_membership_sql_rewrites_and_anchor_guards():
         membership._compact_membership_sql("SELECT 1", pin, v2_tables, reviewed=False)
     with pytest.raises(FHIRMembershipSourceError, match="network SQL anchor"):
         membership._rewrite_v2_network_refs_sql("SELECT 1")
+
+
+def test_prepare_and_bind_v2_batch_matches_segment_preparation():
+    """Pre-preparing compact-v2 rows before lock acquisition matches inline segment prep byte-for-byte."""
+    sample_rows = [
+        resource(
+            "role-1",
+            healthcare_service_refs=["HealthcareService/s1", "HealthcareService/s2"],
+            network_refs=["Organization/n1"],
+            resource_url="https://api.example.test/PractitionerRole/role-1",
+            fhir_self_url="https://api.example.test/PractitionerRole/role-1",
+            fhir_meta={"lastUpdated": "2026-12-01T00:00:00Z"},
+        ),
+        resource(
+            "role-2",
+            npi="1234567890",
+            healthcare_service_refs=None,
+            network_refs=["Organization/n1"],
+            floats=[-0.0, 1e20],
+        ),
+    ]
+    prepped = compact_v2.prepare_v2_batch_rows("dataset", sample_rows)
+    bound = compact_v2.bind_prepared_v2_batch(prepped, 42)
+    direct = compact_v2._prepare_v2_segments("dataset", ((42, 0, sample_rows),))
+    assert bound == direct
+
+
+def test_live_compact_v2_cache_commit_rollback_mvcc_and_reset(monkeypatch):
+    """Promote only committed entries, support MVCC ordinal handoff, and reset on drift."""
+    cache_by_key = {}
+    tables = _v2_tables(with_index=True)
+    live = compact_v2.live_compact_v2_cache(cache_by_key, tables, "dataset")
+
+    active = live.checkout(10, tx_scope_id=100)
+    assert active is live.cache
+    pending_one_by_kind = {
+        "tokens_loaded": True,
+        "tokens_complete": True,
+        "token_id_by_ref": {"Organization/n1": 1},
+        "next_token_id": 2,
+    }
+    on_commit_1, on_rollback_1 = live.record_pending(10, 11, 100, pending_one_by_kind)
+    # Same uncommitted transaction writing a second batch must bypass shared cache.
+    assert live.checkout(11, tx_scope_id=100) is None
+    assert not live.cache.is_token_cache_loaded
+    on_rollback_1()
+    assert live.committed_ordinal is None and not live.cache.is_token_cache_loaded
+
+    # Re-stage and commit cleanly.
+    on_commit_1, _on_rollback_1 = live.record_pending(10, 11, 101, pending_one_by_kind)
+    on_commit_1()
+    assert live.committed_ordinal == 11 and live.cache.token_id_by_ref == {"Organization/n1": 1}
+
+    # Cross-transaction MVCC handoff: tx 103 observes ordinal 12 before tx 102's post-commit hook runs.
+    pending_two_by_kind = {"token_id_by_ref": {"Organization/n2": 2}, "next_token_id": 3}
+    on_commit_2, _on_rollback_2 = live.record_pending(11, 12, 102, pending_two_by_kind)
+    handed_off = live.checkout(12, tx_scope_id=103)
+    assert handed_off is live.cache and live.committed_ordinal == 12
+    assert live.cache.token_id_by_ref == {"Organization/n1": 1, "Organization/n2": 2}
+    # Late post-commit hook from tx 102 is a safe no-op.
+    on_commit_2()
+    assert live.committed_ordinal == 12
+
+    # External ordinal jump resets cache cleanly.
+    reset_cache = live.checkout(99, tx_scope_id=104)
+    assert live.committed_ordinal is None and not reset_cache.is_token_cache_loaded
+
+    # Bounded dataset store evicts oldest entries beyond _MAX_LIVE_CACHE_DATASETS.
+    monkeypatch.setattr(compact_v2, "_MAX_LIVE_CACHE_DATASETS", 2)
+    bounded_cache_by_key = {}
+    compact_v2.live_compact_v2_cache(bounded_cache_by_key, tables, "ds-1")
+    compact_v2.live_compact_v2_cache(bounded_cache_by_key, tables, "ds-2")
+    compact_v2.live_compact_v2_cache(bounded_cache_by_key, tables, "ds-3")
+    assert len(bounded_cache_by_key) == 2
+
+
+@pytest.mark.asyncio
+async def test_v2_token_cache_fast_path_and_capped_body_miss(monkeypatch):
+    """Avoid DB queries on complete token cache hits and skip secondary hashes on capped body misses."""
+    tables = _v2_tables(with_index=True)
+    connection = AsyncMock()
+    cache = compact_v2.CompactV2Cache(
+        token_id_by_ref={"Organization/n1": 1, "HealthcareService/s1": 2},
+        next_token_id=3,
+        is_token_cache_loaded=True,
+        is_token_cache_complete=True,
+    )
+    token_by_ref, new_tokens, pending = await compact_v2._resolve_v2_tokens(
+        connection, tables, "dataset", {"Organization/n1", "HealthcareService/s1"}, cache=cache
+    )
+    assert token_by_ref is cache.token_id_by_ref and new_tokens == [] and pending == {}
+    connection.fetch.assert_not_awaited()
+    connection.fetchval.assert_not_awaited()
+
+    monkeypatch.setattr(compact_v2, "_MAX_CACHED_BODIES", 1)
+    body_hit = '{"a":1}'
+    hit_hash = b"1" * 32
+    miss_hash = b"2" * 32
+    cache.body_loc_by_hash[hit_hash] = (0, 0, compact_v2.hashlib.blake2b(body_hit.encode(), digest_size=16).digest())
+    loc_by_hash, unchecked_by_hash, pending_by_hash = compact_v2._partition_cached_v2_bodies(
+        {hit_hash: body_hit, miss_hash: '{"b":2}'}, cache
+    )
+    assert loc_by_hash == {hit_hash: (0, 0)}
+    assert unchecked_by_hash == {miss_hash: '{"b":2}'}
+    assert pending_by_hash == {}

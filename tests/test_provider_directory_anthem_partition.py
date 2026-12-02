@@ -982,3 +982,179 @@ async def test_anthem_queued_slot_waiter_defers_during_shared_cooldown(monkeypat
         importer, source_by_field, f"{BASE}/PractitionerRole", send=probe_send
     )
     assert probe_result[0] == 200 and send_counts_by_name["probe"] == 1
+
+
+@pytest.mark.asyncio
+async def test_anthem_bidirectional_group_commit_coalesces_distinct_networks(monkeypatch):
+    """Coalesce ready bidirectional pages from distinct networks into one atomic commit without duplicates."""
+    roles_by_network = {
+        "net-a": [f"a-{idx:02d}" for idx in range(6)],
+        "net-b": [f"b-{idx:02d}" for idx in range(6)],
+        "net-c": [f"c-{idx:02d}" for idx in range(6)],
+    }
+    monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
+    monkeypatch.setattr(anthem, "network_partition_concurrency", lambda: 6)
+    mock_server = _make_mock_anthem_server(roles_by_network)
+
+    async def fetch_server(source_record, url: str, **kwargs):
+        return mock_server(source_record, url, **kwargs)
+
+    batch_sizes: list[int] = []
+    written_ids: list[str] = []
+    saved_checkpoints: list[dict] = []
+
+    async def slow_first_write(_model, batch_rows):
+        if not batch_sizes:
+            await asyncio.sleep(0.05)
+        batch_sizes.append(len(batch_rows))
+        written_ids.extend(entity["resource_id"] for entity in batch_rows)
+        return len(batch_rows)
+
+    async def save_checkpoint(_ctx, _rtype, **kwargs):
+        saved_checkpoints.append(copy.deepcopy(kwargs))
+
+    monkeypatch.setitem(importer.PREFERRED_FULL_REFRESH_PAGE_COUNT_BY_BASE, BASE, 2)
+    monkeypatch.setattr(importer, "_fetch_source_json", fetch_server)
+    monkeypatch.setattr(
+        importer,
+        "_load_or_initialize_pagination_checkpoint",
+        AsyncMock(return_value=_fresh_state("PractitionerRole", 2)),
+    )
+    monkeypatch.setattr(importer, "_save_pagination_checkpoint", save_checkpoint)
+    monkeypatch.setattr(importer, "source_checkpoint_transaction", lambda *_args, **_kwargs: nullcontext())
+
+    outcome = await importer._fetch_resource_rows(
+        _source(),
+        "PractitionerRole",
+        per_resource_limit=0,
+        page_limit=0,
+        page_count=2,
+        timeout=5,
+        run_id="run-coalesce",
+        row_batch_handler=slow_first_write,
+        row_batch_size=6,
+        retain_rows=False,
+        pagination_checkpoint=_checkpoint_context(),
+    )
+    assert outcome.complete and outcome.error is None
+    expected_ids = sorted(rid for ids in roles_by_network.values() for rid in ids)
+    assert sorted(written_ids) == expected_ids
+    assert len(written_ids) == len(expected_ids)
+    assert any(size > 2 for size in batch_sizes)
+    assert len(batch_sizes) < outcome.pages_fetched
+
+
+def _bidirectional_runner_for_test(monkeypatch, partitions, write_handler, *, run_id: str):
+    monkeypatch.setattr(importer, "source_checkpoint_transaction", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(importer, "_save_pagination_checkpoint", AsyncMock())
+    request = anthem_partition.AnthemPartitionRequest(
+        source_record=_source(),
+        resource_type="PractitionerRole",
+        model=importer.ProviderDirectoryPractitionerRole,
+        checkpoint_context=_checkpoint_context(),
+        checkpoint_start_url=f"{BASE}/PractitionerRole",
+        resume_state=None,
+        page_count=2,
+        timeout=5,
+        deadline_at=None,
+        run_id=run_id,
+        row_batch_handler=write_handler,
+        row_batch_size=6,
+    )
+    runner = anthem_partition.NetworkPartitionRunner(importer, request)
+    runner.plan_by_field = {"version": 1, "page_count": 2, "partitions": partitions}
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_anthem_bidirectional_group_commit_rolls_back_plan_on_write_failure(monkeypatch):
+    """Restore mutated partition state and notify all coalesced waiters when a write fails."""
+    part_a_by_field = {
+        "n": "net-a",
+        "e": 10,
+        "o": 0,
+        "p": 0,
+        "r": 0,
+        "l": None,
+        "u": None,
+        "s": "a",
+        "x": 0,
+        "m": False,
+        "d": {"s": "a", "o": 0, "p": 0, "r": 0, "l": None, "u": None},
+    }
+    part_b_by_field = copy.deepcopy(part_a_by_field)
+    part_b_by_field["n"] = "net-b"
+    original_a_by_field = copy.deepcopy(part_a_by_field)
+    original_b_by_field = copy.deepcopy(part_b_by_field)
+
+    async def failing_write(_model, _rows):
+        raise RuntimeError("boom_write_failed")
+
+    runner = _bidirectional_runner_for_test(
+        monkeypatch, [part_a_by_field, part_b_by_field], failing_write, run_id="run-fail"
+    )
+    cursor_a = anthem_partition.PartitionCursorBuffer.from_partition(part_a_by_field, 2)
+    cursor_b = anthem_partition.PartitionCursorBuffer.from_partition(part_b_by_field, 2)
+    page_a_entries = [_role_entry("a-1", "net-a")]
+    page_b_entries = [_role_entry("b-1", "net-b")]
+    parsed_a_rows = [{"resource_id": "a-1"}]
+    parsed_b_rows = [{"resource_id": "b-1"}]
+
+    commit_outcomes = await asyncio.gather(
+        runner._commit_bidirectional_page(cursor_a, page_a_entries, parsed_a_rows, "next-a"),
+        runner._commit_bidirectional_page(cursor_b, page_b_entries, parsed_b_rows, "next-b"),
+        return_exceptions=True,
+    )
+    assert all(isinstance(outcome, RuntimeError) and str(outcome) == "boom_write_failed" for outcome in commit_outcomes)
+    assert part_a_by_field == original_a_by_field and part_b_by_field == original_b_by_field
+
+
+@pytest.mark.asyncio
+async def test_anthem_bidirectional_group_commit_drains_deferred_same_network(monkeypatch):
+    """Drain deferred same-network pages after a crossing flush so waiters never stall."""
+    part_by_field = {
+        "n": "net-a",
+        "e": 3,
+        "o": 1,
+        "p": 1,
+        "r": 1,
+        "l": "r-1",
+        "u": "next-asc",
+        "s": "a",
+        "x": 0,
+        "m": False,
+        "d": {"s": "a", "o": 1, "p": 1, "r": 1, "l": "r-3", "u": "next-desc"},
+    }
+    written_batches: list[list[str]] = []
+
+    async def record_write(_model, batch_rows):
+        written_batches.append([row["resource_id"] for row in batch_rows])
+        return len(batch_rows)
+
+    runner = _bidirectional_runner_for_test(monkeypatch, [part_by_field], record_write, run_id="run-same-network-drain")
+    asc_cursor = anthem_partition.PartitionCursorBuffer.from_partition(part_by_field, 2, is_descending=False)
+    desc_cursor = anthem_partition.PartitionCursorBuffer.from_partition(part_by_field, 2, is_descending=True)
+    loop = asyncio.get_running_loop()
+    asc_pending = anthem_partition._PendingBidirectionalPage(
+        asc_cursor,
+        [_role_entry("r-2", "net-a"), _role_entry("r-3", "net-a")],
+        [{"resource_id": "r-2"}, {"resource_id": "r-3"}],
+        "next-asc-2",
+        loop.create_future(),
+    )
+    desc_pending = anthem_partition._PendingBidirectionalPage(
+        desc_cursor,
+        [_role_entry("r-2", "net-a"), _role_entry("r-1", "net-a")],
+        [{"resource_id": "r-2"}, {"resource_id": "r-1"}],
+        "next-desc-2",
+        loop.create_future(),
+    )
+    runner.pending_bidirectional_pages.extend((asc_pending, desc_pending))
+
+    async with runner.checkpoint_lock:
+        await runner._flush_pending_bidirectional_locked()
+
+    assert not runner.pending_bidirectional_pages
+    assert asc_pending.outcome_future.done() and asc_pending.outcome_future.result() == ("done", None)
+    assert desc_pending.outcome_future.done() and desc_pending.outcome_future.result() == ("done", None)
+    assert part_by_field["s"] == "c" and part_by_field["m"] is True and written_batches == [["r-2"]]

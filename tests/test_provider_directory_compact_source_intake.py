@@ -173,3 +173,110 @@ async def test_compact_copy_uses_existing_cancel_cleanup(monkeypatch, failure):
             object(), SimpleNamespace(schema="source"), binding_by_field, _rows(1), 1
         )
     assert events == ["close", "invalidate"]
+
+
+def _fake_v2_append_stub(seen_caches, events):
+    async def append_stub(
+        _connection, _tables, batch_rows, *, dataset_id, batch_ordinal, format_id, cache=None, prepared=None
+    ):
+        assert format_id == compact.COMPACT_V2_FORMAT
+        assert prepared is not None and prepared.batch_ordinals == (batch_ordinal,)
+        seen_caches.append(cache)
+        events.append(f"append_v2_{batch_ordinal}")
+        return {
+            "rows": len(batch_rows),
+            "is_replay": False,
+            "pending_cache": {
+                "tokens_loaded": True,
+                "tokens_complete": True,
+                "token_id_by_ref": {f"Organization/net-{batch_ordinal}": batch_ordinal},
+                "next_token_id": batch_ordinal + 1,
+            },
+        }
+
+    return append_stub
+
+
+def _setup_compact_v2_live_intake(harness, monkeypatch):
+    """Build a compact-v2 named factory with tracked pre-lock preparation and ordinal sequence."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from process import provider_directory_compact_v2 as compact_v2
+    from process import provider_directory_generic_source_policy as policy
+    from process.provider_directory_source_storage_binding import CompactV2FHIRSourceStorage
+
+    factory = _named_factory()
+    factory.storage_binding = CompactV2FHIRSourceStorage("catalog_schema", "source_schema")
+    database, _completion, _savepoints, _capture = _named_candidate_context(harness, monkeypatch, factory, "temporary")
+    ordinary_metadata(harness)
+    events, seen_caches = [], []
+    original_prepare, original_locked = compact_v2.prepare_v2_batch_rows, storage._locked
+    session = SimpleNamespace(in_transaction=lambda: True)
+
+    @asynccontextmanager
+    async def tx(actual_db, *, isolation):
+        assert actual_db is database and isolation == "read committed"
+        async with policy.bind_generic_source_publisher(
+            harness.connection, factory.policy, verify_role_profile=AsyncMock(), transaction_isolation=isolation
+        ):
+            yield session
+
+    factory.transaction = tx
+    monkeypatch.setattr(
+        compact_v2,
+        "prepare_v2_batch_rows",
+        lambda ds_id, rows, **kw: (events.append("prepare_v2"), original_prepare(ds_id, rows, **kw))[1],
+    )
+
+    async def tracked_locked(connection, active_policy, identity, **kwargs):
+        if kwargs.get("lock") == "NO KEY UPDATE":
+            events.append("lock_no_key_update")
+        return await original_locked(connection, active_policy, identity, **kwargs)
+
+    next_ordinal, original_fetchval = iter((1, 2, 3)), harness.connection.fetchval
+    monkeypatch.setattr(storage, "_locked", tracked_locked)
+    monkeypatch.setattr(compact, "append_compact_payload_batch", _fake_v2_append_stub(seen_caches, events))
+    monkeypatch.setattr(
+        harness.connection,
+        "fetchval",
+        lambda sql, *args: (
+            asyncio.sleep(0, result=next(next_ordinal)) if "nextval(" in sql else original_fetchval(sql, *args)
+        ),
+    )
+    return policy, factory, database, events, seen_caches
+
+
+@pytest.mark.asyncio
+async def test_compact_v2_live_intake_cache_lifecycle(harness, monkeypatch):
+    """Prepare compact-v2 rows before FOR NO KEY UPDATE and promote live cache only after commit."""
+    policy, factory, database, events, seen_caches = _setup_compact_v2_live_intake(harness, monkeypatch)
+
+    async with policy.bind_generic_source_transaction_factory(factory):
+        async with policy.source_transaction(database):
+            await prepare(harness, database, payload_format=compact.COMPACT_V2_FORMAT)
+        events.clear()
+
+        # Batch 1 commits -> live cache promotes after outer commit.
+        async with policy.source_transaction(database):
+            await storage.append_generic_source_batch(database, harness.directory, harness.candidate, _rows(1))
+            assert seen_caches[0] is not None and not seen_caches[0].is_token_cache_loaded
+        assert events[:3] == ["prepare_v2", "lock_no_key_update", "append_v2_1"]
+        assert seen_caches[0].is_token_cache_loaded
+        assert seen_caches[0].token_id_by_ref == {"Organization/net-1": 1}
+
+        # Batch 2 rolls back -> live cache stays unchanged at ordinal 1.
+        saved_header = deepcopy(harness.header["candidate_storage_json"])
+        with pytest.raises(RuntimeError, match="abort_batch_2"):
+            async with policy.source_transaction(database):
+                await storage.append_generic_source_batch(database, harness.directory, harness.candidate, _rows(1))
+                raise RuntimeError("abort_batch_2")
+        harness.header["candidate_storage_json"] = saved_header
+        assert seen_caches[1] is seen_caches[0]
+        assert seen_caches[0].token_id_by_ref == {"Organization/net-1": 1}
+
+        # Batch 3 reuses warm cache seamlessly and promotes ordinal 3 on commit.
+        async with policy.source_transaction(database):
+            await storage.append_generic_source_batch(database, harness.directory, harness.candidate, _rows(1))
+        assert seen_caches[2] is seen_caches[0]
+        assert seen_caches[0].token_id_by_ref == {"Organization/net-1": 1, "Organization/net-3": 3}

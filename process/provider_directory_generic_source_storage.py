@@ -2582,9 +2582,14 @@ async def append_generic_source_batch(database, directory, candidate, resources,
         _require(previous is not None, "preparation_required")
         await _verify_tables_recently(connection, policy, previous)
         is_compact = previous["contract"] == NAMED_COMPACT_CONTRACT
+        prepared_v2 = None
         if is_compact:
             _require_shared_payload_format(publisher, previous["payload_format"])
             _require(not witnesses, "compact_witness_unsupported")
+            if previous["payload_format"] == compact_payload.COMPACT_V2_FORMAT:
+                from process.provider_directory_compact_v2 import prepare_v2_batch_rows
+
+                prepared_v2 = prepare_v2_batch_rows(candidate.dataset_id, resources)
             previous = await _locked(connection, policy, identity, lock="NO KEY UPDATE")
         sequence_root = "resource_aliases" if is_compact else "resource_input"
         ordinal = await connection.fetchval(
@@ -2593,7 +2598,7 @@ async def append_generic_source_batch(database, directory, candidate, resources,
         )
         _require(type(ordinal) is int and previous["ordinal"] < ordinal < 2**63 - 1, "ordinal_exhausted")
         if is_compact:
-            await _append_compact_resources(connection, policy, previous, resources, ordinal)
+            await _append_compact_resources(connection, policy, previous, resources, ordinal, prepared=prepared_v2)
         else:
             resources = await staged_role_rows(
                 connection, policy.schema, previous["tables"]["resource_input"]["name"], previous, resources
@@ -2617,12 +2622,26 @@ async def append_generic_source_batch(database, directory, candidate, resources,
     return len(resources)
 
 
-async def _append_compact_resources(connection, policy, binding, resources, ordinal):
+async def _append_compact_resources(connection, policy, binding, resources, ordinal, *, prepared=None):
     """Reuse the shared COPY cancellation cleanup and original owner savepoint."""
+    tables = compact_storage.payload_tables(policy, binding["tables"])
     try:
+        if tables.is_v2:
+            from process.provider_directory_compact_v2 import append_live_compact_v2_batch
+
+            await append_live_compact_v2_batch(
+                connection,
+                tables,
+                resources,
+                dataset_id=binding["identity"]["dataset_id"],
+                previous_ordinal=binding["ordinal"],
+                batch_ordinal=ordinal,
+                prepared=prepared,
+            )
+            return
         await compact_payload.append_compact_payload_batch(
             connection,
-            compact_storage.payload_tables(policy, binding["tables"]),
+            tables,
             resources,
             dataset_id=binding["identity"]["dataset_id"],
             batch_ordinal=ordinal,

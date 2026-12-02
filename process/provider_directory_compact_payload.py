@@ -971,12 +971,20 @@ class _PreparedWriteBundle:
     needs_npi_update: bool = False
 
 
-async def _append_v2_batch(connection, tables, batch_rows, *, dataset_id, batch_ordinal, format_id, cache):
+async def _append_v2_batch(
+    connection, tables, batch_rows, *, dataset_id, batch_ordinal, format_id, cache, prepared=None
+):
     from process.provider_directory_compact_v2 import append_compact_v2_segments
 
     _require(format_id == COMPACT_V2_FORMAT, "format_or_ordinal")
     v2_outcome = await append_compact_v2_segments(
-        connection, tables, ((batch_ordinal, 0, batch_rows),), dataset_id=dataset_id, check_replay=True, cache=cache
+        connection,
+        tables,
+        ((batch_ordinal, 0, batch_rows),),
+        dataset_id=dataset_id,
+        check_replay=True,
+        cache=cache,
+        prepared=prepared,
     )
     return {"rows": v2_outcome["rows"], "is_replay": v2_outcome["is_replay"]} if cache is None else v2_outcome
 
@@ -1008,7 +1016,9 @@ async def _append_legacy_batch(connection, tables, batch_rows, *, dataset_id, ba
     return {"rows": len(batch_rows), "is_replay": False}
 
 
-async def append_compact_payload_batch(connection, tables, rows, *, dataset_id, batch_ordinal, format_id, cache=None):
+async def append_compact_payload_batch(
+    connection, tables, rows, *, dataset_id, batch_ordinal, format_id, cache=None, prepared=None
+):
     """Append under the caller's transaction and existing dataset/family lock."""
     _require(connection.is_in_transaction(), "transaction_required")
     if tables.is_v2:
@@ -1020,6 +1030,7 @@ async def append_compact_payload_batch(connection, tables, rows, *, dataset_id, 
             batch_ordinal=batch_ordinal,
             format_id=format_id,
             cache=cache,
+            prepared=prepared,
         )
     return await _append_legacy_batch(
         connection, tables, rows, dataset_id=dataset_id, batch_ordinal=batch_ordinal, format_id=format_id
