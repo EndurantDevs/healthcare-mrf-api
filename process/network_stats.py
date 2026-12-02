@@ -10,7 +10,7 @@ import json
 from dataclasses import asdict
 from uuid import UUID
 
-from process.network_compact_layout import CompactNetworkLayout, compact_identifier
+from process.network_compact_layout import CompactNetworkLayout, compact_identifier, with_optional_address_county
 from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 from process.network_geo_search import TABLE as GEO_SEARCH_TABLE
 from process.network_membership_copy import MembershipCopyTarget
@@ -238,32 +238,28 @@ async def _build_npi_stage(
         await connection.execute(f"ANALYZE {npi_stage}")
 
 
+def _valid_county(column):
+    return f"""CASE WHEN btrim({column}) ~ '^[0-9]{{5}}$' THEN btrim({column}) COLLATE "C" END"""
+
+
 async def _office_county_projection(connection, schema_name: str, layout: CompactNetworkLayout) -> tuple[str, str]:
-    """Build the optional county_fips expression and LEFT JOIN clause for practice offices."""
+    """Use the materialized county or look it up for a historical geo table."""
     geo_table = _qualified(schema_name, GEO_SEARCH_TABLE)
     if await _has_column(connection, geo_table, "county_fips"):
-        county_expr = """CASE
-            WHEN NULLIF(btrim(g.county_fips), '') ~ '^[0-9]{5}$' THEN btrim(g.county_fips) COLLATE "C"
-        END"""
-        return county_expr, ""
-    base_table = _qualified(layout.base.schema_name, layout.base.table_name)
-    has_base_county = await _has_column(connection, base_table, "county_fips")
-    if has_base_county and layout.custom is not None:
-        custom_table = _qualified(layout.custom.schema_name, layout.custom.table_name)
-        county_expr = """CASE
-            WHEN COALESCE(NULLIF(btrim(cu.county_fips), ''), NULLIF(btrim(ba.county_fips), '')) ~ '^[0-9]{5}$'
-            THEN COALESCE(NULLIF(btrim(cu.county_fips), ''), NULLIF(btrim(ba.county_fips), '')) COLLATE "C"
-        END"""
-        county_join = (
-            f"LEFT JOIN ONLY {custom_table} cu ON cu.location_key = g.location_key "
-            f"LEFT JOIN ONLY {base_table} ba ON ba.location_key = g.location_key AND cu.location_key IS NULL"
+        return _valid_county("g.county_fips"), ""
+    base = _qualified(layout.base.schema_name, layout.base.table_name)
+    custom = _qualified(layout.custom.schema_name, layout.custom.table_name) if layout.custom is not None else None
+    if await _has_column(connection, base, "county_fips"):
+        base_join = f"LEFT JOIN ONLY {base} ba ON ba.location_key = g.location_key"
+        if custom is None:
+            return _valid_county("ba.county_fips"), base_join
+        custom_rows = with_optional_address_county(f"SELECT location_key,county_fips FROM ONLY {custom}")
+        join = (
+            f"LEFT JOIN ({custom_rows}) cu ON cu.location_key = g.location_key {base_join} AND cu.location_key IS NULL"
         )
-        return county_expr, county_join
-    if has_base_county:
-        county_expr = """CASE
-            WHEN NULLIF(btrim(ba.county_fips), '') ~ '^[0-9]{5}$' THEN btrim(ba.county_fips) COLLATE "C"
-        END"""
-        return county_expr, f"LEFT JOIN ONLY {base_table} ba ON ba.location_key = g.location_key"
+        return _valid_county("COALESCE(cu.county_fips,ba.county_fips)"), join
+    if custom is not None and await _has_column(connection, custom, "county_fips"):
+        return _valid_county("cu.county_fips"), f"LEFT JOIN ONLY {custom} cu ON cu.location_key = g.location_key"
     return 'NULL::text COLLATE "C"', ""
 
 

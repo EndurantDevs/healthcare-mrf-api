@@ -25,6 +25,12 @@ def compact_identifier(name):
     return '"' + name + '"'
 
 
+def with_optional_address_county(rows):
+    """Use the office's own county_fips, or a typed NULL if its heap predates that column."""
+    # PostgreSQL resolves the unqualified county_fips in each inner SELECT against its own heap first.
+    return f"SELECT office.* FROM (VALUES (NULL::text)) AS legacy(county_fips) CROSS JOIN LATERAL ({rows}) office"
+
+
 @dataclass(frozen=True)
 class CompactAddressRelation:
     schema_name: str

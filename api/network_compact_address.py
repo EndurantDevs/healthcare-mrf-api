@@ -8,7 +8,12 @@ from sqlalchemy.dialects.postgresql import ARRAY, INTEGER
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
 
 from db.models import EntityAddressUnified
-from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
+from process.network_compact_layout import (
+    CompactAddressRelation,
+    CompactNetworkLayout,
+    compact_identifier,
+    with_optional_address_county,
+)
 
 
 def _relation(relation):
@@ -174,7 +179,7 @@ def compact_selected_offices(layout, network_ids):
         for col in EntityAddressUnified.__table__.columns
         if col.name != "canonical_network_ids"
     )
-    base = _office_rows(layout, columns)
+    base = with_optional_address_county(_office_rows(layout, columns))
     offices = (
         "(SELECT office.* FROM selected_office_keys key CROSS JOIN LATERAL "
         f"(SELECT native.* FROM ({base}) native WHERE native.location_key=key.location_key OFFSET 0) office)"
@@ -291,6 +296,8 @@ def _address_query(layout, network_ids, visible_membership_sql, location_lookup,
     working_columns = requested_columns + tuple(name for name in hidden_columns if name not in requested_columns)
     physical_columns = ",".join(compact_identifier(name) for name in working_columns if name != "canonical_network_ids")
     base = _office_rows(layout, physical_columns)
+    if "county_fips" in working_columns:
+        base = with_optional_address_county(base)
     memberships = _membership_arms(layout, selected=False) if "canonical_network_ids" in working_columns else ""
     arrays = (
         f"ARRAY(SELECT DISTINCT membership.network_id FROM ({memberships}) membership ORDER BY membership.network_id)"

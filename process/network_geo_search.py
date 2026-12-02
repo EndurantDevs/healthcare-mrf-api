@@ -13,6 +13,7 @@ from process.network_compact_layout import (
     CompactNetworkLayout,
     compact_identifier,
     replace_compact_layout_base,
+    with_optional_address_county,
 )
 from process.network_index_catalog import index_catalog_statement
 from process.network_membership_copy import MembershipCopyTarget
@@ -42,7 +43,12 @@ SEARCH_COLUMNS = (
     "ptg_source_array",
     "group_plan_array",
 )
-_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi", "county_fips")
+_REQUIRED_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi")
+_LOCATION_COLUMNS = (*_REQUIRED_LOCATION_COLUMNS, "county_fips")
+_ADDRESS_COLUMNS = (
+    ",".join("a." + compact_identifier(name) for name in _REQUIRED_LOCATION_COLUMNS)
+    + ",county_fips::text AS county_fips"
+)
 _COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids")
 _CITY_INDEX = TABLE + "_city_page"
 _NETWORK_INDEX = TABLE + "_networks"
@@ -190,18 +196,19 @@ async def _has_compatible_sources(connection, layout):
     profiles = []
     for relation in (layout.base, *((layout.custom,) if layout.custom is not None else ())):
         attributes = await connection.fetch(
-            """SELECT attname,format_type(atttypid,atttypmod) AS type_name
+            """SELECT attname,CASE WHEN attname='county_fips' AND atttypid IN ('text'::regtype,'varchar'::regtype,'bpchar'::regtype)
+                       THEN 'text' ELSE format_type(atttypid,atttypmod) END AS type_name
             FROM pg_attribute WHERE attrelid=to_regclass($1::text)
               AND attnum>0 AND NOT attisdropped AND attname=ANY($2::text[])""",
             _qualified(relation),
             _LOCATION_COLUMNS,
         )
         columns_by_name = {entry["attname"]: entry["type_name"] for entry in attributes}
-        if not set(_LOCATION_COLUMNS) <= set(columns_by_name):
+        if not set(_REQUIRED_LOCATION_COLUMNS) <= set(columns_by_name):
             return False
         profiles.append(columns_by_name)
     for col in _LOCATION_COLUMNS:
-        _require(all(profile[col] == profiles[0][col] for profile in profiles))
+        _require(len({profile[col] for profile in profiles if col in profile}) <= 1)
     return True
 
 
@@ -267,6 +274,20 @@ def _v2_single_artifact_batch_ctes(layout, columns, keyset_predicate, office_arm
     )"""
 
 
+def _office_page_arms(layout):
+    base_arm = f"""SELECT {_ADDRESS_COLUMNS} FROM ONLY {_qualified(layout.base)} a
+      WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
+    if layout.custom is None:
+        office_arms = f"({base_arm} OFFSET 0)"
+    else:
+        custom = _qualified(layout.custom)
+        office_arms = (
+            f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
+            f"UNION ALL (SELECT {_ADDRESS_COLUMNS} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
+        )
+    return with_optional_address_county(office_arms)
+
+
 def _batch_ctes(layout, *, has_after=False):
     """Read one ordered key range across the selected edge artifacts."""
     columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
@@ -277,16 +298,7 @@ def _batch_ctes(layout, *, has_after=False):
         else f"{keyset_predicate} AND edge.location_key>=bounds.first_key AND edge.location_key<=bounds.last_key"
     )
     is_single_artifact = len(layout.artifacts) == 1
-    base_arm = f"""SELECT {columns} FROM ONLY {_qualified(layout.base)} a
-      WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
-    if layout.custom is None:
-        office_arms = f"({base_arm} OFFSET 0)"
-    else:
-        custom = _qualified(layout.custom)
-        office_arms = (
-            f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
-            f"UNION ALL (SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
-        )
+    office_arms = _office_page_arms(layout)
     if layout.has_dict_network_ids and is_single_artifact:
         return _v2_single_artifact_batch_ctes(layout, columns, keyset_predicate, office_arms)
     key_pages, memberships = _artifact_batch_arms(
@@ -361,16 +373,7 @@ def _single_artifact_page_sql(
     columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
     target_columns = ",".join(compact_identifier(name) for name in _COLUMNS)
     key_predicate = "location_key>$1::text" if has_after else "$1::text IS NULL"
-    base_arm = f"""SELECT {columns} FROM ONLY {_qualified(layout.base)} a
-      WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
-    if layout.custom is None:
-        office_arms = f"({base_arm} OFFSET 0)"
-    else:
-        custom = _qualified(layout.custom)
-        office_arms = (
-            f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
-            f"UNION ALL (SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
-        )
+    office_arms = _office_page_arms(layout)
     return f"""WITH networks AS MATERIALIZED (
       SELECT location_key,{networks_column} AS canonical_network_ids FROM {net_agg_table}
       WHERE {key_predicate} ORDER BY location_key LIMIT {_BATCH_ROWS}
@@ -466,8 +469,8 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None)
     await network_publication_step("Preparing geographic search")
     table = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE)
     staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
-    columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
-    shape = f"AS SELECT {columns},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids FROM ONLY {_qualified(layout.base)} a WITH NO DATA"
+    shape_query = f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids FROM ONLY {_qualified(layout.base)} a"
+    shape = f"AS {with_optional_address_county(shape_query)} WITH NO DATA"
     # Partial output of a build that failed after a phase commit is rebuilt from scratch.
     await connection.execute(f"DROP TABLE IF EXISTS {staged},{table}")
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {shape}")
