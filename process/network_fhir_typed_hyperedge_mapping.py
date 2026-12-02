@@ -7,6 +7,7 @@ from process.network_fhir_typed_contract import require
 from process.network_fhir_typed_hyperedge import hyperedge_pair_counts
 from process.network_fhir_typed_office_lookup import (
     _relation_block_count,
+    copy_bytes_chunks,
     copy_from_query_to_consumer,
 )
 from process.network_phase_transactions import optional_build_settings_scope
@@ -85,7 +86,7 @@ async def hyperedge_office_inputs_native(connection, stage, mapping, approved_ke
                 mapping.table_names["offices"],
                 schema_name="pg_temp",
                 columns=_OFFICE_COLUMNS,
-                source=memoryview(copy_bytes),
+                source=copy_bytes_chunks(copy_bytes),
                 format="binary",
             ),
             preserve_cancellation=True,
@@ -234,7 +235,7 @@ async def _drain_mapper_batches(connection, mapping, mapper):
                 mapping.table_names["memberships"],
                 schema_name="pg_temp",
                 columns=_MEMBER_COLUMNS,
-                source=memoryview(copy_bytes),
+                source=copy_bytes_chunks(copy_bytes),
                 format="binary",
             ),
             preserve_cancellation=True,

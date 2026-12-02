@@ -17,7 +17,7 @@ from process.network_fhir_typed_contract import (
     ROLE_COLUMNS,
     require,
 )
-from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
+from process.network_fhir_typed_office_lookup import copy_bytes_chunks, copy_from_query_to_consumer
 from process.network_fhir_typed_sql import (
     LOCATION_STREAM_SQL,
     NETWORK_STREAM_SQL,
@@ -160,7 +160,7 @@ async def _copy_hyperedge_table(connection, stage, producer, kind):
                 stage.names[kind],
                 schema_name=stage.schema_name,
                 columns=columns,
-                source=memoryview(copy_bytes),
+                source=copy_bytes_chunks(copy_bytes),
                 format="binary",
             ),
             preserve_cancellation=True,

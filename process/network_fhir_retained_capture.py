@@ -50,6 +50,7 @@ from process.network_fhir_source_epoch import (
     _set_content_settings,
 )
 from process.network_fhir_source_epoch_pin import _columns
+from process.network_fhir_typed_office_lookup import copy_bytes_chunks
 from process.network_generic_source_published_snapshot import published_generic_binding, require_native_generic_snapshot
 from process.provider_directory_admission_seal import (
     ADMISSION_GENERIC_PROOF_SUMMARY_KEY,
@@ -714,7 +715,7 @@ async def _copy_prepared(writer, schema, prepared):
     for table, batches in zip(TABLES[2:], prepared.copy_batches):
         for encoded, count in batches:
             copied = await drain_operation(
-                writer.copy_to_table(table, schema_name=schema, source=memoryview(encoded), format="binary"),
+                writer.copy_to_table(table, schema_name=schema, source=copy_bytes_chunks(encoded), format="binary"),
                 preserve_cancellation=True,
             )
             require(copied == f"COPY {count}")
