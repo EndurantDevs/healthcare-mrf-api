@@ -987,7 +987,9 @@ async def test_reviewed_source_forces_verified_session_and_closes_it(monkeypatch
         return session
 
     async def acquire(_sources, **_options):
-        assert directory._SOURCE_HTTP_SESSION.get().connector.limit_per_host == 8
+        assert directory._SOURCE_HTTP_SESSION.get().connector.limit_per_host == directory.anthem.request_concurrency(
+            directory, [source_by_field]
+        )
         return {}
 
     monkeypatch.setattr(directory, "_source_http_client_session", capture)

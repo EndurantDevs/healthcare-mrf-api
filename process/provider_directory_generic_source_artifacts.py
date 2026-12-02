@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from uuid import uuid4
 
+from process import provider_directory_anthem as anthem
 from process import provider_directory_generic_source_policy as source
 from process import provider_directory_network_snapshot_scope as network_scope
 from process import provider_directory_profile_source_inputs as inputs
@@ -249,6 +250,7 @@ async def import_resources_with_source_session(directory, source_records, rest_p
                     if options.get("linked_resource_limit", 0) > 0
                     else 1,
                     uhc_scan.request_concurrency(directory, source_records),
+                    anthem.request_concurrency(directory, source_records),
                 ),
                 source_concurrency=max(1, min(len(source_records), options.get("source_concurrency", 1))),
             ):

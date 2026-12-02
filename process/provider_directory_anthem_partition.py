@@ -18,7 +18,8 @@ _LOGGER = logging.getLogger(__name__)
 _TRANSIENT_COOLDOWN_DELAYS = (2.0, 5.0, 15.0, 30.0, 60.0)
 _MAX_NETWORK_DRIFT_RESETS = 2
 _MAX_COMMIT_BATCH_ROWS = 5000
-_CENSUS_COUNT_CONCURRENCY = 6
+_CENSUS_COUNT_CONCURRENCY = 8
+_CENSUS_PROGRESS_INTERVAL = 50
 _PROGRESS_LOG_NETWORK_INTERVAL = 25
 _PROGRESS_LOG_ROW_INTERVAL = 500_000
 
@@ -181,7 +182,7 @@ async def _fetch_anthem_page(directory, request: AnthemPartitionRequest, url: st
     """Fetch one Anthem URL with bounded transient backoff and cancellation checks."""
     total_elapsed_ms = 0
     retry_not_before: str | None = None
-    request_timeout = max(request.timeout, 90)
+    request_timeout = max(request.timeout, 120)
     for attempt in range(len(_TRANSIENT_COOLDOWN_DELAYS) + 1):
         if request.cancel_ctx is not None:
             await directory._raise_if_resource_import_cancelled(request.cancel_ctx, request.cancel_task)
@@ -292,6 +293,25 @@ async def _discover_network_ids(
     return network_ids, elapsed_ms, None, False, None, None
 
 
+def _report_census_progress(
+    request: AnthemPartitionRequest,
+    counted: int,
+    total_networks: int,
+    started_at: float,
+) -> None:
+    callback = request.timing_progress_callback
+    if callback is None:
+        return
+    callback(
+        {
+            "fetch_mode": "census",
+            "networks_counted": counted,
+            "networks_total": total_networks,
+            "elapsed_seconds": max(0.0, time.monotonic() - started_at),
+        }
+    )
+
+
 async def _count_networks_in_parallel(
     directory,
     request: AnthemPartitionRequest,
@@ -301,6 +321,9 @@ async def _count_networks_in_parallel(
     counts_by_network: dict[str, int] = {}
     failed_outcomes: list[CountFetchOutcome] = []
     elapsed_ms_list: list[int] = []
+    started_at = time.monotonic()
+    total_networks = len(network_ids)
+    _report_census_progress(request, 0, total_networks, started_at)
 
     async def _fetch_network_count(network_id: str) -> None:
         if failed_outcomes:
@@ -314,6 +337,9 @@ async def _count_networks_in_parallel(
                 failed_outcomes.append(count_outcome)
                 return
             counts_by_network[network_id] = count_outcome.total
+            counted = len(counts_by_network)
+            if counted % _CENSUS_PROGRESS_INTERVAL == 0 or counted == total_networks:
+                _report_census_progress(request, counted, total_networks, started_at)
 
     await asyncio.gather(*(_fetch_network_count(network_id) for network_id in network_ids))
     total_elapsed = sum(elapsed_ms_list)
@@ -460,6 +486,8 @@ class NetworkPartitionRunner:
                 "attempt_pages_fetched": self.attempt_pages,
                 "attempt_rows_fetched": self.attempt_rows,
                 "attempt_rows_written": self.rows_written,
+                "networks_completed": self.completed_nonzero,
+                "networks_total": self.nonzero_total,
                 "source_fetch_elapsed_ms": self.source_fetch_elapsed_ms,
                 "stream_write_elapsed_seconds": self.stream_write_elapsed_seconds,
                 "checkpoint_persist_elapsed_seconds": self.checkpoint_persist_elapsed_seconds,

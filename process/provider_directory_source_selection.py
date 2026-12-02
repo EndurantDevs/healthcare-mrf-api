@@ -68,6 +68,22 @@ def full_refresh_page_counts(directory):
     }
 
 
+def resource_timeout_mins(directory):
+    """Keep per-source minimum request timeouts beside source selection."""
+    return {
+        **{(directory.anthem.API_BASE, resource_type): 120 for resource_type in directory.anthem.RESOURCES},
+        **{
+            (directory.pacificsource.API_BASE, resource_type): 90 for resource_type in directory.pacificsource.RESOURCES
+        },
+        **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
+        **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
+        (
+            directory.REVIEWED_PRACTITIONER_ROLE_TIMEOUT_BASE,
+            "PractitionerRole",
+        ): directory.REVIEWED_PRACTITIONER_ROLE_TIMEOUT_MIN_SECONDS,
+    }
+
+
 def pagination_start_url(directory, source, url):
     """Apply position pagination only to the configured collection starts."""
     api_base = directory._canonical_base(source.get("canonical_api_base") or source.get("api_base"))
