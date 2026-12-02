@@ -66,6 +66,11 @@ NETWORK_SET_COLUMNS = ("network_set_id", "network_seqs", "network_multiplicities
 LOCATION_SET_COLUMNS = ("location_set_id", "location_seqs", "location_multiplicities")
 ROLE_COLUMNS = ("provider_id", "is_affiliation", "resource_id", "network_set_id", "location_set_id")
 HYPEREDGE_KINDS = ("networks", "locations", "network_sets", "location_sets", "roles")
+PROVIDER_ONLY_ROLE_COLUMNS = ("network_source_key", "provider_id", "is_affiliation", "resource_id")
+PERIOD_BOUND_COLUMNS = ("bound_seq", "period_start_date", "period_end_date")
+ORGANIZATION_COLUMNS = ("resource_id", "payload_sha256")
+V7_SUMMARY_KINDS = ("provider_only_roles", "period_bounds", "organizations")
+V7_KINDS = (*HYPEREDGE_KINDS, *V7_SUMMARY_KINDS)
 
 
 class TypedFHIRGraphError(ValueError):

@@ -18,21 +18,31 @@ from process.network_fhir_typed_contract import (
     require,
     validate_graph_document,
 )
-from process.network_fhir_typed_hyperedge import HYPEREDGE_COLUMNS, HYPEREDGE_KEYS
+from process.network_fhir_typed_hyperedge import (
+    HYPEREDGE_COLUMNS,
+    HYPEREDGE_KEYS,
+    V7_EXTRA_COLUMNS,
+    V7_EXTRA_KEYS,
+)
 from process.network_fhir_typed_source import (
     _UNINDEXED_DDL,
     bind_typed_graph_stage,
     produce_typed_source_graph,
     verify_typed_source_graph,
 )
+from process.network_fhir_typed_streaming_capture import (
+    materialize_streaming_typed_source_graph,
+    stream_typed_source_hyperedges,
+)
 from process.provider_directory_generic_source_provision import freeze_fhir_source_snapshot
 
 PREFIX = "registry_fhir_typed_"
 COMPONENT = "registry_fhir_typed_capture"
+V7_COMMENT = COMPONENT + ":7:"
 COMMENT = COMPONENT + ":6:"
 V5_COMMENT = COMPONENT + ":5:"
 LEGACY_COMMENT = COMPONENT + ":4:"
-COMMENT_PREFIXES = (COMMENT, V5_COMMENT, LEGACY_COMMENT)
+COMMENT_PREFIXES = (V7_COMMENT, COMMENT, V5_COMMENT, LEGACY_COMMENT)
 LEGACY_TABLES = {"cells": "source_cells", "addresses": "source_addresses", "pairs": "source_pairs"}
 TABLES = {
     "cells": "source_cells",
@@ -43,29 +53,49 @@ TABLES = {
     "location_sets": "source_location_sets",
     "roles": "source_roles",
 }
+V7_TABLES = {
+    "networks": "source_networks",
+    "locations": "source_locations",
+    "network_sets": "source_network_sets",
+    "location_sets": "source_location_sets",
+    "roles": "source_roles",
+    "provider_only_roles": "source_provider_only_roles",
+    "period_bounds": "source_period_bounds",
+    "organizations": "source_organizations",
+}
 COLUMNS = {
     "cells": CELL_COLUMNS,
     "addresses": ("raw_key", *ADDRESS_FIELDS, "address_key", "canonical_identity"),
     "pairs": PAIR_COLUMNS,
     **HYPEREDGE_COLUMNS,
+    **V7_EXTRA_COLUMNS,
 }
 KEYS = {
     "cells": ("resource_type", "resource_id"),
     "addresses": ("raw_key",),
     "pairs": ("resource_type", "resource_id", "network_source_key", "location_resource_id"),
     **HYPEREDGE_KEYS,
+    **V7_EXTRA_KEYS,
 }
 
 
 def _tables_for_version(descriptor_version):
+    if descriptor_version == 7:
+        return V7_TABLES
     return LEGACY_TABLES if descriptor_version in {4, 5} else TABLES
 
 
 def _is_valid_capture_counts(version, content_by_kind, graph_counts):
-    if content_by_kind["cells"]["rows"] != graph_counts["projected_rows"]:
+    if version in {4, 5, 6} and content_by_kind["cells"]["rows"] != graph_counts["projected_rows"]:
         return False
     if version in {4, 5}:
         return content_by_kind["pairs"]["rows"] == graph_counts["pair_rows"]
+    if version == 7 and (
+        graph_counts["projected_rows"] > graph_counts["source_rows"]
+        or content_by_kind["organizations"]["rows"] > graph_counts["projected_rows"]
+        or content_by_kind["roles"]["rows"] > graph_counts["projected_rows"]
+    ):
+        return False
     pair_rows = graph_counts["pair_rows"]
     hyperedge_rows = [content_by_kind[kind]["rows"] for kind in HYPEREDGE_KINDS]
     if pair_rows == 0:
@@ -122,7 +152,7 @@ def _typed_capture_document(capture_by_field):
     require(
         capture_by_field["component"] == COMPONENT
         and type(capture_by_field["descriptor_version"]) is int
-        and capture_by_field["descriptor_version"] in {4, 5, 6},
+        and capture_by_field["descriptor_version"] in {4, 5, 6, 7},
         "capture_document",
     )
     TypedGraphAnchor(capture_by_field["capture_id"], capture_by_field["observed_at"])
@@ -196,7 +226,7 @@ def validate_typed_capture(document):
         and re.fullmatch(r"[0-9a-f]{64}", capture_by_field["capture_sha256"]),
         "capture_content",
     )
-    if version in {5, 6}:
+    if version in {5, 6, 7}:
         require(
             capture_by_field["capture_sha256"]
             == digest({key: field_value for key, field_value in capture_by_field.items() if key != "capture_sha256"}),
@@ -262,17 +292,37 @@ async def _create_typed_capture_stage(writer, schema, *, table_names=TABLES):
     await writer.execute("CREATE SCHEMA " + _identifier(schema))
     for kind, name in table_names.items():
         await writer.execute(
-            "CREATE TABLE " + _identifier(schema) + "." + _identifier(name) + "(" + _UNINDEXED_DDL[kind] + ")"
+            "CREATE TABLE "
+            + _identifier(schema)
+            + "."
+            + _identifier(name)
+            + "("
+            + _UNINDEXED_DDL[kind]
+            + ") WITH (autovacuum_enabled = false)"
         )
     stage = await bind_typed_graph_stage(writer, schema_name=schema, table_names=table_names)
     stage.deferred_indexes.update(table_names)
     return stage
 
 
-async def capture_typed_source_graph(
-    source_export, writer, *, source_profile, reviewed_origin, membership_as_of, capture_options, catalog_descriptor
-):
-    """Build and freeze a graph using the existing administrator preparation connection."""
+def _capture_document_fields(anchor, schema, table_names, content_by_kind, graph, catalog_descriptor, version):
+    capture_by_field = {
+        "component": COMPONENT,
+        "descriptor_version": version,
+        "capture_id": anchor.capture_id,
+        "observed_at": anchor.observed_at,
+        "schema_name": schema,
+        "tables": {kind: {"schema": schema, "name": name} for kind, name in table_names.items()},
+        "content": content_by_kind,
+        "graph": graph,
+        "catalog_descriptor": catalog_descriptor,
+    }
+    capture_by_field["capture_sha256"] = digest(capture_by_field)
+    validate_typed_capture(capture_by_field)
+    return capture_by_field
+
+
+def _validated_capture_options(capture_options):
     anchor = capture_options.expected_anchor
     require(type(anchor) is TypedGraphAnchor, "anchor")
     anchor.__post_init__()
@@ -281,20 +331,61 @@ async def capture_typed_source_graph(
     require(type(readers) is tuple and bool(readers) and tuple(sorted(set(readers))) == readers, "capture_roles")
     for role in readers:
         _identifier(role)
+    return anchor, owner, readers
+
+
+async def _populate_typed_capture_stage(
+    source_export, writer, stage, *, source_profile, reviewed_origin, membership_as_of, streamed
+):
     from process.network_phase_transactions import optional_build_settings_scope
 
+    async with optional_build_settings_scope(writer):
+        if streamed is not None:
+            return await materialize_streaming_typed_source_graph(writer, stage, streamed[0], streamed[1])
+        return await produce_typed_source_graph(
+            source_export,
+            writer,
+            stage,
+            source_profile=source_profile,
+            reviewed_origin=reviewed_origin,
+            membership_as_of=membership_as_of,
+        )
+
+
+async def capture_typed_source_graph(
+    source_export,
+    writer,
+    *,
+    source_profile,
+    reviewed_origin,
+    membership_as_of,
+    capture_options,
+    catalog_descriptor,
+    streamed=None,
+):
+    """Build and freeze a graph using the existing administrator preparation connection."""
+    anchor, owner, readers = _validated_capture_options(capture_options)
+    if streamed is None:
+        streamed = await stream_typed_source_hyperedges(
+            source_export,
+            source_profile=source_profile,
+            reviewed_origin=reviewed_origin,
+            membership_as_of=membership_as_of,
+        )
+    is_v7 = streamed is not None
+    table_names = V7_TABLES if is_v7 else TABLES
     schema = PREFIX + UUID(anchor.capture_id).hex
     async with writer.transaction():
-        stage = await _create_typed_capture_stage(writer, schema)
-        async with optional_build_settings_scope(writer):
-            graph = await produce_typed_source_graph(
-                source_export,
-                writer,
-                stage,
-                source_profile=source_profile,
-                reviewed_origin=reviewed_origin,
-                membership_as_of=membership_as_of,
-            )
+        stage = await _create_typed_capture_stage(writer, schema, table_names=table_names)
+        graph = await _populate_typed_capture_stage(
+            source_export,
+            writer,
+            stage,
+            source_profile=source_profile,
+            reviewed_origin=reviewed_origin,
+            membership_as_of=membership_as_of,
+            streamed=streamed,
+        )
         await freeze_fhir_source_snapshot(
             writer, schema, namespace_owner=owner, reader_roles=readers, application_roles=readers
         )
@@ -307,24 +398,15 @@ async def capture_typed_source_graph(
             membership_as_of=membership_as_of,
         )
         content_by_kind = await _content_summary(writer, stage, graph=graph, catalog_descriptor=catalog_descriptor)
-        capture_by_field = {
-            "component": COMPONENT,
-            "descriptor_version": 6,
-            "capture_id": anchor.capture_id,
-            "observed_at": anchor.observed_at,
-            "schema_name": schema,
-            "tables": {kind: {"schema": schema, "name": name} for kind, name in TABLES.items()},
-            "content": content_by_kind,
-            "graph": graph,
-            "catalog_descriptor": catalog_descriptor,
-        }
-        capture_by_field["capture_sha256"] = digest(capture_by_field)
-        validate_typed_capture(capture_by_field)
+        capture_by_field = _capture_document_fields(
+            anchor, schema, table_names, content_by_kind, graph, catalog_descriptor, 7 if is_v7 else 6
+        )
+        comment_prefix = V7_COMMENT if is_v7 else COMMENT
         await writer.execute(
             "COMMENT ON SCHEMA "
             + _identifier(schema)
             + " IS '"
-            + (COMMENT + canonical(capture_by_field)).replace("'", "''")
+            + (comment_prefix + canonical(capture_by_field)).replace("'", "''")
             + "'"
         )
         stage.active = False

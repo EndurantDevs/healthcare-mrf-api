@@ -18,6 +18,11 @@ mod office_inputs;
 mod office_verifier;
 mod pair_mapper;
 mod pair_producer;
+mod streaming_capture;
+mod streaming_capture_emit;
+mod streaming_capture_helpers;
+#[cfg(test)]
+mod streaming_capture_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +32,9 @@ pub use office_inputs::TypedOfficeInputCollector;
 pub use office_verifier::TypedOfficeMatchVerifier;
 pub use pair_mapper::{PairMappingTotals, TypedPairMapper};
 pub use pair_producer::TypedPairProducer;
+pub use streaming_capture::{
+    FeedPageStatus, StreamingCaptureConfig, StreamingCaptureCounts, StreamingTypedHyperedgeCapture,
+};
 
 use crate::network_membership_codec::write_field as write_codec_field;
 use sha2::{Digest, Sha256};

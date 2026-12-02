@@ -421,7 +421,7 @@ fn write_text_array(items: &[Cow<'_, str>], out: &mut Vec<u8>) -> Result<(), Cel
     Ok(())
 }
 
-fn deserialize_object_fields<'de>(
+pub(crate) fn deserialize_object_fields<'de>(
     raw: &'de str,
     kind: CellKind,
     policy: TypedCellPolicy,
@@ -434,13 +434,11 @@ fn deserialize_object_fields<'de>(
     Ok(fields)
 }
 
-pub(crate) fn encode_cell_fields(
-    row: &WitnessPageRow<'_>,
+pub(crate) fn resolve_cell_subject_and_npi<'a>(
     kind: CellKind,
-    site_id: Option<[u8; 16]>,
-    fields: &TypedCellFields<'_>,
+    fields: &'a TypedCellFields<'a>,
     affiliation_primary_org_fallback: bool,
-) -> Result<Vec<u8>, CellExtractError> {
+) -> (Option<&'a str>, Option<&'a str>) {
     let subject_ref = match kind {
         CellKind::PractitionerRole => fields.practitioner_ref.as_deref(),
         CellKind::OrganizationAffiliation => {
@@ -460,6 +458,18 @@ pub(crate) fn encode_cell_fields(
         (CellKind::PractitionerRole, RoleIdentifierNpi::Resolved(npi)) => npi.as_deref(),
         _ => fields.npi.as_deref(),
     };
+    (subject_ref, effective_npi)
+}
+
+pub(crate) fn encode_cell_fields(
+    row: &WitnessPageRow<'_>,
+    kind: CellKind,
+    site_id: Option<[u8; 16]>,
+    fields: &TypedCellFields<'_>,
+    affiliation_primary_org_fallback: bool,
+) -> Result<Vec<u8>, CellExtractError> {
+    let (subject_ref, effective_npi) =
+        resolve_cell_subject_and_npi(kind, fields, affiliation_primary_org_fallback);
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&CELL_FIELD_COUNT.to_be_bytes());
     write_opt_text(Some(row.resource_type), &mut out)?;

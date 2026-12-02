@@ -14,6 +14,9 @@ from process.network_fhir_typed_contract import (
     LOCATION_SET_COLUMNS,
     NETWORK_COLUMNS,
     NETWORK_SET_COLUMNS,
+    ORGANIZATION_COLUMNS,
+    PERIOD_BOUND_COLUMNS,
+    PROVIDER_ONLY_ROLE_COLUMNS,
     ROLE_COLUMNS,
     require,
 )
@@ -107,6 +110,52 @@ HYPEREDGE_KEYS = {
     "network_sets": ("network_set_id",),
     "location_sets": ("location_set_id",),
     "roles": ("provider_id", "is_affiliation", "resource_id"),
+}
+
+PROVIDER_ONLY_ROLE_UNINDEXED_DDL = (
+    'network_source_key text COLLATE "C" NOT NULL CHECK(length(network_source_key)>0),'
+    'provider_id text COLLATE "C" NOT NULL,'
+    "is_affiliation boolean NOT NULL,"
+    'resource_id text COLLATE "C" NOT NULL'
+)
+PROVIDER_ONLY_ROLE_DDL = (
+    PROVIDER_ONLY_ROLE_UNINDEXED_DDL + ",\nPRIMARY KEY(network_source_key,provider_id,is_affiliation,resource_id)"
+)
+PERIOD_BOUND_UNINDEXED_DDL = (
+    'bound_seq integer NOT NULL CHECK(bound_seq>=0),period_start_date text COLLATE "C",'
+    'period_end_date text COLLATE "C",'
+    "CHECK(period_start_date IS NOT NULL OR period_end_date IS NOT NULL)"
+)
+PERIOD_BOUND_DDL = PERIOD_BOUND_UNINDEXED_DDL + ",\nPRIMARY KEY(bound_seq)"
+ORGANIZATION_UNINDEXED_DDL = (
+    'resource_id text COLLATE "C" NOT NULL CHECK(length(resource_id)>0),payload_sha256 text NOT NULL'
+)
+ORGANIZATION_DDL = ORGANIZATION_UNINDEXED_DDL + ",\nPRIMARY KEY(resource_id)"
+
+V7_EXTRA_DDL = {
+    "provider_only_roles": PROVIDER_ONLY_ROLE_DDL,
+    "period_bounds": PERIOD_BOUND_DDL,
+    "organizations": ORGANIZATION_DDL,
+}
+V7_EXTRA_UNINDEXED_DDL = {
+    "provider_only_roles": PROVIDER_ONLY_ROLE_UNINDEXED_DDL,
+    "period_bounds": PERIOD_BOUND_UNINDEXED_DDL,
+    "organizations": ORGANIZATION_UNINDEXED_DDL,
+}
+V7_EXTRA_PRIMARY_KEYS = {
+    "provider_only_roles": "network_source_key,provider_id,is_affiliation,resource_id",
+    "period_bounds": "bound_seq",
+    "organizations": "resource_id",
+}
+V7_EXTRA_COLUMNS = {
+    "provider_only_roles": PROVIDER_ONLY_ROLE_COLUMNS,
+    "period_bounds": PERIOD_BOUND_COLUMNS,
+    "organizations": ORGANIZATION_COLUMNS,
+}
+V7_EXTRA_KEYS = {
+    "provider_only_roles": ("network_source_key", "provider_id", "is_affiliation", "resource_id"),
+    "period_bounds": ("bound_seq",),
+    "organizations": ("resource_id",),
 }
 
 _COPY_BATCH_ROWS = 250_000

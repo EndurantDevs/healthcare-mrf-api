@@ -21,6 +21,7 @@ _BOOTSTRAP_SCHEMA_PATTERN = re.compile(r"network_bootstrap_([0-9a-f]{32})")
 _NATIVE_PROVIDER_SCHEMA_PATTERN = re.compile(r"registry_native_provider_([0-9a-f]{32})")
 _FHIR_CAPTURE_SCHEMA_PATTERN = re.compile(r"registry_fhir_capture_([0-9a-f]{32})")
 _TYPED_COMMENT_PREFIXES = (
+    "registry_fhir_typed_capture:7:",
     "registry_fhir_typed_capture:6:",
     "registry_fhir_typed_capture:5:",
     "registry_fhir_typed_capture:4:",

@@ -838,6 +838,7 @@ mod python_api {
         m.add_class::<crate::fhir_typed_mapping::TypedPairProducer>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedHyperedgeMapper>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedHyperedgeProducer>()?;
+        m.add_class::<crate::fhir_typed_mapping::StreamingTypedHyperedgeCapture>()?;
         m.add_class::<crate::network_stats::NetworkStatsAggregator>()?;
         m.add_class::<crate::native_provider_mapping::AcaBinaryDemuxer>()?;
         m.add_class::<crate::native_provider_mapping::AcaDemuxSlotReader>()?;
