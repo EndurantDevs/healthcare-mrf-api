@@ -116,7 +116,35 @@ def _membership_arms(layout, *, selected, location_lookup=False):
     return memberships
 
 
+def _v2_network_search_predicate(layout):
+    ref_map = _relation(layout.ref_map)
+    network_search = _relation(layout.network_search)
+    presence = " UNION ALL ".join(
+        f"SELECT 1 FROM ONLY {ref_map} ref "
+        f"WHERE ref.artifact_candidate_id=CAST(:_compact_artifact_{index} AS uuid) "
+        "AND ref.network_id=ANY(CAST(:_canonical_network_ids AS integer[])) "
+        "AND cardinality(ref.office_ids)>0"
+        for index, _artifact in enumerate(layout.artifacts)
+    )
+    artifact_binds = " AND ".join(
+        f"CAST(:_compact_artifact_{index} AS uuid) IS NOT NULL" for index, _artifact in enumerate(layout.artifacts)
+    )
+    selected = (
+        f"SELECT g.location_key FROM ONLY {network_search} g "
+        "WHERE g.canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[]) "
+        f"AND {artifact_binds}"
+    )
+    return f"EXISTS ({presence}) AND office.location_key IN ({selected})"
+
+
 def _selected_office_predicate(layout, *, location_lookup):
+    if (
+        not location_lookup
+        and layout.slice_contract_version == 2
+        and layout.artifacts
+        and layout.network_search is not None
+    ):
+        return _v2_network_search_predicate(layout)
     selected = _membership_arms(layout, selected=True, location_lookup=location_lookup)
     if not selected:
         return "FALSE"

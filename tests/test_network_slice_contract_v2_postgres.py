@@ -9,7 +9,13 @@ from uuid import UUID
 import asyncpg
 import pytest
 
-from api.network_compact_address import compact_address_native_sql, compact_address_read_relations
+from api.network_compact_address import (
+    compact_address_native_sql,
+    compact_address_parameters,
+    compact_address_read_relations,
+    compact_address_relation_sql,
+    compact_address_selectable,
+)
 from process import network_compact_validation as compact_validation
 from process import network_geo_search as geo_search
 from process import network_stats as stats_builder
@@ -413,3 +419,104 @@ async def test_geo_search_and_lock_free_v2_stats(compact_db, monkeypatch):
     assert native_receipt["counts"] == sql_receipt["counts"]
     assert len(native_rows) > 0 and native_rows == sql_rows and native_states == sql_states
     assert any(entry["county_count"] > 0 for entry in native_states)
+
+
+def _plan_nodes(plan_root):
+    nodes, pending = [], [plan_root]
+    while pending:
+        node = pending.pop()
+        nodes.append(node)
+        pending.extend(node.get("Plans", ()))
+    return nodes
+
+
+async def _prepare_v2_network_search_layout(db):
+    from process.network_compact_layout import bind_compact_geo_search
+    from process.network_membership_copy import MembershipCopyTarget
+
+    v2_cid = str(UUID(int=903))
+    v2_schema = "network_candidate_" + UUID(v2_cid).hex
+    db.schemas.append(v2_schema)
+    v2_layout = await _convert_layout_to_v2(db.connection, db.second_layout, v2_schema, v2_cid)
+    entry = await db.connection.fetchrow(
+        f'SELECT * FROM "{db.source_schema}".network_membership_candidate WHERE schema_name=$1',
+        db.second_layout.ref_map.schema_name,
+    )
+    v2_target = MembershipCopyTarget(
+        dataset_id=str(entry["dataset_id"]),
+        schema_id=str(entry["schema_id"]),
+        producer_id=str(entry["producer_id"]),
+        candidate_id=v2_cid,
+        schema_name=v2_schema,
+    )
+    geo_receipt = await geo_search.prepare_network_geo_search(db.connection, v2_target, v2_layout)
+    assert geo_receipt is not None
+    projected = bind_compact_geo_search(v2_layout, CompactAddressRelation(v2_schema, geo_search.TABLE))
+    object.__setattr__(projected, "_network_search", True)
+    return v2_layout, projected
+
+
+async def _assert_v2_network_search_plans(db, projected, dialect):
+    import json
+
+    from sqlalchemy import text
+
+    bounded_sql, bounded_args = compact_address_native_sql(
+        projected, first_parameter=2, network_ids=(42,), columns=("location_key",)
+    )
+    bounded_plan = await db.connection.fetchval(
+        f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT location_key FROM {bounded_sql} a WHERE a.location_key=$1",
+        db.keys[0],
+        *bounded_args,
+    )
+    bounded_nodes = _plan_nodes(json.loads(bounded_plan)[0]["Plan"])
+    assert not any(node.get("Node Type") == "Function Scan" for node in bounded_nodes)
+    assert any(node.get("Relation Name") == geo_search.TABLE for node in bounded_nodes)
+
+    empty_rel = compact_address_relation_sql(projected, network_ids=(88,))
+    empty_compiled = text(
+        f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT npi FROM {empty_rel} offices ORDER BY npi LIMIT 3"
+    ).compile(dialect=dialect)
+    empty_params = compact_address_parameters(projected) | {"_canonical_network_ids": [88]}
+    empty_plan = await db.connection.fetchval(
+        str(empty_compiled), *(empty_params[name] for name in empty_compiled.positiontup)
+    )
+    empty_nodes = _plan_nodes(json.loads(empty_plan)[0]["Plan"])
+    assert any("One-Time Filter" in node for node in empty_nodes)
+    assert any(node.get("Relation Name") == "network_slice_ref" and node["Actual Loops"] > 0 for node in empty_nodes)
+    for rel_name in (projected.base.table_name, geo_search.TABLE):
+        matched_nodes = [node for node in empty_nodes if node.get("Relation Name") == rel_name]
+        assert matched_nodes and all(node["Actual Loops"] == 0 for node in matched_nodes)
+
+
+@pytest.mark.asyncio
+async def test_v2_network_search_predicate_avoids_slice_unnest_and_keeps_parity(search_db):
+    """v2 selected reads with network_search probe geo_search directly and short-circuit empty networks via slice_ref."""
+    from sqlalchemy import select
+    from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+
+    db = search_db
+    v2_layout, projected = await _prepare_v2_network_search_layout(db)
+    dialect = PGDialect_asyncpg()
+
+    for network_ids in ((42,), (7, 42), (99,), (88,)):
+        raw_ref, ref_args = compact_address_native_sql(v2_layout, first_parameter=1, network_ids=network_ids)
+        raw_opt, opt_args = compact_address_native_sql(projected, first_parameter=1, network_ids=network_ids)
+        assert "unnest(ref.office_ids)" not in raw_opt and "network_geo_search" in raw_opt
+        expected_rows = await db.connection.fetch(
+            f"SELECT location_key,canonical_network_ids FROM {raw_ref} a ORDER BY location_key", *ref_args
+        )
+        actual_rows = await db.connection.fetch(
+            f"SELECT location_key,canonical_network_ids FROM {raw_opt} a ORDER BY location_key", *opt_args
+        )
+        assert actual_rows == expected_rows
+        typed = compact_address_selectable(projected, network_ids=network_ids)
+        compiled = (
+            select(typed.c.location_key, typed.c.canonical_network_ids)
+            .order_by(typed.c.location_key)
+            .compile(dialect=dialect)
+        )
+        sa_rows = await db.connection.fetch(str(compiled), *(compiled.params[name] for name in compiled.positiontup))
+        assert sa_rows == expected_rows
+
+    await _assert_v2_network_search_plans(db, projected, dialect)
