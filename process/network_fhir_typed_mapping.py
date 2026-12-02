@@ -637,26 +637,112 @@ async def _map_pair_rows_native(connection, stage, mapping, bindings, arguments,
     return pair_mapper.totals()
 
 
-async def _map_pair_rows(connection, stage, mapping, bindings, arguments):
+_FACTORED_OFFICE_COLUMNS = ("provider_system", "provider_id", "location_id", "network_set_id", "membership_rows")
+
+
+async def _map_pair_rows_factored_native(connection, stage, mapping, bindings, arguments, mapper_cls, interner):
+    """Stream legacy v5 source_pairs in Tid Range chunks directly into factored office sets."""
+    pair_mapper = mapper_cls(arguments[-1])
+    await _load_pair_mapper_inputs(connection, mapping, bindings, arguments, pair_mapper)
+    if pair_mapper.approved_count() == 0 or (
+        pair_mapper.office_binding_count() == 0 and not pair_mapper.has_duplicate_approved()
+    ):
+        return await _unmatched_pair_totals(connection, stage, pair_mapper)
+
+    pairs_relation = stage.relation("pairs")
+    total_blocks = await _relation_block_count(connection, pairs_relation)
+    ranges = (
+        [(None, None)]
+        if total_blocks <= _PAIR_TID_CHUNK_BLOCKS
+        else [
+            (start, None if start + _PAIR_TID_CHUNK_BLOCKS >= total_blocks else start + _PAIR_TID_CHUNK_BLOCKS)
+            for start in range(0, total_blocks, _PAIR_TID_CHUNK_BLOCKS)
+        ]
+    )
+    select_columns = (
+        "network_source_key::text,provider_system::text,provider_id::text,location_id::uuid,reference_rows::bigint"
+    )
+    for start_block, end_block in ranges:
+        if start_block is None:
+            tid_filter = ""
+        elif end_block is None:
+            tid_filter = f" WHERE ctid>='({start_block},0)'::tid"
+        else:
+            tid_filter = f" WHERE ctid>='({start_block},0)'::tid AND ctid<'({end_block},0)'::tid"
+        await copy_from_query_to_consumer(
+            connection,
+            f"SELECT {select_columns} FROM {pairs_relation}{tid_filter}",
+            consume=pair_mapper.feed_pairs_factored_copy_bytes,
+        )
+        pair_mapper.finish_pairs_factored_chunk()
+    office_count = await drain_operation(
+        asyncio.to_thread(pair_mapper.finish_factored, interner), preserve_cancellation=True
+    )
+    copied_total = 0
+    while (chunk := pair_mapper.take_factored_office_copy_chunk(32 * 1024 * 1024)) is not None:
+        status = await drain_operation(
+            connection.copy_to_table(
+                mapping.table_names["memberships"],
+                schema_name="pg_temp",
+                columns=_FACTORED_OFFICE_COLUMNS,
+                source=copy_bytes_chunks(chunk),
+                format="binary",
+            ),
+            preserve_cancellation=True,
+        )
+        copied_total += int(status.removeprefix("COPY "))
+    require(copied_total == office_count, "mapping_counts")
+    return dict(pair_mapper.totals())
+
+
+async def _map_hyperedge_graph_rows(connection, stage, mapping, bindings, arguments, *, factored_interner=None):
+    from process.network_fhir_typed_hyperedge_mapping import (
+        map_hyperedge_rows_factored_native,
+        map_hyperedge_rows_native,
+        map_hyperedge_rows_sql,
+    )
+
+    async with connection.transaction():
+        mapper_cls = _native_mapping_class("TypedHyperedgeMapper")
+        if (
+            factored_interner is not None
+            and mapper_cls is not None
+            and hasattr(mapper_cls, "finish_factored")
+            and isinstance(connection, asyncpg.Connection)
+        ):
+            return await map_hyperedge_rows_factored_native(
+                connection, stage, mapping, bindings, arguments, mapper_cls, _load_pair_mapper_inputs, factored_interner
+            )
+        if mapper_cls is not None and isinstance(connection, asyncpg.Connection):
+            return await map_hyperedge_rows_native(
+                connection, stage, mapping, bindings, arguments, mapper_cls, _load_pair_mapper_inputs
+            )
+        if isinstance(bindings, _PreparedBindingRows):
+            return await map_hyperedge_rows_sql(connection, stage, mapping, bindings, arguments, _pair_binding_join)
+        original = await connection.fetchval("SHOW enable_nestloop")
+        await connection.execute("SET LOCAL enable_nestloop=off")
+        totals = await map_hyperedge_rows_sql(connection, stage, mapping, bindings, arguments, _pair_binding_join)
+        await connection.execute("SELECT set_config('enable_nestloop',$1,true)", original)
+        return totals
+
+
+async def _map_pair_rows(connection, stage, mapping, bindings, arguments, *, factored_interner=None):
     stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
     if "roles" in stage_names:
-        from process.network_fhir_typed_hyperedge_mapping import map_hyperedge_rows_native, map_hyperedge_rows_sql
-
-        async with connection.transaction():
-            mapper_cls = _native_mapping_class("TypedHyperedgeMapper")
-            if mapper_cls is not None and isinstance(connection, asyncpg.Connection):
-                return await map_hyperedge_rows_native(
-                    connection, stage, mapping, bindings, arguments, mapper_cls, _load_pair_mapper_inputs
-                )
-            if isinstance(bindings, _PreparedBindingRows):
-                return await map_hyperedge_rows_sql(connection, stage, mapping, bindings, arguments, _pair_binding_join)
-            original = await connection.fetchval("SHOW enable_nestloop")
-            await connection.execute("SET LOCAL enable_nestloop=off")
-            totals = await map_hyperedge_rows_sql(connection, stage, mapping, bindings, arguments, _pair_binding_join)
-            await connection.execute("SELECT set_config('enable_nestloop',$1,true)", original)
-            return totals
+        return await _map_hyperedge_graph_rows(
+            connection, stage, mapping, bindings, arguments, factored_interner=factored_interner
+        )
     async with connection.transaction():
         mapper_cls = _native_mapping_class("TypedPairMapper")
+        if (
+            factored_interner is not None
+            and mapper_cls is not None
+            and hasattr(mapper_cls, "finish_factored")
+            and isinstance(connection, asyncpg.Connection)
+        ):
+            return await _map_pair_rows_factored_native(
+                connection, stage, mapping, bindings, arguments, mapper_cls, factored_interner
+            )
         if mapper_cls is not None and isinstance(connection, asyncpg.Connection):
             return await _map_pair_rows_native(connection, stage, mapping, bindings, arguments, mapper_cls)
         if isinstance(bindings, _PreparedBindingRows):
@@ -918,7 +1004,7 @@ async def _prepare_mapping_offices(
     return mapping, approval, generation, arguments, bindings
 
 
-async def _finish_mapping(connection, prepared, address_source, matches, control_schema):
+async def _finish_mapping(connection, prepared, address_source, matches, control_schema, *, factored_interner=None):
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
     await _match_offices(connection, mapping, address_source, matches)
@@ -928,7 +1014,7 @@ async def _finish_mapping(connection, prepared, address_source, matches, control
     ):
         # Pair and provider mapping read no addresses; a large graph must not hold their locks.
         await commit_phase(connection)
-    totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments)
+    totals = await _map_pair_rows(connection, stage, mapping, bindings, arguments, factored_interner=factored_interner)
     await _map_provider_rows(connection, stage, mapping, bindings, arguments)
     if isinstance(bindings, _PreparedBindingRows) and is_phase_pinned(connection):
         await connection.execute("DROP TABLE IF EXISTS " + bindings.relation)
@@ -948,8 +1034,45 @@ async def _finish_mapping(connection, prepared, address_source, matches, control
     return mapping
 
 
+async def _finish_mapping_batch(
+    connection, prepared_mappings, address_source, matches, control_schema, *, has_membership_stage, factored_interner
+):
+    if isinstance(matches, VerifiedOfficeMatches) and phase_address_descriptor(connection, address_source) is not None:
+        # Batch verification already finished reading the address heap; release its locks before per-graph work.
+        await commit_phase(connection)
+    mappings = []
+    for selected in prepared_mappings:
+        mapped = await _finish_mapping(
+            connection,
+            selected,
+            address_source,
+            matches,
+            control_schema,
+            factored_interner=factored_interner,
+        )
+        if has_membership_stage:
+            # Truncate in the allocating savepoint to release the relation's storage now.
+            await connection.execute("TRUNCATE " + mapped.relation("offices"))
+        mappings.append(mapped)
+        await network_source_mapped()
+        if (
+            not isinstance(matches, VerifiedOfficeMatches)
+            and phase_address_descriptor(connection, address_source) is not None
+        ):
+            # A pinned build releases the address tables between graphs; the next graph re-resolves them.
+            await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
+    return mappings
+
+
 async def map_typed_graph_batch(
-    connection, inputs, *, address_source, runtime_roles, control_schema=None, membership_table=None
+    connection,
+    inputs,
+    *,
+    address_source,
+    runtime_roles,
+    control_schema=None,
+    membership_table=None,
+    factored_interner=None,
 ):
     """Resolve every approved office before scanning the pinned address snapshot once for this batch."""
     from process.network_fhir_typed_office_lookup import typed_office_lookup
@@ -977,24 +1100,12 @@ async def map_typed_graph_batch(
         async with typed_office_lookup(
             connection, office_names, address_source, owned_workspace=has_membership_stage
         ) as matches:
-            if (
-                isinstance(matches, VerifiedOfficeMatches)
-                and phase_address_descriptor(connection, address_source) is not None
-            ):
-                # Batch verification already finished reading the address heap; release its locks before per-graph work.
-                await commit_phase(connection)
-            mappings = []
-            for selected in prepared_mappings:
-                mapped = await _finish_mapping(connection, selected, address_source, matches, control_schema)
-                if has_membership_stage:
-                    # Truncate in the allocating savepoint to release the relation's storage now.
-                    await connection.execute("TRUNCATE " + mapped.relation("offices"))
-                mappings.append(mapped)
-                await network_source_mapped()
-                if (
-                    not isinstance(matches, VerifiedOfficeMatches)
-                    and phase_address_descriptor(connection, address_source) is not None
-                ):
-                    # A pinned build releases the address tables between graphs; the next graph re-resolves them.
-                    await commit_phase(connection, after_seconds=PAGE_COMMIT_SECONDS)
-        return mappings
+            return await _finish_mapping_batch(
+                connection,
+                prepared_mappings,
+                address_source,
+                matches,
+                control_schema,
+                has_membership_stage=has_membership_stage,
+                factored_interner=factored_interner,
+            )

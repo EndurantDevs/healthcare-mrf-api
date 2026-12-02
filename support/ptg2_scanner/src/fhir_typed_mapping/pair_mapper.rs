@@ -36,7 +36,6 @@ impl OfficeKeySet {
         }
     }
 
-    #[cfg(any(feature = "python", test))]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -60,9 +59,9 @@ impl OfficeKeySet {
     }
 
     #[inline]
-    pub(super) fn contains(&self, provider_id: &[u8], location_id: &[u8; 16]) -> bool {
+    pub(super) fn index_of(&self, provider_id: &[u8], location_id: &[u8; 16]) -> Option<usize> {
         if self.entries.is_empty() {
-            return false;
+            return None;
         }
         let hash = hash_provider_uuid(provider_id, location_id);
         let mask = self.heads.len() - 1;
@@ -74,12 +73,27 @@ impl OfficeKeySet {
             {
                 let start = entry.provider_off as usize;
                 if &self.arena[start..start + provider_id.len()] == provider_id {
-                    return true;
+                    return Some(idx);
                 }
             }
             cursor = self.next[idx];
         }
-        false
+        None
+    }
+
+    #[inline]
+    pub(super) fn entry_at(&self, idx: usize) -> (&[u8], &[u8; 16]) {
+        let entry = &self.entries[idx];
+        let start = entry.provider_off as usize;
+        (
+            &self.arena[start..start + entry.provider_len as usize],
+            &entry.location_id,
+        )
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, provider_id: &[u8], location_id: &[u8; 16]) -> bool {
+        self.index_of(provider_id, location_id).is_some()
     }
 
     pub(super) fn insert(
@@ -171,16 +185,17 @@ fn push_pair_span(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<PairSpan, &'stati
 pub struct TypedPairMapper {
     generation: Vec<u8>,
     approved_stream: CopyStreamState,
-    approved_by_key: HashMap<Box<[u8]>, Vec<i32>>,
+    pub(super) approved_by_key: HashMap<Box<[u8]>, Vec<i32>>,
     approved_row_count: usize,
     pub(super) has_duplicate_approved: bool,
 
     office_stream: CopyStreamState,
     pub(super) offices: OfficeKeySet,
 
-    chunk_stream: CopyStreamState,
+    pub(super) chunk_stream: CopyStreamState,
     chunk_arena: Vec<u8>,
     chunk_rows: Vec<BufferedPairRow>,
+    pub(super) factored: Option<super::factored_mapper::FactoredPairState>,
 
     pub(super) totals: PairMappingTotals,
 }
@@ -198,6 +213,7 @@ impl TypedPairMapper {
             chunk_stream: CopyStreamState::default(),
             chunk_arena: Vec::new(),
             chunk_rows: Vec::new(),
+            factored: None,
             totals: PairMappingTotals::default(),
         }
     }
@@ -529,6 +545,39 @@ impl TypedPairMapper {
             .detach(|| self.finish_chunk_copy_bytes_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         Ok((pyo3::types::PyBytes::new(py, &bytes).unbind(), mapped))
+    }
+
+    fn feed_pairs_factored_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        super::feed_py_chunk(py, chunk, |bytes| self.feed_pairs_factored_inner(bytes))
+    }
+
+    fn finish_pairs_factored_chunk(&mut self) -> pyo3::PyResult<()> {
+        self.finish_pairs_factored_chunk_inner()
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn finish_factored(
+        &mut self,
+        py: pyo3::Python<'_>,
+        interner: &mut super::factored_mapper::FactoredNetworkSetInterner,
+    ) -> pyo3::PyResult<usize> {
+        py.detach(|| self.finish_factored_inner(interner))
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn take_factored_office_copy_chunk<'py>(
+        &mut self,
+        py: pyo3::Python<'py>,
+        max_bytes: usize,
+    ) -> pyo3::PyResult<Option<pyo3::Bound<'py, pyo3::types::PyBytes>>> {
+        let chunk = py
+            .detach(|| self.take_factored_office_copy_chunk_inner(max_bytes))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(chunk.map(|bytes| pyo3::types::PyBytes::new(py, &bytes)))
     }
 
     fn totals<'py>(&self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::Py<pyo3::types::PyDict>> {

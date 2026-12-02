@@ -722,19 +722,26 @@ async def _previous_selection(connection, predecessor, relations, old_receipt):
     inventory, coverage, subjects, current_subjects, reviewed_subjects, missing = relations
     prior = storage_identifier(predecessor.schema_name)
     raw, lock_relations = await resolve_retained_source(connection, predecessor.schema_name)
-    effective = prior + ".network_membership"
+    is_factored = getattr(predecessor, "is_factored_membership", False)
+    effective = f"{prior}.network_slice_ref" if is_factored else f"{prior}.network_membership"
     if raw is None:
         _fail("baseline_unavailable")
     unique_locks = list(dict.fromkeys([*lock_relations, effective, f"{prior}.provider_location_binding"]))
     await connection.execute(f"LOCK TABLE {','.join(unique_locks)} IN ACCESS SHARE MODE NOWAIT")
-    if await connection.fetchval(f"""SELECT EXISTS(SELECT FROM {subjects} s JOIN {raw} m USING(network_id)
+    raw_networks = (
+        f"(SELECT DISTINCT u.network_id FROM ONLY {prior}.network_set_dict s "
+        "CROSS JOIN LATERAL unnest(s.network_ids) AS u(network_id))"
+        if is_factored
+        else raw
+    )
+    if await connection.fetchval(f"""SELECT EXISTS(SELECT FROM {subjects} s JOIN {raw_networks} m USING(network_id)
       WHERE s.supported AND s.slot IS NULL)"""):
         _fail("identity_ambiguous")
     # A target's complete historical subject must be unambiguous. Do not infer
     # whole-network disappearance from one FHIR binding in a mixed target.
     ambiguous = f"""SELECT network_id FROM {subjects} GROUP BY network_id
       HAVING bool_or(NOT supported OR slot IS NULL) OR count(DISTINCT(slot,organization_id))<>1"""
-    prior_missing = f"""SELECT DISTINCT m.network_id FROM {raw} m
+    prior_missing = f"""SELECT DISTINCT m.network_id FROM {raw_networks} m
       WHERE EXISTS(SELECT FROM {subjects} s WHERE s.network_id=m.network_id AND s.supported AND s.slot IS NOT NULL)
       AND m.network_id NOT IN ({ambiguous})
       AND NOT EXISTS(SELECT FROM {subjects} s JOIN {coverage} c
@@ -786,7 +793,13 @@ async def _select_missing_networks(connection, relations, previous_selection, ap
 
 def _carry_queries(predecessor, missing, raw, address_relation=None):
     """Select the complete raw backing and only its exact provider/site/address tuples."""
+    from process.network_factored_membership import factored_expanded_memberships_sql
+
     prior = storage_identifier(predecessor.schema_name)
+    is_factored = getattr(predecessor, "is_factored_membership", False)
+    if is_factored:
+        expanded = factored_expanded_memberships_sql(predecessor.schema_name)
+        raw = expanded if raw == expanded else raw
     membership_query = f"SELECT m.* FROM {raw} m JOIN {missing} ids USING(network_id)"
     binding_query = f"""SELECT DISTINCT b.* FROM {prior}.provider_location_binding b
       WHERE EXISTS(SELECT FROM {missing})

@@ -59,12 +59,24 @@ async def _has_pair_key_index(connection, relation, *, primary=False):
 
 async def has_binding_domain_difference(connection, receipt, carrier):
     """Compare the complete binding set in indexed ranges, including expected-only tails."""
+    from process.network_factored_membership import FACTORED_MEMBERSHIP_TABLE, FACTORED_SET_DICT_TABLE
     from process.registry_source_retention import resolve_retained_source
 
     namespace = _identifier(receipt.target.schema_name)
     source_sql, physical_relations = await resolve_retained_source(connection, receipt.target.schema_name)
     actual_relation = namespace + ".provider_location_binding"
-    required_relations = () if source_sql is None else tuple(rel for rel in physical_relations if rel in source_sql)
+    factored_relation = f"{namespace}.{FACTORED_MEMBERSHIP_TABLE}"
+    set_dict_relation = f"{namespace}.{FACTORED_SET_DICT_TABLE}"
+    if factored_relation in physical_relations:
+        # Binding domain parity compares only (provider_system, provider_id, location_id) keys.
+        source_sql = factored_relation
+        required_relations = (factored_relation,)
+    else:
+        required_relations = (
+            ()
+            if source_sql is None
+            else tuple(rel for rel in physical_relations if rel in source_sql and rel != set_dict_relation)
+        )
     has_pair_indexes = source_sql is not None and bool(required_relations)
     for relation in required_relations:
         if not await _has_pair_key_index(connection, relation):

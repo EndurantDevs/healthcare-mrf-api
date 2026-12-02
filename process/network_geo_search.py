@@ -212,17 +212,27 @@ def _artifact_batch_arms(layout, keyset_predicate, range_predicate, *, is_single
             dict_table = compact_identifier(artifact.schema_name) + ".network_office_dict"
             key_pages.append(
                 f"(SELECT edge.location_key FROM ONLY {dict_table} edge "
-                f"WHERE {keyset_predicate} ORDER BY edge.location_key LIMIT {_BATCH_ROWS})"
+                f"WHERE {keyset_predicate} AND ${index}::uuid IS NOT NULL ORDER BY edge.location_key LIMIT {_BATCH_ROWS})"
             )
-            memberships.append(
-                f"""SELECT d.location_key,ref.network_id FROM bounds
-                  CROSS JOIN LATERAL (SELECT d.office_id,d.location_key FROM ONLY {dict_table} d
-                    WHERE {range_predicate.replace("edge.", "d.")} OFFSET 0) d
-                  JOIN key_page kp ON kp.location_key=d.location_key
-                  JOIN ONLY {_qualified(layout.ref_map)} ref ON ref.artifact_candidate_id=${index}::uuid
-                    AND ref.office_bucket=(get_byte(sha256(convert_to(d.location_key,'UTF8')),0)&63)
-                    AND d.office_id=ANY(ref.office_ids)"""
-            )
+            if layout.has_dict_network_ids:
+                memberships.append(
+                    f"""SELECT d.location_key,n.network_id FROM bounds
+                      CROSS JOIN LATERAL (SELECT d.location_key,d.network_ids FROM ONLY {dict_table} d
+                        WHERE {range_predicate.replace("edge.", "d.")} AND ${index}::uuid IS NOT NULL OFFSET 0) d
+                      JOIN key_page kp ON kp.location_key=d.location_key
+                      CROSS JOIN LATERAL unnest(d.network_ids) AS n(network_id)"""
+                )
+            else:
+                memberships.append(
+                    f"""SELECT d.location_key,ref.network_id FROM bounds
+                      CROSS JOIN LATERAL (SELECT d.office_id,d.location_key FROM ONLY {dict_table} d
+                        WHERE {range_predicate.replace("edge.", "d.")} AND ${index}::uuid IS NOT NULL OFFSET 0) d
+                      JOIN key_page kp ON kp.location_key=d.location_key
+                      JOIN ONLY {_qualified(layout.ref_map)} ref
+                        ON ref.artifact_candidate_id=${index}::uuid
+                       AND ref.office_bucket=(get_byte(sha256(convert_to(d.location_key,'UTF8')),0)&63)::integer
+                       AND d.office_id=ANY(ref.office_ids)"""
+                )
             continue
         edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
         key_pages.append(
@@ -241,6 +251,22 @@ def _artifact_batch_arms(layout, keyset_predicate, range_predicate, *, is_single
     return key_pages, memberships
 
 
+def _v2_single_artifact_batch_ctes(layout, columns, keyset_predicate, office_arms):
+    dict_table = compact_identifier(layout.artifacts[0].schema_name) + ".network_office_dict"
+    return f"""key_page AS MATERIALIZED (
+      SELECT edge.location_key,edge.network_ids AS canonical_network_ids FROM ONLY {dict_table} edge
+      WHERE {keyset_predicate} AND $2::uuid IS NOT NULL ORDER BY edge.location_key LIMIT {_BATCH_ROWS}
+    ), bounds AS MATERIALIZED (SELECT min(location_key) AS first_key, max(location_key) AS last_key FROM key_page),
+    key_arr AS MATERIALIZED (
+      SELECT coalesce(array_agg(location_key ORDER BY location_key),'{{}}'::text[]) AS keys FROM key_page
+    ), addr_page AS (
+      SELECT {columns} FROM key_arr ka CROSS JOIN LATERAL ({office_arms}) a
+    ), expected AS MATERIALIZED (
+      SELECT {columns},{_GEO} AS geo,kp.canonical_network_ids
+      FROM key_page kp JOIN addr_page a ON a.location_key=kp.location_key
+    )"""
+
+
 def _batch_ctes(layout, *, has_after=False):
     """Read one ordered key range across the selected edge artifacts."""
     columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
@@ -251,6 +277,18 @@ def _batch_ctes(layout, *, has_after=False):
         else f"{keyset_predicate} AND edge.location_key>=bounds.first_key AND edge.location_key<=bounds.last_key"
     )
     is_single_artifact = len(layout.artifacts) == 1
+    base_arm = f"""SELECT {columns} FROM ONLY {_qualified(layout.base)} a
+      WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
+    if layout.custom is None:
+        office_arms = f"({base_arm} OFFSET 0)"
+    else:
+        custom = _qualified(layout.custom)
+        office_arms = (
+            f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
+            f"UNION ALL (SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
+        )
+    if layout.has_dict_network_ids and is_single_artifact:
+        return _v2_single_artifact_batch_ctes(layout, columns, keyset_predicate, office_arms)
     key_pages, memberships = _artifact_batch_arms(
         layout, keyset_predicate, range_predicate, is_single_artifact=is_single_artifact
     )
@@ -266,16 +304,6 @@ def _batch_ctes(layout, *, has_after=False):
     membership_sql = (
         " UNION ALL ".join(memberships) or "SELECT NULL::text AS location_key,NULL::integer AS network_id WHERE FALSE"
     )
-    base_arm = f"""SELECT {columns} FROM ONLY {_qualified(layout.base)} a
-      WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
-    if layout.custom is None:
-        office_arms = f"({base_arm} OFFSET 0)"
-    else:
-        custom = _qualified(layout.custom)
-        office_arms = (
-            f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
-            f"UNION ALL (SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
-        )
     return f"""key_page AS MATERIALIZED (
       {key_page_body}
     ), bounds AS MATERIALIZED (SELECT min(location_key) AS first_key, max(location_key) AS last_key FROM key_page),
@@ -326,7 +354,9 @@ async def _insert_projection(connection, target_table, layout):
             statements = _projection_statements(target_table, layout)
 
 
-def _single_artifact_page_sql(target_table, net_agg_table, layout, *, has_after=False):
+def _single_artifact_page_sql(
+    target_table, net_agg_table, layout, *, has_after=False, networks_column="canonical_network_ids"
+):
     """Project one ordered batch of pre-aggregated location network arrays against pinned addresses."""
     columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
     target_columns = ",".join(compact_identifier(name) for name in _COLUMNS)
@@ -342,7 +372,7 @@ def _single_artifact_page_sql(target_table, net_agg_table, layout, *, has_after=
             f"UNION ALL (SELECT {columns} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
         )
     return f"""WITH networks AS MATERIALIZED (
-      SELECT location_key,canonical_network_ids FROM {net_agg_table}
+      SELECT location_key,{networks_column} AS canonical_network_ids FROM {net_agg_table}
       WHERE {key_predicate} ORDER BY location_key LIMIT {_BATCH_ROWS}
     ), bounds AS MATERIALIZED (
       SELECT max(location_key) AS last_key FROM networks
@@ -361,61 +391,71 @@ def _single_artifact_page_sql(target_table, net_agg_table, layout, *, has_after=
     FROM (SELECT count(*) AS row_count FROM inserted) accepted"""
 
 
-async def _insert_single_artifact_projection(connection, target_schema, target_table, layout):
-    """Aggregate one artifact's edge-to-network arrays in one parallel pass before paging addresses."""
+async def _page_single_artifact_relation(connection, target_table, relation_sql, layout, *, networks_column):
     from process import network_phase_transactions as phases
 
+    statements = tuple(
+        _single_artifact_page_sql(
+            target_table, relation_sql, layout, has_after=has_after, networks_column=networks_column
+        )
+        for has_after in (False, True)
+    )
+    after, total = None, 0
+    while True:
+        outcome = await connection.fetchrow(statements[after is not None], after)
+        _require(outcome["differs"] is False)
+        if outcome["last_key"] is None:
+            return total
+        _require(after is None or outcome["last_key"] != after)
+        after, total = outcome["last_key"], total + outcome["row_count"]
+        await phases.commit_phase(connection, after_seconds=phases.PAGE_COMMIT_SECONDS)
+        base = await phases.phase_address_heap(connection, layout.base)
+        if base != layout.base:
+            layout = replace_compact_layout_base(layout, base)
+            statements = tuple(
+                _single_artifact_page_sql(
+                    target_table, relation_sql, layout, has_after=has_after, networks_column=networks_column
+                )
+                for has_after in (False, True)
+            )
+
+
+def _single_artifact_net_agg_sql(net_agg, layout, artifact):
+    if layout.slice_contract_version == 2:
+        dict_table = compact_identifier(artifact.schema_name) + ".network_office_dict"
+        return f"""CREATE UNLOGGED TABLE {net_agg} AS
+        SELECT d.location_key, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
+        FROM ONLY {_qualified(layout.ref_map)} r
+        CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id)
+        JOIN ONLY {dict_table} d ON d.office_id=o.office_id
+        WHERE r.artifact_candidate_id=$1::uuid
+        GROUP BY d.location_key"""
+    edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
+    return f"""CREATE UNLOGGED TABLE {net_agg} AS
+    SELECT e.location_key, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
+    FROM ONLY {edge_table} e
+    JOIN ONLY {_qualified(layout.ref_map)} r ON r.slice_id=e.slice_id
+    WHERE r.artifact_candidate_id=$1::uuid
+    GROUP BY e.location_key"""
+
+
+async def _insert_single_artifact_projection(connection, target_schema, target_table, layout):
+    """Aggregate one artifact's edge-to-network arrays in one parallel pass before paging addresses."""
     artifact = layout.artifacts[0]
+    if layout.has_dict_network_ids:
+        dict_table = "ONLY " + compact_identifier(artifact.schema_name) + ".network_office_dict"
+        return await _page_single_artifact_relation(
+            connection, target_table, dict_table, layout, networks_column="network_ids"
+        )
     net_agg = compact_identifier(target_schema) + "." + compact_identifier(TABLE + "_net_agg")
     await connection.execute(f"DROP TABLE IF EXISTS {net_agg}")
     try:
-        if layout.slice_contract_version == 2:
-            dict_table = compact_identifier(artifact.schema_name) + ".network_office_dict"
-            await connection.execute(
-                f"""CREATE UNLOGGED TABLE {net_agg} AS
-                SELECT d.location_key, agg.canonical_network_ids
-                FROM (
-                  SELECT o.office_id, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
-                  FROM ONLY {_qualified(layout.ref_map)} r
-                  CROSS JOIN LATERAL unnest(r.office_ids) AS o(office_id)
-                  WHERE r.artifact_candidate_id=$1::uuid
-                  GROUP BY o.office_id
-                ) agg
-                JOIN ONLY {dict_table} d ON d.office_id=agg.office_id""",
-                UUID(artifact.candidate_id),
-            )
-        else:
-            edge_table = compact_identifier(artifact.schema_name) + ".network_office_edge"
-            await connection.execute(
-                f"""CREATE UNLOGGED TABLE {net_agg} AS
-                SELECT e.location_key, array_agg(DISTINCT r.network_id ORDER BY r.network_id) AS canonical_network_ids
-                FROM ONLY {edge_table} e
-                JOIN ONLY {_qualified(layout.ref_map)} r ON r.slice_id=e.slice_id
-                WHERE r.artifact_candidate_id=$1::uuid
-                GROUP BY e.location_key""",
-                UUID(artifact.candidate_id),
-            )
+        await connection.execute(_single_artifact_net_agg_sql(net_agg, layout, artifact), UUID(artifact.candidate_id))
         await connection.execute(f"ALTER TABLE {net_agg} ADD PRIMARY KEY (location_key)")
         await connection.execute(f"ANALYZE {net_agg}")
-        statements = tuple(
-            _single_artifact_page_sql(target_table, net_agg, layout, has_after=has_after) for has_after in (False, True)
+        return await _page_single_artifact_relation(
+            connection, target_table, net_agg, layout, networks_column="canonical_network_ids"
         )
-        after, total = None, 0
-        while True:
-            outcome = await connection.fetchrow(statements[after is not None], after)
-            _require(outcome["differs"] is False)
-            if outcome["last_key"] is None:
-                return total
-            _require(after is None or outcome["last_key"] != after)
-            after, total = outcome["last_key"], total + outcome["row_count"]
-            await phases.commit_phase(connection, after_seconds=phases.PAGE_COMMIT_SECONDS)
-            base = await phases.phase_address_heap(connection, layout.base)
-            if base != layout.base:
-                layout = replace_compact_layout_base(layout, base)
-                statements = tuple(
-                    _single_artifact_page_sql(target_table, net_agg, layout, has_after=has_after)
-                    for has_after in (False, True)
-                )
     finally:
         await connection.execute(f"DROP TABLE IF EXISTS {net_agg}")
 

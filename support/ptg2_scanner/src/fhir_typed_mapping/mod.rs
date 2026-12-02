@@ -8,6 +8,7 @@
 //!   evidence hashing, and binary COPY membership encoding across bounded `Tid Range Scan` chunks.
 
 mod array_codec;
+pub(crate) mod factored_mapper;
 mod hyperedge_mapper;
 mod hyperedge_producer;
 #[cfg(feature = "python")]
@@ -26,11 +27,13 @@ mod streaming_capture_tests;
 #[cfg(test)]
 mod tests;
 
+pub use factored_mapper::FactoredNetworkSetInterner;
 pub use hyperedge_mapper::TypedHyperedgeMapper;
 pub use hyperedge_producer::TypedHyperedgeProducer;
 pub use office_inputs::TypedOfficeInputCollector;
 pub use office_verifier::TypedOfficeMatchVerifier;
 pub use pair_mapper::{PairMappingTotals, TypedPairMapper};
+pub(crate) use pair_producer::feed_copy_rows;
 pub use pair_producer::TypedPairProducer;
 pub use streaming_capture::{
     FeedPageStatus, StreamingCaptureConfig, StreamingCaptureCounts, StreamingTypedHyperedgeCapture,

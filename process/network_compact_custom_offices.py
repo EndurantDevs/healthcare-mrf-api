@@ -348,7 +348,12 @@ async def _expected_bindings(connection, receipt, expected, binding_table, bindi
     if binding_table is None:
         _require(receipt.custom_pair_count == 0, "binding_identity_changed")
         return
-    source_sql, _ = await resolve_retained_source(connection, receipt.target.schema_name)
+    from process.network_factored_membership import FACTORED_MEMBERSHIP_TABLE
+
+    source_sql, physical_relations = await resolve_retained_source(connection, receipt.target.schema_name)
+    factored_relation = f"{_identifier(receipt.target.schema_name)}.{FACTORED_MEMBERSHIP_TABLE}"
+    if factored_relation in physical_relations:
+        source_sql = factored_relation
     outside_source = (
         f"NOT EXISTS(SELECT FROM {source_sql} source WHERE "
         "(source.provider_system,source.provider_id,source.location_id)="

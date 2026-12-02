@@ -260,6 +260,101 @@ _SOURCE_MEMBERSHIP_PROVIDERS_SQL = (
 )
 
 
+_FACTORED_SELECTED_MEMBERSHIPS_SQL = """  SELECT DISTINCT member.provider_system,member.provider_id,member.location_id
+  FROM (
+    SELECT m.provider_system,m.provider_id,m.location_id,m.network_set_id
+    FROM ONLY {namespace}.network_office_membership m
+    WHERE $2::text IS NOT NULL AND (m.provider_system,m.provider_id)=($2,$3)
+    UNION ALL
+    SELECT m.provider_system,m.provider_id,m.location_id,m.network_set_id
+    FROM (
+      SELECT DISTINCT d.location_key
+      FROM ONLY {namespace}.network_slice_ref ref
+      CROSS JOIN LATERAL unnest(ref.office_ids) AS o(office_id)
+      JOIN ONLY {namespace}.network_office_dict d ON d.office_id=o.office_id
+      WHERE $2::text IS NULL AND ref.network_id=ANY($1::text::integer[])
+    ) keys
+    JOIN ONLY {namespace}.provider_location_binding b ON b.location_key=keys.location_key
+    JOIN ONLY {namespace}.network_office_membership m
+      ON (m.provider_system,m.provider_id,m.location_id)=(b.provider_system,b.provider_id,b.location_id)
+  ) member
+  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id
+  WHERE nset.network_ids && $1::text::integer[]"""
+
+
+_FACTORED_QUERY_REPLACEMENTS = (
+    (
+        "  SELECT DISTINCT provider_system,provider_id,location_id FROM ONLY {namespace}.network_membership\n"
+        "  WHERE network_id=ANY($1::text::integer[])\n"
+        "    AND ($2::text IS NULL OR (provider_system,provider_id)=($2,$3))",
+        _FACTORED_SELECTED_MEMBERSHIPS_SQL,
+    ),
+    (
+        "  SELECT DISTINCT provider_system,provider_id FROM ONLY {namespace}.network_membership\n"
+        "  WHERE network_id=ANY($1::text::integer[])",
+        """  SELECT DISTINCT b.provider_system,b.provider_id
+  FROM (
+    SELECT DISTINCT d.location_key
+    FROM ONLY {namespace}.network_slice_ref ref
+    CROSS JOIN LATERAL unnest(ref.office_ids) AS o(office_id)
+    JOIN ONLY {namespace}.network_office_dict d ON d.office_id=o.office_id
+    WHERE ref.network_id=ANY($1::text::integer[])
+  ) keys
+  JOIN ONLY {namespace}.provider_location_binding b ON b.location_key=keys.location_key
+  WHERE EXISTS(
+    SELECT 1 FROM ONLY {namespace}.network_office_membership m
+    JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=m.network_set_id
+    WHERE (m.provider_system,m.provider_id,m.location_id)=(b.provider_system,b.provider_id,b.location_id)
+      AND nset.network_ids && $1::text::integer[]
+  )""",
+    ),
+    (
+        "  WHERE EXISTS(SELECT 1 FROM ONLY {namespace}.network_membership member\n"
+        "    WHERE (member.provider_system,member.provider_id,member.location_id)\n"
+        "      =(binding.provider_system,binding.provider_id,binding.location_id)\n"
+        "      AND member.network_id=ANY({selected_network_ids}))",
+        "  WHERE EXISTS(SELECT 1 FROM ONLY {namespace}.network_office_membership member\n"
+        "    JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id\n"
+        "    WHERE (member.provider_system,member.provider_id,member.location_id)\n"
+        "      =(binding.provider_system,binding.provider_id,binding.location_id)\n"
+        "      AND nset.network_ids && {selected_network_ids})",
+    ),
+    (
+        "  FROM page_identities page JOIN ONLY {namespace}.network_membership member USING(provider_system,provider_id)\n"
+        "  WHERE member.network_id=ANY($1::text::integer[])",
+        "  FROM page_identities page JOIN ONLY {namespace}.network_office_membership member USING(provider_system,provider_id)\n"
+        "  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id\n"
+        "  WHERE nset.network_ids && $1::text::integer[]",
+    ),
+    (
+        "  FROM page_identities page JOIN ONLY {namespace}.network_membership member USING(provider_system,provider_id)\n"
+        "  JOIN ONLY {namespace}.provider_location_binding qualifying_binding\n"
+        "    ON (qualifying_binding.provider_system,qualifying_binding.provider_id,qualifying_binding.location_id)\n"
+        "      =(member.provider_system,member.provider_id,member.location_id)\n"
+        "  JOIN qualifying_addresses qualified_address\n"
+        "    ON (qualified_address.location_key,qualified_address.entity_type,qualified_address.entity_id)\n"
+        "      =(qualifying_binding.location_key,qualifying_binding.entity_type,qualifying_binding.entity_id)\n"
+        "  WHERE member.network_id=ANY($1::text::integer[])",
+        "  FROM page_identities page JOIN ONLY {namespace}.network_office_membership member USING(provider_system,provider_id)\n"
+        "  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id\n"
+        "  JOIN ONLY {namespace}.provider_location_binding qualifying_binding\n"
+        "    ON (qualifying_binding.provider_system,qualifying_binding.provider_id,qualifying_binding.location_id)\n"
+        "      =(member.provider_system,member.provider_id,member.location_id)\n"
+        "  JOIN qualifying_addresses qualified_address\n"
+        "    ON (qualified_address.location_key,qualified_address.entity_type,qualified_address.entity_id)\n"
+        "      =(qualifying_binding.location_key,qualifying_binding.entity_type,qualifying_binding.entity_id)\n"
+        "  WHERE nset.network_ids && $1::text::integer[]",
+    ),
+)
+
+
+def _factored_query(query):
+    """Rewrite flat `network_membership` references to factored v2 office tables."""
+    for old, new in _FACTORED_QUERY_REPLACEMENTS:
+        query = query.replace(old, new, 1)
+    return query
+
+
 def _selector(provider_system, provider_id):
     if (
         type(provider_system) is not str
@@ -481,6 +576,8 @@ def _provider_query(manifest, network_ids, selector, office_filters, minimum):
     sql_fields_by_name["address_membership"] = (
         "TRUE" if manifest.compact_layout is not None else "canonical_network_ids && $1::text::integer[]"
     )
+    if manifest.is_factored_membership:
+        query = _factored_query(query)
     return query.format(**sql_fields_by_name), arguments
 
 

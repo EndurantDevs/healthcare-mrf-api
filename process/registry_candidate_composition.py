@@ -1519,7 +1519,9 @@ async def _prepare_preserved_address_inputs(inputs, recipes, preservation, reque
     return verified_inputs, phase_artifact
 
 
-async def _stage_selected_sources(inputs, recipes, request_id, control_schema, revision, inventory, verified_inputs):
+async def _stage_selected_sources(
+    inputs, recipes, request_id, control_schema, revision, inventory, verified_inputs, *, allow_factored=False
+):
     from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
 
     connection, approved, office_authority = inputs.connection, inputs.approved, inputs.office_context
@@ -1545,9 +1547,40 @@ async def _stage_selected_sources(inputs, recipes, request_id, control_schema, r
             else None,
             source_witness_runtime=inputs.source_witness_runtime,
             independent_storage=revision == 4 and inputs.independent_storage,
+            factored_storage=allow_factored,
         ),
     )
     return source_stage
+
+
+def _can_use_factored_stage(inputs, revision, preservation) -> bool:
+    return revision == 4 and inputs.independent_storage and inputs.approved.total_rows == 0 and preservation is None
+
+
+async def _should_use_factored_stage(inputs, request_scope, control_schema, revision, preservation) -> bool:
+    if revision != 4:
+        return False
+    from process.registry_composition_resume import (
+        RegistryCompositionResumeError,
+        resolve_registered_retention_resume,
+    )
+
+    request_id, expected_head = request_scope
+    can_factor = _can_use_factored_stage(inputs, revision, preservation)
+    registered_retention = await resolve_registered_retention_resume(
+        inputs.connection,
+        request_id,
+        inputs.approved.approved_revision,
+        expected_head,
+        control_schema=control_schema,
+    )
+    if registered_retention is None:
+        return can_factor
+    if registered_retention == 3:
+        if not can_factor:
+            raise RegistryCompositionResumeError("registry_composition_resume_factored_unavailable")
+        return True
+    return False
 
 
 async def _prepare_selected_source_stage(
@@ -1557,20 +1590,14 @@ async def _prepare_selected_source_stage(
     request_id, expected_head = request_scope
     retained, recipes, has_selection_changed = selection
     connection, approved, office_authority = inputs.connection, inputs.approved, inputs.office_context
-    source_manifest = inputs.source_manifest
     if initial_recipes:
         await _require_introduced_offices(
-            connection,
-            (retained, recipes),
-            approved,
-            control_schema,
-            office_authority,
-            inventory=inventory,
+            connection, (retained, recipes), approved, control_schema, office_authority, inventory=inventory
         )
     runtime = inputs.source_witness_runtime
     preservation = await _prepare_preservation(
         connection,
-        source_manifest,
+        inputs.source_manifest,
         recipes,
         approved.approved_revision,
         (request_id, expected_head, control_schema),
@@ -1584,9 +1611,17 @@ async def _prepare_selected_source_stage(
     from process.network_phase_transactions import commit_phase, held_phase, is_phase_pinned
 
     # Preservation keeps transaction-scoped tables through staging, so its build cannot commit early.
+    allow_factored = await _should_use_factored_stage(inputs, request_scope, control_schema, revision, preservation)
     with held_phase(connection) if preservation is not None else nullcontext():
         source_stage = await _stage_selected_sources(
-            inputs, recipes, request_id, control_schema, revision, inventory, verified_inputs
+            inputs,
+            recipes,
+            request_id,
+            control_schema,
+            revision,
+            inventory,
+            verified_inputs,
+            allow_factored=allow_factored,
         )
     if preservation is None and is_phase_pinned(connection):
         # Mapping read the pinned heap; the remaining composition does not. Unpinned builds keep one snapshot.
@@ -1594,11 +1629,7 @@ async def _prepare_selected_source_stage(
     if inputs.independent_storage and revision == 4:
         generations_by_source[INDEPENDENT_STORAGE_KEY] = INDEPENDENT_STORAGE
     _bind_composition_stage(
-        generations_by_source,
-        source_stage,
-        bool(initial_recipes),
-        has_selection_changed,
-        inventory,
+        generations_by_source, source_stage, bool(initial_recipes), has_selection_changed, inventory
     )
     source_stage, preservation_sha256 = await _source_preservation(connection, source_stage, preservation)
     if preservation_sha256 is not None:

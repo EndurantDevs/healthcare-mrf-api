@@ -75,6 +75,27 @@ async def _assert_autovacuum_disabled(connection, schema_name, table_names):
         assert entry["reloptions"] is not None and "autovacuum_enabled=false" in entry["reloptions"]
 
 
+async def _create_v2_dict_table(connection, namespace, edge_union):
+    await connection.execute(
+        f"""CREATE TABLE {namespace}.network_office_dict(
+            office_id integer PRIMARY KEY,
+            location_key varchar(64) NOT NULL,
+            network_ids integer[] NOT NULL CHECK (cardinality(network_ids) > 0 AND array_position(network_ids, NULL) IS NULL)
+        ) WITH (autovacuum_enabled = false)"""
+    )
+    await connection.execute(
+        f"""INSERT INTO {namespace}.network_office_dict(office_id,location_key,network_ids)
+        SELECT row_number() OVER (ORDER BY location_key COLLATE "C")::integer, location_key, network_ids
+        FROM (
+          SELECT location_key, array_agg(DISTINCT network_id ORDER BY network_id) AS network_ids
+          FROM ({edge_union}) all_edges GROUP BY location_key
+        ) keys"""
+    )
+    await connection.execute(
+        f"CREATE UNIQUE INDEX network_office_dict_location_idx ON {namespace}.network_office_dict(location_key)"
+    )
+
+
 async def _convert_layout_to_v2(connection, source_layout, target_schema, target_candidate_id):
     """Build an equivalent self-contained slice contract v2 schema alongside an existing v1 layout."""
     namespace = '"' + target_schema + '"'
@@ -87,20 +108,7 @@ async def _convert_layout_to_v2(connection, source_layout, target_schema, target
         f"WHERE r.artifact_candidate_id='{artifact.candidate_id}'::uuid"
         for artifact in source_layout.artifacts
     )
-    await connection.execute(
-        f"""CREATE TABLE {namespace}.network_office_dict(
-            office_id integer PRIMARY KEY,
-            location_key varchar(64) NOT NULL
-        ) WITH (autovacuum_enabled = false)"""
-    )
-    await connection.execute(
-        f"""INSERT INTO {namespace}.network_office_dict(office_id,location_key)
-        SELECT row_number() OVER (ORDER BY location_key COLLATE "C")::integer, location_key
-        FROM (SELECT DISTINCT location_key FROM ({edge_union}) all_edges) keys"""
-    )
-    await connection.execute(
-        f"CREATE UNIQUE INDEX network_office_dict_location_idx ON {namespace}.network_office_dict(location_key)"
-    )
+    await _create_v2_dict_table(connection, namespace, edge_union)
     await connection.execute(
         f"""CREATE TABLE {namespace}.network_slice_ref(
             network_id integer NOT NULL,
@@ -132,6 +140,7 @@ async def _convert_layout_to_v2(connection, source_layout, target_schema, target
             source_layout.custom,
         ),
         2,
+        has_dict_network_ids=True,
     )
 
 

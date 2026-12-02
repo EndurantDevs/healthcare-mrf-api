@@ -92,6 +92,33 @@ SELECT bounded,CASE WHEN bounded THEN
  (SELECT coalesce(jsonb_agg(document ORDER BY document::text),'[]'::jsonb)::text FROM documents)
  END AS facts_json FROM bounds"""
 
+_FACTORED_READ_SQL = _READ_SQL.replace(
+    """member_rows AS MATERIALIZED (
+ SELECT DISTINCT office.npi,office.address_key::text AS address_key,member.network_id,member.provider_system,
+   member.provider_id,member.location_id::text AS location_id,member.evidence_id
+ FROM offices office JOIN {candidate}.network_membership member
+ ON (member.provider_system,member.provider_id,member.location_id)=
+    (office.provider_system,office.provider_id,office.location_id)
+ WHERE NOT member.network_id=ANY(CAST(:metadata_excluded AS integer[]))
+ AND (CAST(:metadata_selected AS integer[]) IS NULL OR member.network_id=ANY(CAST(:metadata_selected AS integer[])))
+)""",
+    """member_rows AS MATERIALIZED (
+ SELECT DISTINCT office.npi,office.address_key::text AS address_key,net.network_id,member.provider_system,
+   member.provider_id,member.location_id::text AS location_id,
+   encode(sha256(convert_to(concat_ws(':','factored',member.network_set_id,net.network_id,
+     member.provider_system,member.provider_id,member.location_id),'UTF8')),'hex') AS evidence_id
+ FROM offices office
+ JOIN ONLY {candidate}.network_office_membership member
+ ON (member.provider_system,member.provider_id,member.location_id)=
+    (office.provider_system,office.provider_id,office.location_id)
+ JOIN ONLY {candidate}.network_set_dict nset ON nset.network_set_id=member.network_set_id
+ CROSS JOIN LATERAL unnest(nset.network_ids) AS net(network_id)
+ WHERE NOT net.network_id=ANY(CAST(:metadata_excluded AS integer[]))
+ AND (CAST(:metadata_selected AS integer[]) IS NULL OR net.network_id=ANY(CAST(:metadata_selected AS integer[])))
+)""",
+    1,
+)
+
 
 def _unavailable():
     return RegistryNetworkCatalogError("registry_network_catalog_source_unavailable")
@@ -235,7 +262,8 @@ async def _read_memberships(session, manifest, copies_by_office, scope, include_
             if networks is not None
             else _APPROVED_FACT_ROWS.format(control=_identifier(registry_schema()))
         )
-        statement = _READ_SQL.format(
+        read_template = _FACTORED_READ_SQL if manifest.is_factored_membership else _READ_SQL
+        statement = read_template.format(
             addresses=scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True),
             candidate=_identifier(manifest.schema_name),
             fact_rows=fact_rows,

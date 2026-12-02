@@ -196,9 +196,21 @@ def _validated_replay(candidate, scope_report):
     return original_report
 
 
-async def _native_accounting(connection, membership_table, control_schema, candidate_id, *, prepared_work_table=None):
+async def _native_accounting(
+    connection,
+    membership_table,
+    control_schema,
+    candidate_id,
+    *,
+    prepared_work_table=None,
+    factored_schema=None,
+):
     from process.network_phase_transactions import build_settings_scope
 
+    if factored_schema is not None:
+        from process.network_factored_membership import factored_native_accounting
+
+        return await factored_native_accounting(connection, factored_schema, control_schema, candidate_id)
     qualified_control = _identifier(control_schema)
     if prepared_work_table is not None:
         async with build_settings_scope(connection):
@@ -265,9 +277,23 @@ def _validation_report(scope_report, address_counts, native_counts):
     return report_by_field
 
 
-async def _address_accounting(connection, copy_target, candidate, office_sources, relations):
+async def _address_accounting(connection, copy_target, candidate, address_source, office_sources, relations):
+    from process.network_compact_offices import CompactOfficeSources
+    from process.network_factored_membership import (
+        is_factored_membership_candidate,
+        prepare_factored_accounting_work,
+    )
     from process.registry_typed_membership_parity import is_typed_candidate
 
+    if is_factored_membership_candidate(candidate):
+        effective_offices = office_sources if office_sources is not None else CompactOfficeSources(address_source)
+        prepared_work = await prepare_factored_accounting_work(
+            connection,
+            _identifier(copy_target.schema_name),
+            effective_offices,
+            for_preparation=office_sources is not None,
+        )
+        return prepared_work[1], prepared_work if office_sources is not None else None
     if office_sources is not None and is_typed_candidate(candidate):
         from process.network_typed_membership_accounting import prepare_accounting_work
 
@@ -292,8 +318,19 @@ def _carry_prepared_metadata(candidate, report):
 
 async def _ensure_validation_indexes(connection, candidate_by_field, membership_table, binding_table):
     from process.network_compact_layout import is_independent_network_candidate
+    from process.network_factored_membership import (
+        FACTORED_MEMBERSHIP_TABLE,
+        FACTORED_SET_DICT_TABLE,
+        is_factored_membership_candidate,
+    )
     from process.registry_typed_membership_parity import is_typed_candidate
 
+    if is_factored_membership_candidate(candidate_by_field):
+        schema = _identifier(candidate_by_field["schema_name"])
+        await connection.execute(
+            f"LOCK TABLE {schema}.{FACTORED_MEMBERSHIP_TABLE},{schema}.{FACTORED_SET_DICT_TABLE},{binding_table} IN SHARE MODE"
+        )
+        return
     await connection.execute(f"LOCK TABLE {membership_table},{binding_table} IN SHARE MODE")
     if not is_typed_candidate(candidate_by_field):
         await connection.execute(
@@ -310,14 +347,43 @@ async def _ensure_validation_indexes(connection, candidate_by_field, membership_
     )
 
 
+async def _native_counts_for_candidate(
+    connection, candidate_by_field, membership_table, candidate_schema, control_schema, candidate_id, prepared_work
+):
+    from process.network_factored_membership import PreparedFactoredSlices, is_factored_membership_candidate
+
+    is_factored = is_factored_membership_candidate(candidate_by_field)
+    prepared_work_table = (
+        None if prepared_work is None or isinstance(prepared_work[0], PreparedFactoredSlices) else prepared_work[0]
+    )
+    return await _native_accounting(
+        connection,
+        membership_table,
+        control_schema,
+        candidate_id,
+        prepared_work_table=prepared_work_table,
+        factored_schema=candidate_schema if is_factored else None,
+    )
+
+
+async def _resolve_validation_address_table(connection, copy_target, address_source, office_sources):
+    address_table = f"{_identifier(address_source.schema_name)}.{_identifier(address_source.table_name)}"
+    if office_sources is None:
+        return address_table
+    from process.network_compact_offices import CompactOfficeSources, pin_compact_office_sources
+
+    if type(office_sources) is not CompactOfficeSources or office_sources.base != address_source:
+        raise NetworkMembershipValidationError("Compact office source differs from the pinned addresses")
+    return await pin_compact_office_sources(connection, copy_target, office_sources)
+
+
 async def _validate_sealed(connection, copy_target, address_source, control_schema, office_sources=None):
     """Validate closed inputs, returning fresh work only for complete typed office facts."""
     from process.registry_source_contribution_store import verify_registry_source_contributions_rows
+    from process.registry_source_inventory_store import _registered_inventory_entries
 
     candidate_by_field = dict(await _lock_candidate(connection, copy_target, address_source, control_schema))
     scope_report = _scope_report(candidate_by_field, address_source)
-    from process.registry_source_inventory_store import _registered_inventory_entries
-
     entries = await _registered_inventory_entries(
         connection, copy_target, candidate_by_field, control_schema=control_schema
     )
@@ -338,23 +404,24 @@ async def _validate_sealed(connection, copy_target, address_source, control_sche
     candidate_schema = _identifier(copy_target.schema_name)
     membership_table = f"{candidate_schema}.network_membership"
     binding_table = f"{candidate_schema}.provider_location_binding"
-    address_table = f"{_identifier(address_source.schema_name)}.{_identifier(address_source.table_name)}"
-    if office_sources is not None:
-        from process.network_compact_offices import CompactOfficeSources, pin_compact_office_sources
-
-        if type(office_sources) is not CompactOfficeSources or office_sources.base != address_source:
-            raise NetworkMembershipValidationError("Compact office source differs from the pinned addresses")
-        address_table = await pin_compact_office_sources(connection, copy_target, office_sources)
+    address_table = await _resolve_validation_address_table(connection, copy_target, address_source, office_sources)
     await _ensure_validation_indexes(connection, candidate_by_field, membership_table, binding_table)
     address_counts, prepared_work = await _address_accounting(
-        connection, copy_target, candidate_by_field, office_sources, (membership_table, binding_table, address_table)
-    )
-    native_counts = await _native_accounting(
         connection,
+        copy_target,
+        candidate_by_field,
+        address_source,
+        office_sources,
+        (membership_table, binding_table, address_table),
+    )
+    native_counts = await _native_counts_for_candidate(
+        connection,
+        candidate_by_field,
         membership_table,
+        candidate_schema,
         control_schema,
         copy_target.candidate_id,
-        prepared_work_table=prepared_work[0] if prepared_work is not None else None,
+        prepared_work,
     )
     report = _validation_report(scope_report, address_counts, native_counts)
     _carry_prepared_metadata(candidate_by_field, report)

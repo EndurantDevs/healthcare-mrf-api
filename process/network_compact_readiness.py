@@ -220,6 +220,24 @@ def _require_candidate_auxiliary_indexes(indexes, candidate, required_paths):
                 )
     if source_inventory_heaps(candidate):
         required_paths.extend(_inventory_indexes())
+    from process.network_factored_membership import (
+        FACTORED_MEMBERSHIP_TABLE,
+        FACTORED_SET_DICT_TABLE,
+        is_factored_membership_candidate,
+    )
+
+    if is_factored_membership_candidate(candidate):
+        required_paths.extend(
+            (
+                (
+                    FACTORED_MEMBERSHIP_TABLE,
+                    ["provider_system", "provider_id", "location_id", "network_set_id"],
+                    True,
+                    True,
+                ),
+                (FACTORED_SET_DICT_TABLE, ["network_set_id"], True, True),
+            )
+        )
 
 
 def _require_index_paths(indexes, candidate, *, slice_version=None):

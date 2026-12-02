@@ -244,11 +244,19 @@ async def _verify_typed_memberships(connection, copy_target, candidate, layout, 
     namespace = _identifier(copy_target.schema_name)
     binding_table = namespace + ".provider_location_binding"
     if serving.get("slice_ref_revision") == 2 and await _has_binding_location_index(connection, binding_table):
+        from process.network_factored_membership import (
+            is_factored_membership_candidate,
+            require_factored_not_null_keys,
+        )
+
         _require(
             serving["slice_ref_sha256"]
             == await compact_slice_ref_digest(connection, copy_target.schema_name, include_reuse_keys=True)
         )
-        await require_not_null_keys(connection, namespace + ".network_membership")
+        if is_factored_membership_candidate(candidate):
+            await require_factored_not_null_keys(connection, copy_target.schema_name)
+        else:
+            await require_not_null_keys(connection, namespace + ".network_membership")
         if is_independent_network_candidate(candidate):
             # Independent candidates verified every binding and slice fact when sealing; avoid redoing full-heap proofs.
             return

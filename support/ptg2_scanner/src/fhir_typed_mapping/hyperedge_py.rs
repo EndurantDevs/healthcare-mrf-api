@@ -1,7 +1,9 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 //! PyO3 method bindings for `TypedHyperedgeProducer` and `TypedHyperedgeMapper`.
 
-use super::{feed_py_chunk, TypedHyperedgeMapper, TypedHyperedgeProducer};
+use super::{
+    feed_py_chunk, FactoredNetworkSetInterner, TypedHyperedgeMapper, TypedHyperedgeProducer,
+};
 use pyo3::{
     exceptions::PyValueError,
     pymethods,
@@ -166,6 +168,39 @@ impl TypedHyperedgeMapper {
             .detach(|| self.next_membership_batch_bytes(max_rows))
             .map_err(PyValueError::new_err)?;
         Ok((PyBytes::new(py, &bytes).unbind(), count))
+    }
+
+    fn feed_roles_factored_copy_bytes(
+        &mut self,
+        py: Python<'_>,
+        chunk: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        feed_py_chunk(py, chunk, |bytes| self.feed_roles_factored_inner(bytes))
+    }
+
+    fn finish_roles_factored_chunk(&mut self) -> PyResult<()> {
+        self.finish_roles_factored_chunk_inner()
+            .map_err(PyValueError::new_err)
+    }
+
+    fn finish_factored(
+        &mut self,
+        py: Python<'_>,
+        interner: &mut FactoredNetworkSetInterner,
+    ) -> PyResult<usize> {
+        py.detach(|| self.finish_factored_inner(interner))
+            .map_err(PyValueError::new_err)
+    }
+
+    fn take_factored_office_copy_chunk<'py>(
+        &mut self,
+        py: Python<'py>,
+        max_bytes: usize,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let chunk = py
+            .detach(|| self.take_factored_office_copy_chunk_inner(max_bytes))
+            .map_err(PyValueError::new_err)?;
+        Ok(chunk.map(|bytes| PyBytes::new(py, &bytes)))
     }
 
     fn totals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

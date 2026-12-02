@@ -119,6 +119,19 @@ async def _registered_candidate(connection, request_id, approved_revision, expec
         raise RegistryCompositionResumeError("registry_composition_resume_unavailable") from None
 
 
+async def resolve_registered_retention_resume(
+    connection, request_id, approved_revision, expected_head, *, control_schema=None
+):
+    """Return the registered candidate's retention revision, or None when no candidate exists yet."""
+    from process.registry_source_retention import verify_registry_source_retention
+
+    registered = await _registered_candidate(connection, request_id, approved_revision, expected_head, control_schema)
+    if registered is None:
+        return None
+    receipt = verify_registry_source_retention(registered[1])
+    return None if receipt is None else receipt["revision"]
+
+
 async def resolve_registered_contribution_resume(
     connection, request_id, approved_revision, expected_head, *, control_schema=None
 ):

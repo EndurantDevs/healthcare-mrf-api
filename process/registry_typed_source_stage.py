@@ -231,11 +231,53 @@ async def _read_mapping_recipe(
     return read
 
 
-async def _map_typed_recipes(
-    connection, recipes, approved, table, read_context, source_reader, retained_proofs, control_schema
+def _factored_interner_cls(connection):
+    import asyncpg
+
+    if not isinstance(connection, asyncpg.Connection):
+        return None
+    from process.network_fhir_typed_mapping import _native_mapping_class
+
+    hyperedge_cls = _native_mapping_class("TypedHyperedgeMapper")
+    pair_cls = _native_mapping_class("TypedPairMapper")
+    interner_cls = _native_mapping_class("FactoredNetworkSetInterner")
+    if (
+        hyperedge_cls is None
+        or pair_cls is None
+        or interner_cls is None
+        or not hasattr(hyperedge_cls, "finish_factored")
+        or not hasattr(pair_cls, "finish_factored")
+    ):
+        return None
+    return interner_cls
+
+
+async def _create_mapping_stage_target(connection, inputs, stage_id, read_context):
+    """Allocate either factored or flat temporary stage tables for typed recipe mapping."""
+    from process.network_factored_membership import (
+        FACTORED_SET_STAGE_PREFIX,
+        FACTORED_STAGE_PREFIX,
+        create_factored_stage_tables,
+    )
+
+    interner_cls = _factored_interner_cls(connection) if getattr(read_context, "factored_storage", False) else None
+    if interner_cls is not None:
+        table = FACTORED_STAGE_PREFIX + stage_id
+        sets_table = FACTORED_SET_STAGE_PREFIX + stage_id
+        await create_factored_stage_tables(connection, table, sets_table)
+        return table, sets_table, interner_cls()
+    table = "registry_source_page_" + stage_id
+    await connection.execute(
+        "CREATE TEMP TABLE "
+        + _identifier(table)
+        + "(network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,evidence_id text NOT NULL)"
+    )
+    return table, None, None
+
+
+async def _collect_mapping_inputs(
+    connection, recipes, approved, read_context, source_reader, retained_proofs, control_schema
 ):
-    address_source, roles = read_context.verified_office_inputs
-    inputs, contributions, derivations, generations = [], [], [], []
     catalog_bindings = read_context.source_witness_runtime.catalog_bindings
     slots = [None] * len(recipes)
     if catalog_bindings is not None and len(recipes) > 1:
@@ -248,26 +290,39 @@ async def _map_typed_recipes(
             [(recipe.binding_coordinates, recipe.source_pin.catalog_descriptor) for recipe in recipes],
             control_schema=control_schema,
         )
+    inputs = []
     for recipe, slot in zip(recipes, slots, strict=True):
         read = await _read_mapping_recipe(
             connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema, slot
         )
-        inputs.append(
-            (
-                read,
-                TypedGraphApproval(
-                    approved_source=approved,
-                    binding_coordinates=recipe.binding_coordinates,
-                    catalog_descriptor=slot.descriptor
-                    if slot is not None
-                    else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema),
-                    catalog_generation=recipe.source_pin.catalog_generation,
-                    catalog_bindings=catalog_bindings,
-                    catalog_slot=slot,
-                ),
-                None,
-            )
+        descriptor = (
+            slot.descriptor
+            if slot is not None
+            else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema)
         )
+        approval = TypedGraphApproval(
+            approved_source=approved,
+            binding_coordinates=recipe.binding_coordinates,
+            catalog_descriptor=descriptor,
+            catalog_generation=recipe.source_pin.catalog_generation,
+            catalog_bindings=catalog_bindings,
+            catalog_slot=slot,
+        )
+        inputs.append((read, approval, None))
+    return inputs
+
+
+async def _map_typed_recipes(
+    connection, recipes, approved, stage_id, read_context, source_reader, retained_proofs, control_schema
+):
+    """Map typed FHIR recipes in one batch into either factored or flat temporary stage tables."""
+    from process.network_factored_membership import copy_factored_sets_to_temp
+
+    address_source, roles = read_context.verified_office_inputs
+    inputs = await _collect_mapping_inputs(
+        connection, recipes, approved, read_context, source_reader, retained_proofs, control_schema
+    )
+    table, sets_table, interner = await _create_mapping_stage_target(connection, inputs, stage_id, read_context)
     mappings = await map_typed_graph_batch(
         connection,
         inputs,
@@ -275,13 +330,17 @@ async def _map_typed_recipes(
         runtime_roles=roles,
         control_schema=control_schema,
         membership_table=table,
+        factored_interner=interner,
     )
+    if interner is not None:
+        await copy_factored_sets_to_temp(connection, sets_table, interner)
+    contributions, derivations, generations = [], [], []
     for recipe, mapped in zip(recipes, mappings, strict=True):
         contribution, derivation = _typed_mapping_documents(recipe, mapped)
         contributions.append(contribution)
         derivations.append(derivation)
         generations.append(digest([contribution, derivation]))
-    return mappings, contributions, derivations, generations
+    return mappings, contributions, derivations, generations, table, sets_table
 
 
 async def _has_retained_sample_coverage(
@@ -345,7 +404,9 @@ async def _typed_office_matches(connection, mappings, recipe_hash, approved, add
     return TypedOfficeMatches(name, recipe_hash, approved.generation_id, address_source, tuple(roles), tuple(mappings))
 
 
-async def _typed_recipe_stage(connection, recipes, approved, table, recipe_hash, mapped_outputs, matches):
+async def _typed_recipe_stage(
+    connection, recipes, approved, table, recipe_hash, mapped_outputs, matches, *, sets_table=None
+):
     mappings, contributions, derivations, generations = mapped_outputs
     mapped_rows = sum(contribution_document["counters"]["mapped_pair_rows"] for contribution_document in contributions)
     omitted = sum(
@@ -385,6 +446,7 @@ async def _typed_recipe_stage(connection, recipes, approved, table, recipe_hash,
         raw_source_generations=tuple(recipe.source_pin.generation_id for recipe in recipes),
         office_derivations=tuple(derivations),
         office_policy_context=context_by_name,
+        factored_sets_table=sets_table,
     )
 
 
@@ -405,29 +467,41 @@ async def _stage_typed_source_recipes(
     )
     address_source, roles = read_context.verified_office_inputs
     recipes, recipe_hash = _source_stage_recipes(recipes, True)
-    table = "registry_source_page_" + uuid5(request_id, recipe_hash + ":" + approved.generation_id).hex
+    stage_id = uuid5(request_id, recipe_hash + ":" + approved.generation_id).hex
     from process.network_phase_transactions import phase_savepoint
 
     async with phase_savepoint(connection):
-        await connection.execute(
-            "CREATE TEMP TABLE "
-            + _identifier(table)
-            + "(network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,evidence_id text NOT NULL)"
+        mapped_result = await _map_typed_recipes(
+            connection, recipes, approved, stage_id, read_context, source_reader, retained_proofs, control_schema
         )
-        mapped_outputs = await _map_typed_recipes(
-            connection, recipes, approved, table, read_context, source_reader, retained_proofs, control_schema
-        )
+        *mapped_outputs, table, sets_table = mapped_result
         matches = await _typed_office_matches(
             connection, mapped_outputs[0], recipe_hash, approved, address_source, roles, control_schema
         )
-        return await _typed_recipe_stage(connection, recipes, approved, table, recipe_hash, mapped_outputs, matches)
+        return await _typed_recipe_stage(
+            connection, recipes, approved, table, recipe_hash, mapped_outputs, matches, sets_table=sets_table
+        )
 
 
 async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id, recipe_hash, approved):
+    from process.network_factored_membership import fold_flat_rows_into_factored_stage, is_factored_source_stage
     from process.registry_source_office_custody import _copy_verified_binding_pages
     from process.registry_source_retention import registry_source_stage_projection
 
     matches = typed_stage.office_matches
+    if legacy_stage.membership_rows == 0:
+        await _copy_verified_binding_pages(connection, legacy_stage.office_matches, matches.table_name)
+        return typed_stage.table_name
+    if is_factored_source_stage(typed_stage):
+        folded = await fold_flat_rows_into_factored_stage(
+            connection,
+            registry_source_stage_projection("pg_temp." + _identifier(legacy_stage.table_name)),
+            typed_stage.table_name,
+            typed_stage.factored_sets_table,
+        )
+        require(folded == legacy_stage.membership_rows, "mixed_stage")
+        await _copy_verified_binding_pages(connection, legacy_stage.office_matches, matches.table_name)
+        return typed_stage.table_name
     name = "registry_source_page_" + uuid5(request_id, "mixed:" + recipe_hash + approved.generation_id).hex
 
     await connection.execute(
@@ -616,10 +690,14 @@ async def drop_typed_source_stage(connection, stage):
     """Drop only temporary relations owned by this typed stage and its attached children."""
     require(is_typed_source_stage(stage), "stage_kind")
     matches, names = stage.office_matches, {stage.table_name, stage.office_matches.table_name}
+    if stage.factored_sets_table:
+        names.add(stage.factored_sets_table)
     for mapped in matches.mappings:
         names.update(mapped.table_names.values())
     for child in matches.child_stages:
         names.add(child.table_name)
+        if getattr(child, "factored_sets_table", None):
+            names.add(child.factored_sets_table)
         if child.contribution_table_name:
             names.add(child.contribution_table_name)
         if child.office_matches is not None:

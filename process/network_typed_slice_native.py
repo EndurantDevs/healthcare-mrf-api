@@ -378,7 +378,7 @@ async def _prepare_v2_slices_native(connection, copy_target, work, hasher_cls):
         asyncio.to_thread(accumulator.finish_v2, _DOMAIN, candidate_uuid.bytes),
         preserve_cancellation=True,
     )
-    dict_columns = ("office_id", "location_key")
+    dict_columns = ("office_id", "location_key", "network_ids")
     while (dict_chunk := accumulator.take_v2_dict_copy_chunk(_V2_COPY_CHUNK_BYTES)) is not None:
         await _copy_binary_blob(connection, copy_target.schema_name, "network_office_dict", dict_columns, dict_chunk)
     ref_columns = (
@@ -410,9 +410,12 @@ async def _prepare_v2_slices_sql(connection, copy_target, work):
     domain = "'\\x" + _DOMAIN.hex() + "'::bytea"
     async with build_settings_scope(connection):
         await connection.execute(
-            f"""INSERT INTO {dict_table}(office_id,location_key)
-            SELECT row_number() OVER (ORDER BY location_key COLLATE "C")::integer,location_key
-            FROM (SELECT DISTINCT location_key FROM {work}) distinct_offices"""
+            f"""INSERT INTO {dict_table}(office_id,location_key,network_ids)
+            SELECT row_number() OVER (ORDER BY location_key COLLATE "C")::integer,location_key,network_ids
+            FROM (
+              SELECT location_key,array_agg(DISTINCT network_id ORDER BY network_id) AS network_ids
+              FROM {work} GROUP BY location_key
+            ) distinct_offices"""
         )
         await connection.execute(f"ANALYZE {dict_table}")
         status = await connection.execute(

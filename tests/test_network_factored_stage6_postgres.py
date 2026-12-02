@@ -1,0 +1,802 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""End-to-end PostgreSQL proof for factored Stage 6A-7 membership storage and live API parity."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import asyncpg
+import pytest
+
+from process.network_address_projection import PinnedAddressSource
+from process.network_approved_membership_source import ApprovedMembershipSource
+from process.network_compact_layout import (
+    INDEPENDENT_STORAGE,
+    INDEPENDENT_STORAGE_KEY,
+    CompactAddressRelation,
+    CompactEdgeArtifact,
+    CompactNetworkLayout,
+    bind_compact_slice_contract,
+)
+from process.network_compact_offices import CompactOfficeSources
+from process.network_compact_readiness import compact_index_digest
+from process.network_compact_slice_validation import verify_compact_slice_contents
+from process.network_factored_membership import (
+    FACTORED_MEMBERSHIP_TABLE,
+    FACTORED_RETENTION_REVISION,
+    FACTORED_SET_DICT_TABLE,
+    copy_factored_sets_to_temp,
+    create_factored_stage_tables,
+    factored_expanded_memberships_sql,
+    factored_source_rollback_difference,
+    fold_flat_rows_into_factored_stage,
+    is_factored_membership_candidate,
+)
+from process.network_membership_candidate_lifecycle import create_network_candidate, seal_network_candidate
+from process.network_membership_copy import MembershipCopyTarget
+from process.network_membership_publication import _publication_snapshot_tables
+from process.network_membership_slices import _prepare_slices
+from process.network_membership_validation import validate_network_candidate_work
+from process.registry_membership_composition_stage import (
+    RegistryMembershipCommandStage,
+    build_registry_source_retention,
+    materialize_registry_composition,
+)
+from process.registry_source_recipe_composition import RegistrySourceRecipeStage
+from process.registry_source_retention import (
+    registry_source_retention_sha256,
+    resolve_retained_source,
+    retain_registry_source_memberships,
+    verify_registry_source_retention_rows,
+)
+
+
+def _test_dsn() -> str:
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
+    if not dsn:
+        pytest.skip("NETWORK_REGISTRY_TEST_DSN must explicitly select an isolated database")
+    return dsn.replace("postgresql+asyncpg://", "postgresql://")
+
+
+def _loc_key(label: str) -> str:
+    return hashlib.sha256(label.encode()).hexdigest()
+
+
+async def _create_factored_test_env(
+    connection, control_schema: str, network_ids: tuple[int, ...]
+) -> PinnedAddressSource:
+    await connection.execute(f'CREATE SCHEMA "{control_schema}"')
+    await connection.execute(
+        f"""CREATE TABLE "{control_schema}".network_membership_candidate(
+          candidate_id uuid PRIMARY KEY,dataset_id uuid NOT NULL,schema_id uuid NOT NULL,
+          producer_id uuid NOT NULL,schema_name text NOT NULL,schema_revision integer NOT NULL DEFAULT 1,
+          source_generations jsonb NOT NULL,approved_custom_revision bigint NOT NULL,expected_head bigint NOT NULL,
+          expected_rows bigint NOT NULL,accepted_rows bigint NOT NULL DEFAULT 0,
+          state text NOT NULL DEFAULT 'open',index_ready boolean NOT NULL DEFAULT false,
+          source_recipes_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+          validation_json jsonb NOT NULL DEFAULT '{{}}'::jsonb)"""
+    )
+    await connection.execute(
+        f"""CREATE TABLE "{control_schema}".network_membership_batch(
+          candidate_id uuid NOT NULL,batch_id uuid NOT NULL,row_count bigint NOT NULL,
+          input_sha256 text NOT NULL,copy_sha256 text NOT NULL,input_bytes bigint NOT NULL,
+          copy_bytes bigint NOT NULL,PRIMARY KEY(candidate_id,batch_id))"""
+    )
+    await connection.execute(
+        f'CREATE TABLE "{control_schema}".network_registry_identity(network_id integer PRIMARY KEY)'
+    )
+    for network_id in network_ids:
+        await connection.execute(f'INSERT INTO "{control_schema}".network_registry_identity VALUES($1)', network_id)
+    await connection.execute(
+        f"""CREATE TABLE "{control_schema}".retained_addresses(
+          location_key varchar(64) PRIMARY KEY,entity_type text NOT NULL,entity_id text NOT NULL,
+          postal_address text,row_origin text NOT NULL DEFAULT 'public')"""
+    )
+    return PinnedAddressSource(control_schema, "retained_addresses", "b" * 64)
+
+
+async def _stage_factored_inputs(connection, office_entries, add_entries):
+    import ptg2_address_canon as native
+
+    stage_hex = uuid4().hex
+    mem_stage = f"registry_factored_membership_{stage_hex}"
+    sets_stage = f"registry_factored_sets_{stage_hex}"
+    cmd_hex = uuid4().hex
+    add_table = f"registry_command_add_{cmd_hex}"
+    rem_table = f"registry_command_remove_{cmd_hex}"
+
+    interner = native.FactoredNetworkSetInterner()
+    await create_factored_stage_tables(connection, mem_stage, sets_stage)
+    staged_office_tuples = []
+    total_source_rows = 0
+    for prov_sys, prov_id, loc_id, net_ids, row_count, _lkey in office_entries:
+        set_id = interner.intern(net_ids)
+        staged_office_tuples.append((prov_sys, prov_id, loc_id, set_id, row_count))
+        total_source_rows += row_count
+    await copy_factored_sets_to_temp(connection, sets_stage, interner)
+    await connection.copy_records_to_table(
+        mem_stage,
+        schema_name="pg_temp",
+        columns=("provider_system", "provider_id", "location_id", "network_set_id", "membership_rows"),
+        records=staged_office_tuples,
+    )
+    for table_name in (add_table, rem_table):
+        await connection.execute(
+            f'CREATE TEMP TABLE "{table_name}"(network_id integer NOT NULL,provider_system text NOT NULL,'
+            "provider_id text NOT NULL,location_id uuid NOT NULL,evidence_id text NOT NULL)"
+        )
+    if add_entries:
+        await connection.copy_records_to_table(
+            add_table,
+            schema_name="pg_temp",
+            columns=("network_id", "provider_system", "provider_id", "location_id", "evidence_id"),
+            records=add_entries,
+        )
+    approved = ApprovedMembershipSource(1, "c" * 64, len(add_entries))
+    command_stage = RegistryMembershipCommandStage(approved, add_table, rem_table, len(add_entries), 0)
+    source_stage = RegistrySourceRecipeStage(
+        table_name=mem_stage,
+        membership_rows=total_source_rows,
+        omitted_rows=0,
+        generation_sha256="a" * 64,
+        contribution_revision=4,
+        factored_sets_table=sets_stage,
+    )
+    return approved, source_stage, command_stage
+
+
+async def _populate_candidate_bindings(connection, schema_name: str, office_entries) -> None:
+    await connection.execute(
+        f"""CREATE TABLE "{schema_name}".provider_location_binding(
+          provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,
+          location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL,
+          PRIMARY KEY(provider_system,provider_id,location_id)
+        ) WITH (autovacuum_enabled = false)"""
+    )
+    seen_bindings = set()
+    binding_entries = []
+    for prov_sys, prov_id, loc_id, _nets, _cnt, lkey in office_entries:
+        if (prov_sys, prov_id, loc_id) not in seen_bindings:
+            seen_bindings.add((prov_sys, prov_id, loc_id))
+            binding_entries.append((prov_sys, prov_id, loc_id, lkey, prov_sys, prov_id))
+    await connection.copy_records_to_table(
+        "provider_location_binding",
+        schema_name=schema_name,
+        columns=("provider_system", "provider_id", "location_id", "location_key", "entity_type", "entity_id"),
+        records=binding_entries,
+    )
+    await connection.execute(
+        f'CREATE INDEX typed_office_location_idx ON "{schema_name}".provider_location_binding'
+        "(location_key,provider_system,provider_id)"
+    )
+
+
+async def _seed_factored_candidate(connection, control_schema: str, address_source, office_entries, *, add_entries=()):
+    """Build a factored revision-3 candidate through Stage 6A retention, materialization, and seal."""
+    approved, source_stage, command_stage = await _stage_factored_inputs(connection, office_entries, add_entries)
+    retention = await build_registry_source_retention(connection, source_stage, command_stage)
+    assert retention["revision"] == FACTORED_RETENTION_REVISION
+    assert retention["table_name"] == FACTORED_MEMBERSHIP_TABLE
+    assert retention["effective_rows"] == source_stage.membership_rows + len(add_entries)
+
+    cid = uuid4()
+    schema_name = "network_candidate_" + cid.hex
+    copy_target = MembershipCopyTarget(str(uuid4()), str(uuid4()), str(uuid4()), str(cid), schema_name)
+    generations_by_source = {
+        "unified_address": address_source.generation_id,
+        "custom_membership": approved.generation_id,
+        INDEPENDENT_STORAGE_KEY: INDEPENDENT_STORAGE,
+        "registry_source_retention": registry_source_retention_sha256(retention),
+    }
+    await create_network_candidate(
+        connection,
+        copy_target,
+        source_generations=generations_by_source,
+        approved_custom_revision=1,
+        expected_head=0,
+        expected_rows=retention["effective_rows"],
+        control_schema=control_schema,
+        source_retention=retention,
+    )
+    await retain_registry_source_memberships(connection, copy_target, source_stage, control_schema=control_schema)
+    await materialize_registry_composition(
+        connection, copy_target, command_stage, control_schema=control_schema, source_stage=source_stage
+    )
+    await _populate_candidate_bindings(connection, schema_name, office_entries)
+    candidate = await seal_network_candidate(
+        connection, copy_target, control_schema=control_schema, source_stage=source_stage
+    )
+    return copy_target, candidate, retention
+
+
+async def _assert_factored_stage6a_state(connection, copy_target, sealed, locations):
+    loc_a, loc_b, loc_c = locations
+    assert is_factored_membership_candidate(dict(sealed)) is True
+    assert sealed["state"] == "sealed"
+    assert (sealed["expected_rows"], sealed["accepted_rows"]) == (12, 12)
+    assert await connection.fetchval(f'SELECT count(*) FROM "{copy_target.schema_name}".network_membership') == 0
+    assert (
+        await connection.fetch(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=$1 AND tablename='network_membership'",
+            copy_target.schema_name,
+        )
+        == []
+    )
+    factored_entries = await connection.fetch(
+        f"SELECT m.provider_id,m.location_id,s.network_ids,m.membership_rows "
+        f'FROM "{copy_target.schema_name}".{FACTORED_MEMBERSHIP_TABLE} m '
+        f'JOIN "{copy_target.schema_name}".{FACTORED_SET_DICT_TABLE} s USING (network_set_id) '
+        "ORDER BY m.provider_id,m.location_id,s.network_ids"
+    )
+    by_loc: dict = {}
+    for entry in factored_entries:
+        by_loc.setdefault(entry["location_id"], []).append((entry["network_ids"], entry["membership_rows"]))
+    assert by_loc == {
+        loc_a: [([10, 20], 4), ([20, 30], 2)],
+        loc_b: [([40], 1)],
+        loc_c: [([10], 3), ([30], 2)],
+    }
+    expanded_entries = await connection.fetch(
+        f"SELECT network_id,location_id,evidence_id FROM {factored_expanded_memberships_sql(copy_target.schema_name)}"
+    )
+    assert len(expanded_entries) == 12
+    assert len({entry["evidence_id"] for entry in expanded_entries}) == 12
+    counts_by_net: dict[tuple, int] = {}
+    for entry in expanded_entries:
+        pair = (entry["location_id"], entry["network_id"])
+        counts_by_net[pair] = counts_by_net.get(pair, 0) + 1
+    assert counts_by_net == {
+        (loc_a, 10): 2,
+        (loc_a, 20): 3,
+        (loc_a, 30): 1,
+        (loc_b, 40): 1,
+        (loc_c, 10): 3,
+        (loc_c, 30): 2,
+    }
+
+
+async def _assert_stage6b_slices(connection, control, copy_target, address_source, keys_pair):
+    key_shared, key_second = keys_pair
+    offices = CompactOfficeSources(address_source)
+    report, prepared_work = await validate_network_candidate_work(
+        connection, copy_target, address_source, control_schema=control, office_sources=offices
+    )
+    assert report["valid"] is True
+    assert (report["raw_rows"], report["membership_rows"], report["distinct_memberships"]) == (12, 12, 6)
+    assert (report["projected_locations"], report["orphan_bindings"], report["unknown_network_rows"]) == (2, 0, 0)
+    assert (
+        await connection.fetch(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=$1 AND tablename='network_membership'",
+            copy_target.schema_name,
+        )
+        == []
+    )
+    slice_receipt = await _prepare_slices(
+        connection, copy_target, address_source, None, None, control, offices, prepared_work
+    )
+    assert (slice_receipt.slice_contract_version, slice_receipt.distinct_memberships) == (2, 6)
+    assert (slice_receipt.matched_locations, slice_receipt.copied_edge_rows) == (2, 6)
+    dict_entries = await connection.fetch(
+        f'SELECT office_id,location_key,network_ids FROM "{copy_target.schema_name}".network_office_dict ORDER BY office_id'
+    )
+    networks_by_lkey = {entry["location_key"]: entry["network_ids"] for entry in dict_entries}
+    assert networks_by_lkey == {key_shared: [10, 20, 30, 40], key_second: [10, 30]}
+    layout = bind_compact_slice_contract(
+        CompactNetworkLayout(
+            CompactAddressRelation(copy_target.schema_name, "network_slice_ref"),
+            CompactAddressRelation(address_source.schema_name, address_source.table_name),
+            (CompactEdgeArtifact(copy_target.candidate_id, copy_target.schema_name),),
+        ),
+        2,
+        has_dict_network_ids=True,
+    )
+    await verify_compact_slice_contents(connection, copy_target, layout)
+    candidate_by_field = dict(
+        await connection.fetchrow(
+            f'SELECT * FROM "{control}".network_membership_candidate WHERE candidate_id=$1',
+            UUID(copy_target.candidate_id),
+        )
+    )
+    assert (
+        len(
+            await compact_index_digest(
+                connection, copy_target.schema_name, candidate=candidate_by_field, slice_version=2
+            )
+        )
+        == 64
+    )
+    snapshot_tables = _publication_snapshot_tables(candidate_by_field, report)
+    assert {FACTORED_MEMBERSHIP_TABLE, FACTORED_SET_DICT_TABLE} <= set(snapshot_tables["tables"])
+    await connection.execute(
+        f'DROP TABLE "{copy_target.schema_name}".network_slice_ref,"{copy_target.schema_name}".network_office_dict'
+    )
+    resumed_receipt = await _prepare_slices(connection, copy_target, address_source, None, None, control, None, None)
+    assert (resumed_receipt.distinct_memberships, resumed_receipt.matched_locations) == (6, 2)
+    return candidate_by_field
+
+
+async def _assert_retention_and_rollback(connection, copy_target, candidate_by_field, created_schemas, fixtures):
+    npi_1, npi_2, loc_a, loc_b, loc_c = fixtures
+    await verify_registry_source_retention_rows(connection, copy_target, candidate_by_field)
+    retained_sql, retained_rels = await resolve_retained_source(connection, copy_target.schema_name)
+    assert retained_sql is not None
+    assert any(FACTORED_MEMBERSHIP_TABLE in rel for rel in retained_rels)
+    recovered_entries = await connection.fetch(
+        f"SELECT network_id,provider_id,location_id FROM {retained_sql} retained ORDER BY 1,2,3"
+    )
+    assert {(entry["network_id"], entry["provider_id"], entry["location_id"]) for entry in recovered_entries} == {
+        (10, npi_1, loc_a),
+        (20, npi_1, loc_a),
+        (30, npi_1, loc_a),
+        (40, npi_1, loc_b),
+        (10, npi_2, loc_c),
+        (30, npi_2, loc_c),
+    }
+    flat_schema = f"flat_cmp_{uuid4().hex[:12]}"
+    created_schemas.append(flat_schema)
+    await connection.execute(f'CREATE SCHEMA "{flat_schema}"')
+    await connection.execute(
+        f'CREATE TABLE "{flat_schema}".network_membership('
+        "network_id integer NOT NULL,provider_system text NOT NULL,provider_id text NOT NULL,"
+        "location_id uuid NOT NULL,evidence_id text NOT NULL)"
+    )
+    await connection.execute(
+        f"INSERT INTO \"{flat_schema}\".network_membership VALUES (10,'npi',$1,$2,$3),(99,'npi',$1,$2,$3)",
+        npi_1,
+        loc_a,
+        "f" * 64,
+    )
+    rollback_diff = await factored_source_rollback_difference(
+        connection, copy_target.schema_name, flat_schema, proposed_factored=True, current_factored=False
+    )
+    assert (rollback_diff["additions"], rollback_diff["removals"], rollback_diff["has_imported"]) == (5, 1, True)
+    add_samples = rollback_diff["samples"]["additions"]
+    assert add_samples == sorted(add_samples, key=lambda unit: (unit[0], unit[1], unit[2], unit[3]))
+
+
+@pytest.mark.asyncio
+async def test_factored_stage6_end_to_end_pipeline():
+    """Factored revision-3 build skips flat network_membership and builds exact v2 slices and indexes."""
+    from process.registry_source_retention import RegistrySourceRetentionError
+
+    conn = await asyncpg.connect(_test_dsn())
+    control = f"factored_e2e_{uuid4().hex[:12]}"
+    created_schemas = [control]
+    key_shared, key_second = _loc_key("shared-office-1"), _loc_key("second-office-2")
+    loc_a, loc_b, loc_c = uuid4(), uuid4(), uuid4()
+    npi_1, npi_2 = "1234567893", "1999999984"
+
+    try:
+        async with conn.transaction():
+            address_source = await _create_factored_test_env(conn, control, (10, 20, 30, 40))
+            for lkey, pid in ((key_shared, npi_1), (key_second, npi_2)):
+                await conn.execute(
+                    f'INSERT INTO "{control}".retained_addresses VALUES($1,$2,$3,$4)',
+                    lkey,
+                    "npi",
+                    pid,
+                    "synthetic address",
+                )
+            office_entries = [
+                ("npi", npi_1, loc_a, [10, 20], 4, key_shared),
+                ("npi", npi_1, loc_a, [20, 30], 2, key_shared),
+                ("npi", npi_1, loc_b, [40], 1, key_shared),
+                ("npi", npi_2, loc_c, [10], 3, key_second),
+                ("npi", npi_2, loc_c, [30], 2, key_second),
+            ]
+            # Revision 3 rejects custom command additions and non-divisible set weights.
+            add_entries = [(20, "npi", npi_2, loc_c, "approved-custom:1:" + "e" * 64)]
+            with pytest.raises(RegistrySourceRetentionError, match="factored_commands_unsupported"):
+                await _seed_factored_candidate(conn, control, address_source, office_entries, add_entries=add_entries)
+            with pytest.raises(RegistrySourceRetentionError, match="command_accounting_invalid"):
+                async with conn.transaction():
+                    bad_entries = [("npi", npi_2, loc_c, [10, 30], 5, key_second)]
+                    await _seed_factored_candidate(conn, control, address_source, bad_entries)
+            copy_target, sealed, _retention = await _seed_factored_candidate(
+                conn, control, address_source, office_entries
+            )
+            created_schemas.append(copy_target.schema_name)
+            await _assert_factored_stage6a_state(conn, copy_target, sealed, (loc_a, loc_b, loc_c))
+            candidate_by_field = await _assert_stage6b_slices(
+                conn, control, copy_target, address_source, (key_shared, key_second)
+            )
+            await _assert_retention_and_rollback(
+                conn, copy_target, candidate_by_field, created_schemas, (npi_1, npi_2, loc_a, loc_b, loc_c)
+            )
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def _seed_api_read_tables(connection, control, keys_and_npis):
+    key_shared, key_other, npi_1, npi_2, addr_key_shared, addr_key_other = keys_and_npis
+    await connection.execute(
+        f"""CREATE TABLE "{control}".api_addresses (
+          location_key varchar(64) PRIMARY KEY,entity_type text NOT NULL,entity_id text NOT NULL,
+          npi bigint,inferred_npi bigint,address_key uuid NOT NULL,entity_name text,
+          first_line text,second_line text,city_name text,state_name text,postal_code text,
+          country_code text,lat double precision,long double precision,source_count integer DEFAULT 2
+        )"""
+    )
+    await connection.execute(
+        f'INSERT INTO "{control}".api_addresses VALUES '
+        "($1,'npi',$2,$3,NULL,$4,'Dr One','1 Main',NULL,'Austin','TX','78701','US',30.2,-97.7,2),"
+        "($5,'npi',$6,$7,NULL,$8,'Dr Two','2 Main',NULL,'Austin','TX','78702','US',30.3,-97.8,2)",
+        key_shared,
+        npi_1,
+        int(npi_1),
+        addr_key_shared,
+        key_other,
+        npi_2,
+        int(npi_2),
+        addr_key_other,
+    )
+    await connection.execute(
+        f"""CREATE TABLE "{control}".api_networks (
+          network_id integer PRIMARY KEY,archived boolean NOT NULL,approved_revision integer NOT NULL
+        )"""
+    )
+    await connection.execute(f'INSERT INTO "{control}".api_networks VALUES (10,false,1),(20,false,1),(40,false,1)')
+
+
+async def _assert_factored_metadata_isolation(connection, control, schema_name, api_fixtures):
+    from api.provider_detail_network_metadata import _FACTORED_READ_SQL, _membership_map
+
+    npi_1, npi_2, loc_a, loc_b, addr_key_shared, addr_key_other = api_fixtures
+    fact_rows_sql = (
+        f"active_networks AS MATERIALIZED ("
+        f'SELECT network_id FROM "{control}".api_networks WHERE approved_revision=$3 AND NOT archived'
+        f"), fact_rows AS MATERIALIZED ("
+        f"SELECT member.* FROM member_rows member WHERE member.network_id IN (SELECT network_id FROM active_networks) LIMIT $6)"
+    )
+    pg_meta_sql = (
+        _FACTORED_READ_SQL.format(
+            addresses=f'"{control}".api_addresses',
+            candidate=f'"{schema_name}"',
+            fact_rows=fact_rows_sql,
+        )
+        .replace(":metadata_npis", "$1")
+        .replace(":metadata_address_keys", "$2")
+        .replace(":metadata_excluded", "$4")
+        .replace(":metadata_selected", "$5")
+        .replace(":metadata_max_facts", "$7")
+        .replace(":metadata_max_bytes", "$8")
+    )
+    meta_entry = await connection.fetchrow(
+        pg_meta_sql, [int(npi_1), int(npi_2)], [addr_key_shared, addr_key_other], 1, [], None, 101, 100, 1024 * 1024
+    )
+    assert meta_entry["bounded"] is True
+    scope = SimpleNamespace(network_ids=None, excluded_network_ids=())
+    office_keys = {(int(npi_1), str(addr_key_shared)), (int(npi_2), str(addr_key_other))}
+    without_ev = _membership_map(meta_entry["facts_json"], office_keys, scope, include_evidence=False)
+    with_ev = _membership_map(meta_entry["facts_json"], office_keys, scope, include_evidence=True)
+    primary_facts = without_ev[(int(npi_1), str(addr_key_shared))]
+    assert {(fact["network_id"], fact["location_id"]) for fact in primary_facts} == {
+        (10, str(loc_a)),
+        (20, str(loc_a)),
+        (40, str(loc_b)),
+    }
+    assert all("evidence_ids" not in fact for fact in primary_facts)
+    assert all(
+        len(fact["evidence_ids"]) == 1 and len(fact["evidence_ids"][0]) == 64
+        for fact in with_ev[(int(npi_1), str(addr_key_shared))]
+    )
+
+
+async def _assert_provider_page_isolation(conn, control, schema_name, expected_npi, expected_loc):
+    from api.network_provider_read import (
+        _MEMBERSHIP_PROVIDERS_SQL,
+        _PROVIDER_DETAIL_SQL,
+        _PROVIDERS_SQL,
+        _factored_query,
+    )
+
+    for template in (_PROVIDERS_SQL, _PROVIDER_DETAIL_SQL, _MEMBERSHIP_PROVIDERS_SQL):
+        rewritten = _factored_query(template).format(
+            namespace=f'"{schema_name}"',
+            addresses=f'"{control}".api_addresses',
+            address_membership="TRUE",
+        )
+        assert ".network_membership" not in rewritten
+        assert "network_office_membership" in rewritten and "network_set_dict" in rewritten
+    page_sql = _factored_query(_MEMBERSHIP_PROVIDERS_SQL).format(
+        namespace=f'"{schema_name}"',
+        addresses=f'"{control}".api_addresses',
+        address_membership="TRUE",
+    )
+    page_entry = await conn.fetchrow(page_sql, "{40}", None, None, 10, 0, 100, 1024 * 1024, 100, None, None, None, None)
+    assert page_entry["valid"] is True and page_entry["bounded"] is True
+    decoded_page = json.loads(page_entry["result"])
+    assert decoded_page["total_count"] == 1
+    providers = decoded_page["providers"]
+    assert [provider_entry["provider_id"] for provider_entry in providers] == [expected_npi]
+    assert [loc["location_id"] for loc in providers[0]["locations"]] == [str(expected_loc)]
+
+
+@pytest.mark.asyncio
+async def test_factored_live_api_readers_isolate_offices():
+    """Factored manifest queries in provider_detail_network_metadata and network_provider_read isolate aliased offices."""
+    conn = await asyncpg.connect(_test_dsn())
+    control = f"factored_api_{uuid4().hex[:12]}"
+    created_schemas = [control]
+    key_shared, key_other = _loc_key("api-shared-office"), _loc_key("api-other-office")
+    loc_a, loc_b, loc_c = uuid4(), uuid4(), uuid4()
+    addr_key_shared, addr_key_other = uuid4(), uuid4()
+    npi_1, npi_2 = "1234567893", "1999999984"
+
+    try:
+        async with conn.transaction():
+            address_source = await _create_factored_test_env(conn, control, (10, 20, 40))
+            for lkey, pid in ((key_shared, npi_1), (key_other, npi_2)):
+                await conn.execute(
+                    f'INSERT INTO "{control}".retained_addresses VALUES($1,$2,$3,$4)',
+                    lkey,
+                    "npi",
+                    pid,
+                    "synthetic address",
+                )
+            office_entries = [
+                ("npi", npi_1, loc_a, [10, 20], 2, key_shared),
+                ("npi", npi_1, loc_b, [40], 1, key_shared),
+                ("npi", npi_2, loc_c, [10], 1, key_other),
+            ]
+            copy_target, _sealed, _ret = await _seed_factored_candidate(conn, control, address_source, office_entries)
+            created_schemas.append(copy_target.schema_name)
+            offices = CompactOfficeSources(address_source)
+            _report, prepared_work = await validate_network_candidate_work(
+                conn, copy_target, address_source, control_schema=control, office_sources=offices
+            )
+            await _prepare_slices(conn, copy_target, address_source, None, None, control, offices, prepared_work)
+            await _seed_api_read_tables(
+                conn, control, (key_shared, key_other, npi_1, npi_2, addr_key_shared, addr_key_other)
+            )
+            await _assert_factored_metadata_isolation(
+                conn, control, copy_target.schema_name, (npi_1, npi_2, loc_a, loc_b, addr_key_shared, addr_key_other)
+            )
+            await _assert_provider_page_isolation(conn, control, copy_target.schema_name, npi_1, loc_b)
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_fold_flat_rows_into_factored_stage_deduplicates_sets():
+    """Folding flat legacy rows into a factored temp stage reuses existing sets and creates new ones."""
+    conn = await asyncpg.connect(_test_dsn())
+    try:
+        async with conn.transaction():
+            suffix = uuid4().hex
+            mem = f"registry_factored_membership_{suffix}"
+            sets = f"registry_factored_sets_{suffix}"
+            await create_factored_stage_tables(conn, mem, sets)
+            await conn.execute(f'INSERT INTO pg_temp."{sets}" VALUES (1, ARRAY[10, 20])')
+            loc1, loc2 = uuid4(), uuid4()
+            flat_sql = (
+                f"SELECT * FROM (VALUES "
+                f"(10,'npi','1234567893','{loc1}'::uuid,'e1'),"
+                f"(10,'npi','1234567893','{loc1}'::uuid,'e1b'),"
+                f"(20,'npi','1234567893','{loc1}'::uuid,'e2'),"
+                f"(30,'npi','1999999984','{loc2}'::uuid,'e3')"
+                f") AS t(network_id,provider_system,provider_id,location_id,evidence_id)"
+            )
+            folded = await fold_flat_rows_into_factored_stage(conn, flat_sql, mem, sets)
+            assert folded == 4
+            set_entries = await conn.fetch(f'SELECT network_set_id,network_ids FROM pg_temp."{sets}" ORDER BY 1')
+            assert [(entry["network_set_id"], entry["network_ids"]) for entry in set_entries] == [
+                (1, [10, 20]),
+                (2, [10]),
+                (3, [20]),
+                (4, [30]),
+            ]
+            mem_entries = await conn.fetch(
+                f'SELECT provider_id,network_set_id,membership_rows FROM pg_temp."{mem}" ORDER BY 1,2'
+            )
+            assert [
+                (entry["provider_id"], entry["network_set_id"], entry["membership_rows"]) for entry in mem_entries
+            ] == [
+                ("1234567893", 2, 2),
+                ("1234567893", 3, 1),
+                ("1999999984", 4, 1),
+            ]
+    finally:
+        await conn.close()
+
+
+async def _run_factored_hyperedge_mapping(conn, stage, approved_entries, matched_ids, generation):
+    import ptg2_address_canon as native
+
+    from process import network_fhir_typed_mapping as mapping
+
+    approved_tbl = "approved_factored_" + uuid4().hex
+    await conn.execute(
+        f'CREATE TEMP TABLE "{approved_tbl}" (source_key text,source_generation text,network_id integer) ON COMMIT DROP'
+    )
+    await conn.executemany(
+        f'INSERT INTO "{approved_tbl}" VALUES($1,$2,$3)',
+        [(net_key, generation, net_id) for net_key, net_id in approved_entries],
+    )
+    prepared = mapping._PreparedBindingRows(f'pg_temp."{approved_tbl}"', len(approved_entries))
+    suffix = uuid4().hex
+    mem_stage, sets_stage = f"registry_factored_membership_{suffix}", f"registry_factored_sets_{suffix}"
+    await create_factored_stage_tables(conn, mem_stage, sets_stage)
+    table_names = await mapping.create_typed_mapping_tables(conn, membership_table=mem_stage)
+    selected = mapping.TypedGraphMapping(stage, table_names, {})
+    await mapping._office_inputs(conn, stage, selected, prepared)
+    await conn.execute(
+        f"INSERT INTO {selected.relation('bindings')} "
+        "SELECT 'npi',provider_id,location_id,location_id::text,'npi',provider_id "
+        f"FROM {selected.relation('offices')} WHERE location_id = ANY($1::uuid[])",
+        matched_ids,
+    )
+    interner = native.FactoredNetworkSetInterner()
+    totals = await mapping._map_pair_rows(conn, stage, selected, prepared, (generation,), factored_interner=interner)
+    await copy_factored_sets_to_temp(conn, sets_stage, interner)
+    return mem_stage, sets_stage, totals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_factored_graph", [True, False])
+async def test_factored_native_mapping_matches_flat(is_factored_graph):
+    """Rust factored Stage 6A mapping matches flat pair totals on both v6 hyperedge and v5 pair graphs."""
+    import ptg2_address_canon as native
+
+    from process.network_fhir_typed_capture import LEGACY_TABLES, TABLES, _create_typed_capture_stage
+    from tests.test_network_fhir_typed_bulk_capture_postgres import _BASE_URI, _fixture_wire_rows
+    from tests.test_network_fhir_typed_hyperedge_postgres import _map_stage_end_to_end, _populate_stage
+
+    if not hasattr(native, "FactoredNetworkSetInterner"):
+        pytest.skip("FactoredNetworkSetInterner not built in active extension")
+    conn = await asyncpg.connect(_test_dsn())
+    graph_schema = f"factored_hg_{uuid4().hex[:12]}"
+    try:
+        async with conn.transaction():
+            stage = await _create_typed_capture_stage(
+                conn, graph_schema, table_names=TABLES if is_factored_graph else LEGACY_TABLES
+            )
+            await _populate_stage(
+                conn, stage, _fixture_wire_rows(plan_tiers=False), SimpleNamespace(source_uri=_BASE_URI)
+            )
+            generation = "gen-" + uuid4().hex[:8]
+            approved_entries = [("net-active", 101)]
+            office_entries, _, _ = await _map_stage_end_to_end(conn, stage, approved_entries, [], generation)
+            matched_ids = [entry[1] for entry in office_entries]
+            _, flat_memberships, flat_totals = await _map_stage_end_to_end(
+                conn, stage, approved_entries, matched_ids, generation
+            )
+            assert flat_totals["mapped_pair_rows"] > 0
+            mem_stage, sets_stage, factored_totals = await _run_factored_hyperedge_mapping(
+                conn, stage, approved_entries, matched_ids, generation
+            )
+            assert factored_totals == flat_totals
+            expanded_entries = await conn.fetch(
+                f"SELECT net.network_id,m.provider_system,m.provider_id,m.location_id "
+                f'FROM pg_temp."{mem_stage}" m '
+                f'JOIN pg_temp."{sets_stage}" s USING (network_set_id) '
+                "CROSS JOIN LATERAL unnest(s.network_ids) AS net(network_id) "
+                "CROSS JOIN LATERAL generate_series(1,(m.membership_rows / cardinality(s.network_ids))::bigint) AS occ"
+            )
+            assert sorted(tuple(entry) for entry in expanded_entries) == sorted(
+                (member[0], member[1], member[2], member[3]) for member in flat_memberships
+            )
+            assert (
+                await conn.fetchval(f'SELECT COALESCE(sum(membership_rows),0)::bigint FROM pg_temp."{mem_stage}"')
+                == flat_totals["mapped_pair_rows"]
+            )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{graph_schema}" CASCADE')
+        await conn.close()
+
+
+async def _seed_preview_registry_tables(connection, control: str) -> str:
+    await connection.execute(
+        f"""CREATE TABLE "{control}".registry_approved_record (
+          approved_revision bigint NOT NULL,record_kind text NOT NULL,record_key text NOT NULL,
+          record_revision bigint NOT NULL,custom_revision bigint NOT NULL,record_json jsonb NOT NULL
+        )"""
+    )
+    await connection.execute(
+        f"""CREATE TABLE "{control}".registry_record_history (
+          record_kind text NOT NULL,record_key text NOT NULL,revision bigint NOT NULL,
+          custom_revision bigint NOT NULL,record_json jsonb NOT NULL
+        )"""
+    )
+    for net_id in (10, 20):
+        await connection.execute(
+            f'INSERT INTO "{control}".registry_approved_record VALUES(1,$1,$2,1,1,$3::jsonb)',
+            "network",
+            str(net_id),
+            json.dumps({"network_id": net_id, "archived": False}),
+        )
+    staging = f"preview_staging_{uuid4().hex[:12]}"
+    await connection.execute(
+        f'CREATE TEMP TABLE "{staging}" (record_kind text NOT NULL,record_key text NOT NULL,revision bigint NOT NULL) ON COMMIT DROP'
+    )
+    return f'pg_temp."{staging}"'
+
+
+async def _assert_duplicate_address_rejects_orphan_binding(connection, control, copy_target, address_source, keys):
+    from process.network_address_projection import NetworkAddressProjectionError
+    from process.network_factored_membership import prepare_factored_accounting_work
+
+    key_a, key_b = keys
+    await connection.execute(f'ALTER TABLE "{control}".retained_addresses DROP CONSTRAINT retained_addresses_pkey')
+    await connection.execute(f'DELETE FROM "{control}".retained_addresses WHERE location_key=$1', key_b)
+    await connection.execute(
+        f'INSERT INTO "{control}".retained_addresses VALUES($1,$2,$3,$4)',
+        key_a,
+        "npi",
+        "1234567893",
+        "dup addr a",
+    )
+    with pytest.raises(NetworkAddressProjectionError):
+        await prepare_factored_accounting_work(
+            connection, f'"{copy_target.schema_name}"', CompactOfficeSources(address_source)
+        )
+
+
+@pytest.mark.asyncio
+async def test_factored_retained_source_impact_preview_and_accounting_guards(monkeypatch):
+    """Revision-3 preview weights repeated observations accurately, and accounting rejects unknown/orphan bindings."""
+    from process import registry_imported_selection_preview as preview
+    from process.network_factored_membership import factored_native_accounting
+
+    conn = await asyncpg.connect(_test_dsn())
+    control = f"factored_preview_{uuid4().hex[:12]}"
+    created_schemas = [control]
+    try:
+        async with conn.transaction():
+            address_source = await _create_factored_test_env(conn, control, (10, 20))
+            key_a, key_b = _loc_key("preview-a"), _loc_key("preview-b")
+            loc_a, loc_b = uuid4(), uuid4()
+            await conn.execute(
+                f'INSERT INTO "{control}".retained_addresses VALUES($1,$2,$3,$4),($5,$6,$7,$8)',
+                key_a,
+                "npi",
+                "1234567893",
+                "addr a",
+                key_b,
+                "npi",
+                "1999999984",
+                "addr b",
+            )
+            office_entries = [
+                ("npi", "1234567893", loc_a, [10, 20], 4, key_a),
+                ("npi", "1234567893", loc_a, [20, 30], 2, key_a),
+                ("npi", "1999999984", loc_b, [10, 30], 6, key_b),
+            ]
+            copy_target, _sealed, _retention = await _seed_factored_candidate(
+                conn, control, address_source, office_entries
+            )
+            created_schemas.append(copy_target.schema_name)
+            native_counts = await factored_native_accounting(
+                conn, f'"{copy_target.schema_name}"', control, copy_target.candidate_id
+            )
+            assert (native_counts["raw_rows"], native_counts["unknown_network_rows"]) == (12, 4)
+            await conn.execute(
+                f"UPDATE \"{control}\".network_membership_candidate SET state='published' WHERE candidate_id=$1",
+                UUID(copy_target.candidate_id),
+            )
+            staging = await _seed_preview_registry_tables(conn, control)
+            monkeypatch.setattr(preview, "verify_registry_source_selection_receipt", lambda _cand: {"omitted_rows": 2})
+            manifest = SimpleNamespace(
+                candidate_id=copy_target.candidate_id,
+                schema_name=copy_target.schema_name,
+                approved_custom_revision=1,
+            )
+            impact = await preview._retained_source_impact(
+                conn, SimpleNamespace(expected_approved_revision=1), staging, manifest, control
+            )
+            assert impact == {"status": "available", "mapped_rows": 8, "omitted_rows": 2, "unresolved_rows": 4}
+            await _assert_duplicate_address_rejects_orphan_binding(
+                conn, control, copy_target, address_source, (key_a, key_b)
+            )
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()

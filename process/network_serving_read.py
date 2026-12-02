@@ -45,12 +45,19 @@ class PinnedNetworkServingManifest:
         return getattr(self, "_supports_membership_pages", False) is True
 
     @property
+    def is_factored_membership(self) -> bool:
+        """Report whether the selected generation stores effective memberships in factored tables."""
+        return getattr(self, "_factored_membership", False) is True
+
+    @property
     def candidate_relation_pins(self):
         """Return the selected generation's complete schema-qualified query inputs."""
-        relations = [
-            CompactAddressRelation(self.schema_name, name)
-            for name in ("network_membership", "provider_location_binding")
-        ]
+        base_tables = (
+            ("network_membership", "provider_location_binding", "network_office_membership", "network_set_dict")
+            if self.is_factored_membership
+            else ("network_membership", "provider_location_binding")
+        )
+        relations = [CompactAddressRelation(self.schema_name, name) for name in base_tables]
         layout = self.compact_layout
         if layout is not None:
             CompactNetworkLayout.__post_init__(layout)
@@ -186,6 +193,31 @@ def _manifest_readiness(candidate, manifest):
     )
 
 
+def _attach_compact_layout_capabilities(pinned, candidate, layout, schema):
+    if layout.ref_map.schema_name != schema:
+        raise NetworkServingReadUnavailable("Published network layout schema differs")
+    object.__setattr__(pinned, "_compact_layout", layout)
+    report = _object(candidate["validation_json"])
+    serving = report["serving_readiness"]
+    address_contract = serving.get("address_artifact", {}).get("contract")
+    has_indexed_addresses = address_contract == "network_indexed_address_artifact.postgres.v1" or (
+        address_contract == "network_address_artifact.postgres.v1" and serving.get("index_definition_revision") == 2
+    )
+    contributions = report.get("registry_source_contributions") or {}
+    offices = report.get("registry_initial_source_offices") or {}
+    has_membership_pages = contributions.get("revision") == 6 and offices.get("revision") == 6
+    object.__setattr__(
+        pinned, "_supports_location_lookup", has_indexed_addresses or serving.get("location_lookup") is True
+    )
+    from process.network_factored_membership import is_factored_membership_candidate
+
+    if is_factored_membership_candidate(candidate):
+        object.__setattr__(pinned, "_factored_membership", True)
+    object.__setattr__(
+        pinned, "_supports_membership_pages", has_membership_pages or serving.get("membership_pages") is True
+    )
+
+
 def _pinned_manifest(entry, *, layout=None):
     """Keep the selected logical generation and its immutable routing names."""
     if entry is None:
@@ -224,24 +256,7 @@ def _pinned_manifest(entry, *, layout=None):
         else CompactAddressRelation(schema, "entity_address_unified"),
     )
     if layout is not None:
-        if layout.ref_map.schema_name != schema:
-            raise NetworkServingReadUnavailable("Published network layout schema differs")
-        object.__setattr__(pinned, "_compact_layout", layout)
-        report = _object(candidate["validation_json"])
-        serving = report["serving_readiness"]
-        address_contract = serving.get("address_artifact", {}).get("contract")
-        has_indexed_addresses = address_contract == "network_indexed_address_artifact.postgres.v1" or (
-            address_contract == "network_address_artifact.postgres.v1" and serving.get("index_definition_revision") == 2
-        )
-        contributions = report.get("registry_source_contributions") or {}
-        offices = report.get("registry_initial_source_offices") or {}
-        has_membership_pages = contributions.get("revision") == 6 and offices.get("revision") == 6
-        object.__setattr__(
-            pinned, "_supports_location_lookup", has_indexed_addresses or serving.get("location_lookup") is True
-        )
-        object.__setattr__(
-            pinned, "_supports_membership_pages", has_membership_pages or serving.get("membership_pages") is True
-        )
+        _attach_compact_layout_capabilities(pinned, candidate, layout, schema)
     return pinned
 
 

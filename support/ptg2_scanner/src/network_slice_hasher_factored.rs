@@ -1,0 +1,818 @@
+// Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+//! Bucket-streaming factored v2 slice compiler for `NetworkSliceRefHasher`.
+//!
+//! Ingests `(network_set_id, network_ids[])` and `(location_key, network_set_id)`,
+//! deduplicates per-office sets in memory at `O(offices)` footprint, and compiles
+//! `network_office_dict(office_id, location_key, network_ids[])` and
+//! `network_slice_ref(..., office_ids[])` one hash bucket at a time to bound peak RAM.
+
+use crate::fhir_typed_mapping::factored_mapper::encode_pg_i32_array;
+use crate::fhir_typed_mapping::{
+    feed_copy_rows, require_i32_field, require_non_null_field, CopyStreamState,
+};
+use crate::network_slice_hasher::{
+    deterministic_slice_uuid_v2, hex_digest, push_copy_header, push_copy_trailer, KeyInterner,
+    NetworkSliceRefHasher, BUCKET_COUNT, MAX_KEY_BYTES,
+};
+use crate::network_stats::decode_pg_int4_array;
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+
+pub(crate) struct FactoredSliceState {
+    set_dict_stream: CopyStreamState,
+    office_stream: CopyStreamState,
+    sets: Vec<Option<Box<[i32]>>>,
+    key_buckets: Vec<u8>,
+    buckets: Vec<Vec<(u32, u32)>>,
+    compiled_buckets: [bool; BUCKET_COUNT],
+    pub(crate) prepared: bool,
+}
+
+impl FactoredSliceState {
+    pub(crate) fn new() -> Self {
+        Self {
+            set_dict_stream: CopyStreamState::default(),
+            office_stream: CopyStreamState::default(),
+            sets: Vec::new(),
+            key_buckets: Vec::new(),
+            buckets: (0..BUCKET_COUNT).map(|_| Vec::new()).collect(),
+            compiled_buckets: [false; BUCKET_COUNT],
+            prepared: false,
+        }
+    }
+}
+
+fn resolve_office_networks<'a>(
+    run: &[(u32, u32)],
+    sets: &'a [Option<Box<[i32]>>],
+    scratch: &'a mut Vec<i32>,
+) -> Result<&'a [i32], &'static str> {
+    if run.len() == 1 {
+        let set_id = run[0].1 as usize;
+        return sets
+            .get(set_id)
+            .and_then(|s| s.as_deref())
+            .ok_or("missing network_set_id in dictionary");
+    }
+    scratch.clear();
+    for &(_, set_id) in run {
+        let slice = sets
+            .get(set_id as usize)
+            .and_then(|s| s.as_deref())
+            .ok_or("missing network_set_id in dictionary")?;
+        scratch.extend_from_slice(slice);
+    }
+    scratch.sort_unstable();
+    scratch.dedup();
+    Ok(scratch.as_slice())
+}
+
+fn count_bucket_distinct_edges(
+    entries: &[(u32, u32)],
+    sets: &[Option<Box<[i32]>>],
+) -> Result<i64, &'static str> {
+    let mut total = 0i64;
+    let mut scratch = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < entries.len() {
+        let rank = entries[cursor].0;
+        let start = cursor;
+        while cursor < entries.len() && entries[cursor].0 == rank {
+            cursor += 1;
+        }
+        let ids = resolve_office_networks(&entries[start..cursor], sets, &mut scratch)?;
+        total += ids.len() as i64;
+    }
+    Ok(total)
+}
+
+pub type CompiledBucketOutput = (Vec<Vec<u8>>, Vec<Vec<u8>>, i64, i64);
+
+struct CopyChunkWriter {
+    chunks: Vec<Vec<u8>>,
+    current: Vec<u8>,
+    emitted: usize,
+    budget: usize,
+}
+
+impl CopyChunkWriter {
+    fn new(budget: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            current: Vec::new(),
+            emitted: 0,
+            budget,
+        }
+    }
+
+    fn prepare(&mut self, row_bytes: usize) {
+        if self.emitted > 0 && self.current.len() + row_bytes + 2 > self.budget {
+            push_copy_trailer(&mut self.current);
+            self.chunks.push(std::mem::take(&mut self.current));
+            self.current = Vec::with_capacity(self.budget.min(4 * 1024 * 1024));
+            push_copy_header(&mut self.current);
+            self.emitted = 0;
+        } else if self.emitted == 0 && self.current.is_empty() {
+            self.current.reserve(self.budget.min(4 * 1024 * 1024));
+            push_copy_header(&mut self.current);
+        }
+    }
+
+    fn finish(mut self) -> Vec<Vec<u8>> {
+        if self.emitted > 0 {
+            push_copy_trailer(&mut self.current);
+            self.chunks.push(self.current);
+        }
+        self.chunks
+    }
+}
+
+struct RefRowInput<'a> {
+    network_id: i32,
+    office_bucket: i32,
+    artifact_uuid: &'a [u8; 16],
+    slice_id: &'a [u8; 16],
+    row_count: i64,
+    content_sha256: &'a str,
+    office_ids: &'a [i32],
+}
+
+fn append_dict_row(
+    writer: &mut CopyChunkWriter,
+    office_id: i32,
+    key_bytes: &[u8],
+    net_ids: &[i32],
+) {
+    let array_bytes = 20 + 8 * net_ids.len();
+    let row_bytes = 2 + 8 + 4 + key_bytes.len() + 4 + array_bytes;
+    writer.prepare(row_bytes);
+    writer.current.extend_from_slice(&3i16.to_be_bytes());
+    writer.current.extend_from_slice(&4i32.to_be_bytes());
+    writer.current.extend_from_slice(&office_id.to_be_bytes());
+    writer
+        .current
+        .extend_from_slice(&(key_bytes.len() as i32).to_be_bytes());
+    writer.current.extend_from_slice(key_bytes);
+    encode_pg_i32_array(&mut writer.current, net_ids);
+    writer.emitted += 1;
+}
+
+fn append_ref_row(writer: &mut CopyChunkWriter, row: RefRowInput<'_>) {
+    let array_bytes = 20 + 8 * row.office_ids.len();
+    let row_bytes = 2 + 8 + 8 + 20 + 20 + 12 + 4 + row.content_sha256.len() + 4 + array_bytes;
+    writer.prepare(row_bytes);
+    writer.current.extend_from_slice(&7i16.to_be_bytes());
+    writer.current.extend_from_slice(&4i32.to_be_bytes());
+    writer
+        .current
+        .extend_from_slice(&row.network_id.to_be_bytes());
+    writer.current.extend_from_slice(&4i32.to_be_bytes());
+    writer
+        .current
+        .extend_from_slice(&row.office_bucket.to_be_bytes());
+    writer.current.extend_from_slice(&16i32.to_be_bytes());
+    writer.current.extend_from_slice(row.artifact_uuid);
+    writer.current.extend_from_slice(&16i32.to_be_bytes());
+    writer.current.extend_from_slice(row.slice_id);
+    writer.current.extend_from_slice(&8i32.to_be_bytes());
+    writer
+        .current
+        .extend_from_slice(&row.row_count.to_be_bytes());
+    let digest_bytes = row.content_sha256.as_bytes();
+    writer
+        .current
+        .extend_from_slice(&(digest_bytes.len() as i32).to_be_bytes());
+    writer.current.extend_from_slice(digest_bytes);
+    encode_pg_i32_array(&mut writer.current, row.office_ids);
+    writer.emitted += 1;
+}
+
+impl NetworkSliceRefHasher {
+    pub fn feed_network_set_dict_bytes_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.finished || self.factored.prepared {
+            return Err("slice ref hasher already finalized");
+        }
+        let sets = &mut self.factored.sets;
+        let mut scratch = Vec::new();
+        feed_copy_rows(
+            &mut self.factored.set_dict_stream,
+            chunk,
+            2,
+            "expected 2 columns in network_set_dict COPY stream",
+            |buf, pos| {
+                let Some(set_id) = require_i32_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                let Some(arr_bytes) = require_non_null_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                if set_id <= 0 {
+                    return Err("network_set_id must be positive");
+                }
+                scratch.clear();
+                decode_pg_int4_array(arr_bytes, &mut scratch)?;
+                if scratch.is_empty() {
+                    return Err("network_set_dict network_ids must not be empty");
+                }
+                let mut prev = 0i32;
+                for &id in &scratch {
+                    if id <= prev {
+                        return Err("network_set_dict network_ids must be strictly increasing positive integers");
+                    }
+                    prev = id;
+                }
+                let idx = set_id as usize;
+                if idx >= sets.len() {
+                    sets.resize_with(idx + 1, || None);
+                }
+                if sets[idx].is_some() {
+                    return Err("duplicate network_set_id in dictionary");
+                }
+                sets[idx] = Some(scratch.clone().into_boxed_slice());
+                Ok(true)
+            },
+        )
+    }
+
+    pub fn feed_factored_office_bytes_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.finished || self.factored.prepared {
+            return Err("slice ref hasher already finalized");
+        }
+        let interner = &mut self.interner;
+        let sets = &self.factored.sets;
+        let key_buckets = &mut self.factored.key_buckets;
+        let buckets = &mut self.factored.buckets;
+        feed_copy_rows(
+            &mut self.factored.office_stream,
+            chunk,
+            2,
+            "expected 2 columns in factored office COPY stream",
+            |buf, pos| {
+                let Some(key_bytes) = require_non_null_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                let Some(set_id) = require_i32_field(buf, pos)? else {
+                    return Ok(false);
+                };
+                if key_bytes.is_empty() || key_bytes.len() > MAX_KEY_BYTES {
+                    return Err("invalid location_key length in factored office COPY stream");
+                }
+                if set_id <= 0 || (set_id as usize) >= sets.len() || sets[set_id as usize].is_none()
+                {
+                    return Err("unknown network_set_id in factored office COPY stream");
+                }
+                let prev_count = interner.key_count();
+                let key_id = interner.intern(key_bytes)?;
+                let bucket = if interner.key_count() > prev_count {
+                    let digest = Sha256::digest(key_bytes);
+                    let b = digest[0] & 63;
+                    key_buckets.push(b);
+                    b
+                } else {
+                    key_buckets[key_id as usize]
+                };
+                buckets[bucket as usize].push((key_id, set_id as u32));
+                Ok(true)
+            },
+        )
+    }
+
+    pub fn prepare_v2_factored_inner(&mut self) -> Result<(i64, i64), &'static str> {
+        if self.finished || self.factored.prepared {
+            return Err("slice ref hasher already finalized");
+        }
+        if self.factored.set_dict_stream.is_started() {
+            self.factored.set_dict_stream.require_complete()?;
+        }
+        if self.factored.office_stream.is_started() {
+            self.factored.office_stream.require_complete()?;
+        }
+        self.factored.prepared = true;
+        self.finished = true;
+        self.interner.drop_index();
+        self.factored.key_buckets = Vec::new();
+
+        let key_count = self.interner.key_count();
+        if key_count >= i32::MAX as usize {
+            return Err("slice office dictionary capacity exceeded");
+        }
+        let mut sorted_ids: Vec<u32> = (0..key_count as u32).collect();
+        let arena = &self.interner.arena;
+        let offsets = &self.interner.offsets;
+        sorted_ids.par_sort_unstable_by(|&left, &right| {
+            let left_idx = left as usize;
+            let right_idx = right as usize;
+            arena[offsets[left_idx]..offsets[left_idx + 1]]
+                .cmp(&arena[offsets[right_idx]..offsets[right_idx + 1]])
+        });
+
+        let mut rank_by_old_id = vec![0u32; key_count];
+        for (rank, &old_id) in sorted_ids.iter().enumerate() {
+            rank_by_old_id[old_id as usize] = rank as u32;
+        }
+
+        let sets = &self.factored.sets;
+        let bucket_counts: Result<Vec<i64>, &'static str> = self
+            .factored
+            .buckets
+            .par_iter_mut()
+            .map(|entries| {
+                for entry in entries.iter_mut() {
+                    entry.0 = rank_by_old_id[entry.0 as usize];
+                }
+                entries.sort_unstable();
+                entries.dedup();
+                count_bucket_distinct_edges(entries, sets)
+            })
+            .collect();
+        let distinct_memberships: i64 = bucket_counts?.into_iter().sum();
+        self.v2_sorted_ids = sorted_ids;
+        Ok((distinct_memberships, key_count as i64))
+    }
+
+    pub fn compile_v2_bucket_inner(
+        &mut self,
+        bucket_idx: usize,
+        domain: &[u8],
+        artifact_uuid: [u8; 16],
+        max_chunk_bytes: usize,
+    ) -> Result<CompiledBucketOutput, &'static str> {
+        if !self.factored.prepared {
+            return Err("factored slice compiler has not been prepared");
+        }
+        if bucket_idx >= BUCKET_COUNT {
+            return Err("office_bucket out of bounds");
+        }
+        if artifact_uuid == [0u8; 16] {
+            return Err("artifact_candidate_id must be non-nil");
+        }
+        if self.factored.compiled_buckets[bucket_idx] {
+            return Err("office_bucket already compiled");
+        }
+        self.factored.compiled_buckets[bucket_idx] = true;
+
+        let entries = std::mem::take(&mut self.factored.buckets[bucket_idx]);
+        if entries.is_empty() {
+            return Ok((Vec::new(), Vec::new(), 0, 0));
+        }
+
+        let budget = max_chunk_bytes.max(256);
+        let mut dict_writer = CopyChunkWriter::new(budget);
+        let mut pairs: Vec<u64> = Vec::new();
+        let mut scratch: Vec<i32> = Vec::new();
+
+        let mut cursor = 0usize;
+        while cursor < entries.len() {
+            let rank = entries[cursor].0;
+            let start = cursor;
+            while cursor < entries.len() && entries[cursor].0 == rank {
+                cursor += 1;
+            }
+            let net_ids = resolve_office_networks(
+                &entries[start..cursor],
+                &self.factored.sets,
+                &mut scratch,
+            )?;
+            let old_id = self.v2_sorted_ids[rank as usize] as usize;
+            let key_bytes = self.interner.key_slice(old_id);
+            let office_id = (rank + 1) as i32;
+            append_dict_row(&mut dict_writer, office_id, key_bytes, net_ids);
+            pairs.reserve(net_ids.len());
+            for &net_id in net_ids {
+                pairs.push(((net_id as u32 as u64) << 32) | (rank as u64));
+            }
+        }
+        let dict_chunks = dict_writer.finish();
+
+        pairs.par_sort_unstable();
+
+        let mut ref_writer = CopyChunkWriter::new(budget);
+        let mut slice_count = 0i64;
+        let mut edge_count = 0i64;
+        let mut office_ids: Vec<i32> = Vec::new();
+
+        let mut p_cursor = 0usize;
+        while p_cursor < pairs.len() {
+            let net_u32 = (pairs[p_cursor] >> 32) as u32;
+            let mut hasher = Sha256::new();
+            hasher.update(domain);
+            office_ids.clear();
+            while p_cursor < pairs.len() && (pairs[p_cursor] >> 32) as u32 == net_u32 {
+                let rank = (pairs[p_cursor] & 0xFFFF_FFFF) as u32;
+                let old_id = self.v2_sorted_ids[rank as usize] as usize;
+                let key_bytes = self.interner.key_slice(old_id);
+                hasher.update((key_bytes.len() as u32).to_be_bytes());
+                hasher.update(key_bytes);
+                office_ids.push((rank + 1) as i32);
+                p_cursor += 1;
+            }
+            let digest = hasher.finalize();
+            let row_count = office_ids.len() as i64;
+            let slice_id = deterministic_slice_uuid_v2(
+                &artifact_uuid,
+                net_u32 as i32,
+                bucket_idx as i32,
+                &digest,
+            );
+            let digest_hex = hex_digest(&digest);
+            append_ref_row(
+                &mut ref_writer,
+                RefRowInput {
+                    network_id: net_u32 as i32,
+                    office_bucket: bucket_idx as i32,
+                    artifact_uuid: &artifact_uuid,
+                    slice_id: &slice_id,
+                    row_count,
+                    content_sha256: &digest_hex,
+                    office_ids: &office_ids,
+                },
+            );
+            slice_count += 1;
+            edge_count += row_count;
+        }
+        let ref_chunks = ref_writer.finish();
+
+        Ok((dict_chunks, ref_chunks, slice_count, edge_count))
+    }
+
+    pub fn release_v2_factored_inner(&mut self) {
+        self.v2_sorted_ids = Vec::new();
+        self.interner = KeyInterner::default();
+        self.factored.sets = Vec::new();
+        self.factored.buckets = (0..BUCKET_COUNT).map(|_| Vec::new()).collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fhir_typed_mapping::{FactoredNetworkSetInterner, TypedHyperedgeMapper};
+
+    fn encode_set_dict_stream(sets: &[(i32, &[i32])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_copy_header(&mut out);
+        for &(set_id, ids) in sets {
+            out.extend_from_slice(&2i16.to_be_bytes());
+            out.extend_from_slice(&4i32.to_be_bytes());
+            out.extend_from_slice(&set_id.to_be_bytes());
+            encode_pg_i32_array(&mut out, ids);
+        }
+        push_copy_trailer(&mut out);
+        out
+    }
+
+    fn encode_factored_offices_stream(rows: &[(&str, i32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_copy_header(&mut out);
+        for &(key, set_id) in rows {
+            out.extend_from_slice(&2i16.to_be_bytes());
+            out.extend_from_slice(&(key.len() as i32).to_be_bytes());
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(&4i32.to_be_bytes());
+            out.extend_from_slice(&set_id.to_be_bytes());
+        }
+        push_copy_trailer(&mut out);
+        out
+    }
+
+    fn encode_flat_work_stream(rows: &[(i32, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_copy_header(&mut out);
+        for &(net_id, key) in rows {
+            let bucket = (Sha256::digest(key.as_bytes())[0] & 63) as i32;
+            out.extend_from_slice(&3i16.to_be_bytes());
+            out.extend_from_slice(&4i32.to_be_bytes());
+            out.extend_from_slice(&net_id.to_be_bytes());
+            out.extend_from_slice(&4i32.to_be_bytes());
+            out.extend_from_slice(&bucket.to_be_bytes());
+            out.extend_from_slice(&(key.len() as i32).to_be_bytes());
+            out.extend_from_slice(key.as_bytes());
+        }
+        push_copy_trailer(&mut out);
+        out
+    }
+
+    fn decode_dict_chunks(chunks: &[Vec<u8>]) -> Vec<(i32, String, Vec<i32>)> {
+        let mut rows = Vec::new();
+        for chunk in chunks {
+            let mut pos = 19usize;
+            loop {
+                let ncols = i16::from_be_bytes([chunk[pos], chunk[pos + 1]]);
+                pos += 2;
+                if ncols == -1 {
+                    break;
+                }
+                assert_eq!(ncols, 3);
+                assert_eq!(
+                    i32::from_be_bytes(chunk[pos..pos + 4].try_into().unwrap()),
+                    4
+                );
+                let oid = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+                pos += 8;
+                let klen = i32::from_be_bytes(chunk[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let key = std::str::from_utf8(&chunk[pos..pos + klen])
+                    .unwrap()
+                    .to_string();
+                pos += klen;
+                let alen = i32::from_be_bytes(chunk[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let mut ids = Vec::new();
+                decode_pg_int4_array(&chunk[pos..pos + alen], &mut ids).unwrap();
+                pos += alen;
+                rows.push((oid, key, ids));
+            }
+            assert_eq!(pos, chunk.len());
+        }
+        rows
+    }
+
+    type DecodedRefRow = (i32, i32, [u8; 16], i64, String, Vec<i32>);
+
+    fn decode_ref_chunks(chunks: &[Vec<u8>]) -> Vec<DecodedRefRow> {
+        let mut rows = Vec::new();
+        for chunk in chunks {
+            let mut pos = 19usize;
+            loop {
+                let ncols = i16::from_be_bytes([chunk[pos], chunk[pos + 1]]);
+                pos += 2;
+                if ncols == -1 {
+                    break;
+                }
+                assert_eq!(ncols, 7);
+                let net_id = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+                pos += 8;
+                let bucket = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+                pos += 8;
+                pos += 20; // artifact_uuid
+                let slice_id: [u8; 16] = chunk[pos + 4..pos + 20].try_into().unwrap();
+                pos += 20;
+                let row_count = i64::from_be_bytes(chunk[pos + 4..pos + 12].try_into().unwrap());
+                pos += 12;
+                let dlen = i32::from_be_bytes(chunk[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let digest = std::str::from_utf8(&chunk[pos..pos + dlen])
+                    .unwrap()
+                    .to_string();
+                pos += dlen;
+                let alen = i32::from_be_bytes(chunk[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let mut ids = Vec::new();
+                decode_pg_int4_array(&chunk[pos..pos + alen], &mut ids).unwrap();
+                pos += alen;
+                rows.push((net_id, bucket, slice_id, row_count, digest, ids));
+            }
+            assert_eq!(pos, chunk.len());
+        }
+        rows
+    }
+
+    #[test]
+    fn factored_v2_bucket_compiler_matches_flat_v2_bit_for_bit() {
+        let domain = b"network-office-slice-v1\0";
+        let artifact = [0x42u8; 16];
+        let set_stream = encode_set_dict_stream(&[(1, &[10, 20]), (2, &[20, 30])]);
+        let office_stream = encode_factored_offices_stream(&[
+            ("loc-z", 1),
+            ("loc-a", 1),
+            ("loc-a", 2), // overlapping sets on same location_key -> [10, 20, 30]
+            ("loc-b", 2),
+        ]);
+        let mut factored = NetworkSliceRefHasher::new_inner();
+        for piece in set_stream.chunks(7) {
+            factored.feed_network_set_dict_bytes_inner(piece).unwrap();
+        }
+        for piece in office_stream.chunks(5) {
+            factored.feed_factored_office_bytes_inner(piece).unwrap();
+        }
+        let (distinct_edges, matched_locs) = factored.prepare_v2_factored_inner().unwrap();
+        assert_eq!((distinct_edges, matched_locs), (7, 3));
+
+        let mut f_dict = Vec::new();
+        let mut f_refs = Vec::new();
+        let mut total_slices = 0i64;
+        let mut total_edges = 0i64;
+        for b in 0..BUCKET_COUNT {
+            let (dc, rc, sc, ec) = factored
+                .compile_v2_bucket_inner(b, domain, artifact, 1)
+                .unwrap();
+            f_dict.extend(decode_dict_chunks(&dc));
+            f_refs.extend(decode_ref_chunks(&rc));
+            total_slices += sc;
+            total_edges += ec;
+        }
+        factored.release_v2_factored_inner();
+        assert_eq!(total_edges, distinct_edges);
+
+        // Compare against flat finish_v2 over the exact expanded distinct pairs.
+        let flat_payload = encode_flat_work_stream(&[
+            (10, "loc-z"),
+            (20, "loc-z"),
+            (10, "loc-a"),
+            (20, "loc-a"),
+            (30, "loc-a"),
+            (20, "loc-b"),
+            (30, "loc-b"),
+        ]);
+        let mut flat = NetworkSliceRefHasher::new_inner();
+        flat.feed_bytes_inner(&flat_payload).unwrap();
+        let (flat_slices, flat_edges) = flat.finish_v2_inner(domain, artifact).unwrap();
+        assert_eq!((total_slices, total_edges), (flat_slices, flat_edges));
+
+        let mut flat_dict_chunks = Vec::new();
+        while let Some(c) = flat.take_v2_dict_copy_chunk_inner(1).unwrap() {
+            flat_dict_chunks.push(c);
+        }
+        let mut flat_ref_chunks = Vec::new();
+        while let Some(c) = flat.take_v2_ref_copy_chunk_inner(1).unwrap() {
+            flat_ref_chunks.push(c);
+        }
+        let mut e_dict = decode_dict_chunks(&flat_dict_chunks);
+        let mut e_refs = decode_ref_chunks(&flat_ref_chunks);
+        f_dict.sort_unstable();
+        e_dict.sort_unstable();
+        f_refs.sort_unstable();
+        e_refs.sort_unstable();
+        assert_eq!(f_dict, e_dict);
+        assert_eq!(f_refs, e_refs);
+    }
+
+    #[test]
+    fn factored_hyperedge_mapper_matches_flat_totals_and_merges_office_sets() {
+        let mut interner = FactoredNetworkSetInterner::new_inner();
+        let mut mapper = TypedHyperedgeMapper::new_inner("gen-1".to_string());
+        let loc_a = [0x11u8; 16];
+        let loc_b = [0x22u8; 16];
+
+        // Approved bindings: net0 -> 100, net1 -> 200, net2 -> 100 (duplicate canonical net!)
+        let mut approved = Vec::new();
+        push_copy_header(&mut approved);
+        for (k, id) in [("n0", 100i32), ("n1", 200), ("n2", 100)] {
+            approved.extend_from_slice(&2i16.to_be_bytes());
+            approved.extend_from_slice(&(k.len() as i32).to_be_bytes());
+            approved.extend_from_slice(k.as_bytes());
+            approved.extend_from_slice(&4i32.to_be_bytes());
+            approved.extend_from_slice(&id.to_be_bytes());
+        }
+        push_copy_trailer(&mut approved);
+        mapper.feed_approved_inner(&approved).unwrap();
+        mapper.finish_approved_inner().unwrap();
+
+        // Matched offices: only (1234567893, loc_a) matches; loc_b is unmatched.
+        let mut offices = Vec::new();
+        push_copy_header(&mut offices);
+        offices.extend_from_slice(&2i16.to_be_bytes());
+        offices.extend_from_slice(&10i32.to_be_bytes());
+        offices.extend_from_slice(b"1234567893");
+        offices.extend_from_slice(&16i32.to_be_bytes());
+        offices.extend_from_slice(&loc_a);
+        push_copy_trailer(&mut offices);
+        mapper.feed_offices_inner(&offices).unwrap();
+        mapper.finish_offices_inner().unwrap();
+
+        // Dictionaries: networks [n0, n1, n2, unapp], locations [loc_a, loc_b],
+        // net_sets: 0 -> [0, 3] (1 app + 1 unapp), 1 -> [1, 2] (2 app -> [100, 200])
+        // loc_sets: 0 -> [0, 1] (1 matched + 1 unmatched)
+        let mut nets = Vec::new();
+        push_copy_header(&mut nets);
+        for (seq, k) in [(0i32, "n0"), (1, "n1"), (2, "n2"), (3, "unapp")] {
+            nets.extend_from_slice(&2i16.to_be_bytes());
+            nets.extend_from_slice(&4i32.to_be_bytes());
+            nets.extend_from_slice(&seq.to_be_bytes());
+            nets.extend_from_slice(&(k.len() as i32).to_be_bytes());
+            nets.extend_from_slice(k.as_bytes());
+        }
+        push_copy_trailer(&mut nets);
+        mapper.feed_dictionary_inner("networks", &nets).unwrap();
+
+        let mut locs = Vec::new();
+        push_copy_header(&mut locs);
+        for (seq, rid, uuid) in [(0i32, "L0", loc_a), (1, "L1", loc_b)] {
+            locs.extend_from_slice(&3i16.to_be_bytes());
+            locs.extend_from_slice(&4i32.to_be_bytes());
+            locs.extend_from_slice(&seq.to_be_bytes());
+            locs.extend_from_slice(&(rid.len() as i32).to_be_bytes());
+            locs.extend_from_slice(rid.as_bytes());
+            locs.extend_from_slice(&16i32.to_be_bytes());
+            locs.extend_from_slice(&uuid);
+        }
+        push_copy_trailer(&mut locs);
+        mapper.feed_dictionary_inner("locations", &locs).unwrap();
+
+        let encode_i64_arr = |out: &mut Vec<u8>, vals: &[i64]| {
+            let len = (20 + 12 * vals.len()) as i32;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&1i32.to_be_bytes());
+            out.extend_from_slice(&0i32.to_be_bytes());
+            out.extend_from_slice(&20i32.to_be_bytes());
+            out.extend_from_slice(&(vals.len() as i32).to_be_bytes());
+            out.extend_from_slice(&1i32.to_be_bytes());
+            for &v in vals {
+                out.extend_from_slice(&8i32.to_be_bytes());
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+
+        let mut net_sets = Vec::new();
+        push_copy_header(&mut net_sets);
+        for (sid, seqs, mults) in [
+            (0i32, &[0i32, 3][..], &[2i64, 1][..]),
+            (1, &[1, 2][..], &[1, 1][..]),
+        ] {
+            net_sets.extend_from_slice(&3i16.to_be_bytes());
+            net_sets.extend_from_slice(&4i32.to_be_bytes());
+            net_sets.extend_from_slice(&sid.to_be_bytes());
+            encode_pg_i32_array(&mut net_sets, seqs);
+            encode_i64_arr(&mut net_sets, mults);
+        }
+        push_copy_trailer(&mut net_sets);
+        mapper
+            .feed_dictionary_inner("network_sets", &net_sets)
+            .unwrap();
+
+        let mut loc_sets = Vec::new();
+        push_copy_header(&mut loc_sets);
+        loc_sets.extend_from_slice(&3i16.to_be_bytes());
+        loc_sets.extend_from_slice(&4i32.to_be_bytes());
+        loc_sets.extend_from_slice(&0i32.to_be_bytes());
+        encode_pg_i32_array(&mut loc_sets, &[0, 1]);
+        encode_i64_arr(&mut loc_sets, &[1, 1]);
+        push_copy_trailer(&mut loc_sets);
+        mapper
+            .feed_dictionary_inner("location_sets", &loc_sets)
+            .unwrap();
+        mapper.finish_dictionaries_inner().unwrap();
+
+        // Two roles on same (1234567893, loc_a): role1 uses net_set 0 (net 100), role2 uses net_set 1 (nets 100, 200)
+        let mut roles = Vec::new();
+        push_copy_header(&mut roles);
+        for (rid, nsid) in [("R1", 0i32), ("R2", 1)] {
+            roles.extend_from_slice(&5i16.to_be_bytes());
+            roles.extend_from_slice(&10i32.to_be_bytes());
+            roles.extend_from_slice(b"1234567893");
+            roles.extend_from_slice(&1i32.to_be_bytes());
+            roles.push(0u8);
+            roles.extend_from_slice(&(rid.len() as i32).to_be_bytes());
+            roles.extend_from_slice(rid.as_bytes());
+            roles.extend_from_slice(&4i32.to_be_bytes());
+            roles.extend_from_slice(&nsid.to_be_bytes());
+            roles.extend_from_slice(&4i32.to_be_bytes());
+            roles.extend_from_slice(&0i32.to_be_bytes());
+        }
+        push_copy_trailer(&mut roles);
+        mapper.feed_roles_factored_inner(&roles).unwrap();
+        mapper.finish_roles_factored_chunk_inner().unwrap();
+        let office_count = mapper.finish_factored_inner(&mut interner).unwrap();
+        // Net 100 appears twice (roles R1 & R2) and net 200 once (role R2), yielding two uniform-count rows.
+        assert_eq!(office_count, 2);
+        assert_eq!(interner.set_count_inner(), 2);
+        // Role1: 1 app * 1 matched = 1 mapped (refs 2*1=2), 1 app * 1 unmatched = 1 (refs 2), 1 unapp * 2 locs = 2 (refs 1*2=2)
+        // Role2: 2 app * 1 matched = 2 mapped (refs 2), 2 app * 1 unmatched = 2 (refs 2), 0 unapp
+        assert_eq!(mapper.totals.mapped_pair_rows, 3);
+        assert_eq!(mapper.totals.mapped_reference_rows, 4);
+        assert_eq!(mapper.totals.unmatched_office_pair_rows, 3);
+        assert_eq!(mapper.totals.unapproved_pair_rows, 2);
+
+        let chunk = mapper
+            .take_factored_office_copy_chunk_inner(4096)
+            .unwrap()
+            .unwrap();
+        assert!(mapper
+            .take_factored_office_copy_chunk_inner(4096)
+            .unwrap()
+            .is_none());
+        let mut emitted_rows = Vec::new();
+        let mut pos = 19usize;
+        while i16::from_be_bytes([chunk[pos], chunk[pos + 1]]) == 5 {
+            pos += 2;
+            pos += 4 + 3; // "npi"
+            pos += 4 + 10; // "1234567893"
+            pos += 4 + 16; // loc_a
+            let set_id = i32::from_be_bytes(chunk[pos + 4..pos + 8].try_into().unwrap());
+            pos += 8;
+            let rows = i64::from_be_bytes(chunk[pos + 4..pos + 12].try_into().unwrap());
+            pos += 12;
+            emitted_rows.push((set_id, rows));
+        }
+        assert_eq!(emitted_rows, vec![(1, 1), (2, 2)]);
+
+        let set_chunk = interner
+            .take_set_dict_copy_chunk_inner(4096)
+            .unwrap()
+            .unwrap();
+        let mut emitted_sets = Vec::new();
+        let mut spos = 19usize;
+        while i16::from_be_bytes([set_chunk[spos], set_chunk[spos + 1]]) == 2 {
+            spos += 2;
+            let out_sid = i32::from_be_bytes(set_chunk[spos + 4..spos + 8].try_into().unwrap());
+            spos += 8;
+            let alen = i32::from_be_bytes(set_chunk[spos..spos + 4].try_into().unwrap()) as usize;
+            spos += 4;
+            let mut out_ids = Vec::new();
+            decode_pg_int4_array(&set_chunk[spos..spos + alen], &mut out_ids).unwrap();
+            spos += alen;
+            emitted_sets.push((out_sid, out_ids));
+        }
+        assert_eq!(emitted_sets, vec![(1, vec![200]), (2, vec![100])]);
+    }
+}
