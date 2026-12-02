@@ -94,11 +94,12 @@ async def _is_table_cached(session, model) -> bool:
 
 
 async def _should_use_pharmacy_geo_index(session) -> bool:
-    """Use GiST when the bounding-box index may still need substantial heap reads."""
+    """Use GiST only when the covering primary bounding-box index is unavailable."""
     if not hasattr(session, "get_bind"):
         return False
     table = EntityAddressUnified.__table__
-    index_prefix = f"{table.schema or 'mrf'}.{table.name}_idx_"
+    table_name = f"{table.schema or 'mrf'}.{table.name}"
+    index_prefix = f"{table_name}_idx_"
     index_name = f"{index_prefix}geo_idx"
     now = time.monotonic()
     cached = _TABLE_EXISTS_CACHE.get(index_name)
@@ -109,16 +110,15 @@ async def _should_use_pharmacy_geo_index(session) -> bool:
             """
             SELECT NOT EXISTS (
                        SELECT 1 FROM pg_catalog.pg_index AS idx
-                       JOIN pg_catalog.pg_class AS address ON address.oid = idx.indrelid
-                       WHERE idx.indexrelid = to_regclass(:covering_index)
+                       WHERE idx.indrelid = to_regclass(:table_name)
+                         AND idx.indexrelid = to_regclass(:covering_index)
                          AND idx.indisvalid
-                         -- Keep heap reads bounded when vacuum leaves a few pages without visibility.
-                         AND address.relpages - address.relallvisible <= LEAST(address.relpages / 100, 64)
-                         AND address.relpages > 0
                    )
                    AND EXISTS (
-                       SELECT 1 FROM pg_catalog.pg_index
-                       WHERE indexrelid = to_regclass(:index_name) AND indisvalid
+                       SELECT 1 FROM pg_catalog.pg_index AS idx
+                       WHERE idx.indrelid = to_regclass(:table_name)
+                         AND idx.indexrelid = to_regclass(:index_name)
+                         AND idx.indisvalid
                    )
                    AND CASE WHEN to_regtype('public.geography') IS NOT NULL THEN
                        COALESCE(has_function_privilege(
@@ -127,7 +127,11 @@ async def _should_use_pharmacy_geo_index(session) -> bool:
                    ELSE FALSE END
             """
         ),
-        {"index_name": index_name, "covering_index": index_prefix + ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX},
+        {
+            "table_name": table_name,
+            "index_name": index_name,
+            "covering_index": index_prefix + ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX,
+        },
     )
     use_geo_index = bool(catalog_result.scalar())
     _TABLE_EXISTS_CACHE[index_name] = (now, use_geo_index)

@@ -148,14 +148,30 @@ async def test_site_score_switches_from_gist_after_covering_address_preparation(
             assert await site_intelligence._should_use_pharmacy_geo_index(session)
 
         index_name = native._stage_index_name(table_name, site_intelligence.ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX)
-        await database.status(f"CREATE INDEX {index_name} ON {address_table} (lat, long) INCLUDE (npi);")
+        prior_table = f"{schema}.{table_name}_prior"
+        await database.status(f"CREATE TABLE {prior_table} (npi bigint, lat numeric, long numeric);")
+        await database.status(f"CREATE INDEX {index_name} ON {prior_table} (lat, long) INCLUDE (npi);")
         site_intelligence._TABLE_EXISTS_CACHE.clear()
         async with database.session() as session:
             assert await site_intelligence._should_use_pharmacy_geo_index(session)
+        await database.status(f"DROP TABLE {prior_table};")
+
+        await database.status(f"CREATE INDEX {index_name} ON {address_table} (lat, long) INCLUDE (npi);")
+        stale_relallvisible = await database.scalar(
+            f"SELECT relallvisible FROM pg_class WHERE oid='{address_table}'::regclass;"
+        )
+        assert stale_relallvisible == 0
+        site_intelligence._TABLE_EXISTS_CACHE.clear()
+        async with database.session() as session:
+            assert not await site_intelligence._should_use_pharmacy_geo_index(session)
 
         await preparation.analyze_staged_address_table(
             schema, site_intelligence.EntityAddressUnified, context={}, phase="test staged address analysis"
         )
+        refreshed_missing_pages = await database.scalar(
+            f"SELECT relpages - relallvisible FROM pg_class WHERE oid='{address_table}'::regclass;"
+        )
+        assert refreshed_missing_pages == 0
         site_intelligence._TABLE_EXISTS_CACHE.clear()
         async with database.session() as session:
             assert not await site_intelligence._should_use_pharmacy_geo_index(session)

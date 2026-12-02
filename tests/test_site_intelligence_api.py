@@ -288,3 +288,39 @@ def test_radius_zip_overlap_sql_uses_wgs84(site_intel_module):
     assert "ST_Transform(z.the_geom, 4326)::geography" in overlap_sql
     assert "z.the_geom::geography" not in overlap_sql
     assert "z.the_geom && ST_Expand(ST_Transform(c.geom::geometry, 4269), 2.0)" in overlap_sql
+
+
+@pytest.mark.asyncio
+async def test_should_use_pharmacy_geo_index_checks_valid_covering_index_without_relallvisible(
+    monkeypatch, site_intel_module
+):
+    """Verify pharmacy geo fallback checks valid covering-index ownership rather than relallvisible."""
+    monkeypatch.setattr(site_intel_module, "_TABLE_EXISTS_CACHE", {})
+    executed_queries = []
+
+    class _FakeResult:
+        def __init__(self, value):
+            self._value = value
+
+        def scalar(self):
+            return self._value
+
+    class _FakeSession:
+        def get_bind(self):
+            return object()
+
+        async def execute(self, statement, params=None):
+            executed_queries.append((statement.text, params))
+            return _FakeResult(False)
+
+    session = _FakeSession()
+    assert await site_intel_module._should_use_pharmacy_geo_index(session) is False
+    assert await site_intel_module._should_use_pharmacy_geo_index(session) is False
+    assert len(executed_queries) == 1
+
+    sql, params = executed_queries[0]
+    assert "relallvisible" not in sql
+    assert "idx.indrelid = to_regclass(:table_name)" in sql
+    assert params["table_name"].endswith(".entity_address_unified")
+    assert params["covering_index"].endswith(".entity_address_unified_idx_geo_primary_bbox")
+    assert params["index_name"].endswith(".entity_address_unified_idx_geo_idx")
