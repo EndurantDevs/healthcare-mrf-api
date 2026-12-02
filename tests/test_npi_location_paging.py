@@ -262,6 +262,20 @@ async def _get_page(
     return json.loads(operation_response.body), route_calls
 
 
+def test_duplicate_merge_prefers_type_then_site_then_location_rank():
+    preferred = _address(ADDRESS_A, "100 Example Avenue", source_id="near", premise_key=SITE_A, address_type="primary")
+    preferred["distance_miles"] = "2"
+    farther_map = dict(preferred, distance_miles=3, address_sources=["far"])
+    unsited_map = dict(preferred, distance_miles=1, premise_key=None, address_sources=["unsited"])
+    practice_map = dict(preferred, distance_miles=0, type="practice", address_sources=["practice"])
+
+    (merged,) = npi_module._dedupe_addresses_by_key([farther_map, practice_map, unsited_map, preferred])
+
+    assert merged is preferred
+    assert merged["address_sources"] == ["near", "far", "unsited", "practice"]
+    assert farther_map["address_sources"] == ["far"]
+
+
 def test_dedupe_merges_bare_overlay_into_one_concrete_site():
     rows = [
         _address(ADDRESS_A, "100 Example Avenue", source_id="nppes", premise_key=SITE_A),

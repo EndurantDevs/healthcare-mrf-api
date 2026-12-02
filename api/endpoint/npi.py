@@ -1428,43 +1428,26 @@ def _base_address_row_identity(address: Mapping[str, Any]) -> str:
     return f"legacy:{npi}:{address_type}:{checksum}"
 
 
-def _merge_address_bucket(addresses: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    base = addresses[0]
-    for duplicate in addresses[1:]:
-        _merge_duplicate_address(base, duplicate)
-    return base
-
-
-def _merge_address_key_group(
-    address_group: Sequence[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Return one public member for one canonical delivery-point key."""
-    address_key = ""
-    site_keys: set[str] = set()
-    for address in address_group:
-        address_key, _site_key = _address_key_and_site_key(address)
-        site_keys.update(_address_site_keys(address))
+def _merge_address_key_group(ranked_group: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge one canonical key, using the incoming location rank to break ties."""
+    site_keys = sorted({key for address in ranked_group for key in _address_site_keys(address)})
     if len(site_keys) > 1:
         logger.warning(
             "Canonical address_key %s maps to %d conflicting non-null site keys",
-            address_key,
+            _address_key_and_site_key(ranked_group[-1])[0],
             len(site_keys),
         )
-    ordered_group = sorted(
-        address_group,
-        key=lambda address: (
-            _address_type_rank(address),
-            not bool(_address_key_and_site_key(address)[1]),
-            _provider_location_sort_key(address),
-        ),
-    )
-    merged_address = _merge_address_bucket(ordered_group)
+    if len(ranked_group) > 1:
+        ranked_group.sort(key=lambda address: (_address_type_rank(address), not _address_key_and_site_key(address)[1]))
+    merged_address = ranked_group[0]
+    for duplicate in ranked_group[1:]:
+        _merge_duplicate_address(merged_address, duplicate)
     if site_keys:
-        merged_address["_address_site_keys"] = sorted(site_keys)
+        merged_address["_address_site_keys"] = site_keys
     merged_address["_address_site_key_status"] = (
         "available" if len(site_keys) == 1 else "conflicting" if len(site_keys) > 1 else "missing"
     )
-    return [merged_address]
+    return merged_address
 
 
 def _dedupe_addresses_by_key(addresses: Sequence[Any]) -> list[dict[str, Any]]:
@@ -1483,18 +1466,17 @@ def _dedupe_addresses_by_key(addresses: Sequence[Any]) -> list[dict[str, Any]]:
             unkeyed_addresses.append(address)
             continue
         addresses_by_key.setdefault(address_key, []).append(address)
-    deduped_addresses = [
-        merged_address
-        for address_group in addresses_by_key.values()
-        for merged_address in _merge_address_key_group(address_group)
-    ]
+    deduped_addresses = [_merge_address_key_group(address_group) for address_group in addresses_by_key.values()]
 
     return [_add_canonical_contact_fields_to_address(address) for address in (deduped_addresses + unkeyed_addresses)]
 
 
 def _address_number(address: Mapping[str, Any], key: str) -> float | None:
+    raw_value = address.get(key)
+    if raw_value is None:
+        return None
     try:
-        value = float(address.get(key))
+        value = float(raw_value)
     except TypeError, ValueError:
         return None
     return value if math.isfinite(value) else None
@@ -1515,7 +1497,10 @@ def _parse_address_datetime(raw_value: Any) -> datetime | None:
 
 def _address_freshness_timestamp(address: Mapping[str, Any]) -> float:
     for key in ("updated_at", "last_seen_at", "date_added"):
-        parsed_value = _parse_address_datetime(address.get(key))
+        raw_value = address.get(key)
+        if raw_value is None:
+            continue
+        parsed_value = _parse_address_datetime(raw_value)
         if parsed_value is None:
             continue
         if parsed_value.tzinfo is None:
