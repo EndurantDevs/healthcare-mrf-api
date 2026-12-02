@@ -415,6 +415,18 @@ async def _serving_scope(fixture, connection, manifest, networks):
         yield scope
 
 
+async def _published_memberships(connection, schema_name: str):
+    memberships = await connection.fetch(f'SELECT network_id,provider_id FROM "{schema_name}".network_membership')
+    if await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", f'"{schema_name}".network_office_membership'):
+        assert memberships == []
+        return await connection.fetch(
+            f'SELECT n.network_id,m.provider_id FROM "{schema_name}".network_office_membership m '
+            f'JOIN "{schema_name}".network_set_dict d ON d.network_set_id=m.network_set_id '
+            "CROSS JOIN LATERAL unnest(d.network_ids) AS n(network_id)"
+        )
+    return memberships
+
+
 async def _api(fixture, connection, generation=None):
     manifest = await resolve_network_serving_manifest(
         connection, generation_id=generation, control_schema=fixture.control_schema, api_read=True
@@ -435,9 +447,7 @@ async def _api(fixture, connection, generation=None):
     assert {entry["provider_id"] for entry in providers["providers"]} == (
         {"1234567893", "1999999984"} | ({"1000000004"} if is_mixed else set())
     )
-    memberships = await connection.fetch(
-        f'SELECT network_id,provider_id FROM "{manifest.schema_name}".network_membership'
-    )
+    memberships = await _published_memberships(connection, manifest.schema_name)
     assert [tuple(row) for row in memberships] == ([(fixture.typed_network_id, "1234567893")] if is_mixed else [])
     return manifest, providers
 

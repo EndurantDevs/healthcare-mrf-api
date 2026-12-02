@@ -461,6 +461,24 @@ def _require_validation_inputs(connection, copy_target, source):
         raise NetworkMembershipValidationError("Pinned source must be outside the validation candidate")
 
 
+def _release_prepared_work(prepared_work) -> None:
+    from process.network_factored_membership import PreparedFactoredSlices
+
+    if (
+        prepared_work is not None
+        and isinstance(prepared_work[0], PreparedFactoredSlices)
+        and prepared_work[0].accumulator is not None
+    ):
+        prepared_work[0].accumulator.release_v2_factored()
+
+
+async def _drop_prepared_work_table(connection, prepared_work) -> None:
+    from process.network_factored_membership import PreparedFactoredSlices
+
+    if prepared_work is not None and not isinstance(prepared_work[0], PreparedFactoredSlices):
+        await connection.execute(f"DROP TABLE IF EXISTS {prepared_work[0]}")
+
+
 @asynccontextmanager
 async def _validated_candidate(connection, copy_target, source, *, control_schema=None, office_sources=None):
     """Keep freshly verified typed work inside the validating savepoint."""
@@ -477,9 +495,11 @@ async def _validated_candidate(connection, copy_target, source, *, control_schem
                     control_schema if control_schema is not None else registry_schema(),
                     office_sources,
                 )
-                yield report, prepared_work
-                if prepared_work is not None:
-                    await connection.execute(f"DROP TABLE IF EXISTS {prepared_work[0]}")
+                try:
+                    yield report, prepared_work
+                finally:
+                    _release_prepared_work(prepared_work)
+                await _drop_prepared_work_table(connection, prepared_work)
     except NetworkAddressProjectionError as error:
         raise NetworkMembershipValidationError(str(error)) from error
 

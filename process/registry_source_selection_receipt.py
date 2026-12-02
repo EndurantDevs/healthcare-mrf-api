@@ -146,13 +146,26 @@ def _recipe_identity(recipes, root):
     return actual.entry_count, actual.recipes_sha256
 
 
+def _is_valid_stage_tables(stage) -> bool:
+    from process.network_factored_membership import is_factored_source_stage
+
+    if is_factored_source_stage(stage):
+        return (
+            type(stage.table_name) is str
+            and re.fullmatch(r"registry_factored_membership_[0-9a-f]{32}", stage.table_name) is not None
+            and type(stage.factored_sets_table) is str
+            and re.fullmatch(r"registry_factored_sets_[0-9a-f]{32}", stage.factored_sets_table) is not None
+        )
+    return (
+        type(stage.table_name) is str
+        and re.fullmatch(r"registry_source_page_[0-9a-f]{32}", stage.table_name) is not None
+    )
+
+
 def _stage_matches(stage, approved_source, recipe_count, recipe_sha256):
     if type(approved_source) is not ApprovedMembershipSource or type(stage) is not RegistrySourceRecipeStage:
         raise ValueError
-    if (
-        type(stage.table_name) is not str
-        or re.fullmatch(r"registry_source_page_[0-9a-f]{32}", stage.table_name) is None
-    ):
+    if not _is_valid_stage_tables(stage):
         raise ValueError
     if stage.membership_rows + approved_source.total_rows > _MAX_COUNTER:
         raise ValueError
@@ -190,6 +203,7 @@ def _selected_stage(stage):
         type(selected) is not RegistrySourceRecipeStage
         or selected.selected_stage is not None
         or selected.table_name != stage.table_name
+        or selected.factored_sets_table != stage.factored_sets_table
     ):
         raise ValueError
     return selected
@@ -289,7 +303,7 @@ def verify_registry_source_selection_receipt(candidate) -> dict | None:
         raise RegistrySourceSelectionError("registry_source_selection_invalid") from None
 
 
-def _is_candidate_replay(candidate, recipes, receipt, approved_source):
+def _is_candidate_replay(candidate, recipes, receipt, approved_source, *, is_factored=False):
     metadata = _source_metadata(candidate)
     root = None if metadata.inventory is None else metadata.inventory.root
     if root is None:
@@ -303,11 +317,15 @@ def _is_candidate_replay(candidate, recipes, receipt, approved_source):
     except RegistrySourceRetentionError:
         raise RegistrySourceSelectionConflict("registry_source_selection_conflict") from None
     if retention is None:
+        if is_factored:
+            raise RegistrySourceSelectionConflict("registry_source_selection_conflict")
         expected_rows = _registered_source_rows(candidate, receipt) + approved_source.total_rows
     else:
         expected_rows = retention["effective_rows"]
-        if _registered_source_rows(candidate, receipt) != retention["source_rows"] or approved_source.total_rows != (
-            retention["add_rows"] + retention["remove_rows"]
+        if (
+            (retention["revision"] == 3) != is_factored
+            or _registered_source_rows(candidate, receipt) != retention["source_rows"]
+            or approved_source.total_rows != (retention["add_rows"] + retention["remove_rows"])
         ):
             raise RegistrySourceSelectionConflict("registry_source_selection_conflict")
     if (
@@ -326,6 +344,14 @@ def _is_candidate_replay(candidate, recipes, receipt, approved_source):
     return False
 
 
+async def _stage_row_count(connection, stage, *, is_factored: bool) -> int:
+    if is_factored:
+        return await connection.fetchval(
+            f'SELECT COALESCE(sum(membership_rows),0)::bigint FROM pg_temp."{stage.table_name}"'
+        )
+    return await connection.fetchval(f'SELECT count(*) FROM pg_temp."{stage.table_name}"')
+
+
 async def record_registry_source_selection(
     connection,
     copy_target,
@@ -341,10 +367,13 @@ async def record_registry_source_selection(
     temporary source stage. This stores extraction evidence, never admission or
     publication authority. Closed candidates cannot acquire or change receipts.
     """
+    from process.network_factored_membership import is_factored_source_stage
+
     try:
         legacy_receipt = _bounded_legacy_receipt(recipes, approved_source, stage)
         _require_transaction(connection, copy_target)
         namespace = _control_namespace(control_schema)
+        is_factored = is_factored_source_stage(stage)
         async with connection.transaction():
             actual = await pin_approved_membership_source(
                 connection,
@@ -361,9 +390,10 @@ async def record_registry_source_selection(
                 if root is None and legacy_receipt is not None
                 else build_registry_source_selection_receipt(recipes, approved_source, stage, inventory_root=root)
             )
-            is_replay = _is_candidate_replay(candidate, recipes, receipt, approved_source)
-            count = await connection.fetchval(f'SELECT count(*) FROM pg_temp."{stage.table_name}"')
-            if count != _registered_source_rows(candidate, receipt):
+            is_replay = _is_candidate_replay(candidate, recipes, receipt, approved_source, is_factored=is_factored)
+            if await _stage_row_count(connection, stage, is_factored=is_factored) != _registered_source_rows(
+                candidate, receipt
+            ):
                 raise RegistrySourceSelectionConflict("registry_source_selection_conflict")
             if not is_replay:
                 await connection.execute(
