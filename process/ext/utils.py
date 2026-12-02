@@ -939,16 +939,31 @@ def deduplicate_dicts(dict_list, key_fields):
     return list(latest_by_composite_key.values())
 
 
+def _iter_copy_records(dict_list, column_names):
+    for dict_entry in dict_list:
+        yield [dict_entry[column_name] for column_name in column_names]
+
+
 def order_dicts_by_fields(dict_list, key_fields):
     """Sort dictionaries deterministically by selected fields."""
 
-    def _stable_value(value):
-        return (value is None, type(value).__name__, repr(value))
-
-    return sorted(
-        dict_list,
-        key=lambda entry: tuple(_stable_value(entry.get(field)) for field in key_fields),
-    )
+    try:
+        return sorted(
+            dict_list,
+            key=lambda entry: tuple((entry.get(field) is None, entry.get(field)) for field in key_fields),
+        )
+    except TypeError:
+        return sorted(
+            dict_list,
+            key=lambda entry: tuple(
+                (
+                    entry.get(field) is None,
+                    type(entry.get(field)).__name__,
+                    repr(entry.get(field)),
+                )
+                for field in key_fields
+            ),
+        )
 
 
 async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int = 0, use_copy: bool = True):
@@ -1113,11 +1128,12 @@ async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int
                         if copy_method is None:
                             raise NotImplementedError("Active database driver does not expose copy_records_to_table")
 
+                        column_list = list(obj_list[0].keys())
                         await copy_method(
                             cls.__tablename__,
                             schema_name=_table_schema_name(),
-                            columns=list(obj_list[0].keys()),
-                            records=IterateList(obj_list, obj_list[0].keys()),
+                            columns=column_list,
+                            records=_iter_copy_records(obj_list, column_list),
                         )
                     return
                 except ValueError as exc:
@@ -1209,11 +1225,12 @@ async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int
                 if copy_method is None:
                     raise NotImplementedError("Active database driver does not expose copy_records_to_table")
 
+                column_list = list(obj_list[0].keys())
                 await copy_method(
                     cls.__tablename__,
                     schema_name=_table_schema_name(),
-                    columns=list(obj_list[0].keys()),
-                    records=IterateList(obj_list, obj_list[0].keys()),
+                    columns=column_list,
+                    records=_iter_copy_records(obj_list, column_list),
                 )
         except ValueError as exc:
             print(f"INPUT arr: {obj_list}")

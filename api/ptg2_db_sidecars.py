@@ -35,6 +35,13 @@ from api.ptg2_candidate_audit_maps import (
 from api.ptg2_candidate_audit_maps import (
     INTEGER_SET_MEMBERSHIP_BYTES as _AUDIT_INTEGER_SET_MEMBERSHIP_BYTES,
 )
+from api.ptg2_native_decode import (
+    forward_provider_consumers,
+    require_forward_provider_key,
+    try_visit_native_forward_fragment,
+    try_visit_native_forward_occurrences,
+    visit_python_multi_source_occurrences,
+)
 from api.ptg2_shared_blocks import (
     _SHARED_MAPPING_DEFAULT_MAX_RETAINED_BYTES,
     _SHARED_MAPPING_RECORD_RETAINED_BYTES,
@@ -431,6 +438,8 @@ class _ForwardFragmentValidation:
     provider_key_min: int | None = None
     provider_key_max: int | None = None
     source_filter: frozenset[int] | None = None
+    prefix_bound: tuple[int, bool] | None = None
+    allow_unbounded_native: bool = False
 
 
 @dataclass(frozen=True)
@@ -1255,6 +1264,10 @@ def _dense_source_key_at(
     return source_key
 
 
+_DEFAULT_READ_STRICT_UVARINT, _DEFAULT_DECODE_DENSE_SOURCE_HEADER = read_strict_uvarint, decode_dense_source_header
+_DEFAULT_DENSE_SOURCE_KEY_AT = _dense_source_key_at
+
+
 def _visit_single_source_forward_occurrences(
     fragment_bytes: bytes,
     cursor: int,
@@ -1320,6 +1333,21 @@ def _visit_forward_occurrences(
 ) -> tuple[int, tuple[int, int]]:
     """Validate occurrences with constant temporary memory."""
 
+    if (
+        occurrence_consumer is None
+        and read_strict_uvarint is _DEFAULT_READ_STRICT_UVARINT
+        and _dense_source_key_at is _DEFAULT_DENSE_SOURCE_KEY_AT
+    ):
+        native_result = try_visit_native_forward_occurrences(
+            fragment_bytes,
+            cursor,
+            (source_count, source_bits),
+            (price_item_count, previous_occurrence),
+            (occurrence_consumer, first_occurrence_consumer),
+            (PTG2SharedBlockError, PTG2ManifestArtifactError),
+        )
+        if native_result is not None:
+            return native_result
     price_key_count, cursor = read_strict_uvarint(fragment_bytes, cursor)
     if price_key_count <= 0:
         raise PTG2ManifestArtifactError("PTG2 v3 grouped by-code occurrence count is invalid")
@@ -1340,66 +1368,29 @@ def _visit_forward_occurrences(
         price_item_count=price_item_count,
     )
     encoded_sources, source_vector_end = _dense_source_vector_view(
-        fragment_bytes,
-        cursor,
-        entry_count=price_key_count,
-        source_count=source_count,
-        source_bits=source_bits,
+        fragment_bytes, cursor, entry_count=price_key_count, source_count=source_count, source_bits=source_bits
     )
-    for occurrence_index, price_key in enumerate(price_key_array):
-        source_key = _dense_source_key_at(
-            encoded_sources,
-            occurrence_index,
-            source_count=source_count,
-            source_bits=source_bits,
-        )
-        occurrence = (price_key, source_key)
-        if previous_occurrence is not None and occurrence < previous_occurrence:
-            raise PTG2ManifestArtifactError("PTG2 v3 grouped by-code occurrences are not ordered")
-        previous_occurrence = occurrence
-        if occurrence_index == 0 and first_occurrence_consumer is not None:
-            first_occurrence_consumer(price_key, source_key)
-        if occurrence_consumer is not None:
-            occurrence_consumer(price_key, source_key)
-    return source_vector_end, previous_occurrence
+    last_occurrence = visit_python_multi_source_occurrences(
+        price_key_array,
+        encoded_sources,
+        _dense_source_key_at,
+        (source_count, source_bits),
+        previous_occurrence,
+        (occurrence_consumer, first_occurrence_consumer),
+        PTG2ManifestArtifactError,
+    )
+    return source_vector_end, last_occurrence
 
 
-def _require_forward_provider_key(
-    provider_set_key: int,
-    previous_provider_set_key: int | None,
-    validation: _ForwardFragmentValidation,
-) -> None:
-    if (
-        previous_provider_set_key is not None and provider_set_key < previous_provider_set_key
-    ) or provider_set_key > 2**31 - 1:
-        raise PTG2ManifestArtifactError("PTG2 v3 grouped by-code provider sets are not ordered")
-    if (validation.provider_key_min is not None and provider_set_key < int(validation.provider_key_min)) or (
-        validation.provider_key_max is not None and provider_set_key >= int(validation.provider_key_max)
-    ):
-        raise PTG2ManifestArtifactError("PTG2 v3 provider set is outside its forward shard")
+_DEFAULT_VISIT_FORWARD_OCCURRENCES = _visit_forward_occurrences
 
 
-def _forward_provider_consumers(
-    provider_set_key: int,
-    source_filter: frozenset[int] | None,
-    occurrence_consumer: Callable[[int, int, int], None] | None,
-    first_occurrence_consumer: Callable[[int, int, int], None] | None,
-) -> tuple[
-    Callable[[int, int], None] | None,
-    Callable[[int, int], None] | None,
-]:
-    def _consume(price_key: int, source_key: int) -> None:
-        if source_filter is None or source_key in source_filter:
-            assert occurrence_consumer is not None
-            occurrence_consumer(provider_set_key, price_key, source_key)
-
-    def _capture_first(price_key: int, source_key: int) -> None:
-        assert first_occurrence_consumer is not None
-        first_occurrence_consumer(provider_set_key, price_key, source_key)
-
+def _has_default_forward_fragment_hooks() -> bool:
     return (
-        _consume if occurrence_consumer is not None else None,
-        _capture_first if first_occurrence_consumer is not None else None,
+        _visit_forward_occurrences is _DEFAULT_VISIT_FORWARD_OCCURRENCES
+        and decode_dense_source_header is _DEFAULT_DECODE_DENSE_SOURCE_HEADER
+        and read_strict_uvarint is _DEFAULT_READ_STRICT_UVARINT
+        and _dense_source_key_at is _DEFAULT_DENSE_SOURCE_KEY_AT
     )
 
 
@@ -1412,26 +1403,22 @@ def _visit_forward_provider(
     source_shape: tuple[int, int],
     provider_filter: AbstractSet[int] | None,
     validation: _ForwardFragmentValidation,
-    consumers: tuple[
-        Callable[[int, int, int], None],
-        Callable[[int, int, int], None] | None,
-    ],
+    consumers: tuple[Callable[[int, int, int], None], Callable[[int, int, int], None] | None],
 ) -> tuple[int, _ForwardFragmentCursor]:
     provider_delta, cursor = read_strict_uvarint(fragment_bytes, cursor)
     provider_set_key += provider_delta
-    _require_forward_provider_key(
-        provider_set_key,
-        fragment_cursor.provider_set_key,
-        validation,
+    require_forward_provider_key(
+        provider_set_key, fragment_cursor.provider_set_key, validation, PTG2ManifestArtifactError
     )
     occurrence_consumer, first_occurrence_consumer = consumers
-    provider_consumers = _forward_provider_consumers(
+    provider_consumers = forward_provider_consumers(
         provider_set_key,
         validation.source_filter,
-        (occurrence_consumer if provider_filter is None or provider_set_key in provider_filter else None),
+        occurrence_consumer if provider_filter is None or provider_set_key in provider_filter else None,
         first_occurrence_consumer,
     )
     source_count, source_bits = source_shape
+    previous_occurrence = fragment_cursor.occurrence if fragment_cursor.provider_set_key == provider_set_key else None
     cursor, previous_occurrence = _visit_forward_occurrences(
         fragment_bytes,
         cursor,
@@ -1440,9 +1427,7 @@ def _visit_forward_provider(
         occurrence_consumer=provider_consumers[0],
         first_occurrence_consumer=provider_consumers[1],
         price_item_count=validation.price_item_count,
-        previous_occurrence=(
-            fragment_cursor.occurrence if fragment_cursor.provider_set_key == provider_set_key else None
-        ),
+        previous_occurrence=previous_occurrence,
     )
     return cursor, _ForwardFragmentCursor(provider_set_key, previous_occurrence)
 
@@ -1459,13 +1444,25 @@ def _visit_forward_fragment_unchecked(
     """Validate one grouped fragment and visit selected occurrences."""
 
     fragment_bytes = _decode_serving_binary_payload(fragment_row)
+    entry_count = int(fragment_row.get("entry_count") or 0)
+    if _has_default_forward_fragment_hooks():
+        native_result = try_visit_native_forward_fragment(
+            fragment_bytes,
+            entry_count,
+            validation,
+            fragment_cursor,
+            provider_filter,
+            (occurrence_consumer, first_occurrence_consumer),
+            (PTG2SharedBlockError, PTG2ManifestArtifactError),
+        )
+        if native_result is not None:
+            return _ForwardFragmentCursor(native_result[0], native_result[1]), native_result[2]
     source_count, source_bits, cursor = decode_dense_source_header(
         fragment_bytes,
         0,
         format_version=2,
         expected_source_count=validation.expected_source_count,
     )
-    entry_count = int(fragment_row.get("entry_count") or 0)
     if entry_count <= 0:
         raise PTG2ManifestArtifactError("PTG2 v3 grouped by-code fragment has an invalid entry count")
     provider_set_key = 0
@@ -1478,10 +1475,7 @@ def _visit_forward_fragment_unchecked(
             source_shape=(source_count, source_bits),
             provider_filter=provider_filter,
             validation=validation,
-            consumers=(
-                occurrence_consumer,
-                first_occurrence_consumer if provider_index == 0 else None,
-            ),
+            consumers=(occurrence_consumer, first_occurrence_consumer if provider_index == 0 else None),
         )
         assert fragment_cursor.provider_set_key is not None
         provider_set_key = fragment_cursor.provider_set_key
@@ -1509,15 +1503,13 @@ def _decode_forward_fragment_unchecked(
     fragment_cursor, source_count = _visit_forward_fragment_unchecked(
         fragment_row,
         provider_filter=provider_filter,
-        fragment_cursor=_ForwardFragmentCursor(
-            provider_set_key=previous_provider_set_key,
-            occurrence=previous_occurrence,
-        ),
+        fragment_cursor=_ForwardFragmentCursor(previous_provider_set_key, previous_occurrence),
         validation=_ForwardFragmentValidation(
-            expected_source_count=expected_source_count,
-            price_item_count=price_item_count,
-            provider_key_min=provider_key_min,
-            provider_key_max=provider_key_max,
+            expected_source_count,
+            price_item_count,
+            provider_key_min,
+            provider_key_max,
+            allow_unbounded_native=True,
         ),
         occurrence_consumer=lambda provider_key, price_key, source_key: decoded_keys.append(
             (provider_key, price_key, source_key)
@@ -1525,12 +1517,7 @@ def _decode_forward_fragment_unchecked(
     )
     if fragment_cursor.provider_set_key is None or fragment_cursor.occurrence is None:
         raise PTG2ManifestArtifactError("PTG2 v3 grouped by-code fragment has no ordering state")
-    return (
-        decoded_keys,
-        fragment_cursor.provider_set_key,
-        fragment_cursor.occurrence,
-        source_count,
-    )
+    return decoded_keys, fragment_cursor.provider_set_key, fragment_cursor.occurrence, source_count
 
 
 _decode_serving_binary_by_code_record_unchecked = _decode_forward_fragment_unchecked
@@ -2103,6 +2090,7 @@ class _ForwardPrefixCollector:
                 price_item_count=self.price_item_count,
                 provider_key_min=self.provider_key_min,
                 provider_key_max=self.provider_key_max,
+                prefix_bound=(self.limit, self.descending),
             ),
             occurrence_consumer=self.retain,
         )

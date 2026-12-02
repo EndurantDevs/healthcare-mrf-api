@@ -545,5 +545,150 @@ fn python_hospital_price_decoders_return_normalized_rows() {
         assert!(decode_facts
             .call1((PyBytes::new(py, b"invalid"),))
             .is_err());
+
+        let decode_selected_services = module
+            .getattr("hospital_price_decode_selected_service_block")
+            .unwrap();
+        let decode_selected_facts = module
+            .getattr("hospital_price_decode_selected_fact_block")
+            .unwrap();
+        let multi_service_payload = crate::hospital_price_service_block::encode_service_block(&[
+            crate::hospital_price_service_block::HospitalPriceServiceRow {
+                service_ordinal: 0,
+                description: "Synthetic service A".to_owned(),
+                drug_unit: None,
+                drug_type: None,
+                codes: vec![
+                    crate::hospital_price_service_block::HospitalPriceServiceCode {
+                        code_type: "CPT".to_owned(),
+                        code: "99213".to_owned(),
+                    },
+                ],
+                charges: vec![
+                    crate::hospital_price_service_block::HospitalPriceChargeRow {
+                        charge_key: 0,
+                        charge_ordinal: 0,
+                        setting: "outpatient".to_owned(),
+                        billing_class: Some("facility".to_owned()),
+                        modifier_codes: Vec::new(),
+                        gross_charge: Some("100.00".to_owned()),
+                        discounted_cash: Some("80.00".to_owned()),
+                        minimum: Some("70.00".to_owned()),
+                        maximum: Some("120.00".to_owned()),
+                        additional_generic_notes: None,
+                        first_fact_ordinal: 0,
+                        fact_count: 1,
+                    },
+                ],
+            },
+            crate::hospital_price_service_block::HospitalPriceServiceRow {
+                service_ordinal: 1,
+                description: "Synthetic service B".to_owned(),
+                drug_unit: None,
+                drug_type: None,
+                codes: vec![
+                    crate::hospital_price_service_block::HospitalPriceServiceCode {
+                        code_type: "CPT".to_owned(),
+                        code: "99214".to_owned(),
+                    },
+                ],
+                charges: vec![
+                    crate::hospital_price_service_block::HospitalPriceChargeRow {
+                        charge_key: 1,
+                        charge_ordinal: 0,
+                        setting: "inpatient".to_owned(),
+                        billing_class: Some("facility".to_owned()),
+                        modifier_codes: Vec::new(),
+                        gross_charge: Some("200.00".to_owned()),
+                        discounted_cash: Some("160.00".to_owned()),
+                        minimum: Some("140.00".to_owned()),
+                        maximum: Some("240.00".to_owned()),
+                        additional_generic_notes: None,
+                        first_fact_ordinal: 1,
+                        fact_count: 2,
+                    },
+                ],
+            },
+        ])
+        .unwrap();
+        let full_services = decode_services
+            .call1((PyBytes::new(py, &multi_service_payload),))
+            .unwrap();
+        let selected_services = decode_selected_services
+            .call1((
+                PyBytes::new(py, &multi_service_payload),
+                (0u64, 2usize, 0u32, 2usize),
+                vec![1u32],
+            ))
+            .unwrap();
+        assert_eq!(selected_services.len().unwrap(), 1);
+        assert!(selected_services
+            .get_item(0)
+            .unwrap()
+            .eq(full_services.get_item(1).unwrap())
+            .unwrap());
+        assert!(decode_selected_services
+            .call1((
+                PyBytes::new(py, &multi_service_payload),
+                (0u64, 1usize, 0u32, 2usize),
+                vec![1u32],
+            ))
+            .is_err());
+
+        let multi_fact_payload = crate::hospital_price_block::encode_fact_block(&[
+            crate::hospital_price_block::HospitalPriceFactRow {
+                charge_key: 0,
+                payer_name: "Synthetic payer A".to_owned(),
+                plan_name: Some("Plan A".to_owned()),
+                negotiated_rate_term: None,
+                negotiated_dollar: Some("75.00".to_owned()),
+                negotiated_percentage: None,
+                negotiated_algorithm: None,
+                estimated_amount: None,
+                methodology: "fee schedule".to_owned(),
+                median_amount: None,
+                percentile_10: None,
+                percentile_90: None,
+                allowed_count: None,
+                additional_payer_notes: None,
+                comparison_amount: Some("75.00".to_owned()),
+            },
+            crate::hospital_price_block::HospitalPriceFactRow {
+                charge_key: 1,
+                payer_name: "Synthetic payer B".to_owned(),
+                plan_name: Some("Plan B".to_owned()),
+                negotiated_rate_term: None,
+                negotiated_dollar: Some("150.00".to_owned()),
+                negotiated_percentage: None,
+                negotiated_algorithm: None,
+                estimated_amount: None,
+                methodology: "fee schedule".to_owned(),
+                median_amount: None,
+                percentile_10: None,
+                percentile_90: None,
+                allowed_count: None,
+                additional_payer_notes: None,
+                comparison_amount: Some("150.00".to_owned()),
+            },
+        ])
+        .unwrap();
+        let full_facts = decode_facts
+            .call1((PyBytes::new(py, &multi_fact_payload),))
+            .unwrap();
+        let selected_facts = decode_selected_facts
+            .call1((PyBytes::new(py, &multi_fact_payload), 2usize, vec![1usize]))
+            .unwrap();
+        assert_eq!(selected_facts.len().unwrap(), 1);
+        assert!(selected_facts
+            .get_item(0)
+            .unwrap()
+            .eq(full_facts.get_item(1).unwrap())
+            .unwrap());
+        assert!(decode_selected_facts
+            .call1((PyBytes::new(py, &multi_fact_payload), 1usize, vec![0usize]))
+            .is_err());
+        assert!(decode_selected_facts
+            .call1((PyBytes::new(py, &multi_fact_payload), 2usize, vec![2usize]))
+            .is_err());
     });
 }

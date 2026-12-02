@@ -310,14 +310,17 @@ def _engine_connect_options(
     reader_login: Optional[Tuple[str, str]],
 ) -> dict[str, Any]:
     """Build SQLAlchemy engine options including API JIT and statement-cache sizing."""
+    is_http_server = bool(is_api_started or reader_login)
     options_by_name: dict[str, Any] = {
-        "pool_pre_ping": _is_env_enabled(os.getenv("HLTHPRT_DB_POOL_PRE_PING"), default=True),
+        "pool_pre_ping": _is_env_enabled(
+            os.getenv("HLTHPRT_DB_POOL_PRE_PING"),
+            default=True,
+        ),
         "pool_recycle": _pool_recycle_seconds(),
     }
     if reader_login:
         options_by_name["isolation_level"] = "REPEATABLE READ"
         options_by_name["execution_options"] = {"postgresql_readonly": True}
-    is_http_server = bool(is_api_started or reader_login)
     if is_http_server:
         # API queries do not amortize JIT; startup settings also cover new pool connections.
         if driver == "postgresql+asyncpg":
@@ -850,10 +853,26 @@ class Database:
                 failure.add_note("Reader rollback failed: " + type(rollback_failure).__name__)
 
     @staticmethod
+    def _is_sessionless_probe_path(path: str) -> bool:
+        """Identify pure in-memory operational endpoints that never touch PostgreSQL."""
+
+        normalized = (path or "").rstrip("/")
+        return normalized in {"/api/v1/healthcheck/live", "/metrics"}
+
+    @staticmethod
     async def _close_session_and_reset_token(session, token):
         """Release task ownership even when closing the session fails."""
         try:
-            await session.close()
+            if (
+                AsyncSession is not None
+                and type(session) is AsyncSession
+                and "close" not in session.__dict__
+                and not session.in_transaction()
+                and not session.sync_session.in_transaction()
+            ):
+                session.sync_session.close()
+            else:
+                await session.close()
         finally:
             if token is not None:
                 _SESSION.reset(token)
@@ -1037,9 +1056,16 @@ class Database:
 
         @app.middleware("request")
         async def _bind_session(request):
+            request_path = getattr(request, "path", "") or ""
+            if self._is_sessionless_probe_path(request_path):
+                request.ctx.sa_session = None
+                request.ctx.session = None
+                request.ctx._sa_reader_scope = None
+                request.ctx._sa_session_token = None
+                return
             is_pinned_reader = (
-                self.is_api_reader_enabled() and self._is_pinned_read_path(request.path)
-            ) or request.path.rstrip("/") == "/control/v1/plan-pricing/code-projection"
+                self.is_api_reader_enabled() and self._is_pinned_read_path(request_path)
+            ) or request_path.rstrip("/") == "/control/v1/plan-pricing/code-projection"
             if is_pinned_reader:
                 scope = self.reader_session()
                 session = await scope.__aenter__()

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Mapping
 
 from api.hospital_price_request import (
@@ -17,6 +16,7 @@ from api.hospital_price_serving import (
     _READ_TRANSACTION_SQL,
     _mappings,
     _native_call,
+    _resolve_hospital_group_ids,
     _validated_version,
 )
 from api.hospital_price_serving_sql import PAYER_PLAN_CATALOG_SQL, PAYER_PLAN_LEGACY_CATALOG_SQL, VERSION_SQL
@@ -180,7 +180,7 @@ async def read_hospital_payer_plan_page(
 ) -> dict[str, Any]:
     """Return version-bound observed pairs; missing plans remain explicit nulls."""
 
-    hospital_ids = await asyncio.to_thread(hospital_hpt_group_ids, query.hospital_id)
+    hospital_ids = await _resolve_hospital_group_ids(hospital_hpt_group_ids, query.hospital_id)
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
         version_by_field = _validated_version(

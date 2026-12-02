@@ -25,6 +25,11 @@ from aiocsv import AsyncDictReader
 from aiofile import async_open
 from arq import Retry, create_pool
 
+try:
+    import ptg2_address_canon as _native_csv
+except ImportError:
+    _native_csv = None
+
 from db.connection import db
 from db.models import (
     CodeCatalog,
@@ -1085,6 +1090,21 @@ async def _partition_provider_drug_rows(
     writers_by_bucket: dict[int, Any] = {}
     handles_by_bucket: dict[int, Any] = {}
     row_count_by_bucket: dict[int, int] = {idx: 0 for idx in range(bucket_count)}
+    native_partition: Any = getattr(_native_csv, "csv_partition_by_npi", None)
+    if not test_mode and native_partition is not None:
+        from process.csv_staging_native import run_native_csv_partition
+
+        bucket_counts, parsed_rows, accepted_rows = await run_native_csv_partition(
+            _native_csv,
+            native_partition,
+            source_path,
+            chunks_dir,
+            bucket_count,
+            ["Rndrng_NPI", "PRSCRBR_NPI", "Prscrbr_NPI"],
+            row_limit,
+        )
+        row_count_by_bucket.update(dict(bucket_counts))
+        return row_count_by_bucket, parsed_rows, accepted_rows
     parsed_rows = 0
     accepted_rows = 0
     try:

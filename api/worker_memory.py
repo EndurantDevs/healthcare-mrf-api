@@ -53,6 +53,12 @@ def freeze_api_worker_heap() -> None:
 
     if not is_worker_gc_freeze_enabled() or _WORKER_MEMORY_STATE.is_heap_frozen:
         return
+    try:
+        from process.hospital_hpt_registry import warm_hospital_hpt_registry
+
+        warm_hospital_hpt_registry()
+    except Exception:
+        logger.debug("Skipping hospital registry warmup before heap freeze", exc_info=True)
     if not gc.isenabled():
         gc.enable()
     try:

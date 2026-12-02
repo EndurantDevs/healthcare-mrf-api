@@ -2,6 +2,7 @@
 
 pub mod address_canon;
 pub mod address_evidence_alias;
+pub mod admission_copy_stream;
 pub mod canonical_network_values;
 pub mod cms_mlr_registry;
 pub mod cms_npd_typed_copy;
@@ -11,6 +12,7 @@ pub mod company_network_assertions;
 pub mod config;
 pub mod contact_canon;
 pub mod copy_format;
+pub mod csv_staging;
 pub mod custom_import_direct_stage;
 pub mod custom_import_graph;
 pub mod custom_import_graph_projection;
@@ -49,6 +51,7 @@ pub mod provider_directory_projection;
 pub mod provider_directory_proof;
 pub mod provider_directory_rows;
 pub mod provider_graph_v4;
+pub mod ptg2_serving_decode;
 pub mod rate_schedule_observe;
 pub mod registry_assertion_conflicts;
 pub mod registry_business_target_ledger;
@@ -66,6 +69,7 @@ pub mod tax_identity_sidecar_bundle;
 pub mod tax_identity_sidecar_pair;
 pub mod tax_identity_sidecar_v1;
 pub mod tax_identity_sidecar_v2;
+pub mod uhc_drug_stream;
 pub mod uhc_retained;
 pub mod uhc_semantic;
 pub mod v3_dense;
@@ -132,6 +136,8 @@ mod python_api {
     static LOCATION_CANON_POOL: OnceLock<ThreadPool> = OnceLock::new();
 
     include!("python_hospital_price.rs");
+    include!("python_ptg2_serving_decode.rs");
+    include!("python_stream_validators.rs");
     include!("python_custom_import.rs");
     include!("python_custom_import_source_columns.rs");
     include!("python_custom_import_direct_stage.rs");
@@ -801,11 +807,9 @@ mod python_api {
         m.add_function(wrap_pyfunction!(canon_version, m)?)?;
         m.add_function(wrap_pyfunction!(intersect_sorted_u32_py, m)?)?;
         m.add_function(wrap_pyfunction!(decode_u32_le_py, m)?)?;
-        m.add_function(wrap_pyfunction!(hospital_price_selector_sha256, m)?)?;
-        m.add_function(wrap_pyfunction!(hospital_price_decode_selector_page, m)?)?;
-        m.add_function(wrap_pyfunction!(hospital_price_decode_payer_plan_keys, m)?)?;
-        m.add_function(wrap_pyfunction!(hospital_price_decode_service_block, m)?)?;
-        m.add_function(wrap_pyfunction!(hospital_price_decode_fact_block, m)?)?;
+        register_hospital_price(m)?;
+        register_ptg2_serving_decode(m)?;
+        register_stream_validators(m)?;
         m.add_function(wrap_pyfunction!(custom_import_scalar_frames_v1, m)?)?;
         m.add_function(wrap_pyfunction!(custom_import_source_documents_v1, m)?)?;
         m.add_function(wrap_pyfunction!(custom_import_source_columns_v1, m)?)?;
