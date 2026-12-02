@@ -800,3 +800,313 @@ async def test_factored_retained_source_impact_preview_and_accounting_guards(mon
         for schema in reversed(created_schemas):
             await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
+
+
+async def _seed_approved_control_tables(connection, control_schema: str) -> ApprovedMembershipSource:
+    from process.network_approved_membership_source import pin_approved_membership_source
+
+    await connection.execute(
+        f'CREATE TABLE "{control_schema}".registry_revision_control(id integer PRIMARY KEY,approved_revision bigint NOT NULL)'
+    )
+    await connection.execute(f'INSERT INTO "{control_schema}".registry_revision_control VALUES(1,1)')
+    await connection.execute(
+        f"""CREATE TABLE "{control_schema}".registry_approved_record(
+          approved_revision bigint NOT NULL,record_kind text NOT NULL,record_key text NOT NULL,
+          record_revision bigint NOT NULL,custom_revision bigint NOT NULL,record_json jsonb NOT NULL)"""
+    )
+    await connection.execute(
+        f"""CREATE TABLE "{control_schema}".network_serving_manifest(
+          candidate_id uuid PRIMARY KEY,schema_revision integer NOT NULL,
+          approved_custom_revision bigint NOT NULL,source_generations jsonb NOT NULL)"""
+    )
+    return await pin_approved_membership_source(connection, approved_revision=1, control_schema=control_schema)
+
+
+def _factored_inventory_stage(
+    approved: ApprovedMembershipSource,
+    recipes: tuple,
+    mem_stage: str,
+    sets_stage: str,
+    mapped_rows: int,
+    *,
+    omitted_rows: int = 3,
+):
+    from process.registry_source_inventory_contract import make_source_inventory_entry, source_inventory_root
+
+    root = source_inventory_root(make_source_inventory_entry(index, recipe) for index, recipe in enumerate(recipes, 1))
+    generations = tuple(f"{index + 1:064x}" for index in range(root.entry_count))
+    stage_sha = hashlib.sha256(
+        json.dumps(
+            [root.recipes_sha256, approved.generation_id, sorted(generations), mapped_rows, omitted_rows],
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    stage = RegistrySourceRecipeStage(
+        table_name=mem_stage,
+        membership_rows=mapped_rows,
+        omitted_rows=omitted_rows,
+        generation_sha256=stage_sha,
+        source_generations=generations,
+        contribution_revision=4,
+        inventory=True,
+        factored_sets_table=sets_stage,
+    )
+    return root, stage
+
+
+async def _assert_factored_selection_rejection_guards(
+    connection, control, copy_target, recipes, approved, root, stage, command_stage
+):
+    from dataclasses import replace
+
+    from process.registry_source_retention import RegistrySourceRetentionError
+    from process.registry_source_selection_receipt import (
+        RegistrySourceSelectionConflict,
+        RegistrySourceSelectionError,
+        build_registry_source_selection_receipt,
+        record_registry_source_selection,
+    )
+
+    with pytest.raises(RegistrySourceSelectionError, match="^registry_source_selection_invalid$"):
+        build_registry_source_selection_receipt(
+            recipes, approved, replace(stage, table_name="registry_source_page_" + uuid4().hex), inventory_root=root
+        )
+    with pytest.raises(RegistrySourceSelectionError, match="^registry_source_selection_invalid$"):
+        build_registry_source_selection_receipt(
+            recipes, approved, replace(stage, factored_sets_table="bad_sets_name"), inventory_root=root
+        )
+    with pytest.raises(RegistrySourceSelectionError, match="^registry_source_selection_invalid$"):
+        build_registry_source_selection_receipt(
+            recipes,
+            approved,
+            replace(stage, selected_stage=replace(stage, factored_sets_table="registry_factored_sets_" + uuid4().hex)),
+            inventory_root=root,
+        )
+    with pytest.raises(RegistrySourceRetentionError, match="^registry_source_retention_stage_invalid$"):
+        await build_registry_source_retention(
+            connection, replace(stage, table_name="registry_source_page_" + uuid4().hex), command_stage
+        )
+    flat_stage = replace(stage, table_name="registry_source_page_" + uuid4().hex, factored_sets_table=None)
+    await connection.execute(f'CREATE TEMP TABLE "{flat_stage.table_name}"(ordinal bigint PRIMARY KEY)')
+    with pytest.raises(RegistrySourceSelectionConflict, match="^registry_source_selection_conflict$"):
+        await record_registry_source_selection(
+            connection, copy_target, recipes, approved, flat_stage, control_schema=control
+        )
+
+
+async def _assert_temp_sum_conflict(connection, control, copy_target, recipes, approved, stage, loc_b):
+    from process.registry_source_selection_receipt import (
+        RegistrySourceSelectionConflict,
+        record_registry_source_selection,
+    )
+
+    await connection.execute(f'DELETE FROM pg_temp."{stage.table_name}" WHERE provider_id=$1', "1999999984")
+    with pytest.raises(RegistrySourceSelectionConflict, match="^registry_source_selection_conflict$"):
+        await record_registry_source_selection(
+            connection, copy_target, recipes, approved, stage, control_schema=control
+        )
+    await connection.execute(
+        f'INSERT INTO pg_temp."{stage.table_name}" VALUES($1,$2,$3,$4,$5)',
+        "npi",
+        "1999999984",
+        loc_b,
+        2,
+        6,
+    )
+
+
+async def _seed_factored_selection_candidate(
+    connection,
+    control: str,
+    address_source: PinnedAddressSource,
+    approved: ApprovedMembershipSource,
+    recipes: tuple,
+    stage: RegistrySourceRecipeStage,
+    retention: dict,
+    *,
+    inventory_root=None,
+):
+    from process.registry_source_inventory_reference import INVENTORY_DIGEST_KEY, SourceInventoryReference
+    from process.registry_source_recipe_store import RECIPE_DIGEST_KEY, canonical_registry_source_recipes
+
+    cid = uuid4()
+    schema_name = "network_candidate_" + cid.hex
+    copy_target = MembershipCopyTarget(str(uuid4()), str(uuid4()), str(uuid4()), str(cid), schema_name)
+    recipe_digest = (
+        inventory_root.recipes_sha256
+        if inventory_root is not None
+        else hashlib.sha256(canonical_registry_source_recipes(recipes).encode()).hexdigest()
+    )
+    generations_by_source = {
+        "unified_address": address_source.generation_id,
+        "custom_membership": approved.generation_id,
+        "registry_source_membership": stage.generation_sha256,
+        RECIPE_DIGEST_KEY: recipe_digest,
+        INDEPENDENT_STORAGE_KEY: INDEPENDENT_STORAGE,
+        "registry_source_retention": registry_source_retention_sha256(retention),
+        **({INVENTORY_DIGEST_KEY: inventory_root.entries_sha256} if inventory_root is not None else {}),
+    }
+    source_options = (
+        {"source_inventory": SourceInventoryReference(inventory_root)}
+        if inventory_root is not None
+        else {"source_recipes": recipes}
+    )
+    await create_network_candidate(
+        connection,
+        copy_target,
+        source_generations=generations_by_source,
+        approved_custom_revision=1,
+        expected_head=0,
+        expected_rows=retention["effective_rows"],
+        control_schema=control,
+        source_retention=retention,
+        **source_options,
+    )
+    return cid, copy_target
+
+
+async def _prepare_factored_selection_fixture(connection, control: str):
+    from process.registry_source_recipe_store import canonical_registry_source_recipes
+    from tests.registry_source_recipe_support import _example
+
+    address_source = await _create_factored_test_env(connection, control, (10, 20, 30))
+    approved = await _seed_approved_control_tables(connection, control)
+    key_a, key_b = _loc_key("sel-a"), _loc_key("sel-b")
+    loc_a, loc_b = uuid4(), uuid4()
+    await connection.execute(
+        f'INSERT INTO "{control}".retained_addresses VALUES($1,$2,$3,$4),($5,$6,$7,$8)',
+        key_a,
+        "npi",
+        "1234567893",
+        "sel addr a",
+        key_b,
+        "npi",
+        "1999999984",
+        "sel addr b",
+    )
+    # 2 factored rows sum to 12 logical membership rows (count(*) = 2 != 12).
+    office_entries = [
+        ("npi", "1234567893", loc_a, [10, 20], 6, key_a),
+        ("npi", "1999999984", loc_b, [20, 30], 6, key_b),
+    ]
+    _, raw_stage, command_stage = await _stage_factored_inputs(connection, office_entries, ())
+    command_stage = RegistryMembershipCommandStage(approved, command_stage.add_table, command_stage.remove_table, 0, 0)
+    recipes = tuple(sorted((_example(0), _example(1)), key=lambda item: canonical_registry_source_recipes((item,))))
+    root, stage = _factored_inventory_stage(approved, recipes, raw_stage.table_name, raw_stage.factored_sets_table, 12)
+    retention = await build_registry_source_retention(connection, stage, command_stage)
+    assert retention["revision"] == FACTORED_RETENTION_REVISION
+    return SimpleNamespace(
+        address_source=address_source,
+        approved=approved,
+        office_entries=office_entries,
+        loc_b=loc_b,
+        recipes=recipes,
+        root=root,
+        stage=stage,
+        command_stage=command_stage,
+        retention=retention,
+    )
+
+
+async def _assert_factored_inventory_selection_receipt(connection, control: str, fixture, created_schemas: list[str]):
+    from process.registry_source_selection_receipt import (
+        record_registry_source_selection,
+        verify_registry_source_selection_receipt,
+    )
+
+    inv_cid, inv_target = await _seed_factored_selection_candidate(
+        connection,
+        control,
+        fixture.address_source,
+        fixture.approved,
+        fixture.recipes,
+        fixture.stage,
+        fixture.retention,
+        inventory_root=fixture.root,
+    )
+    created_schemas.append(inv_target.schema_name)
+    inv_receipt = await record_registry_source_selection(
+        connection, inv_target, fixture.recipes, fixture.approved, fixture.stage, control_schema=control
+    )
+    assert (inv_receipt["revision"], inv_receipt["mapped_rows"], inv_receipt["omitted_rows"]) == (2, 12, 3)
+    assert (
+        await record_registry_source_selection(
+            connection, inv_target, fixture.recipes, fixture.approved, fixture.stage, control_schema=control
+        )
+        == inv_receipt
+    )
+    candidate_by_field = dict(
+        await connection.fetchrow(
+            f'SELECT * FROM "{control}".network_membership_candidate WHERE candidate_id=$1', inv_cid
+        )
+    )
+    assert verify_registry_source_selection_receipt(candidate_by_field) == inv_receipt
+    await _assert_factored_selection_rejection_guards(
+        connection,
+        control,
+        inv_target,
+        fixture.recipes,
+        fixture.approved,
+        fixture.root,
+        fixture.stage,
+        fixture.command_stage,
+    )
+    await _assert_temp_sum_conflict(
+        connection, control, inv_target, fixture.recipes, fixture.approved, fixture.stage, fixture.loc_b
+    )
+
+
+@pytest.mark.asyncio
+async def test_factored_source_selection_receipt_and_validated_candidate_postgres():
+    """Factored stages record selection receipts via SUM(membership_rows) and clean up PreparedFactoredSlices."""
+    from process.network_membership_validation import validate_network_membership_candidate
+    from process.registry_source_selection_receipt import record_registry_source_selection
+
+    conn = await asyncpg.connect(_test_dsn())
+    control = f"factored_sel_{uuid4().hex[:12]}"
+    created_schemas = [control]
+    try:
+        async with conn.transaction(isolation="repeatable_read"):
+            fixture = await _prepare_factored_selection_fixture(conn, control)
+            await _assert_factored_inventory_selection_receipt(conn, control, fixture, created_schemas)
+
+            # Full composition + seal + validate_network_membership_candidate exercises _validated_candidate cleanup.
+            _cid, copy_target = await _seed_factored_selection_candidate(
+                conn,
+                control,
+                fixture.address_source,
+                fixture.approved,
+                fixture.recipes,
+                fixture.stage,
+                fixture.retention,
+            )
+            created_schemas.append(copy_target.schema_name)
+            legacy_receipt = await record_registry_source_selection(
+                conn, copy_target, fixture.recipes, fixture.approved, fixture.stage, control_schema=control
+            )
+            assert (legacy_receipt["revision"], legacy_receipt["mapped_rows"]) == (1, 12)
+            await retain_registry_source_memberships(conn, copy_target, fixture.stage, control_schema=control)
+            await materialize_registry_composition(
+                conn, copy_target, fixture.command_stage, control_schema=control, source_stage=fixture.stage
+            )
+            await _populate_candidate_bindings(conn, copy_target.schema_name, fixture.office_entries)
+            await seal_network_candidate(conn, copy_target, control_schema=control, source_stage=fixture.stage)
+
+            report = await validate_network_membership_candidate(
+                conn,
+                copy_target,
+                fixture.address_source,
+                control_schema=control,
+                office_sources=CompactOfficeSources(fixture.address_source),
+            )
+            assert report["valid"] is True
+            assert (report["membership_rows"], report["distinct_memberships"], report["projected_locations"]) == (
+                12,
+                4,
+                2,
+            )
+            assert report["registry_source_selection"] == legacy_receipt
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()

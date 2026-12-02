@@ -123,7 +123,16 @@ def _suppressed_source(source_relation, command_stage):
 async def _build_factored_source_retention(connection, source_stage, command_stage):
     from process.network_factored_membership import FACTORED_MEMBERSHIP_TABLE, FACTORED_RETENTION_REVISION
     from process.network_phase_transactions import optional_build_settings_scope
+    from process.registry_source_recipe_composition import RegistrySourceRecipeStage
 
+    if (
+        type(source_stage) is not RegistrySourceRecipeStage
+        or type(source_stage.table_name) is not str
+        or re.fullmatch(r"registry_factored_membership_[0-9a-f]{32}", source_stage.table_name) is None
+        or type(source_stage.factored_sets_table) is not str
+        or re.fullmatch(r"registry_factored_sets_[0-9a-f]{32}", source_stage.factored_sets_table) is None
+    ):
+        raise RegistrySourceRetentionError("registry_source_retention_stage_invalid")
     if command_stage.add_rows != 0 or command_stage.remove_rows != 0:
         raise RegistrySourceRetentionError("registry_composition_factored_commands_unsupported")
     stage_mem = _relation(source_stage.table_name)
