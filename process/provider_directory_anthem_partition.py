@@ -18,7 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 _TRANSIENT_COOLDOWN_DELAYS = (2.0, 5.0, 15.0, 30.0, 60.0)
 _MAX_NETWORK_DRIFT_RESETS = 2
 _MAX_COMMIT_BATCH_ROWS = 5000
-_CENSUS_COUNT_CONCURRENCY = 8
+_CENSUS_COUNT_CONCURRENCY = 16
 _CENSUS_PROGRESS_INTERVAL = 50
 _PROGRESS_LOG_NETWORK_INTERVAL = 25
 _PROGRESS_LOG_ROW_INTERVAL = 500_000
@@ -71,12 +71,84 @@ class CountFetchOutcome:
     diagnostic_by_field: dict[str, Any] | None = None
 
 
+def _fresh_desc_arm() -> dict[str, Any]:
+    return {"s": "a", "o": 0, "p": 0, "r": 0, "l": None, "u": None}
+
+
+def _partition_pages(part: dict[str, Any]) -> int:
+    desc_arm = part.get("d")
+    return int(part["p"]) + (int(desc_arm["p"]) if isinstance(desc_arm, dict) else 0)
+
+
+def _partition_rows(part: dict[str, Any]) -> int:
+    desc_arm = part.get("d")
+    return int(part["r"]) + (int(desc_arm["r"]) if isinstance(desc_arm, dict) else 0)
+
+
+def _apply_partition_reset(part: dict[str, Any], *, updated_expected: int | None = None) -> None:
+    if updated_expected is not None:
+        part["e"] = updated_expected
+    part["o"] = 0
+    part["p"] = 0
+    part["r"] = 0
+    part["l"] = None
+    part["u"] = None
+    part["s"] = "a"
+    part["x"] = int(part.get("x", 0)) + 1
+    part.pop("d", None)
+    part.pop("m", None)
+
+
+def _filter_bidirectional_entries(
+    entries: list[dict[str, Any]],
+    parsed_entries: list[dict[str, Any] | None],
+    other_last: str | None,
+    *,
+    is_descending: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if other_last is None:
+        return entries, [row for row in parsed_entries if row is not None]
+    kept_entries: list[dict[str, Any]] = []
+    kept_rows: list[dict[str, Any]] = []
+    for entry, parsed_row in zip(entries, parsed_entries, strict=True):
+        resource_id = entry["resource"]["id"]
+        if resource_id > other_last if is_descending else resource_id < other_last:
+            kept_entries.append(entry)
+            if parsed_row is not None:
+                kept_rows.append(parsed_row)
+    return kept_entries, kept_rows
+
+
+@dataclass(frozen=True)
+class _BidirectionalPagePlan:
+    arm: dict[str, Any]
+    desc_arm: dict[str, Any]
+    entries: list[dict[str, Any]]
+    kept_entries: list[dict[str, Any]]
+    kept_rows: list[dict[str, Any]]
+    resolved_next: str | None
+    is_crossed: bool
+    candidate_total: int
+
+
+def _is_cursor_stale(cursor: PartitionCursorBuffer) -> bool:
+    part = cursor.partition_by_field
+    return cursor.reset_epoch != int(part.get("x", 0)) or part["s"] == "c" or bool(part.get("m"))
+
+
+def _can_reset_partition_cleanly(part: dict[str, Any]) -> bool:
+    has_committed_bidirectional = isinstance(part.get("d"), dict) and _partition_rows(part) > 0
+    return not has_committed_bidirectional and int(part.get("x", 0)) < _MAX_NETWORK_DRIFT_RESETS
+
+
 @dataclass
 class PartitionCursorBuffer:
-    """In-flight uncommitted progress for one network partition."""
+    """In-flight uncommitted progress for one network partition arm."""
 
     partition_by_field: dict[str, Any]
     next_url: str | None
+    is_descending: bool = False
+    reset_epoch: int = 0
     buffered_rows: list[dict[str, Any]] = field(default_factory=list)
     offset: int = 0
     pages: int = 0
@@ -87,17 +159,26 @@ class PartitionCursorBuffer:
     seen_urls: set[str] = field(default_factory=set)
 
     @classmethod
-    def from_partition(cls, partition_by_field: dict[str, Any], plan_page_count: int) -> PartitionCursorBuffer:
+    def from_partition(
+        cls,
+        partition_by_field: dict[str, Any],
+        plan_page_count: int,
+        *,
+        is_descending: bool = False,
+    ) -> PartitionCursorBuffer:
         """Create an active cursor from a persisted partition entry."""
         network_id = partition_by_field["n"]
-        start_cursor = partition_by_field["u"] or anthem.network_start_url(network_id, plan_page_count)
+        arm = partition_by_field["d"] if is_descending else partition_by_field
+        start_cursor = arm["u"] or anthem.network_start_url(network_id, plan_page_count, descending=is_descending)
         return cls(
             partition_by_field=partition_by_field,
             next_url=start_cursor,
-            offset=int(partition_by_field["o"]),
-            pages=int(partition_by_field["p"]),
-            row_count=int(partition_by_field["r"]),
-            last_id=partition_by_field["l"],
+            is_descending=is_descending,
+            reset_epoch=int(partition_by_field.get("x", 0)),
+            offset=int(arm["o"]),
+            pages=int(arm["p"]),
+            row_count=int(arm["r"]),
+            last_id=arm["l"],
         )
 
     def record_page(
@@ -115,9 +196,11 @@ class PartitionCursorBuffer:
         self.added_pages += 1
         self.added_rows += len(parsed_rows)
 
-    def reset_for_retry(self, plan_page_count: int) -> None:
+    def reset_for_retry(self, plan_page_count: int, *, reset_epoch: int) -> None:
         """Clear uncommitted state when restarting a drifted network partition."""
         self.buffered_rows.clear()
+        self.is_descending = False
+        self.reset_epoch = reset_epoch
         self.next_url = anthem.network_start_url(self.partition_by_field["n"], plan_page_count)
         self.offset = 0
         self.pages = 0
@@ -126,6 +209,28 @@ class PartitionCursorBuffer:
         self.added_pages = 0
         self.added_rows = 0
         self.seen_urls.clear()
+
+
+def _parse_single_entry(
+    directory,
+    request: AnthemPartitionRequest,
+    entry: dict[str, Any],
+    page_url: str,
+    *,
+    should_normalize_contacts: bool,
+) -> dict[str, Any] | None:
+    parsed_tuple = directory.parse_fhir_resource(
+        request.source_record["source_id"],
+        entry["resource"],
+        resource_url=directory._clean_text(entry.get("fullUrl")),
+        acquisition=directory._rest_bundle_acquisition(entry, page_url, request.source_record),
+        run_id=request.run_id,
+        normalize_location_contacts=should_normalize_contacts,
+    )
+    if not parsed_tuple:
+        return None
+    parsed_model, parsed_entity = parsed_tuple
+    return parsed_entity if parsed_model is request.model else None
 
 
 def _parse_bundle_rows(
@@ -137,20 +242,15 @@ def _parse_bundle_rows(
     should_normalize_contacts: bool,
 ) -> list[dict[str, Any]]:
     parsed_rows: list[dict[str, Any]] = []
-    source_id = request.source_record["source_id"]
     for entry in entries:
-        parsed_tuple = directory.parse_fhir_resource(
-            source_id,
-            entry["resource"],
-            resource_url=directory._clean_text(entry.get("fullUrl")),
-            acquisition=directory._rest_bundle_acquisition(entry, page_url, request.source_record),
-            run_id=request.run_id,
-            normalize_location_contacts=should_normalize_contacts,
+        parsed_entity = _parse_single_entry(
+            directory,
+            request,
+            entry,
+            page_url,
+            should_normalize_contacts=should_normalize_contacts,
         )
-        if not parsed_tuple:
-            continue
-        parsed_model, parsed_entity = parsed_tuple
-        if parsed_model is request.model:
+        if parsed_entity is not None:
             parsed_rows.append(parsed_entity)
     return parsed_rows
 
@@ -182,7 +282,7 @@ async def _fetch_anthem_page(directory, request: AnthemPartitionRequest, url: st
     """Fetch one Anthem URL with bounded transient backoff and cancellation checks."""
     total_elapsed_ms = 0
     retry_not_before: str | None = None
-    request_timeout = max(request.timeout, 120)
+    request_timeout = max(request.timeout, 180)
     for attempt in range(len(_TRANSIENT_COOLDOWN_DELAYS) + 1):
         if request.cancel_ctx is not None:
             await directory._raise_if_resource_import_cancelled(request.cancel_ctx, request.cancel_task)
@@ -355,8 +455,9 @@ def _build_network_plan(
     counts_by_network: dict[str, int],
 ) -> dict[str, Any]:
     ordered_pairs = sorted(counts_by_network.items(), key=lambda pair: (-pair[1], pair[0]))
-    partitions = [
-        {
+    partitions = []
+    for network_id, expected_total in ordered_pairs:
+        partition_by_field: dict[str, Any] = {
             "n": network_id,
             "e": expected_total,
             "s": "c" if expected_total == 0 else "a",
@@ -367,8 +468,10 @@ def _build_network_plan(
             "u": None,
             "x": 0,
         }
-        for network_id, expected_total in ordered_pairs
-    ]
+        if expected_total >= anthem.BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS:
+            partition_by_field["d"] = _fresh_desc_arm()
+            partition_by_field["m"] = False
+        partitions.append(partition_by_field)
     plan_by_field = {
         "version": 1,
         "page_count": page_count,
@@ -450,7 +553,7 @@ class NetworkPartitionRunner:
         self.effective_page_count = min(request.page_count, self.page_count_cap)
         self.commit_batch_rows = max(1, min(request.row_batch_size or _MAX_COMMIT_BATCH_ROWS, _MAX_COMMIT_BATCH_ROWS))
         self.plan_by_field: dict[str, Any] = {}
-        self.active_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.active_queue: asyncio.Queue[tuple[dict[str, Any], bool]] = asyncio.Queue()
         self.checkpoint_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
         self.retained_rows: list[dict[str, Any]] = []
@@ -470,7 +573,7 @@ class NetworkPartitionRunner:
 
     def _plan_totals(self) -> tuple[int, int]:
         partitions = self.plan_by_field["partitions"]
-        return sum(part["p"] for part in partitions), sum(part["r"] for part in partitions)
+        return sum(_partition_pages(part) for part in partitions), sum(_partition_rows(part) for part in partitions)
 
     def _report_timing(self) -> None:
         callback = self.request.timing_progress_callback
@@ -636,23 +739,168 @@ class NetworkPartitionRunner:
         cursor.added_pages = 0
         cursor.added_rows = 0
 
-    async def _reset_partition(self, cursor: PartitionCursorBuffer, *, updated_expected: int | None = None) -> None:
+    async def _reset_partition_action(
+        self, cursor: PartitionCursorBuffer, *, updated_expected: int | None = None
+    ) -> str:
         part = cursor.partition_by_field
         async with self.checkpoint_lock:
-            cp_started = time.monotonic()
-            async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
-                if updated_expected is not None:
-                    part["e"] = updated_expected
-                part["o"] = 0
-                part["p"] = 0
-                part["r"] = 0
-                part["l"] = None
+            if _is_cursor_stale(cursor):
+                return "stop"
+            if not _can_reset_partition_cleanly(part):
+                return "blocked"
+            _LOGGER.warning("Anthem network %s drifted mid-scan; resetting single network partition", part["n"])
+            await self._reset_partition_locked(cursor, updated_expected)
+        return "continue"
+
+    def _bidirectional_page_plan(
+        self,
+        cursor: PartitionCursorBuffer,
+        entries: list[dict[str, Any]],
+        parsed_entries: list[dict[str, Any] | None],
+        resolved_next: str | None,
+    ) -> _BidirectionalPagePlan | None:
+        part = cursor.partition_by_field
+        if _is_cursor_stale(cursor) or self.stop_event.is_set():
+            return None
+        desc_arm = part.get("d")
+        if not isinstance(desc_arm, dict):
+            return None
+        arm = desc_arm if cursor.is_descending else part
+        other_arm = part if cursor.is_descending else desc_arm
+        kept_entries, kept_rows = _filter_bidirectional_entries(
+            entries, parsed_entries, other_arm["l"], is_descending=cursor.is_descending
+        )
+        is_crossed = (other_arm["l"] is not None and len(kept_entries) < len(entries)) or resolved_next is None
+        return _BidirectionalPagePlan(
+            arm=arm,
+            desc_arm=desc_arm,
+            entries=entries,
+            kept_entries=kept_entries,
+            kept_rows=kept_rows,
+            resolved_next=resolved_next,
+            is_crossed=is_crossed,
+            candidate_total=_partition_rows(part) + len(kept_rows),
+        )
+
+    async def _write_bidirectional_commit(
+        self,
+        cursor: PartitionCursorBuffer,
+        page_plan: _BidirectionalPagePlan,
+        *,
+        updated_expected: int | None = None,
+    ) -> str:
+        part = cursor.partition_by_field
+        arm = page_plan.arm
+        cp_started = time.monotonic()
+        async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+            await self._write_batch_rows(page_plan.kept_rows)
+            is_already_complete = part["s"] == "c"
+            if updated_expected is not None:
+                part["e"] = updated_expected
+            arm["o"] = int(arm["o"]) + len(page_plan.entries)
+            arm["p"] = int(arm["p"]) + 1
+            arm["r"] = int(arm["r"]) + len(page_plan.kept_rows)
+            if page_plan.kept_entries:
+                arm["l"] = page_plan.kept_entries[-1]["resource"]["id"]
+            if page_plan.is_crossed:
+                part["m"] = True
+                part["s"] = "c"
                 part["u"] = None
-                part["s"] = "a"
-                part["x"] = int(part.get("x", 0)) + 1
-                await self._persist_checkpoint(self.request.checkpoint_start_url)
-            self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
-        cursor.reset_for_retry(int(self.plan_by_field["page_count"]))
+                page_plan.desc_arm["s"] = "c"
+                page_plan.desc_arm["u"] = None
+            else:
+                arm["u"] = page_plan.resolved_next
+            await self._persist_checkpoint(self.request.checkpoint_start_url)
+        self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+        cursor.offset = int(arm["o"])
+        cursor.pages = int(arm["p"])
+        cursor.row_count = int(arm["r"])
+        cursor.last_id = arm["l"]
+        cursor.next_url = None if page_plan.is_crossed else page_plan.resolved_next
+        self.attempt_pages += 1
+        self.attempt_rows += len(page_plan.kept_rows)
+        if page_plan.is_crossed and not is_already_complete and part["e"] > 0:
+            self.completed_nonzero += 1
+        self._maybe_log_progress(is_marked_complete=page_plan.is_crossed)
+        self._report_timing()
+        return "done" if page_plan.is_crossed else "continue"
+
+    async def _reset_partition_locked(self, cursor: PartitionCursorBuffer, updated_expected: int | None) -> None:
+        part = cursor.partition_by_field
+        cp_started = time.monotonic()
+        async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+            _apply_partition_reset(part, updated_expected=updated_expected)
+            await self._persist_checkpoint(self.request.checkpoint_start_url)
+        self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+        cursor.reset_for_retry(int(self.plan_by_field["page_count"]), reset_epoch=int(part["x"]))
+
+    async def _resolve_bidirectional_mismatch(
+        self,
+        cursor: PartitionCursorBuffer,
+        entries: list[dict[str, Any]],
+        parsed_entries: list[dict[str, Any] | None],
+        resolved_next: str | None,
+        before_other_pages: int,
+    ) -> str:
+        part = cursor.partition_by_field
+        while True:
+            live_outcome = await _fetch_summary_count(
+                self.directory, self.request, "PractitionerRole", network_id=part["n"]
+            )
+            self.source_fetch_elapsed_ms += live_outcome.elapsed_ms
+            async with self.checkpoint_lock:
+                page_plan = self._bidirectional_page_plan(cursor, entries, parsed_entries, resolved_next)
+                if page_plan is None:
+                    return "done"
+                if live_outcome.is_deadline:
+                    self.is_deadline_reached = True
+                    self.retry_not_before = self.retry_not_before or live_outcome.retry_not_before
+                    self.stop_event.set()
+                    return "stop"
+                other_arm = part if cursor.is_descending else page_plan.desc_arm
+                current_other_pages = int(other_arm["p"])
+                if not page_plan.is_crossed or page_plan.candidate_total == int(part["e"]):
+                    return await self._write_bidirectional_commit(cursor, page_plan)
+                if current_other_pages != before_other_pages:
+                    before_other_pages = current_other_pages
+                    continue
+                if live_outcome.error is None and live_outcome.total == page_plan.candidate_total:
+                    return await self._write_bidirectional_commit(
+                        cursor, page_plan, updated_expected=page_plan.candidate_total
+                    )
+                if _can_reset_partition_cleanly(part):
+                    _LOGGER.warning(
+                        "Anthem network %s count drifted (%s vs expected=%s live=%s); resetting partition",
+                        part["n"],
+                        page_plan.candidate_total,
+                        part["e"],
+                        live_outcome.total,
+                    )
+                    await self._reset_partition_locked(cursor, live_outcome.total)
+                    return "continue"
+                self.fatal_error = self.fatal_error or "anthem_network_partition_count_mismatch"
+                self.stop_event.set()
+                return "stop"
+
+    async def _commit_bidirectional_page(
+        self,
+        cursor: PartitionCursorBuffer,
+        entries: list[dict[str, Any]],
+        parsed_entries: list[dict[str, Any] | None],
+        resolved_next: str | None,
+    ) -> str:
+        part = cursor.partition_by_field
+        async with self.checkpoint_lock:
+            page_plan = self._bidirectional_page_plan(cursor, entries, parsed_entries, resolved_next)
+            if page_plan is None:
+                return "done"
+            if not page_plan.is_crossed or page_plan.candidate_total == int(part["e"]):
+                return await self._write_bidirectional_commit(cursor, page_plan)
+            other_arm = part if cursor.is_descending else page_plan.desc_arm
+            before_other_pages = int(other_arm["p"])
+        return await self._resolve_bidirectional_mismatch(
+            cursor, entries, parsed_entries, resolved_next, before_other_pages
+        )
 
     async def _flush_and_halt(
         self,
@@ -698,8 +946,8 @@ class NetworkPartitionRunner:
                     part["e"],
                     live_outcome.total,
                 )
-                await self._reset_partition(cursor, updated_expected=live_outcome.total)
-                return "reset"
+                reset_action = await self._reset_partition_action(cursor, updated_expected=live_outcome.total)
+                return "reset" if reset_action == "continue" else "stop"
             else:
                 self.fatal_error = self.fatal_error or "anthem_network_partition_count_mismatch"
                 self.stop_event.set()
@@ -708,7 +956,55 @@ class NetworkPartitionRunner:
         cursor.next_url = None
         return "done"
 
+    async def _apply_fetched_page(
+        self,
+        cursor: PartitionCursorBuffer,
+        page_url: str,
+        bundle: dict[str, Any],
+    ) -> str:
+        part = cursor.partition_by_field
+        network_id = part["n"]
+        try:
+            new_last_id = anthem.network_page_boundary(
+                bundle, network_id, cursor.last_id, self.page_count_cap, descending=cursor.is_descending
+            )
+            entries = self.directory._bundle_entries(bundle)
+            resolved_next = anthem.network_next_url(
+                page_url,
+                anthem.next_link(bundle),
+                network_id,
+                self.page_count_cap,
+                len(entries),
+                descending=cursor.is_descending,
+            )
+        except ValueError as exc:
+            if str(exc) == "anthem_sorted_id_page_invalid":
+                reset_action = await self._reset_partition_action(cursor)
+                if reset_action != "blocked":
+                    return reset_action
+            await self._flush_and_halt(cursor, page_url, error=str(exc))
+            return "stop"
+        if isinstance(part.get("d"), dict):
+            parsed_entries = [
+                _parse_single_entry(self.directory, self.request, entry, page_url, should_normalize_contacts=True)
+                for entry in entries
+            ]
+            return await self._commit_bidirectional_page(cursor, entries, parsed_entries, resolved_next)
+        parsed_rows = _parse_bundle_rows(
+            self.directory, self.request, entries, page_url, should_normalize_contacts=True
+        )
+        cursor.record_page(entries, parsed_rows, new_last_id)
+        if resolved_next is None:
+            end_action = await self._finalize_partition_end(cursor)
+            return "continue" if end_action == "reset" else "stop"
+        if len(cursor.buffered_rows) >= self.commit_batch_rows:
+            await self._commit_cursor(cursor, next_url=resolved_next, should_mark_complete=False)
+        cursor.next_url = resolved_next
+        return "continue"
+
     async def _advance_partition_page(self, cursor: PartitionCursorBuffer) -> str:
+        if _is_cursor_stale(cursor):
+            return "stop"
         page_url = cursor.next_url
         assert page_url is not None
         if page_url in cursor.seen_urls:
@@ -717,6 +1013,8 @@ class NetworkPartitionRunner:
         cursor.seen_urls.add(page_url)
         page_outcome = await _fetch_anthem_page(self.directory, self.request, page_url)
         self.source_fetch_elapsed_ms += page_outcome.elapsed_ms
+        if _is_cursor_stale(cursor):
+            return "stop"
         if (
             page_outcome.is_deadline
             or page_outcome.status_code != 200
@@ -732,50 +1030,27 @@ class NetworkPartitionRunner:
                 diagnostic_by_field=page_outcome.diagnostic_by_field,
             )
             return "stop"
-        network_id = cursor.partition_by_field["n"]
-        try:
-            new_last_id = anthem.network_page_boundary(
-                page_outcome.bundle, network_id, cursor.last_id, self.page_count_cap
-            )
-            entries = self.directory._bundle_entries(page_outcome.bundle)
-            resolved_next = anthem.network_next_url(
-                page_url, anthem.next_link(page_outcome.bundle), network_id, self.page_count_cap, len(entries)
-            )
-        except ValueError as exc:
-            if (
-                str(exc) == "anthem_sorted_id_page_invalid"
-                and int(cursor.partition_by_field.get("x", 0)) < _MAX_NETWORK_DRIFT_RESETS
-            ):
-                _LOGGER.warning("Anthem network %s drifted mid-scan; resetting single network partition", network_id)
-                await self._reset_partition(cursor)
-                return "continue"
-            await self._flush_and_halt(cursor, page_url, error=str(exc))
-            return "stop"
-        parsed_rows = _parse_bundle_rows(
-            self.directory, self.request, entries, page_url, should_normalize_contacts=True
-        )
-        cursor.record_page(entries, parsed_rows, new_last_id)
-        if resolved_next is None:
-            end_action = await self._finalize_partition_end(cursor)
-            return "continue" if end_action == "reset" else "stop"
-        if len(cursor.buffered_rows) >= self.commit_batch_rows:
-            await self._commit_cursor(cursor, next_url=resolved_next, should_mark_complete=False)
-        cursor.next_url = resolved_next
-        return "continue"
+        return await self._apply_fetched_page(cursor, page_url, page_outcome.bundle)
 
     async def _run_worker(self) -> None:
         plan_page_count = int(self.plan_by_field["page_count"])
         while not self.stop_event.is_set():
             try:
-                partition_by_field = self.active_queue.get_nowait()
+                partition_by_field, is_descending = self.active_queue.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            cursor = PartitionCursorBuffer.from_partition(partition_by_field, plan_page_count)
+            if partition_by_field["s"] == "c" or partition_by_field.get("m"):
+                continue
+            if is_descending and not isinstance(partition_by_field.get("d"), dict):
+                continue
+            cursor = PartitionCursorBuffer.from_partition(
+                partition_by_field, plan_page_count, is_descending=is_descending
+            )
             while cursor.next_url and not self.stop_event.is_set():
                 step_action = await self._advance_partition_page(cursor)
                 if step_action != "continue":
                     break
-            if cursor.buffered_rows and cursor.next_url is not None:
+            if cursor.buffered_rows and cursor.next_url is not None and not _is_cursor_stale(cursor):
                 await self._commit_cursor(cursor, next_url=cursor.next_url, should_mark_complete=False)
 
     async def _is_post_completion_verified(self) -> bool:
@@ -798,6 +1073,23 @@ class NetworkPartitionRunner:
         self._report_timing()
         return True
 
+    def _enqueue_active_partitions(self, partitions: list[dict[str, Any]]) -> None:
+        for part in partitions:
+            if part["s"] != "a":
+                continue
+            is_bidirectional = (
+                isinstance(part.get("d"), dict) or part["e"] >= anthem.BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS
+            ) and not part.get("m")
+            if is_bidirectional:
+                if not isinstance(part.get("d"), dict):
+                    part["d"] = _fresh_desc_arm()
+                    part["m"] = False
+                self.active_queue.put_nowait((part, False))
+                if part["d"]["s"] == "a":
+                    self.active_queue.put_nowait((part, True))
+            else:
+                self.active_queue.put_nowait((part, False))
+
     async def execute_scan(self) -> ResourceFetchResult:
         """Run the census, parallel network workers, and final completeness check."""
         early_outcome = await self._prepare_plan()
@@ -808,9 +1100,7 @@ class NetworkPartitionRunner:
         self.completed_nonzero = sum(1 for part in partitions if part["e"] > 0 and part["s"] == "c")
         _, existing_rows = self._plan_totals()
         self.next_row_log = ((existing_rows // _PROGRESS_LOG_ROW_INTERVAL) + 1) * _PROGRESS_LOG_ROW_INTERVAL
-        for part in partitions:
-            if part["s"] == "a":
-                self.active_queue.put_nowait(part)
+        self._enqueue_active_partitions(partitions)
         worker_count = max(1, min(anthem.network_partition_concurrency(), self.active_queue.qsize() or 1))
         worker_tasks = [
             asyncio.create_task(self._run_worker(), name=f"anthem-network-worker-{i}") for i in range(worker_count)

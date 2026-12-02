@@ -71,7 +71,7 @@ def full_refresh_page_counts(directory):
 def resource_timeout_mins(directory):
     """Keep per-source minimum request timeouts beside source selection."""
     return {
-        **{(directory.anthem.API_BASE, resource_type): 120 for resource_type in directory.anthem.RESOURCES},
+        **{(directory.anthem.API_BASE, resource_type): 180 for resource_type in directory.anthem.RESOURCES},
         **{
             (directory.pacificsource.API_BASE, resource_type): 90 for resource_type in directory.pacificsource.RESOURCES
         },
@@ -1249,7 +1249,12 @@ async def fetch_credentialed_rest_json(directory, source_record, url, *, timeout
             for name, header_value in options["headers"].items()
             if name.lower() == "authorization" and header_value
         ]
-        if fetch_result[0] != 401 or has_retried or len(authorizations) != 1:
+        anthem_module = getattr(directory, "anthem", None)
+        is_rejected_token = fetch_result[0] == 401 or bool(
+            anthem_module is not None
+            and anthem_module.is_invalid_token_response(fetch_result[0], fetch_result[1], api_base)
+        )
+        if not is_rejected_token or has_retried or len(authorizations) != 1:
             return directory._source_fetch_result_with_elapsed(fetch_result, total_elapsed_ms)
         options = await directory.source_selection.credentialed_rest_options(
             directory, source_record, url, rejected_authorization=authorizations[0], timeout=timeout

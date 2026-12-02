@@ -1217,3 +1217,50 @@ def test_reviewed_session_requires_verified_tls_context(monkeypatch):
         assert selection.credentialed_rest_session(directory, source, base + "/Location") is None
     finally:
         directory._SOURCE_HTTP_SESSION.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_anthem_404_invalid_token_refreshes_oauth_once_and_reuses_token(monkeypatch):
+    """Anthem HTTP 404 invalid_token refreshes and retries once; other 404s never refresh."""
+    base = "https://payer.example/fhir"
+    source_by_field, spec = _reviewed_source(monkeypatch, base, "https://payer.example/token")
+    key = directory._oauth2_cache_key(directory._oauth2_spec(spec))
+    directory._OAUTH_TOKEN_CACHE[key] = ("synthetic-revoked", directory.time.time() + 3600)
+    token_request = _mock_fresh_token(monkeypatch)
+    invalid_token_by_field = {
+        "status_code": 404,
+        "status": "failed",
+        "error": "invalid_token",
+        "error_description": "access token is invalid or has expired.",
+    }
+    fetch = AsyncMock(
+        side_effect=[
+            (404, invalid_token_by_field, None, 4),
+            (200, {"resourceType": "Bundle", "type": "searchset"}, None, 6),
+        ]
+    )
+    monkeypatch.setattr(directory, "_fetch_json_with_options", fetch)
+    url = base + "/PractitionerRole?_count=1000&_sort=_id"
+    fetch_outcome = await directory._fetch_source_json_unpaced(source_by_field, url, timeout=2)
+    assert fetch_outcome == (200, {"resourceType": "Bundle", "type": "searchset"}, None, 10)
+    assert fetch.await_count == 2
+    assert token_request.await_count == 2
+    assert fetch.await_args_list[0].kwargs["extra_headers"] == {"Authorization": "Bearer synthetic-revoked"}
+    assert fetch.await_args_list[1].kwargs["extra_headers"] == {"Authorization": "Bearer synthetic-fresh"}
+
+    # A second waiter rejecting the superseded token reuses the already-cached fresh token without re-minting.
+    reused_options = await selection.credentialed_rest_options(
+        directory, source_by_field, url, rejected_authorization="Bearer synthetic-revoked", timeout=2
+    )
+    assert reused_options["headers"]["Authorization"] == "Bearer synthetic-fresh"
+    assert token_request.await_count == 3
+    assert directory._OAUTH_TOKEN_CACHE[key][0] == "synthetic-fresh"
+
+    # Non-token 404 on Anthem must fail immediately without invalidating or refreshing the token.
+    non_token_fetch = AsyncMock(return_value=(404, {"error": "not_found"}, None, 3))
+    monkeypatch.setattr(directory, "_fetch_json_with_options", non_token_fetch)
+    non_token_outcome = await directory._fetch_source_json_unpaced(source_by_field, url, timeout=2)
+    assert non_token_outcome == (404, {"error": "not_found"}, None, 3)
+    assert non_token_fetch.await_count == 1
+    assert directory._OAUTH_TOKEN_CACHE[key][0] == "synthetic-fresh"
+    assert not directory.anthem.is_invalid_token_response(404, invalid_token_by_field, "https://other.example/fhir")

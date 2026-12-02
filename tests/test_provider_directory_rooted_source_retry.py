@@ -169,3 +169,177 @@ async def test_rooted_canceled_retry_refuses_changed_or_active_authority(monkeyp
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "failed"
     assert all(method == "GET" for method, _path, _body in calls)
+
+
+def _anthem_audit_by_field(retry_parent_id, root_ref):
+    from process import provider_directory_anthem as anthem
+
+    scans_by_resource = {
+        name: (
+            {
+                "error": None,
+                "state": "complete",
+                "attempt": 1,
+                "complete": True,
+                "rows_processed": 1746,
+                "pages_processed": 2,
+            }
+            if name == "InsurancePlan"
+            else {
+                "error": None,
+                "state": "fetching",
+                "attempt": 1,
+                "complete": False,
+                "rows_processed": None,
+                "pages_processed": None,
+            }
+        )
+        for name in anthem.RESOURCES
+    }
+    timings_by_resource = {
+        "Endpoint": {"fetch_mode": "not_started"},
+        **{
+            name: {"fetch_mode": "census" if name == "PractitionerRole" else "checkpointed_paged"}
+            for name in anthem.RESOURCES
+        },
+    }
+    return {
+        "provider_directory_pagination_root_run_id": root_ref,
+        "retry_of_run_id": retry_parent_id,
+        "source_ids": [anthem.SOURCE_ID],
+        "provider_directory_endpoint_scope": anthem.API_BASE,
+        "provider_directory_endpoint_scope_resolved": anthem.API_BASE,
+        "allow_retained_pagination_reset": False,
+        "pagination_checkpoints_enabled": True,
+        "full_refresh": True,
+        "bulk_export": False,
+        "resource_limit": 0,
+        "page_limit": 0,
+        "active_source_groups": [
+            {
+                "api_base": anthem.API_BASE,
+                "source_ids": [anthem.SOURCE_ID],
+                "source_count": 1,
+                "resource_scans": scans_by_resource,
+                "resource_fetch_timing": timings_by_resource,
+            }
+        ],
+    }
+
+
+def anthem_rows(depth):
+    """Build a stopped Anthem partitioned lineage matching the live audit payload."""
+    from process import provider_directory_anthem as anthem
+
+    root_id = "run_" + "d" * 32
+    params_by_name = {
+        "probe": False,
+        "open_only": False,
+        "full_refresh": True,
+        "bulk_export": False,
+        "resource_limit": 0,
+        "page_limit": 0,
+        "import_resources": True,
+        "defer_typed_materialization": True,
+        "allow_retained_pagination_reset": False,
+        "source_ids": [anthem.SOURCE_ID],
+        "provider_directory_endpoint_scope": anthem.API_BASE,
+    }
+    lineage_rows = [
+        {
+            **_recorded(),
+            "run_id": root_id,
+            "status": "canceled",
+            "retry_of_run_id": None,
+            "params": deepcopy(params_by_name),
+            "source_audit": _anthem_audit_by_field(None, None),
+            "started_at": datetime(2026, 1, 1, tzinfo=UTC),
+            "finished_at": datetime(2026, 1, 2, tzinfo=UTC),
+            "phase_detail": "process_data canceled",
+        }
+    ]
+    for index in range(depth):
+        parent_id = lineage_rows[-1]["run_id"]
+        is_leaf = index == depth - 1
+        lineage_rows.append(
+            {
+                **_recorded(),
+                "run_id": RUN_ID if is_leaf else "run_" + "f" * 32,
+                "status": "queued" if is_leaf else "canceled",
+                "retry_of_run_id": parent_id,
+                "params": {
+                    **deepcopy(params_by_name),
+                    "retry_of_run_id": parent_id,
+                    "provider_directory_pagination_root_run_id": root_id,
+                    "provider_directory_pagination_attempt": index + 2,
+                },
+                "source_audit": None if is_leaf else _anthem_audit_by_field(parent_id, root_id),
+                "started_at": None if is_leaf else datetime(2026, 1, 3, tzinfo=UTC),
+                "finished_at": None if is_leaf else datetime(2026, 1, 4, tzinfo=UTC),
+            }
+        )
+    return lineage_rows
+
+
+def _apply_anthem_drift(lineage_rows, drift):
+    group = lineage_rows[0]["source_audit"]["active_source_groups"][0]
+    if drift == "unfinished":
+        lineage_rows[0]["finished_at"] = None
+        return
+    if drift == "proxy":
+        lineage_rows[0]["source_http_proxy_binding"] = {}
+        return
+    if drift == "scan_error":
+        group["resource_scans"]["Location"]["error"] = "http_503"
+        return
+    if drift == "wrong_source":
+        lineage_rows[0]["source_audit"]["source_ids"] = ["pdfhir_other"]
+        group["source_ids"] = ["pdfhir_other"]
+        for row in lineage_rows:
+            row["params"]["source_ids"] = ["pdfhir_other"]
+        return
+    if drift == "reset_allowed":
+        lineage_rows[0]["params"]["allow_retained_pagination_reset"] = True
+        lineage_rows[0]["source_audit"]["allow_retained_pagination_reset"] = True
+        return
+    if drift == "bad_fetch_mode":
+        group["resource_fetch_timing"]["PractitionerRole"]["fetch_mode"] = "unexpected_mode"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [1, 2])
+async def test_started_canceled_anthem_chain_launches_exact_v1_route_after_stop(monkeypatch, depth):
+    lineage_rows = anthem_rows(depth)
+    connection, calls, route_by_field = configured_launch(monkeypatch, lineage_rows)
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "started"
+    jobs = [body for method, _path, body in calls if method == "POST"]
+    assert len(jobs) == 1
+    assert jobs[0]["spec"]["template"]["spec"]["containers"][0]["image"] == route_by_field["image"]
+    for ancestor in lineage_rows[:-1]:
+        workers.acquire_control_run_worker_action_lock.assert_any_await(connection, ancestor["run_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "active",
+        "unavailable",
+        "unfinished",
+        "proxy",
+        "scan_error",
+        "wrong_source",
+        "reset_allowed",
+        "bad_fetch_mode",
+    ],
+)
+async def test_anthem_canceled_retry_refuses_changed_or_active_authority(monkeypatch, drift):
+    lineage_rows = anthem_rows(1)
+    _apply_anthem_drift(lineage_rows, drift)
+    _connection, calls, _route = configured_launch(
+        monkeypatch, lineage_rows, active=drift == "active", unavailable=drift == "unavailable"
+    )
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "failed"
+    assert all(method == "GET" for method, _path, _body in calls)

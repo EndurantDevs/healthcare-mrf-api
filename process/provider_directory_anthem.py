@@ -26,8 +26,9 @@ NETWORK_PARTITION_PLAN_KEY = "anthem_network_partition_plan"
 BIDIRECTIONAL_PLAN_KEY = "anthem_bidirectional_plan"
 MAX_PRACTITIONER_ROLE_DECODED_BODY_BYTES = 64 * 1024 * 1024
 NETWORK_PARTITION_CONCURRENCY_ENV = "HLTHPRT_ANTHEM_NETWORK_PARTITION_CONCURRENCY"
-DEFAULT_NETWORK_PARTITION_CONCURRENCY = 10
-MAX_NETWORK_PARTITION_CONCURRENCY = 16
+DEFAULT_NETWORK_PARTITION_CONCURRENCY = 36
+MAX_NETWORK_PARTITION_CONCURRENCY = 64
+BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS = 200_000
 NETWORK_REFERENCE_EXTENSION_URLS = frozenset(
     {
         "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/network-reference",
@@ -57,7 +58,17 @@ def request_concurrency(directory, source_records) -> int:
         directory._canonical_base(record.get("canonical_api_base") or record.get("api_base")) == API_BASE
         for record in source_records
     )
-    return network_partition_concurrency() + 6 if has_anthem else 1
+    return min(100, network_partition_concurrency() + 8) if has_anthem else 1
+
+
+def is_invalid_token_response(status_code: int | None, payload: object, api_base: str | None) -> bool:
+    """Detect Anthem's HTTP 404 invalid_token error emitted when an OAuth token is revoked or expired."""
+    return (
+        status_code == 404
+        and api_base == API_BASE
+        and isinstance(payload, dict)
+        and str(payload.get("error") or "").strip().lower() == "invalid_token"
+    )
 
 
 def decoded_body_limit(url: str, wire_limit: int) -> int:
@@ -262,12 +273,14 @@ def parse_summary_count(payload: dict | None) -> int:
     return payload["total"]
 
 
-def network_start_url(network_id: str, page_count: int) -> str:
-    """Build the sorted network-partitioned PractitionerRole start URL."""
+def network_start_url(network_id: str, page_count: int, *, descending: bool = False) -> str:
+    """Build the ascending or descending sorted network-partitioned PractitionerRole start URL."""
     if type(network_id) is not str or _RESOURCE_ID.fullmatch(network_id) is None:
         raise ValueError("untrusted_anthem_start_url")
+    sort_order = "-_id" if descending else "_id"
     return (
-        f"{API_BASE}/PractitionerRole?_count={page_count}&_sort=_id&network=Organization/{quote(network_id, safe='')}"
+        f"{API_BASE}/PractitionerRole?_count={page_count}&_sort={sort_order}"
+        f"&network=Organization/{quote(network_id, safe='')}"
     )
 
 
@@ -277,6 +290,8 @@ def network_next_url(
     network_id: str,
     page_count_cap: int,
     page_entry_count: int | None,
+    *,
+    descending: bool = False,
 ) -> str | None:
     """Validate continuation links for a single PractitionerRole network partition."""
     if type(network_id) is not str or _RESOURCE_ID.fullmatch(network_id) is None:
@@ -287,6 +302,7 @@ def network_next_url(
         "PractitionerRole",
         page_count_cap,
         page_entry_count,
+        expected_sort="-_id" if descending else "_id",
         required_extra={"network": f"Organization/{network_id}"},
     )
 
@@ -388,6 +404,52 @@ def prepare_resume(start: str, saved_url: str, resource_type: str, cap: int, row
     return saved_url, proof_by_field
 
 
+def _is_valid_network_desc_arm(
+    arm: object,
+    network_id: str,
+    page_count_cap: int,
+    *,
+    parent_state: str,
+    asc_last_id: str | None,
+    met: object,
+) -> bool:
+    if arm is None:
+        return met is None or met is False
+    if not isinstance(arm, dict) or type(met) is not bool:
+        return False
+    state, offset, page_total, row_total = arm.get("s"), arm.get("o"), arm.get("p"), arm.get("r")
+    last_id, next_cursor = arm.get("l"), arm.get("u")
+    if (
+        type(state) is not str
+        or state not in {"a", "c"}
+        or type(offset) is not int
+        or offset < 0
+        or type(page_total) is not int
+        or page_total < 0
+        or type(row_total) is not int
+        or row_total < 0
+        or (last_id is not None and (type(last_id) is not str or _RESOURCE_ID.fullmatch(last_id) is None))
+        or (row_total > 0 and last_id is None)
+        or (state == "c" and next_cursor is not None)
+        or (parent_state == "c" and (state != "c" or next_cursor is not None))
+        or (met and (parent_state != "c" or state != "c" or next_cursor is not None))
+        or (not met and asc_last_id is not None and last_id is not None and asc_last_id >= last_id)
+    ):
+        return False
+    if next_cursor is not None:
+        try:
+            _checked_query(
+                next_cursor,
+                "PractitionerRole",
+                page_count_cap,
+                expected_sort="-_id",
+                required_extra={"network": f"Organization/{network_id}"},
+            )
+        except ValueError:
+            return False
+    return True
+
+
 def _is_valid_network_partition_entry(entry: object, page_count_cap: int) -> bool:
     if not isinstance(entry, dict):
         return False
@@ -429,7 +491,14 @@ def _is_valid_network_partition_entry(entry: object, page_count_cap: int) -> boo
             )
         except ValueError:
             return False
-    return True
+    return _is_valid_network_desc_arm(
+        entry.get("d"),
+        network_id,
+        page_count_cap,
+        parent_state=state,
+        asc_last_id=last_id,
+        met=entry.get("m"),
+    )
 
 
 def validate_network_partition_plan(plan: object, page_count_cap: int) -> dict:
@@ -721,9 +790,13 @@ def network_page_boundary(
     network_id: str,
     previous_id: str | None,
     page_count_cap: int,
+    *,
+    descending: bool = False,
 ) -> str | None:
     """Validate sorted PractitionerRole IDs and verify every entry belongs to the requested network."""
-    boundary = page_boundary(bundle, "PractitionerRole", previous_id, page_count_cap)
+    boundary = bidirectional_page_boundary(
+        bundle, "PractitionerRole", previous_id, page_count_cap, descending=descending
+    )
     for entry in bundle.get("entry", []):
         if not _has_matching_network_extension(entry["resource"], network_id):
             raise ValueError("anthem_network_partition_entry_mismatch")
