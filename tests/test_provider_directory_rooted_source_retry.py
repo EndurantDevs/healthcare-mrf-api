@@ -310,6 +310,10 @@ def _apply_anthem_drift(lineage_rows, drift):
 @pytest.mark.parametrize("depth", [1, 2])
 async def test_started_canceled_anthem_chain_launches_exact_v1_route_after_stop(monkeypatch, depth):
     lineage_rows = anthem_rows(depth)
+    if depth == 2:
+        lineage_rows[1]["source_audit"]["active_source_groups"][0]["resource_scans"]["Organization"].update(
+            error="http_503", attempt=3, state="fetching", complete=False
+        )
     connection, calls, route_by_field = configured_launch(monkeypatch, lineage_rows)
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "started"

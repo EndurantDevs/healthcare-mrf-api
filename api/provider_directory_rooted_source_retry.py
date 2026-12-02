@@ -299,11 +299,19 @@ def _is_anthem_route_parent(launch, ancestor_by_field, current_params):
     for scan in scans.values():
         if (
             type(scan) is not dict
-            or scan.get("error") is not None
             or type(scan.get("complete")) is not bool
             or scan.get("state") not in {"fetching", "complete"}
             or scan["complete"] != (scan["state"] == "complete")
         ):
+            return False
+        scan_error = scan.get("error")
+        has_recovered_attempt_error = (
+            not scan["complete"]
+            and type(scan_error) is str
+            and type(scan.get("attempt")) is int
+            and scan["attempt"] >= 2
+        )
+        if scan_error is not None and not has_recovered_attempt_error:
             return False
         if scan["complete"] and (
             type(scan.get("pages_processed")) is not int
