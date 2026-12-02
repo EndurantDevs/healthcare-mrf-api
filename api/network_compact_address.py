@@ -264,7 +264,8 @@ def compact_network_search_page(layout, network_ids, clauses, taxonomy_join=""):
         AND {small_selection}
     )"""
     page = f"""SELECT DISTINCT coalesce(c.npi,c.inferred_npi) AS npi FROM selected_search_offices c {taxonomy_join}
-      WHERE {" AND ".join(clauses)} ORDER BY npi LIMIT :limit OFFSET :start"""
+      WHERE {" AND ".join(clauses)} AND COALESCE(c.npi,c.inferred_npi) IS NOT NULL
+      ORDER BY npi LIMIT :limit OFFSET :start"""
     return keys, page, f"NOT {small_selection}"
 
 
@@ -279,7 +280,67 @@ def compact_city_search_relation(layout, network_ids):
     )
 
 
-def compact_npi_page(layout, network_ids, address_type, full_page):
+def compact_network_count_relation(layout, network_ids):
+    """Read the complete effective office projection for compact network count queries."""
+    _validate_address_selection(layout, network_ids, None, False)
+    if layout.network_search is None or network_ids is None:
+        return None
+    return (
+        f"(SELECT npi,inferred_npi,state_name,city_name,type,taxonomy_array "
+        f"FROM ONLY {_relation(layout.network_search)} "
+        "WHERE canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[]))"
+    )
+
+
+def compact_network_stats_count_sql(
+    layout, network_ids, *, state=None, taxonomy_code_placeholder=None, primary_only=False
+):
+    """Read exact single-network provider counts from precomputed network_stats tables."""
+    _validate_address_selection(layout, network_ids, None, False)
+    stats_schema = getattr(layout, "network_stats_schema", None)
+    if stats_schema is None or network_ids is None or len(network_ids) != 1:
+        return None
+    ns = compact_identifier(stats_schema)
+    if taxonomy_code_placeholder is None:
+        if state is None:
+            return (
+                f"SELECT COALESCE((SELECT office_npi_count FROM ONLY {ns}.network_stats_summary "
+                "WHERE network_id = :_stats_network_id), 0)::bigint"
+            )
+        return (
+            f"SELECT COALESCE((SELECT office_npi_count FROM ONLY {ns}.network_stats_state "
+            "WHERE network_id = :_stats_network_id AND state_code = :state), 0)::bigint"
+        )
+    count_column = "primary_office_npi_count" if primary_only else "office_npi_count"
+    if state is None:
+        return (
+            f"SELECT COALESCE((SELECT s.{count_column} FROM ONLY {ns}.network_stats_specialty_dim d "
+            f"JOIN ONLY {ns}.network_stats_specialty s USING (specialty_id) "
+            f"WHERE d.specialty_kind = 'taxonomy' AND d.specialty_key = {taxonomy_code_placeholder} "
+            "AND s.network_id = :_stats_network_id), 0)::bigint"
+        )
+    return (
+        f"SELECT COALESCE((SELECT s.{count_column} FROM ONLY {ns}.network_stats_specialty_dim d "
+        f"JOIN ONLY {ns}.network_stats_state_specialty s USING (specialty_id) "
+        f"WHERE d.specialty_kind = 'taxonomy' AND d.specialty_key = {taxonomy_code_placeholder} "
+        "AND s.network_id = :_stats_network_id AND s.state_code = :state), 0)::bigint"
+    )
+
+
+def _prefix_office_membership(layout):
+    if layout.has_dict_network_ids:
+        return _selected_office_predicate(layout, location_lookup=True)
+    if layout.geo_search is not None and layout.artifacts:
+        return (
+            f"EXISTS (SELECT FROM ONLY {_relation(layout.geo_search)} projected "
+            "WHERE projected.location_key=office.location_key "
+            "AND projected.canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[]) "
+            "OFFSET 0)"
+        )
+    return _selected_office_predicate(layout, location_lookup=True)
+
+
+def compact_npi_page(layout, network_ids, address_type, full_page, *, gate=None):
     """Fill a small page from the indexed office prefix, or run the full selection."""
     _validate_address_selection(layout, network_ids, None, True)
     offices = _office_rows(layout, "location_key,npi,inferred_npi,type")
@@ -292,6 +353,8 @@ def compact_npi_page(layout, network_ids, address_type, full_page):
         )
     else:
         membership = _selected_office_predicate(layout, location_lookup=True)
+    inner_gate = f" AND {gate}" if gate else ""
+    arm_gate = f"{gate} AND " if gate else ""
     # A full page is exact: every office with a lower NPI was in the prefix.
     return f"""
     WITH prefix_page AS MATERIALIZED (
@@ -299,7 +362,7 @@ def compact_npi_page(layout, network_ids, address_type, full_page):
           FROM (
               SELECT c.location_key, COALESCE(c.npi, c.inferred_npi) AS effective_npi
                 FROM ({offices}) c
-               WHERE {address_type} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL
+               WHERE {address_type} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL{inner_gate}
                ORDER BY effective_npi
                LIMIT 32768
           ) office
@@ -307,9 +370,68 @@ def compact_npi_page(layout, network_ids, address_type, full_page):
          ORDER BY npi
          LIMIT :limit OFFSET :start
     ), prefix_filled AS (SELECT COUNT(*) = :limit AS filled FROM prefix_page)
-    SELECT npi FROM prefix_page WHERE (SELECT filled FROM prefix_filled)
+    SELECT npi FROM prefix_page WHERE {arm_gate}(SELECT filled FROM prefix_filled)
     UNION ALL
-    SELECT npi FROM ({full_page}) full_page WHERE NOT (SELECT filled FROM prefix_filled)
+    SELECT npi FROM ({full_page}) full_page WHERE {arm_gate}NOT (SELECT filled FROM prefix_filled)
+    """
+
+
+def _taxonomy_fallback_page(layout, clauses, taxonomy_join, full_page):
+    if layout.network_search is None:
+        return full_page
+    return (
+        f"SELECT DISTINCT COALESCE(c.npi, c.inferred_npi) AS npi "
+        f"FROM ONLY {_relation(layout.network_search)} c {taxonomy_join} "
+        "WHERE c.canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[]) "
+        f"AND {' AND '.join(clauses)} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL "
+        "ORDER BY npi LIMIT :limit OFFSET :start"
+    )
+
+
+def compact_taxonomy_npi_page(
+    layout,
+    network_ids,
+    clauses,
+    taxonomy_code_placeholder,
+    taxonomy_join,
+    full_page,
+    *,
+    primary_only=False,
+    gate=None,
+):
+    """Fill a small single-taxonomy page from the ordered taxonomy NPI prefix, else scan the network projection."""
+    _validate_address_selection(layout, network_ids, None, True)
+    offices = _office_rows(layout, "location_key,npi,inferred_npi,state_name,type")
+    membership = _prefix_office_membership(layout)
+    primary_check = (
+        "EXISTS (SELECT 1 FROM mrf.npi_taxonomy pt WHERE pt.npi = m.npi "
+        f"AND pt.healthcare_provider_taxonomy_code = {taxonomy_code_placeholder} "
+        "AND UPPER(COALESCE(pt.healthcare_provider_primary_taxonomy_switch, '')) = 'Y') AND "
+        if primary_only
+        else ""
+    )
+    inner_gate = f" AND {gate}" if gate else ""
+    arm_gate = f"{gate} AND " if gate else ""
+    fallback_page = _taxonomy_fallback_page(layout, clauses, taxonomy_join, full_page)
+    office_clauses = " AND ".join(clause.replace("c.", "office.") for clause in clauses)
+    return f"""
+    WITH tax_prefix AS MATERIALIZED (
+        SELECT DISTINCT raw_tax.npi FROM (
+            SELECT t.npi FROM mrf.npi_taxonomy t
+             WHERE t.healthcare_provider_taxonomy_code = {taxonomy_code_placeholder}{inner_gate}
+             ORDER BY t.npi LIMIT 8192
+        ) raw_tax
+    ), prefix_page AS MATERIALIZED (
+        SELECT m.npi FROM tax_prefix m
+         WHERE {primary_check}EXISTS (
+             SELECT 1 FROM ({offices}) office
+              WHERE COALESCE(office.npi, office.inferred_npi) = m.npi AND {office_clauses} AND {membership}
+         )
+         ORDER BY m.npi LIMIT :limit OFFSET :start
+    ), prefix_filled AS (SELECT COUNT(*) = :limit AS filled FROM prefix_page)
+    SELECT npi FROM prefix_page WHERE {arm_gate}(SELECT filled FROM prefix_filled)
+    UNION ALL
+    SELECT npi FROM ({fallback_page}) full_page WHERE {arm_gate}NOT (SELECT filled FROM prefix_filled)
     """
 
 

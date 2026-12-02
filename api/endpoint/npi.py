@@ -143,7 +143,6 @@ from api.provider_list_sql import (
     _is_unified_address_table,
     _npi_count_read,
     _primary_address_order_clause,
-    _provider_city_count_address,
     _provider_import_count_page,
     _provider_import_match_clause,
     _provider_import_membership_clause,
@@ -161,6 +160,7 @@ from api.provider_list_sql import (
     _provider_page_access,
     _provider_plain_network_page,
     _provider_registry_page_cte,
+    _resolve_network_count_or_address,
     _sql_with_ctes,
     _sql_with_prefix_ctes,
 )
@@ -8239,7 +8239,7 @@ async def list_providers(
 
     address_required_columns = _public_address_serving_column_keys()
     address_table_sql = await _address_serving_table_sql(address_required_columns, session=request_session)
-    use_indexed_offices, indexed_address_sql = _provider_indexed_location_address(
+    _, indexed_address_sql = _provider_indexed_location_address(
         network_scope, address_table_sql, _runtime_db_schema(), zip_code, city and state
     )
     ordinary_address_sql = address_table_sql
@@ -8366,11 +8366,13 @@ async def list_providers(
         if import_membership_clause is not None:
             address_clauses.append(import_membership_clause)
 
-        if use_indexed_offices and import_context is None and native_npis is None:
-            if not (zip_code or npi_where or use_taxonomy_filter):
-                address_table_sql = _provider_city_count_address(
-                    network_scope, address_table_sql, city=city, state=state, address_clauses=address_clauses
-                )
+        if import_context is None and native_npis is None and is_unified_search:
+            count_inputs = (filters_by_name, address_clauses, len(taxonomy_filters), bool(minimum or plan_member_sql))
+            stats_count, address_table_sql = await _resolve_network_count_or_address(
+                db, request_session, network_scope, address_table_sql, count_inputs, deadline=deadline
+            )
+            if stats_count is not None:
+                return stats_count
 
         taxonomy_conditions = " AND ".join(taxonomy_filters) if taxonomy_filters else "1=1"
         if use_taxonomy_filter and is_ordinary_provider_query and not (codes and len(taxonomy_filters) == 1):
@@ -9105,7 +9107,7 @@ async def list_providers(
             _runtime_db_schema(),
             start + limit,
             is_plain=is_npi_order and is_native_only and page_import_context is None and not phone_digits,
-            taxonomy_page=(taxonomy_source if use_taxonomy_filter else "", selected_keys),
+            taxonomy_page=(taxonomy_source if use_taxonomy_filter else "", selected_keys, taxonomy_code_placeholders),
         )
         hydration_source = address_source
         if network_page is not None:
@@ -10550,7 +10552,7 @@ async def get_near_npi(
             geo_precision_clause=geo_precision_clause,
             provider_search=provider_search,
         )
-        use_search_page = is_pagination_requested or bool(taxonomy_clauses) or nearby_query.search_provider_facts
+        use_search_page = is_pagination_requested or bool(taxonomy_clauses) or bool(nearby_query.search_table_sql)
         imported_statements = None
         if import_context is not None:
             geo_type_clause = nearby_query.geo_type_clause
@@ -10591,9 +10593,7 @@ async def get_near_npi(
             batch_cursor = initial_cursor
             collected_rows: list[Any] = []
             collected_identities: set[tuple[int, str]] = set()
-            first_page_search = (
-                provider_search if initial_cursor is None and nearby_query.search_provider_facts else None
-            )
+            first_page_search = bool(nearby_query.search_table_sql) if initial_cursor is None else False
             async with (
                 _provider_list_connection(db, import_context, request_session) as conn,
                 nearest_first_pages(conn, first_page_search),

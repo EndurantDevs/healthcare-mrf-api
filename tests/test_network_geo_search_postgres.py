@@ -424,3 +424,112 @@ async def test_old_incompatible_profile_has_no_search_receipt_or_heap(search_db)
         await db.connection.fetchval("SELECT to_regclass($1)", db.search_target.schema_name + "." + search.TABLE)
         is None
     )
+
+
+async def _seed_taxonomy_page_fixture(connection, layout, search_target):
+    await connection.execute(
+        f"UPDATE {search._qualified(layout.base)} SET state_name='TX', type='primary', taxonomy_array='{{1}}'"
+    )
+    await connection.execute(
+        f"UPDATE {search._qualified(layout.custom)} SET state_name='TX', type='primary', taxonomy_array='{{1}}'"
+    )
+    has_mrf_schema = await connection.fetchval("SELECT to_regnamespace('mrf') IS NOT NULL")
+    has_tax_table = await connection.fetchval("SELECT to_regclass('mrf.npi_taxonomy') IS NOT NULL")
+    await connection.execute("CREATE SCHEMA IF NOT EXISTS mrf")
+    await connection.execute(
+        """CREATE TABLE IF NOT EXISTS mrf.npi_taxonomy (
+          npi bigint NOT NULL,
+          checksum integer NOT NULL DEFAULT 1,
+          healthcare_provider_taxonomy_code text NOT NULL,
+          healthcare_provider_primary_taxonomy_switch text
+        )"""
+    )
+    await connection.execute("DELETE FROM mrf.npi_taxonomy WHERE npi IN (1111111111, 2222222222)")
+    await connection.execute(
+        """INSERT INTO mrf.npi_taxonomy (npi, checksum, healthcare_provider_taxonomy_code, healthcare_provider_primary_taxonomy_switch)
+        VALUES
+          (1111111111, 1, '207Q00000X', 'Y'),
+          (2222222222, 2, '207Q00000X', 'N')"""
+    )
+    descriptor = await search.prepare_network_geo_search(connection, search_target, layout)
+    candidate = _candidate(search_target, layout, descriptor)
+    candidate["validation_json"]["serving_readiness"]["network_search"] = True
+    return bind_compact_geo_search_candidate(layout, candidate), (has_mrf_schema, has_tax_table)
+
+
+async def _cleanup_taxonomy_page_fixture(connection, existed):
+    has_mrf_schema, has_tax_table = existed
+    if not has_mrf_schema:
+        await connection.execute("DROP SCHEMA IF EXISTS mrf CASCADE")
+    elif not has_tax_table:
+        await connection.execute("DROP TABLE IF EXISTS mrf.npi_taxonomy")
+    else:
+        await connection.execute("DELETE FROM mrf.npi_taxonomy WHERE npi IN (1111111111, 2222222222)")
+
+
+async def _fetch_compiled_npis(connection, sql, binds_by_name):
+    compiled = text(sql).compile(dialect=PGDialect_asyncpg())
+    rows = await connection.fetch(str(compiled), *(binds_by_name[name] for name in compiled.positiontup))
+    return [row[0] for row in rows]
+
+
+async def _assert_taxonomy_prefix_parity(connection, projected, network_ids, state_clauses, unfiltered_full, binds):
+    for primary_only, expected_npis in ((True, [1111111111]), (False, [1111111111, 2222222222])):
+        primary_filter = (
+            "AND UPPER(COALESCE(pt.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'" if primary_only else ""
+        )
+        tax_join = (
+            "JOIN LATERAL (SELECT 1 FROM mrf.npi_taxonomy pt "
+            "WHERE pt.npi = COALESCE(c.npi, c.inferred_npi) "
+            f"AND pt.healthcare_provider_taxonomy_code = :tax_code {primary_filter} LIMIT 1) tm ON TRUE"
+        )
+        for limit in (1, 10):
+            page_sql = network_compact_address.compact_taxonomy_npi_page(
+                projected,
+                network_ids,
+                state_clauses,
+                ":tax_code",
+                tax_join,
+                unfiltered_full,
+                primary_only=primary_only,
+            )
+            observed = await _fetch_compiled_npis(connection, page_sql, {**binds, "limit": limit})
+            assert observed == expected_npis[:limit]
+
+
+@pytest.mark.asyncio
+async def test_gated_npi_and_taxonomy_prefix_pages_keep_exact_parity(search_db, monkeypatch):
+    db = search_db
+    projected, existed = await _seed_taxonomy_page_fixture(db.connection, db.second_layout, db.search_target)
+    try:
+        network_ids = (42, 99)
+        type_clause = "c.type IN ('primary','secondary','practice','site')"
+        binds_by_name = {
+            **network_compact_address.compact_address_parameters(projected),
+            "_canonical_network_ids": list(network_ids),
+            "state": "TX",
+            "tax_code": "207Q00000X",
+            "start": 0,
+        }
+        ordinary_rel = network_compact_address.compact_address_relation_sql(projected, network_ids=network_ids)
+        unfiltered_full = (
+            f"SELECT DISTINCT COALESCE(c.npi,c.inferred_npi) AS npi FROM {ordinary_rel} c "
+            f"WHERE {type_clause} AND COALESCE(c.npi,c.inferred_npi) IS NOT NULL ORDER BY npi LIMIT :limit OFFSET :start"
+        )
+        expected_unfiltered = await _fetch_compiled_npis(db.connection, unfiltered_full, {**binds_by_name, "limit": 10})
+        for bound in (1_000_000, -1):
+            monkeypatch.setattr(network_compact_address, "SEARCH_PAGE_MEMBERSHIPS", bound)
+            keys, search_page, fallback = network_compact_address.compact_network_search_page(
+                projected, network_ids, [type_clause], ""
+            )
+            gated_unfiltered = (
+                f"WITH {keys} ({search_page}) UNION ALL "
+                f"({network_compact_address.compact_npi_page(projected, network_ids, type_clause, unfiltered_full, gate=fallback)})"
+            )
+            observed = await _fetch_compiled_npis(db.connection, gated_unfiltered, {**binds_by_name, "limit": 10})
+            assert observed == expected_unfiltered
+        await _assert_taxonomy_prefix_parity(
+            db.connection, projected, network_ids, [type_clause, "state_name = :state"], unfiltered_full, binds_by_name
+        )
+    finally:
+        await _cleanup_taxonomy_page_fixture(db.connection, existed)

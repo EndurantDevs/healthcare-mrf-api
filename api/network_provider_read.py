@@ -260,18 +260,22 @@ _SOURCE_MEMBERSHIP_PROVIDERS_SQL = (
 )
 
 
-_FACTORED_SELECTED_MEMBERSHIPS_SQL = """  SELECT DISTINCT member.provider_system,member.provider_id,member.location_id
-  FROM (
-    SELECT m.provider_system,m.provider_id,m.location_id,m.network_set_id
-    FROM ONLY {namespace}.network_office_membership m
-    WHERE $2::text IS NOT NULL AND (m.provider_system,m.provider_id)=($2,$3)
-    UNION ALL
-    SELECT m.provider_system,m.provider_id,m.location_id,m.network_set_id
-    FROM ONLY {namespace}.network_office_membership m
-    WHERE $2::text IS NULL
-  ) member
-  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id
-  WHERE nset.network_ids && $1::text::integer[]"""
+_FACTORED_MATCHING_SETS_SQL = (
+    "ARRAY(SELECT nset.network_set_id FROM ONLY {namespace}.network_set_dict nset "
+    "WHERE nset.network_ids && $1::text::integer[])"
+)
+
+_FACTORED_SELECTED_MEMBERSHIPS_SQL = (
+    "  SELECT DISTINCT m.provider_system,m.provider_id,m.location_id\n"
+    "  FROM ONLY {namespace}.network_office_membership m\n"
+    "  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=m.network_set_id\n"
+    "  WHERE $2::text IS NOT NULL AND (m.provider_system,m.provider_id)=($2,$3)\n"
+    "    AND nset.network_ids && $1::text::integer[]\n"
+    "  UNION\n"
+    "  SELECT DISTINCT m.provider_system,m.provider_id,m.location_id\n"
+    "  FROM ONLY {namespace}.network_office_membership m\n"
+    "  WHERE $2::text IS NULL AND m.network_set_id=ANY(" + _FACTORED_MATCHING_SETS_SQL + ")"
+)
 
 
 _FACTORED_QUERY_REPLACEMENTS = (
@@ -286,8 +290,7 @@ _FACTORED_QUERY_REPLACEMENTS = (
         "  WHERE network_id=ANY($1::text::integer[])",
         "  SELECT DISTINCT m.provider_system,m.provider_id\n"
         "  FROM ONLY {namespace}.network_office_membership m\n"
-        "  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=m.network_set_id\n"
-        "  WHERE nset.network_ids && $1::text::integer[]",
+        "  WHERE m.network_set_id=ANY(" + _FACTORED_MATCHING_SETS_SQL + ")",
     ),
     (
         "  WHERE EXISTS(SELECT 1 FROM ONLY {namespace}.network_membership member\n"

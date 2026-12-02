@@ -211,9 +211,21 @@ async def materialize_factored_composition(connection, schema_name: str, source_
             f"SELECT network_set_id,network_ids FROM {source_sets}"
         )
         await connection.execute(f"ALTER TABLE {target_sets} ADD PRIMARY KEY (network_set_id)")
+        has_int_gin = await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_opclass c JOIN pg_namespace n ON n.oid=c.opcnamespace "
+            "WHERE n.nspname='public' AND c.opcname='gin__int_ops')"
+        )
+        gin_opclass = " public.gin__int_ops" if has_int_gin else ""
+        await connection.execute(
+            f"CREATE INDEX {FACTORED_SET_DICT_TABLE}_network_ids_idx ON {target_sets} USING gin (network_ids{gin_opclass})"
+        )
         await _insert_merged_factored_offices(connection, source_mem, target_mem)
         await connection.execute(
             f"ALTER TABLE {target_mem} ADD PRIMARY KEY (provider_system,provider_id,location_id,network_set_id)"
+        )
+        await connection.execute(
+            f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_set_provider_idx "
+            f"ON {target_mem} (network_set_id, provider_system, provider_id)"
         )
         await connection.execute(f"ANALYZE {target_sets}")
         await connection.execute(f"ANALYZE {target_mem}")
