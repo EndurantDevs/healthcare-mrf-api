@@ -473,3 +473,102 @@ fn compact_json_utf8_len_fits(rows: &Bound<'_, PyAny>, max_bytes: usize) -> PyRe
     }
     Ok(Some(true))
 }
+
+#[pymethods]
+impl crate::fhir_typed_mapping::StreamingTypedHyperedgeCapture {
+    #[new]
+    #[pyo3(signature = (dataset_id, source_id, source_uri_base, as_of_iso, expected_counts, flags, max_page_bytes))]
+    fn py_new(
+        dataset_id: String,
+        source_id: String,
+        source_uri_base: String,
+        as_of_iso: &str,
+        expected_counts: BTreeMap<String, usize>,
+        flags: (bool, bool, bool, bool),
+        max_page_bytes: usize,
+    ) -> PyResult<Self> {
+        let (completion_v3, plan_tiers, affiliation_primary_org_fallback, role_npi_policy) = flags;
+        Self::new_inner(crate::fhir_typed_mapping::StreamingCaptureConfig {
+            dataset_id,
+            source_id,
+            source_uri_base,
+            as_of_iso: as_of_iso.to_owned(),
+            expected_counts,
+            completion_v3,
+            plan_tiers,
+            cell_policy: crate::fhir_typed_copy::TypedCellPolicy {
+                affiliation_primary_org_fallback,
+                role_npi_policy,
+            },
+            max_page_bytes,
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (rows, plan_cache=None))]
+    fn feed_witness_page(
+        &mut self,
+        py: Python<'_>,
+        rows: &Bound<'_, PyAny>,
+        plan_cache: Option<&crate::fhir_plan_tier_copy::PlanTierSelectorCache>,
+    ) -> PyResult<(&'static str, bool)> {
+        let extracted = match extract_witness_rows(py, rows)? {
+            ExtractWitnessRows::Extracted(items) => items,
+            ExtractWitnessRows::FallbackRequired => return Ok(("fallback", false)),
+        };
+        let pool = location_canon_pool()?;
+        let status = py
+            .detach(|| {
+                pool.install(|| {
+                    let borrowed: Vec<crate::fhir_witness_page::WitnessPageRow<'_>> = extracted
+                        .iter()
+                        .map(|row| crate::fhir_witness_page::WitnessPageRow {
+                            dataset_id: &row.0,
+                            resource_type: &row.1,
+                            resource_id: &row.2,
+                            payload_hash: &row.3,
+                            payload_json: &row.4,
+                            acquired_resource_sha256: row.5.as_deref(),
+                        })
+                        .collect();
+                    self.feed_witness_rows(&borrowed, plan_cache)
+                })
+            })
+            .map_err(PyValueError::new_err)?;
+        match status {
+            crate::fhir_typed_mapping::FeedPageStatus::Accepted { has_insurance_plan } => {
+                Ok(("accepted", has_insurance_plan))
+            }
+            crate::fhir_typed_mapping::FeedPageStatus::PlanCacheMiss => {
+                Ok(("plan_cache_miss", false))
+            }
+            crate::fhir_typed_mapping::FeedPageStatus::Fallback => Ok(("fallback", false)),
+        }
+    }
+
+    fn finalize(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let pool = location_canon_pool()?;
+        let counts = py
+            .detach(|| pool.install(|| self.finalize_inner()))
+            .map_err(PyValueError::new_err)?;
+        let out = PyDict::new(py);
+        out.set_item("source_rows", counts.source_rows)?;
+        out.set_item("projected_rows", counts.projected_rows)?;
+        out.set_item("pair_rows", counts.pair_rows)?;
+        out.set_item("reference_rows", counts.reference_rows)?;
+        out.set_item("provider_only_roles", counts.provider_only_roles)?;
+        Ok(out.unbind())
+    }
+
+    fn next_table_batch_copy_bytes(
+        &mut self,
+        py: Python<'_>,
+        table_kind: &str,
+        max_rows: usize,
+    ) -> PyResult<(Py<PyBytes>, usize)> {
+        let (bytes, count) = py
+            .detach(|| self.next_table_batch_bytes(table_kind, max_rows))
+            .map_err(PyValueError::new_err)?;
+        Ok((PyBytes::new(py, &bytes).unbind(), count))
+    }
+}

@@ -27,20 +27,20 @@ type RawRleList<'a> = Vec<(&'a [u8], i64)>;
 type ResolvedChunkRole<'a> = (&'a [u8], bool, &'a [u8], RawRleList<'a>, RawRleList<'a>);
 
 #[derive(Clone, Copy)]
-struct ArenaSpan {
-    off: usize,
-    len: u32,
+pub(super) struct ArenaSpan {
+    pub(super) off: usize,
+    pub(super) len: u32,
 }
 
 impl ArenaSpan {
     #[inline]
-    fn slice(self, arena: &[u8]) -> &[u8] {
+    pub(super) fn slice(self, arena: &[u8]) -> &[u8] {
         &arena[self.off..self.off + self.len as usize]
     }
 }
 
 #[inline]
-fn push_span(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<ArenaSpan, &'static str> {
+pub(super) fn push_span(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<ArenaSpan, &'static str> {
     let off = arena.len();
     let len = u32::try_from(bytes.len()).map_err(|_| "hyperedge field length overflow")?;
     arena.extend_from_slice(bytes);
@@ -56,18 +56,18 @@ struct RawRoleRecord {
     location_refs_raw: ArenaSpan,
 }
 
-struct AcceptedRole {
-    npi: ArenaSpan,
-    is_affiliation: bool,
-    resource_id: ArenaSpan,
-    net_set_id: i32,
-    loc_set_id: i32,
+pub(super) struct AcceptedRole {
+    pub(super) npi: ArenaSpan,
+    pub(super) is_affiliation: bool,
+    pub(super) resource_id: ArenaSpan,
+    pub(super) net_set_id: i32,
+    pub(super) loc_set_id: i32,
 }
 
-struct CanonicalSet {
-    seqs: Vec<i32>,
-    mults: Vec<i64>,
-    mult_sum: i64,
+pub(super) struct CanonicalSet {
+    pub(super) seqs: Vec<i32>,
+    pub(super) mults: Vec<i64>,
+    pub(super) mult_sum: i64,
 }
 
 #[derive(Default)]
@@ -393,7 +393,7 @@ impl TypedHyperedgeProducer {
         )
     }
 
-    fn intern_raw_key(
+    pub(super) fn intern_raw_key(
         map: &mut FastHashMap<Vec<u8>, u32>,
         keys: &mut Vec<Vec<u8>>,
         key: &[u8],
@@ -408,7 +408,7 @@ impl TypedHyperedgeProducer {
         Ok(id)
     }
 
-    fn intern_raw_set(
+    pub(super) fn intern_raw_set(
         map: &mut FastHashMap<Vec<(u32, i64)>, u32>,
         list: &mut Vec<Vec<(u32, i64)>>,
         entries: Vec<(u32, i64)>,
@@ -496,7 +496,9 @@ impl TypedHyperedgeProducer {
         Ok(count)
     }
 
-    fn canonicalize_keys(raw_keys: &[Vec<u8>]) -> Result<(Vec<i32>, Vec<Vec<u8>>), &'static str> {
+    pub(super) fn canonicalize_keys(
+        raw_keys: &[Vec<u8>],
+    ) -> Result<(Vec<i32>, Vec<Vec<u8>>), &'static str> {
         let mut order: Vec<usize> = (0..raw_keys.len()).collect();
         order.par_sort_unstable_by(|&a, &b| raw_keys[a].cmp(&raw_keys[b]));
         let mut raw_to_canon = vec![0i32; raw_keys.len()];
@@ -509,7 +511,7 @@ impl TypedHyperedgeProducer {
         Ok((raw_to_canon, canon_keys))
     }
 
-    fn canonicalize_sets(
+    pub(super) fn canonicalize_sets(
         raw_sets: &[Vec<(u32, i64)>],
         raw_to_canon_elem: &[i32],
     ) -> Result<(Vec<i32>, Vec<CanonicalSet>), &'static str> {
@@ -703,7 +705,7 @@ impl TypedHyperedgeProducer {
         }
     }
 
-    fn emit_batch<F>(
+    pub(super) fn emit_batch<F>(
         cursor: &mut usize,
         total_len: usize,
         limit: usize,

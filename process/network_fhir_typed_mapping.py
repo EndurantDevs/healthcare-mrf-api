@@ -740,6 +740,28 @@ async def _map_pair_pages(connection, stage, mapping, bindings, arguments):
 
 
 async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
+    generation_parameter = "$" + str(len(arguments)) + "::text"
+    stage_names = getattr(stage, "names", {})
+    if "provider_only_roles" in stage_names:
+        provider_only_relation = stage.relation("provider_only_roles")
+        async with optional_build_settings_scope(connection):
+            has_provider_only = await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {provider_only_relation})")
+            if not has_provider_only:
+                return
+            await connection.execute(
+                "INSERT INTO "
+                + mapping.relation("provider_only")
+                + " SELECT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
+                + generation_parameter
+                + ",CASE WHEN p.is_affiliation THEN 'OrganizationAffiliation' ELSE 'PractitionerRole' END,"
+                + "p.resource_id,p.network_source_key)::text,'UTF8')),'hex') FROM "
+                + provider_only_relation
+                + " p JOIN "
+                + _mapping_binding_rows(bindings)
+                + " b ON b.source_key=p.network_source_key ON CONFLICT DO NOTHING",
+                *arguments,
+            )
+        return
     origin = source_origin(stage.document["origin"])
     cells_relation = stage.relation("cells")
     async with optional_build_settings_scope(connection):
@@ -755,7 +777,6 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
             if stage.document["contract"] == PLAN_TIER_CONTRACT
             else SET_PROVIDER_ONLY_SQL
         ).replace("{cells}", cells_relation)
-        generation_parameter = "$" + str(len(arguments)) + "::text"
         provider_sql = re.sub(r"\$(\d+)", lambda match: "$" + str(int(match[1]) + len(arguments)), provider_sql)
         await connection.execute(
             "INSERT INTO "

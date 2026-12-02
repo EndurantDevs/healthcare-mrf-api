@@ -31,6 +31,7 @@ from process.network_fhir_typed_contract import (
     PAIR_COLUMNS,
     PLAN_TIER_CONTRACT,
     ROLE_NPI_POLICY,
+    V7_KINDS,
     TypedFHIRGraphStage,
     graph_document,
     policy_date,
@@ -46,6 +47,8 @@ from process.network_fhir_typed_hyperedge import (
     HYPEREDGE_PRIMARY_KEYS,
     HYPEREDGE_UNINDEXED_DDL,
     HYPEREDGE_UNIQUE_CONSTRAINTS,
+    V7_EXTRA_PRIMARY_KEYS,
+    V7_EXTRA_UNINDEXED_DDL,
     check_hyperedges_in_replay,
     hyperedge_pair_counts,
     produce_stage_hyperedges,
@@ -112,12 +115,14 @@ _UNINDEXED_DDL = {
     "addresses": ADDRESS_UNINDEXED_DDL,
     "pairs": PAIR_UNINDEXED_DDL,
     **HYPEREDGE_UNINDEXED_DDL,
+    **V7_EXTRA_UNINDEXED_DDL,
 }
 _STAGE_PRIMARY_KEYS = {
     "cells": "resource_type,resource_id",
     "addresses": "raw_key",
     "pairs": "resource_type,resource_id,network_source_key,location_resource_id",
     **HYPEREDGE_PRIMARY_KEYS,
+    **V7_EXTRA_PRIMARY_KEYS,
 }
 _VALID_STAGE_TABLE_SETS = (
     {"cells", "addresses", "pairs"},
@@ -126,6 +131,7 @@ _VALID_STAGE_TABLE_SETS = (
     {"cells", "addresses", *HYPEREDGE_KINDS},
     {"cells", "addresses", *HYPEREDGE_KINDS, "checks"},
     set(_DDL),
+    set(V7_KINDS),
 )
 _DATE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2}))?"
@@ -1338,43 +1344,15 @@ async def _verify_flat_against_factored_replay(connection, stage, replay):
     require(matches, "raw_graph_differs")
 
 
-async def _verify_in_replay(source_export, connection, stage, replay, source_profile, reviewed_origin, as_of):
-    origin = source_origin(reviewed_origin)
-    has_plan_tiers = stage.document["contract"] == PLAN_TIER_CONTRACT
-    cell_policy = _TypedCellPolicy(
-        has_plan_tiers=has_plan_tiers,
-        has_primary_org_fallback=uses_primary_organization_affiliation(origin.source_id),
-        has_role_npi_policy=stage.document.get("role_npi_policy") == ROLE_NPI_POLICY,
-    )
-    total = await _consume_with_policy(
-        source_export,
-        connection,
-        replay,
-        source_profile,
-        reviewed_origin,
-        checker=True,
-        as_of=as_of,
-        cell_policy=cell_policy,
-    )
-    await _same_rows(
-        connection, stage.relation("cells"), replay.relation("cells"), CELL_COLUMNS, ("resource_type", "resource_id")
-    )
-    await _canonicalize(connection, replay, checker=True)
-    await _same_rows(
-        connection,
-        stage.relation("addresses"),
-        replay.relation("addresses"),
-        ("raw_key", *ADDRESS_FIELDS, "address_key", "canonical_identity"),
-        ("raw_key",),
-    )
+async def _verify_replay_outputs(connection, stage, replay, origin, as_of, *, has_plan_tiers):
+    """Compare stage pair or hyperedge tables against an independently populated replay."""
     if "roles" in stage.names and "roles" not in replay.names:
-        # A read-only caller may have precreated only legacy scratch. Compare raw factors directly.
         await check_hyperedges_in_replay(connection, replay, plan_tiers=has_plan_tiers, compare_to=stage)
-        return total
+        return
     await _pairs(
         connection,
         replay,
-        source_origin(reviewed_origin),
+        origin,
         as_of,
         checker=True,
         **({"plan_tiers": True} if has_plan_tiers else {}),
@@ -1394,6 +1372,44 @@ async def _verify_in_replay(source_export, connection, stage, replay, source_pro
             PAIR_COLUMNS,
             ("resource_type", "resource_id", "network_source_key", "location_resource_id"),
         )
+
+
+async def _verify_in_replay(source_export, connection, stage, replay, source_profile, reviewed_origin, as_of):
+    """Independently re-project Source rows in `replay` and verify exact parity with `stage`."""
+    origin = source_origin(reviewed_origin)
+    has_plan_tiers = stage.document["contract"] == PLAN_TIER_CONTRACT
+    cell_policy = _TypedCellPolicy(
+        has_plan_tiers=has_plan_tiers,
+        has_primary_org_fallback=uses_primary_organization_affiliation(origin.source_id),
+        has_role_npi_policy=stage.document.get("role_npi_policy") == ROLE_NPI_POLICY,
+    )
+    total = await _consume_with_policy(
+        source_export,
+        connection,
+        replay,
+        source_profile,
+        reviewed_origin,
+        checker=True,
+        as_of=as_of,
+        cell_policy=cell_policy,
+    )
+    await _canonicalize(connection, replay, checker=True)
+    if "cells" not in stage.names:
+        from process.network_fhir_typed_streaming_capture import verify_v7_in_replay
+
+        await verify_v7_in_replay(connection, stage, replay, origin=origin, as_of=as_of, has_plan_tiers=has_plan_tiers)
+        return total
+    await _same_rows(
+        connection, stage.relation("cells"), replay.relation("cells"), CELL_COLUMNS, ("resource_type", "resource_id")
+    )
+    await _same_rows(
+        connection,
+        stage.relation("addresses"),
+        replay.relation("addresses"),
+        ("raw_key", *ADDRESS_FIELDS, "address_key", "canonical_identity"),
+        ("raw_key",),
+    )
+    await _verify_replay_outputs(connection, stage, replay, origin, as_of, has_plan_tiers=has_plan_tiers)
     return total
 
 
@@ -1420,7 +1436,10 @@ async def verify_typed_source_graph(
     total = await _verify_in_replay(
         source_export, connection, stage, replay_stage, source_profile, reviewed_origin, as_of
     )
-    require(document["counts"] == await _counts(connection, stage, total), "verification_counts")
+    cells_stage = replay_stage if "cells" not in stage.names else stage
+    require(
+        document["counts"] == await _counts(connection, stage, total, cells_stage=cells_stage), "verification_counts"
+    )
     stage.checked = True
     return total
 
@@ -1433,7 +1452,7 @@ async def _empty_tables(connection, stage):
         )
 
 
-async def _counts(connection, stage, total):
+async def _counts(connection, stage, total, *, cells_stage=None):
     pair_counts = (
         await hyperedge_pair_counts(connection, stage)
         if "roles" in stage.names
@@ -1441,10 +1460,11 @@ async def _counts(connection, stage, total):
             "SELECT count(*)::bigint rows,coalesce(sum(reference_rows),0)::bigint refs FROM " + stage.relation("pairs")
         )
     )
+    cell_source = stage if cells_stage is None else cells_stage
     cell_counts = await connection.fetchrow(
         "SELECT count(*)::bigint AS projected_rows,"
         "count(*) FILTER (WHERE resource_type IN ('PractitionerRole','OrganizationAffiliation') "
-        "AND cardinality(network_refs)=0)::bigint AS provider_only_roles FROM " + stage.relation("cells")
+        "AND cardinality(network_refs)=0)::bigint AS provider_only_roles FROM " + cell_source.relation("cells")
     )
     return {
         "source_rows": total,

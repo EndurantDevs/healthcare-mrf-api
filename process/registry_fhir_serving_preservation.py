@@ -412,12 +412,20 @@ async def _typed_coverage(connection, recipe, approved, control_schema, side, in
         _canonical(recipe.binding_coordinates.sql_parameters),
         recipe.source_pin.capture["graph"]["origin"]["endpoint_id"],
     )
-    await connection.execute(
-        f"INSERT INTO {coverage} SELECT $1,$2,resource_id,payload_sha256 FROM {stage.relation('cells')} "
-        "WHERE resource_type='Organization'",
-        side,
-        slot,
-    )
+    stage_names = getattr(stage, "names", getattr(getattr(stage, "stage", None), "names", {}))
+    if "organizations" in stage_names:
+        await connection.execute(
+            f"INSERT INTO {coverage} SELECT $1,$2,resource_id,payload_sha256 FROM {stage.relation('organizations')}",
+            side,
+            slot,
+        )
+    else:
+        await connection.execute(
+            f"INSERT INTO {coverage} SELECT $1,$2,resource_id,payload_sha256 FROM {stage.relation('cells')} "
+            "WHERE resource_type='Organization'",
+            side,
+            slot,
+        )
 
 
 async def _carried_typed_stage(connection, preservation, recipes, candidate, control_schema, runtime):

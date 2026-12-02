@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from uuid import UUID, uuid5
 
 from process.network_fhir_source_witness_contract import digest
-from process.network_fhir_typed_capture import COMPONENT, PREFIX, TypedGraphAnchor, validate_typed_capture
+from process.network_fhir_typed_capture import (
+    COMMENT_PREFIXES,
+    PREFIX,
+    TypedGraphAnchor,
+    validate_typed_capture,
+)
 from process.network_fhir_typed_contract import (
     CONTRACT,
     DERIVATION_VERSION,
@@ -164,11 +169,11 @@ async def completed_capture(connection, descriptor, membership_as_of):
     if metadata_record is None:
         return None
     metadata = metadata_record["metadata"]
-    prefixes = (COMPONENT + ":4:", COMPONENT + ":5:", COMPONENT + ":6:")
-    if type(metadata) is not str or not metadata.startswith(prefixes):
+    if type(metadata) is not str or not metadata.startswith(COMMENT_PREFIXES):
         raise ValueError("registry_imported_preparation_existing_artifact_invalid")
+    prefix = next(candidate for candidate in COMMENT_PREFIXES if metadata.startswith(candidate))
     try:
-        document = validate_typed_capture(json.loads(metadata[len(prefixes[0]) :]))
+        document = validate_typed_capture(json.loads(metadata[len(prefix) :]))
         anchor = TypedGraphAnchor(document["capture_id"], document["observed_at"])
         pin = PinnedTypedFHIRMembershipSource(document, anchor, document["catalog_descriptor"])
         from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates

@@ -269,20 +269,16 @@ fn append_plan_tier_refs<'de>(
     }
 }
 
-fn encode_plan_tier_row(
-    row: &WitnessPageRow<'_>,
-    source_id: &str,
+pub(crate) enum PlanTierExtract<'de> {
+    Fields(Box<TypedCellFields<'de>>),
+    CacheMiss,
+}
+
+pub(crate) fn deserialize_plan_tier_role_fields<'de>(
+    raw: &'de str,
     cache: &PlanTierSelectorCache,
-) -> Result<Vec<u8>, CellExtractError> {
-    let kind = match row.resource_type {
-        "Organization" | "Practitioner" | "Location" => {
-            return encode_cell_row(row, source_id, false);
-        }
-        "PractitionerRole" => CellKind::PractitionerRole,
-        "OrganizationAffiliation" => CellKind::OrganizationAffiliation,
-        _ => return Err(CellExtractError::Fallback),
-    };
-    let trimmed = row.payload_json.trim_start();
+) -> Result<PlanTierExtract<'de>, CellExtractError> {
+    let trimmed = raw.trim_start();
     if !trimmed.starts_with('{') {
         return Err(CellExtractError::Fallback);
     }
@@ -301,7 +297,7 @@ fn encode_plan_tier_row(
     }
     if let Some(encoded_selector) = format_selector_key(&parsed)? {
         let Some(plan_refs) = cache.get_entry(&encoded_selector) else {
-            return Err(CellExtractError::Fallback);
+            return Ok(PlanTierExtract::CacheMiss);
         };
         append_plan_tier_refs(
             &mut parsed.fields,
@@ -309,7 +305,27 @@ fn encode_plan_tier_row(
             parsed.network_key_id.as_ref(),
         )?;
     }
-    encode_cell_fields(row, kind, None, &parsed.fields, false)
+    Ok(PlanTierExtract::Fields(Box::new(parsed.fields)))
+}
+
+fn encode_plan_tier_row(
+    row: &WitnessPageRow<'_>,
+    source_id: &str,
+    cache: &PlanTierSelectorCache,
+) -> Result<Vec<u8>, CellExtractError> {
+    let kind = match row.resource_type {
+        "Organization" | "Practitioner" | "Location" => {
+            return encode_cell_row(row, source_id, false);
+        }
+        "PractitionerRole" => CellKind::PractitionerRole,
+        "OrganizationAffiliation" => CellKind::OrganizationAffiliation,
+        _ => return Err(CellExtractError::Fallback),
+    };
+    let fields = match deserialize_plan_tier_role_fields(row.payload_json, cache)? {
+        PlanTierExtract::Fields(fields) => fields,
+        PlanTierExtract::CacheMiss => return Err(CellExtractError::Fallback),
+    };
+    encode_cell_fields(row, kind, None, &fields, false)
 }
 
 /// Validate a plan-tier witness page and emit PostgreSQL binary COPY bytes for `source_cells`.

@@ -726,8 +726,10 @@ async def _make_persistent_capture(case):
             ),
             catalog_descriptor=descriptor,
         )
-        assert document["descriptor_version"] == 6
-        assert document["tables"] == {kind: {"schema": schema, "name": name} for kind, name in custody.TABLES.items()}
+        assert document["descriptor_version"] == 7
+        assert document["tables"] == {
+            kind: {"schema": schema, "name": name} for kind, name in custody.V7_TABLES.items()
+        }
     return document, anchor, descriptor, schema
 
 
@@ -747,7 +749,7 @@ async def _assert_closed_capture_writes(case, schema):
         async with writer.transaction(isolation="repeatable_read"):
             with pytest.raises(asyncpg.InsufficientPrivilegeError):
                 async with writer.transaction():
-                    await writer.execute('UPDATE "' + schema + '".source_cells SET npi=NULL')
+                    await writer.execute('UPDATE "' + schema + "\".source_organizations SET payload_sha256='0'")
     finally:
         await writer.close()
 

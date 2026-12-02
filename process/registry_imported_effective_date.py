@@ -53,16 +53,20 @@ async def can_reuse_imported_capture_date(connection, capture, effective_date):
     if effective_date < captured_on:
         return False
     # Both graph producers evaluate role bounds using the first ten characters of ISO date/times.
+    is_v7_capture = capture.get("descriptor_version") == 7 or "period_bounds" in capture.get("tables", {})
+    query = (
+        f"SELECT EXISTS(SELECT FROM {storage_identifier(capture['schema_name'])}.source_period_bounds "
+        'WHERE (period_start_date COLLATE "C">$1 AND period_start_date COLLATE "C"<=$2) OR '
+        '(period_end_date COLLATE "C">=$1 AND period_end_date COLLATE "C"<$2))'
+        if is_v7_capture
+        else f"SELECT EXISTS(SELECT FROM {storage_identifier(capture['schema_name'])}.source_cells "
+        "WHERE resource_type IN ('PractitionerRole','OrganizationAffiliation') AND "
+        '((left(period_start,10) COLLATE "C">$1 AND left(period_start,10) COLLATE "C"<=$2) OR '
+        '(left(period_end,10) COLLATE "C">=$1 AND left(period_end,10) COLLATE "C"<$2)))'
+    )
     try:
         async with connection.transaction():
-            crossed = await connection.fetchval(
-                f"SELECT EXISTS(SELECT FROM {storage_identifier(capture['schema_name'])}.source_cells "
-                "WHERE resource_type IN ('PractitionerRole','OrganizationAffiliation') AND "
-                '((left(period_start,10) COLLATE "C">$1 AND left(period_start,10) COLLATE "C"<=$2) OR '
-                '(left(period_end,10) COLLATE "C">=$1 AND left(period_end,10) COLLATE "C"<$2)))',
-                captured_on,
-                effective_date,
-            )
+            crossed = await connection.fetchval(query, captured_on, effective_date)
     except (
         asyncpg.UndefinedTableError,
         asyncpg.UndefinedColumnError,
