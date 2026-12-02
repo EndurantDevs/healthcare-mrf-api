@@ -270,6 +270,30 @@ def _is_partition_route_parent(launch, ancestor_by_field, current_params):
     return True
 
 
+def _has_valid_scan_counts(scan, *, is_optional=False):
+    pages = scan.get("pages_processed")
+    rows = scan.get("rows_processed")
+    has_valid_pages = (is_optional and pages is None) or (type(pages) is int and pages >= 0)
+    has_valid_rows = (is_optional and rows is None) or (type(rows) is int and rows >= 0)
+    return has_valid_pages and has_valid_rows
+
+
+def _is_valid_anthem_scan(scan):
+    """Validate one Anthem resource scan snapshot for stopped-parent continuity."""
+    if type(scan) is not dict or type(scan.get("complete")) is not bool:
+        return False
+    state = scan.get("state")
+    if state not in {"fetching", "complete", "incomplete"} or scan["complete"] != (state == "complete"):
+        return False
+    scan_error = scan.get("error")
+    if state == "complete":
+        return scan_error is None and _has_valid_scan_counts(scan)
+    if state == "incomplete":
+        return type(scan_error) is str and bool(scan_error.strip()) and _has_valid_scan_counts(scan, is_optional=True)
+    has_recovered_attempt_error = type(scan_error) is str and type(scan.get("attempt")) is int and scan["attempt"] >= 2
+    return scan_error is None or has_recovered_attempt_error
+
+
 def _is_anthem_route_parent(launch, ancestor_by_field, current_params):
     """Admit stopped Anthem partitioned runs while Source still validates every checkpoint."""
     from process import provider_directory_anthem as anthem
@@ -296,31 +320,7 @@ def _is_anthem_route_parent(launch, ancestor_by_field, current_params):
         )
     ):
         return False
-    for scan in scans.values():
-        if (
-            type(scan) is not dict
-            or type(scan.get("complete")) is not bool
-            or scan.get("state") not in {"fetching", "complete"}
-            or scan["complete"] != (scan["state"] == "complete")
-        ):
-            return False
-        scan_error = scan.get("error")
-        has_recovered_attempt_error = (
-            not scan["complete"]
-            and type(scan_error) is str
-            and type(scan.get("attempt")) is int
-            and scan["attempt"] >= 2
-        )
-        if scan_error is not None and not has_recovered_attempt_error:
-            return False
-        if scan["complete"] and (
-            type(scan.get("pages_processed")) is not int
-            or scan["pages_processed"] < 0
-            or type(scan.get("rows_processed")) is not int
-            or scan["rows_processed"] < 0
-        ):
-            return False
-    return True
+    return all(_is_valid_anthem_scan(scan) for scan in scans.values())
 
 
 async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, current_params, *, intermediates=()):

@@ -25,6 +25,10 @@ from process.provider_directory_optum_outage import (
 SOURCE_HTTP_REQUEST_SLOTS: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "provider_directory_http_request_slots", default=None
 )
+ANTHEM_COOLDOWN_DEFERRED_ERROR = "anthem_cooldown_deferred"
+ANTHEM_COOLDOWN_GUARD: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "provider_directory_anthem_cooldown_guard", default=None
+)
 
 
 def decode_bounded_response_body(body, encoding, max_bytes, max_decoded_bytes=None):
@@ -89,18 +93,24 @@ class AdaptiveRequestSlots:
 
 
 class _AnthemRequestSlots(AdaptiveRequestSlots):
-    """Halve concurrency on transient throttling with burst cooldown and AIMD recovery."""
+    """Halve concurrency on transient throttling with slow-start, burst cooldown, and AIMD recovery."""
 
+    INITIAL_SLOW_START_CAP = 16
     RECOVERY_CLEAN_RESPONSES = 25
     REDUCTION_COOLDOWN_SECONDS = 15.0
 
     def __init__(self, capacity):
-        super().__init__(capacity)
+        initial_limit = (
+            min(capacity, self.INITIAL_SLOW_START_CAP) if capacity > self.INITIAL_SLOW_START_CAP else capacity
+        )
+        super().__init__(initial_limit)
         self.capacity = capacity
         self.consecutive_clean = 0
         self.last_reduced_at: float | None = None
+        self.has_seen_success = False
 
     async def _record_clean_response(self):
+        self.has_seen_success = True
         if self.limit >= self.capacity:
             return
         self.consecutive_clean += 1
@@ -115,7 +125,8 @@ class _AnthemRequestSlots(AdaptiveRequestSlots):
         """Apply AIMD concurrency adaptation for long-running Anthem partitioned scans."""
         response = await send()
         previous = self.limit
-        if _response_limits_concurrency(response):
+        is_waf_block = response is not None and response[0] == 403 and self.has_seen_success
+        if _response_limits_concurrency(response) or is_waf_block:
             self.consecutive_clean = 0
             now = directory.time.monotonic()
             if self.last_reduced_at is None or now - self.last_reduced_at >= self.REDUCTION_COOLDOWN_SECONDS:
@@ -587,6 +598,7 @@ async def _fetch_admitted_source_response(directory, source_record, url, *, send
     outage = (
         request_slots.outage if probe_timeout is not None and isinstance(request_slots, _OptumRequestSlots) else None
     )
+    anthem_guard = ANTHEM_COOLDOWN_GUARD.get() if isinstance(request_slots, _AnthemRequestSlots) else None
     can_retry_interrupted = True
     while True:
         if outage is not None and not await outage.has_recovered_within_deadline(
@@ -596,12 +608,16 @@ async def _fetch_admitted_source_response(directory, source_record, url, *, send
         async with request_slots, total_slots:
             if outage is not None and outage.probe_after is not None:
                 continue
+            if anthem_guard is not None and anthem_guard():
+                return None, None, ANTHEM_COOLDOWN_DEFERRED_ERROR, 0
             try:
                 await directory._pace_source_request(source_record, allow_census_defer=True, **pacing_options)
             except directory.source_selection.CensusRequestDeferred:
                 return None, None, directory.source_selection.CENSUS_REQUEST_DEFERRED_ERROR, 0
             if outage is not None and outage.probe_after is not None:
                 continue
+            if anthem_guard is not None and anthem_guard():
+                return None, None, ANTHEM_COOLDOWN_DEFERRED_ERROR, 0
             if isinstance(request_slots, AdaptiveRequestSlots) and request_slots.active > request_slots.limit:
                 continue
             if ready is not None and not ready():

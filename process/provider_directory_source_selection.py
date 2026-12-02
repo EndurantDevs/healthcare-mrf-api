@@ -1298,7 +1298,7 @@ async def fetch_source_candidate(directory, source_record, candidate_url, *, tim
             return directory._source_fetch_result_with_elapsed(fetch_result, total_elapsed_ms), True, retry_count
         if not should_retry_fetch or attempt_index + 1 >= attempt_count:
             break
-        if fetch_error == CENSUS_REQUEST_DEFERRED_ERROR or should_defer_census_retry(
+        if fetch_error in {CENSUS_REQUEST_DEFERRED_ERROR, "anthem_cooldown_deferred"} or should_defer_census_retry(
             directory, source_record, fhir_payload
         ):
             break

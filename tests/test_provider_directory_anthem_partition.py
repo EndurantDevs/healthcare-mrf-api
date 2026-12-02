@@ -468,7 +468,7 @@ async def test_anthem_outer_session_sizes_request_concurrency_and_resource_timeo
 
     source_record = _source()
     monkeypatch.delenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, raising=False)
-    assert anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY == 36
+    assert anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY == 24
     assert anthem.MAX_NETWORK_PARTITION_CONCURRENCY == 64
     assert anthem.request_concurrency(importer, [source_record]) == anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY + 8
     for resource_type in anthem.RESOURCES:
@@ -770,3 +770,215 @@ async def test_bidirectional_network_partition_fails_closed_on_drift_after_commi
         assert big_part["d"]["r"] > 0
     else:
         assert big_part["d"]["r"] == 0
+
+
+@pytest.mark.asyncio
+async def test_anthem_request_slots_slow_starts_and_handles_mid_run_waf_403():
+    """Slow-start caps initial burst, and HTTP 403 throttles only after proven 200 progress."""
+    slots = fhir_response._AnthemRequestSlots(capacity=32)
+    assert slots.limit == 16 and not slots.has_seen_success
+
+    async def send_403():
+        return (403, None, None, 5)
+
+    async def send_200():
+        return (200, {"resourceType": "Bundle"}, None, 5)
+
+    await slots.send(importer, send_403, {})
+    assert slots.limit == 16
+
+    await slots.send(importer, send_200, {})
+    assert slots.has_seen_success
+    await slots.send(importer, send_403, {})
+    assert slots.limit == 8
+
+
+@pytest.mark.asyncio
+async def test_anthem_waf_403_recovery_and_cold_denial(monkeypatch):
+    """Mid-run WAF 403 backs off and recovers cleanly, while initial 403 fails closed immediately."""
+    monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0, 0.0))
+    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "2")
+    all_ids = [f"loc-{i:02d}" for i in range(1, 7)]
+    server = _make_location_server(all_ids)
+    fault_counts_by_name = {"waf_403": 0}
+
+    async def flaky_waf_fetch(source_record, url: str, **kwargs):
+        await asyncio.sleep(0)
+        if "_offset=2" in url and fault_counts_by_name["waf_403"] < 2:
+            fault_counts_by_name["waf_403"] += 1
+            return 403, None, None, 1
+        return await server(source_record, url, **kwargs)
+
+    write_batch, written_ids, _saved = _install_checkpoint_harness(monkeypatch, "Location", flaky_waf_fetch)
+    recovered = await _run_full_fetch("Location", write_batch, run_id="run-waf-recover")
+    assert recovered.complete and recovered.error is None
+    assert fault_counts_by_name["waf_403"] == 2 and sorted(written_ids) == all_ids
+
+    cold_counts_by_name = {"calls": 0}
+
+    async def always_403(_source_record, _url: str, **_kwargs):
+        cold_counts_by_name["calls"] += 1
+        return 403, None, None, 1
+
+    write_cold, _cold_ids, _cold_saved = _install_checkpoint_harness(monkeypatch, "Location", always_403)
+    denied = await _run_full_fetch("Location", write_cold, run_id="run-cold-403")
+    assert not denied.complete and denied.error == "http_403" and cold_counts_by_name["calls"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource_type", ["Location", "PractitionerRole"])
+async def test_anthem_first_page_403_fails_closed_after_counts(monkeypatch, resource_type):
+    """Preflight count successes must not classify a first data-page HTTP 403 as transient."""
+    monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0, 0.0))
+    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "1")
+    location_server = _make_location_server(["loc-1", "loc-2"])
+    role_server = _make_mock_anthem_server({"net-a": ["r-1", "r-2"]})
+    data_counts_by_name = {"calls": 0}
+
+    async def preflight_ok_data_403(source_record, url: str, **kwargs):
+        if "_summary=count" in url or "/Organization?" in url:
+            if resource_type == "Location":
+                return await location_server(source_record, url, **kwargs)
+            return role_server(source_record, url, **kwargs)
+        data_counts_by_name["calls"] += 1
+        return 403, None, None, 1
+
+    write_batch, _written_ids, _saved = _install_checkpoint_harness(monkeypatch, resource_type, preflight_ok_data_403)
+    outcome = await _run_full_fetch(resource_type, write_batch, run_id=f"run-first-page-403-{resource_type}")
+    assert not outcome.complete and outcome.error == "http_403"
+    # Location starts both asc and desc arms concurrently; neither arm retries on cold 403.
+    max_initial_calls = 2 if resource_type == "Location" else 1
+    assert 1 <= data_counts_by_name["calls"] <= max_initial_calls
+
+
+@pytest.mark.asyncio
+async def test_anthem_shared_cooldown_gate_serializes_single_probe_recovery(monkeypatch):
+    """Concurrent workers pause behind one recovery probe until Anthem returns 200."""
+    assert anthem_partition._cooldown_delay_seconds(importer, None, 0, is_waf_block=True) == 60.0
+    monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.01, 0.01, 0.01))
+    monkeypatch.setattr(anthem_partition, "_WAF_BLOCK_MIN_COOLDOWN_SECONDS", 0.01)
+    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    roles_by_network = {f"net-{i}": [f"r-{i}-1", f"r-{i}-2", f"r-{i}-3", f"r-{i}-4"] for i in range(4)}
+    server = _make_mock_anthem_server(roles_by_network)
+    state_by_name = {"throttled": False, "recovery_probes": 0, "in_flight_during_recovery": 0}
+
+    async def gated_fetch(source_record, url: str, **kwargs):
+        if "_summary=count" in url or "/Organization?" in url:
+            return server(source_record, url, **kwargs)
+        if "_offset=2" in url and not state_by_name["throttled"]:
+            state_by_name["throttled"] = True
+            return 503, None, None, 1
+        if state_by_name["throttled"] and state_by_name["recovery_probes"] < 2:
+            state_by_name["in_flight_during_recovery"] += 1
+            assert state_by_name["in_flight_during_recovery"] == 1
+            await asyncio.sleep(0.01)
+            state_by_name["in_flight_during_recovery"] -= 1
+            state_by_name["recovery_probes"] += 1
+            if state_by_name["recovery_probes"] == 1:
+                return 403, None, None, 1
+        return server(source_record, url, **kwargs)
+
+    write_batch, written_ids, _saved = _install_checkpoint_harness(monkeypatch, "PractitionerRole", gated_fetch)
+    outcome = await _run_full_fetch("PractitionerRole", write_batch, run_id="run-single-probe")
+    assert outcome.complete and outcome.error is None
+    assert state_by_name["recovery_probes"] == 2
+    assert len(written_ids) == 16
+
+
+@pytest.mark.asyncio
+async def test_anthem_probe_success_preserves_intervening_throttle(monkeypatch):
+    """A 200 recovery probe must not clear a newer throttle recorded while it was in flight."""
+    gate = anthem_partition._SharedCooldownGate(has_prior_success=True)
+    gate.record_throttle(0.0)
+    assert gate.is_recovering and gate.throttle_generation == 1
+
+    async def probe_with_intervening_throttle(_source_record, _url: str, **_kwargs):
+        gate.record_throttle(60.0)
+        return 200, {"resourceType": "Bundle", "type": "searchset", "entry": []}, None, 1
+
+    monkeypatch.setattr(importer, "_fetch_source_json", probe_with_intervening_throttle)
+    request = anthem_partition.AnthemPartitionRequest(
+        source_record=_source(),
+        resource_type="Location",
+        model=object(),
+        checkpoint_context=None,
+        checkpoint_start_url=f"{BASE}/Location",
+        resume_state=None,
+        page_count=2,
+        timeout=60,
+        deadline_at=None,
+        run_id="run-intervening-throttle",
+        row_batch_handler=None,
+        cooldown_gate=gate,
+    )
+    outcome = await anthem_partition._fetch_anthem_page(importer, request, f"{BASE}/Location?_count=2&_sort=_id")
+    assert outcome.status_code == 200 and outcome.error is None
+    assert gate.is_recovering and gate.cooldown_until > importer.time.monotonic() and gate.throttle_generation == 2
+
+    gate.cooldown_until = 0.0
+
+    async def clean_probe(_source_record, _url: str, **_kwargs):
+        return 200, {"resourceType": "Bundle", "type": "searchset", "entry": []}, None, 1
+
+    monkeypatch.setattr(importer, "_fetch_source_json", clean_probe)
+    reopened = await anthem_partition._fetch_anthem_page(importer, request, f"{BASE}/Location?_count=2&_sort=_id")
+    assert reopened.status_code == 200 and not gate.is_recovering and gate.cooldown_until == 0.0
+
+
+@pytest.mark.asyncio
+async def test_anthem_queued_slot_waiter_defers_during_shared_cooldown(monkeypatch):
+    """Workers queued on _AnthemRequestSlots must defer instead of sending into a shared cooldown."""
+    gate = anthem_partition._SharedCooldownGate(has_prior_success=True)
+    slots = fhir_response._AnthemRequestSlots(capacity=1)
+    source_by_field = {**_source(), "_provider_directory_request_pacing_state": {"request_slots": slots}}
+    holder_entered = asyncio.Event()
+    release_holder = asyncio.Event()
+    send_counts_by_name = {"queued": 0, "probe": 0}
+    monkeypatch.setattr(importer, "_pace_source_request", AsyncMock())
+    monkeypatch.setattr(
+        fhir_response,
+        "_source_response_slots",
+        lambda _dir, _src, _url: (
+            source_by_field["_provider_directory_request_pacing_state"],
+            slots,
+            fhir_response.nullcontext(),
+        ),
+    )
+
+    async def hold_slot():
+        async with slots:
+            holder_entered.set()
+            await release_holder.wait()
+
+    async def queued_send():
+        send_counts_by_name["queued"] += 1
+        return 200, {"resourceType": "Bundle"}, None, 1
+
+    async def probe_send():
+        send_counts_by_name["probe"] += 1
+        return 200, {"resourceType": "Bundle"}, None, 1
+
+    holder_task = asyncio.create_task(hold_slot())
+    await holder_entered.wait()
+    guard_token = fhir_response.ANTHEM_COOLDOWN_GUARD.set(gate.is_cooldown_active)
+    try:
+        waiter_task = asyncio.create_task(
+            fhir_response._fetch_admitted_source_response(
+                importer, source_by_field, f"{BASE}/PractitionerRole", send=queued_send
+            )
+        )
+        await asyncio.sleep(0)
+        gate.record_throttle(60.0)
+        release_holder.set()
+        deferred = await waiter_task
+    finally:
+        fhir_response.ANTHEM_COOLDOWN_GUARD.reset(guard_token)
+        await holder_task
+
+    assert deferred == (None, None, fhir_response.ANTHEM_COOLDOWN_DEFERRED_ERROR, 0)
+    assert send_counts_by_name["queued"] == 0
+
+    probe_result = await fhir_response._fetch_admitted_source_response(
+        importer, source_by_field, f"{BASE}/PractitionerRole", send=probe_send
+    )
+    assert probe_result[0] == 200 and send_counts_by_name["probe"] == 1
