@@ -1678,3 +1678,87 @@ async def test_original_publication_compares_logical_scope_before_the_body(monke
             async with policy.original_source_publication(object(), session) as actual:
                 assert actual is session
     assert entered_events == ([] if changed else [True])
+
+
+@pytest.mark.asyncio
+async def test_source_transaction_hooks_promote_on_commit_and_drop_on_abort():
+    """Run commit hooks only after outer commit and rollback hooks on savepoint abort."""
+    factory = _named_factory()
+    connection, _ = _connection()
+    session = SimpleNamespace(in_transaction=lambda: True)
+    database = SimpleNamespace(_transaction_binding=lambda: SimpleNamespace(session=session))
+    events = []
+
+    @asynccontextmanager
+    async def tx(actual_db, *, isolation):
+        assert actual_db is database and isolation == "read committed"
+        async with policy.bind_generic_source_publisher(
+            connection, factory.policy, verify_role_profile=AsyncMock(), transaction_isolation=isolation
+        ):
+            events.append("tx_enter")
+            try:
+                yield session
+                events.append("tx_commit")
+            except BaseException:
+                events.append("tx_rollback")
+                raise
+
+    factory.transaction = tx
+    assert policy.current_compact_v2_cache_store() is None and policy.source_transaction_hook_scope() is None
+    async with policy.bind_generic_source_transaction_factory(factory):
+        assert policy.current_compact_v2_cache_store() == {}
+        async with policy.source_transaction(database):
+            assert policy.source_transaction_hook_scope() is not None
+            async with policy.source_owner_transaction(database):
+                policy.register_source_transaction_hook(
+                    lambda: events.append("commit_ok"), lambda: events.append("rollback_ok")
+                )
+            with pytest.raises(RuntimeError, match="inner_abort"):
+                async with policy.source_owner_transaction(database):
+                    policy.register_source_transaction_hook(
+                        lambda: events.append("commit_inner"), lambda: events.append("rollback_inner")
+                    )
+                    raise RuntimeError("inner_abort")
+            assert events == ["tx_enter", "rollback_inner"]
+        assert events == ["tx_enter", "rollback_inner", "tx_commit", "commit_ok"]
+        events.clear()
+        with pytest.raises(RuntimeError, match="outer_abort"):
+            async with policy.source_transaction(database):
+                async with policy.source_owner_transaction(database):
+                    policy.register_source_transaction_hook(
+                        lambda: events.append("commit_aborted"), lambda: events.append("rollback_aborted")
+                    )
+                raise RuntimeError("outer_abort")
+        assert events == ["tx_enter", "rollback_aborted", "tx_rollback"]
+    assert policy.current_compact_v2_cache_store() is None and policy.source_transaction_hook_scope() is None
+
+
+@pytest.mark.asyncio
+async def test_source_transaction_hooks_run_rollback_on_outer_commit_failure():
+    """Run rollback hooks when outer transaction commit fails after savepoint promotion."""
+    factory = _named_factory()
+    connection, _ = _connection()
+    session = SimpleNamespace(in_transaction=lambda: True)
+    database = SimpleNamespace(_transaction_binding=lambda: SimpleNamespace(session=session))
+    events = []
+
+    @asynccontextmanager
+    async def failing_commit_tx(actual_db, *, isolation):
+        assert actual_db is database and isolation == "read committed"
+        async with policy.bind_generic_source_publisher(
+            connection, factory.policy, verify_role_profile=AsyncMock(), transaction_isolation=isolation
+        ):
+            events.append("tx_enter")
+            yield session
+            events.append("tx_commit_failed")
+            raise RuntimeError("commit_boom")
+
+    factory.transaction = failing_commit_tx
+    async with policy.bind_generic_source_transaction_factory(factory):
+        with pytest.raises(RuntimeError, match="commit_boom"):
+            async with policy.source_transaction(database):
+                async with policy.source_owner_transaction(database):
+                    policy.register_source_transaction_hook(
+                        lambda: events.append("commit_after_boom"), lambda: events.append("rollback_after_boom")
+                    )
+    assert events == ["tx_enter", "tx_commit_failed", "rollback_after_boom"]

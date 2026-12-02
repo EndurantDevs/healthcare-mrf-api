@@ -14,8 +14,9 @@ SEQ_BLOCK_ROWS = 64
 POINT_BLOCK_ROWS = 16
 _SEQ_TYPES = frozenset({"PractitionerRole", "OrganizationAffiliation"})
 _MAX_CACHED_BODIES = 2_000_000
-_MAX_CACHED_REFS = 250_000
-_MAX_CACHED_TOKENS = 3_000_000
+_MAX_CACHED_REFS = 1_500_000
+_MAX_CACHED_TOKENS = 4_000_000
+_MAX_LIVE_CACHE_DATASETS = 4
 
 V2_ALIAS_COLUMNS = (
     "dataset_id",
@@ -77,6 +78,126 @@ class CompactV2Cache:
         for set_hash, set_entry in committed_by_kind.get("ref_set_by_hash", {}).items():
             if len(self.ref_set_by_hash) < _MAX_CACHED_REFS:
                 self.ref_set_by_hash[set_hash] = set_entry
+
+
+@dataclass
+class LiveCompactV2Cache:
+    """Transaction-safe live wrapper promoting CompactV2Cache entries only after commit."""
+
+    cache: CompactV2Cache = field(default_factory=CompactV2Cache)
+    committed_ordinal: int | None = None
+    in_flight_by_ordinal: dict[int, tuple[int, int, dict]] = field(default_factory=dict)
+
+    def _reset(self):
+        self.cache = CompactV2Cache()
+        self.committed_ordinal = None
+        self.in_flight_by_ordinal.clear()
+
+    def checkout(self, previous_ordinal, tx_scope_id):
+        """Return a verified cache for previous_ordinal, promoting MVCC-visible commits."""
+        in_flight = self.in_flight_by_ordinal.get(previous_ordinal)
+        if in_flight is not None:
+            owner_tx_id, prior_ordinal, pending_cache = in_flight
+            if owner_tx_id == tx_scope_id:
+                return None
+            self.in_flight_by_ordinal.pop(previous_ordinal, None)
+            if self.committed_ordinal is None or self.committed_ordinal == prior_ordinal:
+                self.cache.apply(pending_cache)
+                self.committed_ordinal = previous_ordinal
+            else:
+                self._reset()
+        elif self.committed_ordinal is not None and self.committed_ordinal != previous_ordinal:
+            self._reset()
+        return self.cache
+
+    def record_pending(self, previous_ordinal, new_ordinal, tx_scope_id, pending_cache):
+        """Stage pending deduplication entries and return (on_commit, on_rollback) hooks."""
+        staged_payload = pending_cache or {}
+        self.in_flight_by_ordinal[new_ordinal] = (tx_scope_id, previous_ordinal, staged_payload)
+
+        def _on_commit():
+            staged_entry = self.in_flight_by_ordinal.pop(new_ordinal, None)
+            if staged_entry is None:
+                return
+            _owner_tx_id, prior_ordinal, staged_cache = staged_entry
+            if self.committed_ordinal is None or self.committed_ordinal == prior_ordinal:
+                self.cache.apply(staged_cache)
+                self.committed_ordinal = new_ordinal
+
+        def _on_rollback():
+            self.in_flight_by_ordinal.pop(new_ordinal, None)
+
+        return _on_commit, _on_rollback
+
+
+def live_compact_v2_cache(cache_by_key, tables, dataset_id):
+    """Return or initialize the bounded live compact-v2 cache for one table inventory."""
+    cache_key = (
+        tables.schema_name,
+        dataset_id,
+        tables.aliases,
+        tables.shared_bodies,
+        tables.reference_sets,
+        tables.reference_tokens,
+        tables.shared_body_index,
+    )
+    live_cache = cache_by_key.get(cache_key)
+    if live_cache is None:
+        if len(cache_by_key) >= _MAX_LIVE_CACHE_DATASETS:
+            cache_by_key.pop(next(iter(cache_by_key)))
+        live_cache = LiveCompactV2Cache()
+        cache_by_key[cache_key] = live_cache
+    return live_cache
+
+
+async def append_live_compact_v2_batch(
+    connection,
+    tables,
+    resources,
+    *,
+    dataset_id,
+    previous_ordinal,
+    batch_ordinal,
+    prepared=None,
+):
+    """Append one live compact-v2 batch with commit-only run-scoped deduplication caching."""
+    from process.provider_directory_generic_source_policy import (
+        current_compact_v2_cache_store,
+        register_source_transaction_hook,
+        source_transaction_hook_scope,
+    )
+
+    tx_scope_id = source_transaction_hook_scope()
+    cache_by_key = current_compact_v2_cache_store()
+    live_cache = (
+        live_compact_v2_cache(cache_by_key, tables, dataset_id)
+        if tx_scope_id is not None and cache_by_key is not None
+        else None
+    )
+    active_cache = live_cache.checkout(previous_ordinal, tx_scope_id) if live_cache is not None else None
+    bound_prepared = bind_prepared_v2_batch(prepared, batch_ordinal) if prepared is not None else None
+    outcome = await compact.append_compact_payload_batch(
+        connection,
+        tables,
+        resources,
+        dataset_id=dataset_id,
+        batch_ordinal=batch_ordinal,
+        format_id=COMPACT_V2_FORMAT,
+        cache=active_cache,
+        prepared=bound_prepared,
+    )
+    if (
+        live_cache is not None
+        and active_cache is not None
+        and isinstance(outcome, dict)
+        and not outcome.get("is_replay")
+    ):
+        new_ordinal = max(previous_ordinal, batch_ordinal)
+        on_commit, on_rollback = live_cache.record_pending(
+            previous_ordinal, new_ordinal, tx_scope_id, outcome.get("pending_cache")
+        )
+        register_source_transaction_hook(on_commit, on_rollback)
+    return outcome
 
 
 @dataclass(frozen=True)
@@ -396,6 +517,53 @@ def _append_v2_segment_row(acc, prov_packer, seg_ordinal, ordinal, resource_row,
     )
 
 
+def prepare_v2_batch_rows(dataset_id, batch_rows, *, row_start=0):
+    """Pre-prepare compact-v2 row payloads before acquiring the dataset write lock."""
+    compact._require(
+        type(row_start) is int and 0 <= row_start < 2**31 - len(batch_rows),
+        "format_or_ordinal",
+    )
+    acc = _V2SegmentAccumulator()
+    prov_packer = _TextArrayBlockPacker((dataset_id, 0), row_start, SEQ_BLOCK_ROWS)
+    for ordinal, (resource_row, charge, has_float) in enumerate(
+        compact._normalized_rows(batch_rows, dataset_id), start=row_start
+    ):
+        _append_v2_segment_row(acc, prov_packer, 0, ordinal, resource_row, charge, has_float)
+    acc.prov_blocks.extend(prov_packer.finish())
+    return _PreparedV2Segments(
+        (0,),
+        acc.row_metas,
+        acc.npi_texts,
+        acc.needs_npi_update,
+        acc.prov_blocks,
+        acc.sets_by_hash,
+        acc.body_by_hash,
+        acc.body_type_by_hash,
+        acc.needed_tokens,
+    )
+
+
+def bind_prepared_v2_batch(prepared, batch_ordinal):
+    """Stamp the allocated batch_ordinal onto pre-prepared compact-v2 rows and blocks."""
+    compact._require(
+        type(batch_ordinal) is int and 0 < batch_ordinal < 2**63 and prepared.batch_ordinals == (0,),
+        "format_or_ordinal",
+    )
+    bound_metas = [(batch_ordinal, *meta[1:]) for meta in prepared.row_metas]
+    bound_prov_blocks = [(blk[0], batch_ordinal, blk[2], blk[3]) for blk in prepared.prov_blocks]
+    return _PreparedV2Segments(
+        (batch_ordinal,),
+        bound_metas,
+        prepared.npi_texts,
+        prepared.needs_npi_update,
+        bound_prov_blocks,
+        prepared.sets_by_hash,
+        prepared.body_by_hash,
+        prepared.body_type_by_hash,
+        prepared.needed_tokens,
+    )
+
+
 def _prepare_v2_segments(dataset_id, segment_items):
     """Extract per-row metadata, provenance blocks, ref sets, unique bodies, and needed tokens."""
     acc, batch_ordinals = _V2SegmentAccumulator(), []
@@ -466,10 +634,17 @@ async def _resolve_v2_tokens(connection, tables, dataset_id, needed_tokens, *, c
     if not needed_tokens:
         return {}, [], {}
     tokens_table = tables.relation("reference_tokens")
-    token_by_ref, pending_by_kind, is_cache_complete = await _load_cached_v2_tokens(
-        connection, tables, dataset_id, needed_tokens, cache
-    )
-    missing_refs = sorted(needed_tokens - token_by_ref.keys())
+    if cache is not None and cache.is_token_cache_loaded and cache.is_token_cache_complete:
+        missing_refs = sorted(ref for ref in needed_tokens if ref not in cache.token_id_by_ref)
+        if not missing_refs:
+            return cache.token_id_by_ref, [], {}
+        token_by_ref = {ref: cache.token_id_by_ref[ref] for ref in needed_tokens if ref in cache.token_id_by_ref}
+        pending_by_kind, is_cache_complete = {}, True
+    else:
+        token_by_ref, pending_by_kind, is_cache_complete = await _load_cached_v2_tokens(
+            connection, tables, dataset_id, needed_tokens, cache
+        )
+        missing_refs = sorted(needed_tokens - token_by_ref.keys())
     if missing_refs and not is_cache_complete:
         existing = await connection.fetch(
             f"SELECT token_id,reference_text FROM {tokens_table} "
@@ -525,15 +700,16 @@ async def _resolve_v2_reference_sets(connection, tables, dataset_id, sets_by_has
     if not sets_by_hash:
         return {}, [], {}, None
     set_id_by_hash, unchecked_by_hash, pending_by_hash = {}, {}, {}
+    can_cache_more = cache is not None and len(cache.ref_set_by_hash) < _MAX_CACHED_REFS
     for digest, references in sets_by_hash.items():
         if cache is not None:
-            secondary = compact._ref_secondary_digest(references)
             cached = cache.ref_set_by_hash.get(digest)
             if cached is not None:
-                compact._require(cached[1] == secondary, "reference_hash_collision")
+                compact._require(cached[1] == compact._ref_secondary_digest(references), "reference_hash_collision")
                 set_id_by_hash[digest] = cached[0]
                 continue
-            pending_by_hash[digest] = secondary
+            if can_cache_more:
+                pending_by_hash[digest] = compact._ref_secondary_digest(references)
         unchecked_by_hash[digest] = references
     if unchecked_by_hash:
         existing = await connection.fetch(
@@ -616,15 +792,17 @@ def _pack_missing_v2_bodies(
 
 def _partition_cached_v2_bodies(body_by_hash, cache):
     loc_by_hash, unchecked_by_hash, pending_by_hash = {}, {}, {}
+    can_cache_more = cache is not None and len(cache.body_loc_by_hash) < _MAX_CACHED_BODIES
     for body_hash, body_text in body_by_hash.items():
         if cache is not None:
-            secondary = hashlib.blake2b(body_text.encode(), digest_size=16).digest()
             cached = cache.body_loc_by_hash.get(body_hash)
             if cached is not None:
+                secondary = hashlib.blake2b(body_text.encode(), digest_size=16).digest()
                 compact._require(cached[2] == secondary, "body_hash_collision")
                 loc_by_hash[body_hash] = (cached[0], cached[1])
                 continue
-            pending_by_hash[body_hash] = secondary
+            if can_cache_more:
+                pending_by_hash[body_hash] = hashlib.blake2b(body_text.encode(), digest_size=16).digest()
         unchecked_by_hash[body_hash] = body_text
     return loc_by_hash, unchecked_by_hash, pending_by_hash
 
@@ -841,10 +1019,14 @@ async def append_compact_v2_segments(
     dataset_id,
     check_replay=False,
     cache=None,
+    prepared=None,
 ):
     """Write one live batch (with replay check) or multi-batch migration chunk in compact-v2."""
     compact._require(connection.is_in_transaction(), "transaction_required")
-    prepared = _prepare_v2_segments(dataset_id, segment_items)
+    if prepared is None:
+        prepared = _prepare_v2_segments(dataset_id, segment_items)
+    else:
+        compact._require(prepared.batch_ordinals == tuple(segment[0] for segment in segment_items), "format_or_ordinal")
     token_by_ref, new_tokens, pending_tokens_by_kind = await _resolve_v2_tokens(
         connection, tables, dataset_id, prepared.needed_tokens, cache=cache
     )

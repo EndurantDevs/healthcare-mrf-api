@@ -8,6 +8,7 @@ import copy
 import datetime
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,7 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 _TRANSIENT_COOLDOWN_DELAYS = (15.0, 30.0, 60.0, 120.0, 180.0, 300.0)
 _WAF_BLOCK_MIN_COOLDOWN_SECONDS = 60.0
 _MAX_NETWORK_DRIFT_RESETS = 2
-_MAX_COMMIT_BATCH_ROWS = 5000
+_MAX_COMMIT_BATCH_ROWS = 4000
 _CENSUS_COUNT_CONCURRENCY = 16
 _CENSUS_PROGRESS_INTERVAL = 50
 _PROGRESS_LOG_NETWORK_INTERVAL = 25
@@ -168,6 +169,64 @@ class _BidirectionalPagePlan:
     resolved_next: str | None
     is_crossed: bool
     candidate_total: int
+
+
+@dataclass
+class _PendingBidirectionalPage:
+    cursor: PartitionCursorBuffer
+    entries: list[dict[str, Any]]
+    parsed_entries: list[dict[str, Any] | None]
+    resolved_next: str | None
+    outcome_future: asyncio.Future[tuple[str, int | None]]
+
+
+def _apply_bidirectional_plan(
+    part: dict[str, Any],
+    page_plan: _BidirectionalPagePlan,
+    *,
+    updated_expected: int | None = None,
+) -> int:
+    arm = page_plan.arm
+    is_already_complete = part["s"] == "c"
+    if updated_expected is not None:
+        part["e"] = updated_expected
+    arm["o"] = int(arm["o"]) + len(page_plan.entries)
+    arm["p"] = int(arm["p"]) + 1
+    arm["r"] = int(arm["r"]) + len(page_plan.kept_rows)
+    if page_plan.kept_entries:
+        arm["l"] = page_plan.kept_entries[-1]["resource"]["id"]
+    if page_plan.is_crossed:
+        part["m"] = True
+        part["s"] = "c"
+        part["u"] = None
+        page_plan.desc_arm["s"] = "c"
+        page_plan.desc_arm["u"] = None
+    else:
+        arm["u"] = page_plan.resolved_next
+    return 1 if page_plan.is_crossed and not is_already_complete and part["e"] > 0 else 0
+
+
+def _sync_bidirectional_cursor(cursor: PartitionCursorBuffer, page_plan: _BidirectionalPagePlan) -> None:
+    arm = page_plan.arm
+    cursor.offset = int(arm["o"])
+    cursor.pages = int(arm["p"])
+    cursor.row_count = int(arm["r"])
+    cursor.last_id = arm["l"]
+    cursor.next_url = None if page_plan.is_crossed else page_plan.resolved_next
+
+
+def _resolve_pending_bidirectional_outcomes(
+    selected_pages: list[tuple[_PendingBidirectionalPage, _BidirectionalPagePlan]],
+    *,
+    error: BaseException | None = None,
+) -> None:
+    for pending, page_plan in selected_pages:
+        if pending.outcome_future.done():
+            continue
+        if error is not None:
+            pending.outcome_future.set_exception(error)
+        else:
+            pending.outcome_future.set_result(("done" if page_plan.is_crossed else "continue", None))
 
 
 def _is_cursor_stale(cursor: PartitionCursorBuffer) -> bool:
@@ -753,6 +812,7 @@ class NetworkPartitionRunner:
         self.commit_batch_rows = max(1, min(request.row_batch_size or _MAX_COMMIT_BATCH_ROWS, _MAX_COMMIT_BATCH_ROWS))
         self.plan_by_field: dict[str, Any] = {}
         self.active_queue: asyncio.Queue[tuple[dict[str, Any], bool]] = asyncio.Queue()
+        self.pending_bidirectional_pages: deque[_PendingBidirectionalPage] = deque()
         self.checkpoint_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
         request.cooldown_gate.stop_event = self.stop_event
@@ -984,6 +1044,36 @@ class NetworkPartitionRunner:
             candidate_total=_partition_rows(part) + len(kept_rows),
         )
 
+    async def _write_bidirectional_group(
+        self,
+        selected: list[tuple[PartitionCursorBuffer, _BidirectionalPagePlan, int | None]],
+    ) -> None:
+        snapshots = [(cursor.partition_by_field, copy.deepcopy(cursor.partition_by_field)) for cursor, _, _ in selected]
+        combined_rows = [row for _cursor, page_plan, _expected in selected for row in page_plan.kept_rows]
+        cp_started = time.monotonic()
+        completed_delta = 0
+        try:
+            async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+                await self._write_batch_rows(combined_rows)
+                for cursor, page_plan, updated_expected in selected:
+                    completed_delta += _apply_bidirectional_plan(
+                        cursor.partition_by_field, page_plan, updated_expected=updated_expected
+                    )
+                await self._persist_checkpoint(self.request.checkpoint_start_url)
+        except BaseException:
+            for part, snapshot in snapshots:
+                part.clear()
+                part.update(snapshot)
+            raise
+        self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
+        for cursor, page_plan, _expected in selected:
+            _sync_bidirectional_cursor(cursor, page_plan)
+        self.attempt_pages += len(selected)
+        self.attempt_rows += len(combined_rows)
+        self.completed_nonzero += completed_delta
+        self._maybe_log_progress(is_marked_complete=any(page_plan.is_crossed for _, page_plan, _ in selected))
+        self._report_timing()
+
     async def _write_bidirectional_commit(
         self,
         cursor: PartitionCursorBuffer,
@@ -991,40 +1081,7 @@ class NetworkPartitionRunner:
         *,
         updated_expected: int | None = None,
     ) -> str:
-        part = cursor.partition_by_field
-        arm = page_plan.arm
-        cp_started = time.monotonic()
-        async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
-            await self._write_batch_rows(page_plan.kept_rows)
-            is_already_complete = part["s"] == "c"
-            if updated_expected is not None:
-                part["e"] = updated_expected
-            arm["o"] = int(arm["o"]) + len(page_plan.entries)
-            arm["p"] = int(arm["p"]) + 1
-            arm["r"] = int(arm["r"]) + len(page_plan.kept_rows)
-            if page_plan.kept_entries:
-                arm["l"] = page_plan.kept_entries[-1]["resource"]["id"]
-            if page_plan.is_crossed:
-                part["m"] = True
-                part["s"] = "c"
-                part["u"] = None
-                page_plan.desc_arm["s"] = "c"
-                page_plan.desc_arm["u"] = None
-            else:
-                arm["u"] = page_plan.resolved_next
-            await self._persist_checkpoint(self.request.checkpoint_start_url)
-        self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
-        cursor.offset = int(arm["o"])
-        cursor.pages = int(arm["p"])
-        cursor.row_count = int(arm["r"])
-        cursor.last_id = arm["l"]
-        cursor.next_url = None if page_plan.is_crossed else page_plan.resolved_next
-        self.attempt_pages += 1
-        self.attempt_rows += len(page_plan.kept_rows)
-        if page_plan.is_crossed and not is_already_complete and part["e"] > 0:
-            self.completed_nonzero += 1
-        self._maybe_log_progress(is_marked_complete=page_plan.is_crossed)
-        self._report_timing()
+        await self._write_bidirectional_group([(cursor, page_plan, updated_expected)])
         return "done" if page_plan.is_crossed else "continue"
 
     async def _reset_partition_locked(self, cursor: PartitionCursorBuffer, updated_expected: int | None) -> None:
@@ -1084,6 +1141,56 @@ class NetworkPartitionRunner:
                 self.stop_event.set()
                 return "stop"
 
+    def _select_bidirectional_group_locked(
+        self,
+    ) -> list[tuple[_PendingBidirectionalPage, _BidirectionalPagePlan]]:
+        selected_pages: list[tuple[_PendingBidirectionalPage, _BidirectionalPagePlan]] = []
+        deferred_pages: list[_PendingBidirectionalPage] = []
+        selected_networks: set[str] = set()
+        selected_rows = 0
+        while self.pending_bidirectional_pages:
+            pending = self.pending_bidirectional_pages.popleft()
+            if pending.outcome_future.done():
+                continue
+            part = pending.cursor.partition_by_field
+            network_id = part["n"]
+            if network_id in selected_networks:
+                deferred_pages.append(pending)
+                continue
+            page_plan = self._bidirectional_page_plan(
+                pending.cursor, pending.entries, pending.parsed_entries, pending.resolved_next
+            )
+            if page_plan is None:
+                pending.outcome_future.set_result(("done", None))
+                continue
+            if page_plan.is_crossed and page_plan.candidate_total != int(part["e"]):
+                other_arm = part if pending.cursor.is_descending else page_plan.desc_arm
+                pending.outcome_future.set_result(("mismatch", int(other_arm["p"])))
+                continue
+            if selected_pages and selected_rows + len(page_plan.kept_rows) > self.commit_batch_rows:
+                deferred_pages.append(pending)
+                continue
+            selected_pages.append((pending, page_plan))
+            selected_networks.add(network_id)
+            selected_rows += len(page_plan.kept_rows)
+        for pending in reversed(deferred_pages):
+            self.pending_bidirectional_pages.appendleft(pending)
+        return selected_pages
+
+    async def _flush_pending_bidirectional_locked(self) -> None:
+        while self.pending_bidirectional_pages:
+            selected_pages = self._select_bidirectional_group_locked()
+            if not selected_pages:
+                return
+            try:
+                await self._write_bidirectional_group(
+                    [(pending.cursor, page_plan, None) for pending, page_plan in selected_pages]
+                )
+            except BaseException as exc:
+                _resolve_pending_bidirectional_outcomes(selected_pages, error=exc)
+                return
+            _resolve_pending_bidirectional_outcomes(selected_pages)
+
     async def _commit_bidirectional_page(
         self,
         cursor: PartitionCursorBuffer,
@@ -1091,18 +1198,28 @@ class NetworkPartitionRunner:
         parsed_entries: list[dict[str, Any] | None],
         resolved_next: str | None,
     ) -> str:
-        part = cursor.partition_by_field
-        async with self.checkpoint_lock:
-            page_plan = self._bidirectional_page_plan(cursor, entries, parsed_entries, resolved_next)
-            if page_plan is None:
-                return "done"
-            if not page_plan.is_crossed or page_plan.candidate_total == int(part["e"]):
-                return await self._write_bidirectional_commit(cursor, page_plan)
-            other_arm = part if cursor.is_descending else page_plan.desc_arm
-            before_other_pages = int(other_arm["p"])
-        return await self._resolve_bidirectional_mismatch(
-            cursor, entries, parsed_entries, resolved_next, before_other_pages
+        pending = _PendingBidirectionalPage(
+            cursor=cursor,
+            entries=entries,
+            parsed_entries=parsed_entries,
+            resolved_next=resolved_next,
+            outcome_future=asyncio.get_running_loop().create_future(),
         )
+        self.pending_bidirectional_pages.append(pending)
+        try:
+            async with self.checkpoint_lock:
+                if not pending.outcome_future.done():
+                    await self._flush_pending_bidirectional_locked()
+        except BaseException:
+            if not pending.outcome_future.done():
+                pending.outcome_future.cancel()
+            raise
+        status, before_other_pages = await pending.outcome_future
+        if status == "mismatch":
+            return await self._resolve_bidirectional_mismatch(
+                cursor, entries, parsed_entries, resolved_next, int(before_other_pages or 0)
+            )
+        return status
 
     async def _flush_and_halt(
         self,

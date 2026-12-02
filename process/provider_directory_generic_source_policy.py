@@ -16,6 +16,9 @@ from process.provider_directory_source_storage_binding import NamedFHIRSourceSto
 _PUBLISHER = ContextVar("provider_directory_generic_source_publisher", default=None)
 _OWNER = ContextVar("provider_directory_generic_source_owner", default=None)
 _FACTORY = ContextVar("provider_directory_generic_source_transaction_factory", default=None)
+_COMPACT_V2_CACHE_BY_KEY = ContextVar("provider_directory_compact_v2_cache_by_key", default=None)
+_TRANSACTION_HOOKS = ContextVar("provider_directory_source_transaction_hooks", default=None)
+_SAVEPOINT_HOOKS = ContextVar("provider_directory_source_savepoint_hooks", default=None)
 
 
 def _require(condition, code):
@@ -130,10 +133,40 @@ async def bind_generic_source_transaction_factory(factory):
     _require(callable(getattr(factory, "transaction", None)), "transaction_factory_required")
     _require(_FACTORY.get() is None and _PUBLISHER.get() is None, "transaction_factory_already_bound")
     token = _FACTORY.set(factory)
+    cache_token = _COMPACT_V2_CACHE_BY_KEY.set({})
     try:
         yield
     finally:
+        _COMPACT_V2_CACHE_BY_KEY.reset(cache_token)
         _FACTORY.reset(token)
+
+
+def current_compact_v2_cache_store():
+    """Return the run-scoped compact-v2 cache map while a transaction factory is bound."""
+    return _COMPACT_V2_CACHE_BY_KEY.get()
+
+
+def source_transaction_hook_scope():
+    """Return the active outermost transaction scope identity when commit hooks are enabled."""
+    tx_hooks = _TRANSACTION_HOOKS.get()
+    return id(tx_hooks) if tx_hooks is not None else None
+
+
+def register_source_transaction_hook(on_commit, on_rollback=None):
+    """Register commit/rollback callbacks promoted only when the enclosing transaction commits."""
+    tx_hooks = _TRANSACTION_HOOKS.get()
+    if tx_hooks is None:
+        return
+    savepoint_hooks = _SAVEPOINT_HOOKS.get()
+    target_hooks = savepoint_hooks if savepoint_hooks is not None else tx_hooks
+    target_hooks.append((on_commit, on_rollback))
+
+
+def _run_transaction_hooks(hooks, *, is_commit):
+    for on_commit, on_rollback in hooks:
+        hook = on_commit if is_commit else on_rollback
+        if hook is not None:
+            hook()
 
 
 def source_transaction_available():
@@ -260,11 +293,19 @@ async def source_transaction(database, *, isolation="read committed", is_batch_l
         return
     factory = _FACTORY.get()
     _require(factory is not None, "publisher_connection_required")
-    async with factory.transaction(database, isolation=isolation):
-        publisher = bound_publisher()
-        _require_isolation(publisher, isolation)
-        async with source_owner_transaction(database):
-            yield database._transaction_binding().session
+    tx_hooks = []
+    hook_token = _TRANSACTION_HOOKS.set(tx_hooks)
+    is_committed = False
+    try:
+        async with factory.transaction(database, isolation=isolation):
+            publisher = bound_publisher()
+            _require_isolation(publisher, isolation)
+            async with source_owner_transaction(database):
+                yield database._transaction_binding().session
+        is_committed = True
+    finally:
+        _TRANSACTION_HOOKS.reset(hook_token)
+        _run_transaction_hooks(tx_hooks, is_commit=is_committed)
 
 
 @asynccontextmanager
@@ -367,14 +408,27 @@ async def _savepoint(connection):
     """A closed COPY transport already aborts its native transaction on the server."""
     transaction = connection.transaction()
     await transaction.start()
+    parent_hooks = _SAVEPOINT_HOOKS.get()
+    local_hooks = []
+    hook_token = _SAVEPOINT_HOOKS.set(local_hooks)
+    is_committed = False
     try:
-        yield
-    except BaseException:
-        if not connection.is_closed():
-            await transaction.rollback()
-        raise
-    else:
+        try:
+            yield
+        except BaseException:
+            if not connection.is_closed():
+                await transaction.rollback()
+            raise
         await transaction.commit()
+        is_committed = True
+    finally:
+        _SAVEPOINT_HOOKS.reset(hook_token)
+        if is_committed:
+            target_hooks = parent_hooks if parent_hooks is not None else _TRANSACTION_HOOKS.get()
+            if target_hooks is not None:
+                target_hooks.extend(local_hooks)
+        else:
+            _run_transaction_hooks(local_hooks, is_commit=False)
 
 
 @asynccontextmanager
