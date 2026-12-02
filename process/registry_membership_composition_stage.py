@@ -120,12 +120,47 @@ def _suppressed_source(source_relation, command_stage):
             (source.network_id,source.provider_system,source.provider_id,source.location_id))"""
 
 
+async def _build_factored_source_retention(connection, source_stage, command_stage):
+    from process.network_factored_membership import FACTORED_MEMBERSHIP_TABLE, FACTORED_RETENTION_REVISION
+    from process.network_phase_transactions import optional_build_settings_scope
+
+    if command_stage.add_rows != 0 or command_stage.remove_rows != 0:
+        raise RegistrySourceRetentionError("registry_composition_factored_commands_unsupported")
+    stage_mem = _relation(source_stage.table_name)
+    additions, removals = _relation(command_stage.add_table), _relation(command_stage.remove_table)
+    async with optional_build_settings_scope(connection):
+        counts = await connection.fetchrow(
+            f"""SELECT COALESCE(sum(membership_rows),0)::bigint AS source_rows,
+              0::bigint AS suppressed_source_rows,
+              (SELECT count(*) FROM {additions}) AS add_rows,
+              (SELECT count(*) FROM {removals}) AS remove_rows
+            FROM {stage_mem}"""
+        )
+    if (counts["source_rows"], counts["add_rows"], counts["remove_rows"]) != (
+        source_stage.membership_rows,
+        command_stage.add_rows,
+        command_stage.remove_rows,
+    ):
+        raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
+    return {
+        "component": "registry_source_retention",
+        "revision": FACTORED_RETENTION_REVISION,
+        "table_name": FACTORED_MEMBERSHIP_TABLE,
+        "source_generation_sha256": source_stage.generation_sha256,
+        **dict(counts),
+        "effective_rows": counts["source_rows"] + counts["add_rows"],
+    }
+
+
 async def build_registry_source_retention(connection, source_stage, command_stage, *, delta_only=False):
     """Account for all source observations before applying approved removals."""
     if type(command_stage) is not RegistryMembershipCommandStage or not connection.is_in_transaction():
         raise RegistrySourceRetentionError("registry_composition_command_stage_invalid")
+    from process.network_factored_membership import is_factored_source_stage
     from process.network_phase_transactions import optional_build_settings_scope
 
+    if is_factored_source_stage(source_stage):
+        return await _build_factored_source_retention(connection, source_stage, command_stage)
     staged_projection = _stage_projection(_source_stage_relation(source_stage), stage=source_stage)
     removals, additions = _relation(command_stage.remove_table), _relation(command_stage.add_table)
     suppressed_sql = "0::bigint" if command_stage.remove_rows == 0 else "count(removed.network_id)"
@@ -222,23 +257,7 @@ async def _create_typed_effective_indexes(connection, candidate, table):
     await connection.execute(f"ANALYZE {table}")
 
 
-async def materialize_registry_composition(
-    connection, copy_target, command_stage, *, control_schema=None, source_stage=None
-):
-    """Set-insert effective output once; the caller seals and closes it atomically."""
-    if not connection.is_in_transaction():
-        raise RegistrySourceRetentionError("registry_composition_requires_transaction")
-    namespace = _control_namespace(control_schema)
-    candidate = await _locked_candidate(connection, copy_target, namespace)
-    _require_open(candidate)
-    receipt = _command_scope(candidate, command_stage)
-    table = '"' + copy_target.schema_name + '".network_membership'
-    await connection.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")
-    if candidate["accepted_rows"] or await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {table})"):
-        raise RegistrySourceRetentionError("registry_composition_effective_not_empty")
-    from process.network_phase_transactions import build_settings_scope
-    from process.registry_typed_membership_parity import is_typed_candidate
-
+def _effective_membership_plan(copy_target, source_stage, command_stage, receipt):
     is_delta_retention = receipt.get("revision", 1) == 2
     if is_delta_retention:
         staged_projection = _stage_projection(_stage_relation(source_stage, receipt), stage=source_stage)
@@ -260,16 +279,46 @@ async def materialize_registry_composition(
         if command_stage.add_rows == 0
         else base_query + " UNION ALL SELECT * FROM " + _relation(command_stage.add_table)
     )
-    async with build_settings_scope(connection):
-        if is_delta_retention:
-            await _materialize_delta_tables(
-                connection, copy_target.schema_name, staged_projection, command_stage, receipt
-            )
-        status = await connection.execute(f"INSERT INTO {table} {effective_query}")
-        if status != f"INSERT 0 {receipt['effective_rows']}":
-            raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
-        if is_typed_candidate(candidate):
-            await _create_typed_effective_indexes(connection, candidate, table)
+    return is_delta_retention, staged_projection, effective_query
+
+
+async def materialize_registry_composition(
+    connection, copy_target, command_stage, *, control_schema=None, source_stage=None
+):
+    """Set-insert effective output once; the caller seals and closes it atomically."""
+    if not connection.is_in_transaction():
+        raise RegistrySourceRetentionError("registry_composition_requires_transaction")
+    namespace = _control_namespace(control_schema)
+    candidate = await _locked_candidate(connection, copy_target, namespace)
+    _require_open(candidate)
+    receipt = _command_scope(candidate, command_stage)
+    table = '"' + copy_target.schema_name + '".network_membership'
+    await connection.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")
+    if candidate["accepted_rows"] or await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {table})"):
+        raise RegistrySourceRetentionError("registry_composition_effective_not_empty")
+    from process.network_phase_transactions import build_settings_scope
+    from process.registry_typed_membership_parity import is_typed_candidate
+
+    if receipt.get("revision") == 3:
+        from process.network_factored_membership import materialize_factored_composition
+
+        await materialize_factored_composition(
+            connection, copy_target.schema_name, source_stage, command_stage, receipt
+        )
+    else:
+        is_delta_retention, staged_projection, effective_query = _effective_membership_plan(
+            copy_target, source_stage, command_stage, receipt
+        )
+        async with build_settings_scope(connection):
+            if is_delta_retention:
+                await _materialize_delta_tables(
+                    connection, copy_target.schema_name, staged_projection, command_stage, receipt
+                )
+            status = await connection.execute(f"INSERT INTO {table} {effective_query}")
+            if status != f"INSERT 0 {receipt['effective_rows']}":
+                raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
+            if is_typed_candidate(candidate):
+                await _create_typed_effective_indexes(connection, candidate, table)
     await connection.execute(
         f"UPDATE {namespace}.network_membership_candidate SET accepted_rows=$2 WHERE candidate_id=$1",
         UUID(copy_target.candidate_id),

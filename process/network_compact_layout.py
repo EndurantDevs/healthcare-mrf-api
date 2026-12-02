@@ -93,6 +93,11 @@ class CompactNetworkLayout:
         return getattr(self, "_slice_contract_version", 1)
 
     @property
+    def has_dict_network_ids(self) -> bool:
+        """Report whether v2 network_office_dict persists per-office canonical network_ids arrays."""
+        return self.slice_contract_version == 2 and getattr(self, "_has_dict_network_ids", False) is True
+
+    @property
     def edge_table_name(self) -> str:
         """Return the per-artifact companion relation name for the active slice contract."""
         return "network_office_dict" if self.slice_contract_version == 2 else "network_office_edge"
@@ -172,7 +177,7 @@ def _rotated_search_sources(sources, layout, candidate):
     return {**sources, "base": asdict(layout.base)} if {built_from, layout.base} <= names else sources
 
 
-def bind_compact_slice_contract(layout, version: int):
+def bind_compact_slice_contract(layout, version: int, *, has_dict_network_ids: bool = False):
     """Attach the verified slice storage contract version without altering layout serialization."""
     if type(layout) is not CompactNetworkLayout:
         raise ValueError("Compact layout is required")
@@ -181,6 +186,7 @@ def bind_compact_slice_contract(layout, version: int):
     if version == 2 and len(layout.artifacts) > 1:
         raise ValueError("Compact slice contract v2 requires a single self-contained artifact")
     object.__setattr__(layout, "_slice_contract_version", version)
+    object.__setattr__(layout, "_has_dict_network_ids", version == 2 and bool(has_dict_network_ids))
     return layout
 
 
@@ -191,6 +197,7 @@ def replace_compact_layout_base(layout, base):
     updated = replace(layout, base=base)
     for attr in (
         "_slice_contract_version",
+        "_has_dict_network_ids",
         "_geo_search",
         "_city_search",
         "_network_search",
@@ -208,7 +215,11 @@ def bind_compact_geo_search_candidate(layout, candidate):
     from process.network_geo_search import geo_search_receipt, geo_search_relation
     from process.network_stats_contract import has_network_stats_state_gin, network_stats_receipt, network_stats_schema
 
-    bind_compact_slice_contract(layout, slice_contract_version(candidate))
+    validation_raw = candidate.get("validation_json")
+    validation_obj = json.loads(validation_raw) if isinstance(validation_raw, str) else (validation_raw or {})
+    serving_obj = validation_obj.get("serving_readiness") if isinstance(validation_obj, dict) else {}
+    has_dict_nets = isinstance(serving_obj, dict) and serving_obj.get("office_dict_network_ids") is True
+    bind_compact_slice_contract(layout, slice_contract_version(candidate), has_dict_network_ids=has_dict_nets)
     search = geo_search_receipt(candidate)
     sources = None
     if search is not None:

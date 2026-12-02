@@ -42,30 +42,30 @@ fn push_role_span(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<RoleSpan, &'stati
     Ok(RoleSpan { off, len })
 }
 
-struct LocationDictEntry {
-    resource_id: Vec<u8>,
-    location_id: [u8; 16],
+pub(super) struct LocationDictEntry {
+    pub(super) resource_id: Vec<u8>,
+    pub(super) location_id: [u8; 16],
 }
 
-struct ApprovedNetEntry {
-    net_seq: usize,
-    net_mult: i64,
-    ids_start: usize,
-    ids_len: usize,
+pub(super) struct ApprovedNetEntry {
+    pub(super) net_seq: usize,
+    pub(super) net_mult: i64,
+    pub(super) ids_start: usize,
+    pub(super) ids_len: usize,
 }
 
-struct EvaluatedNetSet {
-    unapproved_count: i64,
-    unapproved_ref_sum: i64,
-    approved_expanded_count: i64,
-    approved_expanded_ref_sum: i64,
-    approved_entries: Vec<ApprovedNetEntry>,
+pub(super) struct EvaluatedNetSet {
+    pub(super) unapproved_count: i64,
+    pub(super) unapproved_ref_sum: i64,
+    pub(super) approved_expanded_count: i64,
+    pub(super) approved_expanded_ref_sum: i64,
+    pub(super) approved_entries: Vec<ApprovedNetEntry>,
 }
 
-struct EvaluatedLocSet {
-    total_count: i64,
-    total_ref_sum: i64,
-    items: Vec<(usize, i64)>,
+pub(super) struct EvaluatedLocSet {
+    pub(super) total_count: i64,
+    pub(super) total_ref_sum: i64,
+    pub(super) items: Vec<(usize, i64)>,
 }
 
 struct BufferedRoleRow {
@@ -141,22 +141,23 @@ pub struct TypedHyperedgeMapper {
     net_sets_stream: CopyStreamState,
     loc_sets_stream: CopyStreamState,
 
-    networks: Vec<Vec<u8>>,
-    locations: Vec<LocationDictEntry>,
+    pub(super) networks: Vec<Vec<u8>>,
+    pub(super) locations: Vec<LocationDictEntry>,
     raw_net_sets: Vec<(Vec<i32>, Vec<i64>)>,
-    eval_net_sets: Vec<EvaluatedNetSet>,
-    approved_ids_pool: Vec<i32>,
-    eval_loc_sets: Vec<EvaluatedLocSet>,
-    dictionaries_ready: bool,
+    pub(super) eval_net_sets: Vec<EvaluatedNetSet>,
+    pub(super) approved_ids_pool: Vec<i32>,
+    pub(super) eval_loc_sets: Vec<EvaluatedLocSet>,
+    pub(super) dictionaries_ready: bool,
 
-    roles_stream: CopyStreamState,
+    pub(super) roles_stream: CopyStreamState,
     role_arena: Vec<u8>,
     roles: Vec<BufferedRoleRow>,
     role_cursor: usize,
     active_role: Option<ActiveHyperedgeRole>,
     chunk_finished: bool,
 
-    pub(super) totals: PairMappingTotals,
+    pub(super) factored: Option<super::factored_mapper::FactoredHyperedgeState>,
+    pub(crate) totals: PairMappingTotals,
 }
 
 impl TypedHyperedgeMapper {
@@ -186,6 +187,7 @@ impl TypedHyperedgeMapper {
             role_cursor: 0,
             active_role: None,
             chunk_finished: false,
+            factored: None,
             totals: PairMappingTotals::default(),
         }
     }

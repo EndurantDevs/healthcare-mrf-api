@@ -5,10 +5,10 @@ use sha2::{Digest, Sha256};
 use xxhash_rust::xxh3::xxh3_64;
 
 const COPY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\x00";
-const BUCKET_COUNT: usize = 64;
-const MAX_KEY_BYTES: usize = 1024;
+pub(crate) const BUCKET_COUNT: usize = 64;
+pub(crate) const MAX_KEY_BYTES: usize = 1024;
 const EMPTY_SLOT: u32 = u32::MAX;
-const PG_INT4_OID: i32 = 23;
+pub(crate) const PG_INT4_OID: i32 = 23;
 const SLICE_ID_V2_DOMAIN: &[u8] = b"network-slice-id-v2\0";
 
 pub type SliceRefRow = (i32, i32, i64, String);
@@ -22,7 +22,7 @@ struct SliceRefV2Row {
     office_ids: Vec<i32>,
 }
 
-fn deterministic_slice_uuid_v2(
+pub(crate) fn deterministic_slice_uuid_v2(
     artifact_uuid: &[u8; 16],
     network_id: i32,
     office_bucket: i32,
@@ -42,26 +42,26 @@ fn deterministic_slice_uuid_v2(
     uuid
 }
 
-fn push_copy_header(out: &mut Vec<u8>) {
+pub(crate) fn push_copy_header(out: &mut Vec<u8>) {
     out.extend_from_slice(COPY_SIGNATURE);
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
 }
 
-fn push_copy_trailer(out: &mut Vec<u8>) {
+pub(crate) fn push_copy_trailer(out: &mut Vec<u8>) {
     out.extend_from_slice(&(-1i16).to_be_bytes());
 }
 
 #[derive(Default)]
-struct KeyInterner {
-    arena: Vec<u8>,
-    offsets: Vec<usize>,
+pub(crate) struct KeyInterner {
+    pub(crate) arena: Vec<u8>,
+    pub(crate) offsets: Vec<usize>,
     hash_heads: Vec<u32>,
     next_in_chain: Vec<u32>,
 }
 
 impl KeyInterner {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             arena: Vec::new(),
             offsets: vec![0],
@@ -70,12 +70,12 @@ impl KeyInterner {
         }
     }
 
-    fn key_count(&self) -> usize {
+    pub(crate) fn key_count(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
     #[inline]
-    fn key_slice(&self, id: usize) -> &[u8] {
+    pub(crate) fn key_slice(&self, id: usize) -> &[u8] {
         &self.arena[self.offsets[id]..self.offsets[id + 1]]
     }
 
@@ -91,7 +91,7 @@ impl KeyInterner {
         self.hash_heads = heads;
     }
 
-    fn intern(&mut self, key: &[u8]) -> Result<u32, &'static str> {
+    pub(crate) fn intern(&mut self, key: &[u8]) -> Result<u32, &'static str> {
         let hash = xxh3_64(key);
         let mask = self.hash_heads.len() - 1;
         let mut cursor = self.hash_heads[(hash as usize) & mask];
@@ -119,7 +119,7 @@ impl KeyInterner {
         Ok(id)
     }
 
-    fn drop_index(&mut self) {
+    pub(crate) fn drop_index(&mut self) {
         self.hash_heads = Vec::new();
         self.next_in_chain = Vec::new();
     }
@@ -147,7 +147,7 @@ fn read_be_u32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-fn hex_digest(digest: &[u8]) -> String {
+pub(crate) fn hex_digest(digest: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(digest.len() * 2);
     for &byte in digest {
@@ -161,15 +161,17 @@ fn hex_digest(digest: &[u8]) -> String {
 pub struct NetworkSliceRefHasher {
     header_parsed: bool,
     eof: bool,
-    finished: bool,
+    pub(crate) finished: bool,
     pending: Vec<u8>,
-    interner: KeyInterner,
+    pub(crate) interner: KeyInterner,
     buckets: Vec<Vec<u64>>,
     v2_artifact_uuid: [u8; 16],
-    v2_sorted_ids: Vec<u32>,
+    pub(crate) v2_sorted_ids: Vec<u32>,
+    v2_office_networks: Vec<Vec<i32>>,
     v2_dict_cursor: usize,
     v2_slices: Vec<SliceRefV2Row>,
     v2_slice_cursor: usize,
+    pub(crate) factored: crate::network_slice_hasher_factored::FactoredSliceState,
 }
 
 impl Default for NetworkSliceRefHasher {
@@ -189,9 +191,11 @@ impl NetworkSliceRefHasher {
             buckets: (0..BUCKET_COUNT).map(|_| Vec::new()).collect(),
             v2_artifact_uuid: [0u8; 16],
             v2_sorted_ids: Vec::new(),
+            v2_office_networks: Vec::new(),
             v2_dict_cursor: 0,
             v2_slices: Vec::new(),
             v2_slice_cursor: 0,
+            factored: crate::network_slice_hasher_factored::FactoredSliceState::new(),
         }
     }
 
@@ -463,10 +467,20 @@ impl NetworkSliceRefHasher {
         let mut all_slices: Vec<SliceRefV2Row> =
             per_bucket_results?.into_iter().flatten().collect();
         all_slices.sort_unstable_by_key(|row| (row.network_id, row.office_bucket));
+        let mut office_networks: Vec<Vec<i32>> = (0..key_count).map(|_| Vec::new()).collect();
+        for slice in &all_slices {
+            for &office_id in &slice.office_ids {
+                let list = &mut office_networks[(office_id - 1) as usize];
+                if list.last().copied() != Some(slice.network_id) {
+                    list.push(slice.network_id);
+                }
+            }
+        }
         let total_slices = all_slices.len() as i64;
         let total_edges: i64 = all_slices.iter().map(|row| row.row_count).sum();
         self.v2_artifact_uuid = artifact_uuid;
         self.v2_sorted_ids = sorted_ids;
+        self.v2_office_networks = office_networks;
         self.v2_dict_cursor = 0;
         self.v2_slices = all_slices;
         self.v2_slice_cursor = 0;
@@ -480,6 +494,9 @@ impl NetworkSliceRefHasher {
         if !self.finished {
             return Err("slice ref hasher is not finished");
         }
+        if self.factored.prepared {
+            return Err("factored slice state requires compile_v2_bucket");
+        }
         if self.v2_dict_cursor >= self.v2_sorted_ids.len() {
             return Ok(None);
         }
@@ -490,22 +507,27 @@ impl NetworkSliceRefHasher {
         while self.v2_dict_cursor < self.v2_sorted_ids.len() {
             let old_id = self.v2_sorted_ids[self.v2_dict_cursor] as usize;
             let key_bytes = self.interner.key_slice(old_id);
-            let row_bytes = 2 + 8 + 4 + key_bytes.len();
+            let net_ids = &self.v2_office_networks[self.v2_dict_cursor];
+            let array_bytes = 20 + 8 * net_ids.len();
+            let row_bytes = 2 + 8 + 4 + key_bytes.len() + 4 + array_bytes;
             if emitted > 0 && out.len() + row_bytes + 2 > budget {
                 break;
             }
             let office_id = (self.v2_dict_cursor + 1) as i32;
-            out.extend_from_slice(&2i16.to_be_bytes());
+            let net_ids = std::mem::take(&mut self.v2_office_networks[self.v2_dict_cursor]);
+            out.extend_from_slice(&3i16.to_be_bytes());
             out.extend_from_slice(&4i32.to_be_bytes());
             out.extend_from_slice(&office_id.to_be_bytes());
             out.extend_from_slice(&(key_bytes.len() as i32).to_be_bytes());
             out.extend_from_slice(key_bytes);
+            crate::fhir_typed_mapping::factored_mapper::encode_pg_i32_array(&mut out, &net_ids);
             self.v2_dict_cursor += 1;
             emitted += 1;
         }
         push_copy_trailer(&mut out);
         if self.v2_dict_cursor >= self.v2_sorted_ids.len() {
             self.v2_sorted_ids = Vec::new();
+            self.v2_office_networks = Vec::new();
             self.interner = KeyInterner::default();
         }
         Ok(Some(out))
@@ -517,6 +539,9 @@ impl NetworkSliceRefHasher {
     ) -> Result<Option<Vec<u8>>, &'static str> {
         if !self.finished {
             return Err("slice ref hasher is not finished");
+        }
+        if self.factored.prepared {
+            return Err("factored slice state requires compile_v2_bucket");
         }
         if self.v2_slice_cursor >= self.v2_slices.len() {
             return Ok(None);
@@ -570,6 +595,14 @@ impl NetworkSliceRefHasher {
         Ok(Some(out))
     }
 }
+
+#[cfg(feature = "python")]
+type PyCompiledBucket<'py> = (
+    Vec<pyo3::Bound<'py, pyo3::types::PyBytes>>,
+    Vec<pyo3::Bound<'py, pyo3::types::PyBytes>>,
+    i64,
+    i64,
+);
 
 #[cfg(feature = "python")]
 #[pyo3::pymethods]
@@ -640,6 +673,60 @@ impl NetworkSliceRefHasher {
             .detach(|| self.take_v2_ref_copy_chunk_inner(max_bytes))
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         Ok(chunk.map(|bytes| pyo3::types::PyBytes::new(py, &bytes)))
+    }
+
+    fn feed_network_set_dict_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            self.feed_network_set_dict_bytes_inner(bytes)
+        })
+    }
+
+    fn feed_factored_office_copy_bytes(
+        &mut self,
+        py: pyo3::Python<'_>,
+        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> pyo3::PyResult<()> {
+        crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            self.feed_factored_office_bytes_inner(bytes)
+        })
+    }
+
+    fn prepare_v2_factored(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<(i64, i64)> {
+        py.detach(|| self.prepare_v2_factored_inner())
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    fn compile_v2_bucket<'py>(
+        &mut self,
+        py: pyo3::Python<'py>,
+        bucket_idx: usize,
+        domain: &[u8],
+        artifact_uuid: &[u8],
+        max_chunk_bytes: usize,
+    ) -> pyo3::PyResult<PyCompiledBucket<'py>> {
+        let uuid: [u8; 16] = artifact_uuid.try_into().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("artifact_uuid must be 16 bytes")
+        })?;
+        let (dict_chunks, ref_chunks, slice_count, edge_count) = py
+            .detach(|| self.compile_v2_bucket_inner(bucket_idx, domain, uuid, max_chunk_bytes))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let py_dict = dict_chunks
+            .into_iter()
+            .map(|b| pyo3::types::PyBytes::new(py, &b))
+            .collect();
+        let py_refs = ref_chunks
+            .into_iter()
+            .map(|b| pyo3::types::PyBytes::new(py, &b))
+            .collect();
+        Ok((py_dict, py_refs, slice_count, edge_count))
+    }
+
+    fn release_v2_factored(&mut self) {
+        self.release_v2_factored_inner();
     }
 }
 
@@ -747,7 +834,7 @@ mod tests {
         assert_eq!((slice_count, edge_count), (3, 5));
 
         // Force tiny chunks so chunk splitting exercises header/trailer boundaries.
-        let mut dict_entries: Vec<(i32, String)> = Vec::new();
+        let mut dict_entries: Vec<(i32, String, Vec<i32>)> = Vec::new();
         while let Some(chunk) = v2.take_v2_dict_copy_chunk_inner(1).unwrap() {
             assert_eq!(&chunk[..11], COPY_SIGNATURE);
             let mut pos = 19usize;
@@ -757,7 +844,7 @@ mod tests {
                 if ncols == -1 {
                     break;
                 }
-                assert_eq!(ncols, 2);
+                assert_eq!(ncols, 3);
                 assert_eq!(read_be_i32(&chunk, pos), 4);
                 let office_id = read_be_i32(&chunk, pos + 4);
                 pos += 8;
@@ -767,17 +854,26 @@ mod tests {
                     .unwrap()
                     .to_string();
                 pos += key_len;
-                dict_entries.push((office_id, key));
+                let arr_len = read_be_i32(&chunk, pos) as usize;
+                pos += 4;
+                let mut net_ids = Vec::new();
+                crate::network_stats::decode_pg_int4_array(
+                    &chunk[pos..pos + arr_len],
+                    &mut net_ids,
+                )
+                .unwrap();
+                pos += arr_len;
+                dict_entries.push((office_id, key, net_ids));
             }
             assert_eq!(pos, chunk.len());
         }
         assert_eq!(
             dict_entries,
             vec![
-                (1, "loc-1".to_string()),
-                (2, "loc-a".to_string()),
-                (3, "loc-b".to_string()),
-                (4, "loc-z".to_string()),
+                (1, "loc-1".to_string(), vec![20]),
+                (2, "loc-a".to_string(), vec![10]),
+                (3, "loc-b".to_string(), vec![10]),
+                (4, "loc-z".to_string(), vec![20]),
             ]
         );
 

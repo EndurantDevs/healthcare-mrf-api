@@ -90,6 +90,7 @@ class RegistrySourceRecipeStage:
     selected_stage: object = None
     preservation: object = None
     native_provider_stages: tuple = ()
+    factored_sets_table: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,7 @@ class SourceRecipeReadContext:
     office_matches: object = None
     source_witness_runtime: object = None
     independent_storage: bool = False
+    factored_storage: bool = False
 
 
 @dataclass(frozen=True, repr=False)

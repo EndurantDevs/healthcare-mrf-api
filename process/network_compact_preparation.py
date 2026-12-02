@@ -148,6 +148,7 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
     from process.network_geo_search import prepare_network_geo_search
 
     edge_artifacts = await capture_compact_edge_artifacts(connection, copy_target, control_schema=control_schema)
+    slice_ver = getattr(slices, "slice_contract_version", 1)
     layout = bind_compact_slice_contract(
         CompactNetworkLayout(
             CompactAddressRelation(copy_target.schema_name, "network_slice_ref"),
@@ -155,7 +156,8 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
             tuple(CompactEdgeArtifact(entry["candidate_id"], entry["schema_name"]) for entry in edge_artifacts),
             offices.custom,
         ),
-        getattr(slices, "slice_contract_version", 1),
+        slice_ver,
+        has_dict_network_ids=(slice_ver == 2),
     )
     geo_search = await prepare_network_geo_search(connection, copy_target, layout)
     network_stats = None
@@ -195,7 +197,7 @@ async def _serving_readiness_document(
         "slice_ref_sha256": await compact_slice_ref_digest(
             connection, copy_target.schema_name, include_reuse_keys=has_typed_memberships
         ),
-        **({"slice_contract_version": 2} if slice_version == 2 else {}),
+        **({"slice_contract_version": 2, "office_dict_network_ids": True} if slice_version == 2 else {}),
         **({"slice_ref_revision": 2} if has_typed_memberships else {}),
         **({"geo_search": geo_search, "city_search": True, "network_search": True} if geo_search is not None else {}),
         **({"network_stats": network_stats} if network_stats is not None else {}),

@@ -115,11 +115,28 @@ async def _create_raw_membership(
         ) WITH (autovacuum_enabled = false)"""
     )
     if retention is not None:
-        for table_name in retention_tables(validate_registry_source_retention_receipt(retention)):
-            await connection.execute(
-                f"CREATE TABLE {namespace}.{table_name} "
-                f"(LIKE {namespace}.network_membership INCLUDING CONSTRAINTS) WITH (autovacuum_enabled = false)"
+        validated = validate_registry_source_retention_receipt(retention)
+        if validated["revision"] == 3:
+            from process.network_factored_membership import (
+                FACTORED_MEMBERSHIP_TABLE,
+                FACTORED_SET_DICT_TABLE,
+                create_factored_membership_tables,
             )
+
+            await create_factored_membership_tables(connection, namespace)
+            for table_name in retention_tables(validated):
+                if table_name in (FACTORED_MEMBERSHIP_TABLE, FACTORED_SET_DICT_TABLE):
+                    continue
+                await connection.execute(
+                    f"CREATE TABLE {namespace}.{table_name} "
+                    f"(LIKE {namespace}.network_membership INCLUDING CONSTRAINTS) WITH (autovacuum_enabled = false)"
+                )
+        else:
+            for table_name in retention_tables(validated):
+                await connection.execute(
+                    f"CREATE TABLE {namespace}.{table_name} "
+                    f"(LIKE {namespace}.network_membership INCLUDING CONSTRAINTS) WITH (autovacuum_enabled = false)"
+                )
     if contributions is not None:
         await connection.execute(f"""CREATE TABLE {namespace}.network_source_contribution(
           recipe_sha256 text NOT NULL CHECK(recipe_sha256 ~ '^[0-9a-f]{{64}}$'),
@@ -453,11 +470,16 @@ async def _seal_membership_accounting(connection, copy_target, candidate_record,
         if batch_counts["batch_rows"] != 0 or batch_counts["batch_count"] != 0:
             raise MembershipCandidateError("Qualified candidate batch accounting must be empty")
         batch_rows = candidate_record["accepted_rows"]
-    membership_rows = (
-        composed_source["effective_rows"]
-        if composed_source is not None
-        else await connection.fetchval(f'SELECT COUNT(*) FROM "{copy_target.schema_name}".network_membership')
-    )
+    if composed_source is not None:
+        membership_rows = composed_source["effective_rows"]
+    elif retention is not None and retention.get("revision") == 3:
+        membership_rows = await connection.fetchval(
+            f'SELECT COALESCE(SUM(membership_rows),0)::bigint FROM "{copy_target.schema_name}".network_office_membership'
+        )
+    else:
+        membership_rows = await connection.fetchval(
+            f'SELECT COUNT(*) FROM "{copy_target.schema_name}".network_membership'
+        )
     if not batch_rows == candidate_record["accepted_rows"] == candidate_record["expected_rows"] == membership_rows:
         raise MembershipCandidateError("Candidate aggregate membership accounting does not reconcile")
 

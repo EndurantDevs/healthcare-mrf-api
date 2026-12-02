@@ -96,7 +96,9 @@ def _bind_layout_extensions(layout, schema, serving, search):
     if slice_version != 1:
         from process.network_compact_layout import bind_compact_slice_contract
 
-        bind_compact_slice_contract(layout, slice_version)
+        bind_compact_slice_contract(
+            layout, slice_version, has_dict_network_ids=(serving.get("office_dict_network_ids") is True)
+        )
     if type(search) is dict:
         from process.network_compact_layout import bind_compact_geo_search
 

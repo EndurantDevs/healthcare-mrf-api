@@ -18,6 +18,8 @@ _MEMBERSHIP_BATCH_ROWS = 250_000
 _SQL_ROLE_PAGE_SIZE = 1_024
 _OFFICE_COLUMNS = ("provider_id", "location_id", "address_key", "canonical_identity")
 _MEMBER_COLUMNS = ("network_id", "provider_system", "provider_id", "location_id", "evidence_id")
+_FACTORED_OFFICE_COLUMNS = ("provider_system", "provider_id", "location_id", "network_set_id", "membership_rows")
+_FACTORED_COPY_CHUNK_BYTES = 4 * 1024 * 1024
 
 
 def _candidate_offices_sql(stage, approved_subquery):
@@ -277,6 +279,63 @@ async def map_hyperedge_rows_native(connection, stage, mapping, bindings, argume
         )
         mapper.finish_roles_chunk()
         await _drain_mapper_batches(connection, mapping, mapper)
+    return dict(mapper.totals())
+
+
+async def map_hyperedge_rows_factored_native(
+    connection, stage, mapping, bindings, arguments, mapper_cls, load_inputs_fn, interner
+):
+    """Map `v6`/`v7` role hyperedges into factored per-office network sets via Rust."""
+    mapper = mapper_cls(arguments[-1])
+    await load_inputs_fn(connection, mapping, bindings, arguments, mapper)
+    if mapper.approved_count() == 0 or (mapper.office_binding_count() == 0 and not mapper.has_duplicate_approved()):
+        return await unmatched_hyperedge_totals(connection, stage, mapper)
+    await _load_hyperedge_dictionaries(connection, stage, mapper)
+
+    roles_relation = stage.relation("roles")
+    total_blocks = await _relation_block_count(connection, roles_relation)
+    ranges = (
+        [(None, None)]
+        if total_blocks <= _ROLE_TID_CHUNK_BLOCKS
+        else [
+            (start, None if start + _ROLE_TID_CHUNK_BLOCKS >= total_blocks else start + _ROLE_TID_CHUNK_BLOCKS)
+            for start in range(0, total_blocks, _ROLE_TID_CHUNK_BLOCKS)
+        ]
+    )
+    select_cols = (
+        "provider_id::text,is_affiliation::boolean,resource_id::text,network_set_id::integer,location_set_id::integer"
+    )
+    for start_block, end_block in ranges:
+        if start_block is None:
+            tid_filter = ""
+        elif end_block is None:
+            tid_filter = f" WHERE ctid>='({start_block},0)'::tid"
+        else:
+            tid_filter = f" WHERE ctid>='({start_block},0)'::tid AND ctid<'({end_block},0)'::tid"
+        await copy_from_query_to_consumer(
+            connection,
+            f"SELECT {select_cols} FROM {roles_relation}{tid_filter}",
+            consume=mapper.feed_roles_factored_copy_bytes,
+        )
+        mapper.finish_roles_factored_chunk()
+
+    office_count = await drain_operation(
+        asyncio.to_thread(mapper.finish_factored, interner), preserve_cancellation=True
+    )
+    copied_total = 0
+    while (chunk := mapper.take_factored_office_copy_chunk(_FACTORED_COPY_CHUNK_BYTES)) is not None:
+        status = await drain_operation(
+            connection.copy_to_table(
+                mapping.table_names["memberships"],
+                schema_name="pg_temp",
+                columns=_FACTORED_OFFICE_COLUMNS,
+                source=copy_bytes_chunks(chunk),
+                format="binary",
+            ),
+            preserve_cancellation=True,
+        )
+        copied_total += int(status.removeprefix("COPY "))
+    require(copied_total == office_count, "mapping_counts")
     return dict(mapper.totals())
 
 

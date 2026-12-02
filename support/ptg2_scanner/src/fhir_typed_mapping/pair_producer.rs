@@ -94,7 +94,7 @@ pub(super) fn strip_typed_ref<'a>(
     Some(target)
 }
 
-pub(super) fn feed_copy_rows<F>(
+pub(crate) fn feed_copy_rows<F>(
     state: &mut CopyStreamState,
     chunk: &[u8],
     expected_cols: i16,

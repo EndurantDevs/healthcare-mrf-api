@@ -250,6 +250,42 @@ def _retained_impact_sql(namespace, staging, retained_source_sql):
     ) SELECT counted.*,EXISTS(SELECT FROM changed_bindings) AS binding_changed FROM counted"""
 
 
+def _retained_factored_impact_sql(namespace, staging, candidate_schema):
+    """Compare source mapping semantics over factored revision-3 storage without flat row expansion."""
+    from process.network_address_projection import _identifier
+    from process.network_factored_membership import FACTORED_MEMBERSHIP_TABLE, FACTORED_SET_DICT_TABLE
+
+    candidate_ns = _identifier(candidate_schema)
+    bindings = "record_key,record_json-'revision'-'created_at' AS document"
+    return f"""WITH {_prospective_sql(namespace, staging)}, changed_bindings AS (
+      (SELECT {bindings} FROM prospective WHERE record_kind='network_binding'
+       EXCEPT SELECT {bindings} FROM {namespace}.registry_approved_record
+         WHERE approved_revision=$2 AND record_kind='network_binding')
+      UNION ALL
+      (SELECT {bindings} FROM {namespace}.registry_approved_record
+         WHERE approved_revision=$2 AND record_kind='network_binding'
+       EXCEPT SELECT {bindings} FROM prospective WHERE record_kind='network_binding')
+    ), set_weights AS (
+      SELECT m.network_set_id,sum(m.membership_rows)::bigint AS total_rows
+      FROM ONLY {candidate_ns}.{FACTORED_MEMBERSHIP_TABLE} m
+      GROUP BY m.network_set_id
+    ), set_nets AS (
+      SELECT net.network_id,(w.total_rows / cardinality(s.network_ids))::bigint AS net_rows
+      FROM set_weights w
+      JOIN ONLY {candidate_ns}.{FACTORED_SET_DICT_TABLE} s ON s.network_set_id=w.network_set_id
+      CROSS JOIN LATERAL unnest(s.network_ids) AS net(network_id)
+    ), counted AS (
+      SELECT COALESCE(sum(sn.net_rows),0)::bigint AS source_rows,
+        COALESCE(sum(sn.net_rows) FILTER(WHERE network.record_key IS NULL),0)::bigint AS unresolved_rows
+      FROM set_nets sn
+      LEFT JOIN prospective network ON network.record_kind='network'
+        AND network.record_key=sn.network_id::text
+        AND network.record_json->'archived'='false'::jsonb
+        AND jsonb_typeof(network.record_json->'network_id')='number'
+        AND network.record_json->>'network_id'=sn.network_id::text
+    ) SELECT counted.*,EXISTS(SELECT FROM changed_bindings) AS binding_changed FROM counted"""
+
+
 async def _retained_source_impact(connection, command, staging, manifest, control_schema):
     """Reuse a natively verified retained raw family only while its bindings remain unchanged."""
     namespace = _namespace(control_schema)
@@ -264,8 +300,13 @@ async def _retained_source_impact(connection, command, staging, manifest, contro
     selection = verify_registry_source_selection_receipt(candidate_by_name)
     if retention is None or selection is None:
         return {"status": "unavailable"}
+    impact_sql = (
+        _retained_factored_impact_sql(namespace, staging, manifest.schema_name)
+        if retention["revision"] == 3
+        else _retained_impact_sql(namespace, staging, retained_source_memberships_sql(manifest.schema_name, retention))
+    )
     counts = await connection.fetchrow(
-        _retained_impact_sql(namespace, staging, retained_source_memberships_sql(manifest.schema_name, retention)),
+        impact_sql,
         command.expected_approved_revision,
         manifest.approved_custom_revision,
     )

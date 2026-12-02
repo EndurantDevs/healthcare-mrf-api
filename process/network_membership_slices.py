@@ -182,7 +182,9 @@ async def _create_slice_relations(connection, candidate_schema, *, typed=False, 
         """)
         await connection.execute(f"""CREATE TABLE {candidate_schema}.network_office_dict(
             office_id integer NOT NULL CHECK(office_id>0),
-            location_key varchar(64) NOT NULL CHECK(length(location_key)>0)) WITH (autovacuum_enabled = false)
+            location_key varchar(64) NOT NULL CHECK(length(location_key)>0),
+            network_ids integer[] NOT NULL CHECK(cardinality(network_ids)>0 AND array_position(network_ids,NULL) IS NULL))
+            WITH (autovacuum_enabled = false)
         """)
         return
     await connection.execute(f"""CREATE TABLE {candidate_schema}.network_slice_ref(
@@ -374,13 +376,37 @@ async def _finish_slice_relations(connection, copy_target, work_table, *, typed=
                 )
             await connection.execute(f"ANALYZE {schema}.network_slice_ref")
             await connection.execute(f"ANALYZE {schema}.network_office_edge")
-    await connection.execute(f"DROP TABLE {work_table}")
+    if work_table is not None:
+        await connection.execute(f"DROP TABLE {work_table}")
 
 
 async def _slice_facts(connection, candidate, relations, affected, office_sources, prepared_work):
     """Reuse complete prepared facts, reading no addresses; otherwise build the selected work."""
+    from process.network_factored_membership import (
+        is_factored_membership_candidate,
+        prepare_factored_accounting_work,
+    )
+
     schema, copy_target, address_source = relations
     is_typed = registry_typed_membership_parity.is_typed_candidate(candidate)
+    if is_factored_membership_candidate(candidate):
+        from process.network_typed_slice_native import require_complete_facts
+
+        if affected is not None:
+            raise NetworkMembershipSliceError("Factored office slices require all facts in the candidate")
+        if prepared_work is not None:
+            prepared_slices, accounting = prepared_work
+        else:
+            if office_sources is None:
+                from process.network_compact_offices import CompactOfficeSources
+
+                office_sources = CompactOfficeSources(address_source)
+            await _office_relation(connection, copy_target, address_source, office_sources)
+            prepared_slices, accounting = await prepare_factored_accounting_work(
+                connection, schema, office_sources, for_preparation=False
+            )
+        require_complete_facts(accounting, candidate, None)
+        return prepared_slices, accounting, is_typed
     if prepared_work is not None:
         from process.network_typed_slice_native import require_complete_facts
 
@@ -421,6 +447,11 @@ async def _populate_slice_storage(
     schema = _identifier(copy_target.schema_name)
     await _create_slice_relations(connection, schema, typed=is_typed, independent=is_independent)
     if is_independent:
+        from process.network_factored_membership import PreparedFactoredSlices, prepare_v2_slices_factored
+
+        if isinstance(work_table, PreparedFactoredSlices):
+            total_slices, copied_rows = await prepare_v2_slices_factored(connection, copy_target, work_table)
+            return 0, total_slices, 0, copied_rows
         from process.network_typed_slice_native import prepare_v2_slices
 
         total_slices, copied_rows = await prepare_v2_slices(connection, copy_target, work_table)
@@ -451,19 +482,35 @@ async def _slice_accounting_summary(connection, schema, copy_target, previous_ta
     return counts["distinct_memberships"], removed_slices
 
 
+async def _lock_slice_inputs(connection, schema, candidate):
+    from process.network_factored_membership import (
+        FACTORED_MEMBERSHIP_TABLE,
+        FACTORED_SET_DICT_TABLE,
+        is_factored_membership_candidate,
+    )
+
+    if is_factored_membership_candidate(candidate):
+        await connection.execute(
+            f"LOCK TABLE {schema}.{FACTORED_MEMBERSHIP_TABLE},{schema}.{FACTORED_SET_DICT_TABLE},"
+            f"{schema}.provider_location_binding IN SHARE MODE"
+        )
+        return
+    await connection.execute(f"LOCK TABLE {schema}.network_membership,{schema}.provider_location_binding IN SHARE MODE")
+
+
 async def _prepare_slices(
     connection, copy_target, address_source, previous, affected, control_schema, office_sources, prepared_work=None
 ):
     """Prepare one complete immutable slice payload and its named accounting."""
+    from process.network_factored_membership import PreparedFactoredSlices
+
     schema = _identifier(copy_target.schema_name)
     async with connection.transaction():
         candidate = await _lock_candidate(connection, copy_target, address_source, control_schema)
         is_independent = is_independent_network_candidate(candidate)
         if is_independent and (previous is not None or affected is not None):
             raise NetworkMembershipSliceError("Independent office slices require all facts in the candidate")
-        await connection.execute(
-            f"LOCK TABLE {schema}.network_membership,{schema}.provider_location_binding IN SHARE MODE"
-        )
+        await _lock_slice_inputs(connection, schema, candidate)
         previous_table = await _pin_previous(connection, previous, copy_target)
         affected_table = await _pin_affected(connection, affected, copy_target, previous)
         work_table, accounting, is_typed = await _slice_facts(
@@ -486,7 +533,8 @@ async def _prepare_slices(
         distinct_memberships, removed_slices = await _slice_accounting_summary(
             connection, schema, copy_target, previous_table, copied_rows
         )
-        await _finish_slice_relations(connection, copy_target, work_table, typed=is_typed, independent=is_independent)
+        drop_work = None if isinstance(work_table, PreparedFactoredSlices) else work_table
+        await _finish_slice_relations(connection, copy_target, drop_work, typed=is_typed, independent=is_independent)
     contract_version = SLICE_CONTRACT_VERSION_V2 if is_independent else SLICE_CONTRACT_VERSION
     edge_table = "network_office_dict" if is_independent else "network_office_edge"
     return NetworkMembershipSliceReceipt(

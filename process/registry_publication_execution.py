@@ -413,6 +413,29 @@ async def _source_rollback_samples(connection, previous_by_category, page_by_cat
 
 
 async def _source_rollback_difference(connection, candidate_by_name, current_pin):
+    from process.network_factored_membership import (
+        factored_source_rollback_difference,
+        is_factored_membership_candidate,
+    )
+
+    is_proposed_factored = is_factored_membership_candidate(candidate_by_name)
+    is_current_factored = getattr(current_pin, "is_factored_membership", False)
+    if is_proposed_factored or is_current_factored:
+        factored_result = await factored_source_rollback_difference(
+            connection,
+            candidate_by_name["schema_name"],
+            current_pin.schema_name,
+            proposed_factored=is_proposed_factored,
+            current_factored=is_current_factored,
+        )
+        samples_by_category = factored_result["samples"]
+        while len(_json(samples_by_category).encode("utf-8")) > 60 * 1024:
+            next(
+                samples_by_category[category]
+                for category in ("changes", "removals", "additions")
+                if samples_by_category[category]
+            ).pop()
+        return factored_result
     proposed = f"{_identifier(candidate_by_name['schema_name'])}.network_membership"
     current = f"{_identifier(current_pin.schema_name)}.network_membership"
     difference_by_name = dict.fromkeys(("additions", "removals", "changes"), 0)

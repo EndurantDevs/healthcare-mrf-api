@@ -363,6 +363,21 @@ async def _read_review_bundle(connection, namespace, approved_revision):
     return bundle
 
 
+def _counts_template(manifest):
+    if not manifest.is_factored_membership:
+        return _COUNTS_SQL
+    return _COUNTS_SQL.replace(
+        "  SELECT DISTINCT member.network_id,member.provider_system,member.provider_id,member.location_id\n"
+        "  FROM __SERVING__.network_membership member JOIN networks USING(network_id)",
+        "  SELECT DISTINCT net.network_id,member.provider_system,member.provider_id,member.location_id\n"
+        "  FROM ONLY __SERVING__.network_office_membership member\n"
+        "  JOIN ONLY __SERVING__.network_set_dict nset ON nset.network_set_id=member.network_set_id\n"
+        "  CROSS JOIN LATERAL unnest(nset.network_ids) AS net(network_id)\n"
+        "  JOIN networks ON networks.network_id=net.network_id",
+        1,
+    )
+
+
 async def _read(connection, snapshot_id, generation_id, control_schema):
     """Collect exact directory evidence, then optional bounded pricing-binding metadata."""
     namespace = _identifier(control_schema if control_schema is not None else registry_schema())
@@ -393,7 +408,8 @@ async def _read(connection, snapshot_id, generation_id, control_schema):
     bundle = await _read_review_bundle(connection, namespace, manifest.approved_custom_revision)
     addresses, address_arguments = required_target_addresses(manifest, first_parameter=6)
     query = _RESULT_SQL.replace(
-        "__COUNTS__", _sql(_COUNTS_SQL, namespace, _identifier(manifest.schema_name), addresses=addresses)
+        "__COUNTS__",
+        _sql(_counts_template(manifest), namespace, _identifier(manifest.schema_name), addresses=addresses),
     )
     evidence_entry = await connection.fetchrow(
         query,
