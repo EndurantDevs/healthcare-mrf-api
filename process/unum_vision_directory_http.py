@@ -83,7 +83,7 @@ def _parse_retry_delay(header_value, default_seconds):
 
 
 def _boundary_from_delay(seconds):
-    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
 
 
 def _pool_wait_seconds(retry_not_before):
@@ -233,16 +233,20 @@ class UnumVisionHTTP:
             self.slots.observe_outcome(outcome, send_epoch=send_epoch, send_limit=send_limit)
             return status, None, retry_header
 
-    async def _post_with_retries(self, url, cursor_key):
+    async def _post_with_retries(self, url_or_builder, cursor_key):
         excluded_ids = set()
         last_status = 0
         for attempt in range(_MAX_PROXY_ATTEMPTS):
             await self.cancel_check()
+            url = url_or_builder(await self.active_token()) if callable(url_or_builder) else url_or_builder
             selection = await self._select_proxy_or_wait(url, cursor_key, attempt, excluded_ids)
             status, raw_bytes, retry_header = await self._post_once(url, selection)
             if status == 200 and raw_bytes is not None:
                 return raw_bytes
             last_status = status
+            if status == 401 and callable(url_or_builder):
+                self._cached_token = ""
+                self._token_expires_at = 0.0
             await self._record_failure_and_backoff(selection, status, retry_header, excluded_ids, attempt)
         code = "unum_vision_access_denied" if last_status in {401, 403} else "unum_vision_retry_exhausted"
         raise UnumVisionDirectoryError(code)
@@ -288,9 +292,10 @@ class UnumVisionHTTP:
 
     def _defer_proxy(self, selection, delay_seconds):
         self.proxy_deferrals += 1
+        proxy_id = getattr(selection, "proxy_id", None)
         defer_fn = getattr(self.binding, "defer", None)
-        if callable(defer_fn):
-            defer_fn(selection, delay_seconds)
+        if proxy_id and callable(defer_fn):
+            defer_fn(proxy_id, _boundary_from_delay(delay_seconds))
 
     async def active_token(self, *, force_refresh=False):
         """Fetch or reuse the short-lived public access token."""
@@ -314,18 +319,19 @@ class UnumVisionHTTP:
 
     async def fetch_member_window(self, cursor_key, latitude, longitude):
         """Fetch and validate one getMember JSON window, returning (entries, raw_bytes, sha256)."""
-        token = await self.active_token()
-        url = member_request_url(token, latitude, longitude)
-        raw_bytes = await self._post_with_retries(url, cursor_key)
+        raw_bytes = await self._post_with_retries(
+            lambda token: member_request_url(token, latitude, longitude), cursor_key
+        )
         parsed = strict_json(raw_bytes)
         entries = validate_member_response(parsed)
         return entries, raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
 
     async def fetch_provider_detail(self, provider_id, practice_id):
         """Fetch and validate one getProviderInfo JSON response, returning (detail_or_none, sha256)."""
-        token = await self.active_token()
-        url = detail_request_url(token, provider_id, practice_id)
-        raw_bytes = await self._post_with_retries(url, f"detail:{practice_id}:{provider_id}")
+        raw_bytes = await self._post_with_retries(
+            lambda token: detail_request_url(token, provider_id, practice_id),
+            f"detail:{practice_id}:{provider_id}",
+        )
         parsed = strict_json(raw_bytes)
         detail = validate_provider_detail_response(parsed)
         return detail, hashlib.sha256(raw_bytes).hexdigest()
