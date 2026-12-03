@@ -84,26 +84,22 @@ def _write_observations(tmp_path, observation_payload_by_kind):
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 47
+    assert report["maintained_source_count"] == 48
     assert report["ready"] is True
-    assert len(report["sources"]) == 47
-    assert next(row for row in report["sources"] if row["entry_id"] == "cms-npd")["source_id"] == "cms-npd"
-    assert next(row for row in report["sources"] if row["entry_id"] == "pacificsource")["source_id"] == (
-        "pdfhir_19526dc970938f7a212516fa"
-    )
-    assert (
-        next(row for row in report["sources"] if row["entry_id"] == "bcbs-alabama")["source_id"]
-        == "pdfhir_e0153166e75593bd07cb0525"
-    )
-    assert next(row for row in report["sources"] if row["entry_id"] == "bcbs-minnesota")["source_id"] == (
-        "pdfhir_69fc4cc6c4ce23447dc03058"
-    )
-    assert {row["status"] for row in report["sources"]} == {"ready"}
+    assert len(report["sources"]) == 48
+    source_by_entry = {entry["entry_id"]: entry for entry in report["sources"]}
+    assert source_by_entry["cms-npd"]["source_id"] == "cms-npd"
+    assert source_by_entry["pacificsource"]["source_id"] == "pdfhir_19526dc970938f7a212516fa"
+    assert source_by_entry["bcbs-alabama"]["source_id"] == "pdfhir_e0153166e75593bd07cb0525"
+    assert source_by_entry["bcbs-minnesota"]["source_id"] == "pdfhir_69fc4cc6c4ce23447dc03058"
+    assert source_by_entry["selecthealth"]["source_id"] == "pdfhir_1570dd67cd52df0a5be7c341"
+    assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 48
+    assert table.count("\n") == 49
     assert "bcbs-alabama" in table
     assert "aetna-commercial-medicare" in table
     assert "florida-blue" in table
+    assert "selecthealth" in table
     assert "anthem-provider-directory" in table
     assert "capital-blue-cross-medicare" in table
     assert "capital-blue-cross-chip" in table

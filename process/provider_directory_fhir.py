@@ -128,6 +128,7 @@ from process import provider_directory_profile_payload_custody as profile_payloa
 from process import provider_directory_profile_scope_copy as profile_scope_copy
 from process import provider_directory_profile_target_wal_witness as profile_statement_wal
 from process import provider_directory_resource_retry as rest_retry
+from process import provider_directory_selecthealth as selecthealth
 from process import provider_directory_serving_recovery as serving_recovery
 from process import provider_directory_source_proxy as source_proxy
 from process import provider_directory_source_selection as source_selection
@@ -1554,6 +1555,7 @@ PAGINATION_CHECKPOINT_API_BASES = frozenset(
         SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE,
         EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
         DEVOTED_PROVIDER_DIRECTORY_BASE,
+        selecthealth.API_BASE,
         SIMPRA_PROVIDER_DIRECTORY_BASE,
         CONTRA_COSTA_PROVIDER_DIRECTORY_BASE,
         TMHP_PROVIDER_DIRECTORY_BASE,
@@ -7256,6 +7258,7 @@ def _parse_location_resource(
 
 
 def _parse_practitioner_role_resource(resource: dict[str, Any], base: dict[str, Any]) -> tuple[type, dict[str, Any]]:
+    resource = selecthealth.normalize_practitioner_role_resource(resource)
     period_start, period_end = _period(resource)
     return ProviderDirectoryPractitionerRole, {
         **base,
@@ -46929,19 +46932,7 @@ def _has_fhir_continuation_query(url: str) -> bool:
 
 
 def _is_humana_continuation_token_url(url: str) -> bool:
-    canonical_url = _canonical_base(url)
-    if not canonical_url or not (
-        canonical_url == HUMANA_PROVIDER_DIRECTORY_BASE
-        or canonical_url.startswith(f"{HUMANA_PROVIDER_DIRECTORY_BASE}/")
-    ):
-        return False
-    return any(
-        name.lower() == "_continuationtoken"
-        for name, _value in urllib.parse.parse_qsl(
-            urllib.parse.urlsplit(url).query,
-            keep_blank_values=True,
-        )
-    )
+    return source_proxy.is_humana_continuation_token_url(sys.modules[__name__], url)
 
 
 def _should_restart_expired_pagination_checkpoint(

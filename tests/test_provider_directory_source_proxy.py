@@ -1012,3 +1012,63 @@ async def test_humana_all_proxies_403_returns_403_with_retry_audit(monkeypatch):
         run.attach_audit(metrics_by_key)
         assert len(metrics_by_key["source_http_proxy"]["cooldowns"]["cooldowns"]) == 3
         assert metrics_by_key["source_http_proxy"]["retry_not_before"] is not None
+
+
+@pytest.mark.asyncio
+async def test_selecthealth_continuation_403_defers_blocked_proxy_and_rotates(monkeypatch):
+    selecthealth_base = importer.selecthealth.API_BASE
+    selecthealth_source_by_field = {
+        "source_id": "synthetic-selecthealth",
+        "canonical_api_base": selecthealth_base,
+        "api_base": selecthealth_base,
+        "auth_type": "none",
+    }
+    continuation_url = f"{selecthealth_base}/PractitionerRole?_count=500&ct=synthetic%2Ftoken"
+    _configure_source_proxy(monkeypatch, selecthealth_source_by_field)
+    async with scope(monkeypatch, [(403, None), (200, BUNDLE)], [selecthealth_source_by_field]) as (run, session):
+        result = await importer._fetch_source_json_unpaced(selecthealth_source_by_field, continuation_url, timeout=2)
+        assert result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert session.requests[0][1]["proxy"] != session.requests[1][1]["proxy"]
+        cooldowns = run.bindings[selecthealth_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 1 and cooldowns[0]["retry_not_before"] is not None
+
+
+@pytest.mark.asyncio
+async def test_selecthealth_cold_page_403_does_not_rotate_proxies(monkeypatch):
+    selecthealth_base = importer.selecthealth.API_BASE
+    selecthealth_source_by_field = {
+        "source_id": "synthetic-selecthealth",
+        "canonical_api_base": selecthealth_base,
+        "api_base": selecthealth_base,
+        "auth_type": "none",
+    }
+    start_url = f"{selecthealth_base}/PractitionerRole?_count=500"
+    _configure_source_proxy(monkeypatch, selecthealth_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [selecthealth_source_by_field]) as (run, session):
+        result = await importer._fetch_source_json_unpaced(selecthealth_source_by_field, start_url, timeout=2)
+        assert result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[selecthealth_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+async def test_selecthealth_429_defers_proxy_and_rotates(monkeypatch):
+    selecthealth_base = importer.selecthealth.API_BASE
+    selecthealth_source_by_field = {
+        "source_id": "synthetic-selecthealth",
+        "canonical_api_base": selecthealth_base,
+        "api_base": selecthealth_base,
+        "auth_type": "none",
+    }
+    url = f"{selecthealth_base}/Organization?_count=1000"
+    _configure_source_proxy(monkeypatch, selecthealth_source_by_field)
+    async with scope(
+        monkeypatch, [(429, {importer.SOURCE_RETRY_AFTER_FIELD: "60"}), (200, BUNDLE)], [selecthealth_source_by_field]
+    ) as (run, session):
+        result = await importer._fetch_source_json_unpaced(selecthealth_source_by_field, url, timeout=2)
+        assert result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert session.requests[0][1]["proxy"] != session.requests[1][1]["proxy"]
+        cooldowns = run.bindings[selecthealth_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 1 and cooldowns[0]["retry_not_before"] is not None
