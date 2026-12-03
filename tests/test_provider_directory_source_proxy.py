@@ -1180,3 +1180,32 @@ async def test_cigna_and_humana_use_aimd_request_slots_with_recovery(monkeypatch
     finally:
         fhir_response.SOURCE_HTTP_REQUEST_SLOTS.reset(slots_token)
         importer._SOURCE_HTTP_SESSION.reset(session_token)
+
+
+@pytest.mark.asyncio
+async def test_bcbs_la_proxy_sends_browser_user_agent_and_defers_continuation_403(monkeypatch):
+    """Proxied BCBS LA sends browser headers, rotates continuation 403/429, and keeps bare 403 fail-closed."""
+    bcbs_la_mod = importer.source_selection.bcbs_la
+    bcbs_la_source_by_field = {
+        "source_id": bcbs_la_mod.SOURCE_ID,
+        "canonical_api_base": bcbs_la_mod.API_BASE,
+        "api_base": bcbs_la_mod.API_BASE,
+        "auth_type": "none",
+    }
+    continuation_url = f"{bcbs_la_mod.API_BASE}/Location?_count=1000&ct=synthetic-token"
+    bare_url = f"{bcbs_la_mod.API_BASE}/Location?_count=1000"
+    _configure_source_proxy(monkeypatch, bcbs_la_source_by_field)
+    async with scope(monkeypatch, [(403, None), (200, BUNDLE)], [bcbs_la_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(bcbs_la_source_by_field, continuation_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert session.requests[0][1]["headers"]["User-Agent"] == bcbs_la_mod.BROWSER_USER_AGENT
+        assert session.requests[0][1]["headers"]["Accept-Encoding"] == "gzip"
+        assert len(run.bindings[bcbs_la_mod.SOURCE_ID].cooldown_snapshot()["cooldowns"]) == 1
+    _configure_source_proxy(monkeypatch, bcbs_la_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [bcbs_la_source_by_field]) as (run, session):
+        bare_result = await importer._fetch_source_json_unpaced(bcbs_la_source_by_field, bare_url, timeout=2)
+        assert bare_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert session.requests[0][1]["headers"]["User-Agent"] == bcbs_la_mod.BROWSER_USER_AGENT
+        assert run.bindings[bcbs_la_mod.SOURCE_ID].cooldown_snapshot()["cooldowns"] == []

@@ -129,14 +129,19 @@ def _record_proxy_latency(directory, binding, proxy_id, fetch_result, attempt_el
 
 def _proxy_deferral(directory, source_record, base, url, fetch_result):
     """Return deferral kind and ISO boundary when one proxy route is rate-limited."""
-    status_code, payload, error, _elapsed = fetch_result
-    if directory._is_molina_quota_response(source_record, status_code, payload):
-        return "quota", directory._molina_quota_retry_not_before(source_record, status_code, payload)
+    status_code, response_payload, error, _elapsed = fetch_result
+    if directory._is_molina_quota_response(source_record, status_code, response_payload):
+        return "quota", directory._molina_quota_retry_not_before(source_record, status_code, response_payload)
     if error is not None:
         return None, None
     is_humana_block = status_code == 403 and directory._is_humana_continuation_token_url(url)
     is_selecthealth_block = (
         status_code == 403 and base == directory.selecthealth.API_BASE and directory._has_fhir_continuation_query(url)
+    )
+    is_bcbs_la_block = (
+        status_code == 403
+        and base == directory.source_selection.bcbs_la.API_BASE
+        and directory._has_fhir_continuation_query(url)
     )
     is_bcbs_mi_block = (
         status_code == 403
@@ -147,11 +152,12 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.HUMANA_PROVIDER_DIRECTORY_BASE,
         directory.CIGNA_PROVIDER_DIRECTORY_BASE,
         directory.selecthealth.API_BASE,
+        directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
     }
-    if not (is_humana_block or is_selecthealth_block or is_bcbs_mi_block or is_throttled):
+    if not (is_humana_block or is_selecthealth_block or is_bcbs_la_block or is_bcbs_mi_block or is_throttled):
         return None, None
-    delay = directory._source_retry_after_seconds(payload, max_delay_seconds=600.0)
+    delay = directory._source_retry_after_seconds(response_payload, max_delay_seconds=600.0)
     seconds = RATE_LIMIT_PROXY_COOLDOWN_SECONDS if delay is None else max(1.0, float(delay))
     boundary = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=seconds)).isoformat()
     return "rate_limit", boundary.replace("+00:00", "Z")
@@ -335,6 +341,9 @@ class SourceProxyRun:
             if unavailable_result is not None:
                 return unavailable_result
             attempted_proxy_ids.add(selection.proxy_id)
+            request_headers_by_name = dict(options["headers"])
+            if base == directory.source_selection.bcbs_la.API_BASE:
+                request_headers_by_name.update(directory.source_selection.bcbs_la.request_headers())
             fetch_result = await directory._fetch_json_with_source_session(
                 session,
                 request_url,
@@ -342,8 +351,13 @@ class SourceProxyRun:
                 allow_redirects=False,
                 preserve_url_bytes=True,
                 proxy_options=selection.request_options,
-                extra_headers=options["headers"],
-                allow_gzip=base in {directory.UHC_PROVIDER_DIRECTORY_BASE, directory.source_selection.bcbs_mi.API_BASE},
+                extra_headers=request_headers_by_name,
+                allow_gzip=base
+                in {
+                    directory.UHC_PROVIDER_DIRECTORY_BASE,
+                    directory.source_selection.bcbs_la.API_BASE,
+                    directory.source_selection.bcbs_mi.API_BASE,
+                },
             )
             attempt_elapsed_ms = fetch_result[3]
             total_elapsed_ms += attempt_elapsed_ms

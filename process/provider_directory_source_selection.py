@@ -20,6 +20,7 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
@@ -35,6 +36,11 @@ from process import vsp_directory_integration as vsp_directory
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
 CENSUS_REQUEST_DEFERRED_ERROR = "source_request_cooldown"
+BCBS_CHECKPOINT_API_BASES = (
+    bcbs_la.API_BASE,
+    bcbs_mi.API_BASE,
+    bcbs_nc.API_BASE,
+)
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
         "_continuationtoken",
@@ -72,6 +78,7 @@ def full_refresh_page_counts(directory):
         directory.CARESOURCE_PROVIDER_DIRECTORY_BASE: 1000,
         directory.HAP_PROVIDER_DIRECTORY_BASE: 1000,
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
+        bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
@@ -88,6 +95,7 @@ def resource_timeout_mins(directory):
             (directory.selecthealth.API_BASE, resource_type): directory.selecthealth.REQUEST_TIMEOUT_SECONDS
             for resource_type in directory.selecthealth.RESOURCES
         },
+        **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
@@ -1156,11 +1164,7 @@ async def fetch_unpaced_source_json(directory, source_record, url, *, timeout):
         return await fetch_same_collection(directory, source_record, url, timeout=timeout)
     if directory.source_selection.is_credentialed_rest_source(directory, source_record):
         return await fetch_credentialed_rest_json(directory, source_record, url, timeout=timeout)
-    if (
-        directory.uhc_scan.is_source(directory, source_record)
-        or bcbs_nc.is_source(directory, source_record)
-        or bcbs_mi.is_source(directory, source_record)
-    ):
+    if _uses_gzip_source_transport(directory, source_record):
         return await fetch_gzip_source_json(directory, source_record, url, timeout=timeout)
     pinned_session = directory._SOURCE_HTTP_PINNED_ANONYMOUS_SESSION.get()
     if pinned_session is not None:
@@ -1177,8 +1181,20 @@ async def fetch_unpaced_source_json(directory, source_record, url, *, timeout):
     )
 
 
+def _uses_gzip_source_transport(directory, source_record) -> bool:
+    """Match reviewed anonymous sources that route through the gzip transport helper."""
+    return bool(
+        directory.uhc_scan.is_source(directory, source_record)
+        or bcbs_la.is_source(directory, source_record)
+        or bcbs_nc.is_source(directory, source_record)
+        or bcbs_mi.is_source(directory, source_record)
+    )
+
+
 async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
     """Ask for gzip, keeping configured credentials; the decoder keeps the existing size limits."""
+    if bcbs_la.is_source(directory, source_record):
+        return await bcbs_la.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_nc.is_source(directory, source_record):
         return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_mi.is_source(directory, source_record):

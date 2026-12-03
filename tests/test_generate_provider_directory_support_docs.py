@@ -100,11 +100,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 51 |" in rendered_document
+    assert "| Acquisition-configured | 52 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 66 |" in rendered_document
+    assert "| Total tracked | 67 |" in rendered_document
     assert (
         "SelectHealth Provider Directory (`selecthealth`) | Acquisition-configured | None | REST" in rendered_document
     )
@@ -114,6 +114,10 @@ def test_rendered_inventory_summary_and_access_requirements():
     )
     assert (
         "Blue Cross Blue Shield of Michigan (`bcbs-michigan`) | Acquisition-configured | None | REST"
+        in rendered_document
+    )
+    assert (
+        "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`) | Acquisition-configured | None | REST"
         in rendered_document
     )
     assert "### Credentialed Or Registered Access" in rendered_document

@@ -1695,7 +1695,13 @@ Blue Cross directory uses gzipped 100-row pages across its five populated
 Plan-Net collections (`M5`), deterministic HL7 R4 ID and reference
 normalization for relay-prefixed identifiers, durable offset- and
 network-partitioned checkpoints with explicit `_include` harvesting, false-empty
-HTTP 200 verification retries, and post-scan reference closure.
+HTTP 200 verification retries, and post-scan reference closure. The Louisiana
+public Blue Cross directory (`Louisiana Blue`) uses a 0.1-second shared
+interval, 1000-row pages across its six populated Plan-Net collections (`A6`),
+gateway-accepted browser `User-Agent` headers, durable checkpoints over
+server-issued `ct` continuations, and the primary-organization affiliation
+fallback in typed FHIR cell projection where `OrganizationAffiliation` omits
+`participatingOrganization`.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
