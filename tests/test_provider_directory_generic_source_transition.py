@@ -27,6 +27,7 @@ from process import provider_directory_source_storage_binding as binding
 from process import provider_directory_timestamp_recovery as timestamp_recovery
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
+from process import unum_vision_directory_capture as unum_vision
 from process.provider_directory_generic_candidate import GenericCandidateError
 from process.provider_directory_generic_source_policy import GenericSourcePolicy
 from process.vsp_directory_contract import RESOURCE_TYPES, SOURCE_ID
@@ -2056,7 +2057,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "capture_contract",
-    [None, nomi, eyemed, guardian, beam, ameritas, davis_vision, sunlife_dental, superior_vision],
+    [None, nomi, eyemed, guardian, beam, ameritas, davis_vision, sunlife_dental, superior_vision, unum_vision],
     ids=[
         "generic",
         "nomi",
@@ -2067,6 +2068,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "davis_vision",
         "sunlife_dental",
         "superior_vision",
+        "unum_vision",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):

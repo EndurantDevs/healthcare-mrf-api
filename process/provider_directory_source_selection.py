@@ -26,6 +26,7 @@ from process import provider_directory_highmark as highmark
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
+from process import unum_vision_directory_integration as unum_vision_directory
 from process import vsp_directory_integration as vsp_directory
 
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
@@ -493,6 +494,7 @@ LOCATOR_ADAPTERS = (
     sunlife_dental_directory,
     superior_vision_directory,
     united_concordia_dental_directory,
+    unum_vision_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))

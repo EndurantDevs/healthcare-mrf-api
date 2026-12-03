@@ -14,6 +14,7 @@ from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
 from process import united_concordia_dental_directory_capture as united_concordia_dental
+from process import unum_vision_directory_capture as unum_vision
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
 from process.provider_directory_source_storage_binding import require_storage_schema
@@ -33,6 +34,7 @@ def retry_locator(checkpoint):
         sunlife_dental,
         superior_vision,
         united_concordia_dental,
+        unum_vision,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
