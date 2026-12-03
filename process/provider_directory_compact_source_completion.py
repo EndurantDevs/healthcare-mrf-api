@@ -104,10 +104,10 @@ async def _select_latest_aliases(connection, policy, previous, tables_by_root):
 async def _conflicting_keys(connection, policy, binding):
     """Find divergent repeated keys without expanding JSONB when hashes already differ."""
     name = "compact_conflicts_" + uuid4().hex
-    relation = storage_relation("pg_temp", name)
+    relation = storage_relation(policy.schema, name)
     await connection.execute(
-        f"CREATE TEMP TABLE {storage_identifier(name)} (resource_type varchar(64),resource_id varchar(256),"
-        "PRIMARY KEY(resource_type,resource_id)) ON COMMIT DROP"
+        f"CREATE UNLOGGED TABLE {relation} (resource_type varchar(64),resource_id varchar(256),"
+        "PRIMARY KEY(resource_type,resource_id))" + storage.PRIVATE_HEAP_OPTIONS
     )
     tables = layout.payload_tables(policy, binding["tables"])
     resource = tables.relation("aliases")

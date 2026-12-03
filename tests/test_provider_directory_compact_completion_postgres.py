@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from db.plan_release_storage import storage_relation
+from db.plan_release_storage import storage_identifier, storage_relation
 from process import provider_directory_compact_payload as compact
 from process import provider_directory_compact_source_completion as compact_completion
 from process import provider_directory_generic_source_completion as completion
@@ -16,6 +16,7 @@ from process import provider_directory_generic_source_policy as source
 from process import provider_directory_generic_source_storage as storage
 from process.provider_directory_organization_hash import canonical_organization_payload
 from process.provider_directory_resource_hash import canonical_practitioner_payload
+from process.provider_directory_source_storage_binding import CompactV2FHIRSourceStorage
 from tests.test_provider_directory_compact_intake_postgres import (
     _prepare,
     directory,
@@ -428,3 +429,102 @@ async def test_compact_completion_retains_each_reference_shape(intake_case):
     )
     with pytest.raises(ValueError, match="compact_reference_changed"):
         await _complete(case)
+
+
+async def _revoke_database_temp_and_create(case):
+    """Revoke database-level TEMP and CREATE so roles can write only inside source_schema."""
+    database_name = await case.connection.fetchval("SELECT current_database()")
+    owner = case.roles_by_kind["owner"]
+    publisher = case.roles_by_kind["publisher"]
+    quoted_db = storage_identifier(database_name)
+    await case.connection.execute("RESET ROLE")
+    try:
+        await case.connection.execute(f"REVOKE TEMPORARY, CREATE ON DATABASE {quoted_db} FROM PUBLIC")
+        await case.connection.execute(
+            f"REVOKE TEMPORARY, CREATE ON DATABASE {quoted_db} FROM "
+            f"{storage_identifier(owner)}, {storage_identifier(publisher)}"
+        )
+    finally:
+        await case.connection.execute(f"SET ROLE {storage_identifier(owner)}")
+    for role_name in (owner, publisher):
+        assert not await case.connection.fetchval(
+            "SELECT has_database_privilege($1, $2, 'TEMP')", role_name, database_name
+        )
+        assert not await case.connection.fetchval(
+            "SELECT has_database_privilege($1, $2, 'CREATE')", role_name, database_name
+        )
+
+
+async def _leftover_conflict_tables(connection):
+    return await connection.fetch(
+        "SELECT relname FROM pg_class "
+        "WHERE relnamespace='source_schema'::regnamespace AND relname LIKE 'compact_conflicts_%'"
+    )
+
+
+async def _append_divergent_pair(case):
+    first_by_family = _payloads()
+    await _append(case, first_by_family)
+    second_by_family = deepcopy(first_by_family)
+    second_by_family["PractitionerRole"]["fhir_fetch_url"] = "https://example.invalid/a"
+    second_by_family["Organization"] = canonical_organization_payload(
+        {**first_by_family["Organization"], "name": "Clinic Two", "name_variants": ["Clinic Two"]}
+    )
+    second_by_family["Practitioner"] = canonical_practitioner_payload(
+        {**first_by_family["Practitioner"], "names": [{"family": "Two", "given": ["Sam"]}]}
+    )
+    await _append(case, second_by_family)
+
+
+async def _assert_conflict_rollback(intake_case, payload_format):
+    conflict_case = await _candidate(intake_case, "no_temp_conflict")
+    await _prepare(conflict_case, payload_format=payload_format)
+    base_role = _payloads()["PractitionerRole"]
+    await _append(conflict_case, {"PractitionerRole": base_role})
+    await _append(
+        conflict_case,
+        {
+            "PractitionerRole": {
+                **base_role,
+                "network_refs": ["Organization/different"],
+                "location_refs": ["Location/different"],
+            }
+        },
+    )
+    with pytest.raises(ValueError, match="resource_payload_conflict"):
+        await _complete(conflict_case)
+    assert await _leftover_conflict_tables(conflict_case.connection) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload_format",
+    [compact.FORMAT, compact.COMPACT_V2_FORMAT],
+    ids=["compact_v1", "compact_v2"],
+)
+async def test_compact_completion_succeeds_without_database_temp_privilege(intake_case, monkeypatch, payload_format):
+    case = await _candidate(intake_case, "no_temp_ok")
+    if payload_format == compact.COMPACT_V2_FORMAT:
+        monkeypatch.setattr(
+            case.factory,
+            "storage_binding",
+            CompactV2FHIRSourceStorage(
+                storage_schema=case.factory.storage_binding.storage_schema,
+                catalog_schema=case.factory.storage_binding.catalog_schema,
+            ),
+        )
+    await _revoke_database_temp_and_create(case)
+    await _prepare(case, payload_format=payload_format)
+    await _append_divergent_pair(case)
+    prepared = await _complete(case)
+    assert prepared["phase"] == "prepared"
+    assert prepared["payload_format"] == payload_format
+    assert await _leftover_conflict_tables(case.connection) == []
+    stored_by_type = {
+        stored_resource["resource_type"]: stored_resource for stored_resource in await _stored(case, prepared)
+    }
+    assert len(stored_by_type) == 7
+    assert stored_by_type["PractitionerRole"]["payload_json"]["fhir_fetch_url"].endswith("/z")
+    assert len(stored_by_type["Organization"]["payload_json"]["name_variants"]) == 2
+    assert len(stored_by_type["Practitioner"]["payload_json"]["names"]) == 2
+    await _assert_conflict_rollback(intake_case, payload_format)
