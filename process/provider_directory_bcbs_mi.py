@@ -130,16 +130,24 @@ def partition_concurrency() -> int:
 
 
 async def dispatch_partitioned(directory: Any, *, is_anthem_source: bool, **request_fields: Any) -> Any:
-    """Route Anthem or BCBSM checkpointed scans to their partitioned runner."""
+    """Route Anthem, BCBSM, or Molina checkpointed scans to their partitioned runner."""
     from process import provider_directory_bcbs_mi_partition as bcbs_mi_partition
+    from process import provider_directory_molina as molina
 
+    if molina.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_molina_partition as molina_partition
+
+        return await molina_partition.maybe_fetch_resource_rows(directory, **request_fields)
     return await bcbs_mi_partition.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)
 
 
 def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) -> int:
-    """Size the verified host pool for concurrent BCBSM partition workers."""
+    """Size the verified host pool for concurrent BCBSM or Molina partition workers."""
+    from process import provider_directory_molina as molina
+
     has_bcbs_mi = any(is_source(directory, record) for record in source_records)
-    return min(100, partition_concurrency() + 8) if has_bcbs_mi else 1
+    bcbs_mi_slots = min(100, partition_concurrency() + 8) if has_bcbs_mi else 1
+    return max(bcbs_mi_slots, molina.request_concurrency(directory, source_records))
 
 
 def is_partition_or_continuation_url(directory: Any, url: str) -> bool:
