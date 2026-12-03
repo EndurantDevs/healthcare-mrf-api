@@ -39615,17 +39615,12 @@ def _source_fetch_retry_attempts() -> int:
     return max(1, _env_int("HLTHPRT_PROVIDER_DIRECTORY_FETCH_ATTEMPTS", 3))
 
 
-def _is_transient_source_fetch_failure(status_code: int | None, fetch_error: str | None) -> bool:
-    if fetch_error:
-        return fetch_error not in {
-            AETNA_RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR,
-            RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR,
-            CIGNA_AMBIGUOUS_EMPTY_CONTINUATION_ERROR,
-            SOURCE_QUOTA_EXHAUSTED_ERROR,
-            "provider_directory_credentials_unavailable",
-            *fhir_response.OVERSIZED_RESPONSE_ERRORS,
-        }
-    return status_code in SOURCE_TRANSIENT_HTTP_STATUSES
+def _is_transient_source_fetch_failure(
+    status_code: int | None, fetch_error: str | None, *, source_record: dict[str, Any] | None = None
+) -> bool:
+    return source_selection.is_transient_source_fetch_failure(
+        sys.modules[__name__], status_code, fetch_error, source_record=source_record
+    )
 
 
 def _fhir_collection_search_resource_type(
@@ -39778,17 +39773,14 @@ def _transient_source_retry_not_before(
     max_delay_seconds: float | None = 600.0,
     fallback_seconds: float = SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS,
     now_utc: datetime.datetime | None = None,
+    source_record: dict[str, Any] | None = None,
 ) -> str | None:
     """Return a generic defer time after a terminal transient fetch."""
-    if not _is_transient_source_fetch_failure(status_code, fetch_error):
+    if not _is_transient_source_fetch_failure(status_code, fetch_error, source_record=source_record):
         return None
     retry_after_seconds = (
-        _source_retry_after_seconds(
-            fhir_payload,
-            max_delay_seconds=max_delay_seconds,
-            now_utc=now_utc,
-        )
-        if status_code in SOURCE_TRANSIENT_HTTP_STATUSES
+        _source_retry_after_seconds(fhir_payload, max_delay_seconds=max_delay_seconds, now_utc=now_utc)
+        if source_selection.has_retry_after_status(sys.modules[__name__], source_record, status_code)
         else None
     )
     delay_seconds = (
@@ -39973,7 +39965,9 @@ async def _fetch_source_json_attempt(
             fetch_error,
         )
     )
-    should_retry_fetch = should_retry_empty_collection or (_is_transient_source_fetch_failure(status_code, fetch_error))
+    should_retry_fetch = should_retry_empty_collection or (
+        _is_transient_source_fetch_failure(status_code, fetch_error, source_record=source_record)
+    )
     return (
         fetch_result,
         _should_reduce_source_page_size(status_code, fetch_error),
@@ -40013,7 +40007,7 @@ def _record_terminal_source_fetch_diagnostic(
     """Keep only safe terminal transient-fetch facts for resource diagnostics."""
     source_record.pop(SOURCE_FETCH_DIAGNOSTIC_FIELD, None)
     status_code, _fhir_payload, fetch_error, elapsed_ms = fetch_result
-    if not _is_transient_source_fetch_failure(status_code, fetch_error):
+    if not _is_transient_source_fetch_failure(status_code, fetch_error, source_record=source_record):
         return
     response_class = _source_fetch_response_class(status_code, fetch_error)
     if response_class is None:
@@ -41368,6 +41362,8 @@ def _resolved_fhir_next_url(
         return _resolved_aetna_commercial_next_url(current_url, next_url)
     if api_base == MOLINA_PROVIDER_DIRECTORY_BASE:
         return _resolved_molina_next_url(current_url, next_url)
+    if api_base == source_selection.bcbs_ma.API_BASE:
+        return source_selection.bcbs_ma.resolved_next_url(current_url, next_url)
     if api_base == IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE:
         return _resolved_idaho_medicaid_next_url(current_url, next_url)
     if (
@@ -52173,6 +52169,7 @@ async def _fetch_resource_rows(
                             and (is_pagination_cooldown_exhausted or is_current_version_census_enabled)
                             else SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS
                         ),
+                        source_record=source_record,
                     )
                     or checkpoint_non_bundle_retry_at
                 )
@@ -52456,7 +52453,8 @@ async def _fetch_resource_rows(
                 checkpoint_context
                 and not entries
                 and resolved_next_url
-                and checkpoint_context.canonical_api_base == MOLINA_PROVIDER_DIRECTORY_BASE
+                and checkpoint_context.canonical_api_base
+                in {MOLINA_PROVIDER_DIRECTORY_BASE, source_selection.bcbs_ma.API_BASE}
                 and _pagination_url_identity(resolved_next_url) == request_identity
             ):
                 resolved_next_url = None

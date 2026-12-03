@@ -25,6 +25,7 @@ from process import nomi_directory_integration as nomi_directory
 from process import provider_directory_allcare as allcare
 from process import provider_directory_alliant as alliant
 from process import provider_directory_bcbs_la as bcbs_la
+from process import provider_directory_bcbs_ma as bcbs_ma
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
@@ -88,6 +89,7 @@ BCBS_CHECKPOINT_API_BASES = (
     alliant.API_BASE,
     allcare.API_BASE,
     bcbs_la.API_BASE,
+    bcbs_ma.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
     blue_shield_ca.API_BASE,
@@ -183,6 +185,7 @@ def full_refresh_page_counts(directory):
         alliant.API_BASE: alliant.PAGE_COUNT,
         allcare.API_BASE: allcare.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
+        bcbs_ma.API_BASE: bcbs_ma.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         blue_shield_ca.API_BASE: blue_shield_ca.PAGE_COUNT,
         bcbs_ri.API_BASE: bcbs_ri.PAGE_COUNT,
@@ -245,6 +248,7 @@ def resource_timeout_mins(directory):
             blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
         ),
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
+        **{(bcbs_ma.API_BASE, resource_type): bcbs_ma.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_ma.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
         **{
             (base, resource_type): capital_health_plan.REQUEST_TIMEOUT_SECONDS
@@ -355,9 +359,36 @@ def has_census_cooldown(directory, source_record):
     return pacing_by_field.get("retry_after_monotonic", 0) > directory.time.monotonic()
 
 
+def is_transient_source_fetch_failure(directory, status_code, fetch_error, *, source_record=None):
+    """Classify retryable transport or HTTP status failures with source-scoped overrides."""
+    if fetch_error:
+        return fetch_error not in {
+            directory.AETNA_RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR,
+            directory.RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR,
+            directory.CIGNA_AMBIGUOUS_EMPTY_CONTINUATION_ERROR,
+            directory.SOURCE_QUOTA_EXHAUSTED_ERROR,
+            "provider_directory_credentials_unavailable",
+            *directory.fhir_response.OVERSIZED_RESPONSE_ERRORS,
+        }
+    return has_retry_after_status(directory, source_record, status_code)
+
+
+def has_retry_after_status(directory, source_record, status_code):
+    """Return whether status_code is retryable and eligible for Retry-After parsing."""
+    return status_code in directory.SOURCE_TRANSIENT_HTTP_STATUSES or (
+        source_record is not None and bcbs_ma.is_retryable_status(directory, source_record, status_code)
+    )
+
+
 def is_pagination_cooldown_failure(directory, status_code, fetch_error, *, source_record=None):
     """Classify cooldown failures under the reviewed source transport policy."""
     if status_code in {423, 429}:
+        return True
+    if (
+        fetch_error is None
+        and source_record is not None
+        and bcbs_ma.is_retryable_status(directory, source_record, status_code)
+    ):
         return True
     if (
         status_code == 500
@@ -1407,6 +1438,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
     return bool(
         directory.uhc_scan.is_source(directory, source_record)
         or bcbs_la.is_source(directory, source_record)
+        or bcbs_ma.is_source(directory, source_record)
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
         or blue_shield_ca.is_source(directory, source_record)
@@ -1425,6 +1457,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
     """Ask for gzip, keeping configured credentials; the decoder keeps the existing size limits."""
     if bcbs_la.is_source(directory, source_record):
         return await bcbs_la.fetch_json(directory, source_record, url, timeout=timeout)
+    if bcbs_ma.is_source(directory, source_record):
+        return await bcbs_ma.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_nc.is_source(directory, source_record):
         return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_mi.is_source(directory, source_record):
