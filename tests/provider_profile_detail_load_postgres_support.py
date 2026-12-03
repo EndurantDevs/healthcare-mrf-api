@@ -39,7 +39,7 @@ npi_api = importlib.import_module("api.endpoint.npi")
 fhir = importlib.import_module("process.provider_directory_fhir")
 NPI = 1000000004
 STAMP = datetime(2026, 1, 1)
-DETAIL_RELATION_COUNT = 57
+DETAIL_RELATION_COUNT = 56
 RELATIONS = tuple(
     dict.fromkeys(
         (

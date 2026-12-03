@@ -139,9 +139,10 @@ async def _swap_one_table(
         )
         if actual_bound != _history_attach_expr(retained):
             raise HistoryCompactionError("compaction_bound_mismatch")
+    live_parent_oid = await connection.fetchval("SELECT to_regclass($1)::oid::bigint", _qualified(schema, root))
     updated_plan["tables"][root] = {
         "original_oid": int(stage_oid),
-        "parent_oid": int(parent_oid),
+        "parent_oid": int(parent_oid if live_parent_oid is None else live_parent_oid),
         "keys": list(retained),
     }
     return {

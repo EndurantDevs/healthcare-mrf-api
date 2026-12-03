@@ -169,3 +169,15 @@ async def test_installed_unsupported_layout_is_refused(kind, direct, root):
 def test_published_named_family_requires_every_member():
     with pytest.raises(snapshots.ServiceUnavailable):
         snapshots._require_named_relations("published", ("npi", "npi_address"), {"published.npi": True})
+
+
+async def test_profile_snapshot_excludes_build_only_evidence_table():
+    snapshot_names = snapshots.provider_snapshot_names("published")
+    assert ("published", "provider_directory_profile") in snapshot_names
+    assert ("published", "provider_directory_profile_evidence") not in snapshot_names
+    installed_names = tuple(name for _, name in snapshot_names)
+    session = _Session(installed=installed_names)
+    locked_by_name = await snapshots.lock_reader_relations(session, snapshot_names)
+    assert all(locked_by_name[f"published.{name}"] == f"published.{name}" for name in installed_names)
+    assert sum(sql.startswith("LOCK TABLE") for sql in session.statements) == 1
+    assert session.rollbacks == 0
