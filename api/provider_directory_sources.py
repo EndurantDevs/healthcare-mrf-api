@@ -23,6 +23,7 @@ from process import nomi_directory_integration as nomi_directory
 from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
+from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
@@ -233,6 +234,12 @@ _LOCATOR_SOURCE_SPECS = (
         "unum-vision",
         "Unum First Look Vision",
         "First Look Vision provider directory. Membership comes from national location windows and clinician details.",
+    ),
+    (
+        truassure_dental_directory,
+        "truassure-dental",
+        "TruAssure Dental",
+        "Commercial dental directory covering TruAssure DenteMax Plus and its published sub-networks.",
     ),
 )
 

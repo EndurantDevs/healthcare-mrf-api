@@ -13,6 +13,7 @@ from process import nomi_directory_capture as nomi
 from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
+from process import truassure_dental_directory_capture as truassure_dental
 from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process import unum_vision_directory_capture as unum_vision
 from process.provider_directory_fetch_types import empty_capture_retry_matches
@@ -35,6 +36,7 @@ def retry_locator(checkpoint):
         superior_vision,
         united_concordia_dental,
         unum_vision,
+        truassure_dental,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
