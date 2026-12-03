@@ -285,6 +285,18 @@ class MolinaCursorMarkHelpersTest(unittest.TestCase):
         bad_plan_by_field["slices"][-1]["hi_id"] = "999999999"
         self.assertFalse(molina.is_valid_plan(bad_plan_by_field, "PractitionerRole"))
 
+        bad_state_plan_by_field = copy.deepcopy(plan_by_field)
+        bad_state_plan_by_field["slices"][0]["s"] = []
+        self.assertFalse(molina.is_valid_plan(bad_state_plan_by_field, "PractitionerRole"))
+
+        bad_cursor_plan_by_field = copy.deepcopy(plan_by_field)
+        bad_cursor_plan_by_field["slices"][0]["lo_cm"] = "not-base64!!!"
+        bad_cursor_plan_by_field["slices"][0]["lo_id"] = None
+        self.assertFalse(molina.is_valid_plan(bad_cursor_plan_by_field, "PractitionerRole"))
+
+        dup_url = f"{molina.API_BASE}/PractitionerRole?_count=50&cursorMark=&cursorMark={start_cm}"
+        self.assertIsNone(molina.extract_cursormark_from_url(dup_url))
+
     def test_should_use_partition_scan_upgrades_legacy_cursor_and_excludes_service(self) -> None:
         source_record_by_field = {"source_id": "pdfhir_molina", "canonical_api_base": molina.API_BASE}
         cm = molina.encode_solr_cursormark("PractitionerRole", "768332764")
@@ -297,7 +309,7 @@ class MolinaCursorMarkHelpersTest(unittest.TestCase):
         )
         with (
             mock.patch.object(directory.source_proxy, "selected_run", return_value=object()),
-            mock.patch.dict("os.environ", {}, clear=False),
+            mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: ""}, clear=False),
         ):
             self.assertTrue(
                 molina.should_use_partition_scan(directory, source_record_by_field, "PractitionerRole", legacy_resume)
@@ -324,8 +336,19 @@ class MolinaCursorMarkHelpersTest(unittest.TestCase):
             directory, source_record_by_field, f"{molina.API_BASE}/PractitionerRole?_count=50"
         )
         self.assertIs(slots_cls, fhir_response._ProxiedAimdRequestSlots)
-        self.assertGreaterEqual(molina.request_concurrency(directory, [source_record_by_field]), 40)
-        self.assertGreaterEqual(bcbs_mi.request_concurrency(directory, [source_record_by_field]), 40)
+        with mock.patch.dict("os.environ", {molina.PARTITION_CONCURRENCY_ENV: ""}, clear=False):
+            self.assertGreaterEqual(molina.request_concurrency(directory, [source_record_by_field]), 40)
+            self.assertGreaterEqual(bcbs_mi.request_concurrency(directory, [source_record_by_field]), 40)
+
+    def test_filter_slice_entries_validates_full_page_after_upper_boundary(self) -> None:
+        entries = [
+            {"resource": {"resourceType": "PractitionerRole", "id": "700000060"}},
+            {"resource": {"resourceType": "PractitionerRole", "id": "700000040"}},
+        ]
+        _kept_entries, _last_id, _has_crossed, is_monotonic = molina_partition._filter_slice_entries(
+            entries, "PractitionerRole", previous_id="700000000", hi_id="700000050"
+        )
+        self.assertFalse(is_monotonic)
 
 
 class MolinaPartitionScannerTest(unittest.IsolatedAsyncioTestCase):

@@ -205,12 +205,13 @@ def _filter_slice_entries(
     previous_id: str | None,
     hi_id: str | None,
 ) -> tuple[list[dict[str, Any]], str | None, bool, bool]:
-    """Validate strictly ascending IDs and retain entries with `id <= hi_id`.
+    """Validate strictly ascending IDs across the full page and retain entries with `id <= hi_id`.
 
     Returns `(kept_entries, last_kept_id, has_reached_boundary, is_monotonic)`.
     """
     kept_entries: list[dict[str, Any]] = []
-    last_id = previous_id
+    last_kept_id = previous_id
+    last_seen_id = previous_id
     has_reached_boundary = False
     for entry in entries:
         resource = entry.get("resource") if isinstance(entry, dict) else None
@@ -221,17 +222,19 @@ def _filter_slice_entries(
             if not has_reached_boundary:
                 kept_entries.append(entry)
             continue
-        if last_id is not None and resource_id <= last_id:
-            return kept_entries, last_id, has_reached_boundary, False
+        if last_seen_id is not None and resource_id <= last_seen_id:
+            return kept_entries, last_kept_id, has_reached_boundary, False
+        last_seen_id = resource_id
+        if has_reached_boundary:
+            continue
         if hi_id is not None and resource_id > hi_id:
             has_reached_boundary = True
-            break
+            continue
         kept_entries.append(entry)
-        last_id = resource_id
+        last_kept_id = resource_id
         if hi_id is not None and resource_id == hi_id:
             has_reached_boundary = True
-            break
-    return kept_entries, last_id, has_reached_boundary, True
+    return kept_entries, last_kept_id, has_reached_boundary, True
 
 
 async def _fetch_single_molina_attempt(
@@ -856,6 +859,8 @@ class _MolinaPartitionScanner:
         loop_state.seen_urls.add(url)
         outcome = await self._fetch_slice_page(loop_state, url)
         self.source_fetch_elapsed_ms += outcome.elapsed_ms
+        if outcome.retry_not_before and not self.retry_not_before:
+            self.retry_not_before = outcome.retry_not_before
         if slice_entry["s"] == "c" or self.stop_event.is_set():
             return "stop"
         if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
@@ -926,6 +931,9 @@ class _MolinaPartitionScanner:
                 while step_status == "continue" and loop_state.current_url and not self.stop_event.is_set():
                     await _check_cancelled(self.directory, self.request)
                     step_status = await self._step_slice_page(slice_entry, loop_state)
+                if loop_state.buffered_pages and slice_entry["s"] != "c":
+                    await _check_cancelled(self.directory, self.request)
+                    await self._flush_slice_buffer(slice_entry, loop_state.buffered_pages, is_force_exhausted=False)
             finally:
                 if loop_state.prefetch_task is not None:
                     await self._cancel_prefetch(loop_state.prefetch_task)
