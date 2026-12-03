@@ -1725,7 +1725,13 @@ interval, 1000-row pages across its six populated Plan-Net collections (`A6`),
 gateway-accepted browser `User-Agent` headers, durable checkpoints over
 server-issued `ct` continuations, and the primary-organization affiliation
 fallback in typed FHIR cell projection where `OrganizationAffiliation` omits
-`participatingOrganization`. The four public CareFirst BlueCross BlueShield
+`participatingOrganization`. The Massachusetts public Blue Cross directory uses
+gzipped 50-row pages across its five populated Plan-Net collections (`M5`),
+durable checkpoints over server-issued `cursorMark` continuations
+allowlist-rewritten from `myfindadoctor.bluecrossma.com` onto the canonical
+`openapi.bluecrossma.com` base, primary-organization affiliation fallback,
+latest-observation replay reduction, and short per-route proxy deferral on
+gateway HTTP 424 bursts. The four public CareFirst BlueCross BlueShield
 CMS Interop 1.0 directories (`carefirst-mapd`, `carefirst-egwp`,
 `carefirst-dsnp`, and `carefirst-chpmd`) use a 0.25-second shared interval,
 gzipped 250-row pages across their five Plan-Net collections (`M5`), browser

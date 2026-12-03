@@ -703,6 +703,7 @@ def _request_slots_type(directory, source_record, url):
         directory._is_url_within_api_base(url, directory.CIGNA_PROVIDER_DIRECTORY_BASE)
         or directory._is_url_within_api_base(url, directory.HUMANA_PROVIDER_DIRECTORY_BASE)
         or directory._is_url_within_api_base(url, directory.MOLINA_PROVIDER_DIRECTORY_BASE)
+        or directory._is_url_within_api_base(url, directory.source_selection.bcbs_ma.API_BASE)
     ):
         return _ProxiedAimdRequestSlots
     return AdaptiveRequestSlots
@@ -1478,6 +1479,8 @@ def source_fetch_response_class(
         return "transient_transport_error"
     if status_code == 423:
         return "transient_locked"
+    if status_code == 424:
+        return "transient_failed_dependency"
     if status_code == 429:
         return "transient_rate_limited"
     if status_code is not None and 500 <= status_code < 600:
