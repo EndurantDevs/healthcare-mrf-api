@@ -94,6 +94,17 @@ def _credential_url(url, pairs):
     return url + ("&" if "?" in url else "?") + urlencode(missing_by_name) if missing_by_name else url
 
 
+def is_humana_continuation_token_url(directory, url: str) -> bool:
+    """Detect Humana continuation URLs carrying the server-issued continuation token."""
+    canonical_url = directory._canonical_base(url)
+    humana_base = directory.HUMANA_PROVIDER_DIRECTORY_BASE
+    if not canonical_url or not (canonical_url == humana_base or canonical_url.startswith(f"{humana_base}/")):
+        return False
+    return any(
+        name.lower() == "_continuationtoken" for name, _value in parse_qsl(urlsplit(url).query, keep_blank_values=True)
+    )
+
+
 def _proxy_deferral(directory, source_record, base, url, fetch_result):
     """Return deferral kind and ISO boundary when one proxy route is rate-limited."""
     status_code, payload, error, _elapsed = fetch_result
@@ -102,11 +113,15 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
     if error is not None:
         return None, None
     is_humana_block = status_code == 403 and directory._is_humana_continuation_token_url(url)
+    is_selecthealth_block = (
+        status_code == 403 and base == directory.selecthealth.API_BASE and directory._has_fhir_continuation_query(url)
+    )
     is_throttled = status_code == 429 and base in {
         directory.HUMANA_PROVIDER_DIRECTORY_BASE,
         directory.CIGNA_PROVIDER_DIRECTORY_BASE,
+        directory.selecthealth.API_BASE,
     }
-    if not (is_humana_block or is_throttled):
+    if not (is_humana_block or is_selecthealth_block or is_throttled):
         return None, None
     delay = directory._source_retry_after_seconds(payload, max_delay_seconds=600.0)
     seconds = RATE_LIMIT_PROXY_COOLDOWN_SECONDS if delay is None else max(1.0, float(delay))

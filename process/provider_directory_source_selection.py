@@ -65,6 +65,7 @@ def full_refresh_page_counts(directory):
         directory.CARESOURCE_PROVIDER_DIRECTORY_BASE: 1000,
         directory.HAP_PROVIDER_DIRECTORY_BASE: 1000,
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
+        directory.selecthealth.API_BASE: 1000,
     }
 
 
@@ -74,6 +75,10 @@ def resource_timeout_mins(directory):
         **{(directory.anthem.API_BASE, resource_type): 180 for resource_type in directory.anthem.RESOURCES},
         **{
             (directory.pacificsource.API_BASE, resource_type): 90 for resource_type in directory.pacificsource.RESOURCES
+        },
+        **{
+            (directory.selecthealth.API_BASE, resource_type): directory.selecthealth.REQUEST_TIMEOUT_SECONDS
+            for resource_type in directory.selecthealth.RESOURCES
         },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
