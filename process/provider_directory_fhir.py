@@ -1461,7 +1461,7 @@ PROVIDER_DIRECTORY_RESOURCE_PAGE_COUNT_CAPS = {
         for resource_type in AETNA_COMMERCIAL_SUPPORTED_RESOURCES
     },
     **{(SCAN_PROVIDER_DIRECTORY_BASE, resource_type): 100 for resource_type in DEFAULT_RESOURCES},
-    **{(CIGNA_PROVIDER_DIRECTORY_BASE, resource_type): 100 for resource_type in DEFAULT_RESOURCES},
+    **{(CIGNA_PROVIDER_DIRECTORY_BASE, resource_type): 75 for resource_type in DEFAULT_RESOURCES},
     # UHC/Flex InsurancePlan accepts tiny pages but returns Azure 504s for
     # _count=10/100, so full imports must walk this resource one row at a time.
     (UHC_PROVIDER_DIRECTORY_BASE, "InsurancePlan"): 1,

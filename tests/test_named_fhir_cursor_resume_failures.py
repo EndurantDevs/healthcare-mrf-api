@@ -136,7 +136,9 @@ async def test_empty_molina_self_link_saves_one_terminal_page(
     scan = _RestPageHarness(monkeypatch, prefetch=False)
     previous_base = scan.source["api_base"]
     scan.source, scan.checkpoint_context = _molina_checkpoint_source(), _molina_checkpoint_context()
-    scan.urls = [url.replace(previous_base, scan.source["api_base"]) for url in scan.urls]
+    scan.urls = [
+        url.replace(previous_base, scan.source["api_base"]).replace("_count=75", "_count=100") for url in scan.urls
+    ]
     scan.responses = {
         scan.urls[0]: (
             200,
