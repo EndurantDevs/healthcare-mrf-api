@@ -550,5 +550,74 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Organization"
     }
+  },
+  {
+    "id": "bcbs-louisiana-public-provider-directory",
+    "org_name": "Blue Cross and Blue Shield of Louisiana",
+    "plan_name": null,
+    "api_base": "https://gateway.api.lablue.com/ProviderDirectory",
+    "source": "https://www.lablue.com/footer/third-party-apps",
+    "source_url": "https://www.lablue.com/footer/third-party-apps",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Carrier-native Louisiana Blue public Plan-Net directory; OrganizationAffiliation references the participating provider organization via OrganizationAffiliation.organization.",
+    "endpoint_insurance_plan": "https://gateway.api.lablue.com/ProviderDirectory/InsurancePlan",
+    "endpoint_location": "https://gateway.api.lablue.com/ProviderDirectory/Location",
+    "endpoint_organization": "https://gateway.api.lablue.com/ProviderDirectory/Organization",
+    "endpoint_organization_affiliation": "https://gateway.api.lablue.com/ProviderDirectory/OrganizationAffiliation",
+    "endpoint_practitioner": "https://gateway.api.lablue.com/ProviderDirectory/Practitioner",
+    "endpoint_practitioner_role": "https://gateway.api.lablue.com/ProviderDirectory/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://gateway.api.lablue.com/ProviderDirectory",
+      "provider_directory_confirmed_metadata_url": "https://gateway.api.lablue.com/ProviderDirectory/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.lablue.com/footer/third-party-apps",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 1000,
+        "Location": 1000,
+        "Organization": 1000,
+        "OrganizationAffiliation": 1000,
+        "Practitioner": 1000,
+        "PractitionerRole": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "Location",
+        "PractitionerRole",
+        "Practitioner",
+        "OrganizationAffiliation",
+        "Organization",
+        "InsurancePlan"
+      ],
+      "provider_directory_request_interval_seconds": 0.1,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Practitioner"
+    }
   }
 ]
