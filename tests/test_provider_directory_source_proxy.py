@@ -890,3 +890,125 @@ async def test_terminal_audit_retains_nonsecret_binding_and_cooldowns(monkeypatc
         serialized_terminal = json.dumps(terminal)
         for secret in ("synthetic=password", "synthetic%3Dpassword", "synthetic:synthetic"):
             assert secret not in serialized_terminal
+
+
+def _configure_source_proxy(monkeypatch, source_record):
+    base = source_record["canonical_api_base"]
+    parsed_origin = f"https://{base.split('://', 1)[1].split('/', 1)[0]}"
+    rules = [{"source_id": source_record["source_id"], "endpoint_scope": base, "use_proxy": True}]
+    monkeypatch.setenv(proxy.POLICY_ENV, json.dumps({"version": 1, "revision": "policy-1", "sources": rules}))
+    monkeypatch.setenv(
+        proxy.POOL_ENV,
+        json.dumps(
+            {
+                "version": 1,
+                "revision": "pool-1",
+                "proxies": [
+                    {
+                        "id": f"egress-{index}",
+                        "url": f"https://synthetic:synthetic%3Dpassword@127.0.0.1:{10000 + index}",
+                    }
+                    for index in range(1, 4)
+                ],
+            }
+        ),
+    )
+    monkeypatch.setenv(
+        adapter.BINDING_ENV,
+        json.dumps(
+            {
+                "source_id": source_record["source_id"],
+                "endpoint_scope": base,
+                "policy_revision": "policy-1",
+                "pool_revision": "pool-1",
+            }
+        ),
+    )
+    monkeypatch.setenv(
+        adapter.COOLDOWNS_ENV,
+        json.dumps({"version": 1, "pool_revision": "pool-1", "origin": parsed_origin, "cooldowns": []}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_humana_continuation_403_defers_blocked_proxy_and_rotates(monkeypatch):
+    humana_base = importer.HUMANA_PROVIDER_DIRECTORY_BASE
+    humana_source_by_field = {
+        "source_id": "synthetic-humana",
+        "canonical_api_base": humana_base,
+        "api_base": humana_base,
+        "auth_type": "none",
+    }
+    continuation_url = f"{humana_base}/Practitioner?_total=none&_count=100&_continuationToken=synthetic%2Btoken"
+    _configure_source_proxy(monkeypatch, humana_source_by_field)
+    async with scope(monkeypatch, [(403, None), (200, BUNDLE)], [humana_source_by_field]) as (run, session):
+        result = await importer._fetch_source_json_unpaced(humana_source_by_field, continuation_url, timeout=2)
+        assert result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert session.requests[0][1]["proxy"] != session.requests[1][1]["proxy"]
+        cooldowns = run.bindings[humana_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 1 and cooldowns[0]["retry_not_before"] is not None
+
+
+@pytest.mark.asyncio
+async def test_humana_cold_page_403_does_not_rotate_proxies(monkeypatch):
+    humana_base = importer.HUMANA_PROVIDER_DIRECTORY_BASE
+    humana_source_by_field = {
+        "source_id": "synthetic-humana",
+        "canonical_api_base": humana_base,
+        "api_base": humana_base,
+        "auth_type": "none",
+    }
+    start_url = f"{humana_base}/Practitioner?_total=none&_count=100"
+    _configure_source_proxy(monkeypatch, humana_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [humana_source_by_field]) as (run, session):
+        result = await importer._fetch_source_json_unpaced(humana_source_by_field, start_url, timeout=2)
+        assert result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[humana_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+async def test_cigna_429_defers_proxy_and_rotates(monkeypatch):
+    cigna_base = importer.CIGNA_PROVIDER_DIRECTORY_BASE
+    cigna_source_by_field = {
+        "source_id": "synthetic-cigna",
+        "canonical_api_base": cigna_base,
+        "api_base": cigna_base,
+        "auth_type": "none",
+    }
+    url = f"{cigna_base}/Organization?_count=75"
+    _configure_source_proxy(monkeypatch, cigna_source_by_field)
+    async with scope(
+        monkeypatch, [(429, {importer.SOURCE_RETRY_AFTER_FIELD: "120"}), (200, BUNDLE)], [cigna_source_by_field]
+    ) as (run, session):
+        result = await importer._fetch_source_json_unpaced(cigna_source_by_field, url, timeout=2)
+        assert result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert session.requests[0][1]["proxy"] != session.requests[1][1]["proxy"]
+        cooldowns = run.bindings[cigna_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 1 and cooldowns[0]["retry_not_before"] is not None
+
+
+@pytest.mark.asyncio
+async def test_humana_all_proxies_403_returns_403_with_retry_audit(monkeypatch):
+    humana_base = importer.HUMANA_PROVIDER_DIRECTORY_BASE
+    humana_source_by_field = {
+        "source_id": "synthetic-humana",
+        "canonical_api_base": humana_base,
+        "api_base": humana_base,
+        "auth_type": "none",
+    }
+    continuation_url = f"{humana_base}/Location?_total=none&_count=100&_continuationToken=synthetic%2Btoken"
+    _configure_source_proxy(monkeypatch, humana_source_by_field)
+    async with scope(monkeypatch, [(403, None), (403, None), (403, None)], [humana_source_by_field]) as (
+        run,
+        session,
+    ):
+        result = await importer._fetch_source_json_unpaced(humana_source_by_field, continuation_url, timeout=2)
+        assert result[:3] == (403, None, None)
+        assert len(session.requests) == 3
+        metrics_by_key = {}
+        run.attach_audit(metrics_by_key)
+        assert len(metrics_by_key["source_http_proxy"]["cooldowns"]["cooldowns"]) == 3
+        assert metrics_by_key["source_http_proxy"]["retry_not_before"] is not None

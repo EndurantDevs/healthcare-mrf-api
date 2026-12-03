@@ -13,6 +13,7 @@ from process.ext.source_http_proxy import POLICY_ENV, SourceProxyConfig, SourceP
 
 BINDING_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_BINDING_JSON"
 COOLDOWNS_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_COOLDOWNS_JSON"
+RATE_LIMIT_PROXY_COOLDOWN_SECONDS = 300
 _RUN = contextvars.ContextVar("provider_directory_source_proxy_run", default=None)
 # A partitioned scan may name its logical cursor so concurrent partitions spread across the pool.
 PARTITION_CURSOR_KEY = contextvars.ContextVar("provider_directory_source_proxy_partition_cursor", default=None)
@@ -91,6 +92,26 @@ def _credential_url(url, pairs):
         if not matches:
             missing_by_name[name] = value
     return url + ("&" if "?" in url else "?") + urlencode(missing_by_name) if missing_by_name else url
+
+
+def _proxy_deferral(directory, source_record, base, url, fetch_result):
+    """Return deferral kind and ISO boundary when one proxy route is rate-limited."""
+    status_code, payload, error, _elapsed = fetch_result
+    if directory._is_molina_quota_response(source_record, status_code, payload):
+        return "quota", directory._molina_quota_retry_not_before(source_record, status_code, payload)
+    if error is not None:
+        return None, None
+    is_humana_block = status_code == 403 and directory._is_humana_continuation_token_url(url)
+    is_throttled = status_code == 429 and base in {
+        directory.HUMANA_PROVIDER_DIRECTORY_BASE,
+        directory.CIGNA_PROVIDER_DIRECTORY_BASE,
+    }
+    if not (is_humana_block or is_throttled):
+        return None, None
+    delay = directory._source_retry_after_seconds(payload, max_delay_seconds=600.0)
+    seconds = RATE_LIMIT_PROXY_COOLDOWN_SECONDS if delay is None else max(1.0, float(delay))
+    boundary = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=seconds)).isoformat()
+    return "rate_limit", boundary.replace("+00:00", "Z")
 
 
 class SourceProxyRun:
@@ -275,15 +296,13 @@ class SourceProxyRun:
             )
             total_elapsed_ms += fetch_result[3]
             fetch_result = directory._source_fetch_result_with_elapsed(fetch_result, total_elapsed_ms)
-            is_quota = directory._is_molina_quota_response(source_record, fetch_result[0], fetch_result[1])
-            if not is_quota and fetch_result[2] != "ClientProxyConnectionError":
+            defer_kind, retry_not_before = _proxy_deferral(directory, source_record, base, url, fetch_result)
+            if defer_kind is None and fetch_result[2] != "ClientProxyConnectionError":
                 return fetch_result
             last_result = fetch_result
-            if is_quota:
-                binding.defer(
-                    selection.proxy_id,
-                    directory._molina_quota_retry_not_before(source_record, fetch_result[0], fetch_result[1]),
-                )
+            if defer_kind is not None:
+                binding.defer(selection.proxy_id, retry_not_before)
                 self._audit["cooldowns"] = binding.cooldown_snapshot()
-                self._last_quota[source_id] = directory._source_fetch_result_with_elapsed(fetch_result, 0)
+                if defer_kind == "quota":
+                    self._last_quota[source_id] = directory._source_fetch_result_with_elapsed(fetch_result, 0)
             await directory._pace_source_request(source_record)

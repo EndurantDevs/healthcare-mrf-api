@@ -17525,7 +17525,7 @@ def test_resource_start_url_caps_known_hundred_row_server_page_size():
         page_count=1000,
     )
 
-    assert url == (f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/HealthcareService?_count=100")
+    assert url == (f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/HealthcareService?_count=75")
 
 
 def test_aetna_commercial_resources_use_one_unfiltered_count_30_stream():
@@ -22689,8 +22689,8 @@ class _RestPageHarness:
     def __init__(self, monkeypatch, *, pages=2, prefetch=True):
         assert pages in {2, 3}
         base = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner"
-        self.urls = [f"{base}?_count=100"] + [
-            f"{base}?_getpages=page-{number}&_count=100" for number in range(2, pages + 1)
+        self.urls = [f"{base}?_count=75"] + [
+            f"{base}?_getpages=page-{number}&_count=75" for number in range(2, pages + 1)
         ]
         self.source = _cigna_checkpoint_source()
         self.checkpoint_context = _cigna_checkpoint_context("run_1")
@@ -24812,8 +24812,8 @@ async def test_pagination_retry_requires_verified_lineage_before_reset(
 async def test_fetch_resource_rows_checkpoints_only_after_page_write(
     monkeypatch, unit_source_factory, unit_checkpoint_catalog
 ):
-    start_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_count=100"
-    next_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_getpages=opaque&_count=100"
+    start_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_count=75"
+    next_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_getpages=opaque&_count=75"
     calls: list[str] = []
     events: list[tuple[str, Any]] = []
     load_checkpoint, fetch_source_json = _checkpoint_page_callbacks(
@@ -25736,8 +25736,8 @@ async def test_fetch_resource_rows_restarts_expired_resume_once(
     monkeypatch, unit_source_factory, unit_checkpoint_catalog
 ):
     """Restart one expired generic cursor and persist the replacement state."""
-    start_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_count=100"
-    resume_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_getpages=expired&_count=100"
+    start_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_count=75"
+    resume_url = f"{importer.CIGNA_PROVIDER_DIRECTORY_BASE}/Practitioner?_getpages=expired&_count=75"
     (
         requested_urls,
         saved_next_urls,
@@ -27938,7 +27938,7 @@ def test_cigna_resource_page_count_uses_live_hundred_row_bundles():
             "PractitionerRole",
             100,
         )
-        == 100
+        == 75
     )
     assert (
         importer._source_resource_page_count(
