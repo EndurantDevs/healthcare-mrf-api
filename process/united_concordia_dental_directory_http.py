@@ -110,6 +110,13 @@ def _pool_wait_seconds(retry_not_before: str | None) -> float:
     return max(_MIN_POOL_WAIT_SECONDS, min(_MAX_POOL_WAIT_SECONDS, remaining))
 
 
+class _UnitedConcordiaAdaptiveSlots(BeamAdaptiveSlots):
+    """AIMD concurrency limiter sized for the United Concordia proxy pool."""
+
+    MAX_CAPACITY = MAX_PROXY_CONCURRENCY
+    MAX_RPS_CEILING = MAX_REQUESTS_PER_SECOND
+
+
 class UnitedConcordiaHTTP:
     """Execute county and search GET requests with AIMD pacing over a verified proxy pool."""
 
@@ -146,7 +153,7 @@ class UnitedConcordiaHTTP:
         capacity = 1 if proxy_binding is None else MAX_PROXY_CONCURRENCY
         initial = 1 if proxy_binding is None else INITIAL_PROXY_CONCURRENCY
         fixed_interval = min_interval if proxy_binding is None else None
-        self.slots = BeamAdaptiveSlots(
+        self.slots = _UnitedConcordiaAdaptiveSlots(
             capacity=capacity,
             initial_limit=initial,
             max_rps=MAX_REQUESTS_PER_SECOND,

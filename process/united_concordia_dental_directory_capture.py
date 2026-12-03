@@ -7,7 +7,6 @@ import asyncio
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from itertools import batched
 from pathlib import Path
 
 import aiohttp
@@ -114,6 +113,7 @@ class _CaptureMetrics:
         self.total_networks = total_networks
         self.total_county_slices = 0
         self.completed_county_slices = 0
+        self.last_reported_slices = 0
         self.origin_requests = 0
         self.cached_requests = 0
         self.extra_pages = 0
@@ -123,10 +123,6 @@ class _CaptureMetrics:
 
 def _client_max_concurrency(http_client) -> int:
     return max(1, int(getattr(http_client, "max_concurrency", 1)))
-
-
-def _client_pipeline_concurrency(http_client) -> int:
-    return max(1, int(getattr(http_client, "pipeline_concurrency", _client_max_concurrency(http_client))))
 
 
 async def _fetch_counties_or_replay(
@@ -153,65 +149,26 @@ def _validate_page_window(query: CountyPageQuery, page):
     return page
 
 
-async def _fetch_pages_batch_or_replay(
-    batch_queries: tuple[CountyPageQuery, ...],
+async def _fetch_page_or_replay(
+    query: CountyPageQuery,
     store: UnitedConcordiaCaptureStore,
     http_client: UnitedConcordiaHTTP,
     metrics: _CaptureMetrics,
-    cancel_check,
 ):
-    """Fetch uncached county pages concurrently across proxy slots while preserving batch order."""
-    max_conc = _client_max_concurrency(http_client)
-    if len(batch_queries) <= 1 or max_conc <= 1:
-        pages = []
-        for query in batch_queries:
-            await cancel_check()
-            cached = store.lookup_page(query)
-            if cached is not None:
-                metrics.cached_requests += 1
-                decoded, _meta = cached
-                pages.append((query, _validate_page_window(query, parse_search_response(decoded))))
-            else:
-                decoded, raw, provenance = await http_client.get_county_page(query)
-                page = _validate_page_window(query, parse_search_response(decoded))
-                store.retain(raw, provenance)
-                metrics.origin_requests += 1
-                pages.append((query, page))
-        return pages
-    resolved_by_index = {}
-    pending_queries = []
-    for index, query in enumerate(batch_queries):
-        cached = store.lookup_page(query)
-        if cached is not None:
-            metrics.cached_requests += 1
-            decoded, _meta = cached
-            resolved_by_index[index] = (query, _validate_page_window(query, parse_search_response(decoded)))
-        else:
-            pending_queries.append((index, query))
-    gate = asyncio.Semaphore(max_conc)
-
-    async def _fetch_one(index: int, query: CountyPageQuery):
-        async with gate:
-            await cancel_check()
-            decoded, raw, provenance = await http_client.get_county_page(query)
-            page = _validate_page_window(query, parse_search_response(decoded))
-            store.retain(raw, provenance)
-            metrics.origin_requests += 1
-            return index, query, page
-
-    tasks = [asyncio.create_task(_fetch_one(index, query)) for index, query in pending_queries]
-    try:
-        for index, query, page in await asyncio.gather(*tasks):
-            resolved_by_index[index] = (query, page)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-    return [resolved_by_index[index] for index in range(len(batch_queries))]
+    """Return one validated county page from retained SQLite or origin HTTP."""
+    cached = store.lookup_page(query)
+    if cached is not None:
+        metrics.cached_requests += 1
+        decoded, _meta = cached
+        return _validate_page_window(query, parse_search_response(decoded))
+    decoded, raw, provenance = await http_client.get_county_page(query)
+    page = _validate_page_window(query, parse_search_response(decoded))
+    store.retain(raw, provenance, commit=False)
+    metrics.origin_requests += 1
+    return page
 
 
-async def _report_progress(callback, *, phase: str, metrics: _CaptureMetrics, accumulator, http_client=None):
+async def _report_progress(callback, *, phase: str, metrics: _CaptureMetrics, accumulator=None, http_client=None):
     if callback is None:
         return
     progress_map = {
@@ -222,8 +179,8 @@ async def _report_progress(callback, *, phase: str, metrics: _CaptureMetrics, ac
         "cached_requests": metrics.cached_requests,
         "extra_pages": metrics.extra_pages,
         "rows_captured": metrics.total_rows_captured,
-        "practitioners_observed": len(accumulator.practitioners),
-        "locations_observed": len(accumulator.locations),
+        "practitioners_observed": 0 if accumulator is None else len(accumulator.practitioners),
+        "locations_observed": 0 if accumulator is None else len(accumulator.locations),
     }
     if http_client is not None:
         progress_map["transport"] = http_client.transport_snapshot()
@@ -317,71 +274,120 @@ def _remaining_page_queries(first_query: CountyPageQuery, match_count: int):
         start = end + 1
 
 
-async def _fetch_remaining_pages(
+async def _capture_remaining_pages(
     first_query: CountyPageQuery,
     match_count: int,
     first_rows_len: int,
     store: UnitedConcordiaCaptureStore,
     client: UnitedConcordiaHTTP,
-    accumulator: UnitedConcordiaNormalizationAccumulator,
     metrics: _CaptureMetrics,
     cancel_check,
 ):
     captured_for_slice = first_rows_len
-    batch_size = _client_pipeline_concurrency(client)
-    for chunk in batched(_remaining_page_queries(first_query, match_count), batch_size):
+    for query in _remaining_page_queries(first_query, match_count):
         await cancel_check()
-        for query, page in await _fetch_pages_batch_or_replay(tuple(chunk), store, client, metrics, cancel_check):
-            metrics.extra_pages += 1
-            if page.match_count != match_count:
-                store.delete_county_slice(first_query.network_key, first_query.state, first_query.county)
-                require(False, "ucci_dental_county_total_changed")
-            _validate_page_window(query, page)
-            captured_for_slice += len(page.rows)
-            metrics.total_rows_captured += len(page.rows)
-            for provider_record in page.rows:
-                accumulator.ingest_row(first_query.network_key, provider_record)
+        page = await _fetch_page_or_replay(query, store, client, metrics)
+        metrics.extra_pages += 1
+        if page.match_count != match_count:
+            store.delete_county_slice(first_query.network_key, first_query.state, first_query.county)
+            require(False, "ucci_dental_county_total_changed")
+        captured_for_slice += len(page.rows)
+        metrics.total_rows_captured += len(page.rows)
     require(captured_for_slice == match_count, "ucci_dental_county_rows_incomplete")
+
+
+async def _capture_one_slice(
+    query: CountyPageQuery,
+    store: UnitedConcordiaCaptureStore,
+    client: UnitedConcordiaHTTP,
+    metrics: _CaptureMetrics,
+    cancel_check,
+):
+    await cancel_check()
+    page = await _fetch_page_or_replay(query, store, client, metrics)
+    metrics.total_rows_expected += page.match_count
+    metrics.total_rows_captured += len(page.rows)
+    if page.match_count > len(page.rows):
+        await _capture_remaining_pages(
+            query,
+            page.match_count,
+            len(page.rows),
+            store,
+            client,
+            metrics,
+            cancel_check,
+        )
+    metrics.completed_county_slices += 1
 
 
 async def _execute_county_sweeps(
     first_queries: tuple[CountyPageQuery, ...],
     store: UnitedConcordiaCaptureStore,
     client: UnitedConcordiaHTTP,
-    accumulator: UnitedConcordiaNormalizationAccumulator,
     metrics: _CaptureMetrics,
     *,
     progress_callback,
     cancel_check,
 ):
-    batch_size = _client_pipeline_concurrency(client)
-    last_reported = 0
-    for query_chunk in batched(first_queries, batch_size):
+    """Stream county slices through a continuous bounded worker pool without holding normalized RAM."""
+    worker_count = min(max(1, _client_max_concurrency(client)), len(first_queries))
+    query_iter = iter(first_queries)
+
+    async def _worker():
+        for query in query_iter:
+            await _capture_one_slice(query, store, client, metrics, cancel_check)
+            if metrics.completed_county_slices - metrics.last_reported_slices >= _PROGRESS_INTERVAL:
+                metrics.last_reported_slices = metrics.completed_county_slices
+                store.flush()
+                await _report_progress(progress_callback, phase="capturing", metrics=metrics, http_client=client)
+                await asyncio.sleep(0)
+
+    tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        store.flush()
+
+
+def _load_retained_page(store: UnitedConcordiaCaptureStore, query: CountyPageQuery):
+    cached = store.lookup_page(query)
+    require(cached is not None, "ucci_dental_retained_capture_required")
+    return _validate_page_window(query, parse_search_response(cached[0]))
+
+
+async def _normalize_captured_slices(
+    first_queries: tuple[CountyPageQuery, ...],
+    store: UnitedConcordiaCaptureStore,
+    cancel_check,
+) -> UnitedConcordiaNormalizationAccumulator:
+    """Replay retained SQLite pages in exact deterministic order into the compact M5 accumulator."""
+    accumulator = UnitedConcordiaNormalizationAccumulator()
+    replayed_pages = 0
+    await cancel_check()
+    for first_query in first_queries:
         await cancel_check()
-        batch_pages = await _fetch_pages_batch_or_replay(tuple(query_chunk), store, client, metrics, cancel_check)
-        for query, page in batch_pages:
-            _validate_page_window(query, page)
-            metrics.total_rows_expected += page.match_count
-            metrics.total_rows_captured += len(page.rows)
-            for provider_record in page.rows:
-                accumulator.ingest_row(query.network_key, provider_record)
-            if page.match_count > len(page.rows):
-                await _fetch_remaining_pages(
-                    query,
-                    page.match_count,
-                    len(page.rows),
-                    store,
-                    client,
-                    accumulator,
-                    metrics,
-                    cancel_check,
-                )
-            metrics.completed_county_slices += 1
-        if metrics.completed_county_slices - last_reported >= _PROGRESS_INTERVAL:
-            last_reported = metrics.completed_county_slices
-            await _report_progress(
-                progress_callback, phase="capturing", metrics=metrics, accumulator=accumulator, http_client=client
-            )
+        first_page = _load_retained_page(store, first_query)
+        for provider_record in first_page.rows:
+            accumulator.ingest_row(first_query.network_key, provider_record)
+        replayed_pages += 1
+        if replayed_pages % _PROGRESS_INTERVAL == 0:
+            await asyncio.sleep(0)
+        for extra_query in _remaining_page_queries(first_query, first_page.match_count):
+            await cancel_check()
+            extra_page = _load_retained_page(store, extra_query)
+            require(extra_page.match_count == first_page.match_count, "ucci_dental_county_total_changed")
+            for provider_record in extra_page.rows:
+                accumulator.ingest_row(first_query.network_key, provider_record)
+            replayed_pages += 1
+            if replayed_pages % _PROGRESS_INTERVAL == 0:
+                await asyncio.sleep(0)
+    await cancel_check()
+    return accumulator
 
 
 async def _noop_cancel():
@@ -409,7 +415,6 @@ async def _collect_with_session(
     progress_callback,
     cancel_check,
 ):
-    accumulator = UnitedConcordiaNormalizationAccumulator()
     metrics = _CaptureMetrics(len(jurisdictions), len(networks))
 
     async def _record_pause(boundary: str, cooldowns):
@@ -425,6 +430,7 @@ async def _collect_with_session(
         if options.http_client is None
         else None
     )
+    transport = None
     try:
         client = (
             UnitedConcordiaHTTP(owned_session, proxy_binding, pause=_record_pause, cancel_check=cancel_check)
@@ -445,19 +451,17 @@ async def _collect_with_session(
             first_queries,
             store,
             client,
-            accumulator,
             metrics,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
         )
-        await _report_progress(
-            progress_callback, phase="normalizing", metrics=metrics, accumulator=accumulator, http_client=client
-        )
         transport = client.transport_snapshot() if hasattr(client, "transport_snapshot") else None
-        return _finalize_capture(store, accumulator, metrics, transport=transport)
+        await _report_progress(progress_callback, phase="normalizing", metrics=metrics, http_client=client)
     finally:
         if owned_session is not None:
             await owned_session.close()
+    accumulator = await _normalize_captured_slices(first_queries, store, cancel_check)
+    return _finalize_capture(store, accumulator, metrics, transport=transport)
 
 
 async def capture_united_concordia_directory(

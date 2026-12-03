@@ -1062,7 +1062,7 @@ def _transition_candidate_document(stored_document, old_storage, new_storage):
 def _is_unstarted_named_binding(binding):
     """Recognize a named loading candidate before any input batch or conversion."""
     return (
-        binding["contract"] == NAMED_ISOLATED_CONTRACT
+        binding["contract"] in NAMED_CONTRACTS
         and binding["ordinal"] == 0
         and binding["resets"] in ({}, {"*": 0})
         and binding["relationship_sha256"] is None
@@ -2155,7 +2155,7 @@ async def has_empty_isolated_vsp_storage(directory, candidate, header):
 async def has_empty_named_root_storage(directory, candidate, header):
     """Prove named loading storage is empty under the worker's admission lock."""
     binding = _json(header["candidate_storage_json"])
-    if type(binding) is not dict or binding.get("contract") != NAMED_ISOLATED_CONTRACT:
+    if type(binding) is not dict or binding.get("contract") not in NAMED_CONTRACTS:
         return False
     identity = candidate_identity(directory, candidate)
     if named_source_resources(identity["metadata"]["source_ids"]) is not None:
@@ -2203,7 +2203,7 @@ def _is_unpublished_failed_locator_header(header_by_field, candidate):
 async def has_reclaimable_failed_locator_storage(directory, candidate, header):
     """Prove a failed unpublished locator candidate holds only isolated private storage."""
     binding = _json(header["candidate_storage_json"])
-    if type(binding) is not dict or binding.get("contract") != NAMED_ISOLATED_CONTRACT:
+    if type(binding) is not dict or binding.get("contract") not in NAMED_CONTRACTS:
         return False
     identity = candidate_identity(directory, candidate)
     if named_source_resources(identity["metadata"]["source_ids"]) is not None:
@@ -2245,7 +2245,7 @@ async def reclaim_failed_locator_storage(directory, candidate):
         _require(_is_unpublished_failed_locator_header(header_by_field, candidate), "locator_reclaim_state_changed")
         previous = _binding_json(header_by_field["candidate_storage_json"], policy.schema)
         _require(
-            type(previous) is dict and previous.get("contract") == NAMED_ISOLATED_CONTRACT,
+            type(previous) is dict and previous.get("contract") in NAMED_CONTRACTS,
             "locator_reclaim_contract_invalid",
         )
         _validate_binding(previous, identity, phases=("loading", "prepared"))
@@ -2261,8 +2261,15 @@ async def reclaim_failed_locator_storage(directory, candidate):
             "WHERE dataset_id=$1",
             candidate.dataset_id,
         )
-        fresh_tables = await _create_source_input_heaps(connection, policy, identity, by_name=True)
-        fresh_binding = _new_source_binding(identity, fresh_tables, isolated, publisher, None)
+        payload_format = getattr(isolated, "payload_format", None)
+        if payload_format is not None:
+            compact_storage.require_source_identity(identity, payload_format=payload_format)
+        fresh_tables = (
+            await compact_storage.create_inputs(connection, policy, payload_format=payload_format)
+            if payload_format is not None
+            else await _create_source_input_heaps(connection, policy, identity, by_name=True)
+        )
+        fresh_binding = _new_source_binding(identity, fresh_tables, isolated, publisher, payload_format)
         await _store(connection, policy, identity, previous, fresh_binding)
         updated = await connection.execute(
             f"UPDATE {header_relation} SET resource_count=0 WHERE dataset_id=$1 AND status='failed' AND NOT is_current",

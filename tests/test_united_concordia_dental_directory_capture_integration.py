@@ -428,3 +428,186 @@ def test_import_group_persists_m5_resources_with_proxy_transport(monkeypatch, tm
     assert all(diagnostics[family]["complete"] is True for family in RESOURCE_TYPES)
     actual_count_by_model = {model: len(parsed_items) for model, parsed_items in persisted_by_model.items()}
     assert actual_count_by_model == _expected_model_counts(directory_mod, written)
+
+
+_COMPACT_TABLE_SUFFIXES = (
+    ("resource_input", "ri"),
+    ("witness_input", "wi"),
+    ("resource_aliases", "ra"),
+    ("resource_body_blocks", "rb"),
+    ("resource_shared_bodies", "sb"),
+    ("resource_shared_body_index", "si"),
+    ("resource_reference_sets", "rs"),
+    ("resource_reference_tokens", "rt"),
+)
+
+
+def _compact_v2_binding_and_header(compact_payload, source_storage, schema, identity_by_field, tables_by_kind):
+    """Build synthetic failed compact-v2 binding and header dictionaries."""
+    binding_by_field = {
+        "contract": source_storage.NAMED_COMPACT_CONTRACT,
+        "payload_format": compact_payload.COMPACT_V2_FORMAT,
+        "identity": identity_by_field,
+        "phase": "loading",
+        "ordinal": 0,
+        "resets": {"*": 0},
+        "tables": tables_by_kind,
+        "auxiliary": None,
+        "relationship_sha256": None,
+        "storage": {"catalog_schema": "mrf", "storage_schema": schema},
+        "admission": None,
+    }
+    header_by_field = {
+        "endpoint_id": identity_by_field["endpoint_id"],
+        "acquisition_root_run_id": identity_by_field["acquisition_root_run_id"],
+        "import_run_id": identity_by_field["acquisition_root_run_id"],
+        "status": "failed",
+        "is_current": False,
+        "resource_count": 0,
+        "published_at": None,
+        "validated_at": None,
+        "dataset_hash": None,
+        "completion_proof_json": None,
+        "completion_proof_sha256": None,
+        "candidate_storage_json": binding_by_field,
+    }
+    return binding_by_field, header_by_field
+
+
+def _compact_v2_retry_fixture(compact_payload, source_storage):
+    """Build a synthetic failed compact-v2 locator candidate fixture."""
+    schema = "fhir_example_compact_v1"
+    dataset_id, endpoint_id, root_run_id = "pdds_" + "a" * 64, "b" * 64, "run_" + "1" * 32
+    checkpoint = SimpleNamespace(
+        source_ids=(SOURCE_ID,),
+        canonical_api_base=ENDPOINT_SCOPE,
+        retry_of_run_id=root_run_id,
+        acquisition_root_run_id=root_run_id,
+        owner_run_id="run_" + "2" * 32,
+    )
+    candidate = SimpleNamespace(
+        dataset_id=dataset_id,
+        endpoint_id=endpoint_id,
+        acquisition_root_run_id=root_run_id,
+        selected_resources=RESOURCE_TYPES,
+        expected_resources=RESOURCE_TYPES,
+        source_ids=(SOURCE_ID,),
+        checkpoint_context=checkpoint,
+    )
+    identity_by_field = {
+        "dataset_id": dataset_id,
+        "endpoint_id": endpoint_id,
+        "acquisition_root_run_id": root_run_id,
+        "metadata": {"source_ids": [SOURCE_ID]},
+    }
+    tables_by_kind = {
+        kind: {"schema": schema, "name": f"pdgs_{'c' * 32}_{suffix}"} for kind, suffix in _COMPACT_TABLE_SUFFIXES
+    }
+    binding_by_field, header_by_field = _compact_v2_binding_and_header(
+        compact_payload, source_storage, schema, identity_by_field, tables_by_kind
+    )
+    return SimpleNamespace(
+        schema=schema,
+        candidate=candidate,
+        identity_by_field=identity_by_field,
+        tables_by_kind=tables_by_kind,
+        binding_by_field=binding_by_field,
+        header_by_field=header_by_field,
+    )
+
+
+def _wire_compact_v2_storage(monkeypatch, source_storage, fixture, executed_statements):
+    """Patch isolated owner transaction and validation hooks for compact-v2 unit tests."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from process.provider_directory_source_storage_binding import CompactV2FHIRSourceStorage
+
+    async def fake_execute(sql, *args):
+        executed_statements.append((sql, args))
+        return "UPDATE 1"
+
+    fake_conn = SimpleNamespace(
+        fetchrow=AsyncMock(return_value=fixture.header_by_field),
+        fetchval=AsyncMock(return_value=False),
+        execute=AsyncMock(side_effect=fake_execute),
+    )
+    fake_policy = SimpleNamespace(schema=fixture.schema)
+    fake_isolated = CompactV2FHIRSourceStorage(catalog_schema="mrf", storage_schema=fixture.schema)
+    fake_publisher = SimpleNamespace(connection=fake_conn, policy=fake_policy, storage_binding=fake_isolated)
+
+    @asynccontextmanager
+    async def fake_owner_tx(_db):
+        yield fake_publisher
+
+    monkeypatch.setattr(source_storage, "source_owner_transaction", fake_owner_tx)
+    monkeypatch.setattr(source_storage, "candidate_identity", lambda *_args: fixture.identity_by_field)
+    monkeypatch.setattr(source_storage, "_require_candidate_storage", lambda *_args: fake_isolated)
+    monkeypatch.setattr(source_storage, "_validate_binding", lambda *_args, **_kw: None)
+    monkeypatch.setattr(source_storage, "_verify_tables", AsyncMock())
+    monkeypatch.setattr(source_storage, "_verify_transition_inputs", AsyncMock())
+    return SimpleNamespace(db=object()), fake_conn, fake_policy
+
+
+@pytest.mark.asyncio
+async def test_compact_v2_failed_locator_retry_proves_empty_storage(monkeypatch):
+    """Allow empty-orphan and stopped-binding checks on compact-v2 named locator storage."""
+    from unittest.mock import AsyncMock
+
+    from process import provider_directory_compact_payload as compact_payload
+    from process import provider_directory_generic_source_storage as source_storage
+
+    fixture = _compact_v2_retry_fixture(compact_payload, source_storage)
+    fake_dir, fake_conn, fake_policy = _wire_compact_v2_storage(monkeypatch, source_storage, fixture, [])
+    monkeypatch.setattr(failure_control, "_committed_resource_count", AsyncMock(return_value=0))
+
+    assert await source_storage.has_empty_named_root_storage(fake_dir, fixture.candidate, fixture.header_by_field)
+    assert await source_storage.has_reclaimable_failed_locator_storage(
+        fake_dir, fixture.candidate, fixture.header_by_field
+    )
+    assert (
+        await failure_control._validated_stopped_locator_binding(
+            fake_conn,
+            fake_policy,
+            fixture.binding_by_field,
+            fixture.candidate.dataset_id,
+            fixture.candidate.endpoint_id,
+            fixture.candidate.acquisition_root_run_id,
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_compact_v2_failed_locator_retry_reclaims_heaps(monkeypatch):
+    """Drop old compact-v2 heaps and recreate compact-v2 inputs when reclaiming a failed locator."""
+    from unittest.mock import AsyncMock
+
+    from process import provider_directory_compact_payload as compact_payload
+    from process import provider_directory_compact_source_storage as compact_storage
+    from process import provider_directory_generic_source_storage as source_storage
+
+    fixture = _compact_v2_retry_fixture(compact_payload, source_storage)
+    executed_statements = []
+    fake_dir, fake_conn, fake_policy = _wire_compact_v2_storage(
+        monkeypatch, source_storage, fixture, executed_statements
+    )
+    fresh_tables_by_kind = {
+        kind: {"schema": fixture.schema, "name": table_info["name"].replace("c" * 32, "d" * 32)}
+        for kind, table_info in fixture.tables_by_kind.items()
+    }
+    fresh_binding_by_field = {**fixture.binding_by_field, "tables": fresh_tables_by_kind}
+    create_compact = AsyncMock(return_value=fresh_tables_by_kind)
+    store_mock = AsyncMock()
+    monkeypatch.setattr(compact_storage, "require_source_identity", lambda *_args, **_kw: None)
+    monkeypatch.setattr(compact_storage, "create_inputs", create_compact)
+    monkeypatch.setattr(source_storage, "_new_source_binding", lambda *_args, **_kw: fresh_binding_by_field)
+    monkeypatch.setattr(source_storage, "_store", store_mock)
+
+    assert await source_storage.reclaim_failed_locator_storage(fake_dir, fixture.candidate) == fresh_binding_by_field
+    create_compact.assert_awaited_once_with(fake_conn, fake_policy, payload_format=compact_payload.COMPACT_V2_FORMAT)
+    drop_statements = [sql for sql, _args in executed_statements if sql.startswith("DROP TABLE ")]
+    assert len(drop_statements) == len(fixture.tables_by_kind)
+    store_mock.assert_awaited_once_with(
+        fake_conn, fake_policy, fixture.identity_by_field, fixture.binding_by_field, fresh_binding_by_field
+    )

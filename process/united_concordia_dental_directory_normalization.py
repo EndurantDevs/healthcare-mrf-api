@@ -340,8 +340,7 @@ class UnitedConcordiaNormalizationAccumulator:
         self.practices: dict[str, dict] = {}
         self.affiliations: dict[tuple[str, str], set[str]] = {}
         self.practitioners: dict[str, dict] = {}
-        self.roles: dict[tuple[str, str], dict] = {}
-        self.network_trackers: dict[str, dict[str, set]] = {}
+        self.roles: dict[tuple[str, str, str], dict] = {}
         self.stats: Counter[str] = Counter()
 
     def _valid_npi(self, row: dict) -> str | None:
@@ -456,11 +455,6 @@ class UnitedConcordiaNormalizationAccumulator:
         location_id = self._record_location(loc_key, provider_record, group_name=name)
         practice_org_id = self._record_practice(name or f"Practice {npi}", npi=npi, provider_id=provider_id)
         self.affiliations.setdefault((practice_org_id, location_id), set()).add(network_key)
-        tracker = self.network_trackers.setdefault(
-            network_key, {"locations": set(), "practitioners": set(), "roles": set(), "organizations": set()}
-        )
-        tracker["locations"].add(location_id)
-        tracker["organizations"].add(practice_org_id)
 
     def _record_individual_role(
         self,
@@ -469,7 +463,6 @@ class UnitedConcordiaNormalizationAccumulator:
         location_id: str,
         provider_record: dict,
         associations: list,
-        tracker: dict[str, set],
     ):
         practice_org_ids = []
         for assoc in associations:
@@ -481,7 +474,6 @@ class UnitedConcordiaNormalizationAccumulator:
             practice_org_id = self._record_practice(assoc_name, provider_id=clean_text(assoc.get("providerId")))
             practice_org_ids.append(practice_org_id)
             self.affiliations.setdefault((practice_org_id, location_id), set()).add(network_key)
-            tracker["organizations"].add(practice_org_id)
         role_org_targets = tuple(dict.fromkeys(practice_org_ids)) or ("",)
         accepting = _parse_flag(clean_text(provider_record.get("acceptingPatients")))
         telehealth = _parse_flag(clean_text(provider_record.get("telehealth")))
@@ -507,7 +499,6 @@ class UnitedConcordiaNormalizationAccumulator:
                     telehealth if role_by_field["telehealth"] is None else (role_by_field["telehealth"] or telehealth)
                 )
             role_by_field["specialties"].update(spec_codes)
-            tracker["roles"].add(role_key)
 
     def ingest_row(self, network_key: str, provider_record: dict):
         """Ingest one verified provider-at-location row for a known UCD network."""
@@ -543,12 +534,7 @@ class UnitedConcordiaNormalizationAccumulator:
         )
         location_id = self._record_location(loc_key, provider_record, group_name=first_assoc_name)
         self._record_practitioner(practitioner_id, npi, provider_id, provider_record)
-        tracker = self.network_trackers.setdefault(
-            network_key, {"locations": set(), "practitioners": set(), "roles": set(), "organizations": set()}
-        )
-        tracker["locations"].add(location_id)
-        tracker["practitioners"].add(practitioner_id)
-        self._record_individual_role(network_key, practitioner_id, location_id, provider_record, associations, tracker)
+        self._record_individual_role(network_key, practitioner_id, location_id, provider_record, associations)
 
     def iter_family(self, family: str):
         """Yield sorted FHIR resources for one M5 family in canonical ID order."""
@@ -593,15 +579,30 @@ class UnitedConcordiaNormalizationAccumulator:
         raise ValueError(f"ucci_dental_family_unknown:{family}")
 
     def network_counts(self) -> dict[str, dict]:
-        """Return per-network resource summary counts for the capture proof."""
+        """Return per-network resource summary counts computed from normalized state."""
+        locations_by_net: dict[str, set[str]] = {}
+        practitioners_by_net: dict[str, set[str]] = {}
+        roles_by_net: Counter[str] = Counter()
+        orgs_by_net: dict[str, set[str]] = {}
+        for (practitioner_id, location_id, practice_org_id), role_state in self.roles.items():
+            for net_key in role_state["networks"]:
+                locations_by_net.setdefault(net_key, set()).add(location_id)
+                practitioners_by_net.setdefault(net_key, set()).add(practitioner_id)
+                roles_by_net[net_key] += 1
+                if practice_org_id:
+                    orgs_by_net.setdefault(net_key, set()).add(practice_org_id)
+        for (practice_org_id, location_id), nets in self.affiliations.items():
+            for net_key in nets:
+                locations_by_net.setdefault(net_key, set()).add(location_id)
+                orgs_by_net.setdefault(net_key, set()).add(practice_org_id)
         return {
             NETWORK_BY_KEY[net_key].org_id: {
                 "network_key": net_key,
                 "network_name": NETWORK_BY_KEY[net_key].display_name,
-                "locations": len(tracker["locations"]),
-                "practitioners": len(tracker["practitioners"]),
-                "practitioner_roles": len(tracker["roles"]),
-                "organizations": len(tracker["organizations"]),
+                "locations": len(locations_by_net.get(net_key, ())),
+                "practitioners": len(practitioners_by_net.get(net_key, ())),
+                "practitioner_roles": roles_by_net[net_key],
+                "organizations": len(orgs_by_net.get(net_key, ())),
             }
-            for net_key, tracker in sorted(self.network_trackers.items())
+            for net_key in sorted(self.active_networks)
         }
