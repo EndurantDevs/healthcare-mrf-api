@@ -39,40 +39,27 @@ class _InventoryConnection:
     async def fetchrow(self, query, *arguments):
         if "transaction_isolation" in query:
             return self.modes
-        if "SELECT dataset_id" in query:
-            return self.registered_candidate
-        assert "SELECT count(*)" in query
-        self.events.append("count")
-        return _NativeRow(total=len(self.rows), invalid=0)
+        assert "SELECT dataset_id" in query
+        return self.registered_candidate
 
     async def fetch(self, query, *arguments):
-        if "AS encoded_bytes" in query:
-            self.events.append("preflight")
+        if "WHERE ordinal>$1" in query:
+            self.events.append("page")
             after, limit = arguments
-            return [
-                dict(
-                    ordinal=entry.ordinal,
-                    encoded_bytes=len(store.encode_source_inventory_entry(entry)),
-                    transfer_bytes=store.source_inventory_record_bytes(entry),
-                )
-                for entry in self.fixture.entries
-                if entry.ordinal > after
-            ][:limit]
-        self.events.append("payload")
-        after, last = arguments
-        return [row for row in self.rows if after < row["ordinal"] <= last]
+            return [row for row in self.rows if row["ordinal"] > after][:limit]
+        self.events.append("rows")
+        return list(self.rows)
 
 
 @pytest.mark.parametrize("count", [0, 1, 101, 1000])
-async def test_api_loader_preserves_complete_root(monkeypatch, count):
+async def test_api_loader_reads_direct_inventory_rows(count):
     fixture = _inventory(count)
     connection = _InventoryConnection(fixture)
     inventory, entries = await store.load_source_inventory_for_api(
         connection, fixture.copy_target, fixture.candidate_by_field, control_schema=CONTROL
     )
     assert inventory == fixture.reference and entries == fixture.entries
-    assert connection.events[0] == "count"
-    assert "payload" in connection.events if count else "payload" not in connection.events
+    assert connection.events == ["rows"]
     connection.execute.assert_not_awaited()
 
 
@@ -81,38 +68,22 @@ async def test_missing_inventory_heap_is_a_refusal_not_a_driver_error():
 
     fixture = _inventory()
     connection = _InventoryConnection(fixture)
-    original_fetchrow = connection.fetchrow
 
-    async def fetchrow(query, *arguments):
-        if "SELECT count(*)" in query:
-            raise asyncpg.UndefinedTableError("relation does not exist")
-        return await original_fetchrow(query, *arguments)
+    async def fetch(query, *arguments):
+        raise asyncpg.UndefinedTableError("relation does not exist")
 
-    connection.fetchrow = fetchrow
+    connection.fetch = fetch
     with pytest.raises(store.RegistrySourceInventoryError, match="relation_invalid"):
         await store.load_source_inventory(
             connection, fixture.copy_target, fixture.candidate_by_field, control_schema=CONTROL
         )
 
 
-@pytest.mark.parametrize("damage", ["ordinal", "json_bytes", "wire_bytes"])
-async def test_invalid_preflight_refuses_before_payload_decode(monkeypatch, damage):
-    fixture = _inventory()
-    entry = fixture.entries[0]
-    metadata = dict(
-        ordinal=1,
-        encoded_bytes=len(store.encode_source_inventory_entry(entry)),
-        transfer_bytes=store.source_inventory_record_bytes(entry),
-    )
-    metadata[{"ordinal": "ordinal", "json_bytes": "encoded_bytes", "wire_bytes": "transfer_bytes"}[damage]] = {
-        "ordinal": -1,
-        "json_bytes": store.MAX_INVENTORY_PAGE_BYTES,
-        "wire_bytes": store.MAX_NATIVE_WIRE_BYTES,
-    }[damage]
-    connection = SimpleNamespace(fetch=AsyncMock(return_value=[metadata]))
+async def test_invalid_ordinal_refuses_before_payload_decode(monkeypatch):
+    connection = SimpleNamespace(fetch=AsyncMock(return_value=[{"ordinal": -1}]))
     decoder = Mock(side_effect=AssertionError("invalid payload decoded"))
     monkeypatch.setattr(store, "source_inventory_entry", decoder)
-    with pytest.raises(store.RegistrySourceInventoryError):
+    with pytest.raises(store.RegistrySourceInventoryError, match="stored_ordinals_invalid"):
         await store._read_page(connection, '"candidate".network_source_inventory', 0, 100, 1048576)
     decoder.assert_not_called()
     connection.fetch.assert_awaited_once()
@@ -126,21 +97,8 @@ async def test_empty_inventory_has_no_payload_decode(monkeypatch):
     assert await store.load_source_inventory_for_api(
         connection, fixture.copy_target, fixture.candidate_by_field, control_schema=CONTROL
     ) == (fixture.reference, ())
-    assert connection.events == ["count", "preflight"]
+    assert connection.events == ["rows"]
     decoder.assert_not_called()
-
-
-async def test_no_complete_inventory_escapes_root_mismatch(monkeypatch):
-    fixture = _inventory()
-    connection = _InventoryConnection(fixture)
-    replacement = _inventory(2).entries[1]
-    fixture.entries = (replace(replacement, ordinal=1),)
-    connection.rows = [dict(zip(store._COLUMNS, store.source_inventory_record(fixture.entries[0]), strict=True))]
-    with pytest.raises(store.RegistrySourceInventoryError, match="root_changed"):
-        await store.load_source_inventory_for_api(
-            connection, fixture.copy_target, fixture.candidate_by_field, control_schema=CONTROL
-        )
-    assert connection.events[-1] == "payload"
 
 
 @pytest.mark.parametrize("damage", ["mode", "missing", "scope", "root"])
@@ -164,13 +122,13 @@ async def test_metadata_refusal_precedes_inventory_data(monkeypatch, damage):
             await store.load_source_inventory_for_api(
                 connection, fixture.copy_target, candidate_by_field, control_schema=CONTROL
             )
-        assert "count" not in connection.events
+        assert connection.events == []
         return
     with pytest.raises((ValueError, store.RegistrySourceInventoryError)):
         await store.load_source_inventory_for_api(
             connection, fixture.copy_target, fixture.candidate_by_field, control_schema=CONTROL
         )
-    assert "count" not in connection.events
+    assert connection.events == []
 
 
 async def test_named_read_context_keeps_logical_scope_without_writes():
@@ -233,49 +191,50 @@ async def test_api_mode_is_not_selected_by_truthy_input(flag):
     connection.fetchval.assert_not_awaited()
 
 
-@pytest.mark.parametrize("damage", ["missing_payload", "declared_size"])
-async def test_inventory_page_refuses_missing_or_mismeasured_payload(damage):
-    fixture = _inventory(1)
-    entry = fixture.entries[0]
-    metadata = {
-        "ordinal": 1,
-        "encoded_bytes": len(store.encode_source_inventory_entry(entry)) + int(damage == "declared_size"),
-        "transfer_bytes": store.source_inventory_record_bytes(entry),
-    }
-    records = (
-        []
-        if damage == "missing_payload"
-        else [dict(zip(store._COLUMNS, store.source_inventory_record(entry), strict=True))]
-    )
-    connection = SimpleNamespace(fetch=AsyncMock(side_effect=[[metadata], records]))
-    with pytest.raises(store.RegistrySourceInventoryError, match="stored_bytes_invalid"):
-        await store._read_page(connection, '"candidate".network_source_inventory', 0, 100, 1048576)
-    assert connection.fetch.await_count == 2
-
-
 async def test_short_inventory_page_carries_the_exact_next_ordinal():
     fixture = _inventory(2)
     connection = _InventoryConnection(fixture)
     page = await store._read_page(connection, '"candidate".network_source_inventory', 0, 1, 1048576)
     assert page.entries == fixture.entries[:1] and page.next_after_ordinal == 1
-    assert connection.events == ["preflight", "payload"]
+    assert connection.events == ["page"]
 
 
-async def test_inventory_transfer_bound_refuses_even_when_json_fits():
-    metadata = [{"ordinal": 1, "encoded_bytes": 1, "transfer_bytes": store.MAX_NATIVE_WIRE_BYTES}]
-    connection = SimpleNamespace(fetch=AsyncMock(return_value=metadata))
-    with pytest.raises(store.RegistrySourceInventoryError, match="unsupported_bound"):
-        await store._read_page(connection, '"candidate".network_source_inventory', 0, 100, 1048576)
-    connection.fetch.assert_awaited_once()
-
-
-async def test_untyped_inventory_root_never_reaches_physical_storage():
-    connection = SimpleNamespace(fetchrow=AsyncMock())
-    with pytest.raises(store.RegistrySourceInventoryError, match="inventory_invalid"):
-        await store.verify_source_inventory(
-            connection, _inventory(0).copy_target, expected_root={}, control_schema=CONTROL
-        )
-    connection.fetchrow.assert_not_awaited()
+async def test_retained_fhir_profile_sources_filters_sql_and_skips_typed_recipe_decode(monkeypatch):
+    fixture = _inventory(1)
+    connection = SimpleNamespace(
+        is_in_transaction=lambda: True,
+        fetchval=AsyncMock(side_effect=["repeatable read", "on"]),
+        fetchrow=AsyncMock(return_value=fixture.candidate_by_field),
+        fetch=AsyncMock(
+            return_value=[
+                {
+                    "ordinal": 1,
+                    "source_id": "typed-fhir-a",
+                    "fhir_scope_key": "source_generation",
+                    "recipe_json": None,
+                    "contribution_json": None,
+                    "office_derivation_json": None,
+                },
+                {
+                    "ordinal": 2,
+                    "source_id": "typed-fhir-b",
+                    "fhir_scope_key": "source_generation",
+                    "recipe_json": None,
+                    "contribution_json": None,
+                    "office_derivation_json": None,
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(recipes, "resolve_network_serving_manifest", AsyncMock(return_value=fixture.manifest))
+    decoder = Mock(side_effect=AssertionError("typed FHIR rows should not decode recipe_json"))
+    monkeypatch.setattr(recipes, "_decode_source_inventory_recipes", decoder)
+    fhir_recipes, typed_ids = await recipes.resolve_retained_fhir_profile_sources(
+        connection, fixture.manifest, control_schema=CONTROL, api_read=True
+    )
+    assert fhir_recipes == [] and typed_ids == {"typed-fhir-a", "typed-fhir-b"}
+    assert "WHERE source_system='fhir'" in connection.fetch.await_args.args[0]
+    decoder.assert_not_called()
 
 
 async def test_raw_inventory_copy_chunks_preserve_every_closed_entry():

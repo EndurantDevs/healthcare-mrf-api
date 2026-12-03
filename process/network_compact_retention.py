@@ -113,25 +113,20 @@ def _page_sql(namespace):
 
 
 async def _retirement_inventory(connection, candidate):
-    """Fold immutable inventory data while the caller fences logical control metadata before and after."""
+    """Read immutable inventory rows while the caller fences logical control metadata before and after."""
     from process.registry_source_contribution_artifacts import _artifact_copy_target
-    from process.registry_source_inventory_contract import MAX_INVENTORY_PAGE_BYTES
     from process.registry_source_inventory_reference import verify_source_recipe_metadata
-    from process.registry_source_inventory_store import _fold_inventory, _relation
+    from process.registry_source_inventory_store import _read_inventory_entries, _relation
 
     reference = verify_source_recipe_metadata(candidate).inventory
     if reference is None:
         return None
-    entries = []
-    await _fold_inventory(
+    entries = await _read_inventory_entries(
         connection,
         _relation(_artifact_copy_target(candidate)),
-        reference.root,
-        100,
-        MAX_INVENTORY_PAGE_BYTES,
-        entries.append,
+        expected_count=reference.root.entry_count,
     )
-    return reference, tuple(entries)
+    return reference, entries
 
 
 async def _source_fact_dependencies(connection, candidate, schema, inventory_data):

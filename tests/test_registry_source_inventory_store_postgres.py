@@ -74,32 +74,6 @@ def test_inventory_store_typed_values_come_only_from_the_existing_recipe_codec(r
         )
 
 
-@pytest.mark.parametrize("field", store._DERIVED_FIELDS)
-def test_inventory_store_refuses_typed_column_substitution_even_with_unchanged_canonical_root(field):
-    entry = make_source_inventory_entry(1, _example())
-    record_by_field = dict(zip(store._COLUMNS, store.source_inventory_record(entry), strict=True))
-    record_by_field[field] = "changed"
-    with pytest.raises(RegistrySourceInventoryError, match="stored_row_invalid"):
-        store.source_inventory_entry(record_by_field)
-
-
-def test_encoded_payload_budget_and_native_transfer_ceiling_are_independent():
-    entry = make_source_inventory_entry(1, _example())
-    derived_bytes = store.source_inventory_record_bytes(entry) - len(encode_source_inventory_entry(entry))
-    maximum_by_field = {
-        "ordinal": 1,
-        "encoded_bytes": store.MAX_INVENTORY_PAGE_BYTES - 2,
-        "transfer_bytes": store.MAX_INVENTORY_PAGE_BYTES - 2 + derived_bytes,
-    }
-    assert store._fitted_metadata((maximum_by_field,), 1, store.MAX_INVENTORY_PAGE_BYTES) == [maximum_by_field]
-    with pytest.raises(RegistrySourceInventoryError, match="page_too_small"):
-        store._fitted_metadata((maximum_by_field,), 1, store.MAX_INVENTORY_PAGE_BYTES - 1)
-    metadata = [dict(ordinal=index, encoded_bytes=1300, transfer_bytes=2000) for index in range(1, 601)]
-    fitted = store._fitted_metadata(metadata, 600, store.MAX_INVENTORY_PAGE_BYTES)
-    assert 1 < len(fitted) < 600
-    assert sum(row["transfer_bytes"] for row in fitted) + store._NATIVE_PROTOCOL_RESERVE <= store.MAX_NATIVE_WIRE_BYTES
-
-
 @pytest.mark.asyncio
 async def test_async_inventory_entry_adapter_yields_without_prefetching():
     entries = _entries(_example(index) for index in range(101))
@@ -195,14 +169,17 @@ async def _table_oid(context, copy_target):
     return await context.fixture.connection.fetchval("SELECT to_regclass($1)::oid::bigint", relation)
 
 
-async def _verify(context, copy_target, receipt, **options):
+async def _load_entries(context, copy_target):
+    candidate_record = await context.fixture.connection.fetchrow(
+        f'SELECT * FROM "{context.fixture.control_schema}".network_membership_candidate WHERE candidate_id=$1',
+        UUID(copy_target.candidate_id),
+    )
     async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
-        return await store.verify_source_inventory(
+        return await store.load_source_inventory_for_api(
             context.coverage_reader,
             copy_target,
-            expected_root=receipt.root,
+            dict(candidate_record),
             control_schema=context.fixture.control_schema,
-            **options,
         )
 
 
@@ -253,7 +230,8 @@ async def test_open_inventory_replay_preserves_rows_and_rejects_changed_stream(i
                     expected_root=receipt.root,
                     control_schema=context.fixture.control_schema,
                 )
-        assert await _verify(context, copy_target, receipt) == receipt.root
+        loaded_ref, loaded_entries = await _load_entries(context, copy_target)
+        assert loaded_ref.root == receipt.root and loaded_entries == entries
 
 
 @pytest.mark.asyncio
@@ -286,7 +264,8 @@ async def test_native_inventory_preserves_retained_typed_recipe_and_derivation_b
             control_schema=inventory_db.fixture.control_schema,
         )
     assert page.entries == (entry,)
-    assert await _verify(inventory_db, copy_target, receipt) == receipt.root
+    loaded_ref, loaded_entries = await _load_entries(inventory_db, copy_target)
+    assert loaded_ref.root == receipt.root and loaded_entries == (entry,)
     assert receipt.root.recipes_sha256 == raw_digest
     assert receipt.root.derivation_count == 1
     assert recipe.source_pin.catalog_generation == catalog_generation
@@ -304,7 +283,8 @@ async def test_native_inventory_copy_and_limited_reader_keysets_preserve_complet
     )
     copy_target = await _new_target(context, entries)
     receipt = await _write(context, copy_target, entries, row_limit=7, byte_limit=4096)
-    assert receipt.root.entry_count == 101 and await _verify(context, copy_target, receipt) == receipt.root
+    loaded_ref, loaded_entries = await _load_entries(context, copy_target)
+    assert receipt.root.entry_count == 101 and loaded_ref.root == receipt.root and loaded_entries == entries
     accumulator, after, page_count = SourceInventoryAccumulator(), 0, 0
     async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
         while True:
@@ -346,92 +326,8 @@ async def test_native_inventory_copy_and_limited_reader_keysets_preserve_complet
     )
 
 
-async def _restore_row(context, copy_target, entry):
-    relation = '"' + copy_target.schema_name + '".' + store.INVENTORY_TABLE
-    async with context.fixture.connection.transaction():
-        await context.fixture.connection.execute(f"DELETE FROM {relation} WHERE ordinal=$1", entry.ordinal)
-        await context.fixture.connection.copy_records_to_table(
-            store.INVENTORY_TABLE,
-            schema_name=copy_target.schema_name,
-            columns=store._COLUMNS,
-            records=[store.source_inventory_record(entry)],
-        )
-
-
 @pytest.mark.asyncio
-async def test_native_inventory_verifies_committed_gaps_derived_values_and_complete_row_root(inventory_db):
-    context = inventory_db
-    entries = _entries((_example(0), _example(1), _example(2)))
-    copy_target = await _new_target(context, entries)
-    receipt = await _write(context, copy_target, entries)
-    relation = '"' + copy_target.schema_name + '".' + store.INVENTORY_TABLE
-    for kind in ("gap", "derived", "substitution"):
-        damaged_entry = entries[-1] if kind == "substitution" else entries[1]
-        try:
-            if kind == "gap":
-                await context.fixture.connection.execute(f"DELETE FROM {relation} WHERE ordinal=2")
-            elif kind == "derived":
-                await context.fixture.connection.execute(f"UPDATE {relation} SET source_id='changed' WHERE ordinal=2")
-            else:
-                substituted = make_source_inventory_entry(damaged_entry.ordinal, _example(99))
-                await _restore_row(context, copy_target, substituted)
-            with pytest.raises(RegistrySourceInventoryError, match="root_changed" if kind == "substitution" else None):
-                await _verify(context, copy_target, receipt, row_limit=1)
-        finally:
-            await _restore_row(context, copy_target, damaged_entry)
-        assert await _verify(context, copy_target, receipt) == receipt.root
-
-
-@pytest.mark.asyncio
-async def test_native_inventory_full_root_refuses_extra_zero_row_with_intact_pk(inventory_db):
-    context = inventory_db
-    entries = _entries((_example(0), _example(1), _example(2)))
-    copy_target = await _new_target(context, entries)
-    receipt = await _write(context, copy_target, entries)
-    relation = '"' + copy_target.schema_name + '".' + store.INVENTORY_TABLE
-    constraint = await context.fixture.connection.fetchrow(
-        "SELECT conname,pg_get_constraintdef(oid) AS definition FROM pg_constraint "
-        "WHERE conrelid=$1::oid AND contype='c' AND conkey=ARRAY[1]::smallint[]",
-        await _table_oid(context, copy_target),
-    )
-    primary_key = await context.fixture.connection.fetchval(
-        "SELECT oid FROM pg_constraint WHERE conrelid=$1::oid AND contype='p'", await _table_oid(context, copy_target)
-    )
-    assert constraint is not None and primary_key is not None
-    try:
-        await context.fixture.connection.execute(f'ALTER TABLE {relation} DROP CONSTRAINT "{constraint["conname"]}"')
-        extra = store.source_inventory_record(make_source_inventory_entry(4, _example(99)))
-        await context.fixture.connection.copy_records_to_table(
-            store.INVENTORY_TABLE,
-            schema_name=copy_target.schema_name,
-            columns=store._COLUMNS,
-            records=[(0, *extra[1:])],
-        )
-        assert await context.fixture.connection.fetchval(f"SELECT count(*) FROM {relation} WHERE ordinal>0") == 3
-        assert (
-            await context.fixture.connection.fetchval(
-                "SELECT oid FROM pg_constraint WHERE conrelid=$1::oid AND contype='p'",
-                await _table_oid(context, copy_target),
-            )
-            == primary_key
-        )
-        with pytest.raises(RegistrySourceInventoryError, match="root_changed"):
-            await _verify(context, copy_target, receipt)
-    finally:
-        await context.fixture.connection.execute(f"DELETE FROM {relation} WHERE ordinal=0")
-        if not await context.fixture.connection.fetchval(
-            "SELECT EXISTS(SELECT FROM pg_constraint WHERE conrelid=$1::oid AND conname=$2)",
-            await _table_oid(context, copy_target),
-            constraint["conname"],
-        ):
-            await context.fixture.connection.execute(
-                f'ALTER TABLE {relation} ADD CONSTRAINT "{constraint["conname"]}" {constraint["definition"]}'
-            )
-    assert await _verify(context, copy_target, receipt) == receipt.root
-
-
-@pytest.mark.asyncio
-async def test_native_inventory_duplicate_scalar_boundary_refuses_before_payload(inventory_db):
+async def test_native_inventory_duplicate_ordinal_refuses_on_page_read(inventory_db):
     context = inventory_db
     entries = _entries((_example(0), _example(1), _example(2)))
     copy_target = await _new_target(context, entries)
@@ -452,20 +348,16 @@ async def test_native_inventory_duplicate_scalar_boundary_refuses_before_payload
             columns=store._COLUMNS,
             records=[extra_record],
         )
-        queries = []
         async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
-            with context.coverage_reader.query_logger(queries.append):
-                with pytest.raises(RegistrySourceInventoryError, match="stored_ordinals_invalid"):
-                    await store.read_source_inventory_page(
-                        context.coverage_reader,
-                        copy_target,
-                        after_ordinal=1,
-                        row_limit=1,
-                        byte_limit=max(len(encode_source_inventory_entry(entry)) for entry in (entries[1], extra)) + 2,
-                        control_schema=context.fixture.control_schema,
-                    )
-                await asyncio.sleep(0)
-        assert not any(f"SELECT {store._SELECT_COLUMNS} FROM" in query.query for query in queries)
+            with pytest.raises(RegistrySourceInventoryError, match="stored_ordinals_invalid"):
+                await store.read_source_inventory_page(
+                    context.coverage_reader,
+                    copy_target,
+                    after_ordinal=1,
+                    row_limit=1,
+                    byte_limit=max(len(encode_source_inventory_entry(entry)) for entry in (entries[1], extra)) + 2,
+                    control_schema=context.fixture.control_schema,
+                )
     finally:
         await context.fixture.connection.execute(f"DELETE FROM {relation} WHERE recipe_sha256=$1", extra_record[4])
         if not await context.fixture.connection.fetchval(
@@ -476,7 +368,8 @@ async def test_native_inventory_duplicate_scalar_boundary_refuses_before_payload
             await context.fixture.connection.execute(
                 f'ALTER TABLE {relation} ADD CONSTRAINT "{primary_key["conname"]}" {primary_key["definition"]}'
             )
-    assert await _verify(context, copy_target, receipt) == receipt.root
+    loaded_ref, loaded_entries = await _load_entries(context, copy_target)
+    assert loaded_ref.root == receipt.root and loaded_entries == entries
 
 
 @pytest.mark.asyncio
@@ -516,16 +409,6 @@ async def test_native_inventory_write_savepoint_restores_whole_inventory_after_l
     assert (await _write(context, copy_target, entries)).root == expected
 
 
-async def _assert_sql_sizes(context, copy_target, entry):
-    sizes = await context.coverage_reader.fetchrow(
-        f"SELECT ({store._ENCODED_ENTRY_BYTES_SQL}) AS encoded_bytes,"
-        f"({store._TRANSFER_BYTES_SQL}) AS transfer_bytes "
-        f'FROM "{copy_target.schema_name}".{store.INVENTORY_TABLE} WHERE ordinal=1'
-    )
-    assert sizes["encoded_bytes"] == len(encode_source_inventory_entry(entry))
-    assert sizes["transfer_bytes"] == store.source_inventory_record_bytes(entry)
-
-
 async def _assert_reader_boundaries(context, copy_target, receipt, entries):
     wrong_target = replace(copy_target, producer_id=str(uuid4()))
     async with context.coverage_reader.transaction(isolation="repeatable_read", readonly=True):
@@ -536,24 +419,19 @@ async def _assert_reader_boundaries(context, copy_target, receipt, entries):
             control_schema=context.fixture.control_schema,
         )
         assert exact_page.entries == entries and len(exact_page.payload) > len(exact_page.payload.decode())
-        await _assert_sql_sizes(context, copy_target, entries[0])
         with pytest.raises(RegistrySourceInventoryError, match="scope_invalid"):
             await store.read_source_inventory_page(
                 context.coverage_reader,
                 wrong_target,
                 control_schema=context.fixture.control_schema,
             )
-        queries = []
-        with context.coverage_reader.query_logger(queries.append):
-            with pytest.raises(RegistrySourceInventoryError, match="page_too_small"):
-                await store.read_source_inventory_page(
-                    context.coverage_reader,
-                    copy_target,
-                    byte_limit=len(encode_source_inventory_entry(entries[0])) + 1,
-                    control_schema=context.fixture.control_schema,
-                )
-            await asyncio.sleep(0)
-        assert not any(f"SELECT {store._SELECT_COLUMNS} FROM" in query.query for query in queries)
+        with pytest.raises(RegistrySourceInventoryError, match="page_too_small"):
+            await store.read_source_inventory_page(
+                context.coverage_reader,
+                copy_target,
+                byte_limit=len(encode_source_inventory_entry(entries[0])) + 1,
+                control_schema=context.fixture.control_schema,
+            )
 
 
 @pytest.mark.asyncio

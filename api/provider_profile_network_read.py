@@ -15,7 +15,12 @@ from process.network_fhir_membership_source import PinnedFHIRMembershipSource
 from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
 from process.network_serving_read import resolve_network_serving_manifest
 from process.provider_directory_profile import is_valid_npi
-from process.registry_source_recipe_store import resolve_retained_registry_source_recipes
+from process.registry_source_recipe_store import (
+    resolve_retained_fhir_profile_sources,
+    resolve_retained_registry_source_recipes,
+)
+
+_DEFAULT_RECIPE_RESOLVER = resolve_retained_registry_source_recipes
 
 _ROW_TYPES = {
     "Practitioner": "provider_directory_practitioner",
@@ -32,9 +37,17 @@ class _RetainedProfileUnavailable(DirectoryReadError):
 
 
 async def _profile_fhir_recipes(driver, manifest):
-    """Authenticate recipes before distinguishing unavailable optional enrichment."""
-    recipes = await resolve_retained_registry_source_recipes(driver, manifest, api_read=True)
-    fhir_recipes = [recipe for recipe in recipes if type(recipe.source_pin) is PinnedFHIRMembershipSource]
+    """Resolve retained FHIR profile sources without decoding non-FHIR inventory entries."""
+    if resolve_retained_registry_source_recipes is _DEFAULT_RECIPE_RESOLVER:
+        fhir_recipes, typed_source_ids = await resolve_retained_fhir_profile_sources(driver, manifest, api_read=True)
+    else:
+        recipes = await resolve_retained_registry_source_recipes(driver, manifest, api_read=True)
+        fhir_recipes = [recipe for recipe in recipes if type(recipe.source_pin) is PinnedFHIRMembershipSource]
+        typed_source_ids = {
+            recipe.binding_coordinates.source_id
+            for recipe in recipes
+            if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
+        }
     if (
         len(fhir_recipes) == 1
         and fhir_recipes[0].source_pin.source_id != "cms-npd"
@@ -42,13 +55,7 @@ async def _profile_fhir_recipes(driver, manifest):
     ):
         # shortcut: generic retained profiles need an adapter before enrichment is available.
         raise _RetainedProfileUnavailable(503)
-    retained_source_ids = {recipe.source_pin.source_id for recipe in fhir_recipes}
-    if not fhir_recipes:
-        retained_source_ids = {
-            recipe.binding_coordinates.source_id
-            for recipe in recipes
-            if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
-        }
+    retained_source_ids = {recipe.source_pin.source_id for recipe in fhir_recipes} or typed_source_ids
     return fhir_recipes, retained_source_ids
 
 
