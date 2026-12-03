@@ -654,9 +654,11 @@ def _request_slots_type(directory, source_record, url):
         return _AnthemRequestSlots
     if directory._is_url_within_api_base(url, directory.source_selection.bcbs_mi.API_BASE):
         return _BcbsMiRequestSlots
-    if directory._is_url_within_api_base(
-        url, directory.CIGNA_PROVIDER_DIRECTORY_BASE
-    ) or directory._is_url_within_api_base(url, directory.HUMANA_PROVIDER_DIRECTORY_BASE):
+    if (
+        directory._is_url_within_api_base(url, directory.CIGNA_PROVIDER_DIRECTORY_BASE)
+        or directory._is_url_within_api_base(url, directory.HUMANA_PROVIDER_DIRECTORY_BASE)
+        or directory._is_url_within_api_base(url, directory.MOLINA_PROVIDER_DIRECTORY_BASE)
+    ):
         return _ProxiedAimdRequestSlots
     return AdaptiveRequestSlots
 
