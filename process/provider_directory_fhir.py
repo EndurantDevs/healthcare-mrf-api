@@ -1535,6 +1535,7 @@ PAGINATION_CHECKPOINT_API_BASES = frozenset(
         christus.API_BASE,
         kaiser.API_BASE,
         "https://api-bcbsal-prd.safhir.io/v1/api/provider-directory",
+        source_selection.bcbs_nc.API_BASE,
         "https://api.capitalbluecrossfhir.com/r4/public-ma",
         "https://api.capitalbluecrossfhir.com/r4/public-chip",
         FLORIDA_BLUE_PROVIDER_DIRECTORY_BASE,
@@ -56447,9 +56448,7 @@ def _pagination_checkpoint_scope_identity(
         census_contract.strategy_version
         if census_contract is not None
         else _pagination_checkpoint_strategy_version(
-            canonical_api_base,
-            last_updated_partition_config,
-            is_opaque_cursor_census=is_opaque_cursor_census,
+            canonical_api_base, last_updated_partition_config, is_opaque_cursor_census=is_opaque_cursor_census
         )
     )
     scope_payload_dict = {

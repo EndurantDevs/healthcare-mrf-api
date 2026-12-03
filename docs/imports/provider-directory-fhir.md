@@ -1686,7 +1686,11 @@ source's rate limit. The Alabama carrier directory uses a 1.1-second interval,
 does not use patient authorization credentials. Issued URL bytes are retained
 by the common asynchronous transport. The reviewed endpoint uses the common
 durable cursor checkpoints; scans without a bound checkpoint keep the existing
-single-chain safety gate.
+single-chain safety gate. The North Carolina public carrier directory uses a
+0.1-second shared interval, gzipped 100-row pages across its five populated
+Plan-Net collections (`M5`), durable checkpoints over server-issued
+`_getpages`/`_pageId` continuations, and accepts populated `searchset` HTTP 206
+gateway pages while rejecting empty HTTP 206 responses.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

@@ -20,6 +20,7 @@ from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
+from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -39,6 +40,7 @@ FHIR_CONTINUATION_QUERY_NAMES = frozenset(
         "_getpagesoffset",
         "_offset",
         "_page",
+        "_pageid",
         "_page_token",
         "_searchid",
         "_skip",
@@ -1139,15 +1141,12 @@ async def fetch_unpaced_source_json(directory, source_record, url, *, timeout):
         return await fetch_same_collection(directory, source_record, url, timeout=timeout)
     if directory.source_selection.is_credentialed_rest_source(directory, source_record):
         return await fetch_credentialed_rest_json(directory, source_record, url, timeout=timeout)
-    if directory.uhc_scan.is_source(directory, source_record):
+    if directory.uhc_scan.is_source(directory, source_record) or bcbs_nc.is_source(directory, source_record):
         return await fetch_gzip_source_json(directory, source_record, url, timeout=timeout)
     pinned_session = directory._SOURCE_HTTP_PINNED_ANONYMOUS_SESSION.get()
     if pinned_session is not None:
         return await directory._fetch_json_with_source_session(
-            pinned_session,
-            url,
-            timeout=timeout,
-            allow_redirects=True,
+            pinned_session, url, timeout=timeout, allow_redirects=True
         )
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
@@ -1161,6 +1160,8 @@ async def fetch_unpaced_source_json(directory, source_record, url, *, timeout):
 
 async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
     """Ask for gzip, keeping configured credentials; the decoder keeps the existing size limits."""
+    if bcbs_nc.is_source(directory, source_record):
+        return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )
