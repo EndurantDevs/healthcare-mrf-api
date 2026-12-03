@@ -6,6 +6,7 @@ import json
 from db.plan_release_storage import storage_relation
 from process import ameritas_directory_capture as ameritas
 from process import beam_directory_capture as beam
+from process import canopy_dental_directory_capture as canopy_dental
 from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
 from process import guardian_directory_capture as guardian
@@ -37,6 +38,7 @@ def retry_locator(checkpoint):
         united_concordia_dental,
         unum_vision,
         truassure_dental,
+        canopy_dental,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
