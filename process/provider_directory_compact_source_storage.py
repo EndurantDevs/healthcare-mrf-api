@@ -6,6 +6,7 @@ from importlib import import_module
 from uuid import uuid4
 
 from db.plan_release_storage import storage_relation
+from process import provider_directory_bulk_spool as bulk_spool
 from process import provider_directory_compact_payload as compact_payload
 
 TABLE_SUFFIXES = {
@@ -35,7 +36,11 @@ def require_source_identity(identity, *, payload_format=compact_payload.FORMAT):
         ),
         "compact_source_unsupported",
     )
-    storage._require(not storage.is_role_repeat_source(source_ids), "compact_role_merge_unsupported")
+    storage._require(
+        not storage.is_role_repeat_source(source_ids)
+        or (payload_format == compact_payload.COMPACT_V2_FORMAT and bulk_spool.is_enabled_source_ids(source_ids)),
+        "compact_role_merge_unsupported",
+    )
 
 
 def validate_tables(binding):

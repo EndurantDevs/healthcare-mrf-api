@@ -45,6 +45,12 @@ def is_enabled(source_record: dict[str, Any]) -> bool:
     return bool(os.getenv(SPOOL_ROOT_ENV)) and source_record.get("source_id") in source_ids
 
 
+def is_enabled_source_ids(source_ids: Any) -> bool:
+    """Whether every source in a candidate is opted into local bulk spooling."""
+    configured_ids = {name.strip() for name in os.getenv(SPOOL_SOURCES_ENV, "").split(",") if name.strip()}
+    return bool(os.getenv(SPOOL_ROOT_ENV)) and bool(source_ids) and set(source_ids).issubset(configured_ids)
+
+
 def spooled_output(checkpoint_id: str, output_index: int, validator: Any) -> SpooledOutput:
     """Name the copy by export, output and validated content, so no other file can stand in for it."""
     name = f"{int(output_index)}-{validator.etag_hash[:16]}.ndjson.zst"

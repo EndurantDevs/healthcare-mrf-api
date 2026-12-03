@@ -28,6 +28,8 @@ import orjson
 from process import provider_directory_bulk_grouping as grouping
 from process import provider_directory_bulk_parallel as bulk_parallel
 from process import provider_directory_bulk_spool as spool
+from process import provider_directory_compact_payload as compact_payload
+from process import provider_directory_generic_source_policy as policy_scope
 from process import provider_directory_rows_native as rows_native
 from process.provider_directory_bulk_prepare import PrepareContext, persist_prepared_rows
 from process.provider_directory_fhir_response import BULK_EXPORT_WAIT_CALLBACK
@@ -80,11 +82,24 @@ class _Load:
     workers: int
     partitions: int
     renewed_at: float
+    is_compact_v2: bool = False
+    native_buckets: int = 0
     progress_by_field: dict[str, Any] = field(default_factory=dict)
+
+
+def _uses_compact_v2_storage() -> bool:
+    return policy_scope.source_payload_format() == compact_payload.COMPACT_V2_FORMAT
+
+
+def _source_ids(load) -> list[str]:
+    return list(
+        load.copy.source_record.get("_partition_checkpoint_source_ids") or [load.copy.source_record["source_id"]]
+    )
 
 
 async def grouped_export(directory, session, source_record, identity, manifest, options, stream_state):
     """Every role output of the export waits on one shared group and load; its success completes all of them."""
+    is_compact_v2 = _uses_compact_v2_storage()
     load = _Load(
         bulk_parallel._CopyContext(directory, session, source_record, identity, manifest, options),
         stream_state,
@@ -92,6 +107,8 @@ async def grouped_export(directory, session, source_record, identity, manifest, 
         group_workers(),
         grouping.PARTITIONS,
         directory.time.monotonic(),
+        is_compact_v2=is_compact_v2,
+        native_buckets=grouping.NATIVE_ROLE_BUCKETS if is_compact_v2 else 0,
     )
     return await bulk_parallel.shared_task(
         directory, source_record, "grouped_exports", identity.checkpoint_id, partial(_grouped_load, load)
@@ -105,7 +122,16 @@ async def _grouped_load(load):
         (output, directory._bulk_output_checkpoint_for_manifest_output(checkpoint_id, output, checkpoints))
         for output in load.copy.manifest.outputs
     ]
-    mode_by_field = {"partitions": load.partitions, "version": 1}
+    mode_by_field: dict[str, Any] = (
+        {
+            "partitions": load.partitions,
+            "version": 2,
+            "native_buckets": load.native_buckets,
+            "strip_native_roles": True,
+        }
+        if load.is_compact_v2
+        else {"partitions": load.partitions, "version": 1}
+    )
     if error := await asyncio.to_thread(
         _claim_mode, load.group_root, mode_by_field, [pair[1] for pair in output_pairs]
     ):
@@ -116,7 +142,11 @@ async def _grouped_load(load):
     cancel = multiprocessing.get_context("spawn").Event()
     executor = _executor(load.workers, cancel)
     try:
-        error = await _group(load, executor, pending_pairs) or await _load_partitions(load, executor, pending_pairs)
+        error = (
+            await _group(load, executor, pending_pairs)
+            or await _verify_native_roles(load, executor, pending_pairs)
+            or await _load_partitions(load, executor, pending_pairs)
+        )
     finally:
         cancel.set()  # running tasks stop at their next batch; queued ones are cancelled by the drain
         from process.provider_directory_cms_npd import _drain_stage_executor
@@ -188,7 +218,14 @@ async def _group(load, executor, pending_pairs):
         context = replace(base_context, log_identity=directory._bulk_capability_log_identity(output.url))
         arguments = (spooled.path, load.group_root, output.output_index, spooled.content_length, context)
         futures.add(
-            loop.run_in_executor(executor, group_output, *arguments, load.copy.options.row_batch_size, load.partitions)
+            loop.run_in_executor(
+                executor,
+                group_output,
+                *arguments,
+                load.copy.options.row_batch_size,
+                load.partitions,
+                load.native_buckets,
+            )
         )
     load.progress_by_field = {"stage": "group", "completed": 0, "total": len(futures)}
     while futures:
@@ -201,6 +238,45 @@ async def _group(load, executor, pending_pairs):
     return None
 
 
+async def _verify_native_roles(load, executor, pending_pairs):
+    """Verify cross-output native role uniqueness across all buckets before compact-v2 intake."""
+    if not load.is_compact_v2 or grouping.is_native_roles_verified(load.group_root):
+        return None
+    loop = asyncio.get_running_loop()
+    output_indexes = [output.output_index for output, _ in pending_pairs]
+    load.progress_by_field = {"stage": "verify_native_roles", "completed": 0, "total": load.native_buckets}
+    futures = set()
+    max_in_flight = max(2, load.workers * 2)
+    for bucket in range(load.native_buckets):
+        verify = partial(
+            grouping.verify_native_role_bucket,
+            load.group_root,
+            bucket,
+            output_indexes,
+            load.partitions,
+            load.native_buckets,
+        )
+        futures.add(loop.run_in_executor(executor, verify))
+        if len(futures) < max_in_flight:
+            continue
+        completed = await _wait_probing(load, futures)
+        futures -= completed
+        load.progress_by_field["completed"] += len(completed)
+        for future in completed:
+            if error := _worker_error(future):
+                return error
+    while futures:
+        completed = await _wait_probing(load, futures)
+        futures -= completed
+        load.progress_by_field["completed"] += len(completed)
+        for future in completed:
+            if error := _worker_error(future):
+                return error
+    await asyncio.to_thread(grouping.mark_native_roles_verified, load.group_root)
+    await asyncio.to_thread(grouping.discard_native_roles, load.group_root)
+    return None
+
+
 def _prepare_batch(lines, context, fallback_counts_by_reason):
     """Each line on its own, with or without the compiled preparer, so the staged rows never depend on it."""
     prepared = rows_native.prepare_directory_row_lines(lines, context)
@@ -209,9 +285,11 @@ def _prepare_batch(lines, context, fallback_counts_by_reason):
     return prepared
 
 
-def group_output(spool_path, group_root, output_index, content_length, context, batch_size, partitions):
+def group_output(
+    spool_path, group_root, output_index, content_length, context, batch_size, partitions, native_buckets=0
+):
     """Worker task: prepare one saved output into its group files, then free its copy; returns an error or None."""
-    writer = grouping.GroupWriter(group_root, output_index, partitions)
+    writer = grouping.GroupWriter(group_root, output_index, partitions, native_buckets=native_buckets)
     fallback_counts_by_reason = {}
     fetched_count = read_bytes = 0
     lines = []
@@ -281,11 +359,30 @@ async def _load_partitions(load, executor, pending_pairs):
         partition for partition in range(load.partitions) if not grouping.is_loaded(load.group_root, partition)
     ]
     load.progress_by_field = {"stage": "load", "completed": 0, "total": len(partitions)}
+    identity = load.copy.identity
+    proof_scope = grouping.CompactV2ProofScope(
+        dataset_id=identity.dataset_id,
+        endpoint_id=identity.endpoint_id,
+        acquisition_root_run_id=identity.acquisition_root_run_id,
+        source_ids=tuple(_source_ids(load)),
+    )
     in_flight = deque()
     for partition in partitions:
-        reduce = partial(
-            grouping.reduce_partition, load.group_root, partition, output_indexes, contract, load.partitions
-        )
+        if load.is_compact_v2:
+            reduce = partial(
+                grouping.reduce_partition_compact_v2,
+                load.group_root,
+                partition,
+                output_indexes,
+                contract,
+                load.partitions,
+                batch_size=load.copy.options.row_batch_size,
+                proof_scope=proof_scope,
+            )
+        else:
+            reduce = partial(
+                grouping.reduce_partition, load.group_root, partition, output_indexes, contract, load.partitions
+            )
         in_flight.append((partition, loop.run_in_executor(executor, reduce)))
         if len(in_flight) < max(1, load.workers):
             continue
@@ -300,16 +397,41 @@ async def _load_partitions(load, executor, pending_pairs):
 async def _append_partition(load, partition, future):
     await _wait_probing(load, {future})
     try:
-        reduced_rows = future.result()
+        reduced_payload = future.result()
     except BrokenProcessPool as exc:
         raise RuntimeError("bulk_export_group_worker_lost") from exc
     except ValueError as exc:
         return str(exc)
-    await _append(load, reduced_rows)
+    if load.is_compact_v2:
+        await _append_compact_batches(load, reduced_payload)
+    else:
+        await _append(load, reduced_payload)
     await load.copy.options.ownership_probe()
     await asyncio.to_thread(grouping.mark_loaded, load.group_root, partition)
     load.progress_by_field["completed"] += 1
     return None
+
+
+async def _append_compact_batches(load, prepared_batches):
+    """Persist pre-prepared compact-v2 batches and proof shards through the normal write transaction."""
+    directory, options, scope = load.copy.directory, load.copy.options, _write_scope(load)
+    for batch, prepared_v2, built_proof in prepared_batches:
+        transaction = directory.source_checkpoint_transaction(
+            directory.db, schema=directory._schema(), is_batch_loading=True
+        )
+        async with bulk_parallel.write_slot(directory, load.copy.source_record), transaction:
+            await options.ownership_probe()
+            await persist_prepared_rows(
+                directory,
+                batch,
+                dataset_id=scope.dataset_id,
+                resource_hash_contract=scope.resource_hash_contract,
+                semantic_projection_as_of=scope.semantic_projection_as_of,
+                prepared_v2=prepared_v2,
+                built_proof=built_proof,
+            )
+            await directory._refresh_bulk_export_rows_written(load.copy.identity)
+        load.stream_state.rows_written_this_run += len(batch)
 
 
 async def _append(load, reduced_rows):
@@ -389,6 +511,7 @@ def _discard_group_files(group_root, copy_paths, pending_pairs):
         copy_path.unlink(missing_ok=True)
     for output, _ in pending_pairs:
         grouping.discard(group_root / str(output.output_index))
+    grouping.discard_native_roles(group_root)
 
 
 def _split(directory, staged_count, pending_pairs):
