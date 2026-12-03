@@ -9,8 +9,11 @@ from uuid import uuid4
 
 import asyncpg
 import pytest
+from sqlalchemy import text
 
+from process import storage_retention_sweep as sweep
 from process.storage_retention_sweep import _has_retired_superseded_catalog, run_storage_retention_sweep
+from tests.provider_directory_source_postgres_support import source_component_database
 
 
 async def _seed_control_tables(connection: asyncpg.Connection, control_schema: str) -> None:
@@ -78,6 +81,7 @@ async def _seed_fixture_schemas(connection: asyncpg.Connection) -> dict[str, str
         "candidate": "network_candidate_" + uuid4().hex,
         "kept_catalog": "fhir_catalog_" + uuid4().hex,
         "superseded_catalog": "fhir_catalog_" + uuid4().hex,
+        "orphan_catalog": "fhir_catalog_" + uuid4().hex,
         "kept_typed": "registry_fhir_typed_" + uuid4().hex,
         "orphan_typed": "registry_fhir_typed_" + uuid4().hex,
         "locked_orphan": "registry_fhir_witness_" + uuid4().hex,
@@ -93,13 +97,21 @@ async def _seed_fixture_schemas(connection: asyncpg.Connection) -> dict[str, str
         names_by_role["dead_addr"],
     ):
         await connection.execute(f'CREATE TABLE "{names_by_role["data"]}"."{table_name}" (id integer PRIMARY KEY)')
-    for role in ("candidate", "kept_catalog", "superseded_catalog", "kept_typed", "orphan_typed", "locked_orphan"):
+    for role in (
+        "candidate",
+        "kept_catalog",
+        "superseded_catalog",
+        "orphan_catalog",
+        "kept_typed",
+        "orphan_typed",
+        "locked_orphan",
+    ):
         await connection.execute(f'CREATE SCHEMA "{names_by_role[role]}"')
     await connection.execute(f'CREATE TABLE "{names_by_role["candidate"]}".network_source_inventory (recipe_json text)')
     await connection.execute(
         f'INSERT INTO "{names_by_role["candidate"]}".network_source_inventory VALUES ($1)', names_by_role["kept_typed"]
     )
-    for role in ("kept_catalog", "superseded_catalog"):
+    for role in ("kept_catalog", "superseded_catalog", "orphan_catalog"):
         await connection.execute(
             f'CREATE TABLE "{names_by_role[role]}".registry_fhir_catalog_source (descriptor_json jsonb)'
         )
@@ -125,11 +137,40 @@ async def _assert_post_sweep_state(connection: asyncpg.Connection, names_by_role
     assert await connection.fetchval("SELECT to_regnamespace($1)", names_by_role["kept_typed"])
     assert await connection.fetchval("SELECT to_regnamespace($1)", names_by_role["orphan_typed"]) is None
     assert await connection.fetchval("SELECT to_regnamespace($1)", names_by_role["superseded_catalog"]) is None
+    assert await connection.fetchval("SELECT to_regnamespace($1)", names_by_role["orphan_catalog"]) is None
     assert await connection.fetchval("SELECT to_regnamespace($1)", names_by_role["locked_orphan"])
+
+
+def _assert_dry_run_report(dry_report: dict, names_by_role: dict[str, str]) -> None:
+    assert dry_report["state"] == "dry_run"
+    assert dry_report["steps"]["superseded_published_catalogs"]["schemas"] == [names_by_role["superseded_catalog"]]
+    assert names_by_role["orphan_catalog"] in dry_report["steps"]["orphaned_fhir_catalogs"]["schemas"]
+    assert names_by_role["kept_catalog"] not in dry_report["steps"]["orphaned_fhir_catalogs"]["schemas"]
+    assert dry_report["steps"]["retained_address_tables"]["tables"] == [names_by_role["dead_addr"]]
+    assert dry_report["steps"]["openaddresses_old_table"]["tables"] == ["openaddresses_geocode_old"]
+    assert names_by_role["orphan_typed"] in dry_report["steps"]["orphaned_capture_schemas"]["schemas"]
+    assert names_by_role["kept_typed"] not in dry_report["steps"]["orphaned_capture_schemas"]["schemas"]
+
+
+async def _drop_fixture_schemas(connection: asyncpg.Connection, names_by_role: dict[str, str]) -> None:
+    for role in (
+        "control",
+        "data",
+        "candidate",
+        "kept_catalog",
+        "superseded_catalog",
+        "orphan_catalog",
+        "kept_typed",
+        "orphan_typed",
+        "locked_orphan",
+    ):
+        if role in names_by_role:
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{names_by_role[role]}" CASCADE')
 
 
 @pytest.mark.asyncio
 async def test_storage_retention_sweep_postgres_end_to_end():
+    """Verify dry run, live execution, and lock deferral end to end against PostgreSQL."""
     dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
     if not dsn:
         pytest.skip("NETWORK_REGISTRY_TEST_DSN must explicitly select an isolated database")
@@ -146,13 +187,7 @@ async def test_storage_retention_sweep_postgres_end_to_end():
             stale_after=timedelta(hours=24),
             should_execute=False,
         )
-        assert dry_report["state"] == "dry_run"
-        assert dry_report["steps"]["superseded_published_catalogs"]["schemas"] == [names_by_role["superseded_catalog"]]
-        assert dry_report["steps"]["retained_address_tables"]["tables"] == [names_by_role["dead_addr"]]
-        assert dry_report["steps"]["openaddresses_old_table"]["tables"] == ["openaddresses_geocode_old"]
-        assert names_by_role["orphan_typed"] in dry_report["steps"]["orphaned_capture_schemas"]["schemas"]
-        assert names_by_role["kept_typed"] not in dry_report["steps"]["orphaned_capture_schemas"]["schemas"]
-
+        _assert_dry_run_report(dry_report, names_by_role)
         async with locker.transaction():
             await locker.execute(f'LOCK TABLE "{names_by_role["locked_orphan"]}".witness_fact IN ACCESS SHARE MODE')
             exec_report = await run_storage_retention_sweep(
@@ -162,27 +197,16 @@ async def test_storage_retention_sweep_postgres_end_to_end():
                 stale_after=timedelta(hours=24),
                 should_execute=True,
             )
-
         assert exec_report["state"] == "executed"
         assert exec_report["steps"]["superseded_published_catalogs"]["schemas"] == [names_by_role["superseded_catalog"]]
+        assert names_by_role["orphan_catalog"] in exec_report["steps"]["orphaned_fhir_catalogs"]["schemas"]
         assert exec_report["steps"]["retained_address_tables"]["tables"] == [names_by_role["dead_addr"]]
         assert exec_report["steps"]["openaddresses_old_table"]["tables"] == ["openaddresses_geocode_old"]
         assert names_by_role["orphan_typed"] in exec_report["steps"]["orphaned_capture_schemas"]["schemas"]
         assert names_by_role["locked_orphan"] in exec_report["steps"]["orphaned_capture_schemas"]["deferred"]
         await _assert_post_sweep_state(connection, names_by_role)
     finally:
-        for role in (
-            "control",
-            "data",
-            "candidate",
-            "kept_catalog",
-            "superseded_catalog",
-            "kept_typed",
-            "orphan_typed",
-            "locked_orphan",
-        ):
-            if role in names_by_role:
-                await connection.execute(f'DROP SCHEMA IF EXISTS "{names_by_role[role]}" CASCADE')
+        await _drop_fixture_schemas(connection, names_by_role)
         await locker.close()
         await connection.close()
 
@@ -232,4 +256,108 @@ async def test_superseded_catalog_lock_timeout_rolls_back_metadata_and_retries()
         await connection.execute(f'DROP SCHEMA IF EXISTS "{retry_cat}" CASCADE')
         await connection.execute(f'DROP SCHEMA IF EXISTS "{control_schema}" CASCADE')
         await locker.close()
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_storage_retention_sweep_protects_real_snapshot_retention_relations(monkeypatch):
+    """Verify retention sweep reads relation_name from hp_snapshot_retention.relation."""
+    async with source_component_database(monkeypatch) as component:
+        kept_addr = "entity_address_unified_retained_" + uuid4().hex[:24]
+        dead_addr = "entity_address_unified_retained_" + uuid4().hex[:24]
+        data_schema = "retention_real_" + uuid4().hex
+        control_schema = "retention_ctrl_" + uuid4().hex
+        async with component.admin_engine.begin() as admin:
+            await admin.execute(text(f'CREATE SCHEMA "{data_schema}"'))
+            await admin.execute(text(f'CREATE TABLE "{data_schema}"."{kept_addr}" (id integer PRIMARY KEY)'))
+            await admin.execute(text(f'CREATE TABLE "{data_schema}"."{dead_addr}" (id integer PRIMARY KEY)'))
+            await admin.execute(
+                text(
+                    "INSERT INTO hp_snapshot_retention.relation (schema_name,relation_name,generation_id) "
+                    "VALUES (:schema,:relation,:generation)"
+                ),
+                {"schema": data_schema, "relation": kept_addr, "generation": uuid4()},
+            )
+        pg_url = component.admin_engine.url.render_as_string(hide_password=False).replace(
+            "postgresql+asyncpg://", "postgresql://"
+        )
+        connection = await asyncpg.connect(pg_url)
+        try:
+            await _seed_control_tables(connection, control_schema)
+            report = await run_storage_retention_sweep(
+                connection, data_schema=data_schema, control_schema=control_schema, should_execute=False
+            )
+            assert report["steps"]["retained_address_tables"]["tables"] == [dead_addr]
+        finally:
+            await connection.execute("DELETE FROM hp_snapshot_retention.relation WHERE schema_name=$1", data_schema)
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{data_schema}" CASCADE')
+            await connection.execute(f'DROP SCHEMA IF EXISTS "{control_schema}" CASCADE')
+            await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_orphan_catalog_sweep_defers_when_peer_registry_lock_is_active():
+    """Orphan catalog sweep preserves an unregistered catalog while a peer registry holds its lock."""
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
+    if not dsn:
+        pytest.skip("NETWORK_REGISTRY_TEST_DSN must explicitly select an isolated database")
+    pg_url = dsn.replace("postgresql+asyncpg://", "postgresql://")
+    connection = await asyncpg.connect(pg_url)
+    peer = await asyncpg.connect(pg_url)
+    primary_ctrl = "retention_primary_" + uuid4().hex
+    peer_ctrl = "retention_peer_" + uuid4().hex
+    peer_cat = "fhir_catalog_" + uuid4().hex
+    try:
+        await _seed_control_tables(connection, primary_ctrl)
+        await _seed_control_tables(connection, peer_ctrl)
+        await connection.execute(f'CREATE SCHEMA "{peer_cat}"')
+        assert await peer.fetchval(
+            "SELECT pg_try_advisory_lock(hashtextextended($1,0))", "registry-fhir-catalog:" + peer_ctrl
+        )
+        report = await run_storage_retention_sweep(
+            connection, data_schema=primary_ctrl, control_schema=primary_ctrl, should_execute=True
+        )
+        assert report["steps"]["orphaned_fhir_catalogs"] == {"state": "catalog_run_active", "schemas": []}
+        assert await connection.fetchval("SELECT to_regnamespace($1)", peer_cat) is not None
+    finally:
+        await peer.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", "registry-fhir-catalog:" + peer_ctrl)
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{peer_cat}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{peer_ctrl}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{primary_ctrl}" CASCADE')
+        await peer.close()
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_orphan_catalog_sweep_aborts_on_mid_sweep_peer_registry(monkeypatch):
+    """Abort orphan catalog drop if a peer registry creates a catalog after initial lock recheck."""
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
+    if not dsn:
+        pytest.skip("NETWORK_REGISTRY_TEST_DSN must explicitly select an isolated database")
+    pg_url = dsn.replace("postgresql+asyncpg://", "postgresql://")
+    connection = await asyncpg.connect(pg_url)
+    peer = await asyncpg.connect(pg_url)
+    primary_ctrl = "retention_primary_" + uuid4().hex
+    peer_ctrl = "retention_peer_" + uuid4().hex
+    peer_cat = "fhir_catalog_" + uuid4().hex
+    original_candidates = sweep._orphan_catalog_candidates
+
+    async def _discover_after_peer_creation(conn, control_schemas, referenced_tokens):
+        await _seed_control_tables(peer, peer_ctrl)
+        await peer.execute(f'CREATE SCHEMA "{peer_cat}"')
+        return await original_candidates(conn, control_schemas, referenced_tokens)
+
+    try:
+        await _seed_control_tables(connection, primary_ctrl)
+        monkeypatch.setattr(sweep, "_orphan_catalog_candidates", _discover_after_peer_creation)
+        report = await run_storage_retention_sweep(
+            connection, data_schema=primary_ctrl, control_schema=primary_ctrl, should_execute=True
+        )
+        assert report["steps"]["orphaned_fhir_catalogs"] == {"state": "catalog_run_active", "schemas": []}
+        assert await connection.fetchval("SELECT to_regnamespace($1)", peer_cat) is not None
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{peer_cat}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{peer_ctrl}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{primary_ctrl}" CASCADE')
+        await peer.close()
         await connection.close()
