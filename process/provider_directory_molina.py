@@ -270,8 +270,8 @@ def extract_cursormark_from_url(url: str | None) -> str | None:
         query_items = parse_qsl(urlsplit(url).query, keep_blank_values=True)
     except ValueError:
         return None
-    values = [value for key, value in query_items if key == "cursorMark" and value]
-    return values[0] if len(values) == 1 else None
+    values = [value for key, value in query_items if key == "cursorMark"]
+    return values[0] if len(values) == 1 and values[0] else None
 
 
 def extract_cursor_id_from_url(url: str | None, resource_type: str) -> str | None:
@@ -476,7 +476,8 @@ def _has_valid_plan_slices(raw_slices: list[Any], resource_type: str) -> bool:
             return False
         if not isinstance(slice_entry.get("id"), str) or not slice_entry["id"]:
             return False
-        if slice_entry.get("s") not in _VALID_SLICE_STATES:
+        state_value = slice_entry.get("s")
+        if not isinstance(state_value, str) or state_value not in _VALID_SLICE_STATES:
             return False
         if type(slice_entry.get("p")) is not int or slice_entry["p"] < 0:
             return False
@@ -487,8 +488,10 @@ def _has_valid_plan_slices(raw_slices: list[Any], resource_type: str) -> bool:
         hi_id = slice_entry.get("hi_id")
         if lo_cm is None and lo_id is not None:
             return False
-        if lo_cm is not None and decode_solr_cursormark(lo_cm, resource_type) != lo_id:
-            return False
+        if lo_cm is not None:
+            decoded_lo = decode_solr_cursormark(lo_cm, resource_type)
+            if decoded_lo is None or decoded_lo != lo_id:
+                return False
         if slice_entry.get("l") is not None and not isinstance(slice_entry.get("l"), str):
             return False
         if slice_entry.get("u") is not None and not isinstance(slice_entry.get("u"), str):
