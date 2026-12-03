@@ -177,6 +177,76 @@ class _ProxiedAimdRequestSlots(AdaptiveRequestSlots):
         return response
 
 
+class _BcbsMiRequestSlots(_AnthemRequestSlots):
+    """Windowed transient tolerance with immediate 429/403 backoff and fast AIMD recovery for BCBSM."""
+
+    INITIAL_SLOW_START_CAP = 24
+    RECOVERY_CLEAN_RESPONSES = 15
+    RECOVERY_STEP = 2
+    RESPONSE_WINDOW_SIZE = 24
+    MIN_TRANSIENT_SAMPLE = 8
+    TRANSIENT_FAILURE_PERCENT = 25
+    CONSECUTIVE_TRANSIENT_LIMIT = 3
+    MAX_TRANSIENT_FLOOR = 6
+
+    def __init__(self, capacity):
+        super().__init__(capacity)
+        self.recent_outcomes = deque(maxlen=self.RESPONSE_WINDOW_SIZE)
+
+    def _has_excess_transients(self) -> bool:
+        window = self.recent_outcomes
+        failures = window.count("transient")
+        has_sustained = (
+            len(window) >= self.MIN_TRANSIENT_SAMPLE and failures * 100 >= len(window) * self.TRANSIENT_FAILURE_PERCENT
+        )
+        tail_length = self.CONSECUTIVE_TRANSIENT_LIMIT
+        return has_sustained or list(window)[-tail_length:] == ["transient"] * tail_length
+
+    def _reduce_with_cooldown(self, directory, *, floor: int = 1) -> None:
+        now = directory.time.monotonic()
+        if self.last_reduced_at is not None and now - self.last_reduced_at < self.REDUCTION_COOLDOWN_SECONDS:
+            return
+        if self.limit > floor:
+            self.last_reduced_at = now
+            self.limit = max(floor, self.limit // 2)
+        self.recent_outcomes.clear()
+
+    async def _record_clean_response(self):
+        self.has_seen_success = True
+        self.recent_outcomes.append("healthy")
+        if self.limit >= self.capacity:
+            return
+        self.consecutive_clean += 1
+        if self.consecutive_clean < self.RECOVERY_CLEAN_RESPONSES:
+            return
+        self.consecutive_clean = 0
+        self.limit = min(self.capacity, self.limit + self.RECOVERY_STEP)
+        async with self.condition:
+            self.condition.notify_all()
+
+    async def send(self, directory, send, _pacing_state):
+        """Tolerate isolated transient hiccups while backing off immediately on 429/403 or clusters."""
+        response = await send()
+        previous = self.limit
+        status_code = response[0] if response is not None else None
+        is_waf_block = status_code == 403 and self.has_seen_success
+        if status_code == 429 or is_waf_block:
+            self.consecutive_clean = 0
+            self._reduce_with_cooldown(directory, floor=1)
+        elif response is not None and _response_limits_concurrency(response):
+            self.consecutive_clean = 0
+            self.recent_outcomes.append("transient")
+            if self._has_excess_transients():
+                transient_floor = min(self.MAX_TRANSIENT_FLOOR, max(1, self.capacity // 4))
+                self._reduce_with_cooldown(directory, floor=transient_floor)
+        elif status_code == 200 and not response[2]:
+            await self._record_clean_response()
+        elif response is not None:
+            self.recent_outcomes.append("other")
+        self._log_limit_change(directory, previous)
+        return response
+
+
 class _OptumRequestSlots(AdaptiveRequestSlots):
     """Back off for rate limits or clustered transport failures."""
 
@@ -580,10 +650,10 @@ def _request_slots_type(directory, source_record, url):
         url, directory.UHC_PROVIDER_DIRECTORY_BASE
     ):
         return _OptumRequestSlots
-    if directory._is_url_within_api_base(url, directory.anthem.API_BASE) or directory._is_url_within_api_base(
-        url, directory.source_selection.bcbs_mi.API_BASE
-    ):
+    if directory._is_url_within_api_base(url, directory.anthem.API_BASE):
         return _AnthemRequestSlots
+    if directory._is_url_within_api_base(url, directory.source_selection.bcbs_mi.API_BASE):
+        return _BcbsMiRequestSlots
     if directory._is_url_within_api_base(
         url, directory.CIGNA_PROVIDER_DIRECTORY_BASE
     ) or directory._is_url_within_api_base(url, directory.HUMANA_PROVIDER_DIRECTORY_BASE):

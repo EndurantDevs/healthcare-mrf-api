@@ -22,7 +22,7 @@ _FALSE_EMPTY_RETRY_DELAYS = (1.0, 3.0, 8.0, 15.0)
 _SUSPECT_TIMEOUT_MS = 5800
 _JWT_REFRESH_AGE_SECONDS = 45 * 60.0
 _MAX_COMMIT_BATCH_ROWS = 4000
-_WORKER_FLUSH_THRESHOLD_ROWS = 500
+_WORKER_FLUSH_THRESHOLD_ROWS = 1000
 _MAX_COMMITTED_ID_CACHE = 3_000_000
 _PROGRESS_LOG_PARTITION_INTERVAL = 10
 _PROGRESS_LOG_ROW_INTERVAL = 50_000
@@ -60,10 +60,11 @@ class _SharedCooldownGate:
 
 @dataclass
 class _RunRuntime:
-    """Run-scoped concurrency semaphore, throttle gate, network cache, and committed-ID dedup set."""
+    """Run-scoped concurrency semaphore, commit lock, throttle gate, network cache, and committed-ID dedup set."""
 
     concurrency: int
     semaphore: asyncio.Semaphore = field(init=False)
+    checkpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cooldown_gate: _SharedCooldownGate = field(default_factory=_SharedCooldownGate)
     committed_ids: set[tuple[str, str]] = field(default_factory=set)
     network_ids_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -302,7 +303,7 @@ class BcbsMiPartitionRunner:
         self.plan_by_field: dict[str, Any] = {}
         self.active_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.pending_flushes: deque[_PendingFlush] = deque()
-        self.checkpoint_lock = asyncio.Lock()
+        self.checkpoint_lock = self.runtime.checkpoint_lock
         self.stop_event = asyncio.Event()
         if request.resume_state is not None and request.resume_state.rows_processed > 0:
             self.runtime.cooldown_gate.has_prior_success = True
@@ -968,7 +969,10 @@ class BcbsMiPartitionRunner:
         self.plan_by_field = plan
         cp_started = time.monotonic()
         committed_keys: list[tuple[str, str]] = []
-        async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+        async with (
+            self.checkpoint_lock,
+            self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()),
+        ):
             if seed_rows:
                 committed_keys = await self._write_models({self.request.model: seed_rows})
             await self._persist_checkpoint(self.request.checkpoint_start_url)
@@ -1349,7 +1353,10 @@ class BcbsMiPartitionRunner:
         )
         if is_all_complete:
             cp_started = time.monotonic()
-            async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
+            async with (
+                self.checkpoint_lock,
+                self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()),
+            ):
                 await self._persist_checkpoint(None)
             self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
             self._report_timing()
