@@ -30,6 +30,8 @@ class BeamAdaptiveSlots:
     OUTAGE_SAMPLE_SIZE = 20
     OUTAGE_FAILURE_COUNT = 18
     PROBE_DELAYS = (30.0, 60.0, 120.0)
+    MAX_CAPACITY = MAX_PROXY_CONCURRENCY
+    MAX_RPS_CEILING = MAX_REQUESTS_PER_SECOND
 
     def __init__(
         self,
@@ -42,12 +44,16 @@ class BeamAdaptiveSlots:
         clock=time.monotonic,
     ):
         require(
-            type(capacity) is int
-            and 1 <= capacity <= MAX_PROXY_CONCURRENCY
+            type(self.MAX_CAPACITY) is int
+            and 1 <= self.MAX_CAPACITY <= 64
+            and isinstance(self.MAX_RPS_CEILING, (int, float))
+            and 0.0 < float(self.MAX_RPS_CEILING) <= 128.0
+            and type(capacity) is int
+            and 1 <= capacity <= self.MAX_CAPACITY
             and type(initial_limit) is int
             and 1 <= initial_limit <= capacity
             and isinstance(max_rps, (int, float))
-            and 0.0 < float(max_rps) <= MAX_REQUESTS_PER_SECOND
+            and 0.0 < float(max_rps) <= float(self.MAX_RPS_CEILING)
             and isinstance(rate_per_slot, (int, float))
             and float(rate_per_slot) > 0.0
             and (fixed_interval is None or (isinstance(fixed_interval, (int, float)) and float(fixed_interval) >= 0.0)),

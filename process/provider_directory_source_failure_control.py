@@ -116,7 +116,7 @@ async def _validated_stopped_locator_binding(connection, policy, raw_binding, da
     identity_by_field = binding.get("identity") if type(binding) is dict else None
     storage._require(
         type(binding) is dict
-        and binding.get("contract") == storage.NAMED_ISOLATED_CONTRACT
+        and binding.get("contract") in storage.NAMED_CONTRACTS
         and type(identity_by_field) is dict
         and identity_by_field.get("dataset_id") == dataset_id
         and identity_by_field.get("endpoint_id") == endpoint_id

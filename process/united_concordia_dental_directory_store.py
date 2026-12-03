@@ -91,6 +91,9 @@ def _configure_sqlite(connection: sqlite3.Connection):
     connection.commit()
 
 
+_COMMIT_BATCH_SIZE = 32
+
+
 class UnitedConcordiaCaptureStore:
     """Source-wide acquisition lock, compressed response cache, and immutable outputs."""
 
@@ -116,6 +119,7 @@ class UnitedConcordiaCaptureStore:
         ).encode()
         self._require_retained = require_retained
         self._db: sqlite3.Connection | None = None
+        self._pending_writes = 0
 
     def acquire(self):
         """Acquire source-wide exclusive lock and open or initialize capture storage."""
@@ -139,12 +143,23 @@ class UnitedConcordiaCaptureStore:
             self.release()
             raise
 
+    def flush(self):
+        """Commit any buffered retained SQLite responses."""
+        if self._db is not None and self._pending_writes > 0:
+            self._db.commit()
+            self._pending_writes = 0
+
     def release(self):
-        """Close SQLite connection and release the source-wide acquisition lock."""
-        if self._db is not None:
-            self._db.close()
-            self._db = None
-        self._lock.release()
+        """Flush pending writes, close SQLite connection, and release the acquisition lock."""
+        try:
+            if self._db is not None:
+                try:
+                    self.flush()
+                finally:
+                    self._db.close()
+                    self._db = None
+        finally:
+            self._lock.release()
 
     def _lookup_row(self, key: str, expected_tuple: tuple):
         require(self._db is not None, "ucci_dental_store_not_open")
@@ -184,16 +199,17 @@ class UnitedConcordiaCaptureStore:
     def delete_county_slice(self, network_key: str, state: str, county: str):
         """Remove cached result pages for an inconsistent county slice before retry."""
         require(self._db is not None, "ucci_dental_store_not_open")
-        with self._db:
-            self._db.execute(
-                """
-                DELETE FROM responses
-                WHERE request_kind = 'results' AND network_key = ? AND state = ? AND county = ?
-                """,
-                (network_key, state, county),
-            )
+        self._db.execute(
+            """
+            DELETE FROM responses
+            WHERE request_kind = 'results' AND network_key = ? AND state = ? AND county = ?
+            """,
+            (network_key, state, county),
+        )
+        self._db.commit()
+        self._pending_writes = 0
 
-    def retain(self, raw: bytes, provenance: dict):
+    def retain(self, raw: bytes, provenance: dict, *, commit: bool = True):
         """Persist exact raw JSON bytes compressed in SQLite before advancing capture."""
         require(self._db is not None, "ucci_dental_store_not_open")
         digest = hashlib.sha256(raw).hexdigest()
@@ -202,29 +218,31 @@ class UnitedConcordiaCaptureStore:
             "ucci_dental_digest_mismatch",
         )
         compressed = zlib.compress(raw, level=1)
-        with self._db:
-            self._db.execute(
-                """
-                INSERT OR IGNORE INTO responses
-                (request_key, request_kind, network_key, state, county, first_row, last_row,
-                 http_status, sha256, byte_count, observed_at, body_zlib)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    provenance["request_key"],
-                    provenance["request_kind"],
-                    provenance["network_key"],
-                    provenance["state"],
-                    provenance["county"],
-                    provenance["first_row"],
-                    provenance["last_row"],
-                    provenance["http_status"],
-                    digest,
-                    len(raw),
-                    provenance["observed_at"],
-                    compressed,
-                ),
-            )
+        self._db.execute(
+            """
+            INSERT OR IGNORE INTO responses
+            (request_key, request_kind, network_key, state, county, first_row, last_row,
+             http_status, sha256, byte_count, observed_at, body_zlib)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                provenance["request_key"],
+                provenance["request_kind"],
+                provenance["network_key"],
+                provenance["state"],
+                provenance["county"],
+                provenance["first_row"],
+                provenance["last_row"],
+                provenance["http_status"],
+                digest,
+                len(raw),
+                provenance["observed_at"],
+                compressed,
+            ),
+        )
+        self._pending_writes += 1
+        if commit or self._pending_writes >= _COMMIT_BATCH_SIZE:
+            self.flush()
 
     def write_normalized_stream(self, family: str, resources) -> dict:
         """Stream sorted normalized FHIR resources directly to an immutable NDJSON file."""
@@ -265,6 +283,7 @@ class UnitedConcordiaCaptureStore:
 
     def write_complete(self, manifest: dict):
         """Record immutable completion manifest after all normalized outputs are fsynced."""
+        self.flush()
         _atomic_file(self.path / "complete.json", canonical_json(manifest).encode(), immutable=True)
 
     def load_complete(self):
@@ -274,6 +293,7 @@ class UnitedConcordiaCaptureStore:
 
     async def pause(self, boundary: str, cooldowns):
         """Persist source-wide rate-limit boundary across worker restarts."""
+        self.flush()
         candidate = datetime.fromisoformat(boundary)
         require(candidate.tzinfo is not None, "ucci_dental_cooldown_invalid")
         path = self.root / "http-pause.json"
