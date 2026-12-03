@@ -418,7 +418,25 @@ def _selected_geo_cte(import_context: ProviderImportQuery, *, materialize_relati
     )
 
 
-def _taxonomy_filter_where(nearby: NearbySqlQuery, *, on_search: bool = False, spatial_first: bool = False) -> str:
+def _primary_taxonomy_exists_sql(nearby: NearbySqlQuery, *, npi_expr: str = "a.npi") -> str:
+    return (
+        "\n       AND EXISTS ("
+        "SELECT 1 FROM mrf.npi_taxonomy AS provider_taxonomy "
+        f"WHERE provider_taxonomy.npi = {npi_expr} "
+        "AND provider_taxonomy.healthcare_provider_taxonomy_code "
+        f"= ANY (ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})) "
+        "AND UPPER(COALESCE("
+        "provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y')"
+    )
+
+
+def _taxonomy_filter_where(
+    nearby: NearbySqlQuery,
+    *,
+    on_search: bool = False,
+    spatial_first: bool = False,
+    defer_primary_exists: bool = False,
+) -> str:
     if not nearby.use_taxonomy_filter:
         return ""
     # The uncorrelated taxonomy lookup runs once as an init plan.
@@ -434,16 +452,8 @@ def _taxonomy_filter_where(nearby: NearbySqlQuery, *, on_search: bool = False, s
             "\n       AND a.primary_taxonomy_codes && "
             f"ARRAY(SELECT CAST(code AS text) FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
         )
-    elif nearby.primary_only:
-        taxonomy_where += (
-            "\n       AND EXISTS ("
-            "SELECT 1 FROM mrf.npi_taxonomy AS provider_taxonomy "
-            "WHERE provider_taxonomy.npi = a.npi "
-            "AND provider_taxonomy.healthcare_provider_taxonomy_code "
-            f"= ANY (ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})) "
-            "AND UPPER(COALESCE("
-            "provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y')"
-        )
+    elif nearby.primary_only and not defer_primary_exists:
+        taxonomy_where += _primary_taxonomy_exists_sql(nearby, npi_expr="a.npi")
     return taxonomy_where
 
 
@@ -757,7 +767,8 @@ SELECT COUNT(DISTINCT (npi, address_key)) AS total_count
 
 def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
     """Count exact projected office identities with at most one existence probe per NPI."""
-    taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
+    can_defer_primary = nearby.use_taxonomy_filter and nearby.primary_only and not nearby.search_provider_facts
+    taxonomy_where = _taxonomy_filter_where(nearby, on_search=True, defer_primary_exists=can_defer_primary)
     name_scope = name_filter = ""
     if nearby.search_provider_facts and nearby.ilike_clause and not _PROVIDER_COLUMN.search(nearby.search_extra_clause):
         # Let the trigram index select names once before matching projected offices.
@@ -769,6 +780,7 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
         nearby = replace(nearby, ilike_clause="")
     predicates = _search_geo_predicates(nearby, taxonomy_where) + name_filter + "\n   " + bbox_clause
     if not nearby.search_provider_facts and not _PROVIDER_COLUMN.search(predicates):
+        primary_check = _primary_taxonomy_exists_sql(nearby, npi_expr="nearby_npis.npi") if can_defer_primary else ""
         return f"""WITH nearby_npis AS MATERIALIZED (
     SELECT a.npi, count(DISTINCT a.address_key) AS office_count
       FROM {nearby.search_table_sql} AS a
@@ -777,7 +789,14 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
 )
 SELECT COALESCE(sum(nearby_npis.office_count), 0)::bigint AS total_count
   FROM nearby_npis
- WHERE EXISTS (SELECT 1 FROM mrf.npi AS d WHERE d.npi = nearby_npis.npi);"""
+ WHERE EXISTS (SELECT 1 FROM mrf.npi AS d WHERE d.npi = nearby_npis.npi){primary_check};"""
+    if can_defer_primary:
+        predicates = (
+            _search_geo_predicates(nearby, _taxonomy_filter_where(nearby, on_search=True))
+            + name_filter
+            + "\n   "
+            + bbox_clause
+        )
     total = (
         "COUNT(*) FILTER (WHERE NOT a.shares_identity) "
         "+ COUNT(DISTINCT (a.npi, a.address_key)) FILTER (WHERE a.shares_identity)"

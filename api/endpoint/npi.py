@@ -37,6 +37,10 @@ from api.address_source_filter import (
 )
 from api.code_systems import EXTERNAL_PROCEDURE_CODE_SYSTEMS, INTERNAL_PROCEDURE_CODE_SYSTEM, INTERNAL_RX_CODE_SYSTEM
 from api.custom_import_provider_sql import ProviderImportQuery
+from api.endpoint.npi_match_candidates_sql import (
+    _match_geo_distance_expr,
+    build_match_candidate_taxonomy_filter_sql,
+)
 from api.endpoint.pagination import parse_pagination
 from api.match_candidate_deadline import cap_statement_at_deadline, match_candidate_deadline
 from api.match_candidate_names import clinician_name_page_query, matching_clinician_npis, name_rule_priority
@@ -6567,18 +6571,6 @@ async def _normalize_match_candidate_params(request, *, request_session=None) ->
     }
 
 
-def _match_geo_distance_expr(params: dict[str, Any], alias: str = "a") -> str:
-    if params.get("lat") is None or params.get("long") is None:
-        return "NULL::double precision"
-    return (
-        "3958.8 * 2 * ASIN(LEAST(1.0, SQRT("
-        f"POWER(SIN(RADIANS(({alias}.lat::double precision - :lat) / 2)), 2) + "
-        f"COS(RADIANS(:lat)) * COS(RADIANS({alias}.lat::double precision)) * "
-        f"POWER(SIN(RADIANS(({alias}.long::double precision - :long) / 2)), 2)"
-        ")))"
-    )
-
-
 def _match_candidate_column_sql(address_table_sql: str) -> dict[str, str]:
     is_unified = _is_unified_address_table(address_table_sql)
     return {
@@ -6611,44 +6603,17 @@ def _match_candidate_taxonomy_filter_sql(
     query_params: dict[str, Any],
     *,
     npi_sql: str = "cl.npi",
+    use_taxonomy_array: bool = False,
 ) -> str:
-    specialty_filter = params.get("specialty_filter")
-    taxonomy_codes = list(params.get("taxonomy_exact") or [])
-    has_explicit_scope = bool(taxonomy_codes or params.get("taxonomy_prefixes"))
-    if specialty_filter is not None and not has_explicit_scope:
-        taxonomy_codes.extend(str(code).upper() for code in specialty_filter.taxonomy_codes)
-    taxonomy_codes = list(dict.fromkeys(code for code in taxonomy_codes if code))
-    taxonomy_prefixes = list(params.get("taxonomy_prefixes") or [])
-    taxonomy_conditions: list[str] = []
-    if taxonomy_codes:
-        query_params["match_taxonomy_codes"] = taxonomy_codes
-        taxonomy_conditions.append("t.healthcare_provider_taxonomy_code = ANY(:match_taxonomy_codes)")
-    for idx, prefix in enumerate(taxonomy_prefixes):
-        key = f"match_taxonomy_prefix_{idx}"
-        query_params[key] = f"{prefix}%"
-        taxonomy_conditions.append(f"t.healthcare_provider_taxonomy_code LIKE :{key}")
-    if (
-        specialty_filter is not None
-        and not has_explicit_scope
-        and specialty_filter.classification
-        and not specialty_filter.taxonomy_codes
-    ):
-        query_params["match_taxonomy_classification"] = specialty_filter.classification
-        taxonomy_conditions.append("nu.classification = :match_taxonomy_classification")
-    if not taxonomy_conditions:
-        return "1=1"
-    taxonomy_table_sql = _schema_cache_key(NPIDataTaxonomy.__tablename__)
-    nucc_table_sql = _schema_cache_key(NUCCTaxonomy.__tablename__)
-    return f"""
-        EXISTS (
-            SELECT 1
-              FROM {taxonomy_table_sql} AS t
-         LEFT JOIN {nucc_table_sql} AS nu
-                ON nu.code = t.healthcare_provider_taxonomy_code
-             WHERE t.npi = {npi_sql}
-               AND ({" OR ".join(taxonomy_conditions)})
-        )
-    """
+    """Build taxonomy filter SQL using taxonomy_array on unified rows when enabled."""
+    return build_match_candidate_taxonomy_filter_sql(
+        params,
+        query_params,
+        taxonomy_table_sql=_schema_cache_key(NPIDataTaxonomy.__tablename__),
+        nucc_table_sql=_schema_cache_key(NUCCTaxonomy.__tablename__),
+        npi_sql=npi_sql,
+        use_taxonomy_array=use_taxonomy_array,
+    )
 
 
 def _match_candidate_query(
@@ -6728,7 +6693,8 @@ def _match_candidate_query(
         phone_provider_directory_match = "phone_match.provider_directory_matched"
         phone_source_record_ids = "COALESCE(phone_evidence.source_record_ids, ARRAY[]::varchar[])"
         selected_locator = "true"
-    geo_distance_expr = _match_geo_distance_expr(params)
+    is_unified_table = _is_unified_address_table(address_table_sql)
+    geo_distance_expr = _match_geo_distance_expr(params, use_postgis=is_unified_table)
     geo_locator_predicates: list[str] = []
     if params.get("lat") is not None and params.get("long") is not None:
         latitude = float(params["lat"])
@@ -6741,24 +6707,29 @@ def _match_candidate_query(
                 "lat": latitude,
                 "long": longitude,
                 "radius_miles": radius,
+                "radius_meters": radius * 1609.34,
                 "lat_min": latitude - lat_delta,
                 "lat_max": latitude + lat_delta,
                 "long_min": longitude - lon_delta,
                 "long_max": longitude + lon_delta,
             }
         )
-        geo_precision_clause = (
-            "AND COALESCE(a.address_precision, '') <> 'city_zip' "
-            if _is_unified_address_table(address_table_sql)
-            else ""
-        )
-        geo_locator_predicates.append(
-            "a.lat IS NOT NULL AND a.long IS NOT NULL "
-            f"{geo_precision_clause}"
-            "AND a.lat BETWEEN CAST(:lat_min AS numeric) AND CAST(:lat_max AS numeric) "
-            "AND a.long BETWEEN CAST(:long_min AS numeric) AND CAST(:long_max AS numeric) "
-            f"AND ({geo_distance_expr}) <= :radius_miles"
-        )
+        if is_unified_table:
+            geo_locator_predicates.append(
+                "a.lat IS NOT NULL AND a.long IS NOT NULL "
+                "AND COALESCE(a.address_precision, '') <> 'city_zip' "
+                "AND ST_DWithin("
+                "Geography(ST_MakePoint((a.long)::double precision, (a.lat)::double precision)), "
+                "Geography(ST_MakePoint(CAST(:long AS double precision), CAST(:lat AS double precision))), "
+                "CAST(:radius_meters AS double precision))"
+            )
+        else:
+            geo_locator_predicates.append(
+                "a.lat IS NOT NULL AND a.long IS NOT NULL "
+                "AND a.lat BETWEEN CAST(:lat_min AS numeric) AND CAST(:lat_max AS numeric) "
+                "AND a.long BETWEEN CAST(:long_min AS numeric) AND CAST(:long_max AS numeric) "
+                f"AND ({geo_distance_expr}) <= :radius_miles"
+            )
     # Use the most precise locator supplied. Keeping less selective locators as
     # scoring signals avoids OR plans that combine indexed keys with broad geo
     # predicates over the serving table.
@@ -6766,27 +6737,27 @@ def _match_candidate_query(
     address_predicates.append(f"({' OR '.join(locator_where)})")
 
     npi_table_sql = _schema_cache_key(NPIData.__tablename__)
-    taxonomy_filter = _match_candidate_taxonomy_filter_sql(params, bound_parameter_map)
+    taxonomy_filter = _match_candidate_taxonomy_filter_sql(
+        params,
+        bound_parameter_map,
+        npi_sql=columns["provider_npi"],
+        use_taxonomy_array=is_unified_table,
+    )
     if params.get("entity_type_code") is not None:
         bound_parameter_map["entity_type_code"] = params["entity_type_code"]
-        address_predicates.append(
-            f"""
-            EXISTS (
-                SELECT 1
-                  FROM {npi_table_sql} AS nf
-                 WHERE nf.npi = {columns["provider_npi"]}
-                   AND nf.entity_type_code = :entity_type_code
+        if name_page:
+            address_predicates.append(
+                f"""
+                EXISTS (
+                    SELECT 1
+                      FROM {npi_table_sql} AS nf
+                     WHERE nf.npi = {columns["provider_npi"]}
+                       AND nf.entity_type_code = :entity_type_code
+                )
+                """
             )
-            """
-        )
     if taxonomy_filter != "1=1":
-        address_predicates.append(
-            _match_candidate_taxonomy_filter_sql(
-                params,
-                bound_parameter_map,
-                npi_sql=columns["provider_npi"],
-            )
-        )
+        address_predicates.append(taxonomy_filter)
 
     if name_page:
         return clinician_name_page_query(
@@ -6799,17 +6770,12 @@ def _match_candidate_query(
     if matched_npis is not None:
         address_predicates.append(f"{columns['provider_npi']} = ANY(CAST(:matched_npis AS bigint[]))")
         bound_parameter_map["matched_npis"] = list(matched_npis)
-
-    npi_predicates: list[str] = []
     if params.get("entity_type_code") is not None:
-        npi_predicates.append("n.entity_type_code = :entity_type_code")
-    if taxonomy_filter != "1=1":
-        npi_predicates.append(taxonomy_filter)
-    npi_where_sql = " AND ".join(npi_predicates) if npi_predicates else "1=1"
+        address_predicates.append("n.entity_type_code = :entity_type_code")
 
     address_site_match = (
         "a.premise_key = CAST(:address_site_key AS uuid)"
-        if _is_unified_address_table(address_table_sql) and params.get("address_site_key")
+        if is_unified_table and params.get("address_site_key")
         else "false"
     )
     address_key_match = "a.address_key = CAST(:address_key AS uuid)" if params.get("address_key") else "false"
@@ -6861,8 +6827,17 @@ def _match_candidate_query(
                    ({phone_match})::boolean AS phone_matched,
                    ({phone_provider_directory_match})::boolean
                        AS phone_provider_directory_matched,
-                   ({geo_distance_expr}) AS geo_distance_miles
+                   ({geo_distance_expr}) AS geo_distance_miles,
+                   n.entity_type_code,
+                   n.provider_organization_name,
+                   n.provider_other_organization_name,
+                   n.provider_first_name,
+                   n.provider_last_name,
+                   n.provider_credential_text,
+                   n.do_business_as
               {address_from_sql}
+              JOIN {npi_table_sql} AS n
+                ON n.npi = {columns["provider_npi"]}
              WHERE {" AND ".join(address_predicates)}
           ORDER BY {columns["provider_npi"]},
                    address_site_key_matched DESC,
@@ -6873,20 +6848,6 @@ def _match_candidate_query(
                    {geo_source_count_order}
                    location_key
              LIMIT :candidate_limit
-        ),
-        filtered AS (
-            SELECT cl.*,
-                   n.entity_type_code,
-                   n.provider_organization_name,
-                   n.provider_other_organization_name,
-                   n.provider_first_name,
-                   n.provider_last_name,
-                   n.provider_credential_text,
-                   n.do_business_as
-              FROM candidate_locations AS cl
-              JOIN {npi_table_sql} AS n
-                ON n.npi = cl.npi
-             WHERE {npi_where_sql}
         )
         SELECT f.*,
                COALESCE(
@@ -6910,7 +6871,7 @@ def _match_candidate_query(
                    ),
                    '[]'::json
                ) AS taxonomy_list
-          FROM filtered AS f
+          FROM candidate_locations AS f
       ORDER BY f.address_site_key_matched DESC,
                f.address_key_matched DESC,
                f.phone_matched DESC,

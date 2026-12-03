@@ -1,7 +1,10 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
+import copy
 import logging
 import os
+import time
+from collections import OrderedDict
 from datetime import datetime
 
 from asyncpg import UndefinedColumnError, UndefinedTableError
@@ -9,10 +12,17 @@ from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import func, select
 from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.endpoint.pagination import parse_pagination
-from db.models import (EntityAddressUnified, GeoZipCensusProfile, GeoZipLookup,
-                       NPIAddress, PricingPlacesZcta, PricingSviZcta)
+from db.models import (
+    EntityAddressUnified,
+    GeoZipCensusProfile,
+    GeoZipLookup,
+    NPIAddress,
+    PricingPlacesZcta,
+    PricingSviZcta,
+)
 from db.tiger_models import Zip_zcta5, ZipState
 
 
@@ -28,11 +38,53 @@ pricing_places_zcta_table = PricingPlacesZcta.__table__
 svi_zcta_table = PricingSviZcta.__table__
 zip_state_table = ZipState.__table__
 zip_zcta5_table = Zip_zcta5.__table__
-blueprint = Blueprint('geo', url_prefix='/geo', version=1)
+blueprint = Blueprint("geo", url_prefix="/geo", version=1)
 logger = logging.getLogger(__name__)
 
 ADDRESS_SERVING_SOURCE_ENV = "HLTHPRT_ADDRESS_SERVING_SOURCE"
 ADDRESS_SERVING_SOURCE_UNIFIED = "entity_address_unified"
+
+_GEO_STATES_CACHE: OrderedDict[tuple, tuple[float, tuple[int, list[dict]]]] = OrderedDict()
+_GEO_ZIP_CACHE: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_GEO_STATES_CACHE_MAX_KEYS = 128
+_GEO_ZIP_CACHE_MAX_KEYS = 4096
+
+
+def _is_geo_cache_session_eligible(session) -> bool:
+    return isinstance(session, AsyncSession)
+
+
+def _geo_cache_ttl(env_name: str, default_seconds: float = 600.0) -> float:
+    raw = os.getenv(env_name)
+    if raw is None:
+        return default_seconds
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return default_seconds
+
+
+def _geo_cache_get(cache: OrderedDict, key):
+    entry = cache.get(key)
+    if entry is None:
+        return None
+    expires_at, cached_value = entry
+    if time.monotonic() >= expires_at:
+        cache.pop(key, None)
+        return None
+    cache.move_to_end(key)
+    return copy.deepcopy(cached_value)
+
+
+def _geo_cache_set(cache: OrderedDict, key, value, *, max_keys: int, ttl_seconds: float):
+    if ttl_seconds <= 0 or max_keys <= 0:
+        return value
+    cache[key] = (time.monotonic() + ttl_seconds, copy.deepcopy(value))
+    cache.move_to_end(key)
+    while len(cache) > max_keys:
+        cache.popitem(last=False)
+    return value
+
 
 CENSUS_PROFILE_FIELDS = (
     "total_population",
@@ -219,7 +271,7 @@ def _density_per_1000(count_value, population):
         return None
     try:
         return (float(count_value) / float(population)) * 1000.0
-    except (TypeError, ValueError, ZeroDivisionError):
+    except TypeError, ValueError, ZeroDivisionError:
         return None
 
 
@@ -279,25 +331,19 @@ async def _execute_provider_count_stmt(session, stmt):
 
 
 async def _lookup_provider_count_legacy(session, zip_code):
-    stmt = (
-        select(func.count(func.distinct(npi_address_table.c.npi)))
-        .where(
-            npi_address_table.c.type == "primary",
-            func.left(npi_address_table.c.postal_code, 5) == zip_code,
-        )
+    stmt = select(func.count(func.distinct(npi_address_table.c.npi))).where(
+        npi_address_table.c.type == "primary",
+        func.left(npi_address_table.c.postal_code, 5) == zip_code,
     )
     return await _execute_provider_count_stmt(session, stmt)
 
 
 async def _lookup_provider_count_unified(session, zip_code):
     provider_npi = func.coalesce(entity_address_table.c.npi, entity_address_table.c.inferred_npi)
-    stmt = (
-        select(func.count(func.distinct(provider_npi)))
-        .where(
-            entity_address_table.c.type == "primary",
-            entity_address_table.c.zip5 == zip_code,
-            provider_npi.is_not(None),
-        )
+    stmt = select(func.count(func.distinct(provider_npi))).where(
+        entity_address_table.c.type == "primary",
+        entity_address_table.c.zip5 == zip_code,
+        provider_npi.is_not(None),
     )
     return await _execute_provider_count_stmt(session, stmt)
 
@@ -313,10 +359,7 @@ async def _lookup_provider_count(session, zip_code):
 async def _lookup_census_profile(session, zip_code):
     """Return census, SVI, and provider-density data for a ZIP when available."""
 
-    stmt = (
-        select(*CENSUS_PROFILE_COLUMNS)
-        .where(geo_census_table.c.zip_code == zip_code)
-    )
+    stmt = select(*CENSUS_PROFILE_COLUMNS).where(geo_census_table.c.zip_code == zip_code)
     try:
         census_result = await session.execute(stmt)
     except ProgrammingError as exc:
@@ -346,10 +389,7 @@ async def _resolve_places_year(session, zip_code, requested_year):
     if requested_year is not None:
         return requested_year
 
-    stmt = (
-        select(func.max(pricing_places_zcta_table.c.year))
-        .where(pricing_places_zcta_table.c.zcta == zip_code)
-    )
+    stmt = select(func.max(pricing_places_zcta_table.c.year)).where(pricing_places_zcta_table.c.zcta == zip_code)
     try:
         year_result = await session.execute(stmt)
     except ProgrammingError as exc:
@@ -389,57 +429,75 @@ async def _lookup_zip_from_tiger(session, zip_code):
 
     try:
         return {
-            'zip_code': tiger_row[0],
-            'lat': float(tiger_row[1]),
-            'long': float(tiger_row[2]),
-            'state': tiger_row[3],
+            "zip_code": tiger_row[0],
+            "lat": float(tiger_row[1]),
+            "long": float(tiger_row[2]),
+            "state": tiger_row[3],
         }
-    except (IndexError, ValueError, TypeError):
+    except IndexError, ValueError, TypeError:
         return None
 
 
-@blueprint.get('/get')
+@blueprint.get("/get")
 async def get_geo_status(request):
     """Return timestamp, release, and environment metadata for the geo service."""
 
     request.args.get("zip_code")
     request.args.get("lat")
     data = {
-        'date': datetime.utcnow().isoformat(),
-        'release': request.app.config.get('RELEASE'),
-        'environment': request.app.config.get('ENVIRONMENT'),
+        "date": datetime.utcnow().isoformat(),
+        "release": request.app.config.get("RELEASE"),
+        "environment": request.app.config.get("ENVIRONMENT"),
         # 'database': await _check_db()
     }
 
     return response.json(data)
 
 
-@blueprint.get('/zip/<zip_code>', name='get_geo_by_zip')
+def _store_geo_zip_cache(
+    zip_code: str, geo_payload: dict, *, is_cache_eligible: bool, is_census_degraded: bool
+) -> None:
+    census_profile = geo_payload.get("census_profile")
+    has_degraded_provider_count = isinstance(census_profile, dict) and census_profile.get("provider_count") is None
+    if is_cache_eligible and not is_census_degraded and not has_degraded_provider_count:
+        _geo_cache_set(
+            _GEO_ZIP_CACHE,
+            zip_code,
+            geo_payload,
+            max_keys=_GEO_ZIP_CACHE_MAX_KEYS,
+            ttl_seconds=_geo_cache_ttl("HLTHPRT_GEO_ZIP_CACHE_TTL_SECONDS"),
+        )
+
+
+@blueprint.get("/zip/<zip_code>", name="get_geo_by_zip")
 async def get_geo(request, zip_code):
     """Return ZIP geography with optional census enrichment and TIGER fallback."""
 
-    zip_code = zip_code.strip().rjust(5, '0')
+    zip_code = zip_code.strip().rjust(5, "0")
     session = _get_session(request)
+    is_cache_eligible = _is_geo_cache_session_eligible(session)
+    cached_zip = _geo_cache_get(_GEO_ZIP_CACHE, zip_code) if is_cache_eligible else None
+    if cached_zip is not None:
+        return response.json(cached_zip)
+    is_census_degraded = False
     try:
         census_profile = await _lookup_census_profile(session, zip_code)
     except Exception as exc:  # pragma: no cover - defensive production guardrail
         _log_geo_warning(request, "geo census enrichment failed for zip %s: %s", zip_code, exc)
         await _rollback_session(session)
         census_profile = None
+        is_census_degraded = True
 
-    local_stmt = (
-        select(
-            geo_zip_table.c.zip_code.label("zip_code"),
-            geo_zip_table.c.city.label("city"),
-            geo_zip_table.c.state.label("state"),
-            geo_zip_table.c.state_name.label("state_name"),
-            geo_zip_table.c.county_name.label("county_name"),
-            geo_zip_table.c.latitude.label("latitude"),
-            geo_zip_table.c.longitude.label("longitude"),
-            geo_zip_table.c.timezone.label("timezone"),
-        )
-        .where(geo_zip_table.c.zip_code == zip_code)
-    )
+    local_stmt = select(
+        geo_zip_table.c.zip_code.label("zip_code"),
+        geo_zip_table.c.city.label("city"),
+        geo_zip_table.c.state.label("state"),
+        geo_zip_table.c.state_name.label("state_name"),
+        geo_zip_table.c.county_name.label("county_name"),
+        geo_zip_table.c.latitude.label("latitude"),
+        geo_zip_table.c.longitude.label("longitude"),
+        geo_zip_table.c.timezone.label("timezone"),
+    ).where(geo_zip_table.c.zip_code == zip_code)
     try:
         local_result = await session.execute(local_stmt)
         local_row = _row_mapping(local_result.first())
@@ -449,11 +507,12 @@ async def get_geo(request, zip_code):
         local_row = None
     if local_row:
         geo_payload = _serialize_geo_row(local_row)
-        if geo_payload.get("lat") is None:
-            geo_payload["lat"] = local_row.get("latitude")
-        if geo_payload.get("long") is None:
-            geo_payload["long"] = local_row.get("longitude")
+        geo_payload["lat"] = local_row.get("latitude") if geo_payload.get("lat") is None else geo_payload["lat"]
+        geo_payload["long"] = local_row.get("longitude") if geo_payload.get("long") is None else geo_payload["long"]
         geo_payload["census_profile"] = census_profile
+        _store_geo_zip_cache(
+            zip_code, geo_payload, is_cache_eligible=is_cache_eligible, is_census_degraded=is_census_degraded
+        )
         return response.json(geo_payload)
 
     try:
@@ -461,12 +520,15 @@ async def get_geo(request, zip_code):
     except TigerUnavailableError:
         return response.json({"error": "tiger schema not available"}, status=503)
     if geo_payload is None:
-        return response.json({'error': 'Not found'}, status=404)
+        return response.json({"error": "Not found"}, status=404)
     geo_payload["census_profile"] = census_profile
+    _store_geo_zip_cache(
+        zip_code, geo_payload, is_cache_eligible=is_cache_eligible, is_census_degraded=is_census_degraded
+    )
     return response.json(geo_payload)
 
 
-@blueprint.get('/city', name='get_geo_by_city')
+@blueprint.get("/city", name="get_geo_by_city")
 async def get_geo_by_city(request):
     """Return ZIP records matching a required city and optional state."""
 
@@ -529,10 +591,10 @@ async def get_geo_by_city(request):
     )
 
 
-@blueprint.get('/zip/<zip_code>/places', name='get_places_by_zip')
+@blueprint.get("/zip/<zip_code>/places", name="get_places_by_zip")
 async def get_places_by_zip(request, zip_code):
     """Return PLACES measures for a ZIP and requested or latest available year."""
-    zip_code = zip_code.strip().rjust(5, '0')
+    zip_code = zip_code.strip().rjust(5, "0")
     args = request.args
     year = args.get("year")
     measure_id = (args.get("measure_id") or "").strip() or None
@@ -603,18 +665,15 @@ def _state_aggregate_statements(sort: str, order: str):
     avg_lat_col = func.avg(geo_zip_table.c.latitude).label("avg_lat")
     avg_long_col = func.avg(geo_zip_table.c.longitude).label("avg_long")
 
-    state_stmt = (
-        select(
-            state_col,
-            state_name_col,
-            zip_count_col,
-            city_count_col,
-            population_col,
-            avg_lat_col,
-            avg_long_col,
-        )
-        .group_by(geo_zip_table.c.state)
-    )
+    state_stmt = select(
+        state_col,
+        state_name_col,
+        zip_count_col,
+        city_count_col,
+        population_col,
+        avg_lat_col,
+        avg_long_col,
+    ).group_by(geo_zip_table.c.state)
 
     order_column_map = {
         "population": population_col,
@@ -705,7 +764,29 @@ def _serialize_state_items(state_rows, top_zip_rows):
     return state_items
 
 
-@blueprint.get('/states', name='list_geo_states')
+async def _load_geo_states(session, sort: str, order: str, pagination, top_zip_limit: int):
+    is_cache_eligible = _is_geo_cache_session_eligible(session)
+    states_cache_key = (sort, order, pagination.offset, pagination.limit, top_zip_limit)
+    cached_states = _geo_cache_get(_GEO_STATES_CACHE, states_cache_key) if is_cache_eligible else None
+    if cached_states is not None:
+        return cached_states
+    state_stmt, total_states_stmt = _state_aggregate_statements(sort, order)
+    total_states = int((await session.execute(total_states_stmt)).scalar() or 0)
+    state_rows = (await session.execute(state_stmt.offset(pagination.offset).limit(pagination.limit))).all()
+    top_zip_rows = (await session.execute(_top_zip_statement(top_zip_limit))).all()
+    state_items = _serialize_state_items(state_rows, top_zip_rows)
+    if is_cache_eligible:
+        _geo_cache_set(
+            _GEO_STATES_CACHE,
+            states_cache_key,
+            (total_states, state_items),
+            max_keys=_GEO_STATES_CACHE_MAX_KEYS,
+            ttl_seconds=_geo_cache_ttl("HLTHPRT_GEO_STATES_CACHE_TTL_SECONDS"),
+        )
+    return total_states, state_items
+
+
+@blueprint.get("/states", name="list_geo_states")
 async def list_geo_states(request):
     """List paginated state aggregates with each state's most populous ZIPs."""
 
@@ -734,15 +815,7 @@ async def list_geo_states(request):
     except (TypeError, ValueError) as exc:
         raise InvalidUsage("top_zip_limit must be an integer") from exc
 
-    state_stmt, total_states_stmt = _state_aggregate_statements(sort, order)
-    total_states_result = await session.execute(total_states_stmt)
-    total_states = int(total_states_result.scalar() or 0)
-    state_rows = (
-        await session.execute(
-            state_stmt.offset(pagination.offset).limit(pagination.limit)
-        )
-    ).all()
-    top_zip_rows = (await session.execute(_top_zip_statement(top_zip_limit))).all()
+    total_states, state_items = await _load_geo_states(session, sort, order, pagination, top_zip_limit)
 
     return response.json(
         {
@@ -751,7 +824,7 @@ async def list_geo_states(request):
             "page": pagination.page,
             "limit": pagination.limit,
             "offset": pagination.offset,
-            "states": _serialize_state_items(state_rows, top_zip_rows),
+            "states": state_items,
         }
     )
 
@@ -776,11 +849,7 @@ async def _query_state_city_items(session, state, offset, limit):
         .limit(limit)
     )
     city_result = await session.execute(city_statement)
-    city_rows = [
-        _row_mapping(city_row)
-        for city_row in city_result.all()
-        if _row_mapping(city_row)
-    ]
+    city_rows = [_row_mapping(city_row) for city_row in city_result.all() if _row_mapping(city_row)]
     city_items = []
     for city_row in city_rows:
         city_items.append(
@@ -796,7 +865,7 @@ async def _query_state_city_items(session, state, offset, limit):
     return city_items
 
 
-@blueprint.get('/state/<state>/cities', name='get_top_cities_by_state')
+@blueprint.get("/state/<state>/cities", name="get_top_cities_by_state")
 async def get_top_cities_by_state(request, state):
     """List paginated city aggregates for a two-letter state code."""
 
@@ -818,14 +887,11 @@ async def get_top_cities_by_state(request, state):
     offset = pagination.offset
 
     session = _get_session(request)
-    total_stmt = (
-        select(func.count())
-        .select_from(
-            select(geo_zip_table.c.city)
-            .where(geo_zip_table.c.state == state)
-            .group_by(geo_zip_table.c.city, geo_zip_table.c.state)
-            .subquery()
-        )
+    total_stmt = select(func.count()).select_from(
+        select(geo_zip_table.c.city)
+        .where(geo_zip_table.c.state == state)
+        .group_by(geo_zip_table.c.city, geo_zip_table.c.state)
+        .subquery()
     )
     total_result = await session.execute(total_stmt)
     total = int(total_result.scalar() or 0)

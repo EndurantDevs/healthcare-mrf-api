@@ -10,7 +10,7 @@ import sanic.exceptions
 from asyncpg import UndefinedTableError
 from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
-from sqlalchemy import Float, and_, case, cast, func, or_, select
+from sqlalchemy import Float, and_, case, cast, func, or_, select, union_all
 from sqlalchemy.exc import ProgrammingError
 
 from api.endpoint.network_catalog import _catalog_response
@@ -1325,14 +1325,20 @@ async def get_plan(request, plan_id, year=None, variant=None):
         cleaned = _unique_plan_variants([value])
         return cleaned[0] if cleaned else None
 
-    plan_attr_stmt = select(plan_attributes_table).where(
-        and_(
-            plan_attributes_table.c.year == int(year),
-            or_(
+    plan_attr_stmt = union_all(
+        select(plan_attributes_table).where(
+            and_(
+                plan_attributes_table.c.year == int(year),
                 plan_attributes_table.c.plan_id == plan_id,
+            )
+        ),
+        select(plan_attributes_table).where(
+            and_(
+                plan_attributes_table.c.year == int(year),
                 plan_attributes_table.c.full_plan_id.like(f"{plan_id}%"),
-            ),
-        )
+                plan_attributes_table.c.plan_id.is_distinct_from(plan_id),
+            )
+        ),
     )
     plan_attr_result = await session.execute(plan_attr_stmt)
     for attribute_row in _result_rows(plan_attr_result):
@@ -1347,14 +1353,20 @@ async def get_plan(request, plan_id, year=None, variant=None):
                 attribute_dict["human_attr_name"] = attributes_labels[name]
             plan_data["attributes"][name] = attribute_dict
 
-    plan_benefit_stmt = select(plan_benefits_table).where(
-        and_(
-            plan_benefits_table.c.year == int(year),
-            or_(
+    plan_benefit_stmt = union_all(
+        select(plan_benefits_table).where(
+            and_(
+                plan_benefits_table.c.year == int(year),
                 plan_benefits_table.c.plan_id == plan_id,
+            )
+        ),
+        select(plan_benefits_table).where(
+            and_(
+                plan_benefits_table.c.year == int(year),
                 plan_benefits_table.c.full_plan_id.like(f"{plan_id}%"),
-            ),
-        )
+                plan_benefits_table.c.plan_id.is_distinct_from(plan_id),
+            )
+        ),
     )
     plan_benefit_result = await session.execute(plan_benefit_stmt)
 

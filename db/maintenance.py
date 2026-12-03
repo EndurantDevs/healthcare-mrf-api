@@ -22,6 +22,11 @@ EXACT_RUNTIME_INDEXES = {
     "provider_directory_dataset_insurance_plan_active_lookup_idx",
 }
 
+CONCURRENT_MIGRATION_ONLY_INDEXES = {
+    "npi_taxonomy_npi_code_primary_idx",
+    "plan_benefits_full_plan_id_pattern_year_idx",
+}
+
 
 class _BoundMigrationOperations:
     """Expose a synchronous SQLAlchemy connection to migration validators."""
@@ -209,9 +214,12 @@ def _iter_index_specs(model) -> Iterable[Dict[str, Any]]:
         columns = _normalize_index_columns(extra.get("index_elements", ()))
         if not columns:
             continue
+        index_name = extra.get("name") or f"{model.__tablename__}_{'_'.join(columns)}_idx"
+        if index_name in CONCURRENT_MIGRATION_ONLY_INDEXES:
+            continue
         specs.append(
             {
-                "name": extra.get("name") or f"{model.__tablename__}_{'_'.join(columns)}_idx",
+                "name": index_name,
                 "columns": columns,
                 "unique": extra.get("unique", False),
                 "using": extra.get("using"),

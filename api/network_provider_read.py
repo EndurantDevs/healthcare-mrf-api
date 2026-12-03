@@ -93,6 +93,26 @@ SELECT integrity.valid AND bounds.valid AS valid,bounds.bounded AND octet_length
   CASE WHEN integrity.valid AND bounds.valid AND bounds.bounded AND octet_length(result.document)<=$7
     THEN result.document END AS result FROM integrity,bounds,result"""
 
+_SLIM_PROVIDER_RESULT_SQL = _PROVIDER_RESULT_SQL.replace(
+    """  SELECT selected.provider_system,selected.provider_id,selected.location_id,
+    jsonb_build_object('location_id',selected.location_id::text,'location_key',selected.location_key,
+      'first_line',first_line,'second_line',second_line,'city_name',city_name,'state_name',state_name,
+      'postal_code',postal_code,'country_code',country_code,'lat',lat,'long',long) AS document
+  FROM offices selected JOIN page USING(provider_system,provider_id) WHERE page.consistent AND page.location_count<=$6""",
+    """  SELECT selected.provider_system,selected.provider_id,selected.location_id,
+    jsonb_build_object('location_id',selected.location_id::text,'location_key',selected.location_key,
+      'first_line',addr.first_line,'second_line',addr.second_line,'city_name',addr.city_name,
+      'state_name',addr.state_name,'postal_code',addr.postal_code,'country_code',addr.country_code,
+      'lat',selected.lat,'long',selected.long) AS document
+  FROM offices selected JOIN page USING(provider_system,provider_id)
+  LEFT JOIN LATERAL (SELECT first_line,second_line,city_name,state_name,postal_code,country_code
+    FROM selected_addresses addr
+    WHERE (addr.location_key,addr.entity_type,addr.entity_id)
+      =(selected.location_key,selected.entity_type,selected.entity_id) OFFSET 0) addr ON true
+  WHERE page.consistent AND page.location_count<=$6""",
+    1,
+)
+
 _SELECTED_ADDRESS_JOIN = """  LEFT JOIN selected_addresses address ON (address.location_key,address.entity_type,address.entity_id)
     =(binding.location_key,binding.entity_type,binding.entity_id)
 """
@@ -112,9 +132,9 @@ _PROVIDERS_SQL = (
   WHERE network_id=ANY($1::text::integer[])
     AND ($2::text IS NULL OR (provider_system,provider_id)=($2,$3))
 ), selected AS MATERIALIZED (
-  SELECT member.*,binding.location_key,address.location_key AS matched_key,address.entity_name,address.npi,
-    address.first_line,address.second_line,address.city_name,address.state_name,address.postal_code,
-    address.country_code,address.lat,address.long,address.source_count
+  SELECT member.*,binding.location_key,binding.entity_type,binding.entity_id,
+    address.location_key AS matched_key,address.entity_name,address.npi,
+    address.lat,address.long,address.source_count
   FROM selected_memberships member LEFT JOIN ONLY {namespace}.provider_location_binding binding
     ON (binding.provider_system,binding.provider_id,binding.location_id)
       =(member.provider_system,member.provider_id,member.location_id)
@@ -155,7 +175,7 @@ _PROVIDERS_SQL = (
 ), page AS MATERIALIZED (
   SELECT * FROM identities ORDER BY provider_system COLLATE "C",provider_id COLLATE "C" LIMIT $4 OFFSET $5
 ), """
-    + _PROVIDER_RESULT_SQL
+    + _SLIM_PROVIDER_RESULT_SQL
 )
 
 # Only this provider's bindings and bindings sharing its selected locations affect detail integrity.
@@ -259,6 +279,113 @@ _SOURCE_MEMBERSHIP_PROVIDERS_SQL = (
     .replace("FROM {addresses} address", "FROM page_addresses address", 1)
 )
 
+_LOCATION_MEMBERSHIP_PROVIDERS_SQL = (
+    """WITH selected_memberships AS MATERIALIZED (
+  SELECT DISTINCT provider_system,provider_id,location_id FROM ONLY {namespace}.network_membership
+  WHERE network_id=ANY($1::text::integer[]) AND location_id=$9
+), selected AS MATERIALIZED (
+  SELECT member.*,binding.location_key,address.location_key AS matched_key,address.entity_name,address.npi,
+    address.first_line,address.second_line,address.city_name,address.state_name,address.postal_code,
+    address.country_code,address.lat,address.long
+  FROM selected_memberships member LEFT JOIN ONLY {namespace}.provider_location_binding binding
+    ON (binding.provider_system,binding.provider_id,binding.location_id)
+      =(member.provider_system,member.provider_id,member.location_id)
+  LEFT JOIN LATERAL (SELECT * FROM {addresses} address
+    WHERE (address.location_key,address.entity_type,address.entity_id)
+      =(binding.location_key,binding.entity_type,binding.entity_id) OFFSET 0) address ON true
+), integrity AS (
+  SELECT count(*)=count(DISTINCT (provider_system,provider_id,location_id))
+    AND coalesce(bool_and(matched_key IS NOT NULL AND provider_system IN ('npi','manual','provider_directory')
+      AND location_id<>'00000000-0000-0000-0000-000000000000'::uuid
+      AND location_key ~ '^[0-9a-f]{{64}}$'),true)
+    AND ($2::text,$3::text) IS NULL
+    AS valid FROM selected
+), eligible AS MATERIALIZED (
+  SELECT * FROM selected
+  WHERE ($10::double precision IS NULL OR CASE
+      WHEN lat BETWEEN -90 AND 90 AND long BETWEEN -180 AND 180 THEN
+        ST_DWithin(Geography(ST_MakePoint(long::double precision,lat::double precision)),
+          Geography(ST_MakePoint($11::double precision,$10::double precision)),$12::double precision*1609.34)
+      ELSE false END)
+), offices AS MATERIALIZED (
+  SELECT DISTINCT ON(provider_system,provider_id,location_key) * FROM eligible
+  ORDER BY provider_system,provider_id,location_key,location_id
+), identities AS MATERIALIZED (
+  SELECT provider_system,provider_id,min(entity_name) AS display_name,min(npi) AS npi,
+    count(*) AS location_count,count(DISTINCT entity_name)<=1 AND count(DISTINCT npi)<=1 AS consistent
+  FROM offices GROUP BY provider_system,provider_id
+), page AS MATERIALIZED (
+  SELECT * FROM identities ORDER BY provider_system COLLATE "C",provider_id COLLATE "C" LIMIT $4 OFFSET $5
+), """
+    + _PROVIDER_RESULT_SQL
+)
+
+_GEO_MEMBERSHIP_PROVIDERS_SQL = (
+    """WITH qualifying_location_keys AS MATERIALIZED (
+  SELECT g.location_key FROM ONLY {network_search} g
+  WHERE g.type IN ('primary','secondary','practice','site')
+    AND COALESCE(g.address_precision,'')<>'city_zip'
+    AND g.lat IS NOT NULL AND g.long IS NOT NULL
+    AND g.canonical_network_ids OPERATOR(public.&&) $1::text::integer[]
+    AND g.lat BETWEEN -90 AND 90 AND g.long BETWEEN -180 AND 180
+    AND ST_DWithin(g.geo,Geography(ST_MakePoint($11::double precision,$10::double precision)),$12::double precision*1609.34)
+  UNION
+  SELECT g.location_key FROM ONLY {network_search} g
+  WHERE NOT (g.type IN ('primary','secondary','practice','site')
+    AND COALESCE(g.address_precision,'')<>'city_zip'
+    AND g.lat IS NOT NULL AND g.long IS NOT NULL)
+    AND g.canonical_network_ids OPERATOR(public.&&) $1::text::integer[]
+    AND g.lat BETWEEN -90 AND 90 AND g.long BETWEEN -180 AND 180
+    AND g.lat BETWEEN ($10::double precision - ($12::double precision / 69.0) - 0.05)
+      AND ($10::double precision + ($12::double precision / 69.0) + 0.05)
+    AND ST_DWithin(Geography(ST_MakePoint(g.long::double precision,g.lat::double precision)),
+      Geography(ST_MakePoint($11::double precision,$10::double precision)),$12::double precision*1609.34)
+), identities AS MATERIALIZED (
+  SELECT DISTINCT binding.provider_system,binding.provider_id
+  FROM qualifying_location_keys qk JOIN ONLY {namespace}.provider_location_binding binding
+    ON binding.location_key=qk.location_key
+  WHERE EXISTS(SELECT 1 FROM ONLY {namespace}.network_membership member
+    WHERE (member.provider_system,member.provider_id,member.location_id)
+      =(binding.provider_system,binding.provider_id,binding.location_id)
+      AND member.network_id=ANY($1::text::integer[]))
+), page_identities AS MATERIALIZED (
+  SELECT * FROM identities ORDER BY provider_system COLLATE "C",provider_id COLLATE "C" LIMIT $4 OFFSET $5
+), selected_memberships AS MATERIALIZED (
+  SELECT DISTINCT member.provider_system,member.provider_id,member.location_id
+  FROM page_identities page JOIN ONLY {namespace}.network_membership member USING(provider_system,provider_id)
+  JOIN ONLY {namespace}.provider_location_binding qualifying_binding
+    ON (qualifying_binding.provider_system,qualifying_binding.provider_id,qualifying_binding.location_id)
+      =(member.provider_system,member.provider_id,member.location_id)
+  JOIN qualifying_location_keys qk ON qk.location_key=qualifying_binding.location_key
+  WHERE member.network_id=ANY($1::text::integer[])
+), selected AS MATERIALIZED (
+  SELECT member.*,binding.location_key,address.location_key AS matched_key,address.entity_name,address.npi,
+    address.first_line,address.second_line,address.city_name,address.state_name,address.postal_code,
+    address.country_code,address.lat,address.long
+  FROM selected_memberships member LEFT JOIN ONLY {namespace}.provider_location_binding binding
+    ON (binding.provider_system,binding.provider_id,binding.location_id)
+      =(member.provider_system,member.provider_id,member.location_id)
+  LEFT JOIN LATERAL (SELECT * FROM {addresses} address
+    WHERE (address.location_key,address.entity_type,address.entity_id)
+      =(binding.location_key,binding.entity_type,binding.entity_id) OFFSET 0) address ON true
+), integrity AS (
+  SELECT count(*)=count(DISTINCT (provider_system,provider_id,location_id))
+    AND coalesce(bool_and(matched_key IS NOT NULL AND provider_system IN ('npi','manual','provider_directory')
+      AND location_id<>'00000000-0000-0000-0000-000000000000'::uuid
+      AND location_key ~ '^[0-9a-f]{{64}}$'),true)
+    AND ($2::text,$3::text,$9::uuid) IS NULL
+    AS valid FROM selected
+), offices AS MATERIALIZED (
+  SELECT DISTINCT ON(provider_system,provider_id,location_key) * FROM selected
+  ORDER BY provider_system,provider_id,location_key,location_id
+), page AS MATERIALIZED (
+  SELECT provider_system,provider_id,min(entity_name) AS display_name,min(npi) AS npi,
+    count(*) AS location_count,count(DISTINCT entity_name)<=1 AND count(DISTINCT npi)<=1 AS consistent
+  FROM offices GROUP BY provider_system,provider_id
+), """
+    + _PROVIDER_RESULT_SQL
+)
+
 
 _FACTORED_MATCHING_SETS_SQL = (
     "ARRAY(SELECT nset.network_set_id FROM ONLY {namespace}.network_set_dict nset "
@@ -327,6 +454,40 @@ _FACTORED_QUERY_REPLACEMENTS = (
         "  JOIN qualifying_addresses qualified_address\n"
         "    ON (qualified_address.location_key,qualified_address.entity_type,qualified_address.entity_id)\n"
         "      =(qualifying_binding.location_key,qualifying_binding.entity_type,qualifying_binding.entity_id)\n"
+        "  WHERE nset.network_ids && $1::text::integer[]",
+    ),
+    (
+        "  SELECT DISTINCT provider_system,provider_id,location_id FROM ONLY {namespace}.network_membership\n"
+        "  WHERE network_id=ANY($1::text::integer[]) AND location_id=$9",
+        "  SELECT DISTINCT m.provider_system,m.provider_id,m.location_id\n"
+        "  FROM ONLY {namespace}.network_office_membership m\n"
+        "  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=m.network_set_id\n"
+        "  WHERE m.location_id=$9 AND nset.network_ids && $1::text::integer[]",
+    ),
+    (
+        "  WHERE EXISTS(SELECT 1 FROM ONLY {namespace}.network_membership member\n"
+        "    WHERE (member.provider_system,member.provider_id,member.location_id)\n"
+        "      =(binding.provider_system,binding.provider_id,binding.location_id)\n"
+        "      AND member.network_id=ANY($1::text::integer[]))",
+        "  WHERE EXISTS(SELECT 1 FROM ONLY {namespace}.network_office_membership member\n"
+        "    JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id\n"
+        "    WHERE (member.provider_system,member.provider_id,member.location_id)\n"
+        "      =(binding.provider_system,binding.provider_id,binding.location_id)\n"
+        "      AND nset.network_ids && $1::text::integer[])",
+    ),
+    (
+        "  FROM page_identities page JOIN ONLY {namespace}.network_membership member USING(provider_system,provider_id)\n"
+        "  JOIN ONLY {namespace}.provider_location_binding qualifying_binding\n"
+        "    ON (qualifying_binding.provider_system,qualifying_binding.provider_id,qualifying_binding.location_id)\n"
+        "      =(member.provider_system,member.provider_id,member.location_id)\n"
+        "  JOIN qualifying_location_keys qk ON qk.location_key=qualifying_binding.location_key\n"
+        "  WHERE member.network_id=ANY($1::text::integer[])",
+        "  FROM page_identities page JOIN ONLY {namespace}.network_office_membership member USING(provider_system,provider_id)\n"
+        "  JOIN ONLY {namespace}.network_set_dict nset ON nset.network_set_id=member.network_set_id\n"
+        "  JOIN ONLY {namespace}.provider_location_binding qualifying_binding\n"
+        "    ON (qualifying_binding.provider_system,qualifying_binding.provider_id,qualifying_binding.location_id)\n"
+        "      =(member.provider_system,member.provider_id,member.location_id)\n"
+        "  JOIN qualifying_location_keys qk ON qk.location_key=qualifying_binding.location_key\n"
         "  WHERE nset.network_ids && $1::text::integer[]",
     ),
 )
@@ -624,35 +785,70 @@ async def _read(connection, scope, selector, limit, offset, control_schema, offi
         raise NetworkProviderReadUnavailable("Canonical providers are unavailable") from None
 
 
-def _provider_query(manifest, network_ids, selector, office_filters, minimum, *, use_large_prefix=False):
-    """Compile independently bound discovery and page projections under the published capability."""
-    membership_page = (
+def _resolve_provider_query_mode(manifest, selector, office_filters, minimum):
+    """Select the tightest bounded query template compatible with manifest capabilities."""
+    is_membership_page = (
         manifest.supports_membership_pages
         and selector == (None, None)
         and all(filter_value is None for filter_value in office_filters)
     )
-    detail_lookup = (
+    is_location_page = (
+        manifest.supports_membership_pages
+        and manifest.supports_location_lookup
+        and selector == (None, None)
+        and not minimum
+        and office_filters[0] is not None
+    )
+    network_search = getattr(manifest.compact_layout, "network_search", None)
+    is_geo_page = (
+        manifest.supports_membership_pages
+        and manifest.supports_location_lookup
+        and selector == (None, None)
+        and not minimum
+        and office_filters[0] is None
+        and office_filters[1] is not None
+        and network_search is not None
+    )
+    is_detail_lookup = (
         manifest.compact_layout is not None and manifest.supports_location_lookup and selector != (None, None)
     )
-    if minimum and membership_page:
+    return is_membership_page, is_location_page, is_geo_page, is_detail_lookup, network_search
+
+
+def _provider_query(manifest, network_ids, selector, office_filters, minimum, *, use_large_prefix=False):
+    """Compile independently bound discovery and page projections under the published capability."""
+    is_membership_page, is_location_page, is_geo_page, is_detail_lookup, network_search = _resolve_provider_query_mode(
+        manifest, selector, office_filters, minimum
+    )
+    if minimum and is_membership_page:
         if type(network_ids) is not tuple or any(type(network_id) is not int for network_id in network_ids):
             raise NetworkProviderReadError("Canonical provider selection is invalid")
         selected_network_ids = parse_canonical_network_ids(",".join(str(network_id) for network_id in network_ids))
         if selected_network_ids != network_ids:
             raise NetworkProviderReadError("Canonical provider selection is invalid")
+    uses_bounded_lookup = is_membership_page or is_location_page or is_geo_page or is_detail_lookup
+    uses_page_columns = is_detail_lookup or is_location_page or is_geo_page or (minimum and is_membership_page)
     addresses, arguments = _provider_addresses(
         manifest,
         network_ids,
-        location_lookup=membership_page or detail_lookup,
-        columns=_PAGE_ADDRESS_COLUMNS if detail_lookup or (minimum and membership_page) else None,
+        location_lookup=uses_bounded_lookup,
+        columns=_PAGE_ADDRESS_COLUMNS if uses_page_columns else None,
     )
     query = _PROVIDERS_SQL
-    if membership_page:
+    if is_membership_page:
         query = _MEMBERSHIP_PROVIDERS_SQL
-    elif detail_lookup:
+    elif is_location_page:
+        query = _LOCATION_MEMBERSHIP_PROVIDERS_SQL
+    elif is_geo_page:
+        query = _GEO_MEMBERSHIP_PROVIDERS_SQL
+    elif is_detail_lookup:
         query = _PROVIDER_DETAIL_SQL
     sql_fields_by_name = {"namespace": _identifier(manifest.schema_name), "addresses": addresses}
-    if minimum and membership_page:
+    if is_geo_page:
+        sql_fields_by_name["network_search"] = (
+            _identifier(network_search.schema_name) + "." + _identifier(network_search.table_name)
+        )
+    if minimum and is_membership_page:
         qualifying, qualification_arguments = _provider_addresses(
             manifest,
             None,

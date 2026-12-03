@@ -636,13 +636,11 @@ class PlanBenefits(Base, JSONOutputMixin):
     )
     __my_index_elements__ = ["full_plan_id", "year", "benefit_name"]
     __my_additional_indexes__ = [
+        {"index_elements": ("plan_id", "year", "benefit_name"), "name": "plan_benefits_plan_year_benefit_idx"},
+        {"index_elements": ("plan_id", "year"), "name": "plan_benefits_plan_year_idx"},
         {
-            "index_elements": ("plan_id", "year", "benefit_name"),
-            "name": "plan_benefits_plan_year_benefit_idx",
-        },
-        {
-            "index_elements": ("plan_id", "year"),
-            "name": "plan_benefits_plan_year_idx",
+            "index_elements": ("full_plan_id varchar_pattern_ops", "year"),
+            "name": "plan_benefits_full_plan_id_pattern_year_idx",
         },
     ]
     plan_id = Column(String(14), nullable=False)
@@ -1152,11 +1150,11 @@ class NPIDataTaxonomy(Base, JSONOutputMixin):
     )
     __my_index_elements__ = ["npi", "checksum"]
     __my_additional_indexes__ = [
+        {"index_elements": ("healthcare_provider_taxonomy_code", "npi")},
         {
-            "index_elements": (
-                "healthcare_provider_taxonomy_code",
-                "npi",
-            )
+            "index_elements": ("npi", "healthcare_provider_taxonomy_code"),
+            "name": "npi_taxonomy_npi_code_primary_idx",
+            "where": "UPPER(COALESCE(healthcare_provider_primary_taxonomy_switch, '')) = 'Y'",
         },
     ]
 

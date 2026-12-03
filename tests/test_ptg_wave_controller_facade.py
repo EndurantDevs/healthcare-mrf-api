@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from process import ptg_compatibility_projector as compatibility_projector
-
 from process import ptg_wave_controller as controller
 
 
@@ -75,9 +74,7 @@ def test_enablement_is_explicit_and_case_insensitive():
     for value in ("1", "true", "TRUE", " yes ", "on"):
         assert controller.is_controller_enabled({controller.CONTROLLER_ENABLED_ENV: value})
     for value in (None, "", "0", "false", "enabled"):
-        assert not controller.is_controller_enabled(
-            {} if value is None else {controller.CONTROLLER_ENABLED_ENV: value}
-        )
+        assert not controller.is_controller_enabled({} if value is None else {controller.CONTROLLER_ENABLED_ENV: value})
 
 
 def test_runtime_config_is_validated_by_the_canonical_builder(monkeypatch):
@@ -95,7 +92,7 @@ def test_runtime_config_is_validated_by_the_canonical_builder(monkeypatch):
 async def test_capacity_owner_load_handles_idle_ambiguous_incomplete_and_exact(monkeypatch):
     sessions = [
         _Session(_Result([])),
-        _Session(_Result([_wave(), _wave(wave_id="other")])) ,
+        _Session(_Result([_wave(), _wave(wave_id="other")])),
         _Session(_Result([_wave(intent_count=2)]), _Result([types.SimpleNamespace(ordinal=0)])),
         _Session(
             _Result([_wave(intent_count=2)]),
@@ -163,20 +160,35 @@ def _install_dispatch(monkeypatch, bundle, *, recovery=None, preclaim=False, ter
 @pytest.mark.asyncio
 async def test_dispatch_handles_idle_recovery_and_uncertainty(monkeypatch):
     _install_dispatch(monkeypatch, None)
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "idle"
+    assert (
+        await controller.reconcile_ptg_wave_once(
+            object(),
+            image="image",
+            runtime_image="runtime",
+        )
+        == "idle"
+    )
     bundle = _bundle(state="released")
     recovery = object()
     _install_dispatch(monkeypatch, bundle, recovery=recovery)
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "recovered"
+    assert (
+        await controller.reconcile_ptg_wave_once(
+            object(),
+            image="image",
+            runtime_image="runtime",
+        )
+        == "recovered"
+    )
     bundle.wave.state = "uncertain"
     controller.read_only_recovery_plan.return_value = None
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "uncertain"
+    assert (
+        await controller.reconcile_ptg_wave_once(
+            object(),
+            image="image",
+            runtime_image="runtime",
+        )
+        == "uncertain"
+    )
 
 
 @pytest.mark.asyncio
@@ -197,48 +209,43 @@ async def test_dispatch_handles_idle_recovery_and_uncertainty(monkeypatch):
 async def test_dispatch_covers_each_capacity_owning_state(monkeypatch, state_name, expected):
     bundle = _bundle(state=state_name)
     _install_dispatch(monkeypatch, bundle)
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == expected
+    assert (
+        await controller.reconcile_ptg_wave_once(
+            object(),
+            image="image",
+            runtime_image="runtime",
+        )
+        == expected
+    )
 
 
 @pytest.mark.asyncio
 async def test_dispatch_handles_preclaim_terminal_linkage_and_early_delete(monkeypatch):
+    """Verify preclaim dead-lettering, terminal snapshotting, linkage, and early delete dispatch."""
     bundle = _bundle(state="slots_waiting")
     _install_dispatch(monkeypatch, bundle, preclaim=True)
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "preclaim-failure-dead-lettered"
+    reconcile = lambda: controller.reconcile_ptg_wave_once(object(), image="image", runtime_image="runtime")
+    assert await reconcile() == "preclaim-failure-dead-lettered"
 
     bundle.wave.state = "executing"
     controller._maybe_snapshot_preclaim_failure.return_value = False
     controller._all_wave_runs_terminal.return_value = True
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "outcomes-snapshotted"
+    assert await reconcile() == "outcomes-snapshotted"
 
     bundle.wave.state = "awaiting_linkage"
     bundle.wave.linkage_ack_digest = "2" * 64
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "terminalizing"
+    assert await reconcile() == "terminalizing"
 
     bundle.wave.state = "terminalizing"
     controller._requires_early_kubernetes_stop.return_value = True
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "failure-kubernetes-stopping"
+    assert await reconcile() == "failure-kubernetes-stopping"
 
     bundle.wave.kubernetes_delete_evidence_digest = "3" * 64
-    assert await controller.reconcile_ptg_wave_once(
-        object(), image="image", runtime_image="runtime",
-    ) == "terminal-proof-persisted"
+    assert await reconcile() == "terminal-proof-persisted"
 
     bundle.wave.state = "unsupported"
     with pytest.raises(controller.PTGWaveStateConflict, match="unsupported"):
-        await controller.reconcile_ptg_wave_once(
-            object(), image="image", runtime_image="runtime",
-        )
+        await reconcile()
 
 
 @pytest.mark.asyncio
@@ -328,7 +335,9 @@ async def test_controller_loop_continues_after_success_hold_and_error(monkeypatc
     monkeypatch.setenv("HLTHPRT_PTG_WAVE_CONTROLLER_INTERVAL_SECONDS", "0")
     with pytest.raises(asyncio.CancelledError):
         await controller.run_ptg_wave_controller(
-            object(), image="image", runtime_image="runtime",
+            object(),
+            image="image",
+            runtime_image="runtime",
         )
 
 
@@ -341,7 +350,9 @@ async def test_controller_loop_propagates_reconciliation_cancellation(monkeypatc
     )
     with pytest.raises(asyncio.CancelledError):
         await controller.run_ptg_wave_controller(
-            object(), image="image", runtime_image="runtime",
+            object(),
+            image="image",
+            runtime_image="runtime",
         )
 
 
@@ -396,6 +407,58 @@ async def test_compatibility_projector_runs_without_wave_controller(monkeypatch)
     pointer_drain.assert_awaited_once_with(max_requests=8)
 
 
+@pytest.mark.asyncio
+async def test_compatibility_projector_backs_off_when_idle_and_resets_when_claimed(monkeypatch):
+    plan_outcomes = iter(
+        [
+            types.SimpleNamespace(claimed=0),
+            types.SimpleNamespace(claimed=0),
+            types.SimpleNamespace(claimed=0),
+            types.SimpleNamespace(claimed=8),
+            types.SimpleNamespace(claimed=2),
+            types.SimpleNamespace(claimed=0),
+        ]
+    )
+    pointer_outcomes = iter([types.SimpleNamespace(claimed=0) for _ in range(6)])
+    sleeps = []
+
+    async def fake_plan_drain(*, max_requests):
+        return next(plan_outcomes)
+
+    async def fake_pointer_drain(*, max_requests):
+        return next(pointer_outcomes)
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) >= 6:
+            raise asyncio.CancelledError
+
+    monkeypatch.setenv("HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_INTERVAL_SECONDS", "2")
+    monkeypatch.setenv("HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_MAX_INTERVAL_SECONDS", "8")
+    monkeypatch.setattr(compatibility_projector, "drain_immutable_plan_catalog_outbox", fake_plan_drain)
+    monkeypatch.setattr(compatibility_projector, "drain_legacy_global_projection_queue", fake_pointer_drain)
+    monkeypatch.setattr(compatibility_projector.asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await compatibility_projector.run_ptg_compatibility_projector()
+
+    assert sleeps == [2.0, 4.0, 8.0, 0, 2.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_start_controller_skips_projector_when_disabled(monkeypatch):
+    app = types.SimpleNamespace(ctx=types.SimpleNamespace())
+    create_task = Mock()
+    monkeypatch.setenv("HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_ENABLED", "false")
+    monkeypatch.setattr(controller.asyncio, "create_task", create_task)
+    monkeypatch.setattr(controller, "controller_enabled", Mock(return_value=False))
+
+    await controller.start_ptg_wave_controller(app)
+
+    create_task.assert_not_called()
+    assert not hasattr(app.ctx, "ptg_compatibility_projector_task")
+
+
 class _Task:
     def __init__(self):
         self.cancelled = False
@@ -406,6 +469,7 @@ class _Task:
     def __await__(self):
         async def cancelled():
             raise asyncio.CancelledError
+
         return cancelled().__await__()
 
 
@@ -416,11 +480,14 @@ async def test_stop_controller_cancels_task_and_closes_sync_or_async_pool(async_
     projector_task = _Task()
     closed_values = []
     if async_close:
+
         async def close():
             closed_values.append(True)
     else:
+
         def close():
             closed_values.append(True)
+
     app = types.SimpleNamespace(
         ctx=types.SimpleNamespace(
             ptg_wave_controller_task=task,

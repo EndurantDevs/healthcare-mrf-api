@@ -206,8 +206,39 @@ def test_match_candidate_query_keeps_explicit_taxonomy_scope_restrictive():
     assert query_params["match_taxonomy_codes"] == ["282N00000X"]
     assert query_params["match_taxonomy_prefix_0"] == "261Q%"
     assert "273R00000X" not in repr(query_params)
-    assert "nf.npi = COALESCE(a.npi, a.inferred_npi)" in candidate_locations_sql
+    assert "n.npi = COALESCE(a.npi, a.inferred_npi)" in candidate_locations_sql
+    assert "n.entity_type_code = :entity_type_code" in candidate_locations_sql
+    assert "a.taxonomy_array &&" not in candidate_locations_sql
     assert "t.npi = COALESCE(a.npi, a.inferred_npi)" in candidate_locations_sql
+    assert "filtered AS (" not in sql
+
+
+def test_match_candidate_query_uses_taxonomy_array_for_exact_codes_without_prefixes():
+    query, query_params = npi_module._match_candidate_query(
+        {
+            "address_site_key": None,
+            "address_key": "d8c8e7f0-d765-4786-9349-3663085a23b3",
+            "lat": None,
+            "long": None,
+            "radius_miles": None,
+            "phone_digits": None,
+            "entity_type_code": 2,
+            "taxonomy_exact": ("282N00000X",),
+            "taxonomy_prefixes": (),
+            "provider_type": "hospital",
+            "specialty_filter": None,
+            "limit": 5,
+        },
+        "mrf.entity_address_unified",
+    )
+    sql = str(query)
+    candidate_locations_sql = sql.split("LIMIT :candidate_limit", 1)[0]
+
+    assert query_params["match_taxonomy_codes"] == ["282N00000X"]
+    assert "a.taxonomy_array &&" in candidate_locations_sql
+    assert "0 = ANY(a.taxonomy_array)" in candidate_locations_sql
+    assert "cardinality(a.taxonomy_array) = 0" in candidate_locations_sql
+    assert "UNNEST(CAST(:match_taxonomy_codes AS varchar[]))" in candidate_locations_sql
 
 
 def test_geo_only_locator_uses_bbox():
@@ -229,8 +260,9 @@ def test_geo_only_locator_uses_bbox():
     query, query_params = npi_module._match_candidate_query(params_by_name, "mrf.entity_address_unified")
     sql = str(query)
 
-    assert "a.lat BETWEEN CAST(:lat_min AS numeric) AND CAST(:lat_max AS numeric)" in sql
-    assert "a.long BETWEEN CAST(:long_min AS numeric) AND CAST(:long_max AS numeric)" in sql
+    assert "ST_DWithin(" in sql
+    assert "COALESCE(a.address_precision, '') <> 'city_zip'" in sql
+    assert query_params["radius_meters"] == pytest.approx(0.5 * 1609.34)
     assert query_params["lat_min"] < params_by_name["lat"] < query_params["lat_max"]
     assert query_params["long_min"] < params_by_name["long"] < query_params["long_max"]
 
@@ -256,6 +288,7 @@ def test_match_candidate_query_keeps_geo_as_scoring_signal_with_exact_locator():
 
     assert "a.premise_key = CAST(:address_site_key AS uuid)" in sql
     assert "geo_distance_miles" in sql
+    assert "ST_DWithin(" not in sql
     assert "a.lat BETWEEN CAST(:lat_min AS numeric) AND CAST(:lat_max AS numeric)" not in sql
     assert query_params["lat"] == params_by_name["lat"]
     assert query_params["address_key"] == params_by_name["address_key"]

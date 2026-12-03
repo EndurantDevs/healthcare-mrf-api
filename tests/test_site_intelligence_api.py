@@ -230,6 +230,7 @@ def test_site_intelligence_pharmacy_geo_prefilter_keeps_the_exact_coordinate_win
     assert ("join lateral" in sql) is use_spatial
     if use_spatial:
         assert "operator(public.&&)" in sql
+        assert "taxonomy_array &&" in sql
         assert sql.index("offset") < sql.index("between")
 
 

@@ -242,6 +242,7 @@ def _reviewed_index_where(where_clause):
         "type='practice'",
         "type='practice' AND phone_number IS NOT NULL AND phone_number <> ''",
         "upper(from_system) <> 'SNOMEDCT_US' AND upper(to_system) <> 'SNOMEDCT_US'",
+        "UPPER(COALESCE(healthcare_provider_primary_taxonomy_switch, '')) = 'Y'",
     }:
         raise native.ReferenceFamilyArchiveError("reference family model index predicate is unsupported")
     return "" if where_clause is None else f" WHERE {where_clause}"

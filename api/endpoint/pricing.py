@@ -58,6 +58,11 @@ from api.custom_import_provider_service_sql import (
     single_procedure_provider_page_query,
 )
 from api.endpoint.pagination import PaginationParams, parse_pagination
+from api.endpoint.pricing_procedure_taxonomy_sql import (
+    _published_procedure_taxonomy_query,
+    build_live_procedure_taxonomy_evidence_sql,
+    build_quality_procedure_taxonomy_evidence_sql,
+)
 from api.network_address_scope import canonical_network_read
 from api.network_read_execution import qualified_relation_sql
 from api.plan_pricing_em_distance import (
@@ -5065,60 +5070,6 @@ def _classify_procedure_taxonomy_resolution(
     }
 
 
-_QUALITY_PROCEDURE_TAXONOMY_EVIDENCE_SQL = f"""
-            WITH base AS (
-                SELECT
-                    pp.npi,
-                    pp.total_services,
-                    pp.total_beneficiaries,
-                    p.provider_type,
-                    CASE
-                        WHEN UPPER(NULLIF(BTRIM(COALESCE(qf.taxonomy_code, '')), '')) IN ('UNKNOWN', 'NA', 'N/A')
-                        THEN NULL
-                        ELSE UPPER(NULLIF(BTRIM(COALESCE(qf.taxonomy_code, '')), ''))
-                    END AS taxonomy_code,
-                    CASE
-                        WHEN UPPER(NULLIF(BTRIM(COALESCE(qf.taxonomy_classification, '')), '')) IN ('UNKNOWN', 'NA', 'N/A')
-                        THEN NULL
-                        ELSE NULLIF(BTRIM(COALESCE(qf.taxonomy_classification, '')), '')
-                    END AS quality_classification
-                FROM {{procedure_relation}} pp
-                JOIN {{provider_relation}} p
-                  ON p.npi = pp.npi
-                 AND p.year = pp.year
-                JOIN {{feature_relation}} qf
-                  ON qf.npi = pp.npi
-                 AND qf.year = pp.year
-                WHERE pp.year = :year
-                  AND pp.procedure_code = ANY(:internal_codes)
-                  AND NULLIF(BTRIM(COALESCE(qf.taxonomy_code, '')), '') IS NOT NULL
-                  AND UPPER(NULLIF(BTRIM(COALESCE(qf.taxonomy_code, '')), '')) NOT IN ('UNKNOWN', 'NA', 'N/A')
-            )
-            SELECT
-                b.taxonomy_code,
-                COALESCE(b.quality_classification, nu.classification)::varchar AS classification,
-                nu.specialization::varchar AS specialization,
-                nu.display_name::varchar AS display_name,
-                COUNT(DISTINCT b.npi)::int AS distinct_npis,
-                COALESCE(SUM(b.total_services), 0)::float AS total_services,
-                COALESCE(SUM(b.total_beneficiaries), 0)::float AS total_beneficiaries,
-                ARRAY_REMOVE(ARRAY_AGG(DISTINCT NULLIF(BTRIM(COALESCE(b.provider_type, '')), '')), NULL)::varchar[] AS provider_types
-            FROM base b
-            LEFT JOIN {PRICING_SCHEMA}.{NUCCTaxonomy.__tablename__} nu
-              ON UPPER(BTRIM(COALESCE(nu.code, ''))) = b.taxonomy_code
-            GROUP BY
-                b.taxonomy_code,
-                COALESCE(b.quality_classification, nu.classification),
-                nu.specialization,
-                nu.display_name
-            ORDER BY
-                COUNT(DISTINCT b.npi) DESC,
-                COALESCE(SUM(b.total_services), 0) DESC,
-                b.taxonomy_code ASC
-            LIMIT :limit
-            """
-
-
 async def _load_procedure_taxonomy_evidence(
     session,
     *,
@@ -5169,114 +5120,20 @@ async def _load_procedure_taxonomy_evidence(
         provider_relation = qualified_relation_sql(PRICING_SCHEMA, PricingProvider.__tablename__)
         if quality_feature_exists:
             feature_relation = qualified_relation_sql(PRICING_SCHEMA, QUALITY_FEATURE_TABLE_NAME)
-    quality_join_sql = (
-        f"""
-        LEFT JOIN {feature_relation} qf
-          ON qf.npi = pp.npi
-         AND qf.year = pp.year
-        """
-        if quality_feature_exists
-        else ""
-    )
-    quality_select_sql = (
-        """
-            qf.taxonomy_code AS quality_taxonomy_code,
-            qf.taxonomy_classification AS quality_classification,
-        """
-        if quality_feature_exists
-        else """
-            NULL::varchar AS quality_taxonomy_code,
-            NULL::varchar AS quality_classification,
-        """
+    query_sql = build_live_procedure_taxonomy_evidence_sql(
+        procedure_relation=procedure_relation,
+        provider_relation=provider_relation,
+        feature_relation=feature_relation,
+        npi_taxonomy_relation=f"{PRICING_SCHEMA}.{NPIDataTaxonomy.__tablename__}",
+        nucc_relation=f"{PRICING_SCHEMA}.{NUCCTaxonomy.__tablename__}",
+        has_quality_feature=quality_feature_exists,
     )
     query_params_by_name = {
         "year": year,
         "internal_codes": list(internal_codes),
         "limit": limit,
     }
-    query_result = await session.execute(
-        text(
-            f"""
-            WITH base AS (
-                SELECT
-                    pp.npi,
-                    pp.total_services,
-                    pp.total_beneficiaries,
-                    p.provider_type,
-                    {quality_select_sql}
-                    nt.healthcare_provider_taxonomy_code AS nppes_taxonomy_code
-                FROM {procedure_relation} pp
-                JOIN {provider_relation} p
-                  ON p.npi = pp.npi
-                 AND p.year = pp.year
-                {quality_join_sql}
-                LEFT JOIN LATERAL (
-                    SELECT t.healthcare_provider_taxonomy_code
-                    FROM {PRICING_SCHEMA}.{NPIDataTaxonomy.__tablename__} t
-                    WHERE t.npi = pp.npi
-                      AND NULLIF(BTRIM(COALESCE(t.healthcare_provider_taxonomy_code, '')), '') IS NOT NULL
-                    ORDER BY
-                        CASE
-                            WHEN UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y' THEN 0
-                            ELSE 1
-                        END,
-                        t.checksum
-                    LIMIT 1
-                ) nt ON TRUE
-                WHERE pp.year = :year
-                  AND pp.procedure_code = ANY(:internal_codes)
-            ),
-            normalized AS (
-                SELECT
-                    npi,
-                    total_services,
-                    total_beneficiaries,
-                    provider_type,
-                    COALESCE(
-                        NULLIF(
-                            CASE
-                                WHEN UPPER(NULLIF(BTRIM(COALESCE(quality_taxonomy_code, '')), '')) IN ('UNKNOWN', 'NA', 'N/A')
-                                THEN NULL
-                                ELSE UPPER(NULLIF(BTRIM(COALESCE(quality_taxonomy_code, '')), ''))
-                            END,
-                            ''
-                        ),
-                        UPPER(NULLIF(BTRIM(COALESCE(nppes_taxonomy_code, '')), ''))
-                    ) AS taxonomy_code,
-                    CASE
-                        WHEN UPPER(NULLIF(BTRIM(COALESCE(quality_classification, '')), '')) IN ('UNKNOWN', 'NA', 'N/A')
-                        THEN NULL
-                        ELSE NULLIF(BTRIM(COALESCE(quality_classification, '')), '')
-                    END AS quality_classification
-                FROM base
-            )
-            SELECT
-                n.taxonomy_code,
-                COALESCE(n.quality_classification, nu.classification)::varchar AS classification,
-                nu.specialization::varchar AS specialization,
-                nu.display_name::varchar AS display_name,
-                COUNT(DISTINCT n.npi)::int AS distinct_npis,
-                COALESCE(SUM(n.total_services), 0)::float AS total_services,
-                COALESCE(SUM(n.total_beneficiaries), 0)::float AS total_beneficiaries,
-                ARRAY_REMOVE(ARRAY_AGG(DISTINCT NULLIF(BTRIM(COALESCE(n.provider_type, '')), '')), NULL)::varchar[] AS provider_types
-            FROM normalized n
-            LEFT JOIN {PRICING_SCHEMA}.{NUCCTaxonomy.__tablename__} nu
-              ON UPPER(BTRIM(COALESCE(nu.code, ''))) = n.taxonomy_code
-            WHERE n.taxonomy_code IS NOT NULL
-            GROUP BY
-                n.taxonomy_code,
-                COALESCE(n.quality_classification, nu.classification),
-                nu.specialization,
-                nu.display_name
-            ORDER BY
-                COUNT(DISTINCT n.npi) DESC,
-                COALESCE(SUM(n.total_services), 0) DESC,
-                n.taxonomy_code ASC
-            LIMIT :limit
-            """
-        ),
-        query_params_by_name,
-    )
+    query_result = await session.execute(text(query_sql), query_params_by_name)
     evidence_items = [_taxonomy_evidence_item(_row_to_dict(evidence_row)) for evidence_row in query_result]
     return evidence_items if has_guarded_read else _procedure_taxonomy_evidence_cache_set(cache_key, evidence_items)
 
@@ -5292,26 +5149,8 @@ async def _load_published_procedure_taxonomy_evidence(
     """Read both ranked evidence groups from one published snapshot."""
 
     relation = qualified_relation_sql(publication_schema, TAXONOMY_SERVING_VIEW)
-    query_result = await session.execute(
-        text(
-            f"""
-            SELECT *
-            FROM (
-                SELECT signal.*,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY evidence_source
-                           ORDER BY distinct_npis DESC, total_services DESC, taxonomy_code
-                       ) AS evidence_rank
-                FROM {relation} AS signal
-                WHERE year = :year AND procedure_code = :code AND setting_key = 'all'
-                  AND evidence_source IN ('quality_feature', 'quality_or_nppes')
-            ) AS ranked
-            WHERE evidence_rank <= :limit
-            ORDER BY evidence_source, evidence_rank
-            """
-        ),
-        {"year": year, "code": internal_code, "limit": limit},
-    )
+    query_sql, query_params = _published_procedure_taxonomy_query(relation, internal_code, year, limit)
+    query_result = await session.execute(text(query_sql), query_params)
     evidence_by_source = {"quality_feature": [], "quality_or_nppes": []}
     for evidence_row in query_result:
         evidence_fields = _row_to_dict(evidence_row)
@@ -5346,10 +5185,11 @@ async def _load_quality_procedure_taxonomy_evidence(
         else f"{PRICING_SCHEMA}.{name}"
         for slot, name in relation_names_by_slot.items()
     }
-    query_result = await session.execute(
-        text(_QUALITY_PROCEDURE_TAXONOMY_EVIDENCE_SQL.format(**relations_by_slot)),
-        query_params_by_name,
+    query_sql = build_quality_procedure_taxonomy_evidence_sql(
+        nucc_relation=f"{PRICING_SCHEMA}.{NUCCTaxonomy.__tablename__}",
+        **relations_by_slot,
     )
+    query_result = await session.execute(text(query_sql), query_params_by_name)
     return [_taxonomy_evidence_item(_row_to_dict(query_row)) for query_row in query_result]
 
 
