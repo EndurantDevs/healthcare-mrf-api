@@ -13,6 +13,7 @@ from process import nomi_directory_capture as nomi
 from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
+from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
 from process.provider_directory_source_storage_binding import require_storage_schema
@@ -22,7 +23,17 @@ from process.vsp_directory_store import is_artifact_root_failure, is_artifact_tm
 
 def retry_locator(checkpoint):
     """Resolve a retained locator only for its own selected source and scope."""
-    for adapter in (nomi, eyemed, guardian, beam, ameritas, davis_vision, sunlife_dental, superior_vision):
+    for adapter in (
+        nomi,
+        eyemed,
+        guardian,
+        beam,
+        ameritas,
+        davis_vision,
+        sunlife_dental,
+        superior_vision,
+        united_concordia_dental,
+    ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
             and checkpoint.canonical_api_base == adapter.ENDPOINT_SCOPE
@@ -185,12 +196,19 @@ def _requires_failed_locator_reclaim(existing_by_field):
 def allows_initial_nomi_capture(existing_by_field, checkpoint):
     """Recognize the original worker's artifact failure before origin access."""
     metadata = existing_by_field.get("publication_metadata_json")
+    error_code = metadata.get("error") if isinstance(metadata, dict) else None
     return (
         retry_locator(checkpoint) is not None
         and empty_capture_retry_matches(existing_by_field, checkpoint, checkpoint.retry_of_run_id, "failed")
         and checkpoint.retry_of_run_id == checkpoint.acquisition_root_run_id
         and isinstance(metadata, dict)
-        and is_artifact_tmp_permission_failure(metadata.get("error"), checkpoint.source_ids[0])
+        and (
+            is_artifact_tmp_permission_failure(error_code, checkpoint.source_ids[0])
+            or (
+                checkpoint.source_ids == (united_concordia_dental.SOURCE_ID,)
+                and error_code == "ucci_dental_artifact_root_invalid"
+            )
+        )
     )
 
 
