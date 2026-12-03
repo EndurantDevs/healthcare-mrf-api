@@ -27,6 +27,7 @@ LOCK_TIMEOUT = "500ms"
 _SWEEP_LOCK_PREFIX = "storage-retention-sweep:"
 _RETAINED_ADDRESS_REGEX = r"^entity_address_unified_(?:retained_[0-9a-f]{24}|prev_[0-9a-z_]+)$"
 _DIRECTORY_EDITION_REGEX = r"^directory_edition_[0-9a-f]{32}$"
+_FHIR_CATALOG_REGEX = r"^fhir_catalog_[0-9a-f]{32}$"
 _ORPHAN_SCHEMA_REGEX = (
     r"^(?:(?:registry_fhir_typed|registry_native_provider|registry_fhir_capture|"
     r"registry_fhir_witness|network_bootstrap)_[0-9a-f]{32}|"
@@ -36,6 +37,7 @@ _OPENADDRESSES_RECOVERY_REGEX = r"^openaddresses_geocode_(?:stage|new)"
 _REFERENCE_TOKEN_REGEX = re.compile(
     r"(?:entity_address_unified_(?:retained_[0-9a-f]{24}|prev_[0-9a-z_]+)|"
     r"directory_edition_[0-9a-f]{32}|"
+    r"fhir_catalog_[0-9a-f]{32}|"
     r"(?:registry_fhir_typed|registry_native_provider|registry_fhir_capture|"
     r"registry_fhir_witness|network_bootstrap)_[0-9a-f]{32}|"
     r"network_bootstrap_(?:access|prior)_[0-9a-f]{32})"
@@ -201,10 +203,10 @@ async def _collect_catalog_and_retention_tokens(connection: Any, control_ident: 
     for retention_table in ("hp_snapshot_retention.relation", "hp_snapshot_retention.preparation_relation"):
         if not await _has_relation(connection, retention_table):
             continue
-        retention_entries = await connection.fetch(f"SELECT DISTINCT schema_name,table_name FROM {retention_table}")
+        retention_entries = await connection.fetch(f"SELECT DISTINCT schema_name,relation_name FROM {retention_table}")
         for entry in retention_entries:
             _extract_tokens(entry["schema_name"], found_tokens)
-            _extract_tokens(entry["table_name"], found_tokens)
+            _extract_tokens(entry["relation_name"], found_tokens)
 
 
 async def _collect_registry_record_tokens(connection: Any, control_ident: str, found_tokens: set[str]) -> None:
@@ -518,6 +520,117 @@ async def _sweep_orphan_capture_schemas(
     return {"state": "retired", "schemas": dropped_schemas, "deferred": deferred_schemas}
 
 
+async def _catalog_control_schemas(connection: Any) -> list[str]:
+    entries = await connection.fetch(
+        "SELECT n.nspname FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+        "WHERE c.relname='registry_fhir_catalog_snapshot' AND c.relkind='r' "
+        "AND n.nspname NOT LIKE 'pg_%' ORDER BY n.nspname"
+    )
+    return [entry["nspname"] for entry in entries if entry["nspname"]]
+
+
+async def _release_advisory_locks(connection: Any, lock_keys: list[str]) -> None:
+    for lock_key in reversed(lock_keys):
+        await connection.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", lock_key)
+
+
+async def _acquire_catalog_locks(connection: Any, control_schemas: list[str]) -> list[str] | None:
+    locked_keys: list[str] = []
+    for schema_name in control_schemas:
+        lock_key = "registry-fhir-catalog:" + schema_name
+        if not await connection.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", lock_key):
+            await _release_advisory_locks(connection, locked_keys)
+            return None
+        locked_keys.append(lock_key)
+    return locked_keys
+
+
+async def _has_any_active_publication_request(connection: Any, control_schemas: list[str]) -> bool:
+    for schema_name in control_schemas:
+        try:
+            if await _has_active_publication_request(connection, storage_identifier(schema_name)):
+                return True
+        except asyncpg.InsufficientPrivilegeError:
+            return True
+    return False
+
+
+async def _orphan_catalog_candidates(
+    connection: Any, control_schemas: list[str], referenced_tokens: frozenset[str]
+) -> list[str] | None:
+    protected_schemas = set(referenced_tokens)
+    for schema_name in control_schemas:
+        schema_ident = storage_identifier(schema_name)
+        try:
+            snapshot_entries = await connection.fetch(
+                f"SELECT schema_name FROM {schema_ident}.registry_fhir_catalog_snapshot"
+            )
+        except asyncpg.InsufficientPrivilegeError:
+            return None
+        protected_schemas.update(entry["schema_name"] for entry in snapshot_entries if entry["schema_name"])
+    if await _has_relation(connection, "hp_snapshot_retention.preparation"):
+        prep_entries = await connection.fetch(
+            "SELECT 'fhir_catalog_'||replace(preparation_id::text,'-','') AS schema_name "
+            "FROM hp_snapshot_retention.preparation"
+        )
+        protected_schemas.update(entry["schema_name"] for entry in prep_entries if entry["schema_name"])
+    schema_entries = await connection.fetch(
+        "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname ~ $1 ORDER BY nspname", _FHIR_CATALOG_REGEX
+    )
+    return [entry["nspname"] for entry in schema_entries if entry["nspname"] not in protected_schemas]
+
+
+async def _has_dropped_orphan_catalog_restrict(connection: Any, schema_name: str, expected_controls: list[str]) -> bool:
+    try:
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL lock_timeout='{LOCK_TIMEOUT}'")
+            if await _catalog_control_schemas(connection) != expected_controls:
+                return False
+            await _drop_schema_objects_in_tx(connection, schema_name)
+    except _DEFERRED_ERRORS:
+        return False
+    return True
+
+
+async def _sweep_orphan_catalog_schemas(
+    connection: Any, control_schema: str, referenced_tokens: frozenset[str], *, should_execute: bool
+) -> dict[str, Any]:
+    control_ident = storage_identifier(control_schema)
+    if not await _has_relation(connection, f"{control_ident}.registry_fhir_catalog_snapshot"):
+        return {"state": "skipped", "reason": "catalog_tables_missing", "schemas": []}
+    control_schemas = await _catalog_control_schemas(connection)
+    if control_schema not in control_schemas:
+        return {"state": "skipped", "reason": "catalog_tables_missing", "schemas": []}
+    locked_keys = await _acquire_catalog_locks(connection, control_schemas)
+    if locked_keys is None:
+        return {"state": "catalog_run_active", "schemas": []}
+    try:
+        if await _catalog_control_schemas(connection) != control_schemas:
+            return {"state": "catalog_run_active", "schemas": []}
+        if await _has_any_active_publication_request(connection, control_schemas):
+            return {"state": "deferred", "reason": "publication_request_active", "schemas": []}
+        candidate_schemas = await _orphan_catalog_candidates(connection, control_schemas, referenced_tokens)
+        if candidate_schemas is None:
+            return {"state": "deferred", "reason": "control_schema_unreadable", "schemas": []}
+        if await _catalog_control_schemas(connection) != control_schemas:
+            return {"state": "catalog_run_active", "schemas": []}
+        if not should_execute:
+            return {"state": "listed", "schemas": candidate_schemas}
+        locked_schemas = await _locked_schema_names(connection, candidate_schemas)
+        dropped_schemas: list[str] = []
+        deferred_schemas: list[str] = []
+        for schema_name in candidate_schemas:
+            if schema_name in locked_schemas:
+                deferred_schemas.append(schema_name)
+                continue
+            is_dropped = await _has_dropped_orphan_catalog_restrict(connection, schema_name, control_schemas)
+            (dropped_schemas if is_dropped else deferred_schemas).append(schema_name)
+        return {"state": "retired", "schemas": dropped_schemas, "deferred": deferred_schemas}
+    finally:
+        await _release_advisory_locks(connection, locked_keys)
+
+
 async def run_storage_retention_sweep(
     connection: Any,
     *,
@@ -546,6 +659,9 @@ async def run_storage_retention_sweep(
             connection, resolved_control, should_execute=should_execute
         )
         referenced_tokens = await _collect_referenced_tokens(connection, control_ident)
+        report_by_step["orphaned_fhir_catalogs"] = await _sweep_orphan_catalog_schemas(
+            connection, resolved_control, referenced_tokens, should_execute=should_execute
+        )
         report_by_step["retained_address_tables"] = await _sweep_retained_address_tables(
             connection, data_schema, control_ident, referenced_tokens, should_execute=should_execute
         )

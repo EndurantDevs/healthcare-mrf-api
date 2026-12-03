@@ -21,12 +21,20 @@ class _FakeConnection:
 
     def __init__(self, **overrides) -> None:
         self.is_sweep_locked = overrides.get("is_sweep_locked", True)
+        self.is_catalog_locked = overrides.get("is_catalog_locked", True)
+        self.busy_catalog_locks = set(overrides.get("busy_catalog_locks") or ())
+        self.catalog_control_schemas = list(overrides.get("catalog_control_schemas") or ("registry",))
+        self.catalog_control_sequences = list(overrides.get("catalog_control_sequences") or ())
+        self.unreadable_catalog_controls = set(overrides.get("unreadable_catalog_controls") or ())
+        self.snapshots_by_control = dict(overrides.get("snapshots_by_control") or {})
         self.existing_relations = set(overrides.get("existing_relations") or ())
         self.has_active_request = overrides.get("has_active_request", False)
         self.head_generation = overrides.get("head_generation", 9)
         self.candidates = list(overrides.get("candidates") or ())
         self.inventory_tokens_by_table = dict(overrides.get("inventory_tokens_by_table") or {})
         self.catalog_schemas = list(overrides.get("catalog_schemas") or ())
+        self.prep_catalog_schemas = list(overrides.get("prep_catalog_schemas") or ())
+        self.catalog_namespace_schemas = list(overrides.get("catalog_namespace_schemas") or ())
         self.catalog_tokens_by_schema = dict(overrides.get("catalog_tokens_by_schema") or {})
         self.retention_entries = list(overrides.get("retention_entries") or ())
         self.approved_tokens = list(overrides.get("approved_tokens") or ())
@@ -58,6 +66,11 @@ class _FakeConnection:
     async def fetchval(self, sql: str, *args):
         self.statements.append(sql)
         if "pg_try_advisory_lock" in sql:
+            if args and str(args[0]).startswith("registry-fhir-catalog:"):
+                schema_name = str(args[0]).removeprefix("registry-fhir-catalog:")
+                if schema_name in self.busy_catalog_locks:
+                    return False
+                return self.is_catalog_locked
             return self.is_sweep_locked
         if "to_regclass" in sql:
             return args[0] in self.existing_relations
@@ -71,8 +84,37 @@ class _FakeConnection:
             return any(f'"{schema_name}".' in sql for schema_name in self.stale_editions)
         return None
 
+    def _fetch_catalog_and_namespace(self, sql: str, args: tuple) -> list | None:
+        if "c.relname='registry_fhir_catalog_snapshot'" in sql:
+            schemas = (
+                self.catalog_control_sequences.pop(0)
+                if self.catalog_control_sequences
+                else self.catalog_control_schemas
+            )
+            return [{"nspname": name} for name in schemas]
+        if "SELECT schema_name FROM " in sql and ".registry_fhir_catalog_snapshot" in sql:
+            for ctrl in self.unreadable_catalog_controls:
+                if f'"{ctrl}".registry_fhir_catalog_snapshot' in sql:
+                    raise asyncpg.InsufficientPrivilegeError("denied")
+            for ctrl, schemas in self.snapshots_by_control.items():
+                if f'"{ctrl}".registry_fhir_catalog_snapshot' in sql:
+                    return [{"schema_name": name} for name in schemas]
+            return [{"schema_name": name} for name in self.catalog_schemas]
+        if "pg_catalog.pg_namespace WHERE nspname ~ $1" in sql:
+            if args[0] == sweep._DIRECTORY_EDITION_REGEX:
+                names = self.directory_edition_schemas
+            elif args[0] == sweep._FHIR_CATALOG_REGEX:
+                names = self.catalog_namespace_schemas
+            else:
+                names = self.orphan_schemas
+            return [{"nspname": name} for name in names]
+        return None
+
     async def fetch(self, sql: str, *args):
+        """Return fixture rows for each retention sweep query."""
         self.statements.append(sql)
+        if (catalog_rows := self._fetch_catalog_and_namespace(sql, args)) is not None:
+            return catalog_rows
         if "pg_catalog.pg_locks" in sql and "c.relname=ANY" in sql:
             return [{"relname": name} for name in args[1] if name in self.locked_tables]
         if "pg_catalog.pg_locks" in sql and "n.nspname=ANY" in sql:
@@ -91,7 +133,10 @@ class _FakeConnection:
             return []
         if "SELECT s.metadata_generation,s.schema_name" in sql:
             return list(self.superseded_catalogs)
+        if "FROM hp_snapshot_retention.preparation" in sql and "replace(preparation_id::text" in sql:
+            return [{"schema_name": name} for name in self.prep_catalog_schemas]
         if "hp_snapshot_retention." in sql:
+            assert "relation_name" in sql and "table_name" not in sql
             return self.retention_entries
         if "registry_approved_record" in sql and "edition_id" in sql:
             return [{"edition_id": edition_id} for edition_id in self.approved_edition_ids]
@@ -99,15 +144,10 @@ class _FakeConnection:
             return [{"token": token} for token in self.approved_tokens]
         if "registry_network_binding" in sql:
             return [{"edition_id": edition_id} for edition_id in self.binding_editions]
-        if 'SELECT schema_name FROM "registry".registry_fhir_catalog_snapshot' in sql:
-            return [{"schema_name": name} for name in self.catalog_schemas]
         if "c.relkind='r' AND c.relname ~ $2" in sql:
             return [{"relname": name} for name in self.retained_tables]
         if "provider_directory_editions.current_edition" in sql:
             return self.edition_pointers
-        if "pg_catalog.pg_namespace WHERE nspname ~ $1" in sql:
-            names = self.directory_edition_schemas if args[0] == sweep._DIRECTORY_EDITION_REGEX else self.orphan_schemas
-            return [{"nspname": name} for name in names]
         if "c.relkind='v'" in sql:
             return [{"relname": name} for name in self.views_by_schema.get(args[0], ())]
         if "c.relkind IN ('r','p')" in sql:
@@ -186,40 +226,79 @@ async def test_sweep_skips_when_advisory_lock_is_busy():
     assert report_by_field == {"state": "sweep_already_running", "steps": {}}
 
 
-@pytest.mark.asyncio
-async def test_sweep_dry_run_lists_all_categories_and_protects_referenced(monkeypatch):
-    kept_addr = "entity_address_unified_retained_" + "a" * 24
-    dead_addr = "entity_address_unified_retained_" + "b" * 24
-    kept_typed = "registry_fhir_typed_" + "1" * 32
-    dead_typed = "registry_fhir_typed_" + "2" * 32
-    kept_edition = "directory_edition_" + "3" * 32
-    prev_edition = "directory_edition_" + "4" * 32
-    dead_edition = "directory_edition_" + "5" * 32
-    fresh_edition = "directory_edition_" + "6" * 32
-    superseded_cat = "fhir_catalog_" + "7" * 32
-    kept_cand = "network_candidate_" + "8" * 32
-    kept_cat = "fhir_catalog_" + "9" * 32
+def _dry_run_fixture_names() -> dict[str, str]:
+    return {
+        "kept_addr": "entity_address_unified_retained_" + "a" * 24,
+        "dead_addr": "entity_address_unified_retained_" + "b" * 24,
+        "kept_typed": "registry_fhir_typed_" + "1" * 32,
+        "dead_typed": "registry_fhir_typed_" + "2" * 32,
+        "kept_edition": "directory_edition_" + "3" * 32,
+        "prev_edition": "directory_edition_" + "4" * 32,
+        "dead_edition": "directory_edition_" + "5" * 32,
+        "fresh_edition": "directory_edition_" + "6" * 32,
+        "superseded_cat": "fhir_catalog_" + "7" * 32,
+        "kept_cand": "network_candidate_" + "8" * 32,
+        "kept_cat": "fhir_catalog_" + "9" * 32,
+        "prep_cat": "fhir_catalog_" + "a" * 32,
+        "retained_cat": "fhir_catalog_" + "b" * 32,
+        "orphan_cat": "fhir_catalog_" + "c" * 32,
+    }
 
+
+def _dry_run_fixture_connection() -> tuple[_FakeConnection, dict[str, str]]:
+    """Build an in-memory sweep connection populated with protected and eligible fixtures."""
+    names_by_role = _dry_run_fixture_names()
     relations = _full_relations() | {
-        f'"{kept_cand}"."network_source_inventory"',
-        f'"{kept_cat}"."registry_fhir_catalog_source"',
-        f'"{dead_edition}"."provider_directory_endpoint_dataset"',
-        f'"{fresh_edition}"."provider_directory_endpoint_dataset"',
+        f'"{names_by_role["kept_cand"]}"."network_source_inventory"',
+        f'"{names_by_role["kept_cat"]}"."registry_fhir_catalog_source"',
+        f'"{names_by_role["dead_edition"]}"."provider_directory_endpoint_dataset"',
+        f'"{names_by_role["fresh_edition"]}"."provider_directory_endpoint_dataset"',
     }
     connection = _FakeConnection(
         existing_relations=relations,
-        candidates=[{"schema_name": kept_cand, "validation_text": kept_addr, "recipes_text": ""}],
-        inventory_tokens_by_table={f'"{kept_cand}"."network_source_inventory"': [kept_typed]},
-        catalog_schemas=[kept_cat],
-        catalog_tokens_by_schema={kept_cat: []},
-        retention_entries=[{"schema_name": None, "table_name": None}],
-        superseded_catalogs=[{"metadata_generation": "meta_old", "schema_name": superseded_cat}],
-        retained_tables=[kept_addr, dead_addr],
-        edition_pointers=[{"schema_name": kept_edition, "previous_schema_name": prev_edition}],
-        directory_edition_schemas=[kept_edition, prev_edition, dead_edition, fresh_edition],
-        stale_editions={dead_edition},
-        orphan_schemas=[kept_typed, dead_typed],
+        candidates=[
+            {
+                "schema_name": names_by_role["kept_cand"],
+                "validation_text": names_by_role["kept_addr"],
+                "recipes_text": "",
+            }
+        ],
+        inventory_tokens_by_table={
+            f'"{names_by_role["kept_cand"]}"."network_source_inventory"': [names_by_role["kept_typed"]]
+        },
+        catalog_schemas=[names_by_role["kept_cat"]],
+        prep_catalog_schemas=[names_by_role["prep_cat"]],
+        catalog_namespace_schemas=[
+            names_by_role["kept_cat"],
+            names_by_role["prep_cat"],
+            names_by_role["retained_cat"],
+            names_by_role["orphan_cat"],
+        ],
+        catalog_tokens_by_schema={names_by_role["kept_cat"]: []},
+        retention_entries=[
+            {"schema_name": names_by_role["retained_cat"], "relation_name": "registry_fhir_catalog_source"}
+        ],
+        superseded_catalogs=[{"metadata_generation": "meta_old", "schema_name": names_by_role["superseded_cat"]}],
+        retained_tables=[names_by_role["kept_addr"], names_by_role["dead_addr"]],
+        edition_pointers=[
+            {"schema_name": names_by_role["kept_edition"], "previous_schema_name": names_by_role["prev_edition"]}
+        ],
+        directory_edition_schemas=[
+            names_by_role["kept_edition"],
+            names_by_role["prev_edition"],
+            names_by_role["dead_edition"],
+            names_by_role["fresh_edition"],
+        ],
+        stale_editions={names_by_role["dead_edition"]},
+        orphan_schemas=[names_by_role["kept_typed"], names_by_role["dead_typed"]],
     )
+    return connection, names_by_role
+
+
+@pytest.mark.asyncio
+async def test_sweep_dry_run_lists_all_categories_and_protects_referenced(monkeypatch):
+    """Dry run lists unreferenced retention candidates and preserves active references."""
+    connection, names_by_role = _dry_run_fixture_connection()
     monkeypatch.setattr(
         sweep,
         "retire_superseded_network_generations",
@@ -235,11 +314,12 @@ async def test_sweep_dry_run_lists_all_categories_and_protects_referenced(monkey
     assert report_by_field["state"] == "dry_run"
     steps = report_by_field["steps"]
     assert steps["network_generations"] == {"state": "listed", "generation_ids": [1]}
-    assert steps["superseded_published_catalogs"] == {"state": "listed", "schemas": [superseded_cat]}
-    assert steps["retained_address_tables"] == {"state": "listed", "tables": [dead_addr]}
+    assert steps["superseded_published_catalogs"] == {"state": "listed", "schemas": [names_by_role["superseded_cat"]]}
+    assert steps["orphaned_fhir_catalogs"] == {"state": "listed", "schemas": [names_by_role["orphan_cat"]]}
+    assert steps["retained_address_tables"] == {"state": "listed", "tables": [names_by_role["dead_addr"]]}
     assert steps["openaddresses_old_table"] == {"state": "listed", "tables": ["openaddresses_geocode_old"]}
-    assert steps["superseded_directory_editions"] == {"state": "listed", "schemas": [dead_edition]}
-    assert steps["orphaned_capture_schemas"] == {"state": "listed", "schemas": [dead_typed]}
+    assert steps["superseded_directory_editions"] == {"state": "listed", "schemas": [names_by_role["dead_edition"]]}
+    assert steps["orphaned_capture_schemas"] == {"state": "listed", "schemas": [names_by_role["dead_typed"]]}
     assert not any(sql.startswith(("DROP", "DELETE")) for sql in connection.statements)
 
 
@@ -340,6 +420,104 @@ async def test_sweep_skips_missing_optional_tables_and_handles_locked_openaddres
         "reason": "pointer_table_missing",
         "schemas": [],
     }
+    assert steps["orphaned_fhir_catalogs"] == {
+        "state": "skipped",
+        "reason": "catalog_tables_missing",
+        "schemas": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_orphan_catalog_sweep_executes_and_defers(monkeypatch):
+    """Orphan catalog sweep skips busy locks, drops idle orphans, and defers locked schemas."""
+    dead_cat = "fhir_catalog_" + "1" * 32
+    busy_cat = "fhir_catalog_" + "2" * 32
+    fail_cat = "fhir_catalog_" + "3" * 32
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(return_value={"state": "noop"}))
+    monkeypatch.setattr(
+        sweep, "retire_unpublished_fhir_catalog_candidates", AsyncMock(return_value={"state": "retired", "schemas": []})
+    )
+    busy_lock_conn = _FakeConnection(
+        existing_relations=_full_relations(),
+        is_catalog_locked=False,
+        catalog_namespace_schemas=[dead_cat],
+    )
+    busy_report = await sweep.run_storage_retention_sweep(
+        busy_lock_conn, control_schema="registry", should_execute=True
+    )
+    assert busy_report["steps"]["orphaned_fhir_catalogs"] == {"state": "catalog_run_active", "schemas": []}
+
+    exec_conn = _FakeConnection(
+        existing_relations=_full_relations(),
+        catalog_namespace_schemas=[dead_cat, busy_cat, fail_cat],
+        locked_schemas={busy_cat},
+        drop_fail_tokens={fail_cat},
+        tables_by_schema={dead_cat: ["registry_fhir_catalog_source"]},
+    )
+    exec_report = await sweep.run_storage_retention_sweep(exec_conn, control_schema="registry", should_execute=True)
+    assert exec_report["steps"]["orphaned_fhir_catalogs"] == {
+        "state": "retired",
+        "schemas": [dead_cat],
+        "deferred": [busy_cat, fail_cat],
+    }
+
+
+@pytest.mark.asyncio
+async def test_orphan_catalog_sweep_protects_peer_registries(monkeypatch):
+    """Orphan catalog sweep locks, reads, or defers across every registry control schema."""
+    peer_cat = "fhir_catalog_" + "4" * 32
+    dead_cat = "fhir_catalog_" + "5" * 32
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(return_value={"state": "noop"}))
+    monkeypatch.setattr(
+        sweep, "retire_unpublished_fhir_catalog_candidates", AsyncMock(return_value={"state": "retired", "schemas": []})
+    )
+    busy_peer_conn = _FakeConnection(
+        existing_relations=_full_relations(),
+        catalog_control_schemas=["peer_reg", "registry"],
+        busy_catalog_locks={"peer_reg"},
+        catalog_namespace_schemas=[peer_cat],
+    )
+    busy_report = await sweep.run_storage_retention_sweep(
+        busy_peer_conn, control_schema="registry", should_execute=True
+    )
+    assert busy_report["steps"]["orphaned_fhir_catalogs"] == {"state": "catalog_run_active", "schemas": []}
+
+    protected_conn = _FakeConnection(
+        existing_relations=_full_relations(),
+        catalog_control_schemas=["peer_reg", "registry"],
+        snapshots_by_control={"peer_reg": [peer_cat], "registry": []},
+        catalog_namespace_schemas=[peer_cat, dead_cat],
+    )
+    protected_report = await sweep.run_storage_retention_sweep(
+        protected_conn, control_schema="registry", should_execute=False
+    )
+    assert protected_report["steps"]["orphaned_fhir_catalogs"] == {"state": "listed", "schemas": [dead_cat]}
+
+    unreadable_conn = _FakeConnection(
+        existing_relations=_full_relations(),
+        catalog_control_schemas=["peer_reg", "registry"],
+        unreadable_catalog_controls={"peer_reg"},
+        catalog_namespace_schemas=[peer_cat],
+    )
+    unreadable_report = await sweep.run_storage_retention_sweep(
+        unreadable_conn, control_schema="registry", should_execute=True
+    )
+    assert unreadable_report["steps"]["orphaned_fhir_catalogs"] == {
+        "state": "deferred",
+        "reason": "control_schema_unreadable",
+        "schemas": [],
+    }
+
+    mid_race_conn = _FakeConnection(
+        existing_relations=_full_relations(),
+        catalog_control_sequences=[["registry"], ["registry"], ["peer_reg", "registry"]],
+        catalog_namespace_schemas=[peer_cat],
+    )
+    mid_race_report = await sweep.run_storage_retention_sweep(
+        mid_race_conn, control_schema="registry", should_execute=True
+    )
+    assert mid_race_report["steps"]["orphaned_fhir_catalogs"] == {"state": "catalog_run_active", "schemas": []}
+    assert not any(sql.startswith("DROP") and peer_cat in sql for sql in mid_race_conn.statements)
 
 
 def test_sweep_cli_validates_arguments_and_prints_json(monkeypatch, capsys):
