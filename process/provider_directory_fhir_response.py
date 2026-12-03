@@ -138,6 +138,45 @@ class _AnthemRequestSlots(AdaptiveRequestSlots):
         return response
 
 
+class _ProxiedAimdRequestSlots(AdaptiveRequestSlots):
+    """Apply burst-bounded halving with AIMD recovery for long-running proxied FHIR scans."""
+
+    RECOVERY_CLEAN_RESPONSES = 20
+    REDUCTION_COOLDOWN_SECONDS = 15.0
+
+    def __init__(self, capacity):
+        super().__init__(capacity)
+        self.capacity = capacity
+        self.consecutive_clean = 0
+        self.last_reduced_at: float | None = None
+
+    async def _record_clean_response(self):
+        if self.limit >= self.capacity:
+            return
+        self.consecutive_clean += 1
+        if self.consecutive_clean < self.RECOVERY_CLEAN_RESPONSES:
+            return
+        self.consecutive_clean = 0
+        self.limit = min(self.capacity, self.limit + 1)
+        async with self.condition:
+            self.condition.notify_all()
+
+    async def send(self, directory, send, _pacing_state):
+        """Recover concurrency smoothly after transient upstream stalls or timeouts."""
+        response = await send()
+        previous = self.limit
+        if _response_limits_concurrency(response):
+            self.consecutive_clean = 0
+            now = directory.time.monotonic()
+            if self.last_reduced_at is None or now - self.last_reduced_at >= self.REDUCTION_COOLDOWN_SECONDS:
+                self.last_reduced_at = now
+                self.reduce()
+        elif response is not None and response[0] == 200 and not response[2]:
+            await self._record_clean_response()
+        self._log_limit_change(directory, previous)
+        return response
+
+
 class _OptumRequestSlots(AdaptiveRequestSlots):
     """Back off for rate limits or clustered transport failures."""
 
@@ -535,39 +574,48 @@ async def fetch_paced_source_response(directory, source_record, url, *, timeout)
     )
 
 
+def _request_slots_type(directory, source_record, url):
+    """Select the adaptive slot policy for one FHIR source URL."""
+    if directory.uhc_scan.is_source(directory, source_record) and directory._is_url_within_api_base(
+        url, directory.UHC_PROVIDER_DIRECTORY_BASE
+    ):
+        return _OptumRequestSlots
+    if directory._is_url_within_api_base(url, directory.anthem.API_BASE) or directory._is_url_within_api_base(
+        url, directory.source_selection.bcbs_mi.API_BASE
+    ):
+        return _AnthemRequestSlots
+    if directory._is_url_within_api_base(
+        url, directory.CIGNA_PROVIDER_DIRECTORY_BASE
+    ) or directory._is_url_within_api_base(url, directory.HUMANA_PROVIDER_DIRECTORY_BASE):
+        return _ProxiedAimdRequestSlots
+    return AdaptiveRequestSlots
+
+
 def _source_response_slots(directory, source_record, url):
     pacing_state = source_record.get("_provider_directory_request_pacing_state")
     request_slots = total_slots = nullcontext()
-    if pacing_state is not None:
-        slot_map = SOURCE_HTTP_REQUEST_SLOTS.get()
-        session = directory._SOURCE_HTTP_SESSION.get()
-        if slot_map is not None and session is not None and session.connector is not None:
-            if "total" not in slot_map:
-                slot_map["total"] = asyncio.Semaphore(max(1, session.connector.limit))
-            total_slots = slot_map["total"]
-        capacity = session.connector.limit_per_host if session is not None and session.connector is not None else 1
-        parsed_url = urllib.parse.urlsplit(url)
-        slot_key = (
-            parsed_url.scheme,
-            parsed_url.hostname,
-            parsed_url.port or (443 if parsed_url.scheme == "https" else 80),
-        )
-        if slot_map is None:
-            slot_map, slot_key = pacing_state, "request_slots"
-        if slot_key not in slot_map:
-            slots_type = AdaptiveRequestSlots
-            if directory.uhc_scan.is_source(directory, source_record) and directory._is_url_within_api_base(
-                url, directory.UHC_PROVIDER_DIRECTORY_BASE
-            ):
-                slots_type = _OptumRequestSlots
-            elif directory._is_url_within_api_base(url, directory.anthem.API_BASE) or directory._is_url_within_api_base(
-                url, directory.source_selection.bcbs_mi.API_BASE
-            ):
-                slots_type = _AnthemRequestSlots
-            slot_map[slot_key] = slots_type(max(1, capacity))
-        request_slots = slot_map[slot_key]
-        if isinstance(request_slots, _OptumRequestSlots):
-            pacing_state["optum_request_slots"] = request_slots
+    if pacing_state is None:
+        return pacing_state, request_slots, total_slots
+    slot_map = SOURCE_HTTP_REQUEST_SLOTS.get()
+    session = directory._SOURCE_HTTP_SESSION.get()
+    if slot_map is not None and session is not None and session.connector is not None:
+        if "total" not in slot_map:
+            slot_map["total"] = asyncio.Semaphore(max(1, session.connector.limit))
+        total_slots = slot_map["total"]
+    capacity = session.connector.limit_per_host if session is not None and session.connector is not None else 1
+    parsed_url = urllib.parse.urlsplit(url)
+    slot_key = (
+        parsed_url.scheme,
+        parsed_url.hostname,
+        parsed_url.port or (443 if parsed_url.scheme == "https" else 80),
+    )
+    if slot_map is None:
+        slot_map, slot_key = pacing_state, "request_slots"
+    if slot_key not in slot_map:
+        slot_map[slot_key] = _request_slots_type(directory, source_record, url)(max(1, capacity))
+    request_slots = slot_map[slot_key]
+    if isinstance(request_slots, _OptumRequestSlots):
+        pacing_state["optum_request_slots"] = request_slots
     return pacing_state, request_slots, total_slots
 
 
@@ -1293,7 +1341,9 @@ def source_fetch_candidate_urls(directory, url: str) -> list[str]:
     if requested_count <= 1:
         return [url]
     candidate_urls = [url]
-    for fallback_count in (100, 25, 10, 1):
+    is_cigna_url = url.startswith(f"{directory.CIGNA_PROVIDER_DIRECTORY_BASE}/")
+    fallback_counts = (100, directory.cigna.FALLBACK_PAGE_COUNT, 25, 10, 1) if is_cigna_url else (100, 25, 10, 1)
+    for fallback_count in fallback_counts:
         if fallback_count >= requested_count:
             continue
         candidate_urls.append(directory._url_with_replaced_query_item(url, "_count", str(fallback_count)))

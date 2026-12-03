@@ -388,3 +388,63 @@ def test_cooldown_rejects_unknown_time_formats(monkeypatch, value):
     with pytest.raises(proxy.SourceProxyError, match="source_proxy_cooldown_invalid"):
         bound.defer("route-a", value)
     assert bound.cooldown_snapshot()["cooldowns"] == []
+
+
+def test_slow_route_soft_demotion_rotates_without_polluting_durable_cooldowns(monkeypatch):
+    """Soft-demote repeatedly slow routes in memory without changing durable cooldowns."""
+    bound = _bound(monkeypatch)
+    assert bound.select(SCOPE + "/Location", "Location").proxy_id == "route-a"
+    assert bound.observe_latency("route-a", proxy.SLOW_PROXY_ABSOLUTE_MS) is None
+    assert bound.observe_latency("route-a", proxy.SLOW_PROXY_ABSOLUTE_MS + 100) is None
+    assert bound.observe_latency("route-a", proxy.SLOW_PROXY_ABSOLUTE_MS + 200) == "route-a"
+    assert bound.select(SCOPE + "/Location", "Location").proxy_id == "route-b"
+    assert bound.cooldown_snapshot()["cooldowns"] == []
+    for route_id in ("route-b", "route-c"):
+        demoted = None
+        for _ in range(proxy.SLOW_PROXY_STRIKE_THRESHOLD):
+            demoted = bound.observe_latency(route_id, 3 * proxy.SLOW_PROXY_ABSOLUTE_MS)
+        assert demoted == route_id
+    assert bound.select(SCOPE + "/Location", "Location").proxy_id in {"route-a", "route-b", "route-c"}
+    solo_bound = _bound(monkeypatch)
+    monkeypatch.setattr(proxy, "_utcnow", lambda: NOW)
+    for _ in range(proxy.SLOW_PROXY_STRIKE_THRESHOLD):
+        solo_bound.observe_latency("route-a", proxy.SLOW_PROXY_ABSOLUTE_MS)
+    assert all(solo_bound.select(SCOPE + "/Location", f"pre-{index}").proxy_id != "route-a" for index in range(6))
+    monkeypatch.setattr(proxy, "_utcnow", lambda: NOW + timedelta(seconds=proxy.SLOW_PROXY_DEMOTION_SECONDS + 1))
+    assert any(solo_bound.select(SCOPE + "/Location", f"post-{index}").proxy_id == "route-a" for index in range(6))
+
+
+def test_slow_route_relative_baseline_demotes_outlier_route(monkeypatch):
+    """Demote a route whose responses exceed 2.5x the fast-route baseline above the 1200 ms floor."""
+    config = _configured(monkeypatch)
+    pool_by_field = _pool()
+    pool_by_field["proxies"] = [
+        {"id": f"route-{index}", "url": f"https://synthetic:secret@proxy.example:{8400 + index}"} for index in range(4)
+    ]
+    monkeypatch.setenv(proxy.POOL_ENV, json.dumps(pool_by_field))
+    bound = config.bind("source-a", SCOPE)
+    for route_id in ("route-0", "route-1", "route-2"):
+        bound.observe_latency(route_id, 800)
+        bound.observe_latency(route_id, 800)
+    for _ in range(proxy.SLOW_PROXY_STRIKE_THRESHOLD):
+        assert bound.observe_latency("route-3", 1600) is None
+    assert bound.observe_latency("route-3", 2100) is None
+    assert bound.observe_latency("route-3", 2100) is None
+    assert bound.observe_latency("route-3", 2100) == "route-3"
+    assert bound.select(SCOPE + "/Location", "Location").proxy_id != "route-3"
+
+
+def test_large_pool_uses_randomized_starting_offset(monkeypatch):
+    monkeypatch.setattr(proxy, "randrange", lambda count: count - 1)
+    config = _configured(monkeypatch)
+    pool_by_field = _pool()
+    pool_by_field["proxies"] = [
+        {"id": f"route-{index}", "url": f"https://synthetic:secret@proxy.example:{9000 + index}"}
+        for index in range(proxy.LARGE_POOL_RANDOM_START_MIN_ROUTES)
+    ]
+    monkeypatch.setenv(proxy.POOL_ENV, json.dumps(pool_by_field))
+    bound = config.bind("source-a", SCOPE)
+    assert (
+        bound.select(SCOPE + "/Location", "Location").proxy_id
+        == f"route-{proxy.LARGE_POOL_RANDOM_START_MIN_ROUTES - 1}"
+    )
