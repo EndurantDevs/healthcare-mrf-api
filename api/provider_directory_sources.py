@@ -24,6 +24,7 @@ from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
+from process import unum_vision_directory_integration as unum_vision_directory
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
 from process.delta_dental_directory_json import SOURCE_ID as DELTA_DENTAL_SOURCE_ID
 from process.provider_directory_network_traversal import API_BASE as NETWORK_SNAPSHOT_API_BASE
@@ -226,6 +227,12 @@ _LOCATOR_SOURCE_SPECS = (
         "united-concordia-dental",
         "United Concordia Dental",
         "Commercial dental directory across all published United Concordia networks.",
+    ),
+    (
+        unum_vision_directory,
+        "unum-vision",
+        "Unum First Look Vision",
+        "First Look Vision provider directory. Membership comes from national location windows and clinician details.",
     ),
 )
 
