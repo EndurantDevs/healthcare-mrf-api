@@ -84,25 +84,30 @@ def _write_observations(tmp_path, observation_payload_by_kind):
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 48
+    assert report["maintained_source_count"] == 49
     assert report["ready"] is True
-    assert len(report["sources"]) == 48
-    source_by_entry = {entry["entry_id"]: entry for entry in report["sources"]}
-    assert source_by_entry["cms-npd"]["source_id"] == "cms-npd"
-    assert source_by_entry["pacificsource"]["source_id"] == "pdfhir_19526dc970938f7a212516fa"
-    assert source_by_entry["bcbs-alabama"]["source_id"] == "pdfhir_e0153166e75593bd07cb0525"
-    assert source_by_entry["bcbs-minnesota"]["source_id"] == "pdfhir_69fc4cc6c4ce23447dc03058"
-    assert source_by_entry["selecthealth"]["source_id"] == "pdfhir_1570dd67cd52df0a5be7c341"
+    assert len(report["sources"]) == 49
+    source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
+    assert source_id_by_entry["cms-npd"] == "cms-npd"
+    assert source_id_by_entry["pacificsource"] == "pdfhir_19526dc970938f7a212516fa"
+    assert source_id_by_entry["bcbs-alabama"] == "pdfhir_e0153166e75593bd07cb0525"
+    assert source_id_by_entry["bcbs-minnesota"] == "pdfhir_69fc4cc6c4ce23447dc03058"
+    assert source_id_by_entry["bcbs-north-carolina"] == "pdfhir_c8ddf7fb760b7e5b87e592c3"
+    assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 49
-    assert "bcbs-alabama" in table
-    assert "aetna-commercial-medicare" in table
-    assert "florida-blue" in table
-    assert "selecthealth" in table
-    assert "anthem-provider-directory" in table
-    assert "capital-blue-cross-medicare" in table
-    assert "capital-blue-cross-chip" in table
+    assert table.count("\n") == 50
+    for expected_entry in (
+        "bcbs-alabama",
+        "bcbs-north-carolina",
+        "aetna-commercial-medicare",
+        "florida-blue",
+        "selecthealth",
+        "anthem-provider-directory",
+        "capital-blue-cross-medicare",
+        "capital-blue-cross-chip",
+    ):
+        assert expected_entry in table
     assert "current_terminal_acquisition" not in table
 
 

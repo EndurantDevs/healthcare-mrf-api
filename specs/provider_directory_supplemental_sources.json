@@ -434,5 +434,68 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Practitioner"
     }
+  },
+  {
+    "id": "bcbs-north-carolina-public-provider-directory",
+    "org_name": "Blue Cross and Blue Shield of North Carolina",
+    "plan_name": null,
+    "api_base": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory",
+    "source": "https://developer.bcbsnc.com/fhir/bcbsnc/product/18",
+    "source_url": "https://developer.bcbsnc.com/fhir/bcbsnc/product/18",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Carrier-native directory; native network and membership evidence retain their product scope.",
+    "endpoint_practitioner": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory/Practitioner",
+    "endpoint_organization": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory/Organization",
+    "endpoint_location": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory/Location",
+    "endpoint_practitioner_role": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory/PractitionerRole",
+    "endpoint_organization_affiliation": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory",
+      "provider_directory_confirmed_metadata_url": "https://apiservices-ext.bcbsnc.com/fhir/prod/R4/providerdirectory/metadata",
+      "provider_directory_confirmed_catalog_url": "https://developer.bcbsnc.com/fhir/bcbsnc/product/18",
+      "provider_directory_supported_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Location": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Location",
+        "Practitioner",
+        "OrganizationAffiliation",
+        "Organization"
+      ],
+      "provider_directory_request_interval_seconds": 0.1,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Practitioner"
+    }
   }
 ]
