@@ -67,8 +67,10 @@ class _FakeProxyBinding:
             request_options={"proxy": "http://127.0.0.1:10099", "ssl": self._ssl},
         )
 
-    def defer(self, selection, delay_seconds):
-        self.deferred.append((selection.proxy_id, delay_seconds))
+    def defer(self, proxy_id, retry_not_before):
+        assert isinstance(proxy_id, str) and proxy_id
+        assert isinstance(retry_not_before, str) and retry_not_before.endswith("Z")
+        self.deferred.append((proxy_id, retry_not_before))
 
     def cooldown_snapshot(self):
         return {"deferred": len(self.deferred)}
@@ -485,3 +487,86 @@ async def test_prepare_capture_rebuilds_when_telemetry_missing(tmp_path):
         assert retry_proof["normalized_output_only"] is True
         assert retry_proof["networks_emitted"] == ["unum-vision-network-first-look"]
     assert retry_session.calls == []
+
+
+@pytest.mark.asyncio
+async def test_proxy_deferral_uses_real_source_proxy_binding(monkeypatch):
+    """Defer transient proxy failures using the exact SourceProxyBinding(proxy_id, iso_z) contract."""
+    from process.ext import source_http_proxy as proxy
+    from process.unum_vision_directory_contract import ENDPOINT_SCOPE, SOURCE_ID
+    from process.unum_vision_directory_http import UnumVisionHTTP
+
+    policy_by_field = {
+        "version": 1,
+        "revision": "policy-1",
+        "sources": [{"source_id": SOURCE_ID, "endpoint_scope": ENDPOINT_SCOPE, "use_proxy": True}],
+    }
+    pool_by_field = {
+        "version": 1,
+        "revision": "pool-1",
+        "proxies": [
+            {"id": f"route-{suffix}", "url": f"https://synthetic-user:synthetic-password@proxy.example:{port}"}
+            for suffix, port in (("a", 8401), ("b", 8402))
+        ],
+    }
+    monkeypatch.setenv(proxy.POLICY_ENV, json.dumps(policy_by_field))
+    monkeypatch.setenv(proxy.POOL_ENV, json.dumps(pool_by_field))
+    binding = proxy.SourceProxyConfig.from_environment().bind(SOURCE_ID, ENDPOINT_SCOPE)
+
+    member_attempts = [0]
+
+    def respond(url):
+        if "apikey/token" in url:
+            return _FakeResponse(200, "real-binding-token")
+        member_attempts[0] += 1
+        if member_attempts[0] == 1:
+            return _FakeResponse(503, {"error": "temporary"})
+        return _FakeResponse(200, _sample_member_rows())
+
+    client = UnumVisionHTTP(
+        _FakeSession(respond),
+        binding,
+        pause=AsyncMock(),
+        sleep=AsyncMock(),
+        cancel_check=AsyncMock(),
+    )
+    entries, _raw_bytes, _sha = await client.fetch_member_window("win-1", 30.25, -97.75)
+    assert len(entries) == 1
+    assert member_attempts[0] == 2
+    assert client.proxy_deferrals == 1
+    cooldowns = binding.cooldown_snapshot()["cooldowns"]
+    assert len(cooldowns) == 1
+    assert cooldowns[0]["proxy_id"] in {"route-a", "route-b"}
+    assert cooldowns[0]["retry_not_before"].endswith("Z")
+
+
+@pytest.mark.asyncio
+async def test_401_invalidates_and_refreshes_access_token():
+    """Invalidate the cached token on HTTP 401 so the retry uses a freshly minted token."""
+    from process.unum_vision_directory_http import UnumVisionHTTP
+
+    binding = _FakeProxyBinding()
+    token_calls = [0]
+    seen_member_tokens = []
+
+    def respond(url):
+        if "apikey/token" in url:
+            token_calls[0] += 1
+            return _FakeResponse(200, f"token-{token_calls[0]}")
+        seen_member_tokens.append(url)
+        if "token-1" in url:
+            return _FakeResponse(401, {"error": "expired"})
+        return _FakeResponse(200, _sample_member_rows())
+
+    client = UnumVisionHTTP(
+        _FakeSession(respond),
+        binding,
+        pause=AsyncMock(),
+        sleep=AsyncMock(),
+        cancel_check=AsyncMock(),
+    )
+    entries, _raw_bytes, _sha = await client.fetch_member_window("win-refresh", 30.25, -97.75)
+    assert len(entries) == 1
+    assert token_calls[0] == 2
+    assert any("token-1" in call for call in seen_member_tokens)
+    assert any("token-2" in call for call in seen_member_tokens)
