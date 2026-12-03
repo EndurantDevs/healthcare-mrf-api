@@ -1701,7 +1701,13 @@ interval, 1000-row pages across its six populated Plan-Net collections (`A6`),
 gateway-accepted browser `User-Agent` headers, durable checkpoints over
 server-issued `ct` continuations, and the primary-organization affiliation
 fallback in typed FHIR cell projection where `OrganizationAffiliation` omits
-`participatingOrganization`.
+`participatingOrganization`. The Massachusetts public Blue Cross directory uses
+gzipped 50-row pages across its five populated Plan-Net collections (`M5`),
+durable checkpoints over server-issued `cursorMark` continuations
+allowlist-rewritten from `myfindadoctor.bluecrossma.com` onto the canonical
+`openapi.bluecrossma.com` base, primary-organization affiliation fallback,
+latest-observation replay reduction, and short per-route proxy deferral on
+gateway HTTP 424 bursts.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
