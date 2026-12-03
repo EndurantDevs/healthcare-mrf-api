@@ -233,3 +233,48 @@ def test_normalize_practitioner_role_leaves_standard_plan_net_untouched():
         ],
     }
     assert selecthealth.normalize_practitioner_role_resource(standard_role_dict) is standard_role_dict
+
+
+def test_selecthealth_completion_keeps_latest_observation_on_cursor_replay(monkeypatch):
+    """SelectHealth completion keeps the latest observation when upstream updates replay an ID."""
+    from types import SimpleNamespace
+
+    from process import provider_directory_generic_source_completion as completion
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    selecthealth_candidate = SimpleNamespace(
+        source_ids=(SOURCE_ID,),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base=f"{BASE}/"),
+    )
+    assert completion._uses_latest_observation_merge(directory, selecthealth_candidate) is True
+    _, merge = completion._resource_callbacks(directory, selecthealth_candidate)
+    earlier_location_dict = {
+        "resource_type": "Location",
+        "resource_id": "loc-synthetic-1",
+        "payload_hash": "a" * 64,
+        "payload_json": {"id": "loc-synthetic-1", "fhir_meta": {"versionId": "1"}},
+    }
+    replayed_location_dict = {
+        "resource_type": "Location",
+        "resource_id": "loc-synthetic-1",
+        "payload_hash": "b" * 64,
+        "payload_json": {"id": "loc-synthetic-1", "fhir_meta": {"versionId": "2"}},
+    }
+    assert merge(earlier_location_dict, replayed_location_dict) is replayed_location_dict
+
+    other_candidate = SimpleNamespace(
+        source_ids=(SOURCE_ID,),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base="https://other.example.test/fhir"),
+    )
+    assert completion._uses_latest_observation_merge(directory, other_candidate) is False
+    missing_context_candidate = SimpleNamespace(
+        source_ids=(SOURCE_ID,),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=None,
+    )
+    assert completion._uses_latest_observation_merge(directory, missing_context_candidate) is False
