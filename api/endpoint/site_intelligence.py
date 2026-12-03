@@ -11,7 +11,21 @@ from decimal import Decimal
 
 from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
-from sqlalchemy import Double, Numeric, String, and_, any_, bindparam, func, literal, select, text, true
+from sqlalchemy import (
+    Double,
+    Numeric,
+    String,
+    and_,
+    any_,
+    bindparam,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+    text,
+    true,
+)
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from db.models import (
@@ -23,6 +37,7 @@ from db.models import (
     MedicareEnrollmentStats,
     NPIAddress,
     NPIDataTaxonomy,
+    NUCCTaxonomy,
     PartDPharmacyActivity,
     PharmacyEconomicsSummary,
     PricingPlacesZcta,
@@ -579,6 +594,26 @@ def _pharmacy_geo_prefilter(lat: float, lng: float, lat_delta: float, lng_delta:
     return point.op("OPERATOR(public.&&)")(envelope)
 
 
+def _pharmacy_spatial_candidates(addresses, has_exact_precision, spatial_filter):
+    """Prefilter pharmacy rows via the composite GiST (geo, taxonomy_array) index."""
+    pharmacy_int_codes = (
+        select(func.array_agg(NUCCTaxonomy.int_code)).where(NUCCTaxonomy.code.like("3336%")).scalar_subquery()
+    )
+    return (
+        addresses.where(
+            has_exact_precision,
+            spatial_filter,
+            or_(
+                EntityAddressUnified.taxonomy_array.op("&&")(pharmacy_int_codes),
+                EntityAddressUnified.taxonomy_array == literal_column("ARRAY[0]::int[]"),
+                EntityAddressUnified.taxonomy_array.is_(None),
+            ),
+        )
+        .offset(0)
+        .subquery()
+    )
+
+
 def _pharmacy_geo_stmt(
     *,
     use_unified_addresses: bool,
@@ -613,8 +648,7 @@ def _pharmacy_geo_stmt(
         EntityAddressUnified.address_precision, literal("", literal_execute=True)
     ) != literal("city_zip", literal_execute=True)
     if spatial_filter is not None:
-        # Keep the GiST candidate scan ahead of exact coordinate and taxonomy filters.
-        candidates = addresses.where(has_exact_precision, spatial_filter).offset(0).subquery()
+        candidates = _pharmacy_spatial_candidates(addresses, has_exact_precision, spatial_filter)
         address_columns = candidates.c
         addresses = select(candidates)
     addresses = addresses.where(

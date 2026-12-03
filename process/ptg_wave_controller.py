@@ -33,30 +33,28 @@ from api.ptg_wave_kubernetes_client import (
     post_wave_job,
     wave_absence_observation,
 )
-from api.ptg_wave_kubernetes_terminal_attestation import (
-    attest_terminal_ptg_wave_kubernetes_objects,
-)
 from api.ptg_wave_kubernetes_failure_attestation import (
     attest_preclaim_failure_ptg_wave_kubernetes_objects,
 )
+from api.ptg_wave_kubernetes_terminal_attestation import (
+    attest_terminal_ptg_wave_kubernetes_objects,
+)
 from db.models import ImportRun, PTGImportWave, PTGImportWaveIntent, db
+from process import ptg_wave_controller_isolation as _controller_isolation
+from process import ptg_wave_controller_operations as _controller_operations
+from process import ptg_wave_controller_receipts as _controller_receipts
+from process import ptg_wave_controller_terminal as _controller_terminal
 from process._ptg_wave_redis_models import (
     PTGSmallWaveJob,
     PTGSmallWaveManifest,
     PTGSmallWaveReceipt,
     PTGSmallWaveRuntimeIdentity,
 )
+from process.ptg_compatibility_projector import run_ptg_compatibility_projector
 from process.ptg_parts.ptg_wave_admission_fence import (
     PTG_ACTIVE_RUN_STATES,
     PTG_WAVE_CAPACITY_OWNING_STATES,
     PTG_WAVE_FENCED_IMPORTERS,
-)
-from process.ptg_wave_failure import (
-    PTGWaveFailureConflict,
-    PTGWaveReadOnlyRecovery,
-    read_only_recovery_plan,
-    snapshot_claimed_prestart_dead_letter_outcomes,
-    snapshot_unclaimed_dead_letter_outcomes,
 )
 from process.ptg_wave_cleanup import (
     begin_terminalizing,
@@ -66,6 +64,17 @@ from process.ptg_wave_cleanup import (
     persist_terminal_evidence,
     record_kubernetes_delete_absent,
     record_redis_cleanup_absent,
+)
+from process.ptg_wave_controller_bundle import (
+    PTGWaveBundle,
+    load_capacity_owning_wave,
+)
+from process.ptg_wave_failure import (
+    PTGWaveFailureConflict,
+    PTGWaveReadOnlyRecovery,
+    read_only_recovery_plan,
+    snapshot_claimed_prestart_dead_letter_outcomes,
+    snapshot_unclaimed_dead_letter_outcomes,
 )
 from process.ptg_wave_outcomes import snapshot_terminal_outcomes
 from process.ptg_wave_redis import (
@@ -94,17 +103,7 @@ from process.ptg_wave_state import (
     resolve_uncertainty,
     sha256_digest,
 )
-from process.ptg_wave_controller_bundle import (
-    PTGWaveBundle,
-    load_capacity_owning_wave,
-)
 from process.redis_config import build_redis_settings
-from process.ptg_compatibility_projector import run_ptg_compatibility_projector
-from process import ptg_wave_controller_isolation as _controller_isolation
-from process import ptg_wave_controller_operations as _controller_operations
-from process import ptg_wave_controller_receipts as _controller_receipts
-from process import ptg_wave_controller_terminal as _controller_terminal
-
 
 logger = logging.getLogger(__name__)
 CONTROLLER_ENABLED_ENV = "HLTHPRT_PTG_WAVE_CONTROLLER_ENABLED"
@@ -130,7 +129,10 @@ def is_controller_enabled(environ: dict[str, str] | None = None) -> bool:
 
     env = os.environ if environ is None else environ
     return str(env.get(CONTROLLER_ENABLED_ENV) or "").strip().lower() in {
-        "1", "true", "yes", "on",
+        "1",
+        "true",
+        "yes",
+        "on",
     }
 
 
@@ -258,9 +260,7 @@ async def _materialize(
 
 
 async def _post_job_once(bundle: PTGWaveBundle) -> None:
-    await _controller_operations.post_wave_job_once(
-        sys.modules[__name__], bundle
-    )
+    await _controller_operations.post_wave_job_once(sys.modules[__name__], bundle)
 
 
 async def _reconcile_slots(
@@ -268,9 +268,7 @@ async def _reconcile_slots(
     manifest: PTGSmallWaveManifest,
     redis: Any,
 ) -> None:
-    await _controller_operations.reconcile_slots(
-        sys.modules[__name__], bundle, manifest, redis
-    )
+    await _controller_operations.reconcile_slots(sys.modules[__name__], bundle, manifest, redis)
 
 
 async def _reconcile_redis_release(
@@ -280,15 +278,11 @@ async def _reconcile_redis_release(
     *,
     mutate: bool,
 ) -> None:
-    await _controller_operations.reconcile_redis_release(
-        sys.modules[__name__], bundle, manifest, redis, mutate=mutate
-    )
+    await _controller_operations.reconcile_redis_release(sys.modules[__name__], bundle, manifest, redis, mutate=mutate)
 
 
 async def _reconcile_uncertain(bundle: PTGWaveBundle, redis: Any) -> str:
-    return await _controller_operations.reconcile_uncertain(
-        sys.modules[__name__], bundle, redis
-    )
+    return await _controller_operations.reconcile_uncertain(sys.modules[__name__], bundle, redis)
 
 
 async def _reconcile_read_only_recovery(
@@ -296,9 +290,7 @@ async def _reconcile_read_only_recovery(
     redis: Any,
     recovery: PTGWaveReadOnlyRecovery,
 ) -> str:
-    return await _controller_operations.reconcile_read_only_recovery(
-        sys.modules[__name__], bundle, redis, recovery
-    )
+    return await _controller_operations.reconcile_read_only_recovery(sys.modules[__name__], bundle, redis, recovery)
 
 
 async def _persist_terminal_proof(
@@ -306,9 +298,7 @@ async def _persist_terminal_proof(
     manifest: PTGSmallWaveManifest,
     redis: Any,
 ) -> None:
-    await _controller_terminal.persist_terminal_proof(
-        sys.modules[__name__], bundle, manifest, redis
-    )
+    await _controller_terminal.persist_terminal_proof(sys.modules[__name__], bundle, manifest, redis)
 
 
 async def _reconcile_cleanup(
@@ -316,9 +306,7 @@ async def _reconcile_cleanup(
     manifest: PTGSmallWaveManifest,
     redis: Any,
 ) -> None:
-    await _controller_terminal.reconcile_cleanup(
-        sys.modules[__name__], bundle, manifest, redis
-    )
+    await _controller_terminal.reconcile_cleanup(sys.modules[__name__], bundle, manifest, redis)
 
 
 async def _should_snapshot_preclaim_failure(
@@ -326,9 +314,7 @@ async def _should_snapshot_preclaim_failure(
     manifest: PTGSmallWaveManifest,
     redis: Any,
 ) -> bool:
-    return await _controller_terminal.should_snapshot_preclaim_failure(
-        sys.modules[__name__], bundle, manifest, redis
-    )
+    return await _controller_terminal.should_snapshot_preclaim_failure(sys.modules[__name__], bundle, manifest, redis)
 
 
 def _has_terminal_job_failure(actual_job: object) -> bool:
@@ -343,18 +329,14 @@ async def _reconcile_kubernetes_delete(
     *,
     expected_state: str,
 ) -> None:
-    await _controller_terminal.reconcile_kubernetes_delete(
-        sys.modules[__name__], bundle, expected_state=expected_state
-    )
+    await _controller_terminal.reconcile_kubernetes_delete(sys.modules[__name__], bundle, expected_state=expected_state)
 
 
 async def _observe_kubernetes_delete_absence(
     bundle: PTGWaveBundle,
     operation_ticket: str | None,
 ) -> dict[str, Any]:
-    return await _controller_terminal.observe_kubernetes_delete_absence(
-        sys.modules[__name__], bundle, operation_ticket
-    )
+    return await _controller_terminal.observe_kubernetes_delete_absence(sys.modules[__name__], bundle, operation_ticket)
 
 
 async def _reconcile_redis_cleanup_get_only(
@@ -373,24 +355,18 @@ async def _reconcile_redis_cleanup_get_only(
 
 
 def _failure_redis_attestation_digest(wave: PTGImportWave) -> str:
-    return _controller_terminal.failure_redis_attestation_digest(
-        sys.modules[__name__], wave
-    )
+    return _controller_terminal.failure_redis_attestation_digest(sys.modules[__name__], wave)
 
 
 async def _require_ptg_only_idle(bundle: PTGWaveBundle, redis: Any) -> None:
-    await _controller_isolation.require_ptg_only_idle(
-        sys.modules[__name__], bundle, redis
-    )
+    await _controller_isolation.require_ptg_only_idle(sys.modules[__name__], bundle, redis)
 
 
 _is_generic_job_nonterminal = _controller_isolation.is_generic_job_nonterminal
 
 
 async def _has_only_terminal_wave_runs(bundle: PTGWaveBundle) -> bool:
-    return await _controller_isolation.has_only_terminal_wave_runs(
-        sys.modules[__name__], bundle
-    )
+    return await _controller_isolation.has_only_terminal_wave_runs(sys.modules[__name__], bundle)
 
 
 _kubernetes_job_receipt = _controller_receipts.kubernetes_job_receipt
@@ -423,10 +399,21 @@ async def run_ptg_wave_controller(redis: Any, *, image: str, runtime_image: str)
         await asyncio.sleep(interval)
 
 
+def is_compatibility_projector_enabled() -> bool:
+    """Return whether background PTG compatibility queue draining is enabled."""
+
+    return os.getenv("HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_ENABLED", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
 async def start_ptg_wave_controller(app: Any) -> None:
     """Start bounded Redis resources for the signer and optional controller."""
 
-    if getattr(app.ctx, "ptg_compatibility_projector_task", None) is None:
+    if is_compatibility_projector_enabled() and getattr(app.ctx, "ptg_compatibility_projector_task", None) is None:
         app.ctx.ptg_compatibility_projector_task = asyncio.create_task(
             run_ptg_compatibility_projector(),
             name="ptg-compatibility-projector",

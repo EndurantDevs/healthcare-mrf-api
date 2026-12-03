@@ -107,12 +107,19 @@ async def test_membership_page_uses_fresh_capability_and_only_consumed_pins(monk
     assert addresses in query and events == ["resolve", "data", "decode"]
 
 
+@pytest.mark.parametrize("network_search", [False, True])
 @pytest.mark.parametrize("location_lookup", [False, True])
 @pytest.mark.parametrize("selection", ["detail", "location", "geo"])
-async def test_filtered_reads_only_bound_location_lookup_for_detail(monkeypatch, selection, location_lookup):
+async def test_filtered_reads_only_bound_location_lookup_for_detail(
+    monkeypatch, selection, location_lookup, network_search
+):
     manifest = _manifest(compact=True, artifacts=True)
     object.__setattr__(manifest, "_supports_membership_pages", True)
     object.__setattr__(manifest, "_supports_location_lookup", location_lookup)
+    if network_search:
+        geo_rel = CompactAddressRelation("synthetic_geo", "network_geo_search")
+        object.__setattr__(manifest.compact_layout, "_geo_search", geo_rel)
+        object.__setattr__(manifest.compact_layout, "_network_search", True)
     connection, query_read, _ = _office_spies(monkeypatch, manifest)
     scope = NetworkAddressReadScope(manifest, (11,), None)
     if selection == "detail":
@@ -128,11 +135,24 @@ async def test_filtered_reads_only_bound_location_lookup_for_detail(monkeypatch,
         )
         await readers.read_network_provider_page(connection, scope, office_filters=filters)
     query = query_read.await_args.args[0]
-    assert query.startswith("WITH selected_addresses")
-    bounded = selection == "detail" and location_lookup
-    assert ("UNION SELECT location_key FROM selected" in query) is bounded
+    has_geo_search = getattr(manifest.compact_layout, "network_search", None) is not None
+    uses_bounded_location = selection == "location" and location_lookup
+    uses_bounded_geo = selection == "geo" and location_lookup and has_geo_search
+    bounded_detail = selection == "detail" and location_lookup
+    if uses_bounded_location:
+        assert query.startswith("WITH selected_memberships AS MATERIALIZED")
+    elif uses_bounded_geo:
+        assert query.startswith("WITH qualifying_location_keys AS MATERIALIZED")
+        assert '"synthetic_geo"."network_geo_search"' in query
+    else:
+        assert query.startswith("WITH selected_addresses")
+    assert ("UNION SELECT location_key FROM selected" in query) is bounded_detail
+    uses_bounded_address_lookup = bounded_detail or uses_bounded_location or uses_bounded_geo
     addresses, _ = readers._provider_addresses(
-        manifest, (11,), location_lookup=bounded, columns=readers._PAGE_ADDRESS_COLUMNS if bounded else None
+        manifest,
+        (11,),
+        location_lookup=uses_bounded_address_lookup,
+        columns=readers._PAGE_ADDRESS_COLUMNS if uses_bounded_address_lookup else None,
     )
     assert addresses in query
 

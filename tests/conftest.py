@@ -54,6 +54,22 @@ def clear_npi_detail_response_cache():
 
 
 @pytest.fixture(autouse=True)
+def clear_geo_and_organization_caches():
+    def _clear_loaded():
+        geo_module = sys.modules.get("api.endpoint.geo")
+        if geo_module is not None:
+            geo_module._GEO_STATES_CACHE.clear()
+            geo_module._GEO_ZIP_CACHE.clear()
+        org_module = sys.modules.get("process.registry_serving_organization_read")
+        if org_module is not None and hasattr(org_module, "_ORGANIZATION_READ_CACHE"):
+            org_module._ORGANIZATION_READ_CACHE.clear()
+
+    _clear_loaded()
+    yield
+    _clear_loaded()
+
+
+@pytest.fixture(autouse=True)
 def clear_ptg2_price_hydration_cache():
     from api.ptg2_price_hydration_cache import PRICE_HYDRATION_CACHE
 

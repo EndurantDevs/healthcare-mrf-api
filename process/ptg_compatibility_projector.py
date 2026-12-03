@@ -13,14 +13,18 @@ from process.ptg_parts.ptg2_plan_catalog_outbox import (
     drain_immutable_plan_catalog_outbox,
 )
 
-
 logger = logging.getLogger(__name__)
+
+
+def _claimed_count(drain_result: object) -> int:
+    claimed = getattr(drain_result, "claimed", 0)
+    return claimed if isinstance(claimed, int) else 0
 
 
 async def run_ptg_compatibility_projector() -> None:
     """Drain migration-owned compatibility queues without wave authority."""
 
-    interval = max(
+    base_interval = max(
         float(
             os.getenv(
                 "HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_INTERVAL_SECONDS",
@@ -29,20 +33,39 @@ async def run_ptg_compatibility_projector() -> None:
         ),
         0.25,
     )
+    max_interval = max(
+        float(
+            os.getenv(
+                "HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_MAX_INTERVAL_SECONDS",
+                "60",
+            )
+        ),
+        base_interval,
+    )
+    max_requests = 8
+    idle_delay = base_interval
     while True:
+        outbox_claimed = 0
+        projection_claimed = 0
         try:
-            await drain_immutable_plan_catalog_outbox(max_requests=8)
+            outbox_claimed = _claimed_count(await drain_immutable_plan_catalog_outbox(max_requests=max_requests))
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("PTG plan catalog compatibility drain deferred")
         try:
-            await drain_legacy_global_projection_queue(max_requests=8)
+            projection_claimed = _claimed_count(await drain_legacy_global_projection_queue(max_requests=max_requests))
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("PTG legacy global pointer projection deferred")
-        await asyncio.sleep(interval)
+        if outbox_claimed > 0 or projection_claimed > 0:
+            idle_delay = base_interval
+            has_full_batch = outbox_claimed >= max_requests or projection_claimed >= max_requests
+            await asyncio.sleep(0 if has_full_batch else base_interval)
+            continue
+        await asyncio.sleep(idle_delay)
+        idle_delay = min(idle_delay * 2, max_interval)
 
 
 __all__ = ["run_ptg_compatibility_projector"]

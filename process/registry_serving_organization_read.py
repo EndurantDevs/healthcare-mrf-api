@@ -1,6 +1,10 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Explicitly scoped organization metadata from one retained serving approval."""
 
+import copy
+import os
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import asyncpg
@@ -156,6 +160,103 @@ def _read_scope(query, organization_policy):
     return query.record_ids, organization_policy.excluded_group_ids, organization_policy.exclusions(query.record_kind)
 
 
+_ORGANIZATION_READ_CACHE: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_ORGANIZATION_READ_CACHE_MAX_KEYS = 256
+
+
+def _organization_cache_ttl() -> float:
+    raw = os.getenv("HLTHPRT_REGISTRY_ORGANIZATION_CACHE_TTL_SECONDS")
+    if raw is None:
+        return 300.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 300.0
+
+
+def _organization_cache_get(cache_key: tuple):
+    entry = _ORGANIZATION_READ_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    expires_at, payload = entry
+    if time.monotonic() >= expires_at:
+        _ORGANIZATION_READ_CACHE.pop(cache_key, None)
+        return None
+    _ORGANIZATION_READ_CACHE.move_to_end(cache_key)
+    return copy.deepcopy(payload)
+
+
+def _organization_cache_set(cache_key: tuple, payload: dict) -> dict:
+    ttl_seconds = _organization_cache_ttl()
+    if ttl_seconds <= 0:
+        return payload
+    _ORGANIZATION_READ_CACHE[cache_key] = (time.monotonic() + ttl_seconds, copy.deepcopy(payload))
+    _ORGANIZATION_READ_CACHE.move_to_end(cache_key)
+    while len(_ORGANIZATION_READ_CACHE) > _ORGANIZATION_READ_CACHE_MAX_KEYS:
+        _ORGANIZATION_READ_CACHE.popitem(last=False)
+    return payload
+
+
+def _organization_cache_key(control_schema, manifest, query, organization_policy, record_ids, excluded_ids, group_ids):
+    generations = getattr(manifest, "source_generations", None)
+    metadata_generation = generations.get("fhir_catalog") if isinstance(generations, dict) else None
+    if metadata_generation is None:
+        return None
+    return (
+        control_schema,
+        str(manifest.generation_id),
+        str(manifest.approved_custom_revision),
+        str(metadata_generation),
+        query.record_kind,
+        organization_policy is not None,
+        record_ids,
+        excluded_ids,
+        group_ids,
+        query.offset,
+        query.limit,
+    )
+
+
+def _organization_read_statement_and_params(
+    *,
+    control_schema: str,
+    manifest,
+    query,
+    organization_policy,
+    record_ids,
+    excluded_ids,
+    group_ids,
+    effective_records_sql: str | None,
+):
+    namespace = _identifier(control_schema)
+    projection = _projection(query.record_kind, namespace, exclusions=organization_policy is not None)
+    sql = _READ_SQL
+    if organization_policy is not None:
+        sql = sql.replace("record_key=ANY($3::text[])", "NOT record_key=ANY($3::text[])")
+        if record_ids is not None:
+            sql = sql.replace("AND $4::text[] IS NOT NULL", "AND $4::text[] IS NOT NULL AND record_key=ANY($8::text[])")
+    parameters = (
+        manifest.approved_custom_revision,
+        query.record_kind,
+        record_ids if organization_policy is None else excluded_ids,
+        group_ids,
+        query.offset,
+        query.limit,
+        MAX_RESPONSE_BYTES,
+    )
+    if organization_policy is not None and record_ids is not None:
+        parameters += (record_ids,)
+    statement = sql.format(namespace=namespace, projection=projection)
+    if effective_records_sql is not None:
+        statement = apply_effective_catalog_sql(statement, "pinned_organizations", control_schema)
+        statement = (
+            "WITH pinned_organizations AS MATERIALIZED ("
+            "SELECT approved_revision,record_kind,record_key,record_json "
+            f"FROM {effective_records_sql} records), " + statement.removeprefix("WITH ")
+        )
+    return statement, parameters
+
+
 async def read_registry_serving_organizations(
     connection, query, *, organization_policy=None, control_schema=None, manifest=None
 ):
@@ -167,35 +268,24 @@ async def read_registry_serving_organizations(
     """
     record_ids, group_ids, excluded_ids = _read_scope(query, organization_policy)
     control_schema = control_schema if control_schema is not None else registry_schema()
-    namespace = _identifier(control_schema)
-    projection = _projection(query.record_kind, namespace, exclusions=organization_policy is not None)
-    sql = _READ_SQL
-    if organization_policy is not None:
-        sql = sql.replace("record_key=ANY($3::text[])", "NOT record_key=ANY($3::text[])")
-        if record_ids is not None:
-            sql = sql.replace("AND $4::text[] IS NOT NULL", "AND $4::text[] IS NOT NULL AND record_key=ANY($8::text[])")
     try:
         manifest = await _catalog_manifest(connection, query.generation_id, control_schema, manifest)
-        parameters = (
-            manifest.approved_custom_revision,
-            query.record_kind,
-            record_ids if organization_policy is None else excluded_ids,
-            group_ids,
-            query.offset,
-            query.limit,
-            MAX_RESPONSE_BYTES,
+        cache_key = _organization_cache_key(
+            control_schema, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
         )
-        if organization_policy is not None and record_ids is not None:
-            parameters += (record_ids,)
-        statement = sql.format(namespace=namespace, projection=projection)
+        if cache_key is not None and (cached_page := _organization_cache_get(cache_key)) is not None:
+            return cached_page
         effective_records_sql = await effective_catalog_organizations_sql(connection, manifest, control_schema)
-        if effective_records_sql is not None:
-            statement = apply_effective_catalog_sql(statement, "pinned_organizations", control_schema)
-            statement = (
-                "WITH pinned_organizations AS MATERIALIZED ("
-                "SELECT approved_revision,record_kind,record_key,record_json "
-                f"FROM {effective_records_sql} records), " + statement.removeprefix("WITH ")
-            )
+        statement, parameters = _organization_read_statement_and_params(
+            control_schema=control_schema,
+            manifest=manifest,
+            query=query,
+            organization_policy=organization_policy,
+            record_ids=record_ids,
+            excluded_ids=excluded_ids,
+            group_ids=group_ids,
+            effective_records_sql=effective_records_sql,
+        )
         page_record = await connection.fetchrow(statement, *parameters)
         if page_record is None or page_record["bounded"] is not True:
             raise ValueError("registry_serving_organization_response_bounds")
@@ -203,7 +293,7 @@ async def read_registry_serving_organizations(
         total = _integer(page_record["total"], 9223372036854775807, minimum=0)
         if len(organization_records) != min(query.limit, max(total - query.offset, 0)):
             raise ValueError("registry_serving_organization_document_invalid")
-        return {
+        organization_page_by_field = {
             "generation": str(manifest.generation_id),
             "approved_custom_revision": str(manifest.approved_custom_revision),
             "record_kind": query.record_kind,
@@ -212,5 +302,10 @@ async def read_registry_serving_organizations(
             "limit": query.limit,
             "items": organization_records,
         }
+        return (
+            _organization_cache_set(cache_key, organization_page_by_field)
+            if cache_key is not None
+            else organization_page_by_field
+        )
     except (asyncpg.PostgresError, KeyError, TypeError, ValueError) as error:
         raise RegistryNetworkCatalogError("registry_serving_organization_unavailable") from error

@@ -106,10 +106,16 @@ async def effective_catalog_organizations_sql(connection, manifest, control_sche
     if coordinates is None:
         return None
     control, catalog, generation, revision = coordinates
-    organizations = _source_organization_ctes(catalog, revision, _scoped_company_visibility(catalog, generation), None)
+    organizations = _source_organization_ctes(
+        catalog,
+        revision,
+        _scoped_company_visibility(catalog, generation, company_id_expr="candidate.company_id"),
+        None,
+        dedupe_company_visibility=True,
+    )
     return (
-        f"(WITH {_manual_catalog_cte(control, revision)},{_manual_binding_keys_cte()},"
-        f"{organizations} SELECT * FROM organization_records)"
+        f"(WITH {_manual_catalog_cte(control, revision, record_kinds=('company', 'group', 'network', 'network_binding'))},"
+        f"{_manual_binding_keys_cte()},{organizations} SELECT * FROM organization_records)"
     )
 
 
@@ -211,12 +217,16 @@ def _requested_binding_ctes(catalog, generation, selected_networks):
     ), """
 
 
-def _manual_catalog_cte(control, revision):
+def _manual_catalog_cte(control, revision, *, record_kinds=None):
     if type(revision) is not int or not 0 <= revision < 2**63:
         raise ValueError("registry_effective_catalog_revision_invalid")
+    kind_filter = ""
+    if record_kinds is not None:
+        quoted = ",".join("'" + kind + "'" for kind in record_kinds)
+        kind_filter = f" AND record_kind IN ({quoted})"
     return f"""manual AS MATERIALIZED (
       SELECT approved_revision,record_kind,record_key,record_revision,custom_revision,record_json
-      FROM ONLY {control}.registry_approved_record WHERE approved_revision={revision}
+      FROM ONLY {control}.registry_approved_record WHERE approved_revision={revision}{kind_filter}
     )"""
 
 
@@ -280,19 +290,10 @@ def _scoped_aca_sources(selected_networks):
     ), """
 
 
-def _source_organization_ctes(catalog, revision, company_visibility, selected_networks):
-    """Read pinned source-period organizations without creating manual approval records."""
-    if selected_networks is None:
-        scope, source_table, lookup_columns = "", "aca_metadata_sources", ""
-    else:
-        scope, source_table = _scoped_aca_sources(selected_networks), "selected_aca_sources"
-        lookup_columns = """,
-          descriptor_json#>>'{input,company_catalog,company_record,company_id}' AS company_id,
-          descriptor_json#>>'{input,company_catalog,group_record,group_id}' AS group_id"""
-    return f"""aca_metadata_sources AS MATERIALIZED (
-      SELECT source_generation,descriptor_json{lookup_columns} FROM ONLY {catalog}.registry_fhir_catalog_source
-      WHERE source_id LIKE 'aca:%'
-    ), {scope}native_organization_inputs AS MATERIALIZED (
+def _organization_inputs_cte(source_table, company_visibility, *, dedupe_company_visibility=False):
+    """Build organization input CTEs, deduplicating visibility probes by company when requested."""
+    if not dedupe_company_visibility:
+        return f"""native_organization_inputs AS MATERIALIZED (
       SELECT company,metadata->'group_record' AS company_group,company->>'company_id' AS company_id,
         (metadata->'resolution'->>'reporting_year')::integer AS reporting_year,source.source_generation
       FROM {source_table} source
@@ -301,7 +302,50 @@ def _source_organization_ctes(catalog, revision, company_visibility, selected_ne
       WHERE metadata->>'contract'='aca-issuer-company-catalog-v1'
         AND jsonb_typeof(company)='object'
         AND {company_visibility}
-    ), native_company_group_choices AS MATERIALIZED (
+    )"""
+    return f"""raw_organization_inputs AS MATERIALIZED (
+      SELECT company,metadata->'group_record' AS company_group,company->>'company_id' AS company_id,
+        (metadata->'resolution'->>'reporting_year')::integer AS reporting_year,source.source_generation
+      FROM {source_table} source
+      CROSS JOIN LATERAL (SELECT source.descriptor_json->'input'->'company_catalog' AS metadata) selected
+      CROSS JOIN LATERAL (SELECT metadata->'company_record' AS company) named
+      WHERE metadata->>'contract'='aca-issuer-company-catalog-v1'
+        AND jsonb_typeof(company)='object'
+    ), visible_organization_companies AS MATERIALIZED (
+      SELECT candidate.company_id
+      FROM (SELECT DISTINCT company_id FROM raw_organization_inputs WHERE company_id IS NOT NULL) candidate
+      WHERE {company_visibility}
+    ), native_organization_inputs AS MATERIALIZED (
+      SELECT raw.* FROM raw_organization_inputs raw
+      JOIN visible_organization_companies visible USING(company_id)
+    )"""
+
+
+def _source_organization_ctes(
+    catalog,
+    revision,
+    company_visibility,
+    selected_networks,
+    *,
+    dedupe_company_visibility=False,
+):
+    """Read pinned source-period organizations without creating manual approval records."""
+    if selected_networks is None:
+        scope, source_table, lookup_columns = "", "aca_metadata_sources", ""
+    else:
+        scope, source_table = _scoped_aca_sources(selected_networks), "selected_aca_sources"
+        lookup_columns = """,
+          descriptor_json#>>'{input,company_catalog,company_record,company_id}' AS company_id,
+          descriptor_json#>>'{input,company_catalog,group_record,group_id}' AS group_id"""
+    inputs_sql = _organization_inputs_cte(
+        source_table,
+        company_visibility,
+        dedupe_company_visibility=dedupe_company_visibility,
+    )
+    return f"""aca_metadata_sources AS MATERIALIZED (
+      SELECT source_generation,descriptor_json{lookup_columns} FROM ONLY {catalog}.registry_fhir_catalog_source
+      WHERE source_id LIKE 'aca:%'
+    ), {scope}{inputs_sql}, native_company_group_choices AS MATERIALIZED (
       SELECT company_id,CASE WHEN count(DISTINCT coalesce(company_group->>'group_id',''))=1
         THEN min(company_group->>'group_id') END AS group_id FROM native_organization_inputs GROUP BY company_id
     ), native_company_metadata AS MATERIALIZED (
@@ -328,7 +372,7 @@ def _source_organization_ctes(catalog, revision, company_visibility, selected_ne
     )"""
 
 
-def _scoped_company_visibility(catalog, generation):
+def _scoped_company_visibility(catalog, generation, *, company_id_expr="company->>'company_id'"):
     """Resolve imported evidence even for companies linked to a different network."""
     identity = binding_override_identity_sql(
         "m.record_json", "b.document_json", "(s.descriptor_json->'source_aliases')"
@@ -346,8 +390,8 @@ def _scoped_company_visibility(catalog, generation):
         ORDER BY m.custom_revision DESC LIMIT 1
       ) o ON true
       WHERE r.metadata_generation='{generation}' AND r.company_id=CASE
-        WHEN company->>'company_id' ~ '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
-        THEN (company->>'company_id')::uuid END
+        WHEN {company_id_expr} ~ '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
+        THEN ({company_id_expr})::uuid END
         AND NOT coalesce(o.archived,false)
         AND NOT EXISTS(SELECT FROM manual a WHERE a.record_kind='network' AND a.record_json->'archived'='true'::jsonb
           AND a.record_key=coalesce(o.network_id,r.network_id)::text))"""
