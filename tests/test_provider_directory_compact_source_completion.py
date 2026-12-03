@@ -347,8 +347,12 @@ async def test_conflicting_keys_checks_hash_divergence_before_jsonb_expansion():
     conflict_relation = await compact_completion._conflicting_keys(
         connection, SimpleNamespace(schema="source_schema"), binding_by_field
     )
-    assert conflict_relation.startswith('"pg_temp"."compact_conflicts_')
+    assert conflict_relation.startswith('"source_schema"."compact_conflicts_')
     assert len(executed_statements) == 3
+    create_sql = executed_statements[0][0]
+    assert create_sql.startswith(f"CREATE UNLOGGED TABLE {conflict_relation} ")
+    assert create_sql.endswith(storage.PRIVATE_HEAP_OPTIONS)
+    assert "TEMP" not in create_sql and "pg_temp" not in create_sql
     pass_one_sql = executed_statements[1][0]
     pass_two_sql = executed_statements[2][0]
     assert "count(DISTINCT (payload_hash,coalesce(acquired_resource_sha256,'')))>1" in pass_one_sql
@@ -377,7 +381,7 @@ async def test_compact_complete_skips_conflict_pass_and_rebuilds_proofs_for_post
         "ordinal": 1,
         "tables": {root: binding_tables_by_root[root] for root in layout.TABLE_SUFFIXES},
     }
-    conflicting_mock = AsyncMock(return_value='"pg_temp"."conflicts_1"')
+    conflicting_mock = AsyncMock(return_value='"source_schema"."conflicts_1"')
     store_changed_mock = AsyncMock()
     rebuild_mock = AsyncMock()
     store_binding_mock = AsyncMock()
@@ -410,4 +414,4 @@ async def test_compact_complete_skips_conflict_pass_and_rebuilds_proofs_for_post
         conflicting_mock.assert_awaited_once()
         store_changed_mock.assert_awaited_once()
         rebuild_mock.assert_not_awaited()
-        connection.execute.assert_awaited_once_with('DROP TABLE "pg_temp"."conflicts_1"')
+        connection.execute.assert_awaited_once_with('DROP TABLE "source_schema"."conflicts_1"')
