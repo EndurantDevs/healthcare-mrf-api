@@ -643,3 +643,127 @@ def test_named_storage_accepts_bcbs_mi_scope(carrier_source):
         "admission": None,
     }
     source_storage._validate_isolated_binding_storage(named_candidate_by_field, named_candidate_by_field["storage"])
+
+
+def _single_part_request(carrier_source, harness, resource_type, model, *, part_id: str, network_raw_id: str | None):
+    plan_by_field = {
+        "version": 1,
+        "resource_type": resource_type,
+        "page_count": 2,
+        "partitions": [{"id": part_id, "n": network_raw_id, "st": 0, "en": None, "o": 0, "p": 0, "r": 0, "s": "a"}],
+    }
+    start_url = f"{BASE}/{resource_type}?_count=2"
+    return bcbs_mi_partition.BcbsMiPartitionRequest(
+        source_record=carrier_source,
+        resource_type=resource_type,
+        model=model,
+        checkpoint_context=harness.context,
+        checkpoint_start_url=start_url,
+        resume_state=directory.PaginationResumeState(
+            start_url, 0, 0, (), completeness={bcbs_mi.PARTITION_PLAN_KEY: plan_by_field}
+        ),
+        page_count=2,
+        timeout=10,
+        deadline_at=None,
+        run_id="run-shared-lock",
+        row_batch_handler=harness.persist,
+    )
+
+
+def test_parallel_runners_share_checkpoint_lock_across_resources(monkeypatch, carrier_source):
+    """Concurrent BCBSM resource runners serialize checkpoint transactions through one shared lock."""
+    tx_stats_by_metric = {"count": 0, "max_overlap": 0}
+
+    @contextlib.asynccontextmanager
+    async def tracked_tx(*_args, **_kwargs):
+        tx_stats_by_metric["count"] += 1
+        tx_stats_by_metric["max_overlap"] = max(tx_stats_by_metric["max_overlap"], tx_stats_by_metric["count"])
+        await asyncio.sleep(0.01)
+        try:
+            yield
+        finally:
+            tx_stats_by_metric["count"] -= 1
+
+    def handler(url):
+        if "/PractitionerRole" in url:
+            entries = _role_bundle_entries(
+                "Organization/bcbsm_healthsparq|network-MIPPO", [("role-1", "prac-1", "loc-1")], include_nodes=True
+            )
+            return 200, _search_bundle(entries), None, 10
+        return (
+            200,
+            _search_bundle([{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-1"}}]),
+            None,
+            10,
+        )
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", tracked_tx)
+
+    async def _run_both():
+        org_req = _single_part_request(
+            carrier_source,
+            harness,
+            "Organization",
+            directory.ProviderDirectoryOrganization,
+            part_id="org-off-0",
+            network_raw_id=None,
+        )
+        role_req = _single_part_request(
+            carrier_source,
+            harness,
+            "PractitionerRole",
+            directory.ProviderDirectoryPractitionerRole,
+            part_id="net-MIPPO-off-0",
+            network_raw_id="bcbsm_healthsparq|network-MIPPO",
+        )
+        org_runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, org_req)
+        role_runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, role_req)
+        assert org_runner.checkpoint_lock is role_runner.checkpoint_lock
+        return await asyncio.gather(org_runner.execute_scan(), role_runner.execute_scan())
+
+    org_out, role_out = asyncio.run(_run_both())
+    assert org_out.complete and role_out.complete
+    assert tx_stats_by_metric["max_overlap"] == 1
+
+
+def test_bcbs_mi_request_slots_tolerates_isolated_transients_and_recovers():
+    """BCBSM request slots ignore isolated 503s, back off on clusters or 429, and recover quickly."""
+    from process import provider_directory_fhir_response as fhir_response
+
+    slots = fhir_response._BcbsMiRequestSlots(32)
+    assert slots.limit == 24
+
+    async def _exercise():
+        async def ok():
+            return 200, {"resourceType": "Bundle"}, None, 10
+
+        async def http_503():
+            return 503, None, None, 10
+
+        async def http_500():
+            return 500, None, None, 10
+
+        async def http_429():
+            return 429, None, None, 10
+
+        await slots.send(directory, ok, {})
+        await slots.send(directory, http_503, {})
+        await slots.send(directory, http_500, {})
+        await slots.send(directory, http_503, {})
+        await slots.send(directory, http_500, {})
+        await slots.send(directory, http_503, {})
+        assert slots.limit == 24
+        for _ in range(2):
+            await slots.send(directory, http_503, {})
+        assert slots.limit == 12
+        slots.last_reduced_at = None
+        await slots.send(directory, http_429, {})
+        assert slots.limit == 6
+        for _ in range(slots.RECOVERY_CLEAN_RESPONSES):
+            await slots.send(directory, ok, {})
+        assert slots.limit == 8
+
+    asyncio.run(_exercise())
