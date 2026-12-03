@@ -104,27 +104,42 @@ async def persist_prepared_rows(
     dataset_id: str | None,
     resource_hash_contract: str,
     semantic_projection_as_of: str | None,
+    prepared_v2: Any = None,
+    built_proof: tuple[dict[str, Any], bytes] | None = None,
 ) -> list[dict[str, Any]]:
     """Append prepared rows and their proof shard in the one publisher transaction scope of a batch."""
 
     from process.provider_directory_generic_source_adapters import persist_source_rows, require_source_transaction
     from process.provider_directory_generic_source_policy import source_transaction
+    from process.provider_directory_proof_store import persist_built_dataset_proof_shard
 
     async with source_transaction(directory.db):
         require_source_transaction()
         if not prepared_rows:
             return prepared_rows
-        await persist_source_rows(
-            directory,
-            prepared_rows,
-            resource_hash_contract=resource_hash_contract,
-            semantic_projection_as_of=semantic_projection_as_of,
-        )
-        await directory.persist_dataset_proof_shard(
-            directory.db,
-            directory._schema(),
-            prepared_rows,
-            dataset_id=dataset_id,
-            expected_resource_hash_contract=resource_hash_contract,
-        )
+        persist_options_by_name: dict[str, Any] = {
+            "resource_hash_contract": resource_hash_contract,
+            "semantic_projection_as_of": semantic_projection_as_of,
+        }
+        if prepared_v2 is not None:
+            persist_options_by_name["prepared_v2"] = prepared_v2
+        await persist_source_rows(directory, prepared_rows, **persist_options_by_name)
+        if built_proof is not None and dataset_id is not None:
+            descriptor_by_field, compressed = built_proof
+            await persist_built_dataset_proof_shard(
+                directory.db,
+                directory._schema(),
+                descriptor_by_field,
+                compressed,
+                dataset_id=dataset_id,
+                expected_resource_hash_contract=resource_hash_contract,
+            )
+        else:
+            await directory.persist_dataset_proof_shard(
+                directory.db,
+                directory._schema(),
+                prepared_rows,
+                dataset_id=dataset_id,
+                expected_resource_hash_contract=resource_hash_contract,
+            )
     return prepared_rows

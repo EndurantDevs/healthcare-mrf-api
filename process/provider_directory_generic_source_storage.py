@@ -29,7 +29,12 @@ from process.provider_directory_generic_candidate import (
     copy_record_batches,
 )
 from process.provider_directory_generic_source_policy import source_copy_session, source_owner_transaction
-from process.provider_directory_role_merge import is_role_repeat_source, role_order_index_sql, staged_role_rows
+from process.provider_directory_role_merge import (
+    is_role_repeat_source,
+    is_unfinalized_merged_role_payload,
+    role_order_index_sql,
+    staged_role_rows,
+)
 from process.provider_directory_source_storage_binding import (
     NamedFHIRSourceStorage,
     named_source_document,
@@ -2561,7 +2566,26 @@ def _resource_family(resource_type):
     return resource_type.split(":", 2)[1] if resource_type.startswith("LU:") else resource_type
 
 
-async def append_generic_source_batch(database, directory, candidate, resources, witnesses=()):
+def _prepare_compact_append(publisher, candidate, previous, resources, witnesses, prepared_v2):
+    """Validate compact-storage append preconditions and pre-build compact-v2 rows."""
+    _require_shared_payload_format(publisher, previous["payload_format"])
+    _require(not witnesses, "compact_witness_unsupported")
+    for resource_row in resources:
+        _require(
+            not is_unfinalized_merged_role_payload(resource_row.get("payload_json")),
+            "compact_role_merge_unsupported",
+        )
+    if previous["payload_format"] != compact_payload.COMPACT_V2_FORMAT:
+        return None
+    if prepared_v2 is not None:
+        _require(len(prepared_v2.row_metas) == len(resources), "batch_size_invalid")
+        return prepared_v2
+    from process.provider_directory_compact_v2 import prepare_v2_batch_rows
+
+    return prepare_v2_batch_rows(candidate.dataset_id, resources)
+
+
+async def append_generic_source_batch(database, directory, candidate, resources, witnesses=(), *, prepared_v2=None):
     """Commit payload observations and CMS raw facts in the same original savepoint."""
     identity = candidate_identity(directory, candidate)
     _require(len(resources) <= 4096 and len(witnesses) <= 4096 and bool(resources or witnesses), "batch_size_invalid")
@@ -2582,14 +2606,11 @@ async def append_generic_source_batch(database, directory, candidate, resources,
         _require(previous is not None, "preparation_required")
         await _verify_tables_recently(connection, policy, previous)
         is_compact = previous["contract"] == NAMED_COMPACT_CONTRACT
-        prepared_v2 = None
+        prepared_v2_batch = None
         if is_compact:
-            _require_shared_payload_format(publisher, previous["payload_format"])
-            _require(not witnesses, "compact_witness_unsupported")
-            if previous["payload_format"] == compact_payload.COMPACT_V2_FORMAT:
-                from process.provider_directory_compact_v2 import prepare_v2_batch_rows
-
-                prepared_v2 = prepare_v2_batch_rows(candidate.dataset_id, resources)
+            prepared_v2_batch = _prepare_compact_append(
+                publisher, candidate, previous, resources, witnesses, prepared_v2
+            )
             previous = await _locked(connection, policy, identity, lock="NO KEY UPDATE")
         sequence_root = "resource_aliases" if is_compact else "resource_input"
         ordinal = await connection.fetchval(
@@ -2598,7 +2619,9 @@ async def append_generic_source_batch(database, directory, candidate, resources,
         )
         _require(type(ordinal) is int and previous["ordinal"] < ordinal < 2**63 - 1, "ordinal_exhausted")
         if is_compact:
-            await _append_compact_resources(connection, policy, previous, resources, ordinal, prepared=prepared_v2)
+            await _append_compact_resources(
+                connection, policy, previous, resources, ordinal, prepared=prepared_v2_batch
+            )
         else:
             resources = await staged_role_rows(
                 connection, policy.schema, previous["tables"]["resource_input"]["name"], previous, resources

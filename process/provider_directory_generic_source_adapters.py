@@ -84,17 +84,26 @@ def require_source_transaction(*, repeatable_read=False):
     return publisher
 
 
-async def persist_source_rows(directory, rows, *, resource_hash_contract, semantic_projection_as_of):
+async def persist_source_rows(directory, rows, *, resource_hash_contract, semantic_projection_as_of, prepared_v2=None):
     """One bounded native COPY per dataset batch, never per-resource SQL."""
     require_source_transaction()
     rows_by_dataset = {}
     for row in rows:
         rows_by_dataset.setdefault(row["dataset_id"], []).append(row)
     async with source_transaction(directory.db):
-        await _persist_dataset_batches(directory, rows_by_dataset, resource_hash_contract, semantic_projection_as_of)
+        await _persist_dataset_batches(
+            directory,
+            rows_by_dataset,
+            resource_hash_contract,
+            semantic_projection_as_of,
+            prepared_v2=prepared_v2,
+        )
 
 
-async def _persist_dataset_batches(directory, rows_by_dataset, resource_hash_contract, semantic_projection_as_of):
+async def _persist_dataset_batches(
+    directory, rows_by_dataset, resource_hash_contract, semantic_projection_as_of, *, prepared_v2=None
+):
+    can_reuse_prepared = prepared_v2 is not None and len(rows_by_dataset) == 1
     for dataset_id, batch in sorted(rows_by_dataset.items()):
         if resource_hash_contract is None:
             _require(all(row["resource_type"].startswith("LU:") for row in batch), "hash_contract_required")
@@ -107,6 +116,9 @@ async def _persist_dataset_batches(directory, rows_by_dataset, resource_hash_con
                 resource_hash_contract=resource_hash_contract,
                 semantic_projection_as_of=semantic_projection_as_of,
             )
+        if can_reuse_prepared and len(batch) <= 4096:
+            await append_generic_source_batch(directory.db, directory, candidate, batch, prepared_v2=prepared_v2)
+            continue
         for offset in range(0, len(batch), 4096):
             await append_generic_source_batch(directory.db, directory, candidate, batch[offset : offset + 4096])
 

@@ -348,5 +348,35 @@
       "provider_directory_coverage_mode": "network_institutional_snapshot",
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "humana-provider-directory",
+    "org_tin": "61-0647538",
+    "org_name": "Humana Inc.",
+    "plan_name": "Humana Healthy Horizons LA",
+    "api_base": "https://fhir.humana.com/api/provider-directory/",
+    "portal_url": "https://developers.humana.com/",
+    "fhir_version": "4.0.1",
+    "source": "defacto_2024",
+    "source_url": "https://defacto.health/2024/06/24/state-of-provider-directory-apis-2024/",
+    "requires_registration": false,
+    "auth_type": "none",
+    "last_validated_status": "valid",
+    "source_detail": "Identity fields adapted from the Provider Directory DB, Mullan Institute for Health Workforce Equity, George Washington University (https://github.com/hltiunn/provider-directory-db/blob/1d55eebea5688258cc2b4a0b0b10855b8d8b9f15/data/provider_directory.db), licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). The public directory endpoint is normalized to Humana."
+  },
+  {
+    "id": "cigna-provider-directory",
+    "org_tin": "82-4991898",
+    "org_name": "Cigna Corporation",
+    "plan_name": "Medicare Advantage",
+    "api_base": "https://apps.availity.com/availity/public-fhir/fhir/v1/cigna/r4",
+    "portal_url": "https://developer.cigna.com/",
+    "fhir_version": "4.0.1",
+    "source": "defacto_2024",
+    "source_url": "https://defacto.health/2024/06/24/state-of-provider-directory-apis-2024/",
+    "requires_registration": false,
+    "auth_type": "none",
+    "last_validated_status": "valid",
+    "source_detail": "Identity fields adapted from the Provider Directory DB, Mullan Institute for Health Workforce Equity, George Washington University (https://github.com/hltiunn/provider-directory-db/blob/1d55eebea5688258cc2b4a0b0b10855b8d8b9f15/data/provider_directory.db), licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). The public directory endpoint is normalized to Cigna."
   }
 ]

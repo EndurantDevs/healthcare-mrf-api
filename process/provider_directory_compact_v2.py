@@ -367,6 +367,12 @@ def _extract_url_prefix(provenance_by_field, resource_type, resource_id):
 
 def _split_v2_row(resource_row, *, has_float):
     """Decompose one normalized observation into canonical body, provenance, ref sets, and URL prefix."""
+    from process.provider_directory_role_merge import is_unfinalized_merged_role_payload
+
+    compact._require(
+        not is_unfinalized_merged_role_payload(resource_row["payload_json"]),
+        "role_merge_unsupported",
+    )
     body_by_field = dict(resource_row["payload_json"])
     body_by_field, svc_state, svc_refs = compact._split_payload(body_by_field)
     net_state, net_refs = compact._split_network_refs(body_by_field)
@@ -519,10 +525,18 @@ def _append_v2_segment_row(acc, prov_packer, seg_ordinal, ordinal, resource_row,
 
 def prepare_v2_batch_rows(dataset_id, batch_rows, *, row_start=0):
     """Pre-prepare compact-v2 row payloads before acquiring the dataset write lock."""
+    from process.provider_directory_role_merge import is_unfinalized_merged_role_payload
+
     compact._require(
         type(row_start) is int and 0 <= row_start < 2**31 - len(batch_rows),
         "format_or_ordinal",
     )
+    for raw_row in batch_rows:
+        if isinstance(raw_row, dict):
+            compact._require(
+                not is_unfinalized_merged_role_payload(raw_row.get("payload_json")),
+                "role_merge_unsupported",
+            )
     acc = _V2SegmentAccumulator()
     prov_packer = _TextArrayBlockPacker((dataset_id, 0), row_start, SEQ_BLOCK_ROWS)
     for ordinal, (resource_row, charge, has_float) in enumerate(

@@ -304,6 +304,14 @@ def is_role_repeat_source(source_ids: Any) -> bool:
     return bool(source_ids) and set(source_ids).issubset(_opted_in_source_ids())
 
 
+def is_unfinalized_merged_role_payload(payload_by_field: Any) -> bool:
+    """Whether a payload still carries staging-only merged-role commitments or repeat deltas."""
+
+    return isinstance(payload_by_field, Mapping) and (
+        NATIVE_ROLES in payload_by_field or payload_by_field.get(_REPEAT) is True
+    )
+
+
 def role_order_index_sql(schema: str, input_name: str) -> str:
     """Order one resource input so staged roles can be found by identity; completion reuses the same index."""
 
