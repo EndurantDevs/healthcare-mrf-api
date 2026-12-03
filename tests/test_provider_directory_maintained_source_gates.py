@@ -84,24 +84,26 @@ def _write_observations(tmp_path, observation_payload_by_kind):
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 51
+    assert report["maintained_source_count"] == 52
     assert report["ready"] is True
-    assert len(report["sources"]) == 51
+    assert len(report["sources"]) == 52
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["pacificsource"] == "pdfhir_19526dc970938f7a212516fa"
     assert source_id_by_entry["bcbs-alabama"] == "pdfhir_e0153166e75593bd07cb0525"
     assert source_id_by_entry["bcbs-louisiana"] == "pdfhir_298c025806d67f633c4b3ff8"
+    assert source_id_by_entry["bcbs-massachusetts"] == "pdfhir_ee449e5f2b35611be2110004"
     assert source_id_by_entry["bcbs-michigan"] == "pdfhir_2061c7c73aa5cc8c95a2fa1b"
     assert source_id_by_entry["bcbs-minnesota"] == "pdfhir_69fc4cc6c4ce23447dc03058"
     assert source_id_by_entry["bcbs-north-carolina"] == "pdfhir_c8ddf7fb760b7e5b87e592c3"
     assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 52
+    assert table.count("\n") == 53
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",
+        "bcbs-massachusetts",
         "bcbs-michigan",
         "bcbs-north-carolina",
         "aetna-commercial-medicare",

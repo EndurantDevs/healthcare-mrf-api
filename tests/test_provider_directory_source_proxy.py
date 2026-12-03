@@ -1120,6 +1120,61 @@ async def test_bcbs_mi_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_bcbs_ma_proxy_gzip_and_http_424_short_cooldown_rotation(monkeypatch):
+    bcbs_ma = importer.source_selection.bcbs_ma
+    bcbs_ma_source_by_field = {
+        "source_id": "synthetic-bcbs-ma",
+        "canonical_api_base": bcbs_ma.API_BASE,
+        "api_base": bcbs_ma.API_BASE,
+        "auth_type": "none",
+    }
+    search_url = f"{bcbs_ma.API_BASE}/PractitionerRole?_count=50&format=json&cursorMark=AoIIQCA%3D"
+    _configure_source_proxy(monkeypatch, bcbs_ma_source_by_field)
+    async with scope(
+        monkeypatch,
+        [
+            (424, {"operationOutcome": {"issue": [{"code": "10020"}]}}),
+            (429, {importer.SOURCE_RETRY_AFTER_FIELD: "45"}),
+            (200, BUNDLE),
+        ],
+        [bcbs_ma_source_by_field],
+    ) as (run, session):
+        before = datetime.datetime.now(datetime.UTC)
+        fetch_result = await importer._fetch_source_json_unpaced(bcbs_ma_source_by_field, search_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert all(
+            "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
+        )
+        cooldowns = run.bindings[bcbs_ma_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 2
+        delays = sorted(
+            (datetime.datetime.fromisoformat(entry["retry_not_before"]) - before).total_seconds() for entry in cooldowns
+        )
+        assert 15.0 <= delays[0] <= 25.0
+        assert 40.0 <= delays[1] <= 50.0
+
+
+@pytest.mark.asyncio
+async def test_bcbs_ma_cold_page_403_does_not_rotate_proxies(monkeypatch):
+    bcbs_ma = importer.source_selection.bcbs_ma
+    bcbs_ma_source_by_field = {
+        "source_id": "synthetic-bcbs-ma",
+        "canonical_api_base": bcbs_ma.API_BASE,
+        "api_base": bcbs_ma.API_BASE,
+        "auth_type": "none",
+    }
+    bare_url = f"{bcbs_ma.API_BASE}/Practitioner?_count=50"
+    _configure_source_proxy(monkeypatch, bcbs_ma_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [bcbs_ma_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(bcbs_ma_source_by_field, bare_url, timeout=2)
+        assert fetch_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[bcbs_ma_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
 async def test_cigna_slow_proxy_rotates_after_three_slow_responses(monkeypatch):
     """Rotate off a slow HTTP-200 proxy after 3 slow responses without polluting cooldowns."""
     cigna_base = importer.CIGNA_PROVIDER_DIRECTORY_BASE

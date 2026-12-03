@@ -619,5 +619,68 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Practitioner"
     }
+  },
+  {
+    "id": "bcbs-massachusetts-public-provider-directory",
+    "org_name": "Blue Cross Blue Shield of Massachusetts",
+    "plan_name": null,
+    "api_base": "https://openapi.bluecrossma.com/fhir/v1/provider",
+    "source": "https://developer.bluecrossma.com/interops-fhir",
+    "source_url": "https://developer.bluecrossma.com/interops-fhir",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Carrier-native public Plan-Net directory across five populated collections; native network and affiliation evidence retain their product scope.",
+    "endpoint_practitioner": "https://openapi.bluecrossma.com/fhir/v1/provider/Practitioner",
+    "endpoint_organization": "https://openapi.bluecrossma.com/fhir/v1/provider/Organization",
+    "endpoint_location": "https://openapi.bluecrossma.com/fhir/v1/provider/Location",
+    "endpoint_practitioner_role": "https://openapi.bluecrossma.com/fhir/v1/provider/PractitionerRole",
+    "endpoint_organization_affiliation": "https://openapi.bluecrossma.com/fhir/v1/provider/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://openapi.bluecrossma.com/fhir/v1/provider",
+      "provider_directory_confirmed_catalog_url": "https://developer.bluecrossma.com/interops-fhir",
+      "provider_directory_supported_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Location": 50,
+        "Organization": 50,
+        "OrganizationAffiliation": 50,
+        "Practitioner": 50,
+        "PractitionerRole": 50
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Location",
+        "OrganizationAffiliation",
+        "Organization",
+        "Practitioner"
+      ],
+      "provider_directory_request_interval_seconds": 0.0,
+      "provider_directory_resource_scan_concurrency": 5,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Practitioner"
+    }
   }
 ]
