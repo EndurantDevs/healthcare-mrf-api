@@ -57,7 +57,6 @@ _PROFILE_GENERATION_TABLE = "provider_directory_profile_serving_generation"
 _DOCTORS_TABLES = reference_generation.RELATION_NAMES_BY_IMPORTER["cms-doctors"]
 _PROFILE_TABLES = (
     "provider_directory_profile",
-    "provider_directory_profile_evidence",
     "provider_profile_projection",
     "provider_profile_source_publication",
     "provider_profile_import_run",

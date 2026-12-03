@@ -364,3 +364,37 @@ async def test_prepare_history_compaction_guards_stage_slot_ownership(monkeypatc
             await connection.fetchval("SELECT obj_description($1::regclass, 'pg_class')", stage_ref)
         )
         assert not {"old_oid", "stage_oid"} & set(stage_comment)
+
+
+@pytest.mark.asyncio
+async def test_compaction_resolves_live_catalog_oids_for_restored_plan(monkeypatch):
+    """Prepare, cutover, and drop-retired succeed when plan OIDs originate from another database."""
+    async with _candidate_test_scope(monkeypatch) as (context, _roles_by_kind):
+        await _install_retirement_child_guards(context)
+        cat_schema, _retained_ids, _omitted_ids = await _seed_history_fixture(context)
+        try:
+            await run_migration(context.engine, _candidate_migration(), "upgrade")
+            connection, schema_name = context.connection, context.schema_name
+            raw_plan = await connection.fetchval(f"SELECT plan FROM {context.schema}.pd_dataset_migration_plan")
+            plan_by_field = json.loads(raw_plan) if isinstance(raw_plan, str) else dict(raw_plan)
+            offset = 900_000_000
+            for root, identity in plan_by_field["tables"].items():
+                old_name = f"pd_dataset_history_{identity['original_oid']}"
+                restored_oid = identity["original_oid"] + offset
+                await connection.execute(
+                    f"ALTER TABLE {context.schema}.{quoted(old_name)} RENAME TO {quoted(f'pd_dataset_history_{restored_oid}')}"
+                )
+                identity["original_oid"] = restored_oid
+                identity["parent_oid"] = identity["parent_oid"] + offset
+            await connection.execute(
+                f"UPDATE {context.schema}.pd_dataset_migration_plan SET plan=$1::jsonb WHERE singleton",
+                json.dumps(plan_by_field),
+            )
+            prepared = await prepare_history_compaction(connection, schema=schema_name)
+            assert prepared["status"] == "prepared"
+            swapped = await cutover_history_compaction(connection, schema=schema_name)
+            assert swapped["status"] == "cutover"
+            dropped = await drop_retired_history(connection, schema=schema_name)
+            assert len(dropped["dropped_relations"]) == len(GENERIC_HISTORY_TABLES)
+        finally:
+            await context.connection.execute(f'DROP SCHEMA IF EXISTS "{cat_schema}" CASCADE')

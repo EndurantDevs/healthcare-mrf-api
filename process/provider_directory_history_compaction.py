@@ -430,17 +430,20 @@ async def _populate_and_verify_stage(
     selection: HistoryCompactionPlan,
 ) -> int:
     """Materialize, index, analyze, and fingerprint-verify one replacement history table."""
-    old_oid = selection.old_oid_by_table[root]
-    parent_oid = selection.parent_oid_by_table[root]
     stage_ref = _qualified(schema, stage_name)
     old_ref = _qualified(schema, old_name)
+    parent_ref = _qualified(schema, root)
+    live_old_oid = await connection.fetchval("SELECT to_regclass($1)::oid::bigint", old_ref)
+    live_parent_oid = await connection.fetchval("SELECT to_regclass($1)::oid::bigint", parent_ref)
+    if live_old_oid is None or live_parent_oid is None:
+        raise HistoryCompactionError("compaction_relation_missing")
     retained = selection.retained_keys_by_table[root]
     owner_role = await connection.fetchval(
         "SELECT tableowner FROM pg_tables WHERE schemaname=$1 AND tablename=$2", schema, root
     )
     col_entries = await connection.fetch(
         "SELECT attname FROM pg_attribute WHERE attrelid=$1 AND attnum>0 AND NOT attisdropped AND attgenerated='' ORDER BY attnum",
-        old_oid,
+        int(live_old_oid),
     )
     copy_cols = ",".join(_quote(col_entry["attname"]) for col_entry in col_entries)
     async with connection.transaction():
@@ -456,7 +459,9 @@ async def _populate_and_verify_stage(
                 f"INSERT INTO {stage_ref} ({copy_cols}) SELECT {copy_cols} FROM ONLY {old_ref} WHERE dataset_id=ANY($1::text[])",
                 list(retained),
             )
-        await _add_constraints_and_indexes(connection, stage_ref, stage_oid, old_oid, parent_oid, retained)
+        await _add_constraints_and_indexes(
+            connection, stage_ref, stage_oid, int(live_old_oid), int(live_parent_oid), retained
+        )
         await connection.execute(f"ANALYZE {stage_ref}")
         expected_fp = await _history_fingerprint(connection, f"ONLY {old_ref}", retained)
         if await _history_fingerprint(connection, stage_ref, retained) != expected_fp:
