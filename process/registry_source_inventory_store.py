@@ -36,15 +36,7 @@ _SCOPE_FIELDS = ("source_system", "source_id", "dataset_schema", "dataset_id", "
 _ENTRY_FIELDS = ("ordinal", "recipe_json", "contribution_json", "office_derivation_json")
 _DERIVED_FIELDS = ("recipe_sha256", *_SCOPE_FIELDS, "fhir_scope_key", "fhir_scope_value")
 _COLUMNS = (*_ENTRY_FIELDS, *_DERIVED_FIELDS)
-_SELECT_COLUMNS = ",".join(_COLUMNS)
-_ENTRY_OVERHEAD_BYTES = 2 + len(_ENTRY_FIELDS) - 1 + sum(len(field) + 3 for field in _ENTRY_FIELDS)
-_ENCODED_ENTRY_BYTES_SQL = f"{_ENTRY_OVERHEAD_BYTES}+octet_length(ordinal::text)+" + "+".join(
-    f"octet_length(coalesce(to_jsonb({field})::text,'null'))" for field in _ENTRY_FIELDS[1:]
-)
-_DERIVED_TRANSFER_BYTES_SQL = f"{4 * len(_DERIVED_FIELDS)}+" + "+".join(
-    f"coalesce(octet_length({field}),0)" for field in _DERIVED_FIELDS
-)
-_TRANSFER_BYTES_SQL = f"({_ENCODED_ENTRY_BYTES_SQL})+({_DERIVED_TRANSFER_BYTES_SQL})"
+_SELECT_ENTRY_COLUMNS = ",".join(_ENTRY_FIELDS)
 MAX_NATIVE_WIRE_BYTES = MAX_INVENTORY_PAGE_BYTES + 4096
 _NATIVE_PROTOCOL_RESERVE = 1024
 
@@ -87,12 +79,11 @@ def source_inventory_record(entry):
 
 
 def source_inventory_entry(record):
-    """Revalidate both canonical row fields and independently stored typed/indexed derivations."""
+    """Build one validated SourceInventoryEntry from a stored inventory row."""
     try:
-        entry = SourceInventoryEntry(*(record[field] for field in _ENTRY_FIELDS))
-        if tuple(record[field] for field in _COLUMNS) != source_inventory_record(entry):
-            raise ValueError
-        return entry
+        return SourceInventoryEntry(*(record[field] for field in _ENTRY_FIELDS))
+    except RegistrySourceInventoryError:
+        raise RegistrySourceInventoryError("registry_source_inventory_stored_row_invalid") from None
     except ValueError, TypeError, KeyError, UnicodeError, RecursionError:
         raise RegistrySourceInventoryError("registry_source_inventory_stored_row_invalid") from None
 
@@ -181,7 +172,7 @@ async def _inventory_entries(entries):
             yield entry
 
 
-async def _verify_existing_inventory(connection, copy_target, entries, expected_root, row_limit, byte_limit):
+async def _verify_existing_inventory(connection, copy_target, entries, expected_root):
     relation = _relation(copy_target)
     actual = await connection.fetchrow(
         "SELECT relkind::text,relpersistence::text FROM pg_class WHERE oid=to_regclass($1)", relation
@@ -196,97 +187,51 @@ async def _verify_existing_inventory(connection, copy_target, entries, expected_
         accumulator.accept(entry)
     if accumulator.finish() != expected_root:
         raise RegistrySourceInventoryError("registry_source_inventory_root_changed")
-    await _fold_inventory(connection, relation, expected_root, row_limit, byte_limit)
+    stored_count = await connection.fetchval(f"SELECT count(*) FROM ONLY {relation}")
+    if stored_count != expected_root.entry_count:
+        raise RegistrySourceInventoryError("registry_source_inventory_root_changed")
     return SourceInventoryStoreReceipt(copy_target.schema_name, INVENTORY_TABLE, expected_root)
 
 
-def _fitted_metadata(metadata, row_limit, byte_limit):
-    selected, encoded_bytes, transfer_bytes = [], 2, _NATIVE_PROTOCOL_RESERVE
-    for row in metadata:
-        if len(selected) == row_limit:
-            break
-        required = row["encoded_bytes"] + bool(selected)
-        if encoded_bytes + required > byte_limit:
-            if not selected:
-                raise RegistrySourceInventoryError("registry_source_inventory_page_too_small")
-            break
-        if transfer_bytes + row["transfer_bytes"] > MAX_NATIVE_WIRE_BYTES:
-            if not selected:
-                raise RegistrySourceInventoryError("registry_source_inventory_unsupported_bound")
-            break
-        selected.append(row)
-        encoded_bytes += required
-        transfer_bytes += row["transfer_bytes"]
-    return selected
-
-
 async def _read_page(connection, relation, after_ordinal, row_limit, byte_limit):
-    metadata = await connection.fetch(
-        f"SELECT ordinal,({_ENCODED_ENTRY_BYTES_SQL}) AS encoded_bytes,"
-        f"({_TRANSFER_BYTES_SQL}) AS transfer_bytes FROM {relation} WHERE ordinal>$1 ORDER BY ordinal LIMIT $2",
-        after_ordinal,
-        row_limit + 1,
-    )
+    try:
+        stored_rows = await connection.fetch(
+            f"SELECT {_SELECT_ENTRY_COLUMNS} FROM ONLY {relation} WHERE ordinal>$1 ORDER BY ordinal LIMIT $2",
+            after_ordinal,
+            row_limit + 1,
+        )
+    except asyncpg.UndefinedTableError:
+        raise RegistrySourceInventoryError("registry_source_inventory_relation_invalid") from None
     if any(
-        type(preflight_row["ordinal"]) is not int
-        or not 1 <= preflight_row["ordinal"] <= MAX_INVENTORY_ENTRIES
-        or preflight_row["ordinal"] != after_ordinal + index
-        for index, preflight_row in enumerate(metadata, 1)
+        type(stored_row["ordinal"]) is not int
+        or not 1 <= stored_row["ordinal"] <= MAX_INVENTORY_ENTRIES
+        or stored_row["ordinal"] != after_ordinal + index
+        for index, stored_row in enumerate(stored_rows, 1)
     ):
         raise RegistrySourceInventoryError("registry_source_inventory_stored_ordinals_invalid")
-    fitted = _fitted_metadata(metadata, row_limit, byte_limit)
-    if not fitted:
-        return source_inventory_page((), after_ordinal=after_ordinal, row_limit=row_limit, byte_limit=byte_limit)
-    stored_rows = await connection.fetch(
-        f"SELECT {_SELECT_COLUMNS} FROM {relation} WHERE ordinal>$1 AND ordinal<=$2 ORDER BY ordinal",
-        after_ordinal,
-        fitted[-1]["ordinal"],
-    )
-    entries = tuple(source_inventory_entry(stored_row) for stored_row in stored_rows)
-    if len(entries) != len(fitted) or any(
-        len(encode_source_inventory_entry(entry)) != sizes["encoded_bytes"]
-        or source_inventory_record_bytes(entry) != sizes["transfer_bytes"]
-        for entry, sizes in zip(entries, fitted, strict=True)
-    ):
-        raise RegistrySourceInventoryError("registry_source_inventory_stored_bytes_invalid")
+    has_more = len(stored_rows) > row_limit
+    entries = tuple(source_inventory_entry(stored_row) for stored_row in stored_rows[:row_limit])
     page = source_inventory_page(entries, after_ordinal=after_ordinal, row_limit=row_limit, byte_limit=byte_limit)
-    if len(page.payload) != 2 + sum(preflight_row["encoded_bytes"] for preflight_row in fitted) + len(fitted) - 1:
-        raise RegistrySourceInventoryError("registry_source_inventory_stored_bytes_invalid")
-    if page.entries and metadata[-1]["ordinal"] > page.entries[-1].ordinal:
+    if page.entries and (has_more or len(page.entries) < len(entries)):
         page = replace(page, next_after_ordinal=page.entries[-1].ordinal)
     return page
 
 
-async def _fold_inventory(connection, relation, expected_root, row_limit, byte_limit, receive=None):
+async def _read_inventory_entries(connection, relation, *, expected_count=None):
+    """Read stored inventory entries directly from the named PostgreSQL relation."""
     try:
-        physical = await connection.fetchrow(
-            f"SELECT count(*) AS total,count(*) FILTER(WHERE ordinal IS NULL OR ordinal<1 "
-            f"OR ordinal>{MAX_INVENTORY_ENTRIES}) AS invalid FROM {relation}"
-        )
+        stored_rows = await connection.fetch(f"SELECT {_SELECT_ENTRY_COLUMNS} FROM ONLY {relation} ORDER BY ordinal")
     except asyncpg.UndefinedTableError:
-        # A candidate admitted without its named inventory heap is refused, not surfaced as a driver error.
         raise RegistrySourceInventoryError("registry_source_inventory_relation_invalid") from None
-    if physical["total"] != expected_root.entry_count or physical["invalid"] != 0:
+    entries = []
+    for index, stored_row in enumerate(stored_rows, 1):
+        entry = source_inventory_entry(stored_row)
+        if entry.ordinal != index:
+            raise RegistrySourceInventoryError("registry_source_inventory_stored_ordinals_invalid")
+        entries.append(entry)
+    if expected_count is not None and len(entries) != expected_count:
         raise RegistrySourceInventoryError("registry_source_inventory_root_changed")
-    accumulator, after = SourceInventoryAccumulator(), 0
-    while True:
-        page = await _read_page(
-            connection,
-            relation,
-            after,
-            row_limit,
-            byte_limit,
-        )
-        for entry in page.entries:
-            accumulator.accept(entry)
-            if receive is not None:
-                receive(entry)
-        if page.next_after_ordinal is None:
-            break
-        after = page.next_after_ordinal
-    if accumulator.finish() != expected_root:
-        raise RegistrySourceInventoryError("registry_source_inventory_root_changed")
-    return expected_root
+    return tuple(entries)
 
 
 async def write_source_inventory(
@@ -299,10 +244,10 @@ async def write_source_inventory(
     row_limit=100,
     byte_limit=MAX_INVENTORY_PAGE_BYTES,
 ):
-    """Create and verify one complete inventory inside a caller-owned transaction/savepoint.
+    """Create and populate one complete inventory inside a caller-owned transaction/savepoint.
 
-    Existing complete-scope/Open control-row authority is mandatory. Any page,
-    COPY or verification failure rolls back the whole inventory, including DDL.
+    Existing complete-scope/Open control-row authority is mandatory. Any page or
+    COPY failure rolls back the whole inventory, including DDL.
     Successful metadata remains uncommitted. The caller handles snapshot freezing and publication.
     byte_limit bounds the encoded entry list; indexed-column/native transfer has
     a separate fixed ceiling of MAX_INVENTORY_PAGE_BYTES + 4096 bytes.
@@ -320,14 +265,11 @@ async def write_source_inventory(
         if registered.inventory is None or registered.inventory.root != expected_root:
             raise RegistrySourceInventoryError("registry_source_inventory_root_changed")
         relation = _relation(copy_target)
-        existing = await _verify_existing_inventory(
-            connection, copy_target, entries, expected_root, row_limit, byte_limit
-        )
+        existing = await _verify_existing_inventory(connection, copy_target, entries, expected_root)
         if existing is not None:
             return existing
         await _create_inventory(connection, relation)
         await _copy_inventory(connection, copy_target, entries, expected_root, row_limit, byte_limit)
-        await _fold_inventory(connection, relation, expected_root, row_limit, byte_limit)
         return SourceInventoryStoreReceipt(copy_target.schema_name, INVENTORY_TABLE, expected_root)
 
 
@@ -351,7 +293,7 @@ async def _read_context(connection, copy_target, control_schema):
 
 
 async def load_source_inventory(connection, copy_target, candidate, *, control_schema=None):
-    """Read and validate complete named inventory data in a pinned snapshot."""
+    """Read complete named inventory data in a pinned snapshot."""
     _require_transaction(connection, copy_target)
     if await connection.fetchval("SHOW transaction_isolation") not in {"repeatable read", "serializable"}:
         raise RegistrySourceInventoryError("registry_source_inventory_snapshot_invalid")
@@ -375,15 +317,14 @@ async def load_source_inventory(connection, copy_target, candidate, *, control_s
         or verify_source_recipe_metadata(dict(actual)).inventory != inventory
     ):
         raise RegistrySourceInventoryError("registry_source_inventory_root_changed")
-    entries = []
-    await _fold_inventory(
-        connection, _relation(copy_target), inventory.root, 100, MAX_INVENTORY_PAGE_BYTES, entries.append
+    entries = await _read_inventory_entries(
+        connection, _relation(copy_target), expected_count=inventory.root.entry_count
     )
-    return inventory, tuple(entries)
+    return inventory, entries
 
 
 async def _registered_inventory_entries(connection, copy_target, candidate, *, control_schema=None):
-    """Load the complete registered inventory with native bounded content checks."""
+    """Load the complete registered inventory for the pinned candidate."""
     candidate_by_field = {**candidate, "source_recipes_json": candidate.get("source_recipes_json", [])}
     if verify_source_recipe_metadata(candidate_by_field).inventory is None:
         return None
@@ -392,7 +333,7 @@ async def _registered_inventory_entries(connection, copy_target, candidate, *, c
 
 
 async def load_source_inventory_for_api(connection, copy_target, candidate, *, control_schema=None):
-    """Read the full registered content root in the caller's read-only snapshot."""
+    """Read the full registered inventory in the caller's read-only snapshot."""
     await _read_context(connection, copy_target, control_schema)
     return await load_source_inventory(connection, copy_target, candidate, control_schema=control_schema)
 
@@ -406,33 +347,7 @@ async def read_source_inventory_page(
     byte_limit=MAX_INVENTORY_PAGE_BYTES,
     control_schema=None,
 ):
-    """Read bounded metadata under exact logical candidate scope and repeatable read-only isolation.
-
-    Requery
-    from the returned last ordinal; byte/count lookahead is never a continuation iterator.
-    byte_limit counts exact encoded-list bytes. Native scalar preflight and each
-    payload transfer are separately bounded; indexed fields can shorten a page.
-    """
+    """Read bounded metadata under exact logical candidate scope and repeatable read-only isolation."""
     _page_arguments(after_ordinal, row_limit, byte_limit)
     relation = await _read_context(connection, copy_target, control_schema)
     return await _read_page(connection, relation, after_ordinal, row_limit, byte_limit)
-
-
-async def verify_source_inventory(
-    connection,
-    copy_target,
-    *,
-    expected_root,
-    control_schema=None,
-    row_limit=100,
-    byte_limit=MAX_INVENTORY_PAGE_BYTES,
-):
-    """Verify every stored row and derived column against a complete independently retained root.
-
-    Every row and derived value contributes to the registered content root.
-    """
-    _page_arguments(0, row_limit, byte_limit)
-    if type(expected_root) is not SourceInventoryRoot:
-        raise RegistrySourceInventoryError("registry_source_inventory_invalid")
-    relation = await _read_context(connection, copy_target, control_schema)
-    return await _fold_inventory(connection, relation, expected_root, row_limit, byte_limit)

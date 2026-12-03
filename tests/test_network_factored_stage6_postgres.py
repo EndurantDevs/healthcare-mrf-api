@@ -512,6 +512,7 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
     }
     assert f"{FACTORED_SET_DICT_TABLE}_network_ids_idx" in index_names
     assert f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx" in index_names
+    assert f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" in index_names
     page_sql = _factored_query(_MEMBERSHIP_PROVIDERS_SQL).format(
         namespace=f'"{schema_name}"',
         addresses=f'"{control}".api_addresses',
@@ -524,6 +525,7 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
     providers = decoded_page["providers"]
     assert [provider_entry["provider_id"] for provider_entry in providers] == [expected_npi]
     assert [loc["location_id"] for loc in providers[0]["locations"]] == [str(expected_loc)]
+    await _assert_factored_large_page_parity(conn, control, schema_name, providers)
 
     filtered_addresses = f"(SELECT * FROM \"{control}\".api_addresses WHERE entity_id='{expected_npi}') scoped_addr"
     for template, selector, expected_count in (
@@ -542,6 +544,35 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
         assert decoded["total_count"] == expected_count
         if expected_count == 1:
             assert [loc["location_id"] for loc in decoded["providers"][0]["locations"]] == [str(expected_loc)]
+
+
+async def _assert_factored_large_page_parity(conn, control, schema_name, expected_providers):
+    from api import network_provider_read as provider_read
+
+    await conn.execute(
+        f'CREATE TABLE "{schema_name}".network_stats_summary '
+        "(network_id integer PRIMARY KEY, office_npi_count integer NOT NULL)"
+    )
+    await conn.execute(f'INSERT INTO "{schema_name}".network_stats_summary VALUES (40, 1)')
+    old_threshold = provider_read._LARGE_PROVIDER_STATS_THRESHOLD
+    provider_read._LARGE_PROVIDER_STATS_THRESHOLD = 1
+    try:
+        fast_sql = provider_read._factored_large_page_query(
+            provider_read._factored_query(provider_read._MEMBERSHIP_PROVIDERS_SQL), schema_name
+        ).format(
+            namespace=f'"{schema_name}"',
+            addresses=f'"{control}".api_addresses',
+            address_membership="TRUE",
+        )
+    finally:
+        provider_read._LARGE_PROVIDER_STATS_THRESHOLD = old_threshold
+    for req_limit in (1, 10):
+        fast_entry = await conn.fetchrow(
+            fast_sql, "{40}", None, None, req_limit, 0, 100, 1024 * 1024, 100, None, None, None, None
+        )
+        assert fast_entry["valid"] is True and fast_entry["bounded"] is True
+        decoded_fast = json.loads(fast_entry["result"])
+        assert decoded_fast["total_count"] == 1 and decoded_fast["providers"] == expected_providers
 
 
 @pytest.mark.asyncio

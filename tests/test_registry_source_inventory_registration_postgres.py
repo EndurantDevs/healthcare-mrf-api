@@ -17,8 +17,8 @@ from tests.registry_source_recipe_support import _example
 from tests.test_registry_source_inventory_contract import _entries
 from tests.test_registry_source_inventory_store_postgres import (
     _asynchronous_entries,
+    _load_entries,
     _new_target,
-    _verify,
     _write,
 )
 from tests.test_registry_source_inventory_store_postgres import (
@@ -139,6 +139,7 @@ async def test_inventory_registration_copy_reader_and_exact_replay_preserve_meta
     assert metadata.inventory == reference
     await _assert_early_refusals(context, copy_target, entries, reference)
     receipt = await _write(context, copy_target, entries, row_limit=7, byte_limit=4096)
-    assert await _verify(context, copy_target, receipt, row_limit=13, byte_limit=4096) == root
+    loaded_ref, loaded_entries = await _load_entries(context, copy_target)
+    assert receipt.root == root and loaded_ref.root == root and loaded_entries == entries
     await _assert_exact_create_replay(context, copy_target, reference)
     await _assert_unpublished_boundary(context, copy_target)

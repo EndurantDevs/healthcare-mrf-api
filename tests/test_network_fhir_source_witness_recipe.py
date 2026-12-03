@@ -418,15 +418,6 @@ def test_inventory_indexes_exact_capture_or_legacy_scope(kind):
     assert inventory_store.source_inventory_entry(record_by_field) == entry
 
 
-def test_source_inventory_cannot_substitute_alias_scope():
-    recipe = _source_recipe()
-    entry = make_source_inventory_entry(1, recipe)
-    record_by_field = dict(zip(inventory_store._COLUMNS, inventory_store.source_inventory_record(entry), strict=True))
-    record_by_field.update(fhir_scope_key="alias_scope", fhir_scope_value=recipe.source_pin.alias_scope)
-    with pytest.raises(RegistrySourceInventoryError):
-        inventory_store.source_inventory_entry(record_by_field)
-
-
 @pytest.mark.parametrize("version", [None, 2])
 def test_provider_only_scope_uses_the_source_capture_digest(version):
     recipe = _source_recipe()

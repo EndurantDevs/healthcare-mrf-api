@@ -332,11 +332,105 @@ _FACTORED_QUERY_REPLACEMENTS = (
 )
 
 
+_FACTORED_PROVIDER_C_INDEX = "network_office_membership_provider_c_set_idx"
+_LARGE_PROVIDER_STATS_THRESHOLD = 50_000
+_LARGE_PREFIX_PAGE_END = 500
+_LARGE_PREFIX_SCAN_ROWS = 32_768
+
+_FACTORED_LARGE_PAGE_PREFIX_SQL = (
+    """WITH stats_row AS MATERIALIZED (
+  SELECT s.office_npi_count::bigint AS office_npi_count
+  FROM ONLY {stats_namespace}.network_stats_summary s
+  WHERE cardinality($1::text::integer[])=1 AND s.network_id=($1::text::integer[])[1]
+), fast_gate AS MATERIALIZED (
+  SELECT coalesce((SELECT office_npi_count>={large_threshold} FROM stats_row),false)
+    AND ($4::integer+$5::integer)<={max_page_end} AND $4::integer>0
+    AND NOT EXISTS(
+      SELECT 1 FROM ONLY {namespace}.network_office_membership
+      WHERE provider_system COLLATE "C"<'npi' OR provider_system COLLATE "C">'npi' LIMIT 1
+    ) AS can_use_prefix
+), prefix_page AS MATERIALIZED (
+  SELECT DISTINCT ON(p.provider_system COLLATE "C",p.provider_id COLLATE "C")
+    p.provider_system,p.provider_id
+  FROM (
+    SELECT m.provider_system,m.provider_id,m.network_set_id
+    FROM ONLY {namespace}.network_office_membership m
+    WHERE (SELECT can_use_prefix FROM fast_gate)
+    ORDER BY m.provider_system COLLATE "C",m.provider_id COLLATE "C",m.network_set_id
+    LIMIT {scan_rows}
+  ) p
+  WHERE EXISTS(
+    SELECT 1 FROM ONLY {namespace}.network_set_dict nset
+    WHERE nset.network_set_id=p.network_set_id AND nset.network_ids && $1::text::integer[]
+  )
+  ORDER BY p.provider_system COLLATE "C",p.provider_id COLLATE "C"
+  LIMIT $4 OFFSET $5
+), fast_ok AS MATERIALIZED (
+  SELECT (SELECT can_use_prefix FROM fast_gate) AND (SELECT count(*)=$4::integer FROM prefix_page) AS ok
+), identities AS MATERIALIZED (
+  SELECT DISTINCT m.provider_system,m.provider_id
+  FROM ONLY {namespace}.network_office_membership m
+  WHERE NOT (SELECT ok FROM fast_ok) AND m.network_set_id=ANY("""
+    + _FACTORED_MATCHING_SETS_SQL
+    + """)
+), page_identities AS MATERIALIZED (
+  SELECT provider_system,provider_id FROM prefix_page WHERE (SELECT ok FROM fast_ok)
+  UNION ALL
+  (SELECT provider_system,provider_id FROM identities
+   WHERE NOT (SELECT ok FROM fast_ok)
+   ORDER BY provider_system COLLATE "C",provider_id COLLATE "C" LIMIT $4 OFFSET $5)
+), """
+)
+
+
 def _factored_query(query):
     """Rewrite flat `network_membership` references to factored v2 office tables."""
     for old, new in _FACTORED_QUERY_REPLACEMENTS:
         query = query.replace(old, new, 1)
     return query
+
+
+def _factored_large_page_query(query, stats_schema):
+    """Accelerate early single-network factored pages with stats counts and a C-collated prefix scan."""
+    old_prefix = (
+        "WITH identities AS MATERIALIZED (\n"
+        "  SELECT DISTINCT m.provider_system,m.provider_id\n"
+        "  FROM ONLY {namespace}.network_office_membership m\n"
+        "  WHERE m.network_set_id=ANY(" + _FACTORED_MATCHING_SETS_SQL + ")\n"
+        "), page_identities AS MATERIALIZED (\n"
+        '  SELECT * FROM identities ORDER BY provider_system COLLATE "C",provider_id COLLATE "C" LIMIT $4 OFFSET $5\n'
+        "), "
+    )
+    old_totals = "totals AS MATERIALIZED (\n  SELECT count(*)::bigint AS total_count FROM identities\n)"
+    if old_prefix not in query or old_totals not in query:
+        return query
+    new_prefix = _FACTORED_LARGE_PAGE_PREFIX_SQL.replace("{stats_namespace}", _identifier(stats_schema))
+    new_prefix = (
+        new_prefix.replace("{large_threshold}", str(_LARGE_PROVIDER_STATS_THRESHOLD))
+        .replace("{max_page_end}", str(_LARGE_PREFIX_PAGE_END))
+        .replace("{scan_rows}", str(_LARGE_PREFIX_SCAN_ROWS))
+    )
+    new_totals = (
+        "totals AS MATERIALIZED (\n"
+        "  SELECT CASE WHEN (SELECT ok FROM fast_ok) THEN (SELECT office_npi_count FROM stats_row)\n"
+        "  ELSE (SELECT count(*)::bigint FROM identities) END AS total_count\n"
+        ")"
+    )
+    return query.replace(old_prefix, new_prefix, 1).replace(old_totals, new_totals, 1)
+
+
+async def _has_factored_provider_c_index(connection, manifest, *, can_use_fast_page: bool):
+    """Check whether the C-collated membership prefix index exists before enabling fast large pages."""
+    if not can_use_fast_page:
+        return False
+    return bool(
+        await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname=$1 "
+            "AND tablename='network_office_membership' AND indexname=$2)",
+            manifest.schema_name,
+            _FACTORED_PROVIDER_C_INDEX,
+        )
+    )
 
 
 def _selector(provider_system, provider_id):
@@ -484,8 +578,26 @@ async def _read(connection, scope, selector, limit, offset, control_schema, offi
             )
         if current != scope.manifest:
             raise NetworkProviderReadUnavailable("Canonical provider generation differs from the pinned scope")
+        can_use_fast_page = (
+            current.is_factored_membership
+            and current.supports_membership_pages
+            and getattr(current.compact_layout, "network_stats_schema", None) is not None
+            and len(scope.network_ids) == 1
+            and selector == (None, None)
+            and all(filter_value is None for filter_value in office_filters)
+            and not min_address_sources
+            and (limit + offset) <= _LARGE_PREFIX_PAGE_END
+        )
+        has_prefix_index = await _has_factored_provider_c_index(
+            connection, current, can_use_fast_page=can_use_fast_page
+        )
         query, address_arguments = _provider_query(
-            current, scope.network_ids, selector, office_filters, min_address_sources
+            current,
+            scope.network_ids,
+            selector,
+            office_filters,
+            min_address_sources,
+            use_large_prefix=has_prefix_index,
         )
         receipt = await connection.fetchrow(
             query,
@@ -512,7 +624,7 @@ async def _read(connection, scope, selector, limit, offset, control_schema, offi
         raise NetworkProviderReadUnavailable("Canonical providers are unavailable") from None
 
 
-def _provider_query(manifest, network_ids, selector, office_filters, minimum):
+def _provider_query(manifest, network_ids, selector, office_filters, minimum, *, use_large_prefix=False):
     """Compile independently bound discovery and page projections under the published capability."""
     membership_page = (
         manifest.supports_membership_pages
@@ -562,6 +674,9 @@ def _provider_query(manifest, network_ids, selector, office_filters, minimum):
     )
     if manifest.is_factored_membership:
         query = _factored_query(query)
+        stats_schema = getattr(manifest.compact_layout, "network_stats_schema", None)
+        if use_large_prefix and stats_schema is not None:
+            query = _factored_large_page_query(query, stats_schema)
     return query.format(**sql_fields_by_name), arguments
 
 

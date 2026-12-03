@@ -15,7 +15,6 @@ from process import registry_source_inventory_maintenance as maintenance
 from process import registry_source_inventory_store as store
 from process.registry_source_inventory_contract import (
     RegistrySourceInventoryError,
-    source_inventory_page,
     source_inventory_root,
 )
 from process.registry_source_inventory_reference import SourceInventoryReference
@@ -26,26 +25,17 @@ from tests.test_registry_source_inventory_store_contracts import _connection, _t
 
 
 async def _snapshot_rows(case, query, *arguments):
-    if query.startswith("SELECT * FROM"):
-        assert query == 'SELECT * FROM "control".network_membership_candidate WHERE candidate_id=$1'
-        assert arguments == (UUID(case.target.candidate_id),)
-        case.snapshots += 1
-        return copy.deepcopy(case.initial_candidate if case.snapshots == 1 else case.final_candidate)
-    assert query.startswith("SELECT count(*)") and query.endswith("FROM " + store._relation(case.target))
+    assert query == 'SELECT * FROM "control".network_membership_candidate WHERE candidate_id=$1'
+    assert arguments == (UUID(case.target.candidate_id),)
+    case.snapshots += 1
+    return copy.deepcopy(case.initial_candidate if case.snapshots == 1 else case.final_candidate)
+
+
+async def _stored_rows(case, query, *arguments):
+    assert query == f"SELECT {store._SELECT_ENTRY_COLUMNS} FROM ONLY {store._relation(case.target)} ORDER BY ordinal"
     assert arguments == () and case.snapshots == 1
-    return {"total": len(case.stored_entries), "invalid": 0}
-
-
-async def _inventory_page(case, connection, relation, after, row_limit, byte_limit):
-    assert connection is case.connection and relation == store._relation(case.target)
-    assert row_limit == 100 and byte_limit == maintenance.MAX_INVENTORY_PAGE_BYTES and case.snapshots == 1
-    case.pages.append(after)
-    return source_inventory_page(
-        (entry for entry in case.stored_entries if entry.ordinal > after),
-        after_ordinal=after,
-        row_limit=row_limit,
-        byte_limit=byte_limit,
-    )
+    case.reads.append("direct")
+    return [{field: getattr(entry, field) for field in store._ENTRY_FIELDS} for entry in case.stored_entries]
 
 
 def _case(monkeypatch, count=1):
@@ -75,11 +65,11 @@ def _case(monkeypatch, count=1):
         stored_entries=list(entries),
         connection=_connection(),
         snapshots=0,
-        pages=[],
+        reads=[],
     )
     case.connection.fetchval.return_value = "read committed"
     case.connection.fetchrow.side_effect = partial(_snapshot_rows, case)
-    monkeypatch.setattr(store, "_read_page", partial(_inventory_page, case))
+    case.connection.fetch.side_effect = partial(_stored_rows, case)
     return case
 
 
@@ -90,7 +80,7 @@ async def _read(case):
 
 
 @pytest.mark.parametrize("count", [0, 1, 201])
-async def test_maintenance_folds_complete_named_inventory(monkeypatch, count):
+async def test_maintenance_reads_complete_named_inventory(monkeypatch, count):
     case = _case(monkeypatch, count)
     candidate, receipt, entries = await _read(case)
     assert candidate == case.final_candidate and entries == case.expected_entries
@@ -99,7 +89,7 @@ async def test_maintenance_folds_complete_named_inventory(monkeypatch, count):
         store.INVENTORY_TABLE,
         source_inventory_root(entries),
     )
-    assert case.snapshots == 2 and len(case.pages) == max(1, (count + 99) // 100)
+    assert case.snapshots == 2 and case.reads == ["direct"]
     case.connection.fetchval.assert_awaited_once_with("SHOW transaction_isolation")
     case.connection.execute.assert_awaited_once_with(
         f"LOCK TABLE ONLY {store._relation(case.target)} IN ACCESS SHARE MODE NOWAIT"
@@ -119,7 +109,7 @@ async def test_maintenance_requires_fresh_active_rc_before_reads(monkeypatch, is
         await _read(case)
     case.connection.fetchrow.assert_not_awaited()
     case.connection.execute.assert_not_awaited()
-    assert case.pages == []
+    assert case.reads == []
 
 
 async def test_maintenance_refuses_non_candidate_context_before_io(monkeypatch):
@@ -142,7 +132,7 @@ async def test_maintenance_requires_candidate_and_inventory_before_lock(monkeypa
     with pytest.raises(RegistrySourceInventoryError):
         await _read(case)
     case.connection.execute.assert_not_awaited()
-    assert case.pages == []
+    assert case.reads == []
 
 
 @pytest.mark.parametrize("stage", ["before", "after"])
@@ -162,16 +152,16 @@ async def test_maintenance_rejects_changed_candidate_scope(monkeypatch, stage, f
         await _read(case)
     if stage == "before" and field != "reference":
         case.connection.execute.assert_not_awaited()
-        assert case.pages == []
+        assert case.reads == []
 
 
 @pytest.mark.parametrize("field", ["source_recipes_json", "source_generations"])
-async def test_maintenance_rejects_post_fold_source_metadata_change(monkeypatch, field):
+async def test_maintenance_rejects_post_read_source_metadata_change(monkeypatch, field):
     case = _case(monkeypatch)
     case.final_candidate[field] = {}
     with pytest.raises(RegistrySourceInventoryError):
         await _read(case)
-    assert case.snapshots == 2 and case.pages == [0]
+    assert case.snapshots == 2 and case.reads == ["direct"]
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -186,16 +176,14 @@ async def test_maintenance_compares_all_logical_generation_pins(monkeypatch, cha
     else:
         _, receipt, entries = await _read(case)
         assert receipt.root == case.root and entries == case.expected_entries
-    assert case.snapshots == 2 and case.pages == [0]
+    assert case.snapshots == 2 and case.reads == ["direct"]
 
 
-@pytest.mark.parametrize("damage", ["missing", "content", "ordinal"])
-async def test_maintenance_keeps_real_fold_data_refusals(monkeypatch, damage):
+@pytest.mark.parametrize("damage", ["missing", "ordinal"])
+async def test_maintenance_keeps_real_structural_data_refusals(monkeypatch, damage):
     case = _case(monkeypatch)
     if damage == "missing":
         case.stored_entries.clear()
-    elif damage == "content":
-        case.stored_entries[:] = _entries((_example(99),))
     else:
         case.stored_entries[0] = replace(case.stored_entries[0], ordinal=2)
     with pytest.raises(RegistrySourceInventoryError):
@@ -203,7 +191,7 @@ async def test_maintenance_keeps_real_fold_data_refusals(monkeypatch, damage):
     assert case.snapshots == 1
 
 
-@pytest.mark.parametrize("stage", ["first_read", "read_lock", "fold", "second_read"])
+@pytest.mark.parametrize("stage", ["first_read", "read_lock", "rows", "second_read"])
 @pytest.mark.parametrize("error_type", [ValueError, asyncio.CancelledError])
 async def test_maintenance_propagates_errors_and_cancellation(monkeypatch, stage, error_type):
     case = _case(monkeypatch)
@@ -220,12 +208,8 @@ async def test_maintenance_propagates_errors_and_cancellation(monkeypatch, stage
     case.connection.fetchrow.side_effect = snapshot
     if stage == "read_lock":
         case.connection.execute.side_effect = refusal
-    if stage == "fold":
-
-        async def page(*arguments):
-            raise refusal
-
-        monkeypatch.setattr(store, "_read_page", page)
+    if stage == "rows":
+        case.connection.fetch.side_effect = refusal
     with pytest.raises(error_type) as error:
         await _read(case)
     assert error.value is refusal

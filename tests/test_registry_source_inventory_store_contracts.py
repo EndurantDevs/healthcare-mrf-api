@@ -116,11 +116,10 @@ async def test_existing_inventory_view_cannot_be_reused_as_its_original_heap():
 
 
 @pytest.mark.asyncio
-async def test_existing_inventory_replay_locks_and_verifies_full_content_root(monkeypatch):
+async def test_existing_inventory_replay_locks_and_checks_row_count():
     target = _target()
     connection = _connection(rows=[_candidate(target), _CatalogRow(relkind="r", relpersistence="p")])
-    folded = AsyncMock(return_value=source_inventory_root(()))
-    monkeypatch.setattr(store, "_fold_inventory", folded)
+    connection.fetchval.return_value = 0
     receipt = await _write(connection, target)
     assert (receipt.schema_name, receipt.table_name, receipt.root) == (
         target.schema_name,
@@ -129,11 +128,8 @@ async def test_existing_inventory_replay_locks_and_verifies_full_content_root(mo
     )
     assert connection.execute.await_count == 1
     assert connection.execute.await_args.args[0].startswith("LOCK TABLE ONLY ")
-    folded.assert_awaited_once_with(
-        connection, store._relation(target), receipt.root, 100, store.MAX_INVENTORY_PAGE_BYTES
-    )
+    connection.fetchval.assert_awaited_once_with(f"SELECT count(*) FROM ONLY {store._relation(target)}")
     connection.copy_records_to_table.assert_not_awaited()
-    connection.fetchval.assert_not_awaited()
     assert connection.events == ["begin", "commit"]
 
 

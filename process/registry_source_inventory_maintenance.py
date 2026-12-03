@@ -8,9 +8,8 @@ from process.registry_source_inventory_contract import RegistrySourceInventoryEr
 from process.registry_source_inventory_reference import verify_source_recipe_metadata
 from process.registry_source_inventory_store import (
     INVENTORY_TABLE,
-    MAX_INVENTORY_PAGE_BYTES,
     SourceInventoryStoreReceipt,
-    _fold_inventory,
+    _read_inventory_entries,
     _relation,
 )
 from process.registry_source_recipe_store import _decode_document
@@ -35,11 +34,11 @@ async def _inventory_snapshot(connection, copy_target, control_schema):
 
 
 async def read_sealed_source_inventory_for_maintenance(connection, copy_target, *, control_schema):
-    """Fold complete inventory data in the caller's fresh read-committed transaction.
+    """Read complete inventory data in the caller's fresh read-committed transaction.
 
     The named read lock remains held for the caller's cleanup decision. Logical
     candidate scope and complete inventory metadata must match before and after
-    the bounded fold; publication state and its checkpoint may advance.
+    the read; publication state and its checkpoint may advance.
     """
     _require_transaction(connection, copy_target)
     if await connection.fetchval("SHOW transaction_isolation") != "read committed":
@@ -48,12 +47,11 @@ async def read_sealed_source_inventory_for_maintenance(connection, copy_target, 
     inventory = initial_metadata.inventory
     relation = _relation(copy_target)
     await connection.execute(f"LOCK TABLE ONLY {relation} IN ACCESS SHARE MODE NOWAIT")
-    entries = []
-    await _fold_inventory(connection, relation, inventory.root, 100, MAX_INVENTORY_PAGE_BYTES, entries.append)
+    entries = await _read_inventory_entries(connection, relation, expected_count=inventory.root.entry_count)
     final_candidate, final_metadata = await _inventory_snapshot(connection, copy_target, control_schema)
     if final_metadata != initial_metadata or _decode_document(
         final_candidate["source_generations"]
     ) != _decode_document(initial_candidate["source_generations"]):
         raise RegistrySourceInventoryError("registry_source_inventory_root_changed")
     receipt = SourceInventoryStoreReceipt(copy_target.schema_name, INVENTORY_TABLE, inventory.root)
-    return final_candidate, receipt, tuple(entries)
+    return final_candidate, receipt, entries

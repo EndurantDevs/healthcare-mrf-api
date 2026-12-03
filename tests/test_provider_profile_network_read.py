@@ -393,3 +393,13 @@ async def test_typed_profile_does_not_hide_unverified_observations(typed_profile
     assert isinstance(refused.value.__cause__, DirectoryReadError)
     assert refused.value.__cause__.status == 503
     read.pin_cms.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_profile_fhir_recipes_uses_filtered_fhir_source_resolver_by_default(monkeypatch):
+    driver, pinned = object(), manifest()
+    filtered = AsyncMock(return_value=([], {"typed-fhir-source"}))
+    monkeypatch.setattr(reader, "resolve_retained_fhir_profile_sources", filtered)
+    fhir_recipes, retained_source_ids = await reader._profile_fhir_recipes(driver, pinned)
+    assert fhir_recipes == [] and retained_source_ids == {"typed-fhir-source"}
+    filtered.assert_awaited_once_with(driver, pinned, api_read=True)

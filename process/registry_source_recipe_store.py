@@ -637,51 +637,120 @@ async def _retained_inventory_recipes(connection, candidate, control_schema, *, 
     return _decode_source_inventory_recipes(entries)
 
 
-async def resolve_retained_registry_source_recipes(connection, pinned_manifest, *, control_schema=None, api_read=False):
-    """Read exact retained manifest and complete inventory data in the pinned transaction."""
-    try:
-        if (
-            type(api_read) is not bool
-            or type(pinned_manifest) is not PinnedNetworkServingManifest
-            or not connection.is_in_transaction()
-            or await connection.fetchval("SHOW transaction_isolation") not in {"repeatable read", "serializable"}
-        ):
-            raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
-        if api_read and await connection.fetchval("SHOW transaction_read_only") != "on":
-            raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
+async def _resolve_retained_candidate(connection, pinned_manifest, *, control_schema=None, api_read=False):
+    """Validate pinned transaction state and fetch the published candidate row."""
+    from process.network_published_api_pin import active_published_api_pin
+
+    if (
+        type(api_read) is not bool
+        or type(pinned_manifest) is not PinnedNetworkServingManifest
+        or not connection.is_in_transaction()
+        or await connection.fetchval("SHOW transaction_isolation") not in {"repeatable read", "serializable"}
+    ):
+        raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
+    if api_read and await connection.fetchval("SHOW transaction_read_only") != "on":
+        raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
+    current = active_published_api_pin(connection, pinned_manifest, control_schema=control_schema) if api_read else None
+    if current is None:
         current = await resolve_network_serving_manifest(
             connection,
             generation_id=pinned_manifest.generation_id,
             control_schema=control_schema,
             **({"api_read": True} if api_read else {}),
         )
-        if current != pinned_manifest:
-            raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
-        namespace = _control_namespace(control_schema)
-        candidate = await connection.fetchrow(
-            f"""SELECT dataset_id,schema_id,producer_id,candidate_id,schema_name,state,
-              CASE WHEN octet_length(source_recipes_json::text)<=$2
-              THEN source_recipes_json::text END AS source_recipes_json,source_generations::text
-              FROM {namespace}.network_membership_candidate WHERE candidate_id=$1 AND state='published'""",
-            UUID(pinned_manifest.candidate_id),
-            MAX_SOURCE_RECIPE_INPUT_BYTES,
+    if current != pinned_manifest:
+        raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
+    namespace = _control_namespace(control_schema)
+    candidate = await connection.fetchrow(
+        f"""SELECT dataset_id,schema_id,producer_id,candidate_id,schema_name,state,
+          CASE WHEN octet_length(source_recipes_json::text)<=$2
+          THEN source_recipes_json::text END AS source_recipes_json,source_generations::text
+          FROM {namespace}.network_membership_candidate WHERE candidate_id=$1 AND state='published'""",
+        UUID(pinned_manifest.candidate_id),
+        MAX_SOURCE_RECIPE_INPUT_BYTES,
+    )
+    if candidate is None:
+        raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
+    return current, namespace, dict(candidate)
+
+
+def _check_published_inventory_candidate(candidate_by_field, current):
+    if (
+        str(candidate_by_field["candidate_id"]) != current.candidate_id
+        or candidate_by_field["schema_name"] != current.schema_name
+        or candidate_by_field["state"] != "published"
+        or _decode_document(candidate_by_field["source_generations"]) != current.source_generations
+    ):
+        raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
+
+
+async def resolve_retained_registry_source_recipes(connection, pinned_manifest, *, control_schema=None, api_read=False):
+    """Read exact retained manifest and complete inventory data in the pinned transaction."""
+    try:
+        current, namespace, candidate_by_field = await _resolve_retained_candidate(
+            connection, pinned_manifest, control_schema=control_schema, api_read=api_read
         )
-        if candidate is None:
-            raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
-        candidate_by_field = dict(candidate)
         from process.registry_source_inventory_reference import verify_source_recipe_metadata
 
         if verify_source_recipe_metadata(candidate_by_field).inventory is None:
             return verify_registry_source_recipes(candidate_by_field)
-        if (
-            str(candidate_by_field["candidate_id"]) != current.candidate_id
-            or candidate_by_field["schema_name"] != current.schema_name
-            or candidate_by_field["state"] != "published"
-            or _decode_document(candidate_by_field["source_generations"]) != current.source_generations
-        ):
-            raise RegistrySourceRecipeError("registry_source_recipes_unavailable")
+        _check_published_inventory_candidate(candidate_by_field, current)
         return await _retained_inventory_recipes(
             connection, candidate_by_field, namespace[1:-1], **({"api_read": True} if api_read else {})
         )
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, asyncpg.PostgresError) as error:
+        raise RegistrySourceRecipeError("registry_source_recipes_unavailable") from error
+
+
+async def resolve_retained_fhir_profile_sources(connection, pinned_manifest, *, control_schema=None, api_read=False):
+    """Read only retained FHIR profile recipes and typed FHIR source IDs for a pinned generation."""
+    try:
+        current, _namespace, candidate_by_field = await _resolve_retained_candidate(
+            connection, pinned_manifest, control_schema=control_schema, api_read=api_read
+        )
+        from process.network_address_projection import _identifier
+        from process.network_fhir_membership_source import PinnedFHIRMembershipSource
+        from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
+        from process.registry_source_inventory_contract import SourceInventoryEntry
+        from process.registry_source_inventory_reference import verify_source_recipe_metadata
+        from process.registry_source_inventory_store import INVENTORY_TABLE
+
+        if verify_source_recipe_metadata(candidate_by_field).inventory is None:
+            recipes = verify_registry_source_recipes(candidate_by_field)
+            fhir_recipes = [recipe for recipe in recipes if type(recipe.source_pin) is PinnedFHIRMembershipSource]
+            typed_ids = {
+                recipe.binding_coordinates.source_id
+                for recipe in recipes
+                if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
+            }
+            return fhir_recipes, typed_ids
+        _check_published_inventory_candidate(candidate_by_field, current)
+        relation = _identifier(current.schema_name) + "." + INVENTORY_TABLE
+        fhir_rows = await connection.fetch(
+            f"""SELECT ordinal,source_id,fhir_scope_key,
+              CASE WHEN fhir_scope_key<>'source_generation' THEN recipe_json END AS recipe_json,
+              CASE WHEN fhir_scope_key<>'source_generation' THEN contribution_json END AS contribution_json,
+              CASE WHEN fhir_scope_key<>'source_generation' THEN office_derivation_json END AS office_derivation_json
+            FROM ONLY {relation} WHERE source_system='fhir' ORDER BY ordinal"""
+        )
+        typed_ids = {
+            fhir_row["source_id"] for fhir_row in fhir_rows if fhir_row["fhir_scope_key"] == "source_generation"
+        }
+        raw_entries = tuple(
+            SourceInventoryEntry(
+                fhir_row["ordinal"],
+                fhir_row["recipe_json"],
+                fhir_row["contribution_json"],
+                fhir_row["office_derivation_json"],
+            )
+            for fhir_row in fhir_rows
+            if fhir_row["fhir_scope_key"] != "source_generation"
+        )
+        fhir_recipes = [
+            recipe
+            for recipe in (_decode_source_inventory_recipes(raw_entries) if raw_entries else ())
+            if type(recipe.source_pin) is PinnedFHIRMembershipSource
+        ]
+        return fhir_recipes, typed_ids
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, asyncpg.PostgresError) as error:
         raise RegistrySourceRecipeError("registry_source_recipes_unavailable") from error

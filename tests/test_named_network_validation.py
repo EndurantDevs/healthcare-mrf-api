@@ -110,8 +110,8 @@ async def test_named_inventory_checks_registered_root_and_complete_rows(monkeypa
     copy_target = MembershipCopyTarget(
         *(candidate[key] for key in ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name"))
     )
-    inventory = SimpleNamespace(root="complete-data-root")
-    other = SimpleNamespace(root="other-data-root")
+    inventory = SimpleNamespace(root=SimpleNamespace(entry_count=1))
+    other = SimpleNamespace(root=SimpleNamespace(entry_count=2))
     registered_rows = [inventory, other if mismatch else inventory]
     monkeypatch.setattr(
         inventory_store,
@@ -120,14 +120,13 @@ async def test_named_inventory_checks_registered_root_and_complete_rows(monkeypa
     )
     entry = object()
 
-    async def fold(connection, relation, root, rows, byte_limit, receive):
+    async def read_entries(connection, relation, *, expected_count=None):
         assert relation == '"' + candidate["schema_name"] + '".network_source_inventory'
-        assert root == inventory.root and rows == 100
-        assert byte_limit == inventory_store.MAX_INVENTORY_PAGE_BYTES
-        receive(entry)
+        assert expected_count == inventory.root.entry_count
+        return (entry,)
 
-    folded = AsyncMock(side_effect=fold)
-    monkeypatch.setattr(inventory_store, "_fold_inventory", folded)
+    reader = AsyncMock(side_effect=read_entries)
+    monkeypatch.setattr(inventory_store, "_read_inventory_entries", reader)
     connection = SimpleNamespace(
         is_in_transaction=lambda: True,
         fetchval=AsyncMock(return_value="repeatable read"),
@@ -138,12 +137,12 @@ async def test_named_inventory_checks_registered_root_and_complete_rows(monkeypa
             await inventory_store.load_source_inventory(
                 connection, copy_target, candidate, control_schema="directory_control"
             )
-        folded.assert_not_awaited()
+        reader.assert_not_awaited()
     else:
         assert await inventory_store.load_source_inventory(
             connection, copy_target, candidate, control_schema="directory_control"
         ) == (inventory, (entry,))
-        folded.assert_awaited_once()
+        reader.assert_awaited_once()
     assert "pg_catalog" not in connection.fetchrow.await_args.args[0]
 
 

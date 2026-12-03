@@ -108,7 +108,7 @@ def test_final_complete_equality_never_hydrates(monkeypatch, count):
     def forbidden(*_arguments, **_options):
         pytest.fail("Complete commitment equality must not hydrate registered inventory or decode legacy arrays")
 
-    for name in ("read_source_inventory_page", "verify_source_inventory", "load_source_inventory"):
+    for name in ("read_source_inventory_page", "load_source_inventory"):
         monkeypatch.setattr(inventory_store, name, forbidden)
     monkeypatch.setattr(recipe_store, "verify_registry_source_recipes", forbidden)
     execution._require_candidate_recipes(candidate_by_field, execution._prepared_recipe_commitment(original, final))
