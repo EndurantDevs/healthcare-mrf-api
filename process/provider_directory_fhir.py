@@ -92,6 +92,8 @@ from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bulk_parallel as bulk_parallel
 from process import provider_directory_capped_partition as capped_partition
 from process import provider_directory_christus as christus
+from process import provider_directory_cigna as cigna
+from process import provider_directory_cigna_partition as cigna_partition
 from process import provider_directory_cms_desired_fence as cms_desired_fence
 from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
@@ -1462,7 +1464,7 @@ PROVIDER_DIRECTORY_RESOURCE_PAGE_COUNT_CAPS = {
         for resource_type in AETNA_COMMERCIAL_SUPPORTED_RESOURCES
     },
     **{(SCAN_PROVIDER_DIRECTORY_BASE, resource_type): 100 for resource_type in DEFAULT_RESOURCES},
-    **{(CIGNA_PROVIDER_DIRECTORY_BASE, resource_type): 75 for resource_type in DEFAULT_RESOURCES},
+    **{(CIGNA_PROVIDER_DIRECTORY_BASE, resource): cap for resource, cap in cigna.PAGE_COUNT_CAPS.items()},
     # UHC/Flex InsurancePlan accepts tiny pages but returns Azure 504s for
     # _count=10/100, so full imports must walk this resource one row at a time.
     (UHC_PROVIDER_DIRECTORY_BASE, "InsurancePlan"): 1,
@@ -5287,43 +5289,7 @@ def _alohr_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dic
 
 
 def _cigna_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    org_name = (_clean_text(seed_row_by_field.get("org_name")) or "").lower()
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    should_override = (
-        api_base == CIGNA_PROVIDER_DIRECTORY_BASE
-        or api_base == "https://apps.availity.com/availity/public-fhir/fhir/v1/cigna/r4"
-        or "fhir.cigna.com/providerdirectory" in (api_base or "").lower()
-        or (
-            "cigna" in org_name
-            and (
-                "apps.availity.com/availity/public-fhir/fhir/v1/cigna/r4" in (api_base or "").lower()
-                or "fhir.cigna.com" in portal_url
-                or "fhir.cigna.com" in source_url
-            )
-        )
-    )
-    if not should_override:
-        return None
-    return {
-        "api_base": CIGNA_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": CIGNA_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "endpoints": _source_override_endpoint_fields(CIGNA_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "cigna_public_providerdirectory",
-            "provider_directory_override_reason": (
-                "Cigna publishes public R4 Provider Directory metadata and resources at fhir.cigna.com; "
-                "upstream seed rows can point at Availity non-FHIR/onboarding paths."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": CIGNA_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_expected_nonempty_resources": sorted(CIGNA_EXPECTED_NONEMPTY_RESOURCES),
-            "provider_directory_supported_resources": list(DEFAULT_RESOURCES),
-        },
-    }
+    return cigna.provider_directory_override(sys.modules[__name__], seed_row_by_field)
 
 
 def _caresource_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
@@ -39725,25 +39691,7 @@ def _cigna_empty_collection_retry_delays(
     request_url: str,
 ) -> tuple[float, ...]:
     """Return cooldowns for Cigna's transient HTTP-200 empty search sets."""
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    resource_type = _fhir_collection_search_resource_type(
-        source_record,
-        request_url,
-    )
-    query_names = {
-        name.lower()
-        for name, _value in urllib.parse.parse_qsl(
-            urllib.parse.urlsplit(request_url).query,
-            keep_blank_values=True,
-        )
-    }
-    if (
-        api_base != CIGNA_PROVIDER_DIRECTORY_BASE
-        or resource_type not in CIGNA_EXPECTED_NONEMPTY_RESOURCES
-        or FHIR_CONTINUATION_QUERY_NAMES.intersection(query_names)
-    ):
-        return ()
-    return CIGNA_EMPTY_COLLECTION_RETRY_DELAYS_SECONDS
+    return cigna.empty_collection_retry_delays(sys.modules[__name__], source_record, request_url)
 
 
 def _source_fetch_candidate_urls(url: str) -> list[str]:
@@ -40017,7 +39965,9 @@ async def _fetch_source_json_attempt(
         ),
     )
     status_code, fhir_payload, fetch_error, _elapsed_ms = fetch_result
-    if fhir_response.is_optum_partition_page_error(fetch_result):
+    if fhir_response.is_optum_partition_page_error(fetch_result) or cigna.is_oversized_page_outcome(
+        sys.modules[__name__], source_record, candidate_url, fetch_result
+    ):
         return fetch_result, True, False, False
     should_retry_empty_collection = bool(
         empty_collection_retry_delays
@@ -51177,12 +51127,15 @@ def _is_rest_page_prefetch_eligible(
     is_generic_prefetch = bool(census_contract is None and _is_prefetch_base_enabled(source_api_base))
     task_prefetch = _REST_PAGE_PREFETCH_OVERRIDE.get()
     environment_prefetch = os.getenv(SOURCE_HTTP_PAGE_PREFETCH_ENV)
+    is_proxied_cigna_default = cigna.is_proxied_prefetch_default(
+        sys.modules[__name__], source_record, source_api_base, task_prefetch, environment_prefetch
+    )
     prefetch_enabled = bool(
         task_prefetch is not False
         and (
             environment_prefetch.lower() in {"1", "true", "yes"}
             if environment_prefetch is not None
-            else task_prefetch is True
+            else (task_prefetch is True or is_proxied_cigna_default)
         )
     )
     return bool(
@@ -51745,6 +51698,34 @@ async def _fetch_resource_rows(
         )
         if partitioned is not None:
             return partitioned
+    if (
+        source_api_base == CIGNA_PROVIDER_DIRECTORY_BASE
+        and checkpoint_context
+        and checkpoint_start_url
+        and per_resource_limit <= 0
+        and page_limit <= 0
+    ):
+        cigna_partitioned = await cigna_partition.maybe_fetch_resource_rows(
+            sys.modules[__name__],
+            source_record=source_record,
+            resource_type=resource_type,
+            model=model,
+            checkpoint_context=checkpoint_context,
+            checkpoint_start_url=checkpoint_start_url,
+            resume_state=resume_state,
+            page_count=_source_resource_page_count(source_record, resource_type, page_count),
+            timeout=resource_timeout,
+            deadline_at=deadline_at,
+            run_id=run_id,
+            row_batch_handler=row_batch_handler,
+            row_batch_size=row_batch_size,
+            retain_rows=retain_rows,
+            cancel_ctx=cancel_ctx,
+            cancel_task=cancel_task,
+            timing_progress_callback=timing_progress_callback,
+        )
+        if cigna_partitioned is not None:
+            return cigna_partitioned
     pending_start_urls = [resume_state.next_url] if resume_state and resume_state.next_url else list(start_urls)
     if anthem_resume_url is not None:
         pending_start_urls = [anthem_resume_url]
@@ -59911,6 +59892,22 @@ def _fresh_pagination_resume_state(start_url: str) -> PaginationResumeState:
     )
 
 
+def _checkpoint_start_url_hash(
+    context: PaginationCheckpointContext,
+    resource_type: str,
+    start_url: str,
+    checkpoint: dict[str, Any] | None,
+) -> str:
+    """Resolve the canonical or legacy start-URL hash for a pagination checkpoint."""
+    if context.canonical_api_base == anthem.API_BASE:
+        return anthem.checkpoint_start_hash(
+            resource_type, start_url, checkpoint, _json_object(checkpoint.get("completeness_json"))
+        )
+    if context.canonical_api_base == cigna.API_BASE:
+        return cigna.checkpoint_start_hash(resource_type, start_url, checkpoint)
+    return hashlib.sha256(start_url.encode("utf-8")).hexdigest()
+
+
 async def _load_or_initialize_pagination_checkpoint(
     context: PaginationCheckpointContext,
     resource_type: str,
@@ -59922,12 +59919,8 @@ async def _load_or_initialize_pagination_checkpoint(
     async with source_checkpoint_transaction(
         db, schema=_schema(), dataset_ids=(context.dataset_id,), root_run_ids=(context.acquisition_root_run_id,)
     ):
-        start_url_hash = hashlib.sha256(start_url.encode("utf-8")).hexdigest()
         checkpoint = await _fetch_pagination_checkpoint(context, resource_type)
-        if context.canonical_api_base == anthem.API_BASE:
-            start_url_hash = anthem.checkpoint_start_hash(
-                resource_type, start_url, checkpoint, _json_object(checkpoint.get("completeness_json"))
-            )
+        start_url_hash = _checkpoint_start_url_hash(context, resource_type, start_url, checkpoint)
         resume_state = _compatible_pagination_resume_state(checkpoint, context, start_url_hash)
         if resume_state:
             previous_owner_run_id = _clean_text(checkpoint.get("owner_run_id"))

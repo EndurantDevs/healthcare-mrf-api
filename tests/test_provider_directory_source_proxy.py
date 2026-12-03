@@ -1117,3 +1117,66 @@ async def test_bcbs_mi_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
         assert fetch_result[:3] == (403, None, None)
         assert len(session.requests) == 1
         assert run.bindings[bcbs_mi_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+async def test_cigna_slow_proxy_rotates_after_three_slow_responses(monkeypatch):
+    """Rotate off a slow HTTP-200 proxy after 3 slow responses without polluting cooldowns."""
+    cigna_base = importer.CIGNA_PROVIDER_DIRECTORY_BASE
+    cigna_source_by_field = {
+        "source_id": "synthetic-cigna",
+        "canonical_api_base": cigna_base,
+        "api_base": cigna_base,
+        "auth_type": "none",
+    }
+    url = f"{cigna_base}/Location?_count=100"
+    _configure_source_proxy(monkeypatch, cigna_source_by_field)
+    selected_proxies: list[str] = []
+
+    async def fake_fetch(session, request_url, **kwargs):
+        proxy_url = kwargs["proxy_options"]["proxy"]
+        selected_proxies.append(proxy_url)
+        elapsed_ms = 5000 if proxy_url == selected_proxies[0] else 300
+        return 200, BUNDLE, None, elapsed_ms
+
+    monkeypatch.setattr(importer, "_fetch_json_with_source_session", fake_fetch)
+    async with scope(monkeypatch, [], [cigna_source_by_field]) as (run, _session):
+        for _ in range(4):
+            fetch_outcome = await importer._fetch_source_json_unpaced(cigna_source_by_field, url, timeout=5)
+            assert fetch_outcome[:3] == (200, BUNDLE, None)
+        assert selected_proxies[0] == selected_proxies[1] == selected_proxies[2]
+        assert selected_proxies[3] != selected_proxies[0]
+        assert run.bindings[cigna_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "api_base",
+    [importer.CIGNA_PROVIDER_DIRECTORY_BASE, importer.HUMANA_PROVIDER_DIRECTORY_BASE],
+)
+async def test_cigna_and_humana_use_aimd_request_slots_with_recovery(monkeypatch, api_base):
+    """Verify Cigna and Humana use burst-bounded AIMD recovery slots."""
+    from process import provider_directory_fhir_response as fhir_response
+
+    source_by_field = {
+        "source_id": "synthetic-aimd",
+        "canonical_api_base": api_base,
+        "api_base": api_base,
+        "_provider_directory_request_pacing_state": {},
+    }
+    session = SimpleNamespace(connector=SimpleNamespace(limit=32, limit_per_host=16))
+    session_token = importer._SOURCE_HTTP_SESSION.set(session)
+    slots_token = fhir_response.SOURCE_HTTP_REQUEST_SLOTS.set({})
+    try:
+        _pacing, slots, _total = fhir_response._source_response_slots(importer, source_by_field, f"{api_base}/Location")
+        assert isinstance(slots, fhir_response._ProxiedAimdRequestSlots)
+        assert slots.limit == 16
+        for _ in range(3):
+            await slots.send(importer, lambda: asyncio.sleep(0, result=(503, None, None, 100)), None)
+        assert slots.limit == 8
+        for _ in range(slots.RECOVERY_CLEAN_RESPONSES):
+            await slots.send(importer, lambda: asyncio.sleep(0, result=(200, BUNDLE, None, 100)), None)
+        assert slots.limit == 9
+    finally:
+        fhir_response.SOURCE_HTTP_REQUEST_SLOTS.reset(slots_token)
+        importer._SOURCE_HTTP_SESSION.reset(session_token)

@@ -5,9 +5,10 @@ import json
 import os
 import re
 import ssl
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from random import choice
+from datetime import UTC, datetime, timedelta
+from random import choice, randrange
 from threading import RLock
 from types import MappingProxyType
 from urllib.parse import unquote
@@ -17,6 +18,13 @@ from yarl import URL
 
 POLICY_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_POLICY_JSON"
 POOL_ENV = "HLTHPRT_HTTP_PROXY_POOL_JSON"
+SLOW_PROXY_MIN_MS = 1200
+SLOW_PROXY_ABSOLUTE_MS = 4500
+SLOW_PROXY_BASELINE_MULTIPLIER = 2.5
+SLOW_PROXY_MIN_BASELINE_ROUTES = 3
+SLOW_PROXY_STRIKE_THRESHOLD = 3
+SLOW_PROXY_DEMOTION_SECONDS = 1800
+LARGE_POOL_RANDOM_START_MIN_ROUTES = 9
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 _BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
@@ -210,6 +218,9 @@ class SourceProxyConfig:
         self._bindings_by_source = {}
         self._assignments_by_cursor = {}
         self._cooldowns_by_route = {}
+        self._slow_demotions_by_route = {}
+        self._latency_samples_by_route = {}
+        self._slow_strikes_by_route = {}
         self._next_index = 0
         self._lock = RLock()
 
@@ -253,6 +264,8 @@ class SourceProxyConfig:
                 routes = _pool_routes(payload)
                 verified_ssl = ssl.create_default_context()
                 self._routes, self._ssl, self._pool_revision = routes, verified_ssl, payload["revision"]
+                if len(routes) >= LARGE_POOL_RANDOM_START_MIN_ROUTES:
+                    self._next_index = randrange(len(routes))
             if source_id not in self._bindings_by_source:
                 self._bindings_by_source[source_id] = BoundSourceProxy(self, source_id, self._rules[source_id])
             return self._bindings_by_source[source_id]
@@ -263,6 +276,47 @@ class SourceProxyConfig:
             return True
         boundary = self._cooldowns_by_route[key]
         return boundary is not None and boundary <= now
+
+    def _is_slow_demoted(self, origin, proxy_id, now):
+        boundary = self._slow_demotions_by_route.get((origin, proxy_id))
+        return boundary is not None and boundary > now
+
+    def _slow_threshold_ms(self, origin):
+        route_medians = []
+        for (sample_origin, _proxy_id), samples in self._latency_samples_by_route.items():
+            if sample_origin == origin and len(samples) >= 2:
+                ordered = sorted(samples)
+                route_medians.append(ordered[len(ordered) // 2])
+        if len(route_medians) >= SLOW_PROXY_MIN_BASELINE_ROUTES:
+            route_medians.sort()
+            fast_p25 = route_medians[len(route_medians) // 4]
+            return max(SLOW_PROXY_MIN_MS, int(fast_p25 * SLOW_PROXY_BASELINE_MULTIPLIER))
+        return SLOW_PROXY_ABSOLUTE_MS
+
+    def _observe_latency(self, origin, proxy_id, elapsed_ms):
+        """Record route latency and return `proxy_id` when soft-demoted, else None."""
+        if type(elapsed_ms) is bool or not isinstance(elapsed_ms, (int, float)) or elapsed_ms < 0:
+            return None
+        if proxy_id not in {route.proxy_id for route in self._routes}:
+            return None
+        observed_ms = int(elapsed_ms)
+        key = origin, proxy_id
+        samples = self._latency_samples_by_route.get(key)
+        if samples is None:
+            samples = deque(maxlen=5)
+            self._latency_samples_by_route[key] = samples
+        samples.append(observed_ms)
+        threshold_ms = self._slow_threshold_ms(origin)
+        if observed_ms < threshold_ms:
+            self._slow_strikes_by_route[key] = 0
+            return None
+        strikes = self._slow_strikes_by_route.get(key, 0) + 1
+        if strikes < SLOW_PROXY_STRIKE_THRESHOLD or len(self._routes) <= 1:
+            self._slow_strikes_by_route[key] = strikes
+            return None
+        self._slow_strikes_by_route[key] = 0
+        self._slow_demotions_by_route[key] = _utcnow() + timedelta(seconds=SLOW_PROXY_DEMOTION_SECONDS)
+        return proxy_id
 
     def _sticky_proxy_id(self, key, eligible_ids):
         """Reuse the cursor route when available and advance the selection cursor otherwise."""
@@ -318,10 +372,12 @@ class SourceProxyConfig:
                     and boundary > now
                 ]
                 raise SourceProxyUnavailable(_iso(min(boundaries)) if boundaries else None)
+            preferred_ids = {proxy_id for proxy_id in eligible_ids if not self._is_slow_demoted(origin, proxy_id, now)}
+            selection_pool = preferred_ids or eligible_ids
             if random_https:
-                proxy_id = choice(sorted(eligible_ids))
+                proxy_id = choice(sorted(selection_pool))
             else:
-                proxy_id = self._sticky_proxy_id((bound._source_id, cursor_key), eligible_ids)
+                proxy_id = self._sticky_proxy_id((bound._source_id, cursor_key), selection_pool)
             route = routes_by_id[proxy_id]
             return SourceProxySelection(proxy_id, {"proxy": route.url, "proxy_auth": route.auth, "ssl": self._ssl})
 
@@ -371,6 +427,11 @@ class BoundSourceProxy:
         boundary = _boundary(retry_not_before)
         with self._config._lock:
             self._config._defer(self._rule.origin, proxy_id, boundary)
+
+    def observe_latency(self, proxy_id, elapsed_ms):
+        """Soft-demote repeatedly slow routes in memory without mutating durable cooldowns."""
+        with self._config._lock:
+            return self._config._observe_latency(self._rule.origin, proxy_id, elapsed_ms)
 
     def cooldown_snapshot(self):
         """Copy nonsecret origin cooldowns for durable caller-owned diagnostics."""

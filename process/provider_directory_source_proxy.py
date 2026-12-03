@@ -9,7 +9,13 @@ import os
 from copy import deepcopy
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from process.ext.source_http_proxy import POLICY_ENV, SourceProxyConfig, SourceProxyError, SourceProxyUnavailable
+from process.ext.source_http_proxy import (
+    POLICY_ENV,
+    SLOW_PROXY_ABSOLUTE_MS,
+    SourceProxyConfig,
+    SourceProxyError,
+    SourceProxyUnavailable,
+)
 
 BINDING_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_BINDING_JSON"
 COOLDOWNS_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_COOLDOWNS_JSON"
@@ -103,6 +109,22 @@ def is_humana_continuation_token_url(directory, url: str) -> bool:
     return any(
         name.lower() == "_continuationtoken" for name, _value in parse_qsl(urlsplit(url).query, keep_blank_values=True)
     )
+
+
+def _record_proxy_latency(directory, binding, proxy_id, fetch_result, attempt_elapsed_ms):
+    """Feed non-deferred HTTP-200 or timeout timings into soft slow-route demotion."""
+    observed_ms = None
+    if fetch_result[0] == 200 and fetch_result[2] is None:
+        observed_ms = attempt_elapsed_ms
+    elif isinstance(fetch_result[2], str) and any(word in fetch_result[2].lower() for word in ("timeout", "timed out")):
+        observed_ms = max(attempt_elapsed_ms, SLOW_PROXY_ABSOLUTE_MS)
+    observe_latency = getattr(binding, "observe_latency", None)
+    if observed_ms is not None and callable(observe_latency) and observe_latency(proxy_id, observed_ms) is not None:
+        directory.LOGGER.info(
+            "Source proxy route soft-demoted for sustained latency: proxy_id=%s elapsed_ms=%s",
+            proxy_id,
+            observed_ms,
+        )
 
 
 def _proxy_deferral(directory, source_record, base, url, fetch_result):
@@ -273,6 +295,19 @@ class SourceProxyRun:
             return 403, payload, None, last_result[3]
         return last_result or (None, None, "source_proxy_unavailable", 0)
 
+    def _select_next_route(self, binding, url, cursor_key, attempted_proxy_ids, last_result):
+        """Select the next eligible route or return a terminal unavailable tuple."""
+        try:
+            return binding.select(url, cursor_key, exclude_ids=attempted_proxy_ids), None
+        except SourceProxyUnavailable as unavailable:
+            try:
+                binding.select(url, cursor_key)
+            except SourceProxyUnavailable as pool_unavailable:
+                unavailable = pool_unavailable
+            else:
+                unavailable = SourceProxyUnavailable(datetime.datetime.now(datetime.UTC).isoformat())
+            return None, self._unavailable(binding, unavailable, last_result)
+
     async def fetch(self, source_record, url, *, timeout):
         """Retry an unchanged cursor only through explicitly eligible frozen routes."""
         directory = self.directory
@@ -294,16 +329,11 @@ class SourceProxyRun:
         attempted_proxy_ids = set()
         total_elapsed_ms = 0
         while True:
-            try:
-                selection = binding.select(url, cursor_key, exclude_ids=attempted_proxy_ids)
-            except SourceProxyUnavailable as unavailable:
-                try:
-                    binding.select(url, cursor_key)
-                except SourceProxyUnavailable as pool_unavailable:
-                    unavailable = pool_unavailable
-                else:
-                    unavailable = SourceProxyUnavailable(datetime.datetime.now(datetime.UTC).isoformat())
-                return self._unavailable(binding, unavailable, last_result)
+            selection, unavailable_result = self._select_next_route(
+                binding, url, cursor_key, attempted_proxy_ids, last_result
+            )
+            if unavailable_result is not None:
+                return unavailable_result
             attempted_proxy_ids.add(selection.proxy_id)
             fetch_result = await directory._fetch_json_with_source_session(
                 session,
@@ -315,10 +345,12 @@ class SourceProxyRun:
                 extra_headers=options["headers"],
                 allow_gzip=base in {directory.UHC_PROVIDER_DIRECTORY_BASE, directory.source_selection.bcbs_mi.API_BASE},
             )
-            total_elapsed_ms += fetch_result[3]
+            attempt_elapsed_ms = fetch_result[3]
+            total_elapsed_ms += attempt_elapsed_ms
             fetch_result = directory._source_fetch_result_with_elapsed(fetch_result, total_elapsed_ms)
             defer_kind, retry_not_before = _proxy_deferral(directory, source_record, base, url, fetch_result)
             if defer_kind is None and fetch_result[2] != "ClientProxyConnectionError":
+                _record_proxy_latency(directory, binding, selection.proxy_id, fetch_result, attempt_elapsed_ms)
                 return fetch_result
             last_result = fetch_result
             if defer_kind is not None:
