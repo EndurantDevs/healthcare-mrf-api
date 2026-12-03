@@ -19,6 +19,7 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_generic_source_policy as source_policy
@@ -69,6 +70,7 @@ def full_refresh_page_counts(directory):
         directory.CARESOURCE_PROVIDER_DIRECTORY_BASE: 1000,
         directory.HAP_PROVIDER_DIRECTORY_BASE: 1000,
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
+        bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -84,6 +86,7 @@ def resource_timeout_mins(directory):
             (directory.selecthealth.API_BASE, resource_type): directory.selecthealth.REQUEST_TIMEOUT_SECONDS
             for resource_type in directory.selecthealth.RESOURCES
         },
+        **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -393,8 +396,14 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
     session = directory._SOURCE_HTTP_SESSION.get()
     if slot_map is not None and session is not None:
         slot_map.setdefault("total", asyncio.Semaphore(max(1, session.connector.limit)))
+    effective_concurrency = max(
+        request_concurrency,
+        directory.uhc_scan.request_concurrency(directory, source_records),
+        directory.anthem.request_concurrency(directory, source_records),
+        bcbs_mi.request_concurrency(directory, source_records),
+    )
     async with directory._source_http_session_scope(
-        force=True, require_verified_tls=True, request_concurrency=request_concurrency
+        force=True, require_verified_tls=True, request_concurrency=effective_concurrency
     ):
         token = directory.SOURCE_HTTP_REQUEST_SLOTS.set(slot_map) if slot_map is not None else None
         try:
@@ -1143,7 +1152,11 @@ async def fetch_unpaced_source_json(directory, source_record, url, *, timeout):
         return await fetch_same_collection(directory, source_record, url, timeout=timeout)
     if directory.source_selection.is_credentialed_rest_source(directory, source_record):
         return await fetch_credentialed_rest_json(directory, source_record, url, timeout=timeout)
-    if directory.uhc_scan.is_source(directory, source_record) or bcbs_nc.is_source(directory, source_record):
+    if (
+        directory.uhc_scan.is_source(directory, source_record)
+        or bcbs_nc.is_source(directory, source_record)
+        or bcbs_mi.is_source(directory, source_record)
+    ):
         return await fetch_gzip_source_json(directory, source_record, url, timeout=timeout)
     pinned_session = directory._SOURCE_HTTP_PINNED_ANONYMOUS_SESSION.get()
     if pinned_session is not None:
@@ -1164,6 +1177,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
     """Ask for gzip, keeping configured credentials; the decoder keeps the existing size limits."""
     if bcbs_nc.is_source(directory, source_record):
         return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
+    if bcbs_mi.is_source(directory, source_record):
+        return await bcbs_mi.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )

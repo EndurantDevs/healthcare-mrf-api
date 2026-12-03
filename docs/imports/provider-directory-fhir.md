@@ -1690,7 +1690,12 @@ single-chain safety gate. The North Carolina public carrier directory uses a
 0.1-second shared interval, gzipped 100-row pages across its five populated
 Plan-Net collections (`M5`), durable checkpoints over server-issued
 `_getpages`/`_pageId` continuations, and accepts populated `searchset` HTTP 206
-gateway pages while rejecting empty HTTP 206 responses.
+gateway pages while rejecting empty HTTP 206 responses. The Michigan public
+Blue Cross directory uses gzipped 100-row pages across its five populated
+Plan-Net collections (`M5`), deterministic HL7 R4 ID and reference
+normalization for relay-prefixed identifiers, durable offset- and
+network-partitioned checkpoints with explicit `_include` harvesting, false-empty
+HTTP 200 verification retries, and post-scan reference closure.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

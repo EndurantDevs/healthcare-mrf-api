@@ -116,12 +116,18 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
     is_selecthealth_block = (
         status_code == 403 and base == directory.selecthealth.API_BASE and directory._has_fhir_continuation_query(url)
     )
+    is_bcbs_mi_block = (
+        status_code == 403
+        and base == directory.source_selection.bcbs_mi.API_BASE
+        and directory.source_selection.bcbs_mi.is_partition_or_continuation_url(directory, url)
+    )
     is_throttled = status_code == 429 and base in {
         directory.HUMANA_PROVIDER_DIRECTORY_BASE,
         directory.CIGNA_PROVIDER_DIRECTORY_BASE,
         directory.selecthealth.API_BASE,
+        directory.source_selection.bcbs_mi.API_BASE,
     }
-    if not (is_humana_block or is_selecthealth_block or is_throttled):
+    if not (is_humana_block or is_selecthealth_block or is_bcbs_mi_block or is_throttled):
         return None, None
     delay = directory._source_retry_after_seconds(payload, max_delay_seconds=600.0)
     seconds = RATE_LIMIT_PROXY_COOLDOWN_SECONDS if delay is None else max(1.0, float(delay))
@@ -307,7 +313,7 @@ class SourceProxyRun:
                 preserve_url_bytes=True,
                 proxy_options=selection.request_options,
                 extra_headers=options["headers"],
-                allow_gzip=base == directory.UHC_PROVIDER_DIRECTORY_BASE,
+                allow_gzip=base in {directory.UHC_PROVIDER_DIRECTORY_BASE, directory.source_selection.bcbs_mi.API_BASE},
             )
             total_elapsed_ms += fetch_result[3]
             fetch_result = directory._source_fetch_result_with_elapsed(fetch_result, total_elapsed_ms)

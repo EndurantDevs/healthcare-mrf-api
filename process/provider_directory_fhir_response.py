@@ -560,7 +560,9 @@ def _source_response_slots(directory, source_record, url):
                 url, directory.UHC_PROVIDER_DIRECTORY_BASE
             ):
                 slots_type = _OptumRequestSlots
-            elif directory._is_url_within_api_base(url, directory.anthem.API_BASE):
+            elif directory._is_url_within_api_base(url, directory.anthem.API_BASE) or directory._is_url_within_api_base(
+                url, directory.source_selection.bcbs_mi.API_BASE
+            ):
                 slots_type = _AnthemRequestSlots
             slot_map[slot_key] = slots_type(max(1, capacity))
         request_slots = slot_map[slot_key]

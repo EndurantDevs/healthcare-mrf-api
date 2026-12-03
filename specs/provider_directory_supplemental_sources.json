@@ -497,5 +497,58 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Practitioner"
     }
+  },
+  {
+    "id": "bcbs-michigan-public-provider-directory",
+    "org_name": "Blue Cross Blue Shield of Michigan",
+    "plan_name": null,
+    "api_base": "https://api.interopstation.com/bcbsm/fhir",
+    "source": "https://www.bcbsm.com/providers/help/faqs/interoperability-and-patient-access.html",
+    "source_url": "https://www.bcbsm.com/providers/help/faqs/interoperability-and-patient-access.html",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Plan-Net directory; Organization, OrganizationAffiliation, and PractitionerRole are crawled in parallel partitions with explicit _include and reference closure for Practitioner and Location.",
+    "endpoint_practitioner": "https://api.interopstation.com/bcbsm/fhir/Practitioner",
+    "endpoint_organization": "https://api.interopstation.com/bcbsm/fhir/Organization",
+    "endpoint_location": "https://api.interopstation.com/bcbsm/fhir/Location",
+    "endpoint_practitioner_role": "https://api.interopstation.com/bcbsm/fhir/PractitionerRole",
+    "endpoint_organization_affiliation": "https://api.interopstation.com/bcbsm/fhir/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api.interopstation.com/bcbsm/fhir",
+      "provider_directory_confirmed_metadata_url": "https://api.interopstation.com/bcbsm/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.bcbsm.com/providers/help/faqs/interoperability-and-patient-access.html",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]
