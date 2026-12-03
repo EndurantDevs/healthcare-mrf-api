@@ -1535,6 +1535,7 @@ PAGINATION_CHECKPOINT_API_BASES = frozenset(
         christus.API_BASE,
         kaiser.API_BASE,
         "https://api-bcbsal-prd.safhir.io/v1/api/provider-directory",
+        source_selection.bcbs_mi.API_BASE,
         source_selection.bcbs_nc.API_BASE,
         "https://api.capitalbluecrossfhir.com/r4/public-ma",
         "https://api.capitalbluecrossfhir.com/r4/public-chip",
@@ -7379,6 +7380,7 @@ def parse_fhir_resource(
     normalize_location_contacts: bool = True,
 ) -> tuple[type, dict[str, Any]] | None:
     """Parse fhir resource into normalized provider-directory records."""
+    resource, resource_url = source_selection.bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
     base = _fhir_resource_base_fields(source_id, resource, resource_url, acquisition, run_id)
     resource_type = resource.get("resourceType")
     if resource_type == "InsurancePlan":
@@ -51720,30 +51722,29 @@ async def _fetch_resource_rows(
         if checkpoint_context or is_uhc_partition_scan
         else _env_int("HLTHPRT_PROVIDER_DIRECTORY_MAX_FULL_PAGES", DEFAULT_FULL_REFRESH_MAX_PAGES)
     )
-    if is_anthem_source and checkpoint_context and checkpoint_start_url and per_resource_limit <= 0 and page_limit <= 0:
-        anthem_partitioned = await anthem_partition.maybe_fetch_partitioned(
+    if checkpoint_context and checkpoint_start_url and per_resource_limit <= 0 and page_limit <= 0:
+        partitioned = await source_selection.bcbs_mi.dispatch_partitioned(
             sys.modules[__name__],
-            anthem_partition.AnthemPartitionRequest(
-                source_record=source_record,
-                resource_type=resource_type,
-                model=model,
-                checkpoint_context=checkpoint_context,
-                checkpoint_start_url=checkpoint_start_url,
-                resume_state=resume_state,
-                page_count=page_count,
-                timeout=resource_timeout,
-                deadline_at=deadline_at,
-                run_id=run_id,
-                row_batch_handler=row_batch_handler,
-                row_batch_size=row_batch_size,
-                retain_rows=retain_rows,
-                cancel_ctx=cancel_ctx,
-                cancel_task=cancel_task,
-                timing_progress_callback=timing_progress_callback,
-            ),
+            is_anthem_source=is_anthem_source,
+            source_record=source_record,
+            resource_type=resource_type,
+            model=model,
+            checkpoint_context=checkpoint_context,
+            checkpoint_start_url=checkpoint_start_url,
+            resume_state=resume_state,
+            page_count=page_count,
+            timeout=resource_timeout,
+            deadline_at=deadline_at,
+            run_id=run_id,
+            row_batch_handler=row_batch_handler,
+            row_batch_size=row_batch_size,
+            retain_rows=retain_rows,
+            cancel_ctx=cancel_ctx,
+            cancel_task=cancel_task,
+            timing_progress_callback=timing_progress_callback,
         )
-        if anthem_partitioned is not None:
-            return anthem_partitioned
+        if partitioned is not None:
+            return partitioned
     pending_start_urls = [resume_state.next_url] if resume_state and resume_state.next_url else list(start_urls)
     if anthem_resume_url is not None:
         pending_start_urls = [anthem_resume_url]
@@ -66148,8 +66149,6 @@ async def _import_resources(
                     request_concurrency=max(
                         resource_scan_concurrency,
                         min(100, max(1, linked_resource_concurrency)) if linked_resource_limit > 0 else 1,
-                        uhc_scan.request_concurrency(sys.modules[__name__], source_records),
-                        anthem.request_concurrency(sys.modules[__name__], source_records),
                     ),
                 ),
             ):

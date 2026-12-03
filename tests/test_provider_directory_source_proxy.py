@@ -1072,3 +1072,48 @@ async def test_selecthealth_429_defers_proxy_and_rotates(monkeypatch):
         assert session.requests[0][1]["proxy"] != session.requests[1][1]["proxy"]
         cooldowns = run.bindings[selecthealth_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
         assert len(cooldowns) == 1 and cooldowns[0]["retry_not_before"] is not None
+
+
+@pytest.mark.asyncio
+async def test_bcbs_mi_proxy_gzip_and_partition_rotation(monkeypatch):
+    bcbs_mi_base = importer.source_selection.bcbs_mi.API_BASE
+    bcbs_mi_source_by_field = {
+        "source_id": "synthetic-bcbs-mi",
+        "canonical_api_base": bcbs_mi_base,
+        "api_base": bcbs_mi_base,
+        "auth_type": "none",
+    }
+    partition_url = f"{bcbs_mi_base}/PractitionerRole?network=Organization/bcbsm_healthsparq%7Cnetwork-MIPPO&_count=100"
+    _configure_source_proxy(monkeypatch, bcbs_mi_source_by_field)
+    async with scope(
+        monkeypatch,
+        [(403, None), (429, {importer.SOURCE_RETRY_AFTER_FIELD: "30"}), (200, BUNDLE)],
+        [bcbs_mi_source_by_field],
+    ) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(bcbs_mi_source_by_field, partition_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert all(
+            "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
+        )
+        cooldowns = run.bindings[bcbs_mi_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 2
+
+
+@pytest.mark.asyncio
+async def test_bcbs_mi_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
+    bcbs_mi_base = importer.source_selection.bcbs_mi.API_BASE
+    bcbs_mi_source_by_field = {
+        "source_id": "synthetic-bcbs-mi",
+        "canonical_api_base": bcbs_mi_base,
+        "api_base": bcbs_mi_base,
+        "auth_type": "none",
+    }
+    bare_url = f"{bcbs_mi_base}/Organization?_count=100"
+    _configure_source_proxy(monkeypatch, bcbs_mi_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [bcbs_mi_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(bcbs_mi_source_by_field, bare_url, timeout=2)
+        assert fetch_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[bcbs_mi_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
