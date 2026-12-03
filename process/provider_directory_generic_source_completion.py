@@ -72,13 +72,17 @@ def _payload(row):
 
 
 def _uses_latest_observation_merge(directory, candidate):
-    """Keep the latest observation when signed completion closes a multi-day postal scan."""
+    """Keep the latest observation for signed postal completion or SelectHealth cursor replays."""
     context = getattr(candidate, "checkpoint_context", None)
+    if context is None or is_role_repeat_source(getattr(candidate, "source_ids", None)):
+        return False
+    canonical_base = directory._canonical_base(context.canonical_api_base)
+    selecthealth_module = getattr(directory, "selecthealth", None)
+    if selecthealth_module is not None and canonical_base == selecthealth_module.API_BASE:
+        return True
     return bool(
         getattr(candidate, "import_completion", None) is not None
-        and context is not None
-        and not is_role_repeat_source(getattr(candidate, "source_ids", None))
-        and directory._canonical_base(context.canonical_api_base) == directory.UHC_PROVIDER_DIRECTORY_BASE
+        and canonical_base == directory.UHC_PROVIDER_DIRECTORY_BASE
     )
 
 
