@@ -767,3 +767,334 @@ def test_bcbs_mi_request_slots_tolerates_isolated_transients_and_recovers():
         assert slots.limit == 8
 
     asyncio.run(_exercise())
+
+
+def _plan_request(carrier_source, harness, resource_type, model, *, partitions, page_count: int, run_id: str):
+    plan_by_field = {
+        "version": 1,
+        "resource_type": resource_type,
+        "page_count": page_count,
+        "partitions": partitions,
+    }
+    start_url = f"{BASE}/{resource_type}?_count={page_count}"
+    return bcbs_mi_partition.BcbsMiPartitionRequest(
+        source_record=carrier_source,
+        resource_type=resource_type,
+        model=model,
+        checkpoint_context=harness.context,
+        checkpoint_start_url=start_url,
+        resume_state=directory.PaginationResumeState(
+            start_url, 0, 0, (), completeness={bcbs_mi.PARTITION_PLAN_KEY: plan_by_field}
+        ),
+        page_count=page_count,
+        timeout=10,
+        deadline_at=None,
+        run_id=run_id,
+        row_batch_handler=harness.persist,
+    )
+
+
+def test_bounded_window_marks_complete_on_short_final_page_without_next(monkeypatch, carrier_source):
+    """A bounded partition finishes immediately when a short non-empty page has no next link."""
+    requested_urls: list[str] = []
+
+    def handler(url):
+        requested_urls.append(url)
+        entries = [
+            {"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-end-1"}},
+            {"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-end-2"}},
+        ]
+        return 200, _search_bundle(entries, next_url=None), None, 6500
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        partitions=[
+            {"id": "org-off-600000", "n": None, "st": 600000, "en": 625000, "o": 607200, "p": 72, "r": 7200, "s": "a"}
+        ],
+        page_count=100,
+        run_id="run-short-bounded-end",
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert len(requested_urls) == 1
+    assert harness.persisted_records == [("Organization", "org-end-1"), ("Organization", "org-end-2")]
+
+
+def test_slow_empty_verified_by_lightweight_probe_marks_complete(monkeypatch, carrier_source):
+    """Slow empty _include responses confirm true end when lightweight _count=1 probes return fast empty."""
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+
+    def handler(url):
+        is_lightweight = "_count=1" in url and "_include=" not in url
+        return 200, _search_bundle([]), None, (50 if is_lightweight else 6500)
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "OrganizationAffiliation",
+        directory.ProviderDirectoryOrganizationAffiliation,
+        partitions=[
+            {
+                "id": "net-MIPPO-off-0",
+                "n": "bcbsm_healthsparq|network-MIPPO",
+                "st": 0,
+                "en": 25000,
+                "o": 100,
+                "p": 1,
+                "r": 100,
+                "s": "a",
+            }
+        ],
+        page_count=100,
+        run_id="run-lightweight-end",
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert any(":lw0" in key for key in harness.cursor_keys if key)
+
+
+def test_empty_retry_falls_back_to_smaller_page_count_and_recovers(monkeypatch, carrier_source):
+    """A hot 100-row slice timing out with silent empty 200 recovers via smaller _count fallback."""
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    seen_counts: list[int] = []
+
+    def handler(url):
+        params_by_name = dict(parse_qsl(urlsplit(url).query))
+        count = int(params_by_name["_count"])
+        offset = int(params_by_name.get("_getpagesoffset", "0"))
+        seen_counts.append(count)
+        if offset == 0 and count == 100:
+            return 200, _search_bundle([]), None, 6500
+        if offset == 0:
+            entries = [
+                {"resource": {"resourceType": "Organization", "id": f"bcbsm_healthsparq|org-{i}"}} for i in range(count)
+            ]
+            return (
+                200,
+                _search_bundle(entries, next_url=f"{BASE}/Organization?_count={count}&_getpagesoffset={count}"),
+                None,
+                100,
+            )
+        entries = [{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-tail"}}]
+        return 200, _search_bundle(entries, next_url=None), None, 100
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        partitions=[{"id": "org-off-0", "n": None, "st": 0, "en": None, "o": 0, "p": 0, "r": 0, "s": "a"}],
+        page_count=100,
+        run_id="run-smaller-count",
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert 25 in seen_counts and seen_counts[-1] == 100
+    assert len(harness.persisted_records) == 26
+
+
+def test_single_partition_transient_failure_requeues_without_stopping_siblings(monkeypatch, carrier_source):
+    """A transient failure on one partition requeues it without halting sibling partitions."""
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    calls_by_network = {"MIPPO": 0, "TRAD": 0}
+
+    def handler(url):
+        if "network-MIPPO" in url:
+            calls_by_network["MIPPO"] += 1
+            if calls_by_network["MIPPO"] <= 6:
+                return 200, _search_bundle([]), None, 6500
+            entries = _role_bundle_entries(
+                "Organization/bcbsm_healthsparq|network-MIPPO", [("role-1", "prac-1", "loc-1")], include_nodes=True
+            )
+            return 200, _search_bundle(entries, next_url=None), None, 20
+        calls_by_network["TRAD"] += 1
+        entries = _role_bundle_entries(
+            "Organization/bcbsm_healthsparq|network-TRAD", [("role-2", "prac-2", "loc-2")], include_nodes=True
+        )
+        return 200, _search_bundle(entries, next_url=None), None, 20
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "PractitionerRole",
+        directory.ProviderDirectoryPractitionerRole,
+        partitions=[
+            {
+                "id": "net-MIPPO-off-0",
+                "n": "bcbsm_healthsparq|network-MIPPO",
+                "st": 0,
+                "en": 100,
+                "o": 0,
+                "p": 0,
+                "r": 0,
+                "s": "a",
+            },
+            {
+                "id": "net-TRAD-off-0",
+                "n": "bcbsm_healthsparq|network-TRAD",
+                "st": 0,
+                "en": 100,
+                "o": 0,
+                "p": 0,
+                "r": 0,
+                "s": "a",
+            },
+        ],
+        page_count=100,
+        run_id="run-requeue-sibling",
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert calls_by_network["MIPPO"] >= 7 and calls_by_network["TRAD"] == 1
+    assert ("PractitionerRole", "role-1") in harness.persisted_records
+    assert ("PractitionerRole", "role-2") in harness.persisted_records
+
+
+def test_mixed_full_page_without_next_and_fallback_continuation_do_not_truncate(monkeypatch, carrier_source):
+    """Mixed HealthSparq+excluded full pages and fallback-count continuations continue instead of ending early."""
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    fallback_next = f"{BASE}/Organization?_getpages=relay&_pageId=fb25&_count=25"
+
+    def handler(url):
+        if "_pageId=fb25" in url:
+            hs_rows = [
+                {"resource": {"resourceType": "Organization", "id": f"bcbsm_healthsparq|fb-{index}"}}
+                for index in range(25)
+            ]
+            return 200, _search_bundle(hs_rows, next_url=None), None, 20
+        params_by_name = dict(parse_qsl(urlsplit(url).query))
+        count = int(params_by_name["_count"])
+        offset = int(params_by_name.get("_getpagesoffset", "0"))
+        if offset == 0 and count == 100:
+            return 200, _search_bundle([]), None, 6500
+        if offset == 0 and count == 25:
+            dq_rows = [{"resource": {"resourceType": "Organization", "id": "bcbsm_dentaquest|dq-only"}}]
+            return 200, _search_bundle(dq_rows, next_url=fallback_next), None, 20
+        if offset == 25:
+            mixed_entries = [{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|mix-1"}}] + [
+                {"resource": {"resourceType": "Organization", "id": f"bcbsm_dentaquest|dq-{index}"}}
+                for index in range(99)
+            ]
+            return 200, _search_bundle(mixed_entries, next_url=None), None, 20
+        tail_entries = [{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|tail-final"}}]
+        return 200, _search_bundle(tail_entries, next_url=None), None, 20
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        partitions=[{"id": "org-off-0", "n": None, "st": 0, "en": 500, "o": 0, "p": 0, "r": 0, "s": "a"}],
+        page_count=100,
+        run_id="run-mixed-and-fallback",
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    stored_ids = {rid for _rt, rid in harness.persisted_records}
+    assert {"fb-0", "fb-24", "mix-1", "tail-final"} <= stored_ids
+
+
+def test_excluded_full_page_without_next_advances_to_tail(monkeypatch, carrier_source):
+    """A full excluded-only page without a next link advances offset and fetches the in-scope tail."""
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+
+    def handler(url):
+        params_by_name = dict(parse_qsl(urlsplit(url).query))
+        offset = int(params_by_name.get("_getpagesoffset", "0"))
+        if offset == 0:
+            excluded_entries = [
+                {"resource": {"resourceType": "Organization", "id": f"bcbsm_dentaquest|dq-{index}"}}
+                for index in range(10)
+            ]
+            return 200, _search_bundle(excluded_entries, next_url=None), None, 20
+        tail_entries = [{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|in-scope-tail"}}]
+        return 200, _search_bundle(tail_entries, next_url=None), None, 20
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        partitions=[{"id": "org-off-0", "n": None, "st": 0, "en": 50, "o": 0, "p": 0, "r": 0, "s": "a"}],
+        page_count=10,
+        run_id="run-excluded-no-next",
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert harness.persisted_records == [("Organization", "in-scope-tail")]
+
+
+def test_partition_requeue_preserves_retry_not_before_cooldown(monkeypatch, carrier_source):
+    """A final 429 response with a longer Retry-After preserves that boundary in the shared cooldown."""
+    monkeypatch.setattr(bcbs_mi_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0,))
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0,))
+    recorded_delays: list[float] = []
+    calls_by_count = {"attempts": 0}
+
+    def handler(_url):
+        calls_by_count["attempts"] += 1
+        if calls_by_count["attempts"] <= 2:
+            return 429, {directory.SOURCE_RETRY_AFTER_FIELD: 45}, "http_429", 10
+        entries = [{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|after-429"}}]
+        return 200, _search_bundle(entries, next_url=None), None, 10
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    async def _run():
+        req = _plan_request(
+            carrier_source,
+            harness,
+            "Organization",
+            directory.ProviderDirectoryOrganization,
+            partitions=[{"id": "org-off-0", "n": None, "st": 0, "en": 10, "o": 0, "p": 0, "r": 0, "s": "a"}],
+            page_count=10,
+            run_id="run-429-retry-after",
+        )
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+
+        def record_throttle(delay_seconds: float) -> None:
+            recorded_delays.append(delay_seconds)
+
+        runner.runtime.cooldown_gate.record_throttle = record_throttle
+        return await runner.execute_scan()
+
+    outcome = asyncio.run(_run())
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert any(delay >= 40.0 for delay in recorded_delays)
+    assert harness.persisted_records == [("Organization", "after-429")]

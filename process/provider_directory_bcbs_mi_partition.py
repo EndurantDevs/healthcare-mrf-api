@@ -23,12 +23,14 @@ _SUSPECT_TIMEOUT_MS = 5800
 _JWT_REFRESH_AGE_SECONDS = 45 * 60.0
 _MAX_COMMIT_BATCH_ROWS = 4000
 _WORKER_FLUSH_THRESHOLD_ROWS = 1000
-_MAX_COMMITTED_ID_CACHE = 3_000_000
+_MAX_COMMITTED_ID_CACHE = 8_000_000
 _PROGRESS_LOG_PARTITION_INTERVAL = 10
 _PROGRESS_LOG_ROW_INTERVAL = 50_000
 _MAX_ACTIVE_RUNTIMES = 4
 _COOLDOWN_DEFERRED_ERROR = "bcbs_mi_cooldown_deferred"
 _MAX_CONSECUTIVE_EXCLUDED_PAGES = 10
+_MAX_PARTITION_TRANSIENT_RETRIES = 4
+_EMPTY_RETRY_FALLBACK_COUNTS_BY_ATTEMPT = {2: 25, 3: 10, 4: 10}
 
 
 @dataclass
@@ -147,6 +149,7 @@ class _PartitionCursor:
     rows: int
     jwt_next_url: str | None = None
     jwt_minted_at: float = 0.0
+    jwt_page_count: int | None = None
     buffered_by_model: dict[type, list[dict[str, Any]]] = field(default_factory=dict)
     buffered_primary_count: int = 0
     buffered_total_count: int = 0
@@ -186,94 +189,20 @@ class _PendingFlush:
     outcome_future: asyncio.Future[None]
 
 
-def validate_partition_plan(plan: Any, resource_type: str, page_count_cap: int) -> dict[str, Any]:
-    """Validate a persisted BCBSM partition checkpoint plan before resuming."""
-    if (
-        not isinstance(plan, dict)
-        or plan.get("version") != 1
-        or plan.get("resource_type") != resource_type
-        or type(plan.get("page_count")) is not int
-        or not 1 <= plan["page_count"] <= page_count_cap
-        or not isinstance(plan.get("partitions"), list)
-        or not plan["partitions"]
-    ):
-        raise ValueError("bcbs_mi_partition_plan_invalid")
-    seen_ids: set[str] = set()
-    for part in plan["partitions"]:
-        if (
-            not isinstance(part, dict)
-            or not isinstance(part.get("id"), str)
-            or not part["id"]
-            or part["id"] in seen_ids
-            or part.get("s") not in {"a", "c"}
-            or type(part.get("st")) is not int
-            or part["st"] < 0
-            or (part.get("en") is not None and (type(part.get("en")) is not int or part["en"] <= part["st"]))
-            or type(part.get("o")) is not int
-            or part["o"] < part["st"]
-            or type(part.get("p")) is not int
-            or part["p"] < 0
-            or type(part.get("r")) is not int
-            or part["r"] < 0
-        ):
-            raise ValueError("bcbs_mi_partition_plan_invalid")
-        if part.get("n") is not None and not bcbs_mi.is_healthsparq_id(part["n"]):
-            raise ValueError("bcbs_mi_partition_plan_invalid")
-        seen_ids.add(part["id"])
-    return plan
+@dataclass
+class _VerifiedPage:
+    primary: list[dict[str, Any]] = field(default_factory=list)
+    included: list[dict[str, Any]] = field(default_factory=list)
+    resolved_next: str | None = None
+    page_url: str = ""
+    requested_page_count: int = 1
+    raw_primary_count: int = 0
+    is_verified_end: bool = False
+    failure: _PageFetchOutcome | None = None
 
 
-def _build_offset_partitions(
-    *,
-    prefix: str,
-    network_raw_id: str | None,
-    ceiling: int,
-    window_size: int = bcbs_mi.WINDOW_SIZE,
-) -> list[dict[str, Any]]:
-    """Split [0, ceiling] into bounded offset windows plus an open-ended tail window."""
-    if ceiling <= window_size:
-        return [
-            {
-                "id": f"{prefix}-off-0",
-                "n": network_raw_id,
-                "st": 0,
-                "en": None,
-                "o": 0,
-                "p": 0,
-                "r": 0,
-                "s": "a",
-            }
-        ]
-    partitions: list[dict[str, Any]] = []
-    start = 0
-    while start + window_size < ceiling:
-        end = start + window_size
-        partitions.append(
-            {
-                "id": f"{prefix}-off-{start}",
-                "n": network_raw_id,
-                "st": start,
-                "en": end,
-                "o": start,
-                "p": 0,
-                "r": 0,
-                "s": "a",
-            }
-        )
-        start = end
-    partitions.append(
-        {
-            "id": f"{prefix}-off-{start}",
-            "n": network_raw_id,
-            "st": start,
-            "en": None,
-            "o": start,
-            "p": 0,
-            "r": 0,
-            "s": "a",
-        }
-    )
-    return partitions
+validate_partition_plan = bcbs_mi.validate_partition_plan
+_build_offset_partitions = bcbs_mi.build_offset_partitions
 
 
 async def _is_stopped_during_sleep(stop_event: asyncio.Event, delay_seconds: float) -> bool:
@@ -322,6 +251,7 @@ class BcbsMiPartitionRunner:
         self.fatal_diagnostic_by_field: dict[str, Any] | None = None
         self.is_deadline_reached = False
         self.retry_not_before: str | None = None
+        self.retry_counts_by_part_id: dict[str, int] = {}
 
     def _plan_totals(self) -> tuple[int, int]:
         partitions = self.plan_by_field.get("partitions") or []
@@ -980,6 +910,13 @@ class BcbsMiPartitionRunner:
         self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
         return None
 
+    def _is_committed_raw_resource(self, raw_resource: dict[str, Any]) -> bool:
+        raw_rt = raw_resource.get("resourceType")
+        raw_id = raw_resource.get("id")
+        if not isinstance(raw_rt, str) or not isinstance(raw_id, str):
+            return False
+        return (raw_rt, bcbs_mi.normalize_id(raw_id)) in self.runtime.committed_ids
+
     def _parse_and_buffer(
         self,
         cursor: _PartitionCursor,
@@ -990,9 +927,13 @@ class BcbsMiPartitionRunner:
         source_id = self.request.source_record["source_id"]
         primary_parsed = 0
         for entry in primary_entries:
+            raw_res = entry["resource"]
+            if not self.request.retain_rows and self._is_committed_raw_resource(raw_res):
+                primary_parsed += 1
+                continue
             parsed = self.directory.parse_fhir_resource(
                 source_id,
-                entry["resource"],
+                raw_res,
                 resource_url=self.directory._clean_text(entry.get("fullUrl")),
                 acquisition=self.directory._rest_bundle_acquisition(entry, page_url, self.request.source_record),
                 run_id=self.request.run_id,
@@ -1005,12 +946,8 @@ class BcbsMiPartitionRunner:
                 primary_parsed += 1
         for entry in included_entries:
             raw_res = entry["resource"]
-            raw_rt = raw_res.get("resourceType")
-            raw_id = raw_res.get("id")
-            if isinstance(raw_rt, str) and isinstance(raw_id, str):
-                norm_id = bcbs_mi.normalize_id(raw_id)
-                if (raw_rt, norm_id) in self.runtime.committed_ids:
-                    continue
+            if self._is_committed_raw_resource(raw_res):
+                continue
             parsed = self.directory.parse_fhir_resource(
                 source_id,
                 raw_res,
@@ -1161,78 +1098,111 @@ class BcbsMiPartitionRunner:
             raise
         await pending.outcome_future
 
-    def _build_current_url(self, cursor: _PartitionCursor, *, should_force_direct: bool = False) -> tuple[str, bool]:
+    def _build_current_url(
+        self, cursor: _PartitionCursor, *, should_force_direct: bool = False, page_count_override: int | None = None
+    ) -> tuple[str, bool, int]:
         """Return active JWT next URL when fresh, else mint a deterministic offset URL."""
-        now = time.monotonic()
+        plan_page_count = int(self.plan_by_field["page_count"])
         if (
             not should_force_direct
+            and page_count_override is None
             and cursor.jwt_next_url is not None
-            and (now - cursor.jwt_minted_at) < _JWT_REFRESH_AGE_SECONDS
+            and (time.monotonic() - cursor.jwt_minted_at) < _JWT_REFRESH_AGE_SECONDS
         ):
-            return cursor.jwt_next_url, True
-        page_count = int(self.plan_by_field["page_count"])
-        end_offset = cursor.part["en"]
-        if end_offset is not None:
-            remaining = max(1, end_offset - cursor.offset)
-            page_count = min(page_count, remaining)
-        direct_url = bcbs_mi.build_partition_url(
+            return cursor.jwt_next_url, True, (cursor.jwt_page_count or plan_page_count)
+        page_count = min(plan_page_count, page_count_override) if page_count_override is not None else plan_page_count
+        if cursor.part["en"] is not None:
+            page_count = min(page_count, max(1, cursor.part["en"] - cursor.offset))
+        url = bcbs_mi.build_partition_url(
+            self.request.resource_type, offset=cursor.offset, page_count=page_count, network_raw_id=cursor.part["n"]
+        )
+        return url, False, page_count
+
+    async def _is_lightweight_empty_confirmed(self, cursor: _PartitionCursor) -> bool:
+        """Verify a slow empty page with two lightweight no-_include probes at the exact same offset."""
+        url = bcbs_mi.build_partition_url(
             self.request.resource_type,
             offset=cursor.offset,
-            page_count=page_count,
+            page_count=1,
             network_raw_id=cursor.part["n"],
-            include_related=True,
+            include_related=False,
         )
-        return direct_url, False
+        for probe_index in range(2):
+            outcome = await self._fetch_url(
+                url, cursor_key=f"{self.request.resource_type}:{cursor.part['id']}:lw{probe_index}", is_data_page=True
+            )
+            self.source_fetch_elapsed_ms += outcome.elapsed_ms
+            if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
+                return False
+            primary, _included = self._extract_hs_entries(outcome.bundle)
+            try:
+                resolved_next = bcbs_mi.next_link(self.directory, self.request.source_record, url, outcome.bundle)
+            except ValueError:
+                return False
+            if primary or resolved_next is not None or outcome.elapsed_ms >= _SUSPECT_TIMEOUT_MS:
+                return False
+        return True
 
-    async def _fetch_verified_page(
-        self,
-        cursor: _PartitionCursor,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None, str, bool, _PageFetchOutcome | None]:
+    def _empty_retry_page_count(self, empty_retry: int) -> int | None:
+        plan_page_count = int(self.plan_by_field["page_count"])
+        fallback = _EMPTY_RETRY_FALLBACK_COUNTS_BY_ATTEMPT.get(empty_retry)
+        return fallback if fallback is not None and plan_page_count > fallback else None
+
+    def _decode_bundle_page(self, bundle: dict[str, Any], page_url: str, requested_count: int) -> _VerifiedPage | None:
+        raw_entries = self.directory._bundle_entries(bundle)
+        primary, included = self._extract_hs_entries(bundle)
+        raw_primary = sum(
+            1
+            for entry in raw_entries
+            if (entry.get("resource") or {}).get("resourceType") == self.request.resource_type
+        )
+        try:
+            resolved_next = bcbs_mi.next_link(self.directory, self.request.source_record, page_url, bundle)
+        except ValueError as exc:
+            err = _PageFetchOutcome(None, None, str(exc), 0)
+            return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
+        if primary:
+            return _VerifiedPage(primary, included, resolved_next, page_url, requested_count, raw_primary)
+        if raw_entries and resolved_next is not None:
+            if resolved_next == page_url:
+                err = _PageFetchOutcome(None, None, "bcbs_mi_excluded_page_loop", 0)
+                return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
+            return _VerifiedPage([], included, resolved_next, page_url, requested_count, raw_primary)
+        if raw_primary >= requested_count:
+            return _VerifiedPage([], included, None, page_url, requested_count, raw_primary)
+        return None
+
+    async def _fetch_verified_page(self, cursor: _PartitionCursor) -> _VerifiedPage:
         """Fetch one page and verify empty HTTP 200 responses against silent gateway timeouts."""
         part = cursor.part
-        end_offset = part["en"]
-        is_bounded_window = end_offset is not None and cursor.offset < end_offset
+        is_bounded_window = part["en"] is not None and cursor.offset < part["en"]
         confirmed_fast_empties = 0
         should_force_direct = False
         for empty_retry in range(len(_FALSE_EMPTY_RETRY_DELAYS) + 1):
-            page_url, used_jwt = self._build_current_url(cursor, should_force_direct=should_force_direct)
-            cursor_key = f"{self.request.resource_type}:{part['id']}"
-            if empty_retry > 0:
-                cursor_key = f"{cursor_key}:e{empty_retry}"
+            page_url, used_jwt, requested_count = self._build_current_url(
+                cursor,
+                should_force_direct=should_force_direct,
+                page_count_override=self._empty_retry_page_count(empty_retry),
+            )
+            cursor_key = f"{self.request.resource_type}:{part['id']}" + (f":e{empty_retry}" if empty_retry else "")
             outcome = await self._fetch_url(page_url, cursor_key=cursor_key, is_data_page=True)
             self.source_fetch_elapsed_ms += outcome.elapsed_ms
             if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
                 if used_jwt and outcome.status_code in {400, 401, 403} and not outcome.is_deadline:
-                    cursor.jwt_next_url = None
-                    should_force_direct = True
+                    cursor.jwt_next_url, cursor.jwt_page_count, should_force_direct = None, None, True
                     continue
-                return [], [], None, page_url, False, outcome
-            primary, included = self._extract_hs_entries(outcome.bundle)
-            try:
-                resolved_next = bcbs_mi.next_link(self.directory, self.request.source_record, page_url, outcome.bundle)
-            except ValueError as exc:
-                return [], [], None, page_url, False, _PageFetchOutcome(None, None, str(exc), 0)
-            if primary:
-                return primary, included, resolved_next, page_url, False, None
-            raw_entries = self.directory._bundle_entries(outcome.bundle)
-            if raw_entries and resolved_next is not None:
-                if resolved_next == page_url:
-                    return [], [], None, page_url, False, _PageFetchOutcome(None, None, "bcbs_mi_excluded_page_loop", 0)
-                return [], included, resolved_next, page_url, False, None
-            # Zero HealthSparq rows returned on HTTP 200: distinguish real end from silent ~6.2s gateway timeout.
-            cursor.jwt_next_url = None
-            should_force_direct = True
-            if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS:
-                confirmed_fast_empties += 1
-            else:
-                confirmed_fast_empties = 0
-            required_confirmations = 3 if is_bounded_window else 2
-            if confirmed_fast_empties >= required_confirmations:
-                return [], [], None, page_url, True, None
+                return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=outcome)
+            decoded = self._decode_bundle_page(outcome.bundle, page_url, requested_count)
+            if decoded is not None:
+                return decoded
+            cursor.jwt_next_url, cursor.jwt_page_count, should_force_direct = None, None, True
+            confirmed_fast_empties = confirmed_fast_empties + 1 if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS else 0
+            if confirmed_fast_empties >= (3 if is_bounded_window else 2):
+                return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
             if empty_retry >= len(_FALSE_EMPTY_RETRY_DELAYS):
                 break
             _LOGGER.info(
-                "BCBSM empty HTTP 200 verification retry: resource=%s part=%s offset=%s elapsed=%sms attempt=%s/%s",
+                "BCBSM empty HTTP 200 retry: resource=%s part=%s offset=%s ms=%s attempt=%s/%s",
                 self.request.resource_type,
                 part["id"],
                 cursor.offset,
@@ -1241,73 +1211,174 @@ class BcbsMiPartitionRunner:
                 len(_FALSE_EMPTY_RETRY_DELAYS),
             )
             if await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[empty_retry]):
-                return [], [], None, page_url, False, _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
-        return [], [], None, "", False, _PageFetchOutcome(None, None, "bcbs_mi_false_empty_exhausted", 0)
+                err = _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
+                return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
+        if await self._is_lightweight_empty_confirmed(cursor):
+            return _VerifiedPage(is_verified_end=True)
+        return _VerifiedPage(failure=_PageFetchOutcome(None, None, "bcbs_mi_false_empty_exhausted", 0))
 
-    def _record_partition_failure(self, failure: _PageFetchOutcome) -> None:
+    def _is_requeueable_partition_failure(self, part: dict[str, Any], failure: _PageFetchOutcome) -> bool:
+        if (
+            failure.is_deadline
+            or failure.error == "bcbs_mi_scan_stopped"
+            or self.retry_counts_by_part_id.get(part["id"], 0) >= _MAX_PARTITION_TRANSIENT_RETRIES
+        ):
+            return False
+        return failure.error in {"bcbs_mi_false_empty_exhausted", "bcbs_mi_transient_exhausted"} or self._is_retryable(
+            failure.status_code, failure.error, is_data_page=True
+        )
+
+    def _requeue_cooldown_seconds(self, failure: _PageFetchOutcome) -> float:
+        cooldown = max(_FALSE_EMPTY_RETRY_DELAYS, default=0.0)
+        if not failure.retry_not_before:
+            return cooldown
+        try:
+            boundary = datetime.datetime.fromisoformat(failure.retry_not_before.replace("Z", "+00:00"))
+        except ValueError:
+            return cooldown
+        if boundary.tzinfo is None:
+            return cooldown
+        rnb_delay = (boundary.astimezone(datetime.UTC) - datetime.datetime.now(datetime.UTC)).total_seconds()
+        return max(cooldown, rnb_delay)
+
+    def _handle_partition_failure(self, part: dict[str, Any], offset: int, failure: _PageFetchOutcome) -> None:
+        if self._is_requeueable_partition_failure(part, failure):
+            cooldown = self._requeue_cooldown_seconds(failure)
+            deadline_outcome = self._deadline_outcome_for_delay(cooldown, 0)
+            if deadline_outcome is not None:
+                self._record_partition_failure(
+                    _PageFetchOutcome(
+                        None,
+                        None,
+                        None,
+                        0,
+                        is_deadline=True,
+                        retry_not_before=failure.retry_not_before or deadline_outcome.retry_not_before,
+                    ),
+                    part_id=part["id"],
+                    offset=offset,
+                )
+                return
+            part_id = part["id"]
+            attempt = self.retry_counts_by_part_id.get(part_id, 0) + 1
+            self.retry_counts_by_part_id[part_id] = attempt
+            if cooldown > 0:
+                self.runtime.cooldown_gate.record_throttle(cooldown)
+            _LOGGER.warning(
+                "BCBSM partition retry %s/%s: resource=%s part=%s offset=%s error=%s status=%s cooldown=%.1fs",
+                attempt,
+                _MAX_PARTITION_TRANSIENT_RETRIES,
+                self.request.resource_type,
+                part_id,
+                offset,
+                failure.error,
+                failure.status_code,
+                cooldown,
+            )
+            self.active_queue.put_nowait(part)
+            return
+        self._record_partition_failure(failure, part_id=part["id"], offset=offset)
+
+    def _record_partition_failure(
+        self, failure: _PageFetchOutcome, *, part_id: str | None = None, offset: int | None = None
+    ) -> None:
         if failure.is_deadline:
             self.is_deadline_reached = True
         elif failure.error != "bcbs_mi_scan_stopped":
             self.fatal_error = self.fatal_error or (failure.error or f"http_{failure.status_code}")
             self.fatal_diagnostic_by_field = self.fatal_diagnostic_by_field or failure.diagnostic_by_field
+            _LOGGER.warning(
+                "BCBSM partition fatal: resource=%s part=%s offset=%s error=%s status=%s",
+                self.request.resource_type,
+                part_id,
+                offset,
+                failure.error,
+                failure.status_code,
+            )
         self.retry_not_before = self.retry_not_before or failure.retry_not_before
         self.stop_event.set()
 
-    async def _run_partition(self, part: dict[str, Any]) -> None:
-        cursor = _PartitionCursor.from_part(part)
+    def _is_partition_complete_after_page(
+        self, cursor: _PartitionCursor, part: dict[str, Any], page: _VerifiedPage
+    ) -> bool:
         plan_page_count = int(self.plan_by_field["page_count"])
         end_offset = part["en"]
-        seen_excluded_urls: set[str] = set()
+        self.retry_counts_by_part_id.pop(part["id"], None)
+        effective_primary = page.primary
+        if end_offset is not None and cursor.offset + len(page.primary) > end_offset:
+            effective_primary = page.primary[: max(0, end_offset - cursor.offset)]
+        parsed_count = self._parse_and_buffer(cursor, effective_primary, page.included, page.page_url)
+        cursor.offset += len(effective_primary)
+        cursor.pages += 1
+        cursor.rows += parsed_count
+        cursor.added_pages += 1
+        cursor.added_primary_rows += parsed_count
+        is_window_end = end_offset is not None and cursor.offset >= end_offset
+        is_natural_end = page.resolved_next is None and page.raw_primary_count < page.requested_page_count
+        if is_window_end or is_natural_end:
+            return True
+        can_reuse_jwt = (
+            page.resolved_next is not None
+            and page.requested_page_count >= plan_page_count
+            and (end_offset is None or end_offset - cursor.offset >= plan_page_count)
+        )
+        cursor.jwt_next_url, cursor.jwt_page_count = (
+            (page.resolved_next, page.requested_page_count) if can_reuse_jwt else (None, None)
+        )
+        if can_reuse_jwt:
+            cursor.jwt_minted_at = time.monotonic()
+        return False
+
+    def _is_excluded_page_continuable(
+        self, cursor: _PartitionCursor, end_offset: int | None, page: _VerifiedPage, seen_excluded_keys: set[str]
+    ) -> bool:
+        marker = page.resolved_next if page.resolved_next is not None else f"offset:{cursor.offset}"
+        if marker in seen_excluded_keys or len(seen_excluded_keys) >= _MAX_CONSECUTIVE_EXCLUDED_PAGES:
+            return False
+        seen_excluded_keys.add(marker)
+        self._parse_and_buffer(cursor, [], page.included, page.page_url)
+        cursor.pages += 1
+        cursor.added_pages += 1
+        if page.resolved_next is not None:
+            cursor.jwt_next_url = page.resolved_next
+            cursor.jwt_page_count = page.requested_page_count
+            cursor.jwt_minted_at = time.monotonic()
+        else:
+            step = page.raw_primary_count
+            if end_offset is not None:
+                step = min(step, max(0, end_offset - cursor.offset))
+            cursor.offset += step
+            cursor.jwt_next_url, cursor.jwt_page_count = None, None
+        return True
+
+    async def _run_partition(self, part: dict[str, Any]) -> None:
+        """Scan one offset partition to completion, requeuing transient failures without halting siblings."""
+        cursor = _PartitionCursor.from_part(part)
+        end_offset = part["en"]
+        seen_excluded_keys: set[str] = set()
         while not self.stop_event.is_set():
             if end_offset is not None and cursor.offset >= end_offset:
                 await self._flush_cursor(cursor, mark_complete=True)
                 return
-            primary, included, resolved_next, page_url, is_verified_end, failure = await self._fetch_verified_page(
-                cursor
-            )
-            if failure is not None:
+            page = await self._fetch_verified_page(cursor)
+            if page.failure is not None:
                 await self._flush_cursor(cursor, mark_complete=False)
-                self._record_partition_failure(failure)
+                self._handle_partition_failure(part, cursor.offset, page.failure)
                 return
-            if is_verified_end:
+            if page.is_verified_end:
                 await self._flush_cursor(cursor, mark_complete=True)
                 return
-            if not primary and resolved_next is not None:
-                if resolved_next in seen_excluded_urls or len(seen_excluded_urls) >= _MAX_CONSECUTIVE_EXCLUDED_PAGES:
+            if not page.primary:
+                if not self._is_excluded_page_continuable(cursor, end_offset, page, seen_excluded_keys):
                     await self._flush_cursor(cursor, mark_complete=False)
-                    self._record_partition_failure(_PageFetchOutcome(None, None, "bcbs_mi_excluded_page_loop", 0))
+                    err = _PageFetchOutcome(None, None, "bcbs_mi_excluded_page_loop", 0)
+                    self._record_partition_failure(err, part_id=part["id"], offset=cursor.offset)
                     return
-                seen_excluded_urls.add(resolved_next)
-                self._parse_and_buffer(cursor, [], included, page_url)
-                cursor.pages += 1
-                cursor.added_pages += 1
-                cursor.jwt_next_url = resolved_next
-                cursor.jwt_minted_at = time.monotonic()
                 continue
-            seen_excluded_urls.clear()
-            effective_primary = primary
-            if end_offset is not None and cursor.offset + len(primary) > end_offset:
-                effective_primary = primary[: max(0, end_offset - cursor.offset)]
-            parsed_count = self._parse_and_buffer(cursor, effective_primary, included, page_url)
-            cursor.offset += len(effective_primary)
-            cursor.pages += 1
-            cursor.rows += parsed_count
-            cursor.added_pages += 1
-            cursor.added_primary_rows += parsed_count
-            is_window_end = end_offset is not None and cursor.offset >= end_offset
-            is_natural_end = (
-                resolved_next is None
-                and len(primary) < plan_page_count
-                and (end_offset is None or cursor.offset >= end_offset)
-            )
-            if is_window_end or is_natural_end:
+            seen_excluded_keys.clear()
+            if self._is_partition_complete_after_page(cursor, part, page):
                 await self._flush_cursor(cursor, mark_complete=True)
                 return
-            if resolved_next is not None and (end_offset is None or end_offset - cursor.offset >= plan_page_count):
-                cursor.jwt_next_url = resolved_next
-                cursor.jwt_minted_at = time.monotonic()
-            else:
-                cursor.jwt_next_url = None
             if cursor.buffered_total_count >= _WORKER_FLUSH_THRESHOLD_ROWS:
                 await self._flush_cursor(cursor, mark_complete=False)
         if cursor.buffered_total_count > 0 or cursor.added_pages > 0:
