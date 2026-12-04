@@ -100,11 +100,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 52 |" in rendered_document
+    assert "| Acquisition-configured | 56 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 67 |" in rendered_document
+    assert "| Total tracked | 71 |" in rendered_document
     assert (
         "SelectHealth Provider Directory (`selecthealth`) | Acquisition-configured | None | REST" in rendered_document
     )
@@ -116,10 +116,14 @@ def test_rendered_inventory_summary_and_access_requirements():
         "Blue Cross Blue Shield of Michigan (`bcbs-michigan`) | Acquisition-configured | None | REST"
         in rendered_document
     )
-    assert (
-        "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`) | Acquisition-configured | None | REST"
-        in rendered_document
-    )
+    for carrier_entry in (
+        "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`)",
+        "CareFirst BlueCross BlueShield Medicare Advantage (`carefirst-mapd`)",
+        "CareFirst BlueCross BlueShield Employer Group Waiver Plan (`carefirst-egwp`)",
+        "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime (`carefirst-dsnp`)",
+        "CareFirst BlueCross BlueShield Community Health Plan Maryland (`carefirst-chpmd`)",
+    ):
+        assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document
     assert (
         "Aetna Commercial/Medicare (`aetna-commercial-medicare`) | Acquisition-configured | OAuth2 client credentials | Required"

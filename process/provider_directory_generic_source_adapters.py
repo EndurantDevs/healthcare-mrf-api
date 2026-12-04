@@ -786,9 +786,13 @@ def resource_scan_types(directory, source_record, resource_types, options):
     is_bulk = directory.bulk_parallel.is_bulk_scan(directory, source_record, options)
     supported = directory._source_supported_resource_types(source_record)
     factory = _FACTORY.get()
+    is_carefirst_index_dependent = directory.source_selection.carefirst.is_organization_network_index_required(
+        directory, source_record
+    )
     include_role = (
         options.deferred_materialization
         and "PractitionerRole" in resource_types
+        and not is_carefirst_index_dependent
         and directory.is_source_storage_required()
         and getattr(factory, "storage_binding", None) is not None
         and not directory._needs_practitioner_role_reverse_lookup(source_record, "PractitionerRole")
@@ -805,7 +809,9 @@ def resource_scan_types(directory, source_record, resource_types, options):
     return tuple(
         resource_type
         for resource_type in directory._source_resource_fetch_order(source_record, list(resource_types))
-        if (supported is None or resource_type in supported) and (resource_type != "PractitionerRole" or include_role)
+        if (supported is None or resource_type in supported)
+        and (resource_type != "PractitionerRole" or include_role)
+        and (not is_carefirst_index_dependent or resource_type != "OrganizationAffiliation")
     )
 
 

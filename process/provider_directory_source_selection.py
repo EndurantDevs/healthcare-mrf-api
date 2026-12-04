@@ -24,6 +24,8 @@ from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
+from process import provider_directory_carefirst as carefirst
+from process import provider_directory_christus as christus
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -40,6 +42,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
+    *carefirst.API_BASES,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -80,6 +83,7 @@ def full_refresh_page_counts(directory):
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
+        **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -97,6 +101,11 @@ def resource_timeout_mins(directory):
         },
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
+        **{
+            (base, resource_type): carefirst.REQUEST_TIMEOUT_SECONDS
+            for base in carefirst.API_BASES
+            for resource_type in carefirst.RESOURCES
+        },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -838,6 +847,7 @@ def open_source_request(directory, request, *, timeout):
         QUALIFICATION_API_BASE.get() is None
         and not directory._has_fhir_continuation_query(request.full_url)
         and not is_credentialed
+        and not carefirst.is_request_url(request.full_url)
     ):
         return directory.christus.open_source_request(request, timeout=timeout, context=context)
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoQualificationRedirects())
@@ -1188,6 +1198,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or bcbs_la.is_source(directory, source_record)
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
+        or carefirst.is_source(directory, source_record)
     )
 
 
@@ -1199,6 +1210,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_mi.is_source(directory, source_record):
         return await bcbs_mi.fetch_gzip_json(directory, source_record, url, timeout=timeout)
+    if carefirst.is_source(directory, source_record):
+        return await carefirst.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )
@@ -1530,3 +1543,42 @@ def selected_dataset_resources(directory, source_records, requested_resources):
     if eligible_resources is None:
         return unique_requested_resources
     return [resource_type for resource_type in unique_requested_resources if resource_type in eligible_resources]
+
+
+def normalize_resource_and_url(
+    source_id: str,
+    resource: dict[str, Any],
+    resource_url: str | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Dispatch source-scoped resource and fullUrl normalization before FHIR parsing."""
+    if source_id == bcbs_mi.SOURCE_ID:
+        return bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
+    if carefirst.lob_for_source_id(source_id) is not None:
+        return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
+    return resource, resource_url
+
+
+def resolved_source_next_url(api_base: str | None, current_url: str, next_link: str) -> str | None:
+    """Resolve source-specific continuation links before generic urljoin normalization."""
+    if carefirst.is_api_base(api_base):
+        assert api_base is not None
+        return carefirst.resolved_next_url(api_base, current_url, next_link)
+    if api_base == christus.API_BASE:
+        return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
+    return None
+
+
+async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request_fields: Any) -> Any:
+    """Prepare CareFirst network indexes and route partitioned checkpoint scans."""
+    if carefirst.is_source(directory, request_fields["source_record"]):
+        blocked = await carefirst.prepare_network_index(
+            directory,
+            source_record=request_fields["source_record"],
+            resource_type=request_fields["resource_type"],
+            model=request_fields["model"],
+            checkpoint_context=request_fields["checkpoint_context"],
+            resume_state=request_fields["resume_state"],
+        )
+        if blocked is not None:
+            return blocked
+    return await bcbs_mi.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)

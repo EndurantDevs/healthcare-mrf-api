@@ -7345,7 +7345,7 @@ def parse_fhir_resource(
     normalize_location_contacts: bool = True,
 ) -> tuple[type, dict[str, Any]] | None:
     """Parse fhir resource into normalized provider-directory records."""
-    resource, resource_url = source_selection.bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
+    resource, resource_url = source_selection.normalize_resource_and_url(source_id, resource, resource_url)
     base = _fhir_resource_base_fields(source_id, resource, resource_url, acquisition, run_id)
     resource_type = resource.get("resourceType")
     if resource_type == "InsurancePlan":
@@ -41361,10 +41361,10 @@ def _resolved_fhir_next_url(
     )
     if census_page_url is not None:
         return census_page_url
+    if (source_next_url := source_selection.resolved_source_next_url(api_base, current_url, next_link)) is not None:
+        return source_next_url
     next_url = urllib.parse.urljoin(current_url, next_link)
     parsed_next = urllib.parse.urlsplit(next_url)
-    if api_base == christus.API_BASE:
-        return christus.resolved_christus_next_url(current_url, next_url)
     if api_base in FHIR_OFFSET_PAGINATION_BASES:
         return _resolved_offset_next_url(api_base, current_url, next_url)
     if api_base == AETNA_PROVIDER_DIRECTORY_DATA_BASE:
@@ -51673,7 +51673,7 @@ async def _fetch_resource_rows(
         else _env_int("HLTHPRT_PROVIDER_DIRECTORY_MAX_FULL_PAGES", DEFAULT_FULL_REFRESH_MAX_PAGES)
     )
     if checkpoint_context and checkpoint_start_url and per_resource_limit <= 0 and page_limit <= 0:
-        partitioned = await source_selection.bcbs_mi.dispatch_partitioned(
+        partitioned = await source_selection.dispatch_resource_scan(
             sys.modules[__name__],
             is_anthem_source=is_anthem_source,
             source_record=source_record,
