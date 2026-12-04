@@ -1158,3 +1158,211 @@ async def test_anthem_bidirectional_group_commit_drains_deferred_same_network(mo
     assert asc_pending.outcome_future.done() and asc_pending.outcome_future.result() == ("done", None)
     assert desc_pending.outcome_future.done() and desc_pending.outcome_future.result() == ("done", None)
     assert part_by_field["s"] == "c" and part_by_field["m"] is True and written_batches == [["r-2"]]
+
+
+def test_halved_page_count_url():
+    """Halve `_count` on validated Anthem URLs while preserving offset, sort, and network scope."""
+    network_url = f"{BASE}/PractitionerRole?_count=1000&_offset=1000&_sort=_id&network=Organization%2Fnet-a"
+    halved_url = anthem.halved_page_count_url(
+        network_url,
+        "PractitionerRole",
+        1000,
+        expected_sort="_id",
+        required_extra={"network": "Organization/net-a"},
+    )
+    assert halved_url == (f"{BASE}/PractitionerRole?_count=500&_offset=1000&_sort=_id&network=Organization%2Fnet-a")
+    min_url = f"{BASE}/PractitionerRole?_count=1&_offset=1000&_sort=-_id&network=Organization%2Fnet-a"
+    assert (
+        anthem.halved_page_count_url(
+            min_url,
+            "PractitionerRole",
+            1000,
+            expected_sort="-_id",
+            required_extra={"network": "Organization/net-a"},
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="untrusted_anthem_pagination_link"):
+        anthem.halved_page_count_url(
+            "https://evil.example/PractitionerRole?_count=1000&_sort=_id&network=Organization%2Fnet-a",
+            "PractitionerRole",
+            1000,
+            expected_sort="_id",
+            required_extra={"network": "Organization/net-a"},
+        )
+
+
+def test_oversized_response_errors_not_transient():
+    """Never classify deterministic wire or decoded body limits as transient throttles."""
+    request = anthem_partition.AnthemPartitionRequest(
+        source_record=_source(),
+        resource_type="PractitionerRole",
+        model=object(),
+        checkpoint_context=None,
+        checkpoint_start_url=f"{BASE}/PractitionerRole",
+        resume_state=None,
+        page_count=1000,
+        timeout=60,
+        deadline_at=None,
+        run_id="run-oversized-check",
+        row_batch_handler=None,
+    )
+    for oversized_error in (
+        "provider_directory_response_decoded_limit_exceeded",
+        "provider_directory_response_wire_limit_exceeded",
+    ):
+        assert not importer._is_transient_source_fetch_failure(None, oversized_error)
+        should_retry, delay = anthem_partition._classify_retryable_failure(
+            importer,
+            request,
+            0,
+            (None, None, oversized_error, 50, False),
+            is_data_page=True,
+        )
+        assert not should_retry and delay == 0.0
+
+
+@pytest.mark.asyncio
+async def test_anthem_partition_halves_oversized_page(monkeypatch):
+    """Halve `_count` locally on decoded-limit hits without triggering the shared cooldown gate."""
+    roles_by_network = {"net-a": [f"a-{idx:02d}" for idx in range(6)]}
+    mock_server = _make_mock_anthem_server(roles_by_network)
+    seen_urls: list[str] = []
+
+    async def fetch_with_size_cap(source_record, url: str, **kwargs):
+        seen_urls.append(url)
+        if "_count=4" in url and "PractitionerRole" in url and "_summary=count" not in url:
+            return None, None, "provider_directory_response_decoded_limit_exceeded", 15
+        return mock_server(source_record, url, **kwargs)
+
+    written_ids: list[str] = []
+
+    async def record_write(_model, batch_rows):
+        written_ids.extend(entity["resource_id"] for entity in batch_rows)
+        return len(batch_rows)
+
+    monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 100)
+    monkeypatch.setattr(anthem, "network_partition_concurrency", lambda: 2)
+    monkeypatch.setitem(importer.PREFERRED_FULL_REFRESH_PAGE_COUNT_BY_BASE, BASE, 4)
+    monkeypatch.setattr(importer, "_fetch_source_json", fetch_with_size_cap)
+    monkeypatch.setattr(
+        importer,
+        "_load_or_initialize_pagination_checkpoint",
+        AsyncMock(return_value=_fresh_state("PractitionerRole", 4)),
+    )
+    monkeypatch.setattr(importer, "_save_pagination_checkpoint", AsyncMock())
+    monkeypatch.setattr(importer, "source_checkpoint_transaction", lambda *_args, **_kwargs: nullcontext())
+
+    outcome = await importer._fetch_resource_rows(
+        _source(),
+        "PractitionerRole",
+        per_resource_limit=0,
+        page_limit=0,
+        page_count=4,
+        timeout=5,
+        run_id="run-halve-partition",
+        row_batch_handler=record_write,
+        row_batch_size=4,
+        retain_rows=False,
+        pagination_checkpoint=_checkpoint_context(),
+    )
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert sorted(written_ids) == roles_by_network["net-a"]
+    assert any("_count=4" in url for url in seen_urls)
+    assert any("_count=2" in url for url in seen_urls)
+
+
+@pytest.mark.asyncio
+async def test_anthem_oversized_fallback_stops_at_one(monkeypatch):
+    """Propagate decoded-limit failure cleanly once `_count` cannot shrink below 1."""
+    gate = anthem_partition._SharedCooldownGate(has_prior_success=True)
+    requested_urls: list[str] = []
+
+    async def always_oversized(_source_record, url: str, **_kwargs):
+        requested_urls.append(url)
+        return None, None, "provider_directory_response_decoded_limit_exceeded", 10
+
+    monkeypatch.setattr(importer, "_fetch_source_json", always_oversized)
+    request = anthem_partition.AnthemPartitionRequest(
+        source_record=_source(),
+        resource_type="PractitionerRole",
+        model=object(),
+        checkpoint_context=None,
+        checkpoint_start_url=f"{BASE}/PractitionerRole",
+        resume_state=None,
+        page_count=4,
+        timeout=60,
+        deadline_at=None,
+        run_id="run-oversized-min",
+        row_batch_handler=None,
+        cooldown_gate=gate,
+    )
+    fallback_scope = anthem_partition._OversizedPageScope(
+        resource_type="PractitionerRole",
+        page_count_cap=4,
+        expected_sort="_id",
+        required_extra={"network": "Organization/net-a"},
+    )
+    start_url = f"{BASE}/PractitionerRole?_count=4&_offset=100&_sort=_id&network=Organization%2Fnet-a"
+    final_url, outcome = await anthem_partition._fetch_anthem_page_with_fallback(
+        importer,
+        request,
+        start_url,
+        fallback_scope,
+        seen_urls={start_url},
+    )
+    assert outcome.error == "provider_directory_response_decoded_limit_exceeded"
+    assert "_count=1&" in final_url
+    assert [url for url in requested_urls if "_count=" in url] == [
+        f"{BASE}/PractitionerRole?_count=4&_offset=100&_sort=_id&network=Organization%2Fnet-a",
+        f"{BASE}/PractitionerRole?_count=2&_offset=100&_sort=_id&network=Organization%2Fnet-a",
+        f"{BASE}/PractitionerRole?_count=1&_offset=100&_sort=_id&network=Organization%2Fnet-a",
+    ]
+    assert not gate.is_recovering and gate.throttle_generation == 0
+
+
+@pytest.mark.asyncio
+async def test_anthem_location_halves_oversized_page(monkeypatch):
+    """Halve `_count` cleanly on bidirectional Location scans when a page trips wire limits."""
+    location_ids = [f"loc-{idx:02d}" for idx in range(6)]
+    mock_server = _make_location_server(location_ids)
+    requested_urls: list[str] = []
+
+    async def fetch_locations(source_record, url: str, **kwargs):
+        requested_urls.append(url)
+        if "_count=4" in url and "Location" in url and "_summary=count" not in url:
+            return None, None, "provider_directory_response_wire_limit_exceeded", 12
+        return await mock_server(source_record, url, **kwargs)
+
+    written_ids: list[str] = []
+
+    async def record_write(_model, batch_rows):
+        written_ids.extend(entity["resource_id"] for entity in batch_rows)
+        return len(batch_rows)
+
+    monkeypatch.setitem(importer.PREFERRED_FULL_REFRESH_PAGE_COUNT_BY_BASE, BASE, 4)
+    monkeypatch.setattr(importer, "_fetch_source_json", fetch_locations)
+    monkeypatch.setattr(
+        importer,
+        "_load_or_initialize_pagination_checkpoint",
+        AsyncMock(return_value=_fresh_state("Location", 4)),
+    )
+    monkeypatch.setattr(importer, "_save_pagination_checkpoint", AsyncMock())
+    monkeypatch.setattr(importer, "source_checkpoint_transaction", lambda *_args, **_kwargs: nullcontext())
+
+    outcome = await importer._fetch_resource_rows(
+        _source(),
+        "Location",
+        per_resource_limit=0,
+        page_limit=0,
+        page_count=4,
+        timeout=5,
+        run_id="run-halve-location",
+        row_batch_handler=record_write,
+        row_batch_size=4,
+        retain_rows=False,
+        pagination_checkpoint=_checkpoint_context(),
+    )
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert sorted(written_ids) == location_ids
+    assert any("_count=2" in url for url in requested_urls)

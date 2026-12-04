@@ -286,13 +286,21 @@ def _is_valid_anthem_scan(scan):
     if type(scan) is not dict or type(scan.get("complete")) is not bool:
         return False
     state = scan.get("state")
-    if state not in {"fetching", "complete", "incomplete"} or scan["complete"] != (state == "complete"):
+    if state not in {"fetching", "retry_wait", "complete", "incomplete"} or scan["complete"] != (state == "complete"):
         return False
     scan_error = scan.get("error")
     if state == "complete":
         return scan_error is None and _has_valid_scan_counts(scan)
     if state == "incomplete":
         return type(scan_error) is str and bool(scan_error.strip()) and _has_valid_scan_counts(scan, is_optional=True)
+    if state == "retry_wait":
+        return (
+            type(scan_error) is str
+            and bool(scan_error.strip())
+            and type(scan.get("attempt")) is int
+            and scan["attempt"] >= 2
+            and _has_valid_scan_counts(scan, is_optional=True)
+        )
     has_recovered_attempt_error = type(scan_error) is str and type(scan.get("attempt")) is int and scan["attempt"] >= 2
     return scan_error is None or has_recovered_attempt_error
 

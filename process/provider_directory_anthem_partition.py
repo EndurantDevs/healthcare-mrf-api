@@ -9,6 +9,7 @@ import datetime
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -579,6 +580,72 @@ async def _fetch_anthem_page(
             retry_not_before = directory._retry_not_before_timestamp(datetime.datetime.now(datetime.UTC), delay)
             return PageFetchOutcome(None, None, None, total_elapsed_ms, True, retry_not_before)
     return PageFetchOutcome(None, None, "anthem_transient_exhausted", total_elapsed_ms, False, retry_not_before)
+
+
+@dataclass(frozen=True)
+class _OversizedPageScope:
+    resource_type: str
+    page_count_cap: int
+    expected_sort: str
+    required_extra: dict[str, str] | None = None
+
+
+def _halved_oversized_url(active_url: str, scope: _OversizedPageScope) -> str | None:
+    try:
+        return anthem.halved_page_count_url(
+            active_url,
+            scope.resource_type,
+            scope.page_count_cap,
+            expected_sort=scope.expected_sort,
+            required_extra=scope.required_extra,
+        )
+    except ValueError:
+        return None
+
+
+def _with_elapsed(outcome: PageFetchOutcome, total_elapsed_ms: int) -> PageFetchOutcome:
+    return PageFetchOutcome(
+        outcome.status_code,
+        outcome.bundle,
+        outcome.error,
+        total_elapsed_ms,
+        outcome.is_deadline,
+        outcome.retry_not_before,
+        outcome.diagnostic_by_field,
+    )
+
+
+async def _fetch_anthem_page_with_fallback(
+    directory,
+    request: AnthemPartitionRequest,
+    page_url: str,
+    scope: _OversizedPageScope,
+    *,
+    seen_urls: set[str] | None = None,
+    is_stale: Callable[[], bool] | None = None,
+) -> tuple[str, PageFetchOutcome]:
+    """Fetch one Anthem data page, halving `_count` locally when decoded or wire limits trip."""
+    active_url = page_url
+    total_elapsed_ms = 0
+    while True:
+        page_outcome = await _fetch_anthem_page(directory, request, active_url)
+        total_elapsed_ms += page_outcome.elapsed_ms
+        is_oversized = not page_outcome.is_deadline and page_outcome.error in fhir_response.OVERSIZED_RESPONSE_ERRORS
+        if not is_oversized or (is_stale is not None and is_stale()):
+            return active_url, _with_elapsed(page_outcome, total_elapsed_ms)
+        smaller_url = _halved_oversized_url(active_url, scope)
+        if smaller_url is None:
+            return active_url, _with_elapsed(page_outcome, total_elapsed_ms)
+        if seen_urls is not None and smaller_url in seen_urls:
+            return smaller_url, PageFetchOutcome(None, None, "pagination loop detected", total_elapsed_ms)
+        if seen_urls is not None:
+            seen_urls.add(smaller_url)
+        _LOGGER.warning(
+            "Anthem page exceeded size limit; halving page count: resource=%s error=%s",
+            scope.resource_type,
+            page_outcome.error,
+        )
+        active_url = smaller_url
 
 
 async def _fetch_summary_count(
@@ -1330,7 +1397,20 @@ class NetworkPartitionRunner:
             await self._flush_and_halt(cursor, page_url, error="pagination loop detected")
             return "stop"
         cursor.seen_urls.add(page_url)
-        page_outcome = await _fetch_anthem_page(self.directory, self.request, page_url)
+        fallback_scope = _OversizedPageScope(
+            resource_type="PractitionerRole",
+            page_count_cap=self.page_count_cap,
+            expected_sort="-_id" if cursor.is_descending else "_id",
+            required_extra={"network": f"Organization/{cursor.partition_by_field['n']}"},
+        )
+        fetched_url, page_outcome = await _fetch_anthem_page_with_fallback(
+            self.directory,
+            self.request,
+            page_url,
+            fallback_scope,
+            seen_urls=cursor.seen_urls,
+            is_stale=lambda: _is_cursor_stale(cursor),
+        )
         self.source_fetch_elapsed_ms += page_outcome.elapsed_ms
         if _is_cursor_stale(cursor):
             return "stop"
@@ -1342,14 +1422,14 @@ class NetworkPartitionRunner:
         ):
             await self._flush_and_halt(
                 cursor,
-                page_url,
+                fetched_url,
                 error=page_outcome.error or f"http_{page_outcome.status_code}",
                 is_deadline=page_outcome.is_deadline,
                 retry_not_before=page_outcome.retry_not_before,
                 diagnostic_by_field=page_outcome.diagnostic_by_field,
             )
             return "stop"
-        return await self._apply_fetched_page(cursor, page_url, page_outcome.bundle)
+        return await self._apply_fetched_page(cursor, fetched_url, page_outcome.bundle)
 
     async def _run_worker(self) -> None:
         plan_page_count = int(self.plan_by_field["page_count"])
@@ -1644,7 +1724,26 @@ class BidirectionalLocationRunner:
                 return "done"
             return "continue"
 
+    async def _fetch_arm_page(
+        self, url: str, *, is_descending: bool, seen_urls: set[str]
+    ) -> tuple[str, PageFetchOutcome]:
+        """Fetch one Location arm page with local `_count` halving on oversized payloads."""
+        fallback_scope = _OversizedPageScope(
+            resource_type="Location",
+            page_count_cap=self.page_count_cap,
+            expected_sort="-_id" if is_descending else "_id",
+        )
+        return await _fetch_anthem_page_with_fallback(
+            self.directory,
+            self.request,
+            url,
+            fallback_scope,
+            seen_urls=seen_urls,
+            is_stale=lambda: bool(self.plan_by_field["met"] or self.stop_event.is_set()),
+        )
+
     async def _run_arm(self, *, is_descending: bool) -> None:
+        """Advance one ascending or descending Location cursor until arms meet or halt."""
         arm_key = "desc" if is_descending else "asc"
         arm = self.plan_by_field[arm_key]
         if arm["s"] == "c":
@@ -1660,7 +1759,9 @@ class BidirectionalLocationRunner:
                 self.stop_event.set()
                 return
             seen_urls.add(url)
-            page_outcome = await _fetch_anthem_page(self.directory, self.request, url)
+            fetched_url, page_outcome = await self._fetch_arm_page(
+                url, is_descending=is_descending, seen_urls=seen_urls
+            )
             self.source_fetch_elapsed_ms += page_outcome.elapsed_ms
             if self.plan_by_field["met"] or self.stop_event.is_set():
                 return
@@ -1684,7 +1785,7 @@ class BidirectionalLocationRunner:
                 )
                 entries = self.directory._bundle_entries(page_outcome.bundle)
                 resolved_next = anthem.bidirectional_next_url(
-                    url,
+                    fetched_url,
                     anthem.next_link(page_outcome.bundle),
                     "Location",
                     self.page_count_cap,
@@ -1696,7 +1797,7 @@ class BidirectionalLocationRunner:
                 self.stop_event.set()
                 return
             commit_status = await self._commit_arm_page(
-                is_descending=is_descending, entries=entries, page_url=url, resolved_next=resolved_next
+                is_descending=is_descending, entries=entries, page_url=fetched_url, resolved_next=resolved_next
             )
             if commit_status == "done":
                 return

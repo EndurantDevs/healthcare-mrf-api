@@ -29,6 +29,12 @@ ANTHEM_COOLDOWN_DEFERRED_ERROR = "anthem_cooldown_deferred"
 ANTHEM_COOLDOWN_GUARD: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
     "provider_directory_anthem_cooldown_guard", default=None
 )
+OVERSIZED_RESPONSE_ERRORS = frozenset(
+    {
+        "provider_directory_response_decoded_limit_exceeded",
+        "provider_directory_response_wire_limit_exceeded",
+    }
+)
 
 
 def decode_bounded_response_body(body, encoding, max_bytes, max_decoded_bytes=None):
