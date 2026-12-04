@@ -50,6 +50,7 @@ class _FakeSession:
 class _FakeProxyBinding:
     def __init__(self):
         self.ssl_context = ssl.create_default_context()
+        self.deferred = []
 
     def select(self, _url, _cursor, exclude_ids=frozenset()):
         return SimpleNamespace(
@@ -57,11 +58,13 @@ class _FakeProxyBinding:
             request_options={"proxy": "http://127.0.0.1:8888", "ssl": self.ssl_context},
         )
 
-    def defer(self, _selection, _delay):
-        return None
+    def defer(self, proxy_id, retry_not_before):
+        assert isinstance(proxy_id, str) and proxy_id
+        assert isinstance(retry_not_before, str) and retry_not_before.endswith("Z")
+        self.deferred.append((proxy_id, retry_not_before))
 
     def cooldown_snapshot(self):
-        return {}
+        return {"deferred": len(self.deferred)}
 
 
 def _raw_row(addr_id, provider_name, zip_code="78701", network="DenteMax Plus", raw_npi="DMLN00010001"):
@@ -332,3 +335,54 @@ async def test_prepare_capture_runs_nppes_resolution_and_stages_m5_resources(tmp
         assert proof_by_field["npi_resolution_by_tier"] == {"nppes_exact": 1}
         assert proof_by_field["resource_counts"]["Practitioner"] == 1
         assert proof_by_field["resource_counts"]["PractitionerRole"] == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_deferral_uses_real_source_proxy_binding(monkeypatch):
+    """Defer transient proxy failures using the exact SourceProxyBinding(proxy_id, iso_z) contract."""
+    from process.canopy_dental_directory_contract import ENDPOINT_SCOPE, SOURCE_ID
+    from process.canopy_dental_directory_http import CanopyDentalHTTP
+    from process.ext import source_http_proxy as proxy
+
+    policy_by_field = {
+        "version": 1,
+        "revision": "policy-1",
+        "sources": [{"source_id": SOURCE_ID, "endpoint_scope": ENDPOINT_SCOPE, "use_proxy": True}],
+    }
+    pool_by_field = {
+        "version": 1,
+        "revision": "pool-1",
+        "proxies": [
+            {"id": f"route-{suffix}", "url": f"https://synthetic-user:synthetic-password@proxy.example:{port}"}
+            for suffix, port in (("a", 8401), ("b", 8402))
+        ],
+    }
+    monkeypatch.setenv(proxy.POLICY_ENV, json.dumps(policy_by_field))
+    monkeypatch.setenv(proxy.POOL_ENV, json.dumps(pool_by_field))
+    binding = proxy.SourceProxyConfig.from_environment().bind(SOURCE_ID, ENDPOINT_SCOPE)
+
+    attempts = [0]
+
+    def _responder(_url):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            body, headers_by_name = _json_bytes({"error": "temporary"})
+            return 503, body, headers_by_name
+        body, headers_by_name = _json_bytes({"SpecialtyOptions": [{"Name": "General Dentistry"}]})
+        return 200, body, headers_by_name
+
+    client = CanopyDentalHTTP(
+        _FakeSession(_responder),
+        binding,
+        pause=AsyncMock(),
+        sleep=AsyncMock(),
+        cancel_check=AsyncMock(),
+    )
+    specialties, _sha = await client.fetch_filters()
+    assert specialties == ("General Dentistry",)
+    assert attempts[0] == 2
+    assert client.proxy_deferrals == 1
+    cooldowns = binding.cooldown_snapshot()["cooldowns"]
+    assert len(cooldowns) == 1
+    assert cooldowns[0]["proxy_id"] in {"route-a", "route-b"}
+    assert cooldowns[0]["retry_not_before"].endswith("Z")

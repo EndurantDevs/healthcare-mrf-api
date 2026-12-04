@@ -85,7 +85,7 @@ def _parse_retry_delay(header_value, default_seconds):
 
 
 def _boundary_from_delay(seconds):
-    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
 
 
 def _pool_wait_seconds(retry_not_before):
@@ -290,9 +290,10 @@ class TruAssureDentalHTTP:
 
     def _defer_proxy(self, selection, delay_seconds):
         self.proxy_deferrals += 1
+        proxy_id = getattr(selection, "proxy_id", None)
         defer_fn = getattr(self.binding, "defer", None)
-        if callable(defer_fn):
-            defer_fn(selection, delay_seconds)
+        if proxy_id and callable(defer_fn):
+            defer_fn(proxy_id, _boundary_from_delay(delay_seconds))
 
     async def fetch_tenant_id(self):
         """Fetch GET /cognito and return (tenant_id, sha256)."""
