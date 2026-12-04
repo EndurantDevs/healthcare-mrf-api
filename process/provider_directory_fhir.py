@@ -62081,21 +62081,16 @@ async def _stored_candidate_content_proof(
     candidate: EndpointDatasetCandidate,
     acquisition_root_run_id: str,
 ) -> Any:
-    """Load one sealed shard proof under the candidate's exact identity."""
+    """Compact oversized shard sets before loading one sealed candidate proof."""
+    from process.provider_directory_proof_compaction import build_compacted_stored_dataset_proof
 
-    return await build_stored_dataset_proof(
+    return await build_compacted_stored_dataset_proof(
         connection,
         _schema(),
-        dataset_id=candidate.dataset_id,
-        endpoint_id=candidate.endpoint_id,
+        candidate=candidate,
         acquisition_root_run_id=acquisition_root_run_id,
-        source_ids=candidate.source_ids,
-        selected_resources=candidate.selected_resources,
-        options=ProviderDirectoryStoredProofOptions(
-            proof_resource_scope=_candidate_proof_resource_scope(candidate),
-            expected_resource_hash_contract=candidate.resource_hash_contract,
-            expected_semantic_projection_as_of=(candidate.semantic_projection_as_of),
-        ),
+        proof_resource_scope=_candidate_proof_resource_scope(candidate),
+        proof_builder=build_stored_dataset_proof,
     )
 
 
