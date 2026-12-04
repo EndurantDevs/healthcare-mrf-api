@@ -734,6 +734,7 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
     from process import provider_directory_bcbs_mi as bcbs_mi
     from process import provider_directory_carefirst as carefirst
+    from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
 
     if kaiser.is_source(directory, source_record):
@@ -746,6 +747,10 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
         )
     if carefirst.is_source(directory, source_record):
         return await carefirst.close_references(
+            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
+        )
+    if hmsa.is_source(directory, source_record):
+        return await hmsa.close_references(
             directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
         )
     if (

@@ -96,7 +96,8 @@
       "carefirst-mapd": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Medicare Advantage (MAPD) public FHIR R4 endpoint exposes five populated Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly. Per-provider plannet-Network Organization rows are indexed after Organization completes and normalized into canonical network references on PractitionerRole and OrganizationAffiliation, with canonical plannet-Network Organizations persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
       "carefirst-egwp": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Employer Group Waiver Plan (EGWP) public FHIR R4 endpoint exposes five populated Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly. Per-provider plannet-Network Organization rows are indexed after Organization completes and normalized into canonical network references on PractitionerRole and OrganizationAffiliation, with canonical plannet-Network Organizations persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
       "carefirst-dsnp": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Medicare Advantage Dual Prime (DSNP) public FHIR R4 endpoint exposes five Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly, and OrganizationAffiliation returns an empty search set. Checksum-validated 10-digit PRN identifiers on Practitioner and Organization are projected as standard US NPI identifiers, PractitionerRole receives a canonical LOB network reference, and the canonical plannet-Network Organization is persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
-      "carefirst-chpmd": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Community Health Plan Maryland (CHPMD) public FHIR R4 endpoint exposes five Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly, and OrganizationAffiliation returns an empty search set. Checksum-validated 10-digit PRN identifiers on Practitioner and Organization are projected as standard US NPI identifiers, PractitionerRole receives a canonical LOB network reference, and the canonical plannet-Network Organization is persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."}
+      "carefirst-chpmd": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Community Health Plan Maryland (CHPMD) public FHIR R4 endpoint exposes five Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly, and OrganizationAffiliation returns an empty search set. Checksum-validated 10-digit PRN identifiers on Practitioner and Organization are projected as standard US NPI identifiers, PractitionerRole receives a canonical LOB network reference, and the canonical plannet-Network Organization is persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
+      "hmsa": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "The public versioned R4 directory on port 9443 uses source-issued page/queryId continuations with pages of at most 100 records and rejects broad searches over 1,000 results with HTTP 413 SearchTooCostly. Populated collections (Organization, Location, Practitioner, HealthcareService, PractitionerRole) use adaptive half-open _lastUpdated partitions with ceiling 800, exact-zero historical and future tail witnesses, exact leaf counts, twin content passes, and post-census reconciliation; InsurancePlan, OrganizationAffiliation, and Endpoint return empty search sets. Checksum-validated 10-digit HMSA-<NPI> Organization identifiers are projected as standard US NPIs, flat PractitionerRole newpatients extensions are normalized, and missing plannet-Network Organization references are closed after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."}
     }
   },
   "parameter_profiles": {
@@ -1155,6 +1156,28 @@
         "OrganizationAffiliation",
         "Practitioner",
         "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "hmsa",
+      "display_name": "Hawaii Medical Service Association",
+      "owner_id": "hmsa",
+      "source_ids": [
+        "pdfhir_bea49ab415424ccca726b830"
+      ],
+      "canonical_base": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "R8",
+      "resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
       ]
     }
   ]
