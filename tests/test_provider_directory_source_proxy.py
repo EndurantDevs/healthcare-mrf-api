@@ -1120,6 +1120,37 @@ async def test_bcbs_mi_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_bcbs_mi_proxy_rotates_503_and_partof_403(monkeypatch):
+    """BCBSM rotates up to 3 proxies on isolated 503/504 without durable cooldowns and rotates partof 403."""
+    bcbs_mi_base = importer.source_selection.bcbs_mi.API_BASE
+    bcbs_mi_source_by_field = {
+        "source_id": "synthetic-bcbs-mi",
+        "canonical_api_base": bcbs_mi_base,
+        "api_base": bcbs_mi_base,
+        "auth_type": "none",
+    }
+    partof_url = importer.source_selection.bcbs_mi.build_partof_network_list_url(
+        importer.source_selection.bcbs_mi.BCBSA_INSURER_RAW_ID
+    )
+    _configure_source_proxy(monkeypatch, bcbs_mi_source_by_field)
+    async with scope(monkeypatch, [(503, None), (504, None), (200, BUNDLE)], [bcbs_mi_source_by_field]) as (
+        run,
+        session,
+    ):
+        fetch_result = await importer._fetch_source_json_unpaced(bcbs_mi_source_by_field, partof_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert run.bindings[bcbs_mi_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+    _configure_source_proxy(monkeypatch, bcbs_mi_source_by_field)
+    async with scope(monkeypatch, [(403, None), (200, BUNDLE)], [bcbs_mi_source_by_field]) as (run, session):
+        partof_result = await importer._fetch_source_json_unpaced(bcbs_mi_source_by_field, partof_url, timeout=2)
+        assert partof_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert len(run.bindings[bcbs_mi_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_cigna_slow_proxy_rotates_after_three_slow_responses(monkeypatch):
     """Rotate off a slow HTTP-200 proxy after 3 slow responses without polluting cooldowns."""
     cigna_base = importer.CIGNA_PROVIDER_DIRECTORY_BASE

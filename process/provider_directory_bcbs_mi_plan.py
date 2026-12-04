@@ -1,0 +1,707 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Network discovery, national BlueCard cover selection, partition planning, and compact-v2 pre-prep for BCBSM."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from process import provider_directory_bcbs_mi as bcbs_mi
+
+_LOGGER = logging.getLogger(__name__)
+_ORG_MAX_CEILING_MULTIPLIER = 160
+_OA_MAX_CEILING_MULTIPLIER = 320
+_ROLE_MAX_CEILING_MULTIPLIER = 640
+_BINARY_PROBE_STEPS = 4
+_COMPACT_V2_CHUNK_ROWS = 4_096
+_HEALTHSPARQ_NETWORK_PREFIX = f"{bcbs_mi.HEALTHSPARQ_PREFIX}network-"
+_HEALTHSPARQ_INSURER_PREFIX = f"{bcbs_mi.HEALTHSPARQ_PREFIX}insurer-"
+_HEALTHSPARQ_BCBSA_NETWORK_PREFIX = f"{bcbs_mi.HEALTHSPARQ_PREFIX}network-BCBSA"
+_UNSUPPORTED_DISCOVERY_STATUSES = frozenset({400, 404, 422})
+
+
+@dataclass(frozen=True)
+class NetworkCatalog:
+    """Discovered MI, national BCBSA, and host-plan network Organizations keyed strictly by raw ID."""
+
+    all_entries: list[tuple[dict[str, Any], str]]
+    all_raw_ids: list[str]
+    mi_raw_ids: list[str]
+    bcbsa_raw_ids: list[str]
+    insurer_raw_ids: list[str]
+    extra_insurer_network_ids: list[str] = ()
+
+    def summary(self) -> dict[str, int]:
+        """Return compact nonsecret counts for diagnostics and logs."""
+        return {
+            "total_networks": len(self.all_raw_ids),
+            "mi_networks": len(self.mi_raw_ids),
+            "bcbsa_networks": len(self.bcbsa_raw_ids),
+            "extra_insurer_networks": len(self.extra_insurer_network_ids),
+            "insurers": len(self.insurer_raw_ids),
+        }
+
+
+@dataclass(frozen=True)
+class CompactV2FastPath:
+    """Validated parameters allowing off-lock compact-v2 and proof-shard pre-preparation."""
+
+    source_id: str
+    dataset_id: str
+    endpoint_id: str
+    acquisition_root_run_id: str
+    source_ids: tuple[str, ...]
+    resource_hash_contract: str
+    semantic_projection_as_of: str | None
+    partial_progress: Any
+    group_key: Any
+
+
+@dataclass(frozen=True)
+class PreparedCompactChunk:
+    """One single-family pre-prepared compact-v2 batch and its content-addressed proof shard."""
+
+    model: type
+    rows: list[dict[str, Any]]
+    prepared_v2: Any
+    built_proof: tuple[dict[str, Any], bytes]
+
+
+def detect_compact_v2_fast_path(directory: Any, request: Any) -> CompactV2FastPath | None:
+    """Enable off-lock compact-v2 pre-preparation only on live deferred source-storage runs."""
+    handler = request.row_batch_handler
+    if (
+        request.retain_rows
+        or handler is None
+        or not directory.is_source_storage_required()
+        or not isinstance(handler, functools.partial)
+        or getattr(handler.func, "__name__", None) != "persist_batch"
+    ):
+        return None
+    scan_runner = getattr(handler.func, "__self__", None)
+    options = getattr(scan_runner, "options", None)
+    if (
+        scan_runner is None
+        or options is None
+        or not getattr(options, "deferred_materialization", False)
+        or getattr(options, "stale_cleanup", True)
+        or getattr(options, "linked_resource_limit", 0) > 0
+        or getattr(options, "scan_role_reverse_lookup_planned", False)
+        or not callable(getattr(scan_runner, "partial_progress", None))
+    ):
+        return None
+    dataset_scope = directory._endpoint_dataset_write_scope(request.source_record)
+    ctx = request.checkpoint_context
+    if (
+        dataset_scope is None
+        or not dataset_scope.dataset_id
+        or not dataset_scope.resource_hash_contract
+        or ctx is None
+        or getattr(ctx, "dataset_id", None) != dataset_scope.dataset_id
+        or not getattr(ctx, "endpoint_id", None)
+        or not getattr(ctx, "acquisition_root_run_id", None)
+        or not getattr(ctx, "source_ids", None)
+    ):
+        return None
+    return CompactV2FastPath(
+        source_id=str(request.source_record["source_id"]),
+        dataset_id=str(dataset_scope.dataset_id),
+        endpoint_id=str(ctx.endpoint_id),
+        acquisition_root_run_id=str(ctx.acquisition_root_run_id),
+        source_ids=tuple(ctx.source_ids),
+        resource_hash_contract=str(dataset_scope.resource_hash_contract),
+        semantic_projection_as_of=dataset_scope.semantic_projection_as_of,
+        partial_progress=scan_runner.partial_progress,
+        group_key=scan_runner.group_key,
+    )
+
+
+def prepare_compact_v2_chunks(
+    directory: Any,
+    fast_path: CompactV2FastPath,
+    deduped_by_model: dict[type, list[dict[str, Any]]],
+) -> list[PreparedCompactChunk]:
+    """Build single-family compact-v2 segments and proof shards off the event loop and write lock."""
+    from process.provider_directory_compact_v2 import prepare_v2_batch_rows
+    from process.provider_directory_proof_store import build_dataset_proof_shard
+
+    chunks: list[PreparedCompactChunk] = []
+    source_ids_list = list(fast_path.source_ids)
+    for model, model_rows in deduped_by_model.items():
+        if not model_rows:
+            continue
+        compat_rows = directory._rows_for_compatibility_source(model_rows, fast_path.source_id)
+        compat_rows = directory._resource_rows_with_location_contacts(model, compat_rows)
+        retained_rows = directory._endpoint_dataset_resource_rows(
+            model,
+            compat_rows,
+            dataset_id=fast_path.dataset_id,
+            resource_hash_contract=fast_path.resource_hash_contract,
+        )
+        retained_rows = directory.merged_role_rows(retained_rows, compat_rows, fast_path.resource_hash_contract)
+        if not retained_rows:
+            continue
+        directory._assert_practitioner_semantic_projection_as_of(
+            model,
+            compat_rows,
+            fast_path.resource_hash_contract,
+            fast_path.semantic_projection_as_of,
+        )
+        for offset in range(0, len(retained_rows), _COMPACT_V2_CHUNK_ROWS):
+            slice_rows = retained_rows[offset : offset + _COMPACT_V2_CHUNK_ROWS]
+            built_proof = build_dataset_proof_shard(
+                slice_rows,
+                dataset_id=fast_path.dataset_id,
+                endpoint_id=fast_path.endpoint_id,
+                acquisition_root_run_id=fast_path.acquisition_root_run_id,
+                source_ids=source_ids_list,
+                resource_hash_contract=fast_path.resource_hash_contract,
+            )
+            prepared_v2 = prepare_v2_batch_rows(fast_path.dataset_id, slice_rows)
+            chunks.append(
+                PreparedCompactChunk(
+                    model=model,
+                    rows=slice_rows,
+                    prepared_v2=prepared_v2,
+                    built_proof=built_proof,
+                )
+            )
+    return chunks
+
+
+def _part_of_raw_org_id(resource: dict[str, Any]) -> str | None:
+    part_of_ref = (resource.get("partOf") or {}).get("reference")
+    if isinstance(part_of_ref, str) and part_of_ref.startswith("Organization/"):
+        raw_parent = part_of_ref.split("/", 1)[1]
+        if bcbs_mi.is_healthsparq_id(raw_parent):
+            return raw_parent
+    return None
+
+
+def _is_partof_network_entry(entry: dict[str, Any], insurer_raw_id: str) -> bool:
+    resource = entry.get("resource")
+    if not isinstance(resource, dict) or resource.get("resourceType") != "Organization":
+        return False
+    raw_id = resource.get("id")
+    if not isinstance(raw_id, str) or not bcbs_mi.is_healthsparq_id(raw_id):
+        return False
+    return raw_id.startswith(_HEALTHSPARQ_NETWORK_PREFIX) or _part_of_raw_org_id(resource) == insurer_raw_id
+
+
+def _is_healthsparq_insurer_entry(entry: dict[str, Any]) -> bool:
+    resource = entry.get("resource")
+    if not isinstance(resource, dict) or resource.get("resourceType") != "Organization":
+        return False
+    raw_id = resource.get("id")
+    return isinstance(raw_id, str) and raw_id.startswith(_HEALTHSPARQ_INSURER_PREFIX)
+
+
+async def fetch_network_discovery_page(
+    runner: Any,
+    url: str,
+    page_index: int,
+    *,
+    cursor_prefix: str = "ntwk-discovery",
+    allow_fast_empty: bool = False,
+) -> tuple[list[dict[str, Any]] | None, str | None, Any]:
+    """Fetch one Organization discovery page, retrying slow or unexpected empty continuations."""
+    from process import provider_directory_bcbs_mi_partition as bcbs_mi_partition
+
+    confirmed_fast_empties = 0
+    required_empties = 1 if allow_fast_empty and page_index == 0 else 2
+    for attempt in range(3):
+        outcome = await runner._fetch_url(
+            url, cursor_key=f"{cursor_prefix}:{page_index}:a{attempt}", is_data_page=False
+        )
+        runner.source_fetch_elapsed_ms += outcome.elapsed_ms
+        if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
+            return None, None, outcome
+        raw_entries = runner.directory._bundle_entries(outcome.bundle)
+        hs_orgs = [
+            entry
+            for entry in raw_entries
+            if bcbs_mi.is_healthsparq_entry(entry) and entry["resource"].get("resourceType") == "Organization"
+        ]
+        try:
+            resolved_next = bcbs_mi.next_link(runner.directory, runner.request.source_record, url, outcome.bundle)
+        except ValueError as exc:
+            return None, None, bcbs_mi_partition._PageFetchOutcome(None, None, str(exc), 0)
+        if hs_orgs or (raw_entries and resolved_next is not None):
+            return hs_orgs, resolved_next, None
+        confirmed_fast_empties = (
+            confirmed_fast_empties + 1 if outcome.elapsed_ms < bcbs_mi_partition._SUSPECT_TIMEOUT_MS else 0
+        )
+        if confirmed_fast_empties >= required_empties:
+            return [], None, None
+        if attempt < 2 and await bcbs_mi_partition._is_stopped_during_sleep(
+            runner.stop_event, bcbs_mi_partition._FALSE_EMPTY_RETRY_DELAYS[attempt]
+        ):
+            return None, None, bcbs_mi_partition._PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
+    return None, None, bcbs_mi_partition._PageFetchOutcome(None, None, "bcbs_mi_network_discovery_incomplete", 0)
+
+
+async def _collect_paginated_orgs(
+    runner: Any,
+    start_url: str,
+    *,
+    cursor_prefix: str,
+    allow_fast_empty: bool = False,
+) -> tuple[list[tuple[dict[str, Any], str]] | None, Any]:
+    from process import provider_directory_bcbs_mi_partition as bcbs_mi_partition
+
+    url: str | None = start_url
+    seen_urls: set[str] = set()
+    collected_entries: list[tuple[dict[str, Any], str]] = []
+    page_index = 0
+    while url:
+        if url in seen_urls:
+            return None, bcbs_mi_partition._PageFetchOutcome(None, None, "bcbs_mi_network_discovery_loop", 0)
+        seen_urls.add(url)
+        hs_orgs, resolved_next, failure = await fetch_network_discovery_page(
+            runner, url, page_index, cursor_prefix=cursor_prefix, allow_fast_empty=allow_fast_empty
+        )
+        if failure is not None or hs_orgs is None:
+            return None, failure
+        for entry in hs_orgs:
+            collected_entries.append((entry, url))
+        url = resolved_next
+        page_index += 1
+    return collected_entries, None
+
+
+def _is_unsupported_discovery_status(failure: Any) -> bool:
+    """Treat only explicit client unsupported-query statuses as optional discovery skips."""
+    return (
+        failure is not None
+        and not failure.is_deadline
+        and failure.error != "bcbs_mi_scan_stopped"
+        and failure.status_code in _UNSUPPORTED_DISCOVERY_STATUSES
+    )
+
+
+async def _discover_payer_insurer_ids(runner: Any) -> tuple[list[str], Any]:
+    """Query Organization?type=payer to discover any additional HealthSparq insurer parent orgs."""
+    payer_url = bcbs_mi.build_payer_list_url(runner.effective_page_count)
+    payer_entries, failure = await _collect_paginated_orgs(
+        runner, payer_url, cursor_prefix="payer-discovery", allow_fast_empty=True
+    )
+    if failure is not None:
+        if _is_unsupported_discovery_status(failure):
+            return [], None
+        return [], failure
+    return [
+        entry["resource"]["id"] for entry, _url in payer_entries or [] if _is_healthsparq_insurer_entry(entry)
+    ], None
+
+
+def _add_unique_network(
+    entry: dict[str, Any],
+    source_url: str,
+    *,
+    seen_raw_ids: set[str],
+    all_entries: list[tuple[dict[str, Any], str]],
+    all_raw_ids: list[str],
+    bucket_raw_ids: list[str],
+    insurer_ids: set[str],
+) -> None:
+    """Append one network keyed strictly by raw ID so identically named national networks stay distinct."""
+    resource = entry["resource"]
+    raw_id = resource["id"]
+    parent_id = _part_of_raw_org_id(resource)
+    if parent_id is not None:
+        insurer_ids.add(parent_id)
+    if raw_id in seen_raw_ids:
+        return
+    seen_raw_ids.add(raw_id)
+    all_entries.append((entry, source_url))
+    all_raw_ids.append(raw_id)
+    bucket_raw_ids.append(raw_id)
+
+
+async def _collect_partof_networks(
+    runner: Any,
+    insurer_targets: list[str],
+    *,
+    seen_raw_ids: set[str],
+    all_entries: list[tuple[dict[str, Any], str]],
+    all_raw_ids: list[str],
+    bcbsa_raw_ids: list[str],
+    extra_insurer_network_ids: list[str],
+    insurer_ids: set[str],
+) -> Any:
+    """Paginate partof=<bare_insurer_id> for national and host-plan parent Organizations."""
+    for insurer_raw_id in insurer_targets:
+        partof_url = bcbs_mi.build_partof_network_list_url(insurer_raw_id, runner.effective_page_count)
+        suffix = insurer_raw_id.split("insurer-", 1)[-1]
+        partof_entries, partof_failure = await _collect_paginated_orgs(
+            runner, partof_url, cursor_prefix=f"partof-{suffix}", allow_fast_empty=True
+        )
+        if partof_failure is not None:
+            if _is_unsupported_discovery_status(partof_failure):
+                continue
+            return partof_failure
+        bucket = bcbsa_raw_ids if insurer_raw_id == bcbs_mi.BCBSA_INSURER_RAW_ID else extra_insurer_network_ids
+        for entry, page_url in partof_entries or []:
+            if not _is_partof_network_entry(entry, insurer_raw_id):
+                continue
+            _add_unique_network(
+                entry,
+                page_url,
+                seen_raw_ids=seen_raw_ids,
+                all_entries=all_entries,
+                all_raw_ids=all_raw_ids,
+                bucket_raw_ids=bucket,
+                insurer_ids=insurer_ids,
+            )
+    return None
+
+
+async def discover_all_networks(runner: Any) -> tuple[NetworkCatalog | None, Any]:
+    """Discover all MI (type=ntwk) plus national/host (partof=<insurer>) network Organizations."""
+    from process import provider_directory_bcbs_mi_partition as bcbs_mi_partition
+
+    ntwk_url = bcbs_mi.build_network_list_url(runner.effective_page_count)
+    mi_entries, failure = await _collect_paginated_orgs(runner, ntwk_url, cursor_prefix="ntwk-discovery")
+    if failure is not None or mi_entries is None:
+        return None, failure
+    seen_raw_ids: set[str] = set()
+    all_entries: list[tuple[dict[str, Any], str]] = []
+    all_raw_ids: list[str] = []
+    mi_raw_ids: list[str] = []
+    bcbsa_raw_ids: list[str] = []
+    extra_insurer_network_ids: list[str] = []
+    insurer_ids: set[str] = set(bcbs_mi.INSURER_RAW_IDS)
+    for entry, page_url in mi_entries:
+        _add_unique_network(
+            entry,
+            page_url,
+            seen_raw_ids=seen_raw_ids,
+            all_entries=all_entries,
+            all_raw_ids=all_raw_ids,
+            bucket_raw_ids=mi_raw_ids,
+            insurer_ids=insurer_ids,
+        )
+    if not mi_raw_ids:
+        return None, bcbs_mi_partition._PageFetchOutcome(None, None, "bcbs_mi_network_discovery_empty", 0)
+    extra_insurers, payer_failure = await _discover_payer_insurer_ids(runner)
+    if payer_failure is not None:
+        return None, payer_failure
+    insurer_ids.update(extra_insurers)
+    partof_targets = sorted(iid for iid in insurer_ids if iid != bcbs_mi.BCBSMI_INSURER_RAW_ID)
+    partof_failure = await _collect_partof_networks(
+        runner,
+        partof_targets,
+        seen_raw_ids=seen_raw_ids,
+        all_entries=all_entries,
+        all_raw_ids=all_raw_ids,
+        bcbsa_raw_ids=bcbsa_raw_ids,
+        extra_insurer_network_ids=extra_insurer_network_ids,
+        insurer_ids=insurer_ids,
+    )
+    if partof_failure is not None:
+        return None, partof_failure
+    catalog = NetworkCatalog(
+        all_entries=all_entries,
+        all_raw_ids=all_raw_ids,
+        mi_raw_ids=mi_raw_ids,
+        bcbsa_raw_ids=bcbsa_raw_ids,
+        insurer_raw_ids=sorted(insurer_ids),
+        extra_insurer_network_ids=extra_insurer_network_ids,
+    )
+    _LOGGER.info("BCBSM network catalog discovered: %s", catalog.summary())
+    return catalog, None
+
+
+async def get_network_catalog(runner: Any) -> tuple[NetworkCatalog | None, Any]:
+    """Return cached run-scoped network catalog, running discovery once per run."""
+    async with runner.runtime.network_ids_lock:
+        if runner.runtime.network_catalog is not None:
+            return runner.runtime.network_catalog, None
+        catalog, failure = await discover_all_networks(runner)
+        if failure is not None or catalog is None:
+            return None, failure
+        runner.runtime.network_catalog = catalog
+        runner.runtime.discovered_network_raw_ids = list(catalog.all_raw_ids)
+        return catalog, None
+
+
+async def fetch_organization_seeds(runner: Any, catalog: NetworkCatalog) -> tuple[list[dict[str, Any]] | None, Any]:
+    """Parse all discovered network Organizations (MI + BCBSA national/host) plus insurer parents."""
+    source_id = runner.request.source_record["source_id"]
+    parsed_rows: list[dict[str, Any]] = []
+    for entry, discovery_url in catalog.all_entries:
+        parsed = runner.directory.parse_fhir_resource(
+            source_id,
+            entry["resource"],
+            resource_url=runner.directory._clean_text(entry.get("fullUrl")),
+            acquisition=runner.directory._rest_bundle_acquisition(entry, discovery_url, runner.request.source_record),
+            run_id=runner.request.run_id,
+            normalize_location_contacts=False,
+        )
+        if parsed is not None and parsed[0] is runner.request.model:
+            parsed_rows.append(parsed[1])
+    for raw_insurer_id in catalog.insurer_raw_ids:
+        read_url = bcbs_mi.build_direct_read_url("Organization", raw_insurer_id)
+        outcome = await runner._fetch_url(read_url, cursor_key=f"org-seed:{raw_insurer_id}", is_data_page=False)
+        runner.source_fetch_elapsed_ms += outcome.elapsed_ms
+        if outcome.is_deadline:
+            return None, outcome
+        if (
+            outcome.status_code == 200
+            and not outcome.error
+            and isinstance(outcome.bundle, dict)
+            and outcome.bundle.get("resourceType") == "Organization"
+        ):
+            parsed = runner.directory.parse_fhir_resource(
+                source_id,
+                outcome.bundle,
+                resource_url=read_url,
+                acquisition=runner.directory._rest_bundle_acquisition(
+                    {"resource": outcome.bundle}, read_url, runner.request.source_record
+                ),
+                run_id=runner.request.run_id,
+                normalize_location_contacts=False,
+            )
+            if parsed is not None and parsed[0] is runner.request.model:
+                parsed_rows.append(parsed[1])
+    return parsed_rows, None
+
+
+async def estimate_ceiling(
+    runner: Any,
+    *,
+    network_raw_id: str | None,
+    initial_step: int,
+    max_ceiling: int,
+    cursor_prefix: str,
+) -> tuple[int | None, Any]:
+    """Exponential + bounded binary probe for offset partition ceiling."""
+    populated, failure = await runner._probe_offset_populated(
+        offset=initial_step, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix
+    )
+    if failure is not None:
+        return None, failure
+    if not populated:
+        return initial_step, None
+    low, high = initial_step, initial_step * 2
+    while high <= max_ceiling:
+        populated, failure = await runner._probe_offset_populated(
+            offset=high, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix
+        )
+        if failure is not None:
+            return None, failure
+        if not populated:
+            break
+        low = high
+        high *= 2
+    for _ in range(_BINARY_PROBE_STEPS):
+        if high - low <= bcbs_mi.WINDOW_SIZE:
+            break
+        mid = ((low + high) // 2 // bcbs_mi.PAGE_COUNT) * bcbs_mi.PAGE_COUNT
+        if mid <= low:
+            break
+        populated, failure = await runner._probe_offset_populated(
+            offset=mid, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix
+        )
+        if failure is not None:
+            return None, failure
+        if populated:
+            low = mid
+        else:
+            high = mid
+    return high, None
+
+
+def _select_practitioner_role_networks(
+    catalog: NetworkCatalog,
+) -> tuple[list[str], set[str], dict[str, Any]]:
+    """Keep every MI, extra-insurer, and BCBSA* national network in the plan without sample-based omission."""
+    bcbsa_set = set(catalog.bcbsa_raw_ids)
+    primary_cover_ids = [nid for nid in bcbs_mi.BCBSA_PRIMARY_COVER_NETWORKS if nid in bcbsa_set]
+    secondary_cover_ids = [nid for nid in bcbs_mi.BCBSA_SECONDARY_COVER_NETWORKS if nid in bcbsa_set]
+    include_related_ids = set(catalog.mi_raw_ids) | set(primary_cover_ids) | set(secondary_cover_ids)
+    include_related_ids.update(catalog.extra_insurer_network_ids)
+    remaining_national_ids = sorted(
+        nid
+        for nid in catalog.bcbsa_raw_ids
+        if nid.startswith(_HEALTHSPARQ_BCBSA_NETWORK_PREFIX) and nid not in include_related_ids
+    )
+    scan_network_ids = [
+        *primary_cover_ids,
+        *catalog.mi_raw_ids,
+        *secondary_cover_ids,
+        *catalog.extra_insurer_network_ids,
+        *remaining_national_ids,
+    ]
+    ordered_scan_ids = list(dict.fromkeys(scan_network_ids))
+    coverage_by_field = {
+        "catalog": catalog.summary(),
+        "primary_cover": primary_cover_ids,
+        "secondary_cover": secondary_cover_ids,
+        "additional_national_count": len(remaining_national_ids),
+        "scan_network_count": len(ordered_scan_ids),
+    }
+    return ordered_scan_ids, include_related_ids, coverage_by_field
+
+
+async def _probe_network_ceilings(
+    runner: Any,
+    scan_network_ids: list[str],
+) -> tuple[dict[str, int] | None, Any]:
+    """Probe PractitionerRole offset ceilings in parallel for all selected scan networks."""
+    ceilings_by_network: dict[str, int] = {}
+    failures: list[Any] = []
+
+    async def _probe_one(network_raw_id: str) -> None:
+        if failures or runner.stop_event.is_set():
+            return
+        code = network_raw_id.split("network-", 1)[-1]
+        ceiling, err = await estimate_ceiling(
+            runner,
+            network_raw_id=network_raw_id,
+            initial_step=bcbs_mi.WINDOW_SIZE,
+            max_ceiling=bcbs_mi.WINDOW_SIZE * _ROLE_MAX_CEILING_MULTIPLIER,
+            cursor_prefix=f"PractitionerRole:net-{code}",
+        )
+        if err is not None or ceiling is None:
+            if err is not None:
+                failures.append(err)
+            return
+        ceilings_by_network[network_raw_id] = ceiling
+
+    await asyncio.gather(*(_probe_one(raw_id) for raw_id in scan_network_ids))
+    if failures:
+        return None, failures[0]
+    return ceilings_by_network, None
+
+
+async def initialize_organization_plan(
+    runner: Any,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], Any]:
+    """Discover all MI + BCBSA networks, seed their Organization rows, and build offset windows."""
+    catalog, failure = await discover_all_networks(runner)
+    if failure is not None or catalog is None:
+        return None, [], failure
+    async with runner.runtime.network_ids_lock:
+        runner.runtime.network_catalog = catalog
+        runner.runtime.discovered_network_raw_ids = list(catalog.all_raw_ids)
+    seed_rows, seed_failure = await fetch_organization_seeds(runner, catalog)
+    if seed_failure is not None or seed_rows is None:
+        return None, [], seed_failure
+    ceiling, probe_failure = await estimate_ceiling(
+        runner,
+        network_raw_id=None,
+        initial_step=bcbs_mi.WINDOW_SIZE * 4,
+        max_ceiling=bcbs_mi.WINDOW_SIZE * _ORG_MAX_CEILING_MULTIPLIER,
+        cursor_prefix="org-ceiling",
+    )
+    if probe_failure is not None or ceiling is None:
+        return None, [], probe_failure
+    partitions = bcbs_mi.build_offset_partitions(
+        prefix="org",
+        network_raw_id=None,
+        ceiling=ceiling,
+        window_size=bcbs_mi.window_size_for_ceiling(ceiling),
+    )
+    plan_by_field = {
+        "version": 2,
+        "resource_type": "Organization",
+        "page_count": runner.effective_page_count,
+        "seeded_networks": True,
+        "network_catalog": catalog.summary(),
+        "partitions": partitions,
+    }
+    _LOGGER.info(
+        "BCBSM Organization plan ready: catalog=%s seed_rows=%s ceiling=%s partitions=%s",
+        catalog.summary(),
+        len(seed_rows),
+        ceiling,
+        len(partitions),
+    )
+    return plan_by_field, seed_rows, None
+
+
+async def initialize_affiliation_plan(runner: Any) -> tuple[dict[str, Any] | None, Any]:
+    """Build one zero-overlap unfiltered OrganizationAffiliation offset plan covering MI + BCBSA."""
+    catalog, failure = await get_network_catalog(runner)
+    if failure is not None or catalog is None:
+        return None, failure
+    ceiling, probe_failure = await estimate_ceiling(
+        runner,
+        network_raw_id=None,
+        initial_step=bcbs_mi.WINDOW_SIZE * 8,
+        max_ceiling=bcbs_mi.WINDOW_SIZE * _OA_MAX_CEILING_MULTIPLIER,
+        cursor_prefix="oa-ceiling",
+    )
+    if probe_failure is not None or ceiling is None:
+        return None, probe_failure
+    window_size = bcbs_mi.window_size_for_ceiling(ceiling)
+    partitions = bcbs_mi.build_offset_partitions(
+        prefix="oa", network_raw_id=None, ceiling=ceiling, window_size=window_size
+    )
+    plan_by_field = {
+        "version": 2,
+        "resource_type": "OrganizationAffiliation",
+        "page_count": runner.effective_page_count,
+        "scan_strategy": "unfiltered_single_pass",
+        "network_catalog": catalog.summary(),
+        "partitions": partitions,
+    }
+    _LOGGER.info(
+        "BCBSM OrganizationAffiliation single-pass plan ready: ceiling=%s window=%s partitions=%s",
+        ceiling,
+        window_size,
+        len(partitions),
+    )
+    return plan_by_field, None
+
+
+async def initialize_practitioner_role_plan(runner: Any) -> tuple[dict[str, Any] | None, Any]:
+    """Build MI + complete BCBSA* national PractitionerRole plan with high ceilings and adaptive windows."""
+    catalog, failure = await get_network_catalog(runner)
+    if failure is not None or catalog is None:
+        return None, failure
+    scan_network_ids, include_related_ids, coverage_by_field = _select_practitioner_role_networks(catalog)
+    ceilings_by_network, probe_failure = await _probe_network_ceilings(runner, scan_network_ids)
+    if probe_failure is not None or ceilings_by_network is None:
+        return None, probe_failure
+    primary_cover_set = set(bcbs_mi.BCBSA_PRIMARY_COVER_NETWORKS)
+    ordered_networks = sorted(
+        scan_network_ids,
+        key=lambda nid: (
+            0 if nid in primary_cover_set else (1 if nid in include_related_ids else 2),
+            -ceilings_by_network.get(nid, 0),
+            nid,
+        ),
+    )
+    partitions: list[dict[str, Any]] = []
+    for network_raw_id in ordered_networks:
+        code = network_raw_id.split("network-", 1)[-1]
+        ceiling = ceilings_by_network.get(network_raw_id, bcbs_mi.WINDOW_SIZE)
+        partitions.extend(
+            bcbs_mi.build_offset_partitions(
+                prefix=f"net-{code}",
+                network_raw_id=network_raw_id,
+                ceiling=ceiling,
+                window_size=bcbs_mi.window_size_for_ceiling(ceiling),
+                include_related=network_raw_id in include_related_ids,
+            )
+        )
+    plan_by_field = {
+        "version": 2,
+        "resource_type": "PractitionerRole",
+        "page_count": runner.effective_page_count,
+        "coverage": coverage_by_field,
+        "partitions": partitions,
+    }
+    _LOGGER.info(
+        "BCBSM PractitionerRole plan ready: networks=%s partitions=%s large_networks=%s coverage=%s",
+        len(ordered_networks),
+        len(partitions),
+        sum(1 for cid in ceilings_by_network.values() if cid > bcbs_mi.WINDOW_SIZE),
+        coverage_by_field,
+    )
+    return plan_by_field, None

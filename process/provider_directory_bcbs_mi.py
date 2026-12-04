@@ -20,7 +20,19 @@ ENDPOINT_ID = "206fba4b011d4d4b6a51c9253338ad58dd9cd0d9f82bafb428d3dec993624096"
 DOC_URL = "https://www.bcbsm.com/providers/help/faqs/interoperability-and-patient-access.html"
 HEALTHSPARQ_PREFIX = "bcbsm_healthsparq|"
 DENTAQUEST_PREFIX = "bcbsm_dentaquest|"
-INSURER_RAW_IDS = ("bcbsm_healthsparq|insurer-BCBSMI_I",)
+BCBSMI_INSURER_RAW_ID = "bcbsm_healthsparq|insurer-BCBSMI_I"
+BCBSA_INSURER_RAW_ID = "bcbsm_healthsparq|insurer-BCBSA_I"
+INSURER_RAW_IDS = (
+    BCBSMI_INSURER_RAW_ID,
+    BCBSA_INSURER_RAW_ID,
+)
+BCBSA_PRIMARY_COVER_NETWORKS = ("bcbsm_healthsparq|network-BCBSA_DFLT",)
+BCBSA_SECONDARY_COVER_NETWORKS = (
+    "bcbsm_healthsparq|network-BCBSAHPN",
+    "bcbsm_healthsparq|network-BCBSAMCAD",
+    "bcbsm_healthsparq|network-BCBSAHMO",
+    "bcbsm_healthsparq|network-BCBSAPOS",
+)
 
 RESOURCES = (
     "Location",
@@ -57,15 +69,17 @@ NODE_REFERENCE_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
 
 PAGE_COUNT = 100
 WINDOW_SIZE = 25_000
+LARGE_WINDOW_SIZE = 50_000
+LARGE_NETWORK_CEILING_THRESHOLD = 2_000_000
 REQUEST_TIMEOUT_SECONDS = 60
 CONCURRENCY_ENV = "HLTHPRT_BCBS_MI_CONCURRENCY"
-DEFAULT_CONCURRENCY = 24
-MAX_CONCURRENCY = 32
+DEFAULT_CONCURRENCY = 48
+MAX_CONCURRENCY = 64
 PARTITION_PLAN_KEY = "bcbs_mi_partition_plan"
-REPAIR_CONCURRENCY = 8
+REPAIR_CONCURRENCY = 24
 REPAIR_ROUNDS = 3
 REPAIR_RETRY_DELAYS = (2.0, 5.0, 15.0)
-REPAIR_FLUSH_ROWS = 250
+REPAIR_FLUSH_ROWS = 1000
 REFERENCE_REPAIR_ERROR = "bcbs_mi_reference_repair_incomplete"
 
 _FHIR_ID_RE = re.compile(r"^[A-Za-z0-9.-]{1,64}$")
@@ -104,6 +118,7 @@ _KNOWN_NON_FHIR_RAW_IDS = (
     "bcbsm_healthsparq|insurer-BCBSMI_I",
     "bcbsm_healthsparq|insurer-BCBSA_I",
     "bcbsm_healthsparq|network-BCBSA_DFLT",
+    "bcbsm_healthsparq|network-NDHF_DFLT",
 )
 _KNOWN_RAW_ID_BY_NORMALIZED: dict[str, str] = {}
 _RAW_ID_BY_NORMALIZED: dict[str, str] = {}
@@ -146,7 +161,7 @@ def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) ->
     from process import provider_directory_molina as molina
 
     has_bcbs_mi = any(is_source(directory, record) for record in source_records)
-    bcbs_mi_slots = min(100, partition_concurrency() + 8) if has_bcbs_mi else 1
+    bcbs_mi_slots = min(100, partition_concurrency() + 16) if has_bcbs_mi else 1
     return max(bcbs_mi_slots, molina.request_concurrency(directory, source_records))
 
 
@@ -155,7 +170,7 @@ def is_partition_or_continuation_url(directory: Any, url: str) -> bool:
     if directory._has_fhir_continuation_query(url):
         return True
     query_names = {name.lower() for name, _value in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
-    return bool(query_names & {"network", "type", "_include"})
+    return bool(query_names & {"network", "type", "partof", "_include"})
 
 
 def is_healthsparq_id(raw_id: Any) -> bool:
@@ -341,6 +356,21 @@ def normalize_resource_and_url(
 def build_network_list_url(page_count: int = PAGE_COUNT) -> str:
     """Build the Plan-Net network discovery URL for BCBSM."""
     return f"{API_BASE}/Organization?type=ntwk&_count={page_count}"
+
+
+def build_partof_network_list_url(insurer_raw_id: str, page_count: int = PAGE_COUNT) -> str:
+    """Build a bare-ID partof query for host/national networks (prefixing Organization/ returns 0 rows)."""
+    return f"{API_BASE}/Organization?partof={quote(insurer_raw_id, safe='')}&_count={page_count}"
+
+
+def build_payer_list_url(page_count: int = PAGE_COUNT) -> str:
+    """Build the Plan-Net payer Organization discovery URL for BCBSM."""
+    return f"{API_BASE}/Organization?type=payer&_count={page_count}"
+
+
+def window_size_for_ceiling(ceiling: int) -> int:
+    """Choose a balanced offset window size so large national networks split cleanly without tiny shards."""
+    return LARGE_WINDOW_SIZE if ceiling > LARGE_NETWORK_CEILING_THRESHOLD else WINDOW_SIZE
 
 
 def build_direct_read_url(resource_type: str, raw_or_normalized_id: str) -> str:
@@ -573,29 +603,24 @@ async def close_references(
             diagnostic["error"] = REFERENCE_REPAIR_ERROR
         return
     repair_counts, unresolved_keys = await _repair_missing_references(
-        directory,
-        source_record,
-        persist,
-        dataset_id,
-        timeout=timeout,
-        run_id=run_id,
+        directory, source_record, persist, dataset_id, timeout=timeout, run_id=run_id
     )
-    stored_by_type = {
-        resource_type: await _stored_count(directory, dataset_id, resource_type) for resource_type in RESOURCES
-    }
+    stored_by_type = {rt: await _stored_count(directory, dataset_id, rt) for rt in RESOURCES}
     from process import provider_directory_bcbs_mi_partition as bcbs_mi_partition
 
     checkpoint_ctx = source_record.get("_pagination_checkpoint_context")
     root_run_id = getattr(checkpoint_ctx, "acquisition_root_run_id", None) or run_id
+    catalog_summary = bcbs_mi_partition.network_catalog_summary(source_record["source_id"], root_run_id)
     bcbs_mi_partition.release_runtime(source_record["source_id"], root_run_id)
     confirmed_not_found = sum(counts.get("not_found", 0) for counts in repair_counts.values())
-    count_by_type.update({resource_type: stored_by_type[resource_type] for resource_type in NODE_RESOURCES})
+    count_by_type.update({rt: stored_by_type[rt] for rt in NODE_RESOURCES})
     _LOGGER.info(
-        "BCBSM reference closure finished: stored=%s repair=%s not_found=%s unresolved=%s",
+        "BCBSM reference closure finished: stored=%s repair=%s not_found=%s unresolved=%s catalog=%s",
         stored_by_type,
         repair_counts,
         confirmed_not_found,
         len(unresolved_keys),
+        catalog_summary,
     )
     for resource_type, diagnostic in zip(CRAWLED_RESOURCES, crawled_diagnostics, strict=True):
         assert diagnostic is not None
@@ -605,6 +630,7 @@ async def close_references(
             "reference_repair": repair_counts,
             "confirmed_not_found": confirmed_not_found,
             "unresolved_references": len(unresolved_keys),
+            **({"network_catalog": catalog_summary} if catalog_summary is not None else {}),
         }
         if unresolved_keys:
             diagnostic["error"] = REFERENCE_REPAIR_ERROR
@@ -614,7 +640,7 @@ def validate_partition_plan(plan: Any, resource_type: str, page_count_cap: int) 
     """Validate a persisted BCBSM partition checkpoint plan before resuming."""
     if (
         not isinstance(plan, dict)
-        or plan.get("version") != 1
+        or plan.get("version") not in {1, 2}
         or plan.get("resource_type") != resource_type
         or type(plan.get("page_count")) is not int
         or not 1 <= plan["page_count"] <= page_count_cap
@@ -643,6 +669,8 @@ def validate_partition_plan(plan: Any, resource_type: str, page_count_cap: int) 
             raise ValueError("bcbs_mi_partition_plan_invalid")
         if part.get("n") is not None and not is_healthsparq_id(part["n"]):
             raise ValueError("bcbs_mi_partition_plan_invalid")
+        if "inc" in part and type(part["inc"]) is not bool:
+            raise ValueError("bcbs_mi_partition_plan_invalid")
         seen_ids.add(part["id"])
     return plan
 
@@ -653,9 +681,11 @@ def build_offset_partitions(
     network_raw_id: str | None,
     ceiling: int,
     window_size: int | None = None,
+    include_related: bool = True,
 ) -> list[dict[str, Any]]:
     """Split [0, ceiling] into bounded offset windows plus an open-ended tail window."""
     effective_window = WINDOW_SIZE if window_size is None else window_size
+    extra_fields = {} if include_related else {"inc": False}
     if ceiling <= effective_window:
         return [
             {
@@ -667,6 +697,7 @@ def build_offset_partitions(
                 "p": 0,
                 "r": 0,
                 "s": "a",
+                **extra_fields,
             }
         ]
     partitions: list[dict[str, Any]] = []
@@ -683,6 +714,7 @@ def build_offset_partitions(
                 "p": 0,
                 "r": 0,
                 "s": "a",
+                **extra_fields,
             }
         )
         start = end
@@ -696,6 +728,7 @@ def build_offset_partitions(
             "p": 0,
             "r": 0,
             "s": "a",
+            **extra_fields,
         }
     )
     return partitions
