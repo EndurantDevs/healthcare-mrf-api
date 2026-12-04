@@ -182,6 +182,10 @@ async def _is_streaming_page_accepted(capture, page, plan_projection):
     return True
 
 
+class _StreamingCaptureFallback(Exception):
+    """Unwind an active Source export cleanly before falling back to v6."""
+
+
 async def _has_streamed_witness_pages(iterator, capture, plan_projection):
     from process.network_fhir_typed_source import _STREAM_END, _drain_prefetch_task, _next_witness_page
 
@@ -227,18 +231,24 @@ async def stream_typed_source_hyperedges(source_export, *, source_profile, revie
         _MAX_PAGE_BYTES,
     )
     selection_by_field = {key: getattr(reviewed_origin, key) for key in ("source_id", "endpoint_id", "dataset_id")}
-    async with source_export(source_profile=source_profile, **selection_by_field) as export:
-        require(type(export) is dict and set(export) == {"contract", "origin", "resources"}, "source_export")
-        expected_contract = COMPLETION_CONTRACT if type(origin) is SourceWitnessCompletionOrigin else CONTRACT
-        require(export["contract"] == expected_contract and source_origin(export["origin"]) == origin, "source_origin")
-        require(callable(export["resources"]), "source_export")
-        iterator = export["resources"]()
-        try:
-            is_complete = await _has_streamed_witness_pages(iterator, capture, plan_projection)
-        finally:
-            await drain_operation(iterator.aclose(), preserve_cancellation=True)
-        if not is_complete:
-            return None
+    try:
+        async with source_export(source_profile=source_profile, **selection_by_field) as export:
+            require(type(export) is dict and set(export) == {"contract", "origin", "resources"}, "source_export")
+            expected_contract = COMPLETION_CONTRACT if type(origin) is SourceWitnessCompletionOrigin else CONTRACT
+            require(
+                export["contract"] == expected_contract and source_origin(export["origin"]) == origin,
+                "source_origin",
+            )
+            require(callable(export["resources"]), "source_export")
+            iterator = export["resources"]()
+            try:
+                is_complete = await _has_streamed_witness_pages(iterator, capture, plan_projection)
+            finally:
+                await drain_operation(iterator.aclose(), preserve_cancellation=True)
+            if not is_complete:
+                raise _StreamingCaptureFallback()
+    except _StreamingCaptureFallback:
+        return None
     try:
         counts = await drain_operation(asyncio.to_thread(capture.finalize), preserve_cancellation=True)
     except (UnicodeError, ValueError) as error:
