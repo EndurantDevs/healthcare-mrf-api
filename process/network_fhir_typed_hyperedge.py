@@ -526,8 +526,12 @@ async def hyperedge_pair_counts(connection, stage):
     )
 
 
+def _stage_names(stage):
+    return getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {"pairs": "source_pairs"})
+
+
 def _positive_edges_sql(stage):
-    stage_names = getattr(stage, "names", {"pairs": "source_pairs"})
+    stage_names = _stage_names(stage)
     if "pairs" in stage_names:
         return (
             "SELECT resource_type,resource_id,network_source_key,location_resource_id,"
@@ -547,8 +551,8 @@ def _positive_edges_sql(stage):
 
 async def has_lost_cumulative_delta_positives(connection, old_stage, new_stage):
     """Check whether any positive role-network-location tuple in `old_stage` is missing or altered in `new_stage`."""
-    old_names = getattr(old_stage, "names", {"pairs": "source_pairs"})
-    new_names = getattr(new_stage, "names", {"pairs": "source_pairs"})
+    old_names = _stage_names(old_stage)
+    new_names = _stage_names(new_stage)
     if "roles" in old_names and "roles" in new_names:
         return await connection.fetchval(
             f"""SELECT EXISTS (

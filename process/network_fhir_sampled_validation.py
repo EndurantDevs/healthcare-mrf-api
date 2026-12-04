@@ -150,6 +150,11 @@ class SampledTypedGraphRead:
         return self.graph_read.stage
 
     @property
+    def names(self):
+        """Return the declared graph table mapping for this edition."""
+        return self.graph_read.names
+
+    @property
     def document(self):
         """Return the selected logical graph description."""
         return self.graph_read.document

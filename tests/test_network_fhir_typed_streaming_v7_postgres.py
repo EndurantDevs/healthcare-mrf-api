@@ -349,7 +349,8 @@ async def test_v7_streaming_capture_matches_v6_and_replay_and_mapping(source_id,
             assert await _map_stage_end_to_end(connection, v7_stage, approved_networks, location_ids, generation) == (
                 await _map_stage_end_to_end(connection, v6_stage, approved_networks, location_ids, generation)
             )
-            v7_po = await _provider_only_mapped_rows(connection, v7_stage, approved_networks, generation)
+            v7_read = capture_mod.TypedGraphRead(v7_stage, {"graph": v7_doc}, None)
+            v7_po = await _provider_only_mapped_rows(connection, v7_read, approved_networks, generation)
             assert len(v7_po) == 2 and v7_po == await _provider_only_mapped_rows(
                 connection, v6_stage, approved_networks, generation
             )
@@ -462,3 +463,44 @@ def test_v7_capture_contract_validation_accepts_valid_and_rejects_tampering():
     tampered_by_field["capture_sha256"] = digest(tampered_by_field)
     with pytest.raises(TypedFHIRGraphError, match="capture_counts"):
         capture_mod.validate_typed_capture(tampered_by_field)
+
+
+@pytest.mark.asyncio
+async def test_v7_typed_graph_read_wrappers_map_provider_only_roles():
+    """TypedGraphRead, SampledTypedGraphRead, and RetainedTypedGraphRead expose v7 names for provider-only mapping."""
+    from process.network_fhir_sampled_validation import SampledTypedGraphRead
+    from process.network_fhir_typed_contract import TypedFHIRGraphStage
+    from process.registry_typed_retained_source import RetainedTypedGraphRead
+
+    stage = TypedFHIRGraphStage(names=dict(capture_mod.V7_TABLES), schema_name="registry_fhir_typed_v7_test")
+    typed_read = capture_mod.TypedGraphRead(stage, {}, None)
+    sampled_read = SampledTypedGraphRead(typed_read, "{}")
+    retained_read = RetainedTypedGraphRead(typed_read, None)
+    for wrapped in (typed_read, sampled_read, retained_read):
+        assert wrapped.names == capture_mod.V7_TABLES
+        assert "source_roles" in hyperedge._positive_edges_sql(wrapped)
+
+    queries = []
+
+    class _FakeConnection:
+        def __init__(self, exists_result):
+            self.exists_result = exists_result
+
+        async def fetchval(self, sql, *_args):
+            queries.append(sql)
+            return self.exists_result
+
+        async def execute(self, sql, *_args):
+            queries.append(sql)
+
+    class _FakeMapping:
+        def relation(self, kind):
+            return f'"pg_temp"."mapping_{kind}"'
+
+    bindings_cte = "approved_network_bindings AS (SELECT '{}'::jsonb AS record_json, 1::bigint AS network_id)"
+
+    for wrapped in (typed_read, sampled_read, retained_read):
+        queries.clear()
+        await mapping._map_provider_rows(_FakeConnection(True), wrapped, _FakeMapping(), bindings_cte, ("gen",))
+        assert any("source_provider_only_roles" in query for query in queries)
+        assert not any("source_cells" in query for query in queries)

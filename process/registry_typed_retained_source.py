@@ -45,6 +45,11 @@ class RetainedTypedGraphRead:
         return self.loaded.stage
 
     @property
+    def names(self):
+        """Return the declared graph table mapping for this retained edition."""
+        return self.loaded.names
+
+    @property
     def document(self):
         """Expose the selected retained graph descriptor."""
         return self.loaded.document

@@ -490,6 +490,11 @@ class TypedGraphRead:
     anchor: TypedGraphAnchor
 
     @property
+    def names(self):
+        """Return the declared graph table mapping for this edition."""
+        return self.stage.names
+
+    @property
     def document(self):
         """Return the validated graph document selected by this read."""
         return self.stage.document
