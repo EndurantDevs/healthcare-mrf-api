@@ -62,6 +62,7 @@ from api.endpoint.pricing_procedure_taxonomy_sql import (
     _published_procedure_taxonomy_query,
     build_live_procedure_taxonomy_evidence_sql,
     build_quality_procedure_taxonomy_evidence_sql,
+    select_signal_evidence_rows,
 )
 from api.network_address_scope import canonical_network_read
 from api.network_read_execution import qualified_relation_sql
@@ -228,6 +229,11 @@ from api.ptg2_shared_blocks import (
 )
 from api.ptg2_snapshot import current_network_snapshots_for_plan, current_source_snapshot_id_for_plan
 from api.ptg2_tables import _safe_table_name, snapshot_serving_tables
+from api.reader_metadata_cache import (
+    pg_attribute_columns_query,
+    reader_metadata_get,
+    reader_metadata_set,
+)
 from api.reference_family_reads import _query_catalog_neighbors, claims_dictionary_tables
 from api.signed_request_reader import is_owned_reader
 from db.connection import db, gather_reader_calls
@@ -362,6 +368,7 @@ PTG2_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
 QUALITY_SCORE_TABLE_NAME = "pricing_provider_quality_score"
 QUALITY_DOMAIN_TABLE_NAME = "pricing_provider_quality_domain"
 QUALITY_FEATURE_TABLE_NAME = "pricing_provider_quality_feature"
+PROCEDURE_TAXONOMY_SIGNAL_TABLE_NAME = "procedure_taxonomy_signal"
 QUALITY_PEER_TARGET_TABLE_NAME = "pricing_provider_quality_peer_target"
 QUALITY_QPP_TABLE_NAME = "pricing_qpp_provider"
 QUALITY_SVI_TABLE_NAME = "pricing_svi_zcta"
@@ -1924,46 +1931,44 @@ async def _resolve_year(session, table, requested_year: int | None) -> tuple[int
 
 
 async def _is_table_available(session, table_name: str) -> bool:
-    use_cache = ENABLE_PRICING_SCHEMA_CACHE and not (getattr(session, "info", {}).get("api_reader_verified") is True)
+    has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
     qualified_name = table_name if "." in table_name else f"{PRICING_SCHEMA}.{table_name}"
-    if use_cache:
+    if has_guarded_read:
+        hit, cached_exists = reader_metadata_get(session, "pricing_exists", qualified_name)
+        if hit:
+            return bool(cached_exists)
+    elif ENABLE_PRICING_SCHEMA_CACHE:
         cached = _PRICING_TABLE_EXISTS_CACHE.get(qualified_name)
-        if cached is not None:
-            cached_at, cached_value = cached
-            if (time.monotonic() - cached_at) <= _PRICING_SCHEMA_CACHE_TTL_SECONDS:
-                return bool(cached_value)
-            _PRICING_TABLE_EXISTS_CACHE.pop(qualified_name, None)
+        if cached is not None and (time.monotonic() - cached[0]) <= _PRICING_SCHEMA_CACHE_TTL_SECONDS:
+            return bool(cached[1])
+        _PRICING_TABLE_EXISTS_CACHE.pop(qualified_name, None)
     result = await session.execute(text("SELECT to_regclass(:name)"), {"name": qualified_name})
     exists = bool(result.scalar())
-    if use_cache:
+    if has_guarded_read:
+        return bool(reader_metadata_set(session, "pricing_exists", qualified_name, exists))
+    if ENABLE_PRICING_SCHEMA_CACHE:
         _PRICING_TABLE_EXISTS_CACHE[qualified_name] = (time.monotonic(), exists)
     return exists
 
 
 async def _table_columns(session, table_name: str) -> set[str]:
-    use_cache = ENABLE_PRICING_SCHEMA_CACHE and not (getattr(session, "info", {}).get("api_reader_verified") is True)
+    has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
     qualified_name = table_name if "." in table_name else f"{PRICING_SCHEMA}.{table_name}"
-    schema_name, simple_name = qualified_name.split(".", 1)
-    if use_cache:
+    if has_guarded_read:
+        hit, cached_cols = reader_metadata_get(session, "pricing_columns", qualified_name)
+        if hit:
+            return set(cached_cols)
+    elif ENABLE_PRICING_SCHEMA_CACHE:
         cached = _PRICING_TABLE_COLUMNS_CACHE.get(qualified_name)
-        if cached is not None:
-            cached_at, cached_columns = cached
-            if (time.monotonic() - cached_at) <= _PRICING_SCHEMA_CACHE_TTL_SECONDS:
-                return set(cached_columns)
-            _PRICING_TABLE_COLUMNS_CACHE.pop(qualified_name, None)
-    result = await session.execute(
-        text(
-            """
-            SELECT column_name
-              FROM information_schema.columns
-             WHERE table_schema = :schema_name
-               AND table_name = :table_name
-            """
-        ),
-        {"schema_name": schema_name, "table_name": simple_name},
-    )
+        if cached is not None and (time.monotonic() - cached[0]) <= _PRICING_SCHEMA_CACHE_TTL_SECONDS:
+            return set(cached[1])
+        _PRICING_TABLE_COLUMNS_CACHE.pop(qualified_name, None)
+    result = await session.execute(pg_attribute_columns_query(), {"table_ref": qualified_name})
     columns = tuple(str(row[0]).strip() for row in result.fetchall() if row and row[0])
-    if use_cache:
+    if has_guarded_read:
+        reader_metadata_set(session, "pricing_columns", qualified_name, columns)
+        return set(columns)
+    if ENABLE_PRICING_SCHEMA_CACHE:
         _PRICING_TABLE_COLUMNS_CACHE[qualified_name] = (time.monotonic(), columns)
     return set(columns)
 
@@ -5070,17 +5075,16 @@ def _classify_procedure_taxonomy_resolution(
     }
 
 
+def _pricing_relation_sql(table_name: str, *, has_guarded_read: bool) -> str:
+    return qualified_relation_sql(PRICING_SCHEMA, table_name) if has_guarded_read else f"{PRICING_SCHEMA}.{table_name}"
+
+
 async def _load_procedure_taxonomy_evidence(
-    session,
-    *,
-    year: int,
-    internal_codes: list[int],
-    limit: int,
+    session, *, year: int, internal_codes: list[int], limit: int
 ) -> list[dict[str, Any]]:
     """Load provider taxonomy evidence for procedure codes, using cached and fallback sources."""
     if not internal_codes:
         return []
-
     publication_schema = procedure_taxonomy_publication_schema()
     if publication_schema is not None and len(internal_codes) == 1:
         async with db.reader_session() as evidence_reader:
@@ -5092,73 +5096,69 @@ async def _load_procedure_taxonomy_evidence(
 
     cache_key = _procedure_taxonomy_evidence_cache_key(year, internal_codes, limit)
     has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
-    # Cached evidence is not bound to the independently proved current claims generation.
     cached_evidence_items = None if has_guarded_read else _procedure_taxonomy_evidence_cache_get(cache_key)
     if cached_evidence_items is not None:
         return cached_evidence_items
 
+    if (
+        publication_schema is None
+        and len(internal_codes) == 1
+        and await _is_table_available(session, PROCEDURE_TAXONOMY_SIGNAL_TABLE_NAME)
+    ):
+        signal_rel = _pricing_relation_sql(PROCEDURE_TAXONOMY_SIGNAL_TABLE_NAME, has_guarded_read=has_guarded_read)
+        signal_items = await _load_signal_taxonomy_evidence(
+            session, signal_rel, year=year, internal_code=internal_codes[0], limit=limit
+        )
+        if signal_items:
+            return signal_items if has_guarded_read else _procedure_taxonomy_evidence_cache_set(cache_key, signal_items)
+
     quality_feature_exists = await _is_table_available(session, QUALITY_FEATURE_TABLE_NAME)
     if quality_feature_exists:
-        quality_evidence_items = await _load_quality_procedure_taxonomy_evidence(
-            session,
-            year=year,
-            internal_codes=internal_codes,
-            limit=limit,
+        quality_items = await _load_quality_procedure_taxonomy_evidence(
+            session, year=year, internal_codes=internal_codes, limit=limit
         )
-        if _has_representative_procedure_taxonomy_evidence(quality_evidence_items):
+        if _has_representative_procedure_taxonomy_evidence(quality_items):
             return (
-                quality_evidence_items
-                if has_guarded_read
-                else _procedure_taxonomy_evidence_cache_set(cache_key, quality_evidence_items)
+                quality_items if has_guarded_read else _procedure_taxonomy_evidence_cache_set(cache_key, quality_items)
             )
 
-    procedure_relation = f"{PRICING_SCHEMA}.{PricingProviderProcedure.__tablename__}"
-    provider_relation = f"{PRICING_SCHEMA}.{PricingProvider.__tablename__}"
-    feature_relation = f"{PRICING_SCHEMA}.{QUALITY_FEATURE_TABLE_NAME}"
-    if getattr(session, "info", {}).get("api_reader_verified") is True:
-        procedure_relation = qualified_relation_sql(PRICING_SCHEMA, PricingProviderProcedure.__tablename__)
-        provider_relation = qualified_relation_sql(PRICING_SCHEMA, PricingProvider.__tablename__)
-        if quality_feature_exists:
-            feature_relation = qualified_relation_sql(PRICING_SCHEMA, QUALITY_FEATURE_TABLE_NAME)
     query_sql = build_live_procedure_taxonomy_evidence_sql(
-        procedure_relation=procedure_relation,
-        provider_relation=provider_relation,
-        feature_relation=feature_relation,
+        procedure_relation=_pricing_relation_sql(
+            PricingProviderProcedure.__tablename__, has_guarded_read=has_guarded_read
+        ),
+        provider_relation=_pricing_relation_sql(PricingProvider.__tablename__, has_guarded_read=has_guarded_read),
+        feature_relation=_pricing_relation_sql(
+            QUALITY_FEATURE_TABLE_NAME, has_guarded_read=has_guarded_read and quality_feature_exists
+        ),
         npi_taxonomy_relation=f"{PRICING_SCHEMA}.{NPIDataTaxonomy.__tablename__}",
         nucc_relation=f"{PRICING_SCHEMA}.{NUCCTaxonomy.__tablename__}",
         has_quality_feature=quality_feature_exists,
     )
-    query_params_by_name = {
-        "year": year,
-        "internal_codes": list(internal_codes),
-        "limit": limit,
-    }
-    query_result = await session.execute(text(query_sql), query_params_by_name)
+    query_result = await session.execute(
+        text(query_sql), {"year": year, "internal_codes": list(internal_codes), "limit": limit}
+    )
     evidence_items = [_taxonomy_evidence_item(_row_to_dict(evidence_row)) for evidence_row in query_result]
     return evidence_items if has_guarded_read else _procedure_taxonomy_evidence_cache_set(cache_key, evidence_items)
 
 
+async def _load_signal_taxonomy_evidence(
+    session, relation: str, *, year: int, internal_code: int, limit: int
+) -> list[dict[str, Any]]:
+    query_sql, query_params = _published_procedure_taxonomy_query(relation, internal_code, year, limit)
+    return select_signal_evidence_rows(
+        await session.execute(text(query_sql), query_params),
+        row_to_dict=_row_to_dict,
+        item_builder=_taxonomy_evidence_item,
+        is_representative=_has_representative_procedure_taxonomy_evidence,
+    )
+
+
 async def _load_published_procedure_taxonomy_evidence(
-    session,
-    publication_schema: str,
-    *,
-    year: int,
-    internal_code: int,
-    limit: int,
+    session, publication_schema: str, *, year: int, internal_code: int, limit: int
 ) -> list[dict[str, Any]]:
     """Read both ranked evidence groups from one published snapshot."""
-
     relation = qualified_relation_sql(publication_schema, TAXONOMY_SERVING_VIEW)
-    query_sql, query_params = _published_procedure_taxonomy_query(relation, internal_code, year, limit)
-    query_result = await session.execute(text(query_sql), query_params)
-    evidence_by_source = {"quality_feature": [], "quality_or_nppes": []}
-    for evidence_row in query_result:
-        evidence_fields = _row_to_dict(evidence_row)
-        evidence_by_source[evidence_fields["evidence_source"]].append(_taxonomy_evidence_item(evidence_fields))
-    quality_evidence = evidence_by_source["quality_feature"]
-    if _has_representative_procedure_taxonomy_evidence(quality_evidence):
-        return quality_evidence
-    return evidence_by_source["quality_or_nppes"]
+    return await _load_signal_taxonomy_evidence(session, relation, year=year, internal_code=internal_code, limit=limit)
 
 
 async def _load_quality_procedure_taxonomy_evidence(

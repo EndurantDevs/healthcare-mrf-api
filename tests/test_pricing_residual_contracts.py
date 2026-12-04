@@ -129,7 +129,7 @@ async def test_taxonomy_resolution_explains_confidence_conflicts(
 ):
     monkeypatch.setattr(pricing_module, "_PROCEDURE_TAXONOMY_EVIDENCE_CACHE", OrderedDict())
     request = make_request(
-        [FakeResult(scalar=None), FakeResult(rows=_taxonomy_rows(provider_counts))],
+        [FakeResult(scalar=None), FakeResult(scalar=None), FakeResult(rows=_taxonomy_rows(provider_counts))],
         args={"year": "2024", "code_system": "HP_PROCEDURE_CODE", "code": code, "clinical_intent": intent},
     )
 
@@ -183,7 +183,7 @@ def _taxonomy_fallback_results(fallback_source):
             FakeResult(rows=[quality_row_by_field, fallback_row_by_field]),
             FakeResult(rows=[quality_row_by_field, replacement_row_by_field]),
         ]
-    results = [FakeResult(scalar="provider_quality_feature")]
+    results = [FakeResult(scalar=None), FakeResult(scalar="provider_quality_feature")]
     if fallback_source == "quality":
         return [*results, FakeResult(rows=representative_rows)]
     return [*results, FakeResult(rows=sparse_rows), FakeResult(rows=representative_rows)]

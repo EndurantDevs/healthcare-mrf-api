@@ -295,3 +295,15 @@ def _published_procedure_taxonomy_query(relation: str, code: int, year: int, lim
         _PUBLISHED_PROCEDURE_TAXONOMY_SINGLE_SQL.format(relation=relation),
         {"year": year, "code": code, "limit": limit},
     )
+
+
+def select_signal_evidence_rows(query_result, *, row_to_dict, item_builder, is_representative) -> list[dict]:
+    """Select the representative quality signal group or fallback signal group."""
+    evidence_by_source: dict[str, list[dict]] = {"quality_feature": [], "quality_or_nppes": []}
+    for evidence_row in query_result:
+        evidence_fields = row_to_dict(evidence_row)
+        evidence_by_source[evidence_fields["evidence_source"]].append(item_builder(evidence_fields))
+    quality_evidence = evidence_by_source["quality_feature"]
+    if is_representative(quality_evidence):
+        return quality_evidence
+    return evidence_by_source["quality_or_nppes"]

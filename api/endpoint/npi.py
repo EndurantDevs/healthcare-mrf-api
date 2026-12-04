@@ -39,6 +39,8 @@ from api.code_systems import EXTERNAL_PROCEDURE_CODE_SYSTEMS, INTERNAL_PROCEDURE
 from api.custom_import_provider_sql import ProviderImportQuery
 from api.endpoint.npi_match_candidates_sql import (
     _match_geo_distance_expr,
+    build_match_candidate_locations_sql,
+    build_match_candidate_taxonomy_arms,
     build_match_candidate_taxonomy_filter_sql,
 )
 from api.endpoint.pagination import parse_pagination
@@ -224,6 +226,7 @@ from api.provider_specialty_filters import (
     ensure_specialty_resolution_cache,
     resolve_provider_specialty_filter,
 )
+from api.reader_metadata_cache import pg_attribute_columns_query, reader_metadata_get, reader_metadata_set
 from db.connection import gather_reader_calls, has_reader_session, run_as_writer
 from db.models import (
     AddressArchive,
@@ -5084,18 +5087,21 @@ async def _is_table_available(table_name: str, *, session: Any = None) -> bool:
     if (is_available := snapshot_relation_available(cache_key)) is not None:
         return is_available
     has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
-    cached = None if has_guarded_read else _cache_get(_TABLE_EXISTS_CACHE, cache_key)
-    if cached is not None:
+    if has_guarded_read:
+        hit, cached_available = reader_metadata_get(session, "npi_exists", cache_key)
+        if hit:
+            return bool(cached_available)
+    elif (cached := _cache_get(_TABLE_EXISTS_CACHE, cache_key)) is not None:
         return bool(cached)
     try:
         result = await _execute_stmt(
-            text("SELECT to_regclass(:table_name);"),
-            session=session,
-            params={"table_name": cache_key},
+            text("SELECT to_regclass(:table_name);"), session=session, params={"table_name": cache_key}
         )
         rows = result.all()
         available = bool(rows and rows[0] and rows[0][0])
-        return available if has_guarded_read else bool(_cache_set(_TABLE_EXISTS_CACHE, cache_key, available))
+        if has_guarded_read:
+            return bool(reader_metadata_set(session, "npi_exists", cache_key, available))
+        return bool(_cache_set(_TABLE_EXISTS_CACHE, cache_key, available))
     except sanic.exceptions.ServiceUnavailable:
         raise
     except Exception:  # pragma: no cover - defensive fallback for transient DB states
@@ -5106,8 +5112,12 @@ async def _is_table_available(table_name: str, *, session: Any = None) -> bool:
 
 async def _resolve_npi_filter_capabilities(*, session: Any = None) -> dict[str, bool]:
     has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
-    cached = None if has_guarded_read else _filter_cache_get()
-    if cached is not None:
+    schema_key = _runtime_db_schema()
+    if has_guarded_read:
+        hit, cached_caps = reader_metadata_get(session, "npi_filter_caps", schema_key)
+        if hit:
+            return dict(cached_caps)
+    elif (cached := _filter_cache_get()) is not None:
         return cached
     model_columns = _model_table_columns(NPIAddress)
     capability_map = {
@@ -5116,23 +5126,17 @@ async def _resolve_npi_filter_capabilities(*, session: Any = None) -> dict[str, 
         "pricing_provider_procedure_available": False,
         "pricing_provider_prescription_available": False,
     }
-
     if ENABLE_NPI_SCHEMA_CACHE or has_guarded_read:
         try:
             column_query_result = await _execute_stmt(
-                text(
-                    """
-                    SELECT column_name
-                      FROM information_schema.columns
-                     WHERE table_schema = 'mrf'
-                       AND table_name = 'npi_address'
-                       AND column_name IN ('procedures_array', 'medications_array')
-                    """
-                ),
+                pg_attribute_columns_query(filtered=True),
                 session=session,
+                params={
+                    "table_ref": _schema_cache_key(NPIAddress.__tablename__),
+                    "column_names": ["procedures_array", "medications_array"],
+                },
             )
-            column_rows = column_query_result.all()
-            columns = {str(column_row[0]) for column_row in column_rows if column_row and column_row[0]}
+            columns = {str(column_row[0]) for column_row in column_query_result.all() if column_row and column_row[0]}
             capability_map["npi_procedures_array_available"] = "procedures_array" in columns
             capability_map["npi_medications_array_available"] = "medications_array" in columns
         except sanic.exceptions.ServiceUnavailable:
@@ -5142,14 +5146,14 @@ async def _resolve_npi_filter_capabilities(*, session: Any = None) -> dict[str, 
             capability_map["npi_medications_array_available"] = "medications_array" in model_columns
 
     capability_map["pricing_provider_procedure_available"] = await _is_table_available(
-        "pricing_provider_procedure",
-        session=session,
+        "pricing_provider_procedure", session=session
     )
     capability_map["pricing_provider_prescription_available"] = await _is_table_available(
-        "pricing_provider_prescription",
-        session=session,
+        "pricing_provider_prescription", session=session
     )
-    return capability_map if has_guarded_read else _filter_cache_set(capability_map)
+    if has_guarded_read:
+        return dict(reader_metadata_set(session, "npi_filter_caps", schema_key, dict(capability_map)))
+    return _filter_cache_set(capability_map)
 
 
 async def _table_columns(table_name: str, *, session: Any = None) -> set[str]:
@@ -5157,25 +5161,21 @@ async def _table_columns(table_name: str, *, session: Any = None) -> set[str]:
         return _model_table_columns(EntityAddressUnified)
     cache_key = _schema_cache_key(table_name)
     has_guarded_read = getattr(session, "info", {}).get("api_reader_verified") is True
-    cached_columns = None if has_guarded_read else _cache_get(_TABLE_COLUMNS_CACHE, cache_key)
-    if cached_columns is not None:
+    if has_guarded_read:
+        hit, cached_cols = reader_metadata_get(session, "npi_columns", cache_key)
+        if hit:
+            return set(cached_cols)
+    elif (cached_columns := _cache_get(_TABLE_COLUMNS_CACHE, cache_key)) is not None:
         return set(cached_columns)
     try:
         column_result = await _execute_stmt(
-            text(
-                """
-                SELECT column_name
-                  FROM information_schema.columns
-                 WHERE table_schema = 'mrf'
-                   AND table_name = :table_name
-                """
-            ),
-            session=session,
-            params={"table_name": table_name},
+            pg_attribute_columns_query(), session=session, params={"table_ref": cache_key}
         )
-        column_rows = column_result.all()
-        columns = {str(column_row[0]) for column_row in column_rows if column_row and column_row[0]}
-        return columns if has_guarded_read else set(_cache_set(_TABLE_COLUMNS_CACHE, cache_key, columns))
+        columns = {str(column_row[0]) for column_row in column_result.all() if column_row and column_row[0]}
+        if has_guarded_read:
+            reader_metadata_set(session, "npi_columns", cache_key, frozenset(columns))
+            return columns
+        return set(_cache_set(_TABLE_COLUMNS_CACHE, cache_key, columns))
     except sanic.exceptions.ServiceUnavailable:
         raise
     except Exception:  # pragma: no cover - defensive fallback for transient DB states
@@ -5719,15 +5719,12 @@ async def _fetch_provider_enrichment_summary_map(
     summary_map = {
         int(summary_row[0]): _provider_enrichment_summary_from_row(summary_row) for summary_row in summary_rows
     }
-    if not summary_map or not await _is_table_available(
-        ProviderEnrollmentFFS.__tablename__,
-        session=session,
-    ):
+    if not summary_map or not await _is_table_available(ProviderEnrollmentFFS.__tablename__, session=session):
         return summary_map
-    ffs_rows_by_npi = await _fetch_provider_enrichment_ffs_rows(
-        unique_npis,
-        session=session,
-    )
+    ffs_npis = [npi for npi, summary in summary_map.items() if summary.get("has_ffs_enrollment")]
+    if not ffs_npis:
+        return summary_map
+    ffs_rows_by_npi = await _fetch_provider_enrichment_ffs_rows(ffs_npis, session=session)
     visible_rows_by_npi = _visible_ffs_rows_by_npi(
         summary_map,
         ffs_rows_by_npi,
@@ -6735,12 +6732,8 @@ def _match_candidate_query(
     address_predicates.append(f"({' OR '.join(locator_where)})")
 
     npi_table_sql = _schema_cache_key(NPIData.__tablename__)
-    taxonomy_filter = _match_candidate_taxonomy_filter_sql(
-        params,
-        bound_parameter_map,
-        npi_sql=columns["provider_npi"],
-        use_taxonomy_array=is_unified_table,
-    )
+    taxonomy_table_sql = _schema_cache_key(NPIDataTaxonomy.__tablename__)
+    nucc_table_sql = _schema_cache_key(NUCCTaxonomy.__tablename__)
     if params.get("entity_type_code") is not None:
         bound_parameter_map["entity_type_code"] = params["entity_type_code"]
         if name_page:
@@ -6754,10 +6747,15 @@ def _match_candidate_query(
                 )
                 """
             )
-    if taxonomy_filter != "1=1":
-        address_predicates.append(taxonomy_filter)
-
     if name_page:
+        taxonomy_filter = _match_candidate_taxonomy_filter_sql(
+            params,
+            bound_parameter_map,
+            npi_sql=columns["provider_npi"],
+            use_taxonomy_array=is_unified_table,
+        )
+        if taxonomy_filter != "1=1":
+            address_predicates.append(taxonomy_filter)
         return clinician_name_page_query(
             _sql_with_prefix_ctes(phone_candidates_cte),
             address_from_sql,
@@ -6765,6 +6763,23 @@ def _match_candidate_query(
             address_predicates,
             npi_table_sql,
         ), bound_parameter_map
+    if selected_locator is not None:
+        taxonomy_filter = _match_candidate_taxonomy_filter_sql(
+            params,
+            bound_parameter_map,
+            npi_sql=columns["provider_npi"],
+            use_taxonomy_array=is_unified_table,
+        )
+        taxonomy_arms = [] if taxonomy_filter == "1=1" else [taxonomy_filter]
+    else:
+        taxonomy_arms = build_match_candidate_taxonomy_arms(
+            params,
+            bound_parameter_map,
+            taxonomy_table_sql=taxonomy_table_sql,
+            nucc_table_sql=nucc_table_sql,
+            npi_sql=columns["provider_npi"],
+            use_taxonomy_array=is_unified_table,
+        )
     if matched_npis is not None:
         address_predicates.append(f"{columns['provider_npi']} = ANY(CAST(:matched_npis AS bigint[]))")
         bound_parameter_map["matched_npis"] = list(matched_npis)
@@ -6790,62 +6805,40 @@ def _match_candidate_query(
     filtered_geo_source_count_order = (
         "" if params.get("lat") is not None and params.get("long") is not None else "f.source_count DESC NULLS LAST,"
     )
-    taxonomy_table_sql = _schema_cache_key(NPIDataTaxonomy.__tablename__)
-    nucc_table_sql = _schema_cache_key(NUCCTaxonomy.__tablename__)
-    query = text(
-        f"""
-        {_sql_with_prefix_ctes(phone_candidates_cte)}candidate_locations AS (
-            SELECT DISTINCT ON ({columns["provider_npi"]})
-                   {columns["provider_npi"]}::bigint AS npi,
-                   a.type AS address_type,
-                   a.first_line,
-                   a.second_line,
-                   a.city_name,
-                   a.state_name,
-                   a.postal_code,
-                   a.country_code,
-                   a.telephone_number,
-                   a.phone_number,
-                   a.lat::double precision AS lat,
-                   a.long::double precision AS long,
+    select_columns_sql = f"""{columns["provider_npi"]}::bigint AS npi,
+                   a.type AS address_type, a.first_line, a.second_line, a.city_name, a.state_name,
+                   a.postal_code, a.country_code, a.telephone_number, a.phone_number,
+                   a.lat::double precision AS lat, a.long::double precision AS long,
                    a.address_key::text AS address_key,
-                   {columns["premise_key"]} AS address_site_key,
-                   {columns["address_precision"]} AS address_precision,
-                   {columns["address_sources"]} AS address_sources,
-                   {columns["source_record_ids"]} AS source_record_ids,
+                   {columns["premise_key"]} AS address_site_key, {columns["address_precision"]} AS address_precision,
+                   {columns["address_sources"]} AS address_sources, {columns["source_record_ids"]} AS source_record_ids,
                    {phone_source_record_ids} AS phone_source_record_ids,
                    {columns["source_count"]}::integer AS source_count,
                    {columns["independent_source_count"]}::integer AS independent_source_count,
                    {columns["multi_source_confirmed"]}::boolean AS multi_source_confirmed,
-                   {columns["entity_name"]} AS entity_name,
-                   {columns["location_key"]} AS location_key,
+                   {columns["entity_name"]} AS entity_name, {columns["location_key"]} AS location_key,
                    {columns["updated_at"]} AS address_updated_at,
                    ({address_site_match})::boolean AS address_site_key_matched,
                    ({address_key_match})::boolean AS address_key_matched,
                    ({phone_match})::boolean AS phone_matched,
-                   ({phone_provider_directory_match})::boolean
-                       AS phone_provider_directory_matched,
+                   ({phone_provider_directory_match})::boolean AS phone_provider_directory_matched,
                    ({geo_distance_expr}) AS geo_distance_miles,
-                   n.entity_type_code,
-                   n.provider_organization_name,
-                   n.provider_other_organization_name,
-                   n.provider_first_name,
-                   n.provider_last_name,
-                   n.provider_credential_text,
-                   n.do_business_as
-              {address_from_sql}
-              JOIN {npi_table_sql} AS n
-                ON n.npi = {columns["provider_npi"]}
-             WHERE {" AND ".join(address_predicates)}
-          ORDER BY {columns["provider_npi"]},
-                   address_site_key_matched DESC,
-                   address_key_matched DESC,
-                   phone_matched DESC,
-                   phone_provider_directory_matched DESC,
-                   geo_distance_miles ASC NULLS LAST,
-                   {geo_source_count_order}
-                   location_key
-             LIMIT :candidate_limit
+                   n.entity_type_code, n.provider_organization_name, n.provider_other_organization_name,
+                   n.provider_first_name, n.provider_last_name, n.provider_credential_text, n.do_business_as"""
+    order_tail_sql = f"""address_site_key_matched DESC, address_key_matched DESC, phone_matched DESC,
+                   phone_provider_directory_matched DESC, geo_distance_miles ASC NULLS LAST,
+                   {geo_source_count_order} location_key"""
+    candidate_locations_body = build_match_candidate_locations_sql(
+        select_columns_sql,
+        f"{address_from_sql}\n              JOIN {npi_table_sql} AS n ON n.npi = {columns['provider_npi']}",
+        address_predicates,
+        taxonomy_arms,
+        (columns["provider_npi"], order_tail_sql),
+    )
+    query = text(
+        f"""
+        {_sql_with_prefix_ctes(phone_candidates_cte)}candidate_locations AS (
+            {candidate_locations_body}
         )
         SELECT f.*,
                COALESCE(
@@ -12831,48 +12824,37 @@ async def _build_npi_details(
     session: Any = None,
 ) -> dict:
     """Assemble one provider identity, taxonomy, and address detail payload."""
-    address_model, address_table, address_columns = await _npi_detail_address_context(
-        include_sources=include_sources,
-        include_evidence=include_evidence,
-        include_location_key=address_row_identities is not None,
-        session=session,
-    )
-    address_filters = _npi_detail_address_filters(
-        address_model,
-        address_table,
-        npi,
-        address_key,
-        address_row_identities,
-    )
     address_total: int | None = None
-    if address_limit is not None and include_address_total:
-        address_total = await _count_npi_detail_addresses(
-            address_model,
-            address_table,
-            address_filters,
+    should_skip_addresses = (
+        address_limit == 0 and not include_address_total and address_key is None and address_row_identities is None
+    )
+    if should_skip_addresses:
+        address_subquery = None
+    else:
+        address_model, address_table, address_columns = await _npi_detail_address_context(
+            include_sources=include_sources,
+            include_evidence=include_evidence,
+            include_location_key=address_row_identities is not None,
             session=session,
         )
-    address_subquery = _npi_detail_address_subquery(
-        address_model,
-        address_table,
-        address_columns,
-        address_filters,
-        address_limit,
-    )
+        address_filters = _npi_detail_address_filters(
+            address_model, address_table, npi, address_key, address_row_identities
+        )
+        if address_limit is not None and include_address_total:
+            address_total = await _count_npi_detail_addresses(
+                address_model, address_table, address_filters, session=session
+            )
+        address_subquery = _npi_detail_address_subquery(
+            address_model, address_table, address_columns, address_filters, address_limit
+        )
     query = _npi_detail_query(npi, address_subquery)
-
     if session is not None or current_network_address_scope() is not None:
-        detail_query_result = await _execute_stmt(query._stmt, session=session)
-        detail_rows = detail_query_result.all()
+        detail_rows = (await _execute_stmt(query._stmt, session=session)).all()
     else:
         detail_rows = await query.all()
     if not detail_rows:
         return {}
-    return _npi_detail_from_result_row(
-        detail_rows[0],
-        include_address_rows=True,
-        address_total=address_total,
-    )
+    return _npi_detail_from_result_row(detail_rows[0], include_address_rows=True, address_total=address_total)
 
 
 async def _fetch_other_names_map(
@@ -13050,13 +13032,17 @@ _PROVIDER_DIRECTORY_OVERLAY_QUERY_TEMPLATE = """
                    OR overlay.address_key = CAST(:address_key AS uuid))
                {premise_filter}
         ), visible_overlay AS MATERIALIZED (
-            SELECT overlay.*, source.canonical_api_base, current_resource.payload_json::jsonb AS payload_json
+            SELECT overlay.*, source.canonical_api_base, current_resource.payload_json
               FROM matched_overlays AS overlay
               JOIN {schema}.provider_directory_source AS source ON source.source_id = overlay.source_id
               JOIN current_datasets AS dataset
                 ON dataset.endpoint_id = source.endpoint_id AND dataset.run_id = overlay.last_seen_run_id
               JOIN LATERAL (
-                  SELECT resource.payload_json FROM {schema}.provider_directory_dataset_resource AS resource
+                  SELECT CASE
+                             WHEN overlay.resource_type = 'PractitionerRole' THEN resource.payload_json::jsonb
+                             ELSE NULL::jsonb
+                         END AS payload_json
+                    FROM {schema}.provider_directory_dataset_resource AS resource
                    WHERE resource.dataset_id = dataset.dataset_id
                      AND resource.resource_type = overlay.resource_type
                      AND resource.resource_id = overlay.resource_id

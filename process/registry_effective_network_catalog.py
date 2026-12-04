@@ -132,7 +132,7 @@ async def effective_catalog_bindings_sql(connection, manifest, control_schema, *
     ) SELECT * FROM effective_binding_records)"""
 
 
-async def effective_catalog_organizations_sql(connection, manifest, control_schema):
+async def effective_catalog_organizations_sql(connection, manifest, control_schema, *, company_ids=None):
     """Resolve organizations using indexed evidence for each source company."""
     coordinates = await _checked_catalog_coordinates(connection, manifest, control_schema)
     if coordinates is None:
@@ -144,6 +144,7 @@ async def effective_catalog_organizations_sql(connection, manifest, control_sche
         _scoped_company_visibility(catalog, generation, company_id_expr="candidate.company_id"),
         None,
         dedupe_company_visibility=True,
+        company_ids=company_ids,
     )
     return (
         f"(WITH {_manual_catalog_cte(control, revision, record_kinds=('company', 'group', 'network', 'network_binding'))},"
@@ -360,6 +361,7 @@ def _source_organization_ctes(
     selected_networks,
     *,
     dedupe_company_visibility=False,
+    company_ids=None,
 ):
     """Read pinned source-period organizations without creating manual approval records."""
     if selected_networks is None:
@@ -374,6 +376,16 @@ def _source_organization_ctes(
         company_visibility,
         dedupe_company_visibility=dedupe_company_visibility,
     )
+    manual_company_filter = ""
+    native_company_filter = ""
+    if company_ids is not None:
+        company_literals = ",".join(f"'{company_id}'" for company_id in company_ids)
+        if company_literals:
+            manual_company_filter = f" AND record_key IN ({company_literals})"
+            native_company_filter = f" AND n.company_id IN ({company_literals})"
+        else:
+            manual_company_filter = " AND false"
+            native_company_filter = " AND false"
     return f"""aca_metadata_sources AS MATERIALIZED (
       SELECT source_generation,descriptor_json{lookup_columns} FROM ONLY {catalog}.registry_fhir_catalog_source
       WHERE source_id LIKE 'aca:%'
@@ -390,11 +402,11 @@ def _source_organization_ctes(
       FROM native_company_metadata WHERE jsonb_typeof(company_group)='object'
       ORDER BY company_group->>'group_id',company_id
     ), organization_records AS MATERIALIZED (
-      SELECT * FROM manual WHERE record_kind IN ('company','group')
+      SELECT * FROM manual WHERE record_kind='group' OR (record_kind='company'{manual_company_filter})
       UNION ALL
       SELECT {revision}::bigint,'company',n.company_id,1::bigint,0::bigint,n.company||jsonb_build_object('revision',1)
       FROM native_company_metadata n WHERE NOT EXISTS(SELECT FROM manual m
-        WHERE m.record_kind='company' AND m.record_key=n.company_id)
+        WHERE m.record_kind='company' AND m.record_key=n.company_id){native_company_filter}
       UNION ALL
       SELECT {revision}::bigint,'group',n.company_group->>'group_id',1::bigint,0::bigint,
         n.company_group||jsonb_build_object('revision',1)
@@ -409,24 +421,35 @@ def _scoped_company_visibility(catalog, generation, *, company_id_expr="company-
     identity = binding_override_identity_sql(
         "m.record_json", "b.document_json", "(s.descriptor_json->'source_aliases')"
     )
-    return f"""EXISTS(SELECT FROM ONLY {catalog}.registry_fhir_catalog_relationship r
-      JOIN ONLY {catalog}.registry_fhir_catalog_binding b
-        ON b.metadata_generation=r.metadata_generation AND b.network_id=r.network_id AND b.binding_id=r.binding_id
-      LEFT JOIN ONLY {catalog}.registry_fhir_catalog_source s
-        ON s.source_generation=split_part(b.document_json->>'evidence_id',':',1)
-      LEFT JOIN LATERAL (
-        SELECT (m.record_json->>'network_id')::integer AS network_id,
-          (m.record_json->>'archived')::boolean AS archived
-        FROM manual_keys m WHERE m.match_key=b.document_json->>'source_key'
-          AND m.custom_revision IS NOT NULL AND {identity}
-        ORDER BY m.custom_revision DESC LIMIT 1
-      ) o ON true
-      WHERE r.metadata_generation='{generation}' AND r.company_id=CASE
-        WHEN {company_id_expr} ~ '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
-        THEN ({company_id_expr})::uuid END
-        AND NOT coalesce(o.archived,false)
-        AND NOT EXISTS(SELECT FROM manual a WHERE a.record_kind='network' AND a.record_json->'archived'='true'::jsonb
-          AND a.record_key=coalesce(o.network_id,r.network_id)::text))"""
+    uuid_expr = (
+        f"CASE WHEN {company_id_expr} ~ '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$' "
+        f"THEN ({company_id_expr})::uuid END"
+    )
+    return f"""(
+      (NOT EXISTS(SELECT FROM manual_keys) AND EXISTS(
+        SELECT FROM ONLY {catalog}.registry_fhir_catalog_relationship r
+        WHERE r.metadata_generation='{generation}' AND r.company_id={uuid_expr}
+          AND NOT EXISTS(SELECT FROM manual a WHERE a.record_kind='network' AND a.record_json->'archived'='true'::jsonb
+            AND a.record_key=r.network_id::text)
+      )) OR (EXISTS(SELECT FROM manual_keys) AND EXISTS(
+        SELECT FROM ONLY {catalog}.registry_fhir_catalog_relationship r
+        JOIN ONLY {catalog}.registry_fhir_catalog_binding b
+          ON b.metadata_generation=r.metadata_generation AND b.network_id=r.network_id AND b.binding_id=r.binding_id
+        LEFT JOIN ONLY {catalog}.registry_fhir_catalog_source s
+          ON s.source_generation=split_part(b.document_json->>'evidence_id',':',1)
+        LEFT JOIN LATERAL (
+          SELECT (m.record_json->>'network_id')::integer AS network_id,
+            (m.record_json->>'archived')::boolean AS archived
+          FROM manual_keys m WHERE m.match_key=b.document_json->>'source_key'
+            AND m.custom_revision IS NOT NULL AND {identity}
+          ORDER BY m.custom_revision DESC LIMIT 1
+        ) o ON true
+        WHERE r.metadata_generation='{generation}' AND r.company_id={uuid_expr}
+          AND NOT coalesce(o.archived,false)
+          AND NOT EXISTS(SELECT FROM manual a WHERE a.record_kind='network' AND a.record_json->'archived'='true'::jsonb
+            AND a.record_key=coalesce(o.network_id,r.network_id)::text)
+      ))
+    )"""
 
 
 def _record_ctes(catalog, generation, revision, *, selected_networks=None):

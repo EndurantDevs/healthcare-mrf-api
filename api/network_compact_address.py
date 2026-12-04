@@ -438,9 +438,14 @@ def compact_taxonomy_npi_page(
 def _address_query(layout, network_ids, visible_membership_sql, location_lookup, columns=None, *, zip_lookup=False):
     _validate_address_selection(layout, network_ids, visible_membership_sql, location_lookup)
     requested_columns = _projection_column_names(columns)
-    hidden_columns = (
-        ("location_key",) if network_ids is not None or "canonical_network_ids" in requested_columns else ()
+    has_canonical_network_column = "canonical_network_ids" in requested_columns or (
+        network_ids is None and visible_membership_sql is not None and "canonical_network_ids" in visible_membership_sql
     )
+    hidden_columns = ()
+    if network_ids is not None or has_canonical_network_column:
+        hidden_columns += ("location_key",)
+    if has_canonical_network_column:
+        hidden_columns += ("canonical_network_ids",)
     if network_ids is None:
         hidden_columns += ("row_origin",)
     working_columns = requested_columns + tuple(name for name in hidden_columns if name not in requested_columns)
@@ -485,7 +490,7 @@ def _address_query(layout, network_ids, visible_membership_sql, location_lookup,
 
 
 def compact_address_relation_sql(
-    layout, *, network_ids=None, visible_membership_sql=None, location_lookup=False, zip_lookup=False
+    layout, *, network_ids=None, visible_membership_sql=None, location_lookup=False, zip_lookup=False, columns=None
 ):
     """Return a parenthesized relation; selector/visibility binds belong to the caller.
 
@@ -494,7 +499,11 @@ def compact_address_relation_sql(
     Location lookups require an independently bounded outer address query.
     """
     return (
-        "(" + _address_query(layout, network_ids, visible_membership_sql, location_lookup, zip_lookup=zip_lookup) + ")"
+        "("
+        + _address_query(
+            layout, network_ids, visible_membership_sql, location_lookup, columns=columns, zip_lookup=zip_lookup
+        )
+        + ")"
     )
 
 

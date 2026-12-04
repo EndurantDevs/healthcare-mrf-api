@@ -459,7 +459,7 @@ async def _require_legacy_mapping(driver, approved_relation, manifest, network_i
         )
 
 
-def scoped_address_relation_sql(table_ref, *, location_lookup=False, zip_lookup=False):
+def scoped_address_relation_sql(table_ref, *, location_lookup=False, zip_lookup=False, columns=None):
     """Return a parameterized filtered relation only for the unified table."""
     if type(location_lookup) is not bool or type(zip_lookup) is not bool:
         raise ValueError("network_address_lookup_invalid")
@@ -477,21 +477,30 @@ def scoped_address_relation_sql(table_ref, *, location_lookup=False, zip_lookup=
             else (_visible_membership_predicate() if scope.network_ids is None else None),
             location_lookup=(location_lookup or zip_lookup) and scope.manifest.supports_location_lookup,
             zip_lookup=zip_lookup and scope.is_compact_network_selection and scope.manifest.supports_location_lookup,
+            columns=columns,
         )
         if scope.legacy_checksums is not None:
             relation = (
                 f"(SELECT * FROM {relation} legacy_office "
                 "WHERE plans_network_array && CAST(:_legacy_network_checksums AS INTEGER[]))"
             )
-    elif scope.network_ids is None:
-        relation = f'(SELECT * FROM ONLY "{scope.manifest.schema_name}".entity_address_unified WHERE {scope.address_predicate_sql})'
     else:
-        predicate = (
-            "plans_network_array && CAST(:_legacy_network_checksums AS INTEGER[])"
-            if scope.legacy_checksums is not None
-            else "canonical_network_ids && CAST(:_canonical_network_ids AS INTEGER[])"
+        if columns is None:
+            projection = "*"
+        else:
+            valid_columns = _model_table_columns(EntityAddressUnified)
+            if not columns or any(name not in valid_columns for name in columns):
+                raise ValueError("network_address_lookup_invalid")
+            projection = ",".join(f'"{name}"' for name in columns)
+        if scope.network_ids is None:
+            predicate = scope.address_predicate_sql
+        elif scope.legacy_checksums is not None:
+            predicate = "plans_network_array && CAST(:_legacy_network_checksums AS INTEGER[])"
+        else:
+            predicate = "canonical_network_ids && CAST(:_canonical_network_ids AS INTEGER[])"
+        relation = (
+            f'(SELECT {projection} FROM ONLY "{scope.manifest.schema_name}".entity_address_unified WHERE {predicate})'
         )
-        relation = f'(SELECT * FROM ONLY "{scope.manifest.schema_name}".entity_address_unified WHERE {predicate})'
     return relation
 
 
