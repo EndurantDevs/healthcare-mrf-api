@@ -161,6 +161,11 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         and base == directory.source_selection.bcbs_mi.API_BASE
         and directory.source_selection.bcbs_mi.is_partition_or_continuation_url(directory, url)
     )
+    is_medica_block = (
+        status_code == 403
+        and base == directory.source_selection.medica.API_BASE
+        and directory.source_selection.medica.is_partition_or_continuation_url(directory, url)
+    )
     is_carefirst_block = (
         status_code == 403
         and base in directory.source_selection.carefirst.API_BASE_SET
@@ -172,6 +177,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
+        directory.source_selection.medica.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
     if not (
@@ -179,6 +185,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         or is_selecthealth_block
         or is_bcbs_la_block
         or is_bcbs_mi_block
+        or is_medica_block
         or is_carefirst_block
         or is_throttled
     ):
@@ -390,6 +397,7 @@ class SourceProxyRun:
                     directory.UHC_PROVIDER_DIRECTORY_BASE,
                     directory.source_selection.bcbs_la.API_BASE,
                     directory.source_selection.bcbs_mi.API_BASE,
+                    directory.source_selection.medica.API_BASE,
                     *directory.source_selection.carefirst.API_BASES,
                 },
             )

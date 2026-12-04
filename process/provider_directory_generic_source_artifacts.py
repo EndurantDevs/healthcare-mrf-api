@@ -236,7 +236,8 @@ async def import_resources_with_source_session(directory, source_records, rest_p
     """Retain the HTTP-session lifecycle and bind publication only to this request."""
     proxy_run = directory.source_proxy.current_run()
     strict_sources = [
-        directory.source_selection.requires_verified_session(directory, record) for record in source_records
+        directory.source_selection.requires_verified_session(directory, source_record)
+        for source_record in source_records
     ]
     require_verified_tls = bool(strict_sources) and all(strict_sources)
     force_session = any(strict_sources) or bool(proxy_run is not None and proxy_run.bindings)
@@ -254,6 +255,7 @@ async def import_resources_with_source_session(directory, source_records, rest_p
                     uhc_scan.request_concurrency(directory, source_records),
                     anthem.request_concurrency(directory, source_records),
                     bcbs_mi.request_concurrency(directory, source_records),
+                    directory.source_selection.medica.request_concurrency(directory, source_records),
                     cigna.request_concurrency(directory, source_records),
                 ),
                 source_concurrency=max(1, min(len(source_records), options.get("source_concurrency", 1))),

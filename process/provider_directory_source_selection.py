@@ -29,6 +29,7 @@ from process import provider_directory_christus as christus
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
+from process import provider_directory_medica as medica
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -44,6 +45,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
     *carefirst.API_BASES,
+    medica.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -86,6 +88,7 @@ def full_refresh_page_counts(directory):
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         hmsa.API_BASE: hmsa.PAGE_COUNT,
+        medica.API_BASE: medica.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -109,6 +112,7 @@ def resource_timeout_mins(directory):
             for resource_type in carefirst.RESOURCES
         },
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
+        **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -399,7 +403,7 @@ def requires_verified_session(directory, source_record):
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE}
+        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE}
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
@@ -423,6 +427,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         directory.uhc_scan.request_concurrency(directory, source_records),
         directory.anthem.request_concurrency(directory, source_records),
         bcbs_mi.request_concurrency(directory, source_records),
+        medica.request_concurrency(directory, source_records),
     )
     async with directory._source_http_session_scope(
         force=True, require_verified_tls=True, request_concurrency=effective_concurrency
@@ -1202,6 +1207,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
         or carefirst.is_source(directory, source_record)
+        or medica.is_source(directory, source_record)
     )
 
 
@@ -1215,6 +1221,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await bcbs_mi.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if carefirst.is_source(directory, source_record):
         return await carefirst.fetch_json(directory, source_record, url, timeout=timeout)
+    if medica.is_source(directory, source_record):
+        return await medica.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )
@@ -1556,6 +1564,8 @@ def normalize_resource_and_url(
     """Dispatch source-scoped resource and fullUrl normalization before FHIR parsing."""
     if source_id == bcbs_mi.SOURCE_ID:
         return bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == medica.SOURCE_ID:
+        return medica.normalize_resource_and_url(source_id, resource, resource_url)
     if carefirst.lob_for_source_id(source_id) is not None:
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == hmsa.SOURCE_ID:
@@ -1568,6 +1578,8 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
     if carefirst.is_api_base(api_base):
         assert api_base is not None
         return carefirst.resolved_next_url(api_base, current_url, next_link)
+    if api_base == medica.API_BASE:
+        return medica.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
     return None
@@ -1586,4 +1598,8 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         )
         if blocked is not None:
             return blocked
+    if medica.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_medica_partition as medica_partition
+
+        return await medica_partition.maybe_fetch_resource_rows(directory, **request_fields)
     return await bcbs_mi.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)

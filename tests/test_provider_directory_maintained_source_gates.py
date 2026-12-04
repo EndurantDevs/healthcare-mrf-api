@@ -84,9 +84,9 @@ def _write_observations(tmp_path, observation_payload_by_kind):
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 56
+    assert report["maintained_source_count"] == 57
     assert report["ready"] is True
-    assert len(report["sources"]) == 56
+    assert len(report["sources"]) == 57
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["pacificsource"] == "pdfhir_19526dc970938f7a212516fa"
@@ -100,10 +100,11 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["carefirst-dsnp"] == "pdfhir_742c39df275b6f9b7c28c315"
     assert source_id_by_entry["carefirst-chpmd"] == "pdfhir_960b6f3905fee195393274dc"
     assert source_id_by_entry["hmsa"] == "pdfhir_bea49ab415424ccca726b830"
+    assert source_id_by_entry["medica"] == "pdfhir_51093e0848c72ff8828935ec"
     assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 57
+    assert table.count("\n") == 58
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",
@@ -114,6 +115,7 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
         "carefirst-dsnp",
         "carefirst-chpmd",
         "hmsa",
+        "medica",
         "aetna-commercial-medicare",
         "florida-blue",
         "selecthealth",
