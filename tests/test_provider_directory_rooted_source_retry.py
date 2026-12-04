@@ -696,3 +696,304 @@ async def test_molina_canceled_retry_refuses_changed_or_active_authority(monkeyp
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "failed"
     assert all(method == "GET" for method, _path, _body in calls)
+
+
+def _bcbs_mi_proxy_payload(cooldown_iso_by_proxy):
+    """Build synthetic proxy binding and cooldown audit payloads for BCBS Michigan."""
+    from process import provider_directory_bcbs_mi as bcbs_mi
+
+    return {
+        "binding": {
+            "source_id": bcbs_mi.SOURCE_ID,
+            "endpoint_scope": bcbs_mi.API_BASE,
+            "policy_revision": "source-proxy-policy-v1",
+            "pool_revision": "source-proxy-pool-v2",
+        },
+        "cooldowns": {
+            "version": 1,
+            "pool_revision": "source-proxy-pool-v2",
+            "origin": "https://api.interopstation.com",
+            "cooldowns": [
+                {"proxy_id": proxy_id, "retry_not_before": retry_not_before}
+                for proxy_id, retry_not_before in cooldown_iso_by_proxy.items()
+            ],
+        },
+    }
+
+
+def _bcbs_mi_audit_by_field(retry_parent_id, root_ref, proxy_payload):
+    """Build a BCBS Michigan source audit matching crawled scans and full timings."""
+    from process import provider_directory_bcbs_mi as bcbs_mi
+    from process.provider_directory_fhir import _selected_resources
+
+    crawled_set = set(bcbs_mi.CRAWLED_RESOURCES)
+    scans_by_resource = {
+        "Organization": {
+            "error": "source_fetch_error",
+            "state": "incomplete",
+            "attempt": 1,
+            "complete": False,
+            "rows_processed": 600,
+            "pages_processed": 6,
+        },
+        "OrganizationAffiliation": {
+            "error": "source_fetch_error",
+            "state": "incomplete",
+            "attempt": 1,
+            "complete": False,
+            "rows_processed": 900,
+            "pages_processed": 9,
+        },
+        "PractitionerRole": {
+            "error": None,
+            "state": "fetching",
+            "attempt": 1,
+            "complete": False,
+            "rows_processed": None,
+            "pages_processed": None,
+        },
+    }
+    timings_by_resource = {
+        name: {"fetch_mode": "checkpointed_paged" if name in crawled_set else "not_started"}
+        for name in _selected_resources(None)
+    }
+    return {
+        "provider_directory_pagination_root_run_id": root_ref,
+        "retry_of_run_id": retry_parent_id,
+        "source_ids": [bcbs_mi.SOURCE_ID],
+        "provider_directory_endpoint_scope": bcbs_mi.API_BASE,
+        "provider_directory_endpoint_scope_resolved": bcbs_mi.API_BASE,
+        "allow_retained_pagination_reset": False,
+        "pagination_checkpoints_enabled": True,
+        "full_refresh": True,
+        "bulk_export": False,
+        "resource_limit": 0,
+        "page_limit": 0,
+        "source_http_proxy": proxy_payload,
+        "active_source_groups": [
+            {
+                "api_base": bcbs_mi.API_BASE,
+                "source_ids": [bcbs_mi.SOURCE_ID],
+                "source_count": 1,
+                "resource_scans": scans_by_resource,
+                "resource_fetch_timing": timings_by_resource,
+            }
+        ],
+    }
+
+
+def _bcbs_mi_stopped_row(root_id, stopped_id, params_by_name, stopped_proxy):
+    """Build a stopped canceled BCBS Michigan run record with terminalized cancel proof."""
+    return {
+        **_recorded(),
+        "run_id": stopped_id,
+        "status": "canceled",
+        "retry_of_run_id": root_id,
+        "params": {
+            **deepcopy(params_by_name),
+            "retry_of_run_id": root_id,
+            "provider_directory_pagination_root_run_id": root_id,
+            "provider_directory_pagination_attempt": 2,
+        },
+        "cancel_signal": {
+            "redis": True,
+            "kubernetes": {"enabled": True, "deleted": 1, "items": [{"deleted": True}]},
+        },
+        "source_audit": _bcbs_mi_audit_by_field(root_id, root_id, stopped_proxy),
+        "source_http_proxy_binding": stopped_proxy["binding"],
+        "source_http_proxy_cooldowns": stopped_proxy["cooldowns"],
+        "started_at": datetime(2026, 12, 3, tzinfo=UTC),
+        "finished_at": datetime(2026, 12, 4, tzinfo=UTC),
+        "phase_detail": "canceled active worker",
+    }
+
+
+def _bcbs_mi_rows(*, include_unstarted_intermediate=False, final_status="queued"):
+    """Build a stopped BCBS Michigan proxied lineage matching the live audit shape."""
+    from process import provider_directory_bcbs_mi as bcbs_mi
+
+    root_id, stopped_id = "run_" + "4" * 32, "run_" + "5" * 32
+    params_by_name = {
+        "probe": False,
+        "open_only": False,
+        "full_refresh": True,
+        "bulk_export": False,
+        "resource_limit": 0,
+        "page_limit": 0,
+        "import_resources": True,
+        "defer_typed_materialization": True,
+        "allow_retained_pagination_reset": False,
+        "source_ids": [bcbs_mi.SOURCE_ID],
+        "provider_directory_endpoint_scope": bcbs_mi.API_BASE,
+    }
+    root_proxy = _bcbs_mi_proxy_payload({"egress-1": "2026-12-03T00:01:00Z", "egress-2": "2026-12-03T00:01:00Z"})
+    stopped_proxy = _bcbs_mi_proxy_payload({"egress-1": "2026-12-04T00:01:00Z", "egress-2": "2026-12-05T00:01:00Z"})
+    lineage_rows = [
+        {
+            **_recorded(),
+            "run_id": root_id,
+            "status": "failed",
+            "retry_of_run_id": None,
+            "params": deepcopy(params_by_name),
+            "source_audit": _bcbs_mi_audit_by_field(None, None, root_proxy),
+            "source_http_proxy_binding": root_proxy["binding"],
+            "source_http_proxy_cooldowns": root_proxy["cooldowns"],
+            "started_at": datetime(2026, 12, 1, tzinfo=UTC),
+            "finished_at": datetime(2026, 12, 2, tzinfo=UTC),
+            "phase_detail": "process_data failed",
+        },
+        _bcbs_mi_stopped_row(root_id, stopped_id, params_by_name, stopped_proxy),
+    ]
+    parent_id, next_attempt = stopped_id, 3
+    if include_unstarted_intermediate:
+        unstarted_row = _molina_unstarted_row(root_id, stopped_id, params_by_name)
+        lineage_rows.append(unstarted_row)
+        parent_id, next_attempt = unstarted_row["run_id"], 4
+    leaf_row = _molina_queued_row(root_id, parent_id, next_attempt, params_by_name)
+    leaf_row["status"] = final_status
+    lineage_rows.append(leaf_row)
+    return lineage_rows
+
+
+def _configure_bcbs_mi_proxy_launch(monkeypatch, lineage_rows, *, use_proxy=True, active=False, unavailable=False):
+    """Configure proxy policy, pool secret, and Kubernetes stubs for BCBS Michigan."""
+    from process import provider_directory_bcbs_mi as bcbs_mi
+
+    if use_proxy:
+        monkeypatch.setenv(
+            source.PROXY_POLICY_ENV,
+            json.dumps(
+                {
+                    "version": 1,
+                    "revision": "source-proxy-policy-v1",
+                    "sources": [
+                        {"source_id": bcbs_mi.SOURCE_ID, "endpoint_scope": bcbs_mi.API_BASE, "use_proxy": True}
+                    ],
+                }
+            ),
+        )
+        monkeypatch.setenv(source.PROXY_POOL_SECRET_ENV, "source-http-proxy-pool-v2")
+        monkeypatch.setenv(source.PROXY_POOL_REVISION_ENV, "source-proxy-pool-v2")
+    else:
+        monkeypatch.delenv(source.PROXY_POLICY_ENV, raising=False)
+        monkeypatch.delenv(source.PROXY_POOL_SECRET_ENV, raising=False)
+        monkeypatch.delenv(source.PROXY_POOL_REVISION_ENV, raising=False)
+    monkeypatch.setenv("HLTHPRT_WORKER_K8S_NAMESPACE", "default")
+    connection, calls, route_by_field = configured_launch(
+        monkeypatch, lineage_rows, active=active, unavailable=unavailable
+    )
+    if use_proxy:
+        secret_entries = json.loads(workers.os.environ["HLTHPRT_WORKER_JOB_SECRET_ENV_JSON"])
+        secret_entries.append(
+            {
+                "name": source.PROXY_POOL_ENV,
+                "secretName": "source-http-proxy-pool-v2",
+                "key": source.PROXY_POOL_ENV,
+                "sourceProxyPool": True,
+                "workerClasses": [SPEC.worker_class],
+                "purposes": [source.PURPOSE],
+                "importers": ["provider-directory-fhir"],
+            }
+        )
+        monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps(secret_entries))
+    return connection, calls, route_by_field
+
+
+def _apply_bcbs_mi_drift(lineage_rows, drift):
+    """Mutate one stopped BCBS Michigan lineage field to test fail-closed rejection."""
+    stopped = lineage_rows[1]
+    group = stopped["source_audit"]["active_source_groups"][0]
+    if drift == "scan_error":
+        group["resource_scans"]["PractitionerRole"]["error"] = "http_503"
+        return
+    if drift == "unexpected_scan_resource":
+        group["resource_scans"]["Location"] = {
+            "error": None,
+            "state": "complete",
+            "attempt": 1,
+            "complete": True,
+            "rows_processed": 10,
+            "pages_processed": 1,
+        }
+        return
+    _apply_molina_drift(lineage_rows, drift)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_unstarted", [False, True])
+async def test_started_canceled_bcbs_mi_proxied_chain_preserves_cooldowns(monkeypatch, include_unstarted):
+    """Admit stopped proxied BCBS Michigan retries while carrying forward proxy cooldowns."""
+    lineage_rows = _bcbs_mi_rows(include_unstarted_intermediate=include_unstarted)
+    connection, calls, route_by_field = _configure_bcbs_mi_proxy_launch(monkeypatch, lineage_rows)
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "started"
+    jobs = [body for method, _path, body in calls if method == "POST"]
+    assert len(jobs) == 1
+    container = jobs[0]["spec"]["template"]["spec"]["containers"][0]
+    assert container["image"] == route_by_field["image"]
+    env_by_name = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
+    merged = json.loads(env_by_name[source.PROXY_COOLDOWNS_ENV])
+    by_proxy = {item["proxy_id"]: item["retry_not_before"] for item in merged["cooldowns"]}
+    assert by_proxy == {
+        "egress-1": "2026-12-04T00:01:00Z",
+        "egress-2": "2026-12-05T00:01:00Z",
+    }
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_rows[1]["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_bcbs_mi_publication_launch_accepts_stopped_proxied_ancestor(monkeypatch):
+    """Allow publication ancestry verification across a stopped proxied BCBS Michigan parent."""
+    from process import provider_directory_bcbs_mi as bcbs_mi
+
+    lineage_rows = _bcbs_mi_rows(final_status="succeeded")
+    connection, _calls, route_by_field = _configure_bcbs_mi_proxy_launch(monkeypatch, lineage_rows)
+    publication_launch = source.FHIRSourcePublicationLaunch(
+        run_id=RUN_ID,
+        job_id="provider_directory_publish_" + RUN_ID,
+        image=route_by_field["image"],
+        root_run_id=lineage_rows[0]["run_id"],
+        secret_name=route_by_field["secret_name"],
+        source_id=bcbs_mi.SOURCE_ID,
+        endpoint_scope=bcbs_mi.API_BASE,
+        retry_of_run_id=lineage_rows[1]["run_id"],
+        attempt_id=RUN_ID + ":" + "a" * 32,
+        handoff_sha256="b" * 64,
+    )
+    admitted = await source.require_fhir_source_route_ancestry(connection, publication_launch)
+    assert admitted == publication_launch
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_rows[1]["run_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "active",
+        "unavailable",
+        "unfinished",
+        "missing_cancel_signal",
+        "missing_proxy_binding",
+        "missing_proxy_cooldowns",
+        "scan_error",
+        "unexpected_scan_resource",
+        "wrong_source",
+        "reset_allowed",
+        "bad_fetch_mode",
+        "non_proxied_launch",
+    ],
+)
+async def test_bcbs_mi_canceled_retry_refuses_changed_or_active_authority(monkeypatch, drift):
+    """Reject stopped BCBS Michigan retries whenever stop proof, proxy lineage, or scope drifts."""
+    lineage_rows = _bcbs_mi_rows()
+    _apply_bcbs_mi_drift(lineage_rows, drift)
+    _connection, calls, _route = _configure_bcbs_mi_proxy_launch(
+        monkeypatch,
+        lineage_rows,
+        use_proxy=drift != "non_proxied_launch",
+        active=drift == "active",
+        unavailable=drift == "unavailable",
+    )
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "failed"
+    assert all(method == "GET" for method, _path, _body in calls)
