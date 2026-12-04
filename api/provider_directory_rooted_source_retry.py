@@ -195,7 +195,7 @@ def _is_import_completion_route_parent(launch, ancestor_by_field, current_params
     return _completion_chain_parent(launch, current_params, intermediates) == ancestor_by_field.get("run_id")
 
 
-def _partition_audit_group(launch, ancestor_by_field, current_params):
+def _partition_audit_group(launch, ancestor_by_field, current_params, *, allow_proxy_audit=False):
     """Use the retained server audit, never a request-supplied strategy claim."""
     params = ancestor_by_field["params"]
     audit = ancestor_by_field.get("source_audit")
@@ -208,7 +208,10 @@ def _partition_audit_group(launch, ancestor_by_field, current_params):
     ):
         return None
     proxy = audit.get("source_http_proxy")
-    if proxy is not None and (
+    if allow_proxy_audit:
+        if type(proxy) is not dict or proxy.get("binding") is None or proxy.get("cooldowns") is None:
+            return None
+    elif proxy is not None and (
         type(proxy) is not dict
         or proxy.get("binding") is not None
         or proxy.get("cooldowns") is not None
@@ -323,6 +326,49 @@ def _is_anthem_route_parent(launch, ancestor_by_field, current_params):
     return all(_is_valid_anthem_scan(scan) for scan in scans.values())
 
 
+def _is_molina_route_parent(launch, ancestor_by_field, current_params):
+    """Admit stopped proxied Molina runs while preserving proxy cooldown lineage."""
+    from process import provider_directory_molina as molina
+    from process.control_cancel import has_terminalized_active_worker_cancel_signal
+    from process.provider_directory_fhir import _selected_resources
+
+    if (
+        launch.source_id != molina.SOURCE_ID
+        or launch.endpoint_scope != molina.API_BASE
+        or not launch.pool_secret_name
+        or ancestor_by_field.get("source_http_proxy_binding") is None
+        or ancestor_by_field.get("source_http_proxy_cooldowns") is None
+        or not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal"))
+    ):
+        return False
+    group = _partition_audit_group(launch, ancestor_by_field, current_params, allow_proxy_audit=True)
+    if group is None:
+        return False
+    selected_resources = set(_selected_resources(ancestor_by_field["params"].get("resources")))
+    timings, scans = group.get("resource_fetch_timing"), group.get("resource_scans")
+    allowed_modes = {
+        "initializing",
+        "census",
+        "checkpointed_paged",
+        "checkpoint_complete",
+        "not_started",
+        "molina_cursormark_partitioned",
+    }
+    if (
+        not selected_resources
+        or type(timings) is not dict
+        or type(scans) is not dict
+        or not selected_resources.issubset(timings)
+        or set(scans) != selected_resources
+        or any(
+            type(timings[name]) is not dict or timings[name].get("fetch_mode") not in allowed_modes
+            for name in selected_resources
+        )
+    ):
+        return False
+    return all(_is_valid_anthem_scan(scan) for scan in scans.values())
+
+
 async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, current_params, *, intermediates=()):
     """Admit a checked predecessor only while its exact worker is freshly stopped."""
     from api import control_workers as workers
@@ -352,6 +398,10 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
     if not (
         _is_import_completion_route_parent(launch, ancestor_by_field, current_params, intermediates=intermediates)
         or _is_canceled_completion_intermediate(launch, ancestor_by_field, current_params, intermediates=intermediates)
+        or (
+            type(launch) is FHIRSourceWorkerLaunch
+            and _is_molina_route_parent(launch, ancestor_by_field, current_params)
+        )
         or has_no_proxy_audit
         and (
             type(launch) is FHIRSourceWorkerLaunch
