@@ -91,6 +91,25 @@ def _compact_receipts(candidate):
     }
 
 
+def _network_preservation_scope(candidate_by_field):
+    """Verify the optional per-network generation preservation receipt."""
+    from process.registry_network_preservation_policy import (
+        SUMMARY_KEY as NETWORK_PRESERVATION_KEY,
+    )
+    from process.registry_network_preservation_policy import (
+        NetworkPreservationError,
+        verify_network_preservation_receipt,
+    )
+
+    try:
+        preservation = verify_network_preservation_receipt(candidate_by_field)
+    except NetworkPreservationError:
+        raise NetworkMembershipValidationError(
+            "Candidate network preservation differs from its immutable scope"
+        ) from None
+    return {} if preservation is None else {NETWORK_PRESERVATION_KEY: preservation}
+
+
 def _scope_report(candidate, address_source):
     """Verify every retained receipt before binding the candidate validation scope."""
     from process.registry_fhir_serving_preservation import (
@@ -137,6 +156,7 @@ def _scope_report(candidate, address_source):
     return {
         **({SOURCE_ROLLBACK_PROVENANCE: source_operation} if source_operation is not None else {}),
         **({PRESERVATION_KEY: preservation} if preservation is not None else {}),
+        **_network_preservation_scope(candidate_by_field),
         **({"em_provider_inputs": provider_receipt} if provider_receipt is not None else {}),
         **({CONTRIBUTION_KEY: contributions} if contributions is not None else {}),
         **_compact_receipts(candidate_by_field),

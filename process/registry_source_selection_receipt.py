@@ -273,10 +273,14 @@ def _is_candidate_match(candidate, receipt, recipe_count):
 
 def _registered_source_rows(candidate, receipt):
     from process.registry_fhir_serving_preservation import verify_fhir_serving_preservation
+    from process.registry_network_preservation_policy import verify_network_preservation_receipt
 
     preservation = verify_fhir_serving_preservation(candidate)
+    network_preservation = verify_network_preservation_receipt(candidate)
     count = receipt["mapped_rows"] + (preservation["carried_rows"] if preservation is not None else 0)
-    if count > _MAX_COUNTER:
+    if network_preservation is not None:
+        count += network_preservation["carried_office_rows"] - network_preservation["removed_office_rows"]
+    if not 0 <= count <= _MAX_COUNTER:
         raise RegistrySourceSelectionError("registry_source_selection_invalid")
     return count
 

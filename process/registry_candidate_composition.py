@@ -197,6 +197,7 @@ async def _retained_source(connection, source_manifest, control_schema):
             "retained_network_source",
             "em_provider_inputs",
             "registry_fhir_serving_preservation",
+            "registry_network_preservation",
             "registry_source_rollback",
             OFFICE_MAPPING_KEY,
             SUMMARY_KEY,
@@ -1259,12 +1260,18 @@ async def _drop_composition_stages(connection, prepared, original_error):
     source_stage, command_stage = prepared[3:5]
     cleanup_error = None
     from process.registry_native_provider_source import drop_native_provider_stages
+    from process.registry_network_preservation import drop_network_preservation_stage
     from process.registry_typed_source_stage import drop_typed_source_stage, is_typed_source_stage
+
+    try:
+        await drop_network_preservation_stage(connection, source_stage)
+    except BaseException as error:
+        cleanup_error = error
 
     try:
         await drop_native_provider_stages(connection, source_stage)
     except BaseException as error:
-        cleanup_error = error
+        cleanup_error = cleanup_error or error
 
     if is_typed_source_stage(source_stage):
         try:
@@ -1583,6 +1590,41 @@ async def _should_use_factored_stage(inputs, request_scope, control_schema, revi
     return False
 
 
+async def _apply_stage_network_preservation(inputs, source_stage, preservation, control_schema):
+    """Apply per-network generation preservation to the staged sources before committing the phase."""
+    if preservation is not None or inputs.source_manifest is None:
+        return source_stage
+    from process.registry_network_preservation import apply_network_generation_preservation
+
+    runtime = inputs.source_witness_runtime
+    return await apply_network_generation_preservation(
+        inputs.connection,
+        inputs.source_manifest,
+        source_stage,
+        approved_revision=inputs.approved.approved_revision,
+        catalog_bindings=None if runtime is None else runtime.catalog_bindings,
+        control_schema=control_schema,
+    )
+
+
+def _bind_stage_with_network_preservation(
+    generations_by_source, source_stage, initial_recipes, has_selection_changed, inventory
+):
+    """Bind selected stage source generations and optional per-network preservation digest."""
+    network_preservation = getattr(source_stage, "network_preservation", None)
+    selected_for_binding = source_stage.selected_stage if network_preservation is not None else source_stage
+    _bind_composition_stage(
+        generations_by_source, selected_for_binding, bool(initial_recipes), has_selection_changed, inventory
+    )
+    if network_preservation is not None:
+        from process.registry_network_preservation_policy import (
+            SUMMARY_KEY as NETWORK_PRESERVATION_KEY,
+        )
+        from process.registry_network_preservation_policy import network_preservation_sha256
+
+        generations_by_source[NETWORK_PRESERVATION_KEY] = network_preservation_sha256(network_preservation.receipt)
+
+
 async def _prepare_selected_source_stage(
     inputs, request_scope, control_schema, selection, initial_recipes, inventory, artifact_inputs, generations_by_source
 ):
@@ -1623,13 +1665,14 @@ async def _prepare_selected_source_stage(
             verified_inputs,
             allow_factored=allow_factored,
         )
+    source_stage = await _apply_stage_network_preservation(inputs, source_stage, preservation, control_schema)
     if preservation is None and is_phase_pinned(connection):
         # Mapping read the pinned heap; the remaining composition does not. Unpinned builds keep one snapshot.
         await commit_phase(connection)
     if inputs.independent_storage and revision == 4:
         generations_by_source[INDEPENDENT_STORAGE_KEY] = INDEPENDENT_STORAGE
-    _bind_composition_stage(
-        generations_by_source, source_stage, bool(initial_recipes), has_selection_changed, inventory
+    _bind_stage_with_network_preservation(
+        generations_by_source, source_stage, initial_recipes, has_selection_changed, inventory
     )
     source_stage, preservation_sha256 = await _source_preservation(connection, source_stage, preservation)
     if preservation_sha256 is not None:
@@ -1647,6 +1690,17 @@ async def _record_stage_preservation(connection, copy_target, source_stage, cont
             UUID(copy_target.candidate_id),
             PRESERVATION_KEY,
             json.dumps(source_stage.preservation.receipt, sort_keys=True, separators=(",", ":")),
+        )
+    network_preservation = getattr(source_stage, "network_preservation", None)
+    if network_preservation is not None:
+        from process.registry_network_preservation_policy import SUMMARY_KEY as NETWORK_PRESERVATION_KEY
+
+        await connection.execute(
+            f"UPDATE {_namespace(control_schema)}.network_membership_candidate SET validation_json="
+            "jsonb_set(coalesce(validation_json,'{}'::jsonb),ARRAY[$2::text],$3::jsonb) WHERE candidate_id=$1",
+            UUID(copy_target.candidate_id),
+            NETWORK_PRESERVATION_KEY,
+            json.dumps(network_preservation.receipt, sort_keys=True, separators=(",", ":")),
         )
 
 

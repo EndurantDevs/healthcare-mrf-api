@@ -89,6 +89,7 @@ class RegistrySourceRecipeStage:
     unresolved_raw_source_rows: int = 0
     selected_stage: object = None
     preservation: object = None
+    network_preservation: object = None
     native_provider_stages: tuple = ()
     factored_sets_table: str | None = None
 

@@ -537,6 +537,14 @@ def _has_matching_receipt_data(actual, saved):
     return current == expected
 
 
+async def _fill_preservation_addresses(connection, target, physical, schema, source_options):
+    """Overlay both legacy FHIR preservation and per-network generation preservation addresses."""
+    await _fill_fhir_preservation(connection, target, schema, **source_options)
+    from process.registry_network_preservation import fill_network_preservation_addresses
+
+    await fill_network_preservation_addresses(connection, target, physical, control_schema=schema)
+
+
 @asynccontextmanager
 async def rederive_compact_address_carrier_projection(
     connection, receipt, *, runtime_roles, control_schema=None, office_authority=None, **source_options
@@ -575,7 +583,7 @@ async def rederive_compact_address_carrier_projection(
             physical,
             inventory=inventory is not None,
         )
-        await _fill_fhir_preservation(connection, receipt.target, schema, **source_options)
+        await _fill_preservation_addresses(connection, receipt.target, physical, schema, source_options)
         base, addresses, bindings = _projection_sql(physical, schema)
         await _base_parity(connection, base)
         counts = await connection.fetchrow(
@@ -633,6 +641,9 @@ async def prepare_compact_address_carriers(
                 inventory=inventory is not None,
             )
             await _fill_fhir_preservation(connection, copy_target, control_schema, **source_options)
+            from process.registry_network_preservation import fill_network_preservation_addresses
+
+            await fill_network_preservation_addresses(connection, copy_target, physical, control_schema=control_schema)
             base, addresses, bindings = _projection_sql(physical, control_schema)
             await _base_parity(connection, base)
             carrier_rows = await _materialize(connection, copy_target, physical, addresses, bindings, approved)

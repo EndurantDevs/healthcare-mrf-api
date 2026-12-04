@@ -241,7 +241,8 @@ _SET_SQL = """WITH vector AS (
    s.descriptor_json->>'profile' AS source_profile,s.descriptor_json->'complete' AS source_complete,
    coalesce(s.descriptor_json->>'contract'='registry-native-network-source-v1',false) AS is_native,
    b.document_json->'source_scope' ? 'insurance_plan_id' AS is_product,
-   coalesce(b.document_json->'source_scope'->>'kind'='uhc_plan_tier_v1',false) AS is_tier,m.source_matches
+   coalesce(b.document_json->'source_scope'->>'kind'='uhc_plan_tier_v1',false) AS is_tier,m.source_matches,
+   {carried_binding_expr} AS is_carried_prior
  FROM {namespace}.registry_fhir_catalog_binding b
  CROSS JOIN LATERAL (
    SELECT min(source_generation) AS matched_generation,count(*) AS source_matches
@@ -267,7 +268,7 @@ _SET_SQL = """WITH vector AS (
  LEFT JOIN {namespace}.registry_fhir_catalog_source s ON s.source_generation=m.matched_generation
  LEFT JOIN vector v ON v.source_generation=m.matched_generation
 ), relationship_bindings AS NOT MATERIALIZED (
- SELECT metadata_generation,network_id,binding_id,source_id,matched_generation,is_native,is_product,is_tier,
+ SELECT metadata_generation,network_id,binding_id,source_id,matched_generation,is_native,is_product,is_tier,is_carried_prior,
    document_json->>'source_key' AS source_key,document_json->'source_scope'->>'insurance_plan_id' AS insurance_plan_id
  FROM source_bindings
 )
@@ -287,12 +288,13 @@ OR EXISTS(SELECT FROM {namespace}.registry_fhir_catalog_relationship r
  WHERE NOT coalesce((SELECT true FROM {namespace}.registry_fhir_catalog_network n
    WHERE n.metadata_generation=r.metadata_generation AND n.network_id=r.network_id LIMIT 1),false)
    OR r.metadata_generation<>$1
-   OR (r.source_id<>'registry-manual' AND (b.binding_id IS NULL OR b.matched_generation IS DISTINCT FROM r.source_generation))
+   OR (r.source_id<>'registry-manual' AND (b.binding_id IS NULL OR (NOT b.is_carried_prior AND b.matched_generation IS DISTINCT FROM r.source_generation)))
+   OR (r.source_id<>'registry-manual' AND b.is_carried_prior AND ({carried_relationship_invalid_expr}))
    OR (r.source_id='registry-manual' AND (r.binding_id IS NOT NULL OR r.source_generation<>$4))
    OR (r.source_id='registry-manual' AND NOT EXISTS(SELECT FROM {control}.registry_approved_record a
      WHERE a.approved_revision=$2 AND a.record_kind='company_links' AND a.record_key=r.company_id::text
        AND a.record_json->'archived'='false'::jsonb AND a.record_json->'network_ids' @> jsonb_build_array(r.network_id)))
-   OR (r.source_id<>'registry-manual' AND NOT b.is_tier AND NOT b.is_native AND NOT EXISTS(SELECT FROM {namespace}.registry_fhir_catalog_observation o
+   OR (r.source_id<>'registry-manual' AND NOT b.is_carried_prior AND NOT b.is_tier AND NOT b.is_native AND NOT EXISTS(SELECT FROM {namespace}.registry_fhir_catalog_observation o
      WHERE o.source_generation=r.source_generation AND o.observation_kind='edge'
        AND ((NOT b.is_product AND o.document_json->>'network_resource_id'=b.source_key)
          OR (b.is_product AND o.resource_type='InsurancePlan'
@@ -319,37 +321,39 @@ OR EXISTS(SELECT FROM source_bindings b
  LEFT JOIN {namespace}.registry_fhir_catalog_network n USING(metadata_generation,network_id)
  LEFT JOIN LATERAL (
    SELECT o.document_json FROM {namespace}.registry_fhir_catalog_observation o
-   WHERE NOT b.is_product AND NOT b.is_tier AND NOT b.is_native AND o.source_generation=b.matched_generation
+   WHERE NOT b.is_carried_prior AND NOT b.is_product AND NOT b.is_tier AND NOT b.is_native AND o.source_generation=b.matched_generation
      AND o.resource_type='Organization' AND o.resource_id=b.document_json->>'source_key' AND o.observation_kind='organization'
    -- Keep this lookup keyed to the binding rather than joining all organization observations.
    OFFSET 0
  ) o ON true
  LEFT JOIN {control}.registry_approved_record product ON b.is_product
    AND product.approved_revision=$2 AND product.record_kind='network_binding' AND product.record_key=b.binding_id::text
- WHERE n.network_id IS NULL OR b.metadata_generation<>$1 OR b.matched_generation IS NULL
-   OR b.source_matches<>1
-   OR b.source_id IS DISTINCT FROM b.source_coordinates->>'source_id'
-   OR (NOT b.is_product AND NOT b.is_tier AND NOT b.is_native AND (b.document_json->'source_scope'->>'organization_id') IS DISTINCT FROM (b.document_json->>'source_key'))
-   OR (b.document_json->>'producer_id'='registry-fhir-catalog-v1' AND (
-     b.document_json->'source_scope'->>'source_generation' IS DISTINCT FROM b.matched_generation
-     OR coalesce(b.source_profile,'') NOT IN ('published_normalized','legacy_published_normalized')))
-   OR (NOT b.is_product AND NOT b.is_tier AND NOT b.is_native AND (b.document_json->>'evidence_sha256') IS DISTINCT FROM (o.document_json->>'source_hash'))
-   OR (b.is_product AND (product.record_key IS NULL
-     OR product.record_json->'archived' IS DISTINCT FROM 'false'::jsonb
-     OR product.record_json->>'network_id' IS DISTINCT FROM b.network_id::text
-     OR product.record_json->'source_scope_json' IS DISTINCT FROM b.document_json->'source_scope'
-     OR product.record_revision::text IS DISTINCT FROM b.document_json->>'revision'
-     OR b.source_profile IS DISTINCT FROM 'retained_normalized'
-     OR b.source_complete IS DISTINCT FROM 'true'::jsonb
-     OR b.document_json->'source_scope'->>'product_network_id' IS DISTINCT FROM b.network_id::text
-     OR b.document_json->>'source_key' IS DISTINCT FROM 'InsurancePlan/'||(b.document_json->'source_scope'->>'insurance_plan_id')
-     OR EXISTS(SELECT FROM unnest(ARRAY['source_system','source_id','dataset_schema','dataset_id','producer_id','edition_id',
-         'source_key','evidence_id','evidence_sha256']) field
-       WHERE b.document_json->>field IS DISTINCT FROM product.record_json->>field)))
-   OR (b.document_json->>'status') IS DISTINCT FROM b.source_status
-   OR (b.document_json->>'accepted_at')::timestamptz IS DISTINCT FROM b.accepted_at
-   OR EXISTS(SELECT FROM unnest(ARRAY['source_system','source_id','dataset_schema','dataset_id','producer_id','edition_id']) field
-     WHERE b.document_json->>field IS DISTINCT FROM b.source_coordinates->>field))
+ WHERE n.network_id IS NULL OR b.metadata_generation<>$1
+   OR (NOT b.is_carried_prior AND (
+     b.matched_generation IS NULL
+     OR b.source_matches<>1
+     OR b.source_id IS DISTINCT FROM b.source_coordinates->>'source_id'
+     OR (NOT b.is_product AND NOT b.is_tier AND NOT b.is_native AND (b.document_json->'source_scope'->>'organization_id') IS DISTINCT FROM (b.document_json->>'source_key'))
+     OR (b.document_json->>'producer_id'='registry-fhir-catalog-v1' AND (
+       b.document_json->'source_scope'->>'source_generation' IS DISTINCT FROM b.matched_generation
+       OR coalesce(b.source_profile,'') NOT IN ('published_normalized','legacy_published_normalized')))
+     OR (NOT b.is_product AND NOT b.is_tier AND NOT b.is_native AND (b.document_json->>'evidence_sha256') IS DISTINCT FROM (o.document_json->>'source_hash'))
+     OR (b.is_product AND (product.record_key IS NULL
+       OR product.record_json->'archived' IS DISTINCT FROM 'false'::jsonb
+       OR product.record_json->>'network_id' IS DISTINCT FROM b.network_id::text
+       OR product.record_json->'source_scope_json' IS DISTINCT FROM b.document_json->'source_scope'
+       OR product.record_revision::text IS DISTINCT FROM b.document_json->>'revision'
+       OR b.source_profile IS DISTINCT FROM 'retained_normalized'
+       OR b.source_complete IS DISTINCT FROM 'true'::jsonb
+       OR b.document_json->'source_scope'->>'product_network_id' IS DISTINCT FROM b.network_id::text
+       OR b.document_json->>'source_key' IS DISTINCT FROM 'InsurancePlan/'||(b.document_json->'source_scope'->>'insurance_plan_id')
+       OR EXISTS(SELECT FROM unnest(ARRAY['source_system','source_id','dataset_schema','dataset_id','producer_id','edition_id',
+           'source_key','evidence_id','evidence_sha256']) field
+         WHERE b.document_json->>field IS DISTINCT FROM product.record_json->>field)))
+     OR (b.document_json->>'status') IS DISTINCT FROM b.source_status
+     OR (b.document_json->>'accepted_at')::timestamptz IS DISTINCT FROM b.accepted_at
+     OR EXISTS(SELECT FROM unnest(ARRAY['source_system','source_id','dataset_schema','dataset_id','producer_id','edition_id']) field
+       WHERE b.document_json->>field IS DISTINCT FROM b.source_coordinates->>field))))
 OR EXISTS(SELECT FROM {namespace}.registry_fhir_catalog_source s
  LEFT JOIN vector v USING(source_generation)
  WHERE s.source_id IS DISTINCT FROM v.source_id OR v.source_generation IS NULL
@@ -380,10 +384,72 @@ _PRODUCTS_SQL = """SELECT EXISTS(SELECT FROM {control}.registry_approved_record 
      AND b.binding_id=CASE WHEN pg_input_is_valid(a.record_key,'uuid') THEN a.record_key::uuid END))"""
 
 
-async def _validate_sets(connection, namespace, generation, inputs, control_schema, delta_positive_generations=()):
+async def _resolve_prior_catalog_namespace(connection, control: str, snapshot, inputs) -> str | None:
+    """Resolve the predecessor catalog schema for verifying disappeared-network last_good carry rows."""
+    if "imported_source_inventory" not in inputs:
+        return None
+    custody = snapshot.get("custody_json")
+    custody_map = json.loads(custody) if type(custody) is str else custody
+    prior_schema = None
+    if type(custody_map) is dict and type(custody_map.get("preparation")) is dict:
+        prior_generation = custody_map["preparation"].get("previous_metadata_generation")
+        if prior_generation is None:
+            return None
+        if type(prior_generation) is str and re.fullmatch(r"[0-9a-f]{64}", prior_generation):
+            prior_schema = await connection.fetchval(
+                f"SELECT schema_name FROM {control}.registry_fhir_catalog_snapshot WHERE metadata_generation=$1",
+                prior_generation,
+            )
+    elif await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", f"{control}.network_serving_control"):
+        prior_schema = await connection.fetchval(
+            f"SELECT s.schema_name FROM {control}.network_serving_control c "
+            f"JOIN {control}.registry_fhir_catalog_snapshot s "
+            "ON s.metadata_generation=c.metadata_generation AND s.published_at IS NOT NULL "
+            "WHERE c.id=1 AND s.metadata_generation<>$1",
+            snapshot["metadata_generation"],
+        )
+    if prior_schema is None:
+        return None
+    prior_namespace = storage_identifier(prior_schema)
+    has_prior_binding = await connection.fetchval(
+        "SELECT to_regclass($1) IS NOT NULL",
+        f"{prior_namespace}.registry_fhir_catalog_binding",
+    )
+    return prior_namespace if has_prior_binding else None
+
+
+def _carried_catalog_expressions(namespace: str, prior_namespace: str | None) -> tuple[str, str]:
+    if prior_namespace is None:
+        return "false", "true"
+    carried_binding = (
+        "(m.matched_generation IS NULL AND b.document_json->>'status'='last_good' "
+        f"AND NOT EXISTS(SELECT 1 FROM {namespace}.registry_fhir_catalog_binding cur_b "
+        "WHERE cur_b.metadata_generation=$1 AND cur_b.network_id=b.network_id AND cur_b.document_json->>'status'='current') "
+        f"AND EXISTS(SELECT 1 FROM ONLY {prior_namespace}.registry_fhir_catalog_binding prev_b "
+        "WHERE prev_b.binding_id=b.binding_id AND prev_b.network_id=b.network_id AND prev_b.source_id=b.source_id "
+        "AND (prev_b.document_json - 'status')=(b.document_json - 'status')))"
+    )
+    carried_rel_invalid = (
+        f"NOT EXISTS(SELECT 1 FROM ONLY {prior_namespace}.registry_fhir_catalog_relationship prev_r "
+        "WHERE prev_r.relationship_id=r.relationship_id AND prev_r.network_id=r.network_id "
+        "AND prev_r.binding_id=r.binding_id AND prev_r.source_id=r.source_id "
+        "AND prev_r.source_generation=r.source_generation AND prev_r.document_json=r.document_json)"
+    )
+    return carried_binding, carried_rel_invalid
+
+
+async def _validate_sets(
+    connection, namespace, generation, inputs, control_schema, delta_positive_generations=(), *, prior_namespace=None
+):
     control = storage_identifier(control_schema)
+    carried_binding_expr, carried_relationship_invalid_expr = _carried_catalog_expressions(namespace, prior_namespace)
     invalid = await connection.fetchval(
-        _SET_SQL.format(namespace=namespace, control=control),
+        _SET_SQL.format(
+            namespace=namespace,
+            control=control,
+            carried_binding_expr=carried_binding_expr,
+            carried_relationship_invalid_expr=carried_relationship_invalid_expr,
+        ),
         generation,
         inputs["metadata_approved_revision"],
         canonical_json(inputs["source_vector_json"]),
@@ -490,8 +556,18 @@ async def validate_fhir_catalog_candidate(connection, copy_target, snapshot, *, 
         _invalid("inputs_changed")
     delta_positive_generations = await _validate_sources(connection, namespace)
     accounting_by_table = await _account_tables(connection, namespace)
-    await _validate_sets(connection, namespace, generation, inputs, control_schema, delta_positive_generations)
-    await _validate_prior_networks(connection, namespace, storage_identifier(control_schema), inputs)
+    control = storage_identifier(control_schema)
+    prior_namespace = await _resolve_prior_catalog_namespace(connection, control, snapshot, inputs)
+    await _validate_sets(
+        connection,
+        namespace,
+        generation,
+        inputs,
+        control_schema,
+        delta_positive_generations,
+        prior_namespace=prior_namespace,
+    )
+    await _validate_prior_networks(connection, namespace, control, inputs)
     return {
         "metadata_generation": generation,
         "inputs": inputs,

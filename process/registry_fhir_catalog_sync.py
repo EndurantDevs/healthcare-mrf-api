@@ -912,11 +912,59 @@ async def _copy_previous_catalog(
     )
 
 
-async def _build_source_catalog_candidate(
-    config, loader, source_reads, copy_target, snapshot, previous, current_by_generation, *, source_companies_only=False
+async def _preserve_disappeared_catalog_if_needed(
+    loader, copy_target, snapshot, previous, current_by_generation, control_schema, *, source_companies_only
 ):
-    """Build a new isolated candidate from its retained facts and current admitted sources."""
-    options_by_name = {"loader_role": config.loader_role, "control_schema": config.grant.control_schema}
+    """Carry disappeared catalog networks forward during imported-inventory catalog builds."""
+    from process.registry_imported_catalog_preparation import current_catalog_inventory
+
+    if not previous or source_companies_only or current_catalog_inventory() is None:
+        return None
+    from process.registry_network_preservation import preserve_disappeared_catalog_networks
+
+    return await preserve_disappeared_catalog_networks(
+        loader,
+        copy_target,
+        snapshot,
+        previous,
+        control_schema=control_schema,
+        skip_generations=hygiene_reprojected_generations(current_by_generation),
+    )
+
+
+async def _finalize_source_catalog_candidate(
+    loader,
+    copy_target,
+    snapshot,
+    previous,
+    current_by_generation,
+    options_by_name,
+    accounting_by_phase,
+    *,
+    source_companies_only,
+):
+    """Preserve disappeared catalog networks, refresh binding statuses, check limits, and build indexes."""
+    preserved_report = await _preserve_disappeared_catalog_if_needed(
+        loader,
+        copy_target,
+        snapshot,
+        previous,
+        current_by_generation,
+        options_by_name["control_schema"],
+        source_companies_only=source_companies_only,
+    )
+    if preserved_report is not None:
+        accounting_by_phase["preserved_networks"] = preserved_report
+    await _update_binding_statuses(loader, copy_target, current_by_generation)
+    if not source_companies_only:
+        await _require_automatic_binding_limits(loader, copy_target.schema_name)
+    accounting_by_phase["indexes"] = await create_fhir_catalog_indexes(loader, copy_target, **options_by_name)
+
+
+async def _prepare_catalog_candidate_base(
+    loader, previous, copy_target, snapshot, current_by_generation, options_by_name, *, source_companies_only
+):
+    """Initialize candidate catalog tables from previous snapshot or empty schema and retire replaced sources."""
     accounting_by_phase = {}
     if previous:
         accounting_by_phase["retained"] = await _copy_previous_catalog(
@@ -932,7 +980,24 @@ async def _build_source_catalog_candidate(
         await create_fhir_catalog_candidate(loader, copy_target, **options_by_name)
     from process.registry_imported_catalog_preparation import retire_replaced_catalog_sources
 
-    await retire_replaced_catalog_sources(loader, copy_target, snapshot, previous, config.grant.control_schema)
+    await retire_replaced_catalog_sources(loader, copy_target, snapshot, previous, options_by_name["control_schema"])
+    return accounting_by_phase
+
+
+async def _build_source_catalog_candidate(
+    config, loader, source_reads, copy_target, snapshot, previous, current_by_generation, *, source_companies_only=False
+):
+    """Build a new isolated candidate from its retained facts and current admitted sources."""
+    options_by_name = {"loader_role": config.loader_role, "control_schema": config.grant.control_schema}
+    accounting_by_phase = await _prepare_catalog_candidate_base(
+        loader,
+        previous,
+        copy_target,
+        snapshot,
+        current_by_generation,
+        options_by_name,
+        source_companies_only=source_companies_only,
+    )
     async with AsyncExitStack() as writes:
         await writes.enter_async_context(fhir_catalog_copy_landings(loader, copy_target))
         writes.enter_context(_AUTOMATIC_NETWORKS_REMAINING.set(AUTOMATIC_NETWORKS_PER_CATALOG))
@@ -967,10 +1032,16 @@ async def _build_source_catalog_candidate(
             loader_role=config.loader_role,
             source_generations=tuple(current_by_generation),
         )
-    await _update_binding_statuses(loader, copy_target, current_by_generation)
-    if not source_companies_only:
-        await _require_automatic_binding_limits(loader, copy_target.schema_name)
-    accounting_by_phase["indexes"] = await create_fhir_catalog_indexes(loader, copy_target, **options_by_name)
+    await _finalize_source_catalog_candidate(
+        loader,
+        copy_target,
+        snapshot,
+        previous,
+        current_by_generation,
+        options_by_name,
+        accounting_by_phase,
+        source_companies_only=source_companies_only,
+    )
     return accounting_by_phase
 
 
