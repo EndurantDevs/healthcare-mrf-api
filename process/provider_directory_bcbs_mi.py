@@ -608,3 +608,94 @@ async def close_references(
         }
         if unresolved_keys:
             diagnostic["error"] = REFERENCE_REPAIR_ERROR
+
+
+def validate_partition_plan(plan: Any, resource_type: str, page_count_cap: int) -> dict[str, Any]:
+    """Validate a persisted BCBSM partition checkpoint plan before resuming."""
+    if (
+        not isinstance(plan, dict)
+        or plan.get("version") != 1
+        or plan.get("resource_type") != resource_type
+        or type(plan.get("page_count")) is not int
+        or not 1 <= plan["page_count"] <= page_count_cap
+        or not isinstance(plan.get("partitions"), list)
+        or not plan["partitions"]
+    ):
+        raise ValueError("bcbs_mi_partition_plan_invalid")
+    seen_ids: set[str] = set()
+    for part in plan["partitions"]:
+        if (
+            not isinstance(part, dict)
+            or not isinstance(part.get("id"), str)
+            or not part["id"]
+            or part["id"] in seen_ids
+            or part.get("s") not in {"a", "c"}
+            or type(part.get("st")) is not int
+            or part["st"] < 0
+            or (part.get("en") is not None and (type(part.get("en")) is not int or part["en"] <= part["st"]))
+            or type(part.get("o")) is not int
+            or part["o"] < part["st"]
+            or type(part.get("p")) is not int
+            or part["p"] < 0
+            or type(part.get("r")) is not int
+            or part["r"] < 0
+        ):
+            raise ValueError("bcbs_mi_partition_plan_invalid")
+        if part.get("n") is not None and not is_healthsparq_id(part["n"]):
+            raise ValueError("bcbs_mi_partition_plan_invalid")
+        seen_ids.add(part["id"])
+    return plan
+
+
+def build_offset_partitions(
+    *,
+    prefix: str,
+    network_raw_id: str | None,
+    ceiling: int,
+    window_size: int | None = None,
+) -> list[dict[str, Any]]:
+    """Split [0, ceiling] into bounded offset windows plus an open-ended tail window."""
+    effective_window = WINDOW_SIZE if window_size is None else window_size
+    if ceiling <= effective_window:
+        return [
+            {
+                "id": f"{prefix}-off-0",
+                "n": network_raw_id,
+                "st": 0,
+                "en": None,
+                "o": 0,
+                "p": 0,
+                "r": 0,
+                "s": "a",
+            }
+        ]
+    partitions: list[dict[str, Any]] = []
+    start = 0
+    while start + effective_window < ceiling:
+        end = start + effective_window
+        partitions.append(
+            {
+                "id": f"{prefix}-off-{start}",
+                "n": network_raw_id,
+                "st": start,
+                "en": end,
+                "o": start,
+                "p": 0,
+                "r": 0,
+                "s": "a",
+            }
+        )
+        start = end
+    partitions.append(
+        {
+            "id": f"{prefix}-off-{start}",
+            "n": network_raw_id,
+            "st": start,
+            "en": None,
+            "o": start,
+            "p": 0,
+            "r": 0,
+            "s": "a",
+        }
+    )
+    return partitions
