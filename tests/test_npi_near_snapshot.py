@@ -178,8 +178,8 @@ async def test_near_plan_route_materializes_legacy_count_candidates(near_snapsho
     probe = f"FROM ({membership}) AS plan_members WHERE plan_members.npi = a.npi OFFSET 0"
     assert probe in initial
     (first_count,) = near_snapshot.count_statements
-    assert first_count.startswith("WITH local_rows AS MATERIALIZED")
-    assert f"WHERE npi IN ({membership})" in first_count and "LIMIT :limit" not in first_count
+    assert first_count.startswith("WITH nearby_npis AS MATERIALIZED")
+    assert f"nearby_npis.npi IN ({membership})" in first_count and "LIMIT :limit" not in first_count
     request.args["cursor"] = first["next_cursor"]
     near_snapshot.provider_rows = near_snapshot.provider_rows[1:]
     following = json.loads((await npi.get_near_npi(request)).body)
@@ -187,7 +187,7 @@ async def test_near_plan_route_materializes_legacy_count_candidates(near_snapsho
     # The cursor carries the total counted on the same pinned plan snapshots, so the page does not count again.
     assert following["total_count"] == 2 and near_snapshot.count_statements == [first_count]
     assert any("page_geo AS MATERIALIZED" in query for query in page_statements[1:])
-    assert all(f"a.npi IN ({membership})" in query and "OFFSET 0" not in query for query in page_statements[1:])
+    assert all(f"a.npi IN ({membership})" in query and "AS plan_members" not in query for query in page_statements[1:])
 
     request.args.pop("cursor")
     request.args["count_only"] = "1"
@@ -205,7 +205,8 @@ async def test_near_count_does_not_materialize_unscoped_or_empty_plans(near_snap
     request = SimpleNamespace(args={"lat": "41", "long": "-87", "count_only": "1"}, app=SimpleNamespace())
     assert json.loads((await npi.get_near_npi(request)).body) == {"rows": 0}
     (statement,) = near_snapshot.count_statements
-    assert "COUNT(DISTINCT (a.npi, a.address_key))" in statement and "MATERIALIZED" not in statement
+    assert "COUNT(DISTINCT a.address_key)" in statement and "nearby_npis AS MATERIALIZED" in statement
+    assert "local_rows" not in statement
     assert ("WHERE FALSE" in statement) is (membership is not None)
 
 

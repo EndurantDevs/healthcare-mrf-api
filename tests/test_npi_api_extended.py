@@ -1565,7 +1565,7 @@ def _near_paging_db(first_address_key, second_address_key, statements=None, empt
                 if cursor == (100.0, 1112223334):
                     return [(empty_edges[0] if empty_edges else 250.0,)]
                 return []
-            if "COUNT(DISTINCT (a.npi, a.address_key))" in sql_text:
+            if "COUNT(DISTINCT" in sql_text and "AS total_count" in sql_text:
                 return [types.SimpleNamespace(_mapping={"total_count": 2})]
             if "cursor_npi" in params:
                 statements.append(("bounded" if ":page_edge_meters" in sql_text else "radius", cursor))
@@ -1669,13 +1669,13 @@ async def test_near_continuation_reads_bounded_disc(monkeypatch, empty_edges):
     assert following_page["has_more"] is False
     nearest_first_statements = [("bitmapscan", "read"), ("bitmapscan", "off")]
     restored = ("bitmapscan", "on")
-    served_statements = [("edge", (100.0, 1112223334), 16, 0.2), ("bounded", (100.0, 1112223334)), restored]
+    served_statements = [("edge", (100.0, 1112223334), 16, 0.4), ("bounded", (100.0, 1112223334)), restored]
     # Every row up to an empty edge repeated a served identity, so the read resumes just past that edge.
     past_edge = (150.0, 9999999999)
-    resumed_statements = [*nearest_first_statements, ("edge", past_edge, 16, 0.2), restored, ("radius", past_edge)]
+    resumed_statements = [*nearest_first_statements, ("edge", past_edge, 16, 0.4), restored, ("radius", past_edge)]
     exhausted_statements = [
         *nearest_first_statements,
-        ("edge", (200.0, 5556667778), 16, 0.2),
+        ("edge", (200.0, 5556667778), 16, 0.4),
         restored,
         ("radius", (200.0, 5556667778)),
     ]
@@ -3386,7 +3386,10 @@ async def test_get_near_npi_applies_plan_scope_to_results_and_count(monkeypatch)
         f"EXISTS (SELECT 1 FROM ({plan_scope_sql}) AS plan_members WHERE plan_members.npi = a.npi OFFSET 0)"
         in result_sql
     )
-    assert count_sql.startswith("WITH local_rows AS MATERIALIZED") and f"WHERE npi IN ({plan_scope_sql})" in count_sql
+    assert (
+        count_sql.startswith("WITH nearby_npis AS MATERIALIZED")
+        and f"nearby_npis.npi IN ({plan_scope_sql})" in count_sql
+    )
     assert all(params["plan_scope_snapshot_keys_0"] == [17] for _sql, params in sql_calls)
 
 

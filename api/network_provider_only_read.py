@@ -227,11 +227,15 @@ async def _page_query(connection, current, control_schema):
     verify_registry_source_contributions(candidate)
     approved, approved_relation = await _approved_mapping(connection, current, control_schema)
     from process.network_provider_only_projection import provider_only_page_sql
-    from process.registry_effective_network_catalog import effective_catalog_sql
+    from process.registry_effective_network_catalog import current_catalog_records_sql, effective_catalog_bindings_sql
 
-    records = await effective_catalog_sql(
-        connection, current, _control_namespace(control_schema)[1:-1], selected_networks="$2::integer[]"
-    )
+    scoped_records = current_catalog_records_sql()
+    if scoped_records is not None and "$2::integer[]" in scoped_records:
+        records = scoped_records
+    else:
+        records = await effective_catalog_bindings_sql(
+            connection, current, _control_namespace(control_schema)[1:-1], selected_networks="$2::integer[]"
+        )
     return provider_only_page_sql(current.schema_name, control_schema=control_schema, catalog_records=records), [
         approved.approved_revision
     ]

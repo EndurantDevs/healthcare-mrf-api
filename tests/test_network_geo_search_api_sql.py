@@ -137,7 +137,8 @@ def test_native_search_preserves_knn_page_and_filters_counts_and_cursors(monkeyp
         assert projection_sql in search_page
         assert "a.state_name = :state" in page and "a.state_name = :state" in count
         assert "healthcare_provider_primary_taxonomy_switch" in page
-        assert "COUNT(DISTINCT (a.npi, a.address_key))" in count
+        assert "WITH nearby_npis AS MATERIALIZED" in count and "COUNT(DISTINCT a.address_key)" in count
+        assert "EXISTS (SELECT 1 FROM mrf.npi AS d WHERE d.npi = nearby_npis.npi" in count
         cursor_clause, _parameters = npi._nearby_cursor_filter(
             (0.0, 1000000001, "00000000-0000-0000-0000-000000000001")
         )
@@ -162,7 +163,9 @@ def test_plan_geo_membership_keeps_legacy_page_and_count_strategies_separate():
     page_options_by_name = {"legacy_page_clauses": legacy_page_clauses}
 
     page = build_native_nearby_sql(fallback, use_search_page=True, **page_options_by_name)
-    assert "WITH sub_s AS" in page and page.index(state) < page.index(probe) < page.index(entity_type)
+    assert "WITH page_geo AS MATERIALIZED" in page and "sub_s AS MATERIALIZED" in page
+    assert page.index(state) < page.index(probe) < page.index(entity_type) < page.index("LIMIT :limit")
+    assert page.index("LIMIT :limit") < page.index("sub_s AS MATERIALIZED")
     assert common not in page
     assert build_native_nearby_sql(nearby, use_search_page=True, **page_options_by_name) == build_native_nearby_sql(
         nearby, use_search_page=True
@@ -177,14 +180,17 @@ def test_plan_geo_membership_keeps_legacy_page_and_count_strategies_separate():
     )
     legacy_plan = member_sql, [state, entity_type]
     count = build_native_nearby_count_sql(fallback, legacy_plan=legacy_plan)
-    spatial, membership = count.split("\nSELECT COUNT(DISTINCT (npi, address_key)) AS total_count")
-    assert "WITH local_rows AS MATERIALIZED" in spatial and "JOIN mrf.npi AS d ON d.npi = a.npi" in spatial
-    assert spatial.index(state) < spatial.index(entity_type) and member_sql not in spatial
-    assert f"FROM local_rows\n WHERE npi IN ({member_sql})" in membership
+    spatial, membership = count.split("\nSELECT COALESCE(sum(nearby_npis.office_count), 0)::bigint AS total_count")
+    assert "WITH nearby_npis AS MATERIALIZED" in spatial and "JOIN mrf.npi" not in spatial
+    assert state in spatial and member_sql not in spatial
+    assert f"nearby_npis.npi IN ({member_sql})" in membership and entity_type in membership
     assert "OFFSET 0" not in count and "LIMIT :limit" not in count
     assert build_native_nearby_count_sql(nearby, legacy_plan=legacy_plan) == build_native_nearby_count_sql(nearby)
     imported = build_imported_geo_statements(_context(), replace(_imported_geo_query(), nearby=fallback))
-    for statement in (build_native_nearby_count_sql(fallback), str(imported.count), str(imported.page)):
+    fallback_count = build_native_nearby_count_sql(fallback)
+    assert state in fallback_count and f"a.npi IN ({member_sql})" in fallback_count and entity_type in fallback_count
+    assert probe not in fallback_count
+    for statement in (str(imported.count), str(imported.page)):
         assert common in statement and probe not in statement
 
 

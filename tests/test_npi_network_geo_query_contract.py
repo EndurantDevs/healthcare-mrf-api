@@ -63,7 +63,7 @@ async def test_general_geo_page_and_count_bind_retained_offices(monkeypatch, ent
         assert parameters["entity_type_code"] == int(entity_type_code)
         assert "d.entity_type_code = :entity_type_code" in sql
         assert "provider_directory_address_overlay" not in sql
-        if "COUNT(DISTINCT (a.npi, a.address_key))" in sql:
+        if "COUNT(DISTINCT" in sql and "AS total_count" in sql:
             assert "LIMIT" not in sql
             return [(0 if empty_result else 1,)]
         assert sql.index("WHERE canonical_network_ids") < sql.index("LIMIT :limit")
@@ -150,7 +150,7 @@ async def test_canonical_geo_count_handles_empty_and_positional_results(
     async def query(statement, **parameters):
         statements.append(str(statement))
         assert parameters["_canonical_network_ids"] == [42]
-        assert "COUNT(DISTINCT (a.npi, a.address_key))" in str(statement)
+        assert "COUNT(DISTINCT" in str(statement) and "AS total_count" in str(statement)
         assert "LIMIT" not in str(statement)
         return count_rows
 

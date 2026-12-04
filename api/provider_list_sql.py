@@ -579,15 +579,79 @@ def _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_pag
     return keys, fallback, lambda page_sql: f"({search_page}) UNION ALL ({page_sql})", f"{indexed} as c {taxonomy_join}"
 
 
-def _provider_plain_network_page(scope, filters, clauses, schema, page_end, *, is_plain, taxonomy_page=("", None)):
-    """Plan a compact city page, a small-selection page or a bounded NPI page for native provider reads."""
-    if not (
-        is_plain
-        and scope is not None
-        and scope.is_compact_network_selection
-        and scope.manifest.supports_location_lookup
+_PLAN_NETWORK_PREFIX_LIMIT = 32768
+_PLAN_NETWORK_PREFIX_BLOCKED_FILTERS = (
+    "zip_code",
+    "city",
+    "state",
+    "address_key",
+    "address_site_key",
+    "npi",
+    "plan_release_id",
+    "procedure_codes_input",
+    "medication_codes_input",
+)
+_ADDRESS_TYPE_PREFIX_CLAUSE = re.compile(r"^c\.type\s+(?:=\s*'primary'|IN\s*\([^)]*\))$")
+
+
+def _provider_plan_network_prefix_page(address_table_sql, filters, clauses, page_end, *, is_plain):
+    """Fill a small plan-network NPI page from the coalesced_npi prefix before GIN fallback."""
+    if (
+        not is_plain
+        or not filters.get("plan_network")
+        or page_end > 64
+        or len(clauses) < 2
+        or any(filters.get(key) for key in _PLAN_NETWORK_PREFIX_BLOCKED_FILTERS)
+        or not _ADDRESS_TYPE_PREFIX_CLAUSE.fullmatch(clauses[0].strip())
     ):
         return None
+    address_type_clause = clauses[0]
+    match_predicates = " AND ".join(f"({clause})" for clause in clauses[1:])
+
+    def _wrap_plan_network_page(full_page_sql):
+        # Every NPI strictly below max_npi had all of its address rows inspected in the prefix.
+        return f"""
+        WITH prefix_scan AS MATERIALIZED (
+            SELECT COALESCE(c.npi, c.inferred_npi) AS effective_npi,
+                   ({match_predicates}) AS matched
+              FROM {address_table_sql} AS c
+             WHERE {address_type_clause} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL
+             ORDER BY COALESCE(c.npi, c.inferred_npi)
+             LIMIT {_PLAN_NETWORK_PREFIX_LIMIT}
+        ), prefix_bounds AS (
+            SELECT MAX(effective_npi) AS max_npi, COUNT(*) < {_PLAN_NETWORK_PREFIX_LIMIT} AS exhausted
+              FROM prefix_scan
+        ), prefix_page AS MATERIALIZED (
+            SELECT DISTINCT ps.effective_npi AS npi
+              FROM prefix_scan AS ps, prefix_bounds AS pb
+             WHERE ps.matched IS TRUE
+               AND (pb.exhausted OR ps.effective_npi < pb.max_npi)
+             ORDER BY npi
+             LIMIT :limit OFFSET :start
+        ), prefix_filled AS (
+            SELECT (SELECT COUNT(*) = :limit FROM prefix_page)
+                OR (SELECT exhausted FROM prefix_bounds) AS filled
+        )
+        SELECT npi FROM prefix_page WHERE (SELECT filled FROM prefix_filled)
+        UNION ALL
+        SELECT npi FROM ({full_page_sql}) AS full_page WHERE NOT (SELECT filled FROM prefix_filled)
+        """
+
+    return _wrap_plan_network_page
+
+
+def _provider_plain_network_page(
+    scope, filters, clauses, schema, page_end, *, is_plain, taxonomy_page=("", None), address_source=None
+):
+    """Plan a compact city page, a small-selection page or a bounded NPI page for native provider reads."""
+    if not is_plain:
+        return None
+    if scope is None or not scope.is_compact_network_selection or not scope.manifest.supports_location_lookup:
+        if taxonomy_page[0] or address_source is None:
+            return None
+        table_sql = address_source.split(" as c", 1)[0].strip()
+        wrap_plan = _provider_plan_network_prefix_page(table_sql, filters, clauses, page_end, is_plain=True)
+        return (None, None, wrap_plan, address_source) if wrap_plan is not None else None
     indexed = scoped_address_relation_sql(f"{schema}.{EntityAddressUnified.__tablename__}", location_lookup=True)
     compact_page = _provider_compact_page(scope, filters, clauses, indexed, page_end, taxonomy_page[0])
     return compact_page or _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_page, page_end)

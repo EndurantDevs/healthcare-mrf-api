@@ -26,7 +26,7 @@ def count_reader(monkeypatch):
 
     async def query(statement, **parameters):
         state.calls.append((str(statement), parameters))
-        assert "COUNT(DISTINCT (a.npi, a.address_key))" in str(statement)
+        assert "COUNT(DISTINCT" in str(statement) and "AS total_count" in str(statement)
         return [SimpleNamespace(_mapping={"total_count": state.total})]
 
     proxy = Mock(return_value=SimpleNamespace(all=query))
