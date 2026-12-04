@@ -2433,15 +2433,17 @@ contracts. Native plan, role and affiliation references remain the membership
 evidence; bounded probes do not establish complete acquisition, publication or
 Profile/API readiness.
 
-The legacy Capital Blue Cross source publishes seven populated Plan-Net collections and an empty
-`Endpoint` collection at `https://providerdirectory-api.capbluecross.com/r4`.
-US-dev probes succeed over normal verified TLS, but broad exact census requests
-return an HTTP-200 OperationOutcome requiring a search predicate. A `ge1900`
-`_lastUpdated` predicate returns pageable results; populated collections reject
-`ge0001`, `_lastUpdated:missing`, and `_id:missing`, however. The advertised
-CapabilityStatement offers only read, vread, and type search, with no history or
-Bulk Export operation. Because no endpoint-wide witness can cover older or
-missing `meta.lastUpdated` values, that legacy source remains probe-only, resource
+The legacy Capital Blue Cross source at `https://providerdirectory-api.capbluecross.com/r4`
+is decommissioned and returns `HTTP 503 Service Unavailable` across metadata and
+collection endpoints following the issuer's October 2026 migration to 1upHealth.
+Earlier probes before shutdown observed seven populated Plan-Net collections and
+an empty `Endpoint` collection over verified TLS, but broad exact census requests
+returned an HTTP-200 OperationOutcome requiring a search predicate. A `ge1900`
+`_lastUpdated` predicate returned pageable results; populated collections rejected
+`ge0001`, `_lastUpdated:missing`, and `_id:missing`, however, and the advertised
+CapabilityStatement offered only read, vread, and type search, with no history or
+Bulk Export operation. Because no endpoint-wide witness was available and the
+legacy host is now unavailable, that legacy source remains probe-only, resource
 acquisition stays disabled, and it cannot be published to Profile.
 
 The current [official developer page](https://www.capbluecross.com/wps/portal/cap/about/developer)
