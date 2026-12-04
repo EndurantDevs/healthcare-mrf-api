@@ -20,6 +20,7 @@ from process.ext.source_http_proxy import (
 BINDING_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_BINDING_JSON"
 COOLDOWNS_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_COOLDOWNS_JSON"
 RATE_LIMIT_PROXY_COOLDOWN_SECONDS = 300
+_BCBS_MI_MAX_TRANSIENT_PROXY_ATTEMPTS = 3
 _RUN = contextvars.ContextVar("provider_directory_source_proxy_run", default=None)
 # A partitioned scan may name its logical cursor so concurrent partitions spread across the pool.
 PARTITION_CURSOR_KEY = contextvars.ContextVar("provider_directory_source_proxy_partition_cursor", default=None)
@@ -112,10 +113,12 @@ def is_humana_continuation_token_url(directory, url: str) -> bool:
 
 
 def _record_proxy_latency(directory, binding, proxy_id, fetch_result, attempt_elapsed_ms):
-    """Feed non-deferred HTTP-200 or timeout timings into soft slow-route demotion."""
+    """Feed non-deferred HTTP-200, gateway 5xx, or timeout timings into soft slow-route demotion."""
     observed_ms = None
     if fetch_result[0] == 200 and fetch_result[2] is None:
         observed_ms = attempt_elapsed_ms
+    elif fetch_result[0] in {502, 503, 504}:
+        observed_ms = max(attempt_elapsed_ms, SLOW_PROXY_ABSOLUTE_MS)
     elif isinstance(fetch_result[2], str) and any(word in fetch_result[2].lower() for word in ("timeout", "timed out")):
         observed_ms = max(attempt_elapsed_ms, SLOW_PROXY_ABSOLUTE_MS)
     observe_latency = getattr(binding, "observe_latency", None)
@@ -125,6 +128,16 @@ def _record_proxy_latency(directory, binding, proxy_id, fetch_result, attempt_el
             proxy_id,
             observed_ms,
         )
+
+
+def _should_rotate_transient_proxy(directory, base, fetch_result, attempted_count):
+    """Rotate across distinct egress routes for isolated BCBSM gateway 5xx/timeouts without durable cooldowns."""
+    if base != directory.source_selection.bcbs_mi.API_BASE or attempted_count >= _BCBS_MI_MAX_TRANSIENT_PROXY_ATTEMPTS:
+        return False
+    status_code, _payload, error, _elapsed = fetch_result
+    return status_code in {502, 503, 504} or (
+        error is not None and directory._is_transient_source_fetch_failure(status_code, error)
+    )
 
 
 def _proxy_deferral(directory, source_record, base, url, fetch_result):
@@ -386,7 +399,8 @@ class SourceProxyRun:
             defer_kind, retry_not_before = _proxy_deferral(directory, source_record, base, url, fetch_result)
             if defer_kind is None and fetch_result[2] != "ClientProxyConnectionError":
                 _record_proxy_latency(directory, binding, selection.proxy_id, fetch_result, attempt_elapsed_ms)
-                return fetch_result
+                if not _should_rotate_transient_proxy(directory, base, fetch_result, len(attempted_proxy_ids)):
+                    return fetch_result
             last_result = fetch_result
             if defer_kind is not None:
                 binding.defer(selection.proxy_id, retry_not_before)

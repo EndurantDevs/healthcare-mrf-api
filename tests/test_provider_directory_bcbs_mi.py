@@ -581,6 +581,8 @@ def test_network_discovery_retries_slow_empty_continuation(monkeypatch, carrier_
     state_by_key = {"page2_calls": 0}
 
     def handler(url):
+        if "type=ntwk" not in url:
+            return 200, _search_bundle([]), None, 10
         if "_pageId=ntwk-2" not in url:
             return (
                 200,
@@ -730,11 +732,11 @@ def test_parallel_runners_share_checkpoint_lock_across_resources(monkeypatch, ca
 
 
 def test_bcbs_mi_request_slots_tolerates_isolated_transients_and_recovers():
-    """BCBSM request slots ignore isolated 503s, back off on clusters or 429, and recover quickly."""
+    """BCBSM request slots start at 48, ignore isolated 503s, back off on clusters or 429, and recover quickly."""
     from process import provider_directory_fhir_response as fhir_response
 
-    slots = fhir_response._BcbsMiRequestSlots(32)
-    assert slots.limit == 24
+    slots = fhir_response._BcbsMiRequestSlots(64)
+    assert slots.limit == 48
 
     async def _exercise():
         async def ok():
@@ -749,22 +751,22 @@ def test_bcbs_mi_request_slots_tolerates_isolated_transients_and_recovers():
         async def http_429():
             return 429, None, None, 10
 
-        await slots.send(directory, ok, {})
-        await slots.send(directory, http_503, {})
-        await slots.send(directory, http_500, {})
-        await slots.send(directory, http_503, {})
-        await slots.send(directory, http_500, {})
-        await slots.send(directory, http_503, {})
-        assert slots.limit == 24
-        for _ in range(2):
+        for _ in range(4):
+            await slots.send(directory, ok, {})
+            await slots.send(directory, ok, {})
+            await slots.send(directory, ok, {})
             await slots.send(directory, http_503, {})
-        assert slots.limit == 12
+            await slots.send(directory, http_500, {})
+        assert slots.limit == 48
+        for _ in range(slots.CONSECUTIVE_TRANSIENT_LIMIT):
+            await slots.send(directory, http_503, {})
+        assert slots.limit == 24
         slots.last_reduced_at = None
         await slots.send(directory, http_429, {})
-        assert slots.limit == 6
+        assert slots.limit == 12
         for _ in range(slots.RECOVERY_CLEAN_RESPONSES):
             await slots.send(directory, ok, {})
-        assert slots.limit == 8
+        assert slots.limit == 16
 
     asyncio.run(_exercise())
 
@@ -1098,3 +1100,474 @@ def test_partition_requeue_preserves_retry_not_before_cooldown(monkeypatch, carr
     assert outcome is not None and outcome.complete and outcome.error is None
     assert any(delay >= 40.0 for delay in recorded_delays)
     assert harness.persisted_records == [("Organization", "after-429")]
+
+
+def _partof_org_entry(raw_id: str, name: str, parent_id: str) -> dict:
+    return {
+        "resource": {
+            "resourceType": "Organization",
+            "id": raw_id,
+            "name": name,
+            "partOf": {"reference": f"Organization/{parent_id}"},
+        }
+    }
+
+
+def _build_bcbsa_discovery_handler(seen_partof_values: list[str]):
+    direct_orgs_by_suffix = {
+        "/Organization/bcbsm_healthsparq%7Cinsurer-BCBSMI_I": (bcbs_mi.BCBSMI_INSURER_RAW_ID, "BCBSM"),
+        "/Organization/bcbsm_healthsparq%7Cinsurer-BCBSA_I": (bcbs_mi.BCBSA_INSURER_RAW_ID, "BCBSA"),
+        "/Organization/bcbsm_healthsparq%7Cinsurer-EXTRA_I": ("bcbsm_healthsparq|insurer-EXTRA_I", "Extra"),
+    }
+    partof_entries_by_parent = {
+        bcbs_mi.BCBSA_INSURER_RAW_ID: [
+            _partof_org_entry(
+                "bcbsm_healthsparq|network-BCBSAHPN", "Texas, Blue Cross and Blue Shield", bcbs_mi.BCBSA_INSURER_RAW_ID
+            ),
+            _partof_org_entry(
+                "bcbsm_healthsparq|network-BCBSAHPT", "Texas, Blue Cross and Blue Shield", bcbs_mi.BCBSA_INSURER_RAW_ID
+            ),
+            _partof_org_entry("bcbsm_healthsparq|network-NDHF_DFLT", "ND Host", bcbs_mi.BCBSA_INSURER_RAW_ID),
+        ],
+        "bcbsm_healthsparq|insurer-EXTRA_I": [
+            _partof_org_entry("bcbsm_healthsparq|network-EXTRA1", "Extra Host", "bcbsm_healthsparq|insurer-EXTRA_I"),
+        ],
+    }
+
+    def handler(url):
+        parsed = urlsplit(url)
+        query_by_name = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        for suffix, (org_id, org_name) in direct_orgs_by_suffix.items():
+            if parsed.path.endswith(suffix):
+                return 200, {"resourceType": "Organization", "id": org_id, "name": org_name}, None, 10
+        if query_by_name.get("type") == "ntwk":
+            mi_entry = _partof_org_entry("bcbsm_healthsparq|network-MIPPO", "PPO", bcbs_mi.BCBSMI_INSURER_RAW_ID)
+            return 200, _search_bundle([mi_entry]), None, 10
+        if query_by_name.get("type") == "payer":
+            return (
+                200,
+                _search_bundle(
+                    [{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|insurer-EXTRA_I"}}]
+                ),
+                None,
+                10,
+            )
+        if "partof" in query_by_name:
+            partof_val = query_by_name["partof"]
+            seen_partof_values.append(partof_val)
+            assert not partof_val.startswith("Organization/")
+            return 200, _search_bundle(partof_entries_by_parent.get(partof_val, [])), None, 10
+        if int(query_by_name.get("_getpagesoffset", "0")) == 0:
+            return (
+                200,
+                _search_bundle([{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-1"}}]),
+                None,
+                10,
+            )
+        return 200, _search_bundle([]), None, 10
+
+    return handler
+
+
+def test_bcbsa_partof_discovery_seeds_networks(monkeypatch, carrier_source):
+    """Discovery queries bare partof=<insurer>, finds extra payers, and preserves distinct mislabeled networks."""
+    monkeypatch.setattr(bcbs_mi, "WINDOW_SIZE", 2)
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    seen_partof_values: list[str] = []
+    harness = _FakePartitionHarness(_build_bcbsa_discovery_handler(seen_partof_values))
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = bcbs_mi_partition.BcbsMiPartitionRequest(
+        source_record=carrier_source,
+        resource_type="Organization",
+        model=directory.ProviderDirectoryOrganization,
+        checkpoint_context=harness.context,
+        checkpoint_start_url=f"{BASE}/Organization?_count=2",
+        resume_state=None,
+        page_count=2,
+        timeout=10,
+        deadline_at=None,
+        run_id="run-bcbsa-seed",
+        row_batch_handler=harness.persist,
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert bcbs_mi.BCBSA_INSURER_RAW_ID in seen_partof_values
+    assert "bcbsm_healthsparq|insurer-EXTRA_I" in seen_partof_values
+    persisted_ids = {rid for rt, rid in harness.persisted_records if rt == "Organization"}
+    ndhf_norm = bcbs_mi.normalize_id("bcbsm_healthsparq|network-NDHF_DFLT")
+    assert bcbs_mi.raw_id_for_fetch(ndhf_norm) == "bcbsm_healthsparq|network-NDHF_DFLT"
+    expected_ids = {
+        "network-MIPPO",
+        "network-BCBSAHPN",
+        "network-BCBSAHPT",
+        "network-EXTRA1",
+        ndhf_norm,
+        bcbs_mi.normalize_id(bcbs_mi.BCBSMI_INSURER_RAW_ID),
+        bcbs_mi.normalize_id(bcbs_mi.BCBSA_INSURER_RAW_ID),
+        bcbs_mi.normalize_id("bcbsm_healthsparq|insurer-EXTRA_I"),
+        "org-1",
+    }
+    assert expected_ids <= persisted_ids
+
+
+def _national_cover_sample_response(network: str):
+    if network.endswith("network-BCBSAPPO"):
+        entries = _role_bundle_entries(
+            "Organization/bcbsm_healthsparq|network-BCBSA_DFLT", [("r-ppo", "p-1", "l-1")], include_nodes=False
+        )
+        return 200, _search_bundle(entries), None, 10
+    if network.endswith("network-BCBSAREMAINDER"):
+        return 200, _search_bundle([]), None, 10
+    if network.endswith("network-BCBSACUSTOM"):
+        entries = _role_bundle_entries(
+            "Organization/bcbsm_healthsparq|network-BCBSACUSTOM", [("r-custom", "p-2", "l-2")], include_nodes=False
+        )
+        return 200, _search_bundle(entries), None, 10
+    return None
+
+
+_NATIONAL_PLAN_BCBSA_IDS = (
+    "bcbsm_healthsparq|network-BCBSA_DFLT",
+    "bcbsm_healthsparq|network-BCBSAHPN",
+    "bcbsm_healthsparq|network-BCBSAPPO",
+    "bcbsm_healthsparq|network-BCBSAREMAINDER",
+    "bcbsm_healthsparq|network-BCBSACUSTOM",
+    "bcbsm_healthsparq|network-TXL4",
+)
+_NATIONAL_PLAN_CEILINGS = {
+    "network-BCBSA_DFLT": 2_400_000,
+    "network-MIPPO": 50_000,
+    "network-BCBSAHPN": 100_000,
+    "network-BCBSACUSTOM": 10_000,
+}
+
+
+def _national_org_response(query_by_name: dict[str, str]):
+    if query_by_name.get("type") == "ntwk":
+        entries = [{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|network-MIPPO"}}]
+        return 200, _search_bundle(entries), None, 10
+    if query_by_name.get("partof") == bcbs_mi.BCBSA_INSURER_RAW_ID:
+        entries = [{"resource": {"resourceType": "Organization", "id": nid}} for nid in _NATIONAL_PLAN_BCBSA_IDS]
+        return 200, _search_bundle(entries), None, 10
+    return 200, _search_bundle([]), None, 10
+
+
+def _build_national_plan_handler():
+    def handler(url):
+        parsed = urlsplit(url)
+        query_by_name = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if parsed.path.endswith("/Organization"):
+            return _national_org_response(query_by_name)
+        offset = int(query_by_name.get("_getpagesoffset", "0"))
+        count = int(query_by_name.get("_count", "100"))
+        if parsed.path.endswith("/OrganizationAffiliation"):
+            assert "network" not in query_by_name
+            entries = (
+                [{"resource": {"resourceType": "OrganizationAffiliation", "id": "bcbsm_healthsparq|oa-1"}}]
+                if offset < 250_000
+                else []
+            )
+            return 200, _search_bundle(entries), None, 10
+        network = query_by_name.get("network", "")
+        if count > 1 and offset == 0:
+            sampled = _national_cover_sample_response(network)
+            if sampled is not None:
+                return sampled
+        for suffix, ceil in _NATIONAL_PLAN_CEILINGS.items():
+            if network.endswith(suffix) and offset < ceil:
+                entries = [{"resource": {"resourceType": "PractitionerRole", "id": "bcbsm_healthsparq|pr-probe"}}]
+                return 200, _search_bundle(entries), None, 10
+        return 200, _search_bundle([]), None, 10
+
+    return handler
+
+
+def test_affiliation_single_pass_and_role_national_cover_plan(monkeypatch, carrier_source):
+    """OA builds one unfiltered pass; PR keeps every BCBSA* national network and scales past 400k."""
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    harness = _FakePartitionHarness(_build_national_plan_handler())
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+
+    def _plan_req(resource_type: str, model: type):
+        return bcbs_mi_partition.BcbsMiPartitionRequest(
+            source_record=carrier_source,
+            resource_type=resource_type,
+            model=model,
+            checkpoint_context=harness.context,
+            checkpoint_start_url=f"{BASE}/{resource_type}?_count=100",
+            resume_state=None,
+            page_count=100,
+            timeout=10,
+            deadline_at=None,
+            run_id="run-plan-test",
+            row_batch_handler=harness.persist,
+        )
+
+    async def _build_plans():
+        oa_runner = bcbs_mi_partition.BcbsMiPartitionRunner(
+            directory, _plan_req("OrganizationAffiliation", directory.ProviderDirectoryOrganizationAffiliation)
+        )
+        pr_runner = bcbs_mi_partition.BcbsMiPartitionRunner(
+            directory, _plan_req("PractitionerRole", directory.ProviderDirectoryPractitionerRole)
+        )
+        oa_plan, oa_err = await bcbs_mi_plan.initialize_affiliation_plan(oa_runner)
+        pr_plan, pr_err = await bcbs_mi_plan.initialize_practitioner_role_plan(pr_runner)
+        pr_runner.plan_by_field = pr_plan or {}
+        return oa_plan, oa_err, pr_plan, pr_err, pr_runner
+
+    oa_plan, oa_err, pr_plan, pr_err, pr_runner = asyncio.run(_build_plans())
+    assert oa_err is None and oa_plan is not None and oa_plan["scan_strategy"] == "unfiltered_single_pass"
+    assert all(part["n"] is None and part["id"].startswith("oa-off-") for part in oa_plan["partitions"])
+    assert len(oa_plan["partitions"]) > 1
+    assert pr_err is None and pr_plan is not None
+    bcbs_mi.validate_partition_plan(pr_plan, "PractitionerRole", bcbs_mi.PAGE_COUNT)
+    planned_networks = list(dict.fromkeys(part["n"] for part in pr_plan["partitions"]))
+    assert planned_networks[0] == "bcbsm_healthsparq|network-BCBSA_DFLT"
+    assert set(_NATIONAL_PLAN_BCBSA_IDS[:5]) <= set(planned_networks)
+    assert "bcbsm_healthsparq|network-TXL4" not in planned_networks
+    dflt_parts = [part for part in pr_plan["partitions"] if part["n"] == "bcbsm_healthsparq|network-BCBSA_DFLT"]
+    ppo_part = next(part for part in pr_plan["partitions"] if part["n"] == "bcbsm_healthsparq|network-BCBSAPPO")
+    assert dflt_parts[0]["en"] == bcbs_mi.LARGE_WINDOW_SIZE and dflt_parts[-1]["st"] >= 2_000_000
+    assert dflt_parts[0].get("inc", True) is True and ppo_part.get("inc") is False
+    dflt_url, _, _ = pr_runner._build_current_url(bcbs_mi_partition._PartitionCursor.from_part(dflt_parts[0]))
+    ppo_url, _, _ = pr_runner._build_current_url(bcbs_mi_partition._PartitionCursor.from_part(ppo_part))
+    assert "_include=" in dflt_url and "_include=" not in ppo_url
+    with pytest.raises(ValueError, match="bcbs_mi_partition_plan_invalid"):
+        bcbs_mi.validate_partition_plan(
+            {**pr_plan, "partitions": [{**ppo_part, "inc": "no"}]}, "PractitionerRole", bcbs_mi.PAGE_COUNT
+        )
+
+
+def test_quorum_cooldown_isolates_single_503_and_trips_at_quorum(monkeypatch, carrier_source):
+    """Isolated 503 retries locally without freezing siblings; quorum of 6 transients trips global cooldown."""
+    monkeypatch.setattr(bcbs_mi_partition, "_LOCAL_TRANSIENT_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(bcbs_mi_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0, 0.0, 0.0, 0.0, 0.0))
+    calls_by_count = {"attempts": 0}
+
+    def handler(_url):
+        calls_by_count["attempts"] += 1
+        if calls_by_count["attempts"] == 1:
+            return 503, None, None, 10
+        return (
+            200,
+            _search_bundle([{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-ok"}}]),
+            None,
+            10,
+        )
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    async def _run():
+        req = _plan_request(
+            carrier_source,
+            harness,
+            "Organization",
+            directory.ProviderDirectoryOrganization,
+            partitions=[{"id": "org-off-0", "n": None, "st": 0, "en": 10, "o": 0, "p": 0, "r": 0, "s": "a"}],
+            page_count=10,
+            run_id="run-quorum-test",
+        )
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+        outcome = await runner.execute_scan()
+        assert runner.runtime.cooldown_gate.throttle_generation == 0
+        gate = bcbs_mi_partition._SharedCooldownGate()
+        quorum = bcbs_mi_partition._COOLDOWN_QUORUM_COUNT
+        results = [gate.has_transient_quorum(100.0 + idx * 0.5) for idx in range(quorum)]
+        assert results[:-1] == [False] * (quorum - 1) and results[-1] is True
+        return outcome
+
+    outcome = asyncio.run(_run())
+    assert outcome.complete and outcome.error is None
+    assert any(key and ":t1" in key for key in harness.cursor_keys)
+    assert harness.persisted_records == [("Organization", "org-ok")]
+
+
+def _build_three_page_jwt_handler():
+    page2_url = f"{BASE}/Organization?_getpages=relay&_pageId=p2&_count=2"
+    page3_url = f"{BASE}/Organization?_getpages=relay&_pageId=p3&_count=2"
+
+    def handler(url):
+        if "_pageId=p2" in url:
+            entries = [
+                {"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-3"}},
+                {"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-4"}},
+            ]
+            return 200, _search_bundle(entries, next_url=page3_url), None, 10
+        if "_pageId=p3" in url:
+            return (
+                200,
+                _search_bundle([{"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-5"}}]),
+                None,
+                10,
+            )
+        entries = [
+            {"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-1"}},
+            {"resource": {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-2"}},
+        ]
+        return 200, _search_bundle(entries, next_url=page2_url), None, 10
+
+    return handler
+
+
+def test_jwt_next_page_prefetch_streams_all_pages(monkeypatch, carrier_source):
+    """Multi-page JWT continuations prefetch cleanly without dropping or duplicating rows."""
+    harness = _FakePartitionHarness(_build_three_page_jwt_handler())
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        partitions=[{"id": "org-off-0", "n": None, "st": 0, "en": None, "o": 0, "p": 0, "r": 0, "s": "a"}],
+        page_count=2,
+        run_id="run-prefetch-test",
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None and outcome.complete and outcome.error is None
+    assert [rid for _rt, rid in harness.persisted_records] == ["org-1", "org-2", "org-3", "org-4", "org-5"]
+
+
+class _FakeDeferredScanRunner:
+    def __init__(self, progress_calls: list[tuple]):
+        from types import SimpleNamespace
+
+        self.group_key = 7
+        self.progress_calls = progress_calls
+        self.options = SimpleNamespace(
+            deferred_materialization=True,
+            stale_cleanup=False,
+            linked_resource_limit=0,
+            scan_role_reverse_lookup_planned=False,
+        )
+
+    async def persist_batch(self, _resource_type, _model, _rows):
+        raise AssertionError("fast path should bypass per-model row_batch_handler")
+
+    async def partial_progress(self, group_key, resource_type, count):
+        self.progress_calls.append((group_key, resource_type, count))
+
+
+def test_compact_v2_offlock_prep_persists_prepared_chunks(monkeypatch, carrier_source):
+    """Live compact-v2 deferred runs pre-prepare single-family chunks off-lock and persist with proof shards."""
+    import functools
+
+    import process.provider_directory_bulk_prepare as bulk_prepare
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    harness = _FakePartitionHarness(_build_three_page_jwt_handler())
+    progress_calls: list[tuple] = []
+    prepared_batches: list[tuple[int, bool, bool]] = []
+
+    async def fake_persist_prepared(_dir, prepared_rows, **kwargs):
+        has_v2, has_proof = kwargs.get("prepared_v2") is not None, kwargs.get("built_proof") is not None
+        prepared_batches.append((len(prepared_rows), has_v2, has_proof))
+        return prepared_rows
+
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+    monkeypatch.setattr(directory, "is_source_storage_required", lambda: True)
+    monkeypatch.setattr(bulk_prepare, "persist_prepared_rows", fake_persist_prepared)
+
+    fast_ctx = directory.PaginationCheckpointContext(
+        canonical_api_base=BASE,
+        source_scope_hash="synthetic_scope",
+        source_ids=(SOURCE_ID,),
+        owner_run_id="run-fast",
+        acquisition_root_run_id="run-fast",
+        endpoint_id=EXPECTED_ENDPOINT_ID,
+        dataset_id="pdds_synthetic_fast",
+    )
+    fast_source_by_field = {
+        **carrier_source,
+        "_endpoint_dataset_id": "pdds_synthetic_fast",
+        "_resource_hash_contract": directory.TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT,
+        "_semantic_projection_as_of": None,
+    }
+    base_req = _plan_request(
+        fast_source_by_field,
+        harness,
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        partitions=[{"id": "org-off-0", "n": None, "st": 0, "en": None, "o": 0, "p": 0, "r": 0, "s": "a"}],
+        page_count=2,
+        run_id="run-fast",
+    )
+    scan_runner = _FakeDeferredScanRunner(progress_calls)
+    fast_req = bcbs_mi_partition.BcbsMiPartitionRequest(
+        **{
+            **base_req.__dict__,
+            "checkpoint_context": fast_ctx,
+            "row_batch_handler": functools.partial(scan_runner.persist_batch, "Organization"),
+        }
+    )
+    assert bcbs_mi_plan.detect_compact_v2_fast_path(directory, fast_req) is not None
+    fast_outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, fast_req))
+    assert fast_outcome is not None and fast_outcome.complete and fast_outcome.error is None
+    assert sum(count for count, _v2, _proof in prepared_batches) == 5
+    assert all(has_v2 and has_proof for _count, has_v2, has_proof in prepared_batches)
+    assert progress_calls == [(7, "Organization", 5)]
+
+
+@pytest.mark.parametrize(
+    ("payer_response", "extra_partof_response", "expect_complete"),
+    [
+        ((503, None, None, 10), None, False),
+        ((None, None, "connection reset", 10), None, False),
+        ((404, None, "http_404", 10), None, True),
+        ((400, None, "http_400", 10), None, True),
+        ((422, None, "http_422", 10), None, True),
+        (None, (503, None, None, 10), False),
+    ],
+)
+def test_discovery_propagates_transient_payer_and_partof_failures(
+    monkeypatch, carrier_source, payer_response, extra_partof_response, expect_complete
+):
+    """Only explicit unsupported-query statuses (400/404/422) skip payer or partof lookups."""
+    monkeypatch.setattr(bcbs_mi, "WINDOW_SIZE", 2)
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(bcbs_mi_partition, "_LOCAL_TRANSIENT_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(bcbs_mi_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0,))
+    base_handler = _build_bcbsa_discovery_handler([])
+
+    def handler(url):
+        query_by_name = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+        if payer_response is not None and query_by_name.get("type") == "payer":
+            return payer_response
+        if extra_partof_response is not None and query_by_name.get("partof") == "bcbsm_healthsparq|insurer-EXTRA_I":
+            return extra_partof_response
+        return base_handler(url)
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = bcbs_mi_partition.BcbsMiPartitionRequest(
+        source_record=carrier_source,
+        resource_type="Organization",
+        model=directory.ProviderDirectoryOrganization,
+        checkpoint_context=harness.context,
+        checkpoint_start_url=f"{BASE}/Organization?_count=100",
+        resume_state=None,
+        page_count=100,
+        timeout=10,
+        deadline_at=None,
+        run_id="run-payer-failure-propagation",
+        row_batch_handler=harness.persist,
+    )
+    outcome = asyncio.run(bcbs_mi_partition.maybe_fetch_partitioned(directory, req))
+    assert outcome is not None
+    assert outcome.complete is expect_complete
+    assert (outcome.error is None) is expect_complete

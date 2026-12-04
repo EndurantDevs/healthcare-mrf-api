@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime
+import hashlib
 import logging
 import time
 from collections import deque
@@ -13,17 +14,21 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from process import provider_directory_bcbs_mi as bcbs_mi
+from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
 from process import provider_directory_source_proxy as source_proxy
 from process.provider_directory_fetch_types import ResourceFetchResult
 
 _LOGGER = logging.getLogger(__name__)
 _TRANSIENT_COOLDOWN_DELAYS = (5.0, 15.0, 30.0, 60.0, 120.0)
+_LOCAL_TRANSIENT_RETRY_DELAYS = (0.5, 1.5, 3.0, 6.0, 10.0)
+_COOLDOWN_QUORUM_COUNT = 6
+_COOLDOWN_QUORUM_WINDOW_SECONDS = 10.0
 _FALSE_EMPTY_RETRY_DELAYS = (1.0, 3.0, 8.0, 15.0)
 _SUSPECT_TIMEOUT_MS = 5800
 _JWT_REFRESH_AGE_SECONDS = 45 * 60.0
-_MAX_COMMIT_BATCH_ROWS = 4000
-_WORKER_FLUSH_THRESHOLD_ROWS = 1000
-_MAX_COMMITTED_ID_CACHE = 8_000_000
+_MAX_COMMIT_BATCH_ROWS = 12_000
+_WORKER_FLUSH_THRESHOLD_ROWS = 4_000
+_MAX_COMMITTED_ID_CACHE = 25_000_000
 _PROGRESS_LOG_PARTITION_INTERVAL = 10
 _PROGRESS_LOG_ROW_INTERVAL = 50_000
 _MAX_ACTIVE_RUNTIMES = 4
@@ -33,15 +38,22 @@ _MAX_PARTITION_TRANSIENT_RETRIES = 4
 _EMPTY_RETRY_FALLBACK_COUNTS_BY_ATTEMPT = {2: 25, 3: 10, 4: 10}
 
 
+def _resource_key_digest(resource_type: str, resource_id: str) -> int:
+    """Return a compact 96-bit digest key so dedup scales to 25M+ rows without memory overflow."""
+    raw_bytes = hashlib.blake2b(f"{resource_type}\0{resource_id}".encode(), digest_size=12).digest()
+    return int.from_bytes(raw_bytes, "little")
+
+
 @dataclass
 class _SharedCooldownGate:
-    """Coordinate shared throttle pauses and single-probe recovery across BCBSM workers."""
+    """Coordinate quorum-gated shared throttle pauses and single-probe recovery across BCBSM workers."""
 
     has_prior_success: bool = False
     is_recovering: bool = False
     cooldown_until: float = 0.0
     throttle_generation: int = 0
     probe_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    transient_timestamps: deque[float] = field(default_factory=deque)
 
     def record_success(self, *, is_data_page: bool = True, expected_generation: int | None = None) -> None:
         """Clear throttle recovery unless a newer throttle fired while probing."""
@@ -51,25 +63,39 @@ class _SharedCooldownGate:
             return
         self.is_recovering = False
         self.cooldown_until = 0.0
+        self.transient_timestamps.clear()
 
     def record_throttle(self, delay_seconds: float) -> None:
         """Activate shared single-probe cooldown across workers sharing this run."""
         self.throttle_generation += 1
         self.is_recovering = True
+        self.transient_timestamps.clear()
         if delay_seconds > 0:
             self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay_seconds)
+
+    def has_transient_quorum(self, now: float) -> bool:
+        """Trip global cooldown only when multiple workers hit transient errors in a short window."""
+        cutoff = now - _COOLDOWN_QUORUM_WINDOW_SECONDS
+        while self.transient_timestamps and self.transient_timestamps[0] < cutoff:
+            self.transient_timestamps.popleft()
+        self.transient_timestamps.append(now)
+        if len(self.transient_timestamps) >= _COOLDOWN_QUORUM_COUNT:
+            self.transient_timestamps.clear()
+            return True
+        return False
 
 
 @dataclass
 class _RunRuntime:
-    """Run-scoped concurrency semaphore, commit lock, throttle gate, network cache, and committed-ID dedup set."""
+    """Run-scoped concurrency semaphore, commit lock, throttle gate, network cache, and compact dedup set."""
 
     concurrency: int
     semaphore: asyncio.Semaphore = field(init=False)
     checkpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cooldown_gate: _SharedCooldownGate = field(default_factory=_SharedCooldownGate)
-    committed_ids: set[tuple[str, str]] = field(default_factory=set)
+    committed_ids: set[int] = field(default_factory=set)
     network_ids_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    network_catalog: bcbs_mi_plan.NetworkCatalog | None = None
     discovered_network_raw_ids: list[str] | None = None
 
     def __post_init__(self) -> None:
@@ -97,6 +123,16 @@ def _run_runtime(request: BcbsMiPartitionRequest) -> _RunRuntime:
 def clear_runtimes() -> None:
     """Clear run-scoped caches (used after run completion and in tests)."""
     _RUNTIMES_BY_KEY.clear()
+
+
+def network_catalog_summary(source_id: str, run_id: str | None) -> dict[str, int] | None:
+    """Return discovered network catalog counts for an active run before runtime release."""
+    target_source = str(source_id or bcbs_mi.SOURCE_ID)
+    for key, runtime in _RUNTIMES_BY_KEY.items():
+        if key[1] == target_source and (run_id is None or key[2] == str(run_id)):
+            if runtime.network_catalog is not None:
+                return runtime.network_catalog.summary()
+    return None
 
 
 def release_runtime(source_id: str, run_id: str | None) -> None:
@@ -137,6 +173,11 @@ class _PageFetchOutcome:
     is_deadline: bool = False
     retry_not_before: str | None = None
     diagnostic_by_field: dict[str, Any] | None = None
+
+
+_CompactV2FastPath = bcbs_mi_plan.CompactV2FastPath
+_PreparedCompactChunk = bcbs_mi_plan.PreparedCompactChunk
+_prepare_compact_v2_chunks = bcbs_mi_plan.prepare_compact_v2_chunks
 
 
 @dataclass
@@ -187,6 +228,8 @@ class _PendingFlush:
     rows_by_model: dict[type, list[dict[str, Any]]]
     total_row_count: int
     outcome_future: asyncio.Future[None]
+    prepared_chunks: list[_PreparedCompactChunk] | None = None
+    committed_digests: list[int] | None = None
 
 
 @dataclass
@@ -201,6 +244,13 @@ class _VerifiedPage:
     failure: _PageFetchOutcome | None = None
 
 
+@dataclass(frozen=True)
+class _PrefetchedPage:
+    url: str
+    requested_page_count: int
+    task: asyncio.Task[_PageFetchOutcome]
+
+
 validate_partition_plan = bcbs_mi.validate_partition_plan
 _build_offset_partitions = bcbs_mi.build_offset_partitions
 
@@ -208,6 +258,8 @@ _build_offset_partitions = bcbs_mi.build_offset_partitions
 async def _is_stopped_during_sleep(stop_event: asyncio.Event, delay_seconds: float) -> bool:
     if stop_event.is_set():
         return True
+    if delay_seconds <= 0:
+        return stop_event.is_set()
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=delay_seconds)
         return True
@@ -216,7 +268,7 @@ async def _is_stopped_during_sleep(stop_event: asyncio.Event, delay_seconds: flo
 
 
 class BcbsMiPartitionRunner:
-    """Coordinate parallel BCBSM workers, false-empty verification, and coalesced compact-v2 commits."""
+    """Coordinate parallel BCBSM workers, false-empty verification, and off-lock compact-v2 commits."""
 
     def __init__(self, directory: Any, request: BcbsMiPartitionRequest) -> None:
         self.directory = directory
@@ -227,8 +279,13 @@ class BcbsMiPartitionRunner:
             request.source_record, request.resource_type, bcbs_mi.PAGE_COUNT
         )
         self.effective_page_count = min(request.page_count, self.page_count_cap, bcbs_mi.PAGE_COUNT)
-        self.commit_batch_rows = max(1, min(request.row_batch_size or _MAX_COMMIT_BATCH_ROWS, _MAX_COMMIT_BATCH_ROWS))
+        self.commit_batch_rows = max(
+            _MAX_COMMIT_BATCH_ROWS if request.row_batch_size is None else request.row_batch_size,
+            _WORKER_FLUSH_THRESHOLD_ROWS,
+        )
+        self.commit_batch_rows = min(self.commit_batch_rows, _MAX_COMMIT_BATCH_ROWS)
         self.request_timeout = max(request.timeout, bcbs_mi.REQUEST_TIMEOUT_SECONDS)
+        self.fast_path = bcbs_mi_plan.detect_compact_v2_fast_path(directory, request)
         self.plan_by_field: dict[str, Any] = {}
         self.active_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.pending_flushes: deque[_PendingFlush] = deque()
@@ -368,12 +425,14 @@ class BcbsMiPartitionRunner:
         finally:
             source_proxy.PARTITION_CURSOR_KEY.reset(cursor_token)
 
-    def _is_retryable(self, status_code: int | None, error: str | None, *, is_data_page: bool) -> bool:
+    def _is_hard_throttle(self, status_code: int | None, *, is_data_page: bool) -> bool:
         gate = self.runtime.cooldown_gate
-        is_waf_block = status_code == 403 and is_data_page and gate.has_prior_success
+        return status_code == 429 or (status_code == 403 and is_data_page and gate.has_prior_success)
+
+    def _is_retryable(self, status_code: int | None, error: str | None, *, is_data_page: bool) -> bool:
         return (
-            is_waf_block
-            or status_code in {429, 500, 502, 503, 504}
+            self._is_hard_throttle(status_code, is_data_page=is_data_page)
+            or status_code in {500, 502, 503, 504}
             or self.directory._is_transient_source_fetch_failure(status_code, error)
         )
 
@@ -441,6 +500,32 @@ class BcbsMiPartitionRunner:
         )
         return delay
 
+    async def _apply_retryable_backoff(
+        self,
+        status_code: int | None,
+        bundle: dict[str, Any] | None,
+        error: str | None,
+        attempt: int,
+        total_elapsed_ms: int,
+        *,
+        is_data_page: bool,
+    ) -> _PageFetchOutcome | None:
+        """Use global cooldown on 429/403 or transient quorum; otherwise retry locally with brief backoff."""
+        gate = self.runtime.cooldown_gate
+        is_global = self._is_hard_throttle(status_code, is_data_page=is_data_page) or gate.has_transient_quorum(
+            time.monotonic()
+        )
+        if is_global:
+            delay = self._schedule_throttle(status_code, bundle, error, attempt)
+            return self._deadline_outcome_for_delay(delay, total_elapsed_ms)
+        local_delay = _LOCAL_TRANSIENT_RETRY_DELAYS[min(attempt, len(_LOCAL_TRANSIENT_RETRY_DELAYS) - 1)]
+        deadline_outcome = self._deadline_outcome_for_delay(local_delay, total_elapsed_ms)
+        if deadline_outcome is not None:
+            return deadline_outcome
+        if await _is_stopped_during_sleep(self.stop_event, local_delay):
+            return _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", total_elapsed_ms)
+        return None
+
     async def _fetch_url(
         self,
         url: str,
@@ -448,7 +533,7 @@ class BcbsMiPartitionRunner:
         cursor_key: str,
         is_data_page: bool = True,
     ) -> _PageFetchOutcome:
-        """Fetch one BCBSM URL with shared cooldown, single-probe recovery, and bounded backoff."""
+        """Fetch one BCBSM URL with quorum-gated cooldown so isolated 503s rotate locally without freezing siblings."""
         total_elapsed_ms = 0
         gate = self.runtime.cooldown_gate
         attempt = 0
@@ -470,8 +555,7 @@ class BcbsMiPartitionRunner:
                 )
                 if probe_outcome is not None:
                     return probe_outcome
-                if did_probe:
-                    attempt += 1
+                attempt += int(did_probe)
                 continue
             status_code, bundle, error, elapsed_ms, is_req_deadline = await self._fetch_once(url, attempt_cursor_key)
             total_elapsed_ms += elapsed_ms
@@ -487,10 +571,11 @@ class BcbsMiPartitionRunner:
                 _TRANSIENT_COOLDOWN_DELAYS
             ):
                 return self._terminal_outcome(url, status_code, bundle, error, attempt, total_elapsed_ms)
-            delay = self._schedule_throttle(status_code, bundle, error, attempt)
-            deadline_outcome = self._deadline_outcome_for_delay(delay, total_elapsed_ms)
-            if deadline_outcome is not None:
-                return deadline_outcome
+            backoff_outcome = await self._apply_retryable_backoff(
+                status_code, bundle, error, attempt, total_elapsed_ms, is_data_page=is_data_page
+            )
+            if backoff_outcome is not None:
+                return backoff_outcome
             attempt += 1
         return _PageFetchOutcome(None, None, "bcbs_mi_transient_exhausted", total_elapsed_ms)
 
@@ -564,289 +649,44 @@ class BcbsMiPartitionRunner:
                 return None, _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
         return False, None
 
-    async def _fetch_network_discovery_page(
-        self, url: str, page_index: int
-    ) -> tuple[list[dict[str, Any]] | None, str | None, _PageFetchOutcome | None]:
-        """Fetch one network-discovery page, retrying slow or unexpected empty continuations."""
-        confirmed_fast_empties = 0
-        for attempt in range(3):
-            outcome = await self._fetch_url(
-                url, cursor_key=f"ntwk-discovery:{page_index}:a{attempt}", is_data_page=False
-            )
-            self.source_fetch_elapsed_ms += outcome.elapsed_ms
-            if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
-                return None, None, outcome
-            raw_entries = self.directory._bundle_entries(outcome.bundle)
-            hs_orgs = [
-                entry
-                for entry in raw_entries
-                if bcbs_mi.is_healthsparq_entry(entry) and entry["resource"].get("resourceType") == "Organization"
-            ]
-            try:
-                resolved_next = bcbs_mi.next_link(self.directory, self.request.source_record, url, outcome.bundle)
-            except ValueError as exc:
-                return None, None, _PageFetchOutcome(None, None, str(exc), 0)
-            if hs_orgs or (raw_entries and resolved_next is not None):
-                return hs_orgs, resolved_next, None
-            confirmed_fast_empties = confirmed_fast_empties + 1 if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS else 0
-            if confirmed_fast_empties >= 2:
-                return [], None, None
-            if attempt < 2 and await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[attempt]):
-                return None, None, _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
-        return None, None, _PageFetchOutcome(None, None, "bcbs_mi_network_discovery_incomplete", 0)
-
     async def _discover_networks(
         self,
     ) -> tuple[list[dict[str, Any]] | None, list[str] | None, _PageFetchOutcome | None]:
-        """Fetch all Plan-Net network Organizations via Organization?type=ntwk&_count=100."""
-        url: str | None = bcbs_mi.build_network_list_url(self.effective_page_count)
-        seen_urls: set[str] = set()
-        network_entries: list[dict[str, Any]] = []
-        network_raw_ids: list[str] = []
-        seen_raw_ids: set[str] = set()
-        page_index = 0
-        while url:
-            if url in seen_urls:
-                return None, None, _PageFetchOutcome(None, None, "bcbs_mi_network_discovery_loop", 0)
-            seen_urls.add(url)
-            hs_orgs, resolved_next, failure = await self._fetch_network_discovery_page(url, page_index)
-            if failure is not None or hs_orgs is None:
-                return None, None, failure
-            for entry in hs_orgs:
-                raw_id = entry["resource"]["id"]
-                if raw_id not in seen_raw_ids:
-                    seen_raw_ids.add(raw_id)
-                    network_raw_ids.append(raw_id)
-                    network_entries.append(entry)
-            url = resolved_next
-            page_index += 1
-        if not network_raw_ids:
-            return None, None, _PageFetchOutcome(None, None, "bcbs_mi_network_discovery_empty", 0)
-        return network_entries, network_raw_ids, None
+        """Discover all MI + BCBSA network Organizations (compat wrapper over plan module)."""
+        catalog, failure = await bcbs_mi_plan.discover_all_networks(self)
+        if failure is not None or catalog is None:
+            return None, None, failure
+        return [entry for entry, _url in catalog.all_entries], list(catalog.all_raw_ids), None
 
-    async def _get_network_raw_ids(self) -> tuple[list[str] | None, _PageFetchOutcome | None]:
-        async with self.runtime.network_ids_lock:
-            if self.runtime.discovered_network_raw_ids is not None:
-                return list(self.runtime.discovered_network_raw_ids), None
-            _entries, raw_ids, failure = await self._discover_networks()
-            if failure is not None or raw_ids is None:
-                return None, failure
-            self.runtime.discovered_network_raw_ids = list(raw_ids)
-            return list(raw_ids), None
-
-    async def _fetch_organization_seeds(
-        self,
-        network_entries: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]] | None, _PageFetchOutcome | None]:
-        """Parse discovered network Organizations plus insurer parent Organizations."""
-        source_id = self.request.source_record["source_id"]
-        network_list_url = bcbs_mi.build_network_list_url(self.effective_page_count)
-        parsed_rows: list[dict[str, Any]] = []
-        insurer_raw_ids: set[str] = set(bcbs_mi.INSURER_RAW_IDS)
-        for entry in network_entries:
-            resource = entry["resource"]
-            part_of_ref = (resource.get("partOf") or {}).get("reference")
-            if isinstance(part_of_ref, str) and part_of_ref.startswith("Organization/"):
-                raw_parent = part_of_ref.split("/", 1)[1]
-                if bcbs_mi.is_healthsparq_id(raw_parent):
-                    insurer_raw_ids.add(raw_parent)
-            parsed = self.directory.parse_fhir_resource(
-                source_id,
-                resource,
-                resource_url=self.directory._clean_text(entry.get("fullUrl")),
-                acquisition=self.directory._rest_bundle_acquisition(
-                    entry, network_list_url, self.request.source_record
-                ),
-                run_id=self.request.run_id,
-                normalize_location_contacts=False,
-            )
-            if parsed is not None and parsed[0] is self.request.model:
-                parsed_rows.append(parsed[1])
-        for raw_insurer_id in sorted(insurer_raw_ids):
-            read_url = bcbs_mi.build_direct_read_url("Organization", raw_insurer_id)
-            outcome = await self._fetch_url(read_url, cursor_key=f"org-seed:{raw_insurer_id}", is_data_page=False)
-            self.source_fetch_elapsed_ms += outcome.elapsed_ms
-            if outcome.is_deadline:
-                return None, outcome
-            if (
-                outcome.status_code == 200
-                and not outcome.error
-                and isinstance(outcome.bundle, dict)
-                and outcome.bundle.get("resourceType") == "Organization"
-            ):
-                parsed = self.directory.parse_fhir_resource(
-                    source_id,
-                    outcome.bundle,
-                    resource_url=read_url,
-                    acquisition=self.directory._rest_bundle_acquisition(
-                        {"resource": outcome.bundle}, read_url, self.request.source_record
-                    ),
-                    run_id=self.request.run_id,
-                    normalize_location_contacts=False,
-                )
-                if parsed is not None and parsed[0] is self.request.model:
-                    parsed_rows.append(parsed[1])
-        return parsed_rows, None
-
-    async def _estimate_ceiling(
-        self,
-        *,
-        network_raw_id: str | None,
-        initial_step: int,
-        max_ceiling: int,
-        cursor_prefix: str,
-    ) -> tuple[int | None, _PageFetchOutcome | None]:
-        """Exponential + bounded binary probe for partition ceiling."""
-        populated, failure = await self._probe_offset_populated(
-            offset=initial_step, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix
-        )
-        if failure is not None:
-            return None, failure
-        if not populated:
-            return initial_step, None
-        low, high = initial_step, initial_step * 2
-        while high <= max_ceiling:
-            populated, failure = await self._probe_offset_populated(
-                offset=high, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix
-            )
-            if failure is not None:
-                return None, failure
-            if not populated:
-                break
-            low = high
-            high *= 2
-        for _ in range(3):
-            if high - low <= bcbs_mi.WINDOW_SIZE:
-                break
-            mid = ((low + high) // 2 // bcbs_mi.PAGE_COUNT) * bcbs_mi.PAGE_COUNT
-            if mid <= low:
-                break
-            populated, failure = await self._probe_offset_populated(
-                offset=mid, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix
-            )
-            if failure is not None:
-                return None, failure
-            if populated:
-                low = mid
-            else:
-                high = mid
-        return high, None
-
-    async def _initialize_organization_plan(
-        self,
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], _PageFetchOutcome | None]:
-        network_entries, network_raw_ids, failure = await self._discover_networks()
-        if failure is not None or network_entries is None or network_raw_ids is None:
-            return None, [], failure
-        async with self.runtime.network_ids_lock:
-            self.runtime.discovered_network_raw_ids = list(network_raw_ids)
-        seed_rows, seed_failure = await self._fetch_organization_seeds(network_entries)
-        if seed_failure is not None or seed_rows is None:
-            return None, [], seed_failure
-        ceiling, probe_failure = await self._estimate_ceiling(
-            network_raw_id=None,
-            initial_step=bcbs_mi.WINDOW_SIZE * 4,
-            max_ceiling=bcbs_mi.WINDOW_SIZE * 64,
-            cursor_prefix="org-ceiling",
-        )
-        if probe_failure is not None or ceiling is None:
-            return None, [], probe_failure
-        partitions = _build_offset_partitions(
-            prefix="org",
-            network_raw_id=None,
-            ceiling=ceiling,
-            window_size=bcbs_mi.WINDOW_SIZE,
-        )
-        plan_by_field = {
-            "version": 1,
-            "resource_type": "Organization",
-            "page_count": self.effective_page_count,
-            "seeded_networks": True,
-            "partitions": partitions,
-        }
-        _LOGGER.info(
-            "BCBSM Organization plan ready: seed_networks=%s ceiling=%s partitions=%s",
-            len(network_raw_ids),
-            ceiling,
-            len(partitions),
-        )
-        return plan_by_field, seed_rows, None
-
-    async def _initialize_network_plan(self) -> tuple[dict[str, Any] | None, _PageFetchOutcome | None]:
-        network_raw_ids, failure = await self._get_network_raw_ids()
-        if failure is not None or network_raw_ids is None:
-            return None, failure
-        ceilings_by_network: dict[str, int] = {}
-        failures: list[_PageFetchOutcome] = []
-
-        async def _probe_one(network_raw_id: str) -> None:
-            if failures or self.stop_event.is_set():
-                return
-            code = network_raw_id.split("network-", 1)[-1]
-            ceiling, err = await self._estimate_ceiling(
-                network_raw_id=network_raw_id,
-                initial_step=bcbs_mi.WINDOW_SIZE,
-                max_ceiling=bcbs_mi.WINDOW_SIZE * 16,
-                cursor_prefix=f"{self.request.resource_type}:net-{code}",
-            )
-            if err is not None or ceiling is None:
-                if err is not None:
-                    failures.append(err)
-                return
-            ceilings_by_network[network_raw_id] = ceiling
-
-        await asyncio.gather(*(_probe_one(raw_id) for raw_id in network_raw_ids))
-        if failures:
-            return None, failures[0]
-        ordered_networks = sorted(
-            network_raw_ids,
-            key=lambda nid: (-ceilings_by_network.get(nid, 0), nid),
-        )
-        partitions: list[dict[str, Any]] = []
-        for network_raw_id in ordered_networks:
-            code = network_raw_id.split("network-", 1)[-1]
-            partitions.extend(
-                _build_offset_partitions(
-                    prefix=f"net-{code}",
-                    network_raw_id=network_raw_id,
-                    ceiling=ceilings_by_network.get(network_raw_id, bcbs_mi.WINDOW_SIZE),
-                    window_size=bcbs_mi.WINDOW_SIZE,
-                )
-            )
-        plan_by_field = {
-            "version": 1,
-            "resource_type": self.request.resource_type,
-            "page_count": self.effective_page_count,
-            "partitions": partitions,
-        }
-        _LOGGER.info(
-            "BCBSM %s network plan ready: networks=%s partitions=%s large_networks=%s",
-            self.request.resource_type,
-            len(ordered_networks),
-            len(partitions),
-            sum(1 for cid in ceilings_by_network.values() if cid > bcbs_mi.WINDOW_SIZE),
-        )
-        return plan_by_field, None
-
-    async def _write_models(self, rows_by_model: dict[type, list[dict[str, Any]]]) -> list[tuple[str, str]]:
-        committed_keys: list[tuple[str, str]] = []
+    def _dedup_rows_by_model(
+        self, rows_by_model: dict[type, list[dict[str, Any]]]
+    ) -> tuple[dict[type, list[dict[str, Any]]], list[int]]:
+        deduped_by_model: dict[type, list[dict[str, Any]]] = {}
+        committed_digests: list[int] = []
+        committed_cache = self.runtime.committed_ids
         for model, raw_rows in rows_by_model.items():
             if not raw_rows:
                 continue
             resource_type_name = self.directory.RESOURCE_TYPES_BY_MODEL.get(model, "")
             deduped_rows: list[dict[str, Any]] = []
-            seen_batch_ids: set[str] = set()
+            seen_batch_digests: set[int] = set()
             for resource_row in raw_rows:
                 rid = resource_row.get("resource_id")
                 if not isinstance(rid, str) or not rid:
                     continue
-                if rid in seen_batch_ids or (resource_type_name, rid) in self.runtime.committed_ids:
+                digest = _resource_key_digest(resource_type_name, rid)
+                if digest in seen_batch_digests or digest in committed_cache:
                     continue
-                seen_batch_ids.add(rid)
+                seen_batch_digests.add(digest)
                 deduped_rows.append(resource_row)
-                committed_keys.append((resource_type_name, rid))
-            if not deduped_rows:
-                continue
+                committed_digests.append(digest)
+            if deduped_rows:
+                deduped_by_model[model] = deduped_rows
+        return deduped_by_model, committed_digests
+
+    async def _write_models(self, rows_by_model: dict[type, list[dict[str, Any]]]) -> list[int]:
+        deduped_by_model, committed_digests = self._dedup_rows_by_model(rows_by_model)
+        for model, deduped_rows in deduped_by_model.items():
             if self.request.retain_rows and model is self.request.model:
                 self.retained_rows.extend(deduped_rows)
             if self.request.row_batch_handler:
@@ -860,14 +700,41 @@ class BcbsMiPartitionRunner:
                         self.included_rows_written += written_int
                 finally:
                     self.stream_write_elapsed_seconds += max(0.0, time.monotonic() - wr_started)
-        return committed_keys
+        return committed_digests
 
-    def _record_committed_keys(self, committed_keys: list[tuple[str, str]]) -> None:
+    async def _write_prepared_chunks(self, chunks: list[_PreparedCompactChunk]) -> int:
+        from process.provider_directory_bulk_prepare import persist_prepared_rows
+
+        assert self.fast_path is not None
+        total_written = 0
+        wr_started = time.monotonic()
+        try:
+            for chunk in chunks:
+                await persist_prepared_rows(
+                    self.directory,
+                    chunk.rows,
+                    dataset_id=self.fast_path.dataset_id,
+                    resource_hash_contract=self.fast_path.resource_hash_contract,
+                    semantic_projection_as_of=self.fast_path.semantic_projection_as_of,
+                    prepared_v2=chunk.prepared_v2,
+                    built_proof=chunk.built_proof,
+                )
+                count = len(chunk.rows)
+                total_written += count
+                if chunk.model is self.request.model:
+                    self.primary_rows_written += count
+                else:
+                    self.included_rows_written += count
+        finally:
+            self.stream_write_elapsed_seconds += max(0.0, time.monotonic() - wr_started)
+        return total_written
+
+    def _record_committed_digests(self, committed_digests: list[int]) -> None:
         cache = self.runtime.committed_ids
-        for key in committed_keys:
+        for digest in committed_digests:
             if len(cache) >= _MAX_COMMITTED_ID_CACHE:
                 break
-            cache.add(key)
+            cache.add(digest)
 
     async def _prepare_plan(self) -> ResourceFetchResult | None:
         resume = self.request.resume_state
@@ -882,9 +749,11 @@ class BcbsMiPartitionRunner:
             return None
         seed_rows: list[dict[str, Any]] = []
         if self.request.resource_type == "Organization":
-            plan, seed_rows, failure = await self._initialize_organization_plan()
+            plan, seed_rows, failure = await bcbs_mi_plan.initialize_organization_plan(self)
+        elif self.request.resource_type == "OrganizationAffiliation":
+            plan, failure = await bcbs_mi_plan.initialize_affiliation_plan(self)
         else:
-            plan, failure = await self._initialize_network_plan()
+            plan, failure = await bcbs_mi_plan.initialize_practitioner_role_plan(self)
         if failure is not None or plan is None:
             if failure is not None and failure.is_deadline:
                 self.is_deadline_reached = True
@@ -898,15 +767,15 @@ class BcbsMiPartitionRunner:
             return self._build_outcome(is_complete=False)
         self.plan_by_field = plan
         cp_started = time.monotonic()
-        committed_keys: list[tuple[str, str]] = []
+        committed_digests: list[int] = []
         async with (
             self.checkpoint_lock,
             self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()),
         ):
             if seed_rows:
-                committed_keys = await self._write_models({self.request.model: seed_rows})
+                committed_digests = await self._write_models({self.request.model: seed_rows})
             await self._persist_checkpoint(self.request.checkpoint_start_url)
-        self._record_committed_keys(committed_keys)
+        self._record_committed_digests(committed_digests)
         self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
         return None
 
@@ -915,7 +784,7 @@ class BcbsMiPartitionRunner:
         raw_id = raw_resource.get("id")
         if not isinstance(raw_rt, str) or not isinstance(raw_id, str):
             return False
-        return (raw_rt, bcbs_mi.normalize_id(raw_id)) in self.runtime.committed_ids
+        return _resource_key_digest(raw_rt, bcbs_mi.normalize_id(raw_id)) in self.runtime.committed_ids
 
     def _parse_and_buffer(
         self,
@@ -997,18 +866,30 @@ class BcbsMiPartitionRunner:
                     completed_delta += 1
         return completed_delta
 
-    async def _write_coalesced_group(self, group: list[_PendingFlush]) -> None:
-        snapshots = [(pending_flush.part, copy.deepcopy(pending_flush.part)) for pending_flush in group]
+    async def _write_group_rows(self, group: list[_PendingFlush], *, has_prepared: bool) -> tuple[list[int], int]:
+        if has_prepared:
+            all_chunks = [chunk for pending_flush in group for chunk in (pending_flush.prepared_chunks or ())]
+            fast_written = await self._write_prepared_chunks(all_chunks) if all_chunks else 0
+            digests = [digest for pending_flush in group for digest in (pending_flush.committed_digests or ())]
+            return digests, fast_written
         combined_by_model: dict[type, list[dict[str, Any]]] = {}
         for pending_flush in group:
             for model, model_rows in pending_flush.rows_by_model.items():
                 combined_by_model.setdefault(model, []).extend(model_rows)
+        return await self._write_models(combined_by_model), 0
+
+    async def _write_coalesced_group(self, group: list[_PendingFlush]) -> int:
+        snapshots = [(pending_flush.part, copy.deepcopy(pending_flush.part)) for pending_flush in group]
+        has_prepared = self.fast_path is not None and all(
+            pending_flush.prepared_chunks is not None for pending_flush in group
+        )
         cp_started = time.monotonic()
         completed_delta = 0
-        committed_keys: list[tuple[str, str]] = []
+        committed_digests: list[int] = []
+        fast_written = 0
         try:
             async with self.directory.source_checkpoint_transaction(self.directory.db, schema=self.directory._schema()):
-                committed_keys = await self._write_models(combined_by_model)
+                committed_digests, fast_written = await self._write_group_rows(group, has_prepared=has_prepared)
                 completed_delta = self._apply_flush_metadata(group)
                 await self._persist_checkpoint(self.request.checkpoint_start_url)
         except BaseException:
@@ -1016,13 +897,14 @@ class BcbsMiPartitionRunner:
                 part.clear()
                 part.update(snap)
             raise
-        self._record_committed_keys(committed_keys)
+        self._record_committed_digests(committed_digests)
         self.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
         self.attempt_pages += sum(pending_flush.added_pages for pending_flush in group)
         self.attempt_rows += sum(pending_flush.added_primary_rows for pending_flush in group)
         self.completed_partitions += completed_delta
         self._maybe_log_progress(completed_delta > 0)
         self._report_timing()
+        return fast_written
 
     def _maybe_log_progress(self, completed_any: bool) -> None:
         total_pages, total_rows = self._plan_totals()
@@ -1060,43 +942,70 @@ class BcbsMiPartitionRunner:
             else:
                 pending_flush.outcome_future.set_result(None)
 
-    async def _drain_pending_flushes_locked(self, target_pending: _PendingFlush) -> None:
+    async def _drain_pending_flushes_locked(self, target_pending: _PendingFlush) -> int:
+        total_fast_written = 0
         while not target_pending.outcome_future.done():
             group = self._select_coalesced_flushes_locked()
             if not group:
-                return
+                return total_fast_written
             try:
-                await self._write_coalesced_group(group)
+                total_fast_written += await self._write_coalesced_group(group)
             except BaseException as exc:
                 self._resolve_flush_group(group, error=exc)
-                return
+                return total_fast_written
             self._resolve_flush_group(group)
+        return total_fast_written
 
     async def _flush_cursor(self, cursor: _PartitionCursor, *, mark_complete: bool) -> None:
         if not mark_complete and cursor.buffered_total_count == 0 and cursor.added_pages == 0:
             return
+        rows_by_model = {model: list(model_rows) for model, model_rows in cursor.buffered_by_model.items()}
+        total_row_count = cursor.buffered_total_count
+        added_pages = cursor.added_pages
+        added_primary_rows = cursor.added_primary_rows
+        new_offset = cursor.offset
+        new_pages = cursor.pages
+        new_rows = cursor.rows
+        cursor.clear_buffers()
+
+        prepared_chunks: list[_PreparedCompactChunk] | None = None
+        committed_digests: list[int] | None = None
+        if self.fast_path is not None:
+            deduped_by_model, committed_digests = self._dedup_rows_by_model(rows_by_model)
+            if deduped_by_model:
+                prepared_chunks = await asyncio.to_thread(
+                    _prepare_compact_v2_chunks, self.directory, self.fast_path, deduped_by_model
+                )
+            else:
+                prepared_chunks = []
+            rows_by_model = {}
+
         pending = _PendingFlush(
             part=cursor.part,
-            new_offset=cursor.offset,
-            new_pages=cursor.pages,
-            new_rows=cursor.rows,
-            added_pages=cursor.added_pages,
-            added_primary_rows=cursor.added_primary_rows,
+            new_offset=new_offset,
+            new_pages=new_pages,
+            new_rows=new_rows,
+            added_pages=added_pages,
+            added_primary_rows=added_primary_rows,
             mark_complete=mark_complete,
-            rows_by_model={model: list(model_rows) for model, model_rows in cursor.buffered_by_model.items()},
-            total_row_count=cursor.buffered_total_count,
+            rows_by_model=rows_by_model,
+            total_row_count=total_row_count,
             outcome_future=asyncio.get_running_loop().create_future(),
+            prepared_chunks=prepared_chunks,
+            committed_digests=committed_digests,
         )
-        cursor.clear_buffers()
         self.pending_flushes.append(pending)
+        fast_written = 0
         try:
             async with self.checkpoint_lock:
-                await self._drain_pending_flushes_locked(pending)
+                fast_written = await self._drain_pending_flushes_locked(pending)
         except BaseException:
             if not pending.outcome_future.done():
                 pending.outcome_future.cancel()
             raise
         await pending.outcome_future
+        if self.fast_path is not None and fast_written > 0:
+            await self.fast_path.partial_progress(self.fast_path.group_key, self.request.resource_type, fast_written)
 
     def _build_current_url(
         self, cursor: _PartitionCursor, *, should_force_direct: bool = False, page_count_override: int | None = None
@@ -1114,7 +1023,11 @@ class BcbsMiPartitionRunner:
         if cursor.part["en"] is not None:
             page_count = min(page_count, max(1, cursor.part["en"] - cursor.offset))
         url = bcbs_mi.build_partition_url(
-            self.request.resource_type, offset=cursor.offset, page_count=page_count, network_raw_id=cursor.part["n"]
+            self.request.resource_type,
+            offset=cursor.offset,
+            page_count=page_count,
+            network_raw_id=cursor.part["n"],
+            include_related=bool(cursor.part.get("inc", True)),
         )
         return url, False, page_count
 
@@ -1172,47 +1085,80 @@ class BcbsMiPartitionRunner:
             return _VerifiedPage([], included, None, page_url, requested_count, raw_primary)
         return None
 
-    async def _fetch_verified_page(self, cursor: _PartitionCursor) -> _VerifiedPage:
-        """Fetch one page and verify empty HTTP 200 responses against silent gateway timeouts."""
+    async def _fetch_page_attempt(
+        self,
+        cursor: _PartitionCursor,
+        *,
+        empty_retry: int,
+        should_force_direct: bool,
+        prefetched: _PrefetchedPage | None,
+    ) -> tuple[str, bool, int, _PageFetchOutcome]:
+        if prefetched is not None and empty_retry == 0:
+            outcome = await prefetched.task
+            return prefetched.url, True, prefetched.requested_page_count, outcome
+        page_url, is_jwt_url, requested_count = self._build_current_url(
+            cursor,
+            should_force_direct=should_force_direct,
+            page_count_override=self._empty_retry_page_count(empty_retry),
+        )
+        part_id = cursor.part["id"]
+        cursor_key = f"{self.request.resource_type}:{part_id}" + (f":e{empty_retry}" if empty_retry else "")
+        outcome = await self._fetch_url(page_url, cursor_key=cursor_key, is_data_page=True)
+        return page_url, is_jwt_url, requested_count, outcome
+
+    async def _fetch_verified_page(
+        self,
+        cursor: _PartitionCursor,
+        *,
+        prefetched: _PrefetchedPage | None = None,
+    ) -> _VerifiedPage:
+        """Fetch one page (consuming any in-flight JWT prefetch) and guard against false-empty 200s."""
         part = cursor.part
         is_bounded_window = part["en"] is not None and cursor.offset < part["en"]
         confirmed_fast_empties = 0
         should_force_direct = False
-        for empty_retry in range(len(_FALSE_EMPTY_RETRY_DELAYS) + 1):
-            page_url, used_jwt, requested_count = self._build_current_url(
-                cursor,
-                should_force_direct=should_force_direct,
-                page_count_override=self._empty_retry_page_count(empty_retry),
-            )
-            cursor_key = f"{self.request.resource_type}:{part['id']}" + (f":e{empty_retry}" if empty_retry else "")
-            outcome = await self._fetch_url(page_url, cursor_key=cursor_key, is_data_page=True)
-            self.source_fetch_elapsed_ms += outcome.elapsed_ms
-            if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
-                if used_jwt and outcome.status_code in {400, 401, 403} and not outcome.is_deadline:
-                    cursor.jwt_next_url, cursor.jwt_page_count, should_force_direct = None, None, True
-                    continue
-                return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=outcome)
-            decoded = self._decode_bundle_page(outcome.bundle, page_url, requested_count)
-            if decoded is not None:
-                return decoded
-            cursor.jwt_next_url, cursor.jwt_page_count, should_force_direct = None, None, True
-            confirmed_fast_empties = confirmed_fast_empties + 1 if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS else 0
-            if confirmed_fast_empties >= (3 if is_bounded_window else 2):
-                return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
-            if empty_retry >= len(_FALSE_EMPTY_RETRY_DELAYS):
-                break
-            _LOGGER.info(
-                "BCBSM empty HTTP 200 retry: resource=%s part=%s offset=%s ms=%s attempt=%s/%s",
-                self.request.resource_type,
-                part["id"],
-                cursor.offset,
-                outcome.elapsed_ms,
-                empty_retry + 1,
-                len(_FALSE_EMPTY_RETRY_DELAYS),
-            )
-            if await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[empty_retry]):
-                err = _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
-                return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
+        active_prefetch = prefetched
+        try:
+            for empty_retry in range(len(_FALSE_EMPTY_RETRY_DELAYS) + 1):
+                attempt_prefetch, active_prefetch = active_prefetch, None
+                page_url, is_jwt_url, requested_count, outcome = await self._fetch_page_attempt(
+                    cursor,
+                    empty_retry=empty_retry,
+                    should_force_direct=should_force_direct,
+                    prefetched=attempt_prefetch,
+                )
+                self.source_fetch_elapsed_ms += outcome.elapsed_ms
+                if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
+                    if is_jwt_url and outcome.status_code in {400, 401, 403} and not outcome.is_deadline:
+                        cursor.jwt_next_url, cursor.jwt_page_count, should_force_direct = None, None, True
+                        continue
+                    return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=outcome)
+                decoded = self._decode_bundle_page(outcome.bundle, page_url, requested_count)
+                if decoded is not None:
+                    return decoded
+                cursor.jwt_next_url, cursor.jwt_page_count, should_force_direct = None, None, True
+                confirmed_fast_empties = confirmed_fast_empties + 1 if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS else 0
+                if confirmed_fast_empties >= (3 if is_bounded_window else 2):
+                    return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
+                if empty_retry >= len(_FALSE_EMPTY_RETRY_DELAYS):
+                    break
+                _LOGGER.info(
+                    "BCBSM empty HTTP 200 retry: resource=%s part=%s offset=%s ms=%s attempt=%s/%s",
+                    self.request.resource_type,
+                    part["id"],
+                    cursor.offset,
+                    outcome.elapsed_ms,
+                    empty_retry + 1,
+                    len(_FALSE_EMPTY_RETRY_DELAYS),
+                )
+                if await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[empty_retry]):
+                    err = _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
+                    return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
+        finally:
+            if active_prefetch is not None and not active_prefetch.task.done():
+                active_prefetch.task.cancel()
+            if active_prefetch is not None:
+                await asyncio.gather(active_prefetch.task, return_exceptions=True)
         if await self._is_lightweight_empty_confirmed(cursor):
             return _VerifiedPage(is_verified_end=True)
         return _VerifiedPage(failure=_PageFetchOutcome(None, None, "bcbs_mi_false_empty_exhausted", 0))
@@ -1262,7 +1208,8 @@ class BcbsMiPartitionRunner:
             part_id = part["id"]
             attempt = self.retry_counts_by_part_id.get(part_id, 0) + 1
             self.retry_counts_by_part_id[part_id] = attempt
-            if cooldown > 0:
+            is_hard_throttle = failure.status_code in {429, 403} or bool(failure.retry_not_before)
+            if is_hard_throttle and cooldown > 0:
                 self.runtime.cooldown_gate.record_throttle(cooldown)
             _LOGGER.warning(
                 "BCBSM partition retry %s/%s: resource=%s part=%s offset=%s error=%s status=%s cooldown=%.1fs",
@@ -1273,7 +1220,7 @@ class BcbsMiPartitionRunner:
                 offset,
                 failure.error,
                 failure.status_code,
-                cooldown,
+                cooldown if is_hard_throttle else 0.0,
             )
             self.active_queue.put_nowait(part)
             return
@@ -1297,6 +1244,26 @@ class BcbsMiPartitionRunner:
             )
         self.retry_not_before = self.retry_not_before or failure.retry_not_before
         self.stop_event.set()
+
+    def _plan_next_jwt_prefetch(
+        self, cursor: _PartitionCursor, part: dict[str, Any], page: _VerifiedPage, effective_count: int
+    ) -> _PrefetchedPage | None:
+        """Start fetching the next JWT continuation immediately so network overlaps parsing and DB commits."""
+        if self.stop_event.is_set() or page.resolved_next is None:
+            return None
+        plan_page_count = int(self.plan_by_field["page_count"])
+        end_offset = part["en"]
+        next_offset = cursor.offset + effective_count
+        if end_offset is not None and next_offset >= end_offset:
+            return None
+        can_reuse_jwt = page.requested_page_count >= plan_page_count and (
+            end_offset is None or end_offset - next_offset >= plan_page_count
+        )
+        if not can_reuse_jwt:
+            return None
+        cursor_key = f"{self.request.resource_type}:{part['id']}"
+        task = asyncio.create_task(self._fetch_url(page.resolved_next, cursor_key=cursor_key, is_data_page=True))
+        return _PrefetchedPage(url=page.resolved_next, requested_page_count=page.requested_page_count, task=task)
 
     def _is_partition_complete_after_page(
         self, cursor: _PartitionCursor, part: dict[str, Any], page: _VerifiedPage
@@ -1352,37 +1319,51 @@ class BcbsMiPartitionRunner:
         return True
 
     async def _run_partition(self, part: dict[str, Any]) -> None:
-        """Scan one offset partition to completion, requeuing transient failures without halting siblings."""
+        """Scan one offset partition with overlapped JWT next-page prefetch and off-lock DB commits."""
         cursor = _PartitionCursor.from_part(part)
         end_offset = part["en"]
         seen_excluded_keys: set[str] = set()
-        while not self.stop_event.is_set():
-            if end_offset is not None and cursor.offset >= end_offset:
-                await self._flush_cursor(cursor, mark_complete=True)
-                return
-            page = await self._fetch_verified_page(cursor)
-            if page.failure is not None:
-                await self._flush_cursor(cursor, mark_complete=False)
-                self._handle_partition_failure(part, cursor.offset, page.failure)
-                return
-            if page.is_verified_end:
-                await self._flush_cursor(cursor, mark_complete=True)
-                return
-            if not page.primary:
-                if not self._is_excluded_page_continuable(cursor, end_offset, page, seen_excluded_keys):
-                    await self._flush_cursor(cursor, mark_complete=False)
-                    err = _PageFetchOutcome(None, None, "bcbs_mi_excluded_page_loop", 0)
-                    self._record_partition_failure(err, part_id=part["id"], offset=cursor.offset)
+        prefetched: _PrefetchedPage | None = None
+        try:
+            while not self.stop_event.is_set():
+                if end_offset is not None and cursor.offset >= end_offset:
+                    await self._flush_cursor(cursor, mark_complete=True)
                     return
-                continue
-            seen_excluded_keys.clear()
-            if self._is_partition_complete_after_page(cursor, part, page):
-                await self._flush_cursor(cursor, mark_complete=True)
-                return
-            if cursor.buffered_total_count >= _WORKER_FLUSH_THRESHOLD_ROWS:
+                active_prefetch, prefetched = prefetched, None
+                page = await self._fetch_verified_page(cursor, prefetched=active_prefetch)
+                if page.failure is not None:
+                    await self._flush_cursor(cursor, mark_complete=False)
+                    self._handle_partition_failure(part, cursor.offset, page.failure)
+                    return
+                if page.is_verified_end:
+                    await self._flush_cursor(cursor, mark_complete=True)
+                    return
+                if not page.primary:
+                    if not self._is_excluded_page_continuable(cursor, end_offset, page, seen_excluded_keys):
+                        await self._flush_cursor(cursor, mark_complete=False)
+                        err = _PageFetchOutcome(None, None, "bcbs_mi_excluded_page_loop", 0)
+                        self._record_partition_failure(err, part_id=part["id"], offset=cursor.offset)
+                        return
+                    continue
+                seen_excluded_keys.clear()
+                effective_count = (
+                    min(len(page.primary), max(0, end_offset - cursor.offset))
+                    if end_offset is not None
+                    else len(page.primary)
+                )
+                prefetched = self._plan_next_jwt_prefetch(cursor, part, page, effective_count)
+                if self._is_partition_complete_after_page(cursor, part, page):
+                    await self._flush_cursor(cursor, mark_complete=True)
+                    return
+                if cursor.buffered_total_count >= _WORKER_FLUSH_THRESHOLD_ROWS:
+                    await self._flush_cursor(cursor, mark_complete=False)
+            if cursor.buffered_total_count > 0 or cursor.added_pages > 0:
                 await self._flush_cursor(cursor, mark_complete=False)
-        if cursor.buffered_total_count > 0 or cursor.added_pages > 0:
-            await self._flush_cursor(cursor, mark_complete=False)
+        finally:
+            if prefetched is not None and not prefetched.task.done():
+                prefetched.task.cancel()
+            if prefetched is not None:
+                await asyncio.gather(prefetched.task, return_exceptions=True)
 
     async def _run_worker(self) -> None:
         while not self.stop_event.is_set():
