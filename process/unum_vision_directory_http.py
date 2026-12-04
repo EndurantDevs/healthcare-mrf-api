@@ -19,6 +19,7 @@ from process.unum_vision_directory_contract import (
     BROWSER_USER_AGENT,
     ENDPOINT_SCOPE,
     INITIAL_PROXY_CONCURRENCY,
+    MAX_ORIGIN_REQUESTS,
     MAX_PROXY_CONCURRENCY,
     MAX_REQUESTS_PER_SECOND,
     MAX_RESPONSE_BYTES,
@@ -105,7 +106,7 @@ class UnumVisionHTTP:
         proxy_binding,
         *,
         pause,
-        max_requests=150000,
+        max_requests=MAX_ORIGIN_REQUESTS,
         min_interval=MIN_REQUEST_INTERVAL,
         sleep=asyncio.sleep,
         cancel_check=_noop,
@@ -223,13 +224,13 @@ class UnumVisionHTTP:
                     if status == 200:
                         raw_bytes = await self._read_body(response)
                         self._consecutive_denials = 0
-                        self.slots.observe_outcome("ok", send_epoch=send_epoch, send_limit=send_limit)
+                        self.slots.observe_outcome("healthy", send_epoch=send_epoch, send_limit=send_limit)
                         return 200, raw_bytes, None
                     retry_header = response.headers.get("Retry-After")
             except TimeoutError, aiohttp.ClientError:
                 self.slots.observe_outcome("transient", send_epoch=send_epoch, send_limit=send_limit)
                 return 0, None, None
-            outcome = "throttled" if status in {401, 403, 429} else "transient"
+            outcome = "throttle" if status in {401, 403, 429} else "transient"
             self.slots.observe_outcome(outcome, send_epoch=send_epoch, send_limit=send_limit)
             return status, None, retry_header
 

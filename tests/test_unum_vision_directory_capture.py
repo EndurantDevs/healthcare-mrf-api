@@ -570,3 +570,35 @@ async def test_401_invalidates_and_refreshes_access_token():
     assert token_calls[0] == 2
     assert any("token-1" in call for call in seen_member_tokens)
     assert any("token-2" in call for call in seen_member_tokens)
+
+
+@pytest.mark.asyncio
+async def test_http_records_healthy_and_throttle_aimd_outcomes_and_full_budget():
+    """Report BeamAdaptiveSlots outcome names cleanly and size the default request budget for full sweeps."""
+    from process.unum_vision_directory_contract import MAX_ORIGIN_REQUESTS
+    from process.unum_vision_directory_http import UnumVisionHTTP
+
+    binding = _FakeProxyBinding()
+    member_attempts = [0]
+
+    def respond(url):
+        if "apikey/token" in url:
+            return _FakeResponse(200, "aimd-token")
+        member_attempts[0] += 1
+        if member_attempts[0] == 1:
+            return _FakeResponse(429, {"error": "rate-limited"})
+        return _FakeResponse(200, _sample_member_rows())
+
+    client = UnumVisionHTTP(
+        _FakeSession(respond),
+        binding,
+        pause=AsyncMock(),
+        sleep=AsyncMock(),
+        cancel_check=AsyncMock(),
+    )
+    assert client.max_requests == MAX_ORIGIN_REQUESTS == 400000
+    entries, _raw_bytes, _sha = await client.fetch_member_window("win-aimd", 30.25, -97.75)
+    assert len(entries) == 1
+    assert client.slots.throttled_responses == 1
+    assert client.slots.reductions == 1
+    assert list(client.slots.recent_outcomes) == ["healthy"]
