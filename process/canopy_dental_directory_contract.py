@@ -318,12 +318,13 @@ def validate_search_page_response(parsed_response):
     records_per_page = envelope_by_field.get("RecordsPerPage")
     total_pages = envelope_by_field.get("TotalPages")
     total_records = envelope_by_field.get("TotalRecords")
+    is_empty_search = page_number == 0 and total_pages == 0 and total_records == 0
     require(
         all(
             type(val) is int and not isinstance(val, bool)
             for val in (page_number, records_per_page, total_pages, total_records)
         )
-        and page_number >= 1
+        and (page_number >= 1 or is_empty_search)
         and records_per_page >= 1
         and total_pages >= 0
         and total_records >= 0,
@@ -333,6 +334,7 @@ def validate_search_page_response(parsed_response):
     if raw_entries is None:
         raw_entries = []
     require(isinstance(raw_entries, list), "canopy_dental_response_invalid")
+    require(not (is_empty_search and raw_entries), "canopy_dental_pagination_invalid")
     entries = tuple(_validate_provider_entry(entry) for entry in raw_entries)
     return CanopySearchPage(
         page_number=page_number,

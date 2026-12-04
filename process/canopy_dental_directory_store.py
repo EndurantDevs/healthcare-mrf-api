@@ -118,6 +118,28 @@ def _utc_now():
     return datetime.now(UTC).isoformat()
 
 
+def _page_id_counts(body_zlib):
+    envelope_by_field = json.loads(zlib.decompress(body_zlib)).get("ProviderSearchResults") or {}
+    counts_by_id = {}
+    for raw_entry in envelope_by_field.get("Results") or ():
+        address_id = str(raw_entry.get("ProviderAddressId") or "").strip()
+        if address_id:
+            counts_by_id[address_id] = counts_by_id.get(address_id, 0) + 1
+    return counts_by_id
+
+
+def _disjoint_global_extra_slots(page_counts):
+    proven_slots = 0
+    prev_page = None
+    for page_num, seen_count in page_counts:
+        if prev_page is None or page_num > prev_page + 1:
+            proven_slots += seen_count
+        else:
+            proven_slots += max(0, seen_count - 1)
+        prev_page = page_num
+    return max(0, proven_slots - 1)
+
+
 def is_initialized_capture(connection):
     """Report whether an existing SQLite database contains the full Canopy capture schema."""
     found_tables = {
@@ -262,9 +284,10 @@ class CanopyDentalCapture:
         ).fetchone()
         return int(found[0]) if found is not None else None
 
-    def record_boundary_search_page(self, search_term, page, raw_bytes, sha256):
+    def record_boundary_search_page(self, search_term, page, raw_bytes, sha256, *, page_number=None):
         """Persist one validated boundary reconciliation page and upsert its rows atomically."""
         compressed = zlib.compress(raw_bytes, level=6)
+        stored_page_number = max(1, page.page_number) if page_number is None else page_number
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO boundary_searches "
@@ -272,7 +295,7 @@ class CanopyDentalCapture:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     search_term,
-                    page.page_number,
+                    stored_page_number,
                     page.total_pages,
                     page.total_records,
                     len(page.entries),
@@ -282,6 +305,30 @@ class CanopyDentalCapture:
                 ),
             )
             _upsert_provider_rows(self.connection, page.entries)
+
+    def proven_upstream_duplicates(self):
+        """Count provable upstream duplicate slots across disjoint global pages and single boundary pages."""
+        pages_by_id = {}
+        for page_num, blob in self.connection.execute(
+            "SELECT page_number, body_zlib FROM global_pages ORDER BY page_number"
+        ):
+            for address_id, seen_count in _page_id_counts(blob).items():
+                pages_by_id.setdefault(address_id, []).append((int(page_num), seen_count))
+        global_extra_by_id = {
+            address_id: extra
+            for address_id, page_counts in pages_by_id.items()
+            if (extra := _disjoint_global_extra_slots(page_counts)) > 0
+        }
+        boundary_extra_by_id = {}
+        for (blob,) in self.connection.execute("SELECT body_zlib FROM boundary_searches"):
+            for address_id, seen_count in _page_id_counts(blob).items():
+                if seen_count > 1 and (seen_count - 1) > boundary_extra_by_id.get(address_id, 0):
+                    boundary_extra_by_id[address_id] = seen_count - 1
+        all_dup_ids = set(global_extra_by_id) | set(boundary_extra_by_id)
+        return sum(
+            max(global_extra_by_id.get(address_id, 0), boundary_extra_by_id.get(address_id, 0))
+            for address_id in all_dup_ids
+        )
 
     def known_address_ids(self):
         """Return the set of all captured ProviderAddressId keys."""

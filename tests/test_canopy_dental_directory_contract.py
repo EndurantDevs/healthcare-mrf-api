@@ -176,3 +176,33 @@ def test_validate_search_page_response_and_rejections():
     }
     with pytest.raises(CanopyDentalDirectoryError, match="canopy_dental_pagination_invalid"):
         validate_search_page_response(bad_page_by_field)
+
+
+def test_validate_empty_search_page_response():
+    """Accept Canopy empty-search PageNumber=0 envelopes while rejecting PageNumber=0 with rows or totals."""
+    empty_search_by_field = {
+        "ProviderSearchResults": {
+            "PageNumber": 0,
+            "RecordsPerPage": 100,
+            "TotalPages": 0,
+            "TotalRecords": 0,
+            "Results": [],
+        }
+    }
+    empty_page = validate_search_page_response(empty_search_by_field)
+    assert empty_page.page_number == 0
+    assert empty_page.total_pages == 0
+    assert empty_page.total_records == 0
+    assert empty_page.entries == ()
+
+    zero_page_nonempty_by_field = {
+        "ProviderSearchResults": {
+            "PageNumber": 0,
+            "RecordsPerPage": 100,
+            "TotalPages": 1,
+            "TotalRecords": 1,
+            "Results": [],
+        }
+    }
+    with pytest.raises(CanopyDentalDirectoryError, match="canopy_dental_pagination_invalid"):
+        validate_search_page_response(zero_page_nonempty_by_field)

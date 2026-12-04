@@ -386,3 +386,150 @@ async def test_proxy_deferral_uses_real_source_proxy_binding(monkeypatch):
     assert len(cooldowns) == 1
     assert cooldowns[0]["proxy_id"] in {"route-a", "route-b"}
     assert cooldowns[0]["retry_not_before"].endswith("Z")
+
+
+def _offset_window_responder(all_rows):
+    row_a, row_b1, _row_b2, row_b3 = all_rows
+
+    def _responder(url):
+        parsed = urlparse(url)
+        if parsed.path.endswith("/filters"):
+            body, headers_by_name = _json_bytes({"SpecialtyOptions": [{"Name": "General Dentistry"}]})
+            return 200, body, headers_by_name
+        params_by_key = {key: vals[0] for key, vals in parse_qs(parsed.query).items()}
+        if "Search" in params_by_key or "ZipCode" in params_by_key:
+            body, headers_by_name = _search_envelope(0, int(params_by_key["ResultsPerPage"]), 0, 0, [])
+            return 200, body, headers_by_name
+        page_num = int(params_by_key["PageNumber"])
+        per_page = int(params_by_key["ResultsPerPage"])
+        if per_page == 2:
+            rows = [row_a, row_b1] if page_num == 1 else [row_b1, row_b3]
+            body, headers_by_name = _search_envelope(page_num, 2, 2, 4, rows)
+            return 200, body, headers_by_name
+        start = (page_num - 1) * per_page
+        sliced = all_rows[start : start + per_page]
+        total_pages = (len(all_rows) + per_page - 1) // per_page
+        body, headers_by_name = _search_envelope(page_num, per_page, total_pages, len(all_rows), sliced)
+        return 200, body, headers_by_name
+
+    return _responder
+
+
+@pytest.mark.asyncio
+async def test_zero_result_boundary_search_falls_back_to_offset_window(tmp_path):
+    """Recover boundary rows via shifted global window when Search= returns PageNumber=0, and allow empty ZIP probes."""
+    all_rows = [
+        _raw_row("11111111-1111-1111-1111-111111111111", "ADAMS, ALEX DDS"),
+        _raw_row("22222222-2222-2222-2222-222222222222", "DE LA, PAT DDS"),
+        _raw_row("33333333-3333-3333-3333-333333333333", "DE LA, PAT DDS"),
+        _raw_row("44444444-4444-4444-4444-444444444444", "DE LA, PAT DDS"),
+    ]
+    responder = _offset_window_responder(all_rows)
+
+    plan_override = tmp_path / "offset-plan.json"
+    plan_override.write_text(json.dumps({"page_size": 2, "boundary_page_size": 10, "max_concurrency": 1}))
+    plan = capture_mod.load_plan(plan_override, root=tmp_path / "artifacts", off_plan_zips=("99999",))
+    session = _FakeSession(responder)
+    async with capture_mod.acquire_directory(
+        plan,
+        "offset-root",
+        _FakeProxyBinding(),
+        cancel_check=AsyncMock(),
+        progress=AsyncMock(),
+        pause=AsyncMock(),
+        http_session=session,
+    ) as (capture, proof_by_field):
+        assert capture.provider_row_count() == 4
+        assert proof_by_field["proven_upstream_duplicates"] == 0
+        assert proof_by_field["off_plan_check"]["checked_zips"] == 1
+        assert proof_by_field["off_plan_check"]["missing_row_count"] == 0
+    expected_alt_page, expected_alt_size = capture_mod._boundary_offset_window(1, 2)
+    assert any(
+        f"ResultsPerPage={expected_alt_size}" in url and f"PageNumber={expected_alt_page}" in url
+        for url in session.urls
+    )
+
+    retry_session = _FakeSession(responder)
+    async with capture_mod.acquire_directory(
+        plan,
+        "offset-root",
+        _FakeProxyBinding(),
+        cancel_check=AsyncMock(),
+        progress=AsyncMock(),
+        pause=AsyncMock(),
+        require_retained=True,
+        http_session=retry_session,
+    ) as (capture, _proof):
+        assert capture.provider_row_count() == 4
+    assert retry_session.urls == []
+
+
+@pytest.mark.asyncio
+async def test_proven_within_page_upstream_duplicates_do_not_fail_completeness_check(tmp_path):
+    """Account for exact duplicate ProviderAddressId rows emitted within a single Canopy page."""
+    row_a = _raw_row("11111111-1111-1111-1111-111111111111", "ADAMS, ALEX DDS", network="Dentanet")
+    row_b = _raw_row("22222222-2222-2222-2222-222222222222", "BAKER, BLAIR DDS", network="DenteMax Plus")
+
+    def _responder(url):
+        if urlparse(url).path.endswith("/filters"):
+            body, headers_by_name = _json_bytes({"SpecialtyOptions": [{"Name": "General Dentistry"}]})
+            return 200, body, headers_by_name
+        body, headers_by_name = _search_envelope(1, 10, 1, 3, [row_a, row_a, row_b])
+        return 200, body, headers_by_name
+
+    plan_override = tmp_path / "dup-plan.json"
+    plan_override.write_text(json.dumps({"page_size": 10, "boundary_page_size": 10, "max_concurrency": 1}))
+    plan = capture_mod.load_plan(plan_override, root=tmp_path / "artifacts", off_plan_zips=())
+    async with capture_mod.acquire_directory(
+        plan,
+        "dup-root",
+        _FakeProxyBinding(),
+        cancel_check=AsyncMock(),
+        progress=AsyncMock(),
+        pause=AsyncMock(),
+        http_session=_FakeSession(_responder),
+    ) as (capture, proof_by_field):
+        assert capture.provider_row_count() == 2
+        assert proof_by_field["total_records_expected"] == 3
+        assert proof_by_field["proven_upstream_duplicates"] == 1
+
+
+@pytest.mark.asyncio
+async def test_upstream_duplicates_sum_disjoint_pages_with_exact_case(tmp_path):
+    """Sum duplicate slots across disjoint global pages while matching primary-key case sensitivity."""
+    row_a = _raw_row("AAAABBBB-1111-1111-1111-111111111111", "ADAMS, ALEX DDS", network="Dentanet")
+    row_a_lower = _raw_row("aaaabbbb-1111-1111-1111-111111111111", "BAKER, BLAIR DDS", network="Dentanet")
+    row_b = _raw_row("22222222-2222-2222-2222-222222222222", "CARTER, CASEY DDS", network="DenteMax Plus")
+    row_c = _raw_row("33333333-3333-3333-3333-333333333333", "CLARK, CORA DDS", network="DenteMax Plus")
+    row_d = _raw_row("44444444-4444-4444-4444-444444444444", "DAVIS, DANA DDS", network="DenteMax Plus")
+    pages_by_num = {
+        1: [row_a, row_a, row_a_lower],
+        2: [row_b, row_c, row_d],
+        3: [row_a, row_a],
+    }
+
+    def _responder(url):
+        parsed = urlparse(url)
+        if parsed.path.endswith("/filters"):
+            body, headers_by_name = _json_bytes({"SpecialtyOptions": [{"Name": "General Dentistry"}]})
+            return 200, body, headers_by_name
+        params_by_key = {key: vals[0] for key, vals in parse_qs(parsed.query).items()}
+        page_num = int(params_by_key["PageNumber"])
+        body, headers_by_name = _search_envelope(page_num, 3, 3, 8, pages_by_num[page_num])
+        return 200, body, headers_by_name
+
+    plan_override = tmp_path / "case-dup-plan.json"
+    plan_override.write_text(json.dumps({"page_size": 3, "boundary_page_size": 10, "max_concurrency": 1}))
+    plan = capture_mod.load_plan(plan_override, root=tmp_path / "artifacts", off_plan_zips=())
+    async with capture_mod.acquire_directory(
+        plan,
+        "case-dup-root",
+        _FakeProxyBinding(),
+        cancel_check=AsyncMock(),
+        progress=AsyncMock(),
+        pause=AsyncMock(),
+        http_session=_FakeSession(_responder),
+    ) as (capture, proof_by_field):
+        assert capture.provider_row_count() == 5
+        assert proof_by_field["total_records_expected"] == 8
+        assert proof_by_field["proven_upstream_duplicates"] == 3

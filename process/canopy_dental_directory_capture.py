@@ -268,31 +268,93 @@ def detect_boundary_search_terms(page_boundaries, *, include_all_edges=False):
     return tuple(search_terms)
 
 
-async def _reconcile_one_boundary_term(capture, client, plan, search_term, cancel_check):
+def _boundary_offset_window(left_page_number, page_size):
+    """Select a shifted (page_number, page_size) global window centered on left_page_number * page_size."""
+    boundary_offset = left_page_number * page_size
+    if page_size >= 2000:
+        candidate_sizes = (3511, 3701, 4001)
+    else:
+        candidate_sizes = tuple(
+            size
+            for size in (page_size + 1, page_size + 2, page_size + 3, max(2, page_size - 1))
+            if 2 <= size <= MAX_PAGE_SIZE
+        )
+    best_size = max(candidate_sizes, key=lambda size: min(boundary_offset % size, size - (boundary_offset % size)))
+    return (boundary_offset // best_size) + 1, best_size
+
+
+def _tied_pages_by_term(page_boundaries):
+    pages_by_term = {}
+    for idx in range(len(page_boundaries) - 1):
+        left_num, _left_first, left_last = page_boundaries[idx]
+        _right_num, right_first, _right_last = page_boundaries[idx + 1]
+        left_term = strip_provider_name_for_boundary_search(left_last)
+        right_term = strip_provider_name_for_boundary_search(right_first)
+        if left_term and right_term and left_term.casefold() == right_term.casefold():
+            pages_by_term.setdefault(left_term.casefold(), []).append(left_num)
+    return pages_by_term
+
+
+async def _reconcile_offset_window(capture, client, plan, left_page_number, cancel_check):
+    alt_page, alt_size = _boundary_offset_window(left_page_number, plan.page_size)
+    offset_key = f"__offset__:{alt_size}:{alt_page}"
+    if capture.has_boundary_search_page(offset_key, 1):
+        return
+    await cancel_check()
+    page, raw_bytes, sha256 = await client.fetch_global_page(alt_page, alt_size)
+    require(page.page_number == alt_page, "canopy_dental_page_number_mismatch")
+    require(page.records_per_page == alt_size, "canopy_dental_page_size_mismatch")
+    expected_total = int(capture.get_meta("total_records") or 0)
+    expected_alt_pages = (expected_total + alt_size - 1) // alt_size if expected_total else 0
+    require(
+        page.total_records == expected_total and page.total_pages == expected_alt_pages,
+        "canopy_dental_snapshot_drifted",
+    )
+    capture.record_boundary_search_page(offset_key, page, raw_bytes, sha256, page_number=1)
+
+
+async def _reconcile_one_boundary_term(capture, client, plan, term_spec, cancel_check):
+    search_term, tied_pages = term_spec
     if not capture.has_boundary_search_page(search_term, 1):
         await cancel_check()
         page_one, raw_bytes, sha256 = await client.fetch_boundary_search(search_term, 1, plan.boundary_page_size)
-        capture.record_boundary_search_page(search_term, page_one, raw_bytes, sha256)
+        capture.record_boundary_search_page(search_term, page_one, raw_bytes, sha256, page_number=1)
     total_pages = capture.boundary_search_total_pages(search_term) or 0
+    if total_pages == 0 and tied_pages:
+        for left_page_number in tied_pages:
+            await _reconcile_offset_window(capture, client, plan, left_page_number, cancel_check)
+        return
     for page_num in range(2, total_pages + 1):
         if capture.has_boundary_search_page(search_term, page_num):
             continue
         await cancel_check()
         page, raw_bytes, sha256 = await client.fetch_boundary_search(search_term, page_num, plan.boundary_page_size)
-        capture.record_boundary_search_page(search_term, page, raw_bytes, sha256)
+        capture.record_boundary_search_page(search_term, page, raw_bytes, sha256, page_number=page_num)
 
 
 async def _run_boundary_reconciliation(capture, client, plan, cancel_check):
     page_boundaries = capture.page_boundary_names()
+    pages_by_term = _tied_pages_by_term(page_boundaries)
     terms = list(detect_boundary_search_terms(page_boundaries))
     if terms:
+        term_specs = [(term, pages_by_term.get(term.casefold(), ())) for term in terms]
         await _run_bounded_workers(
-            terms,
+            term_specs,
             plan.max_concurrency,
-            lambda term: _reconcile_one_boundary_term(capture, client, plan, term, cancel_check),
+            lambda spec: _reconcile_one_boundary_term(capture, client, plan, spec, cancel_check),
         )
     expected_total = int(capture.get_meta("total_records") or 0)
-    if capture.provider_row_count() < expected_total:
+    proven_duplicates = capture.proven_upstream_duplicates()
+    if capture.provider_row_count() < max(0, expected_total - proven_duplicates):
+        all_tied_pages = sorted({page_num for nums in pages_by_term.values() for page_num in nums})
+        if all_tied_pages:
+            await _run_bounded_workers(
+                all_tied_pages,
+                plan.max_concurrency,
+                lambda page_num: _reconcile_offset_window(capture, client, plan, page_num, cancel_check),
+            )
+            proven_duplicates = capture.proven_upstream_duplicates()
+    if capture.provider_row_count() < max(0, expected_total - proven_duplicates):
         reconciled_terms = {term.casefold() for term in terms}
         edge_terms = [
             term
@@ -301,20 +363,24 @@ async def _run_boundary_reconciliation(capture, client, plan, cancel_check):
         ]
         if edge_terms:
             await _run_bounded_workers(
-                edge_terms,
+                [(term, ()) for term in edge_terms],
                 plan.max_concurrency,
-                lambda term: _reconcile_one_boundary_term(capture, client, plan, term, cancel_check),
+                lambda spec: _reconcile_one_boundary_term(capture, client, plan, spec, cancel_check),
             )
             terms.extend(edge_terms)
-    captured_total = capture.provider_row_count()
-    require(captured_total >= expected_total, "canopy_dental_boundary_rows_missing")
-    return len(terms)
+            proven_duplicates = capture.proven_upstream_duplicates()
+    require(
+        capture.provider_row_count() >= max(0, expected_total - proven_duplicates),
+        "canopy_dental_boundary_rows_missing",
+    )
+    return len(terms), proven_duplicates
 
 
 async def _probe_off_plan_zip(capture, client, known_ids, zip_code, cancel_check):
     await cancel_check()
     page_one, _sha256 = await client.fetch_off_plan_zip(zip_code, page_number=1)
-    require(page_one.page_number == 1, "canopy_dental_page_number_mismatch")
+    is_empty_zip = page_one.page_number == 0 and page_one.total_pages == 0 and page_one.total_records == 0
+    require(page_one.page_number == 1 or is_empty_zip, "canopy_dental_page_number_mismatch")
     returned_rows = len(page_one.entries)
     missing_ids = {
         entry["provider_address_id"] for entry in page_one.entries if entry["provider_address_id"] not in known_ids
@@ -392,7 +458,7 @@ async def _run_capture_phases(capture, plan, binding, http_session, cancel_check
         )
         await _ensure_filters(capture, client, cancel_check)
         total_pages = await _run_global_page_sweep(capture, client, plan, cancel_check, progress)
-        reconciled_terms = await _run_boundary_reconciliation(capture, client, plan, cancel_check)
+        reconciled_terms, proven_duplicates = await _run_boundary_reconciliation(capture, client, plan, cancel_check)
         off_plan_proof = await _run_off_plan_verification(capture, client, plan, cancel_check)
         transport_stats = client.transport_snapshot()
     finally:
@@ -404,6 +470,7 @@ async def _run_capture_phases(capture, plan, binding, http_session, cancel_check
         "coverage_mode": COVERAGE_MODE,
         "total_pages_expected": total_pages,
         "total_records_expected": int(capture.get_meta("total_records") or 0),
+        "proven_upstream_duplicates": proven_duplicates,
         "boundary_terms_reconciled": reconciled_terms,
         "off_plan_check": off_plan_proof,
         **transport_stats,
