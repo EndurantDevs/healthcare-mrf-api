@@ -827,7 +827,7 @@ async def _map_pair_pages(connection, stage, mapping, bindings, arguments):
 
 async def _map_provider_rows(connection, stage, mapping, bindings, arguments):
     generation_parameter = "$" + str(len(arguments)) + "::text"
-    stage_names = getattr(stage, "names", {})
+    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
     if "provider_only_roles" in stage_names:
         provider_only_relation = stage.relation("provider_only_roles")
         async with optional_build_settings_scope(connection):
