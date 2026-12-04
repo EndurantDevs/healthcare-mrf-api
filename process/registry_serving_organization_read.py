@@ -1,7 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Explicitly scoped organization metadata from one retained serving approval."""
 
-import copy
 import os
 import time
 from collections import OrderedDict
@@ -183,18 +182,18 @@ def _organization_cache_get(cache_key: tuple):
         _ORGANIZATION_READ_CACHE.pop(cache_key, None)
         return None
     _ORGANIZATION_READ_CACHE.move_to_end(cache_key)
-    return copy.deepcopy(payload)
+    return dict(payload)
 
 
 def _organization_cache_set(cache_key: tuple, payload: dict) -> dict:
     ttl_seconds = _organization_cache_ttl()
     if ttl_seconds <= 0:
         return payload
-    _ORGANIZATION_READ_CACHE[cache_key] = (time.monotonic() + ttl_seconds, copy.deepcopy(payload))
+    _ORGANIZATION_READ_CACHE[cache_key] = (time.monotonic() + ttl_seconds, payload)
     _ORGANIZATION_READ_CACHE.move_to_end(cache_key)
     while len(_ORGANIZATION_READ_CACHE) > _ORGANIZATION_READ_CACHE_MAX_KEYS:
         _ORGANIZATION_READ_CACHE.popitem(last=False)
-    return payload
+    return dict(payload)
 
 
 def _organization_cache_key(control_schema, manifest, query, organization_policy, record_ids, excluded_ids, group_ids):

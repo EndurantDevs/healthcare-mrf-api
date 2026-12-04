@@ -63,6 +63,12 @@ def clear_geo_and_organization_caches():
         org_module = sys.modules.get("process.registry_serving_organization_read")
         if org_module is not None and hasattr(org_module, "_ORGANIZATION_READ_CACHE"):
             org_module._ORGANIZATION_READ_CACHE.clear()
+        pin_module = sys.modules.get("process.network_published_api_pin")
+        if pin_module is not None and hasattr(pin_module, "_PUBLISHED_METADATA_MANIFEST_CACHE"):
+            pin_module._PUBLISHED_METADATA_MANIFEST_CACHE.clear()
+        site_module = sys.modules.get("api.endpoint.site_intelligence")
+        if site_module is not None and hasattr(site_module, "_ECONOMICS_STATE_CACHE"):
+            site_module._ECONOMICS_STATE_CACHE.clear()
 
     _clear_loaded()
     yield

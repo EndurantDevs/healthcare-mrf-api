@@ -2,6 +2,7 @@
 """Read published network routing using schema-qualified relation names."""
 
 import re
+from collections import OrderedDict
 
 import asyncpg
 
@@ -255,6 +256,50 @@ async def read_published_api_pin(connection, generation_id, schema, *, approved=
     return _decode_published_pin(
         entry, schema, approved=approved, retained_base_name=await _rotated_base_name(connection, entry)
     )
+
+
+_PUBLISHED_METADATA_POINTER_SQL = """SELECT manifest.generation_id,
+ manifest.candidate_id::text AS candidate_id,
+ manifest.manifest_sha256,
+ manifest.approved_custom_revision,
+ candidate.schema_name
+ FROM {control}.network_serving_manifest manifest
+ JOIN {control}.network_membership_candidate candidate USING(candidate_id)
+ WHERE manifest.generation_id=coalesce($1::bigint,
+  (SELECT generation_id FROM {control}.network_serving_control WHERE id=1))
+ AND manifest.eligible
+ AND candidate.state='published'"""
+
+_PUBLISHED_METADATA_MANIFEST_CACHE: OrderedDict[tuple, object] = OrderedDict()
+_PUBLISHED_METADATA_MANIFEST_CACHE_MAX = 32
+
+
+async def read_published_catalog_metadata_pin(connection, generation_id, schema):
+    """Resolve immutable catalog metadata via a pointer lookup plus cached validated manifest."""
+    if generation_id is not None and (type(generation_id) is not int or not 0 < generation_id < 2**63):
+        raise NetworkServingReadUnavailable("Published network generation selector is invalid")
+    control = _identifier(schema)
+    pointer = await connection.fetchrow(_PUBLISHED_METADATA_POINTER_SQL.format(control=control), generation_id)
+    if pointer is None:
+        raise NetworkServingReadUnavailable("Published network generation is unavailable")
+    cache_key = (
+        schema,
+        pointer["generation_id"],
+        pointer["candidate_id"],
+        pointer["manifest_sha256"],
+        pointer["approved_custom_revision"],
+        pointer["schema_name"],
+    )
+    cached = _PUBLISHED_METADATA_MANIFEST_CACHE.get(cache_key)
+    if cached is not None:
+        _PUBLISHED_METADATA_MANIFEST_CACHE.move_to_end(cache_key)
+        return cached
+    manifest, _, _ = await read_published_api_pin(connection, pointer["generation_id"], schema, approved=False)
+    _PUBLISHED_METADATA_MANIFEST_CACHE[cache_key] = manifest
+    _PUBLISHED_METADATA_MANIFEST_CACHE.move_to_end(cache_key)
+    while len(_PUBLISHED_METADATA_MANIFEST_CACHE) > _PUBLISHED_METADATA_MANIFEST_CACHE_MAX:
+        _PUBLISHED_METADATA_MANIFEST_CACHE.popitem(last=False)
+    return manifest
 
 
 def active_published_api_pin(connection, manifest=None, *, control_schema=None):

@@ -126,7 +126,8 @@ def test_live_address_reads_are_unchanged_without_a_projection():
         **{**{field: getattr(nearby, field) for field in nearby.__dataclass_fields__}, "search_table_sql": None}
     )
     sql = build_native_nearby_count_sql(live)
-    assert "COUNT(DISTINCT (a.npi, a.address_key))" in sql and "JOIN mrf.npi AS d" in sql
+    assert "WITH nearby_npis AS MATERIALIZED" in sql and "COUNT(DISTINCT a.address_key)" in sql
+    assert "EXISTS (SELECT 1 FROM mrf.npi AS d WHERE d.npi = nearby_npis.npi)" in sql
     assert "provider_taxonomy.healthcare_provider_taxonomy_code" in sql
     assert "primary_taxonomy_codes" not in sql
 

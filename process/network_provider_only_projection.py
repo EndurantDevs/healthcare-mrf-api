@@ -808,21 +808,8 @@ def _provider_only_binding_scope(include_imported):
     )
 
 
-def provider_only_page_sql(schema_name, *, control_schema=None, catalog_records=None):
-    """Constant-shape SQL after independent closure; arguments are revision, networks,
-    limit, offset, maximum evidence, maximum bytes and pinned generation.
-
-    The approved-record lookup index and its native plan remain integration work;
-    this eliminates full recipe decoding and generated per-source SQL, not all IO.
-    """
-    from api.network_provider_only_read import _PAGE_SQL
-
-    namespace, inventory = _control_namespace(control_schema), _identifier(schema_name) + "." + INVENTORY_TABLE
-    source_predicate, scope_predicate = _provider_only_binding_scope(catalog_records is not None)
-    # Share the existing response, ordering and byte/evidence bounds exactly.
-    suffix = "), identities AS MATERIALIZED (" + _PAGE_SQL.split("), identities AS MATERIALIZED (", 1)[1]
-    prefix = f"""WITH selected_bindings AS MATERIALIZED (
-      SELECT DISTINCT parsed.network_id FROM ONLY {namespace}.registry_approved_record binding
+_PROVIDER_ONLY_PAGE_TEMPLATE = """WITH {catalog_cte}selected_bindings AS MATERIALIZED (
+      SELECT DISTINCT parsed.network_id FROM {approved_relation} binding
       CROSS JOIN LATERAL (SELECT CASE
         WHEN jsonb_typeof(binding.record_json->'network_id')='number'
           AND binding.record_json->>'network_id' ~ '^[1-9][0-9]{{0,9}}$'
@@ -836,22 +823,92 @@ def provider_only_page_sql(schema_name, *, control_schema=None, catalog_records=
         AND binding.record_json->>'producer_id'=source.producer_id
         AND binding.record_json->>'edition_id'=source.edition_id
         AND {scope_predicate}
-      JOIN ONLY {namespace}.registry_approved_record network ON network.approved_revision=$1
+      JOIN {approved_relation} network ON network.approved_revision=$1
         AND network.record_kind='network' AND network.record_key=parsed.network_id::text
         AND network.record_json->'archived'='false'::jsonb
         AND jsonb_typeof(network.record_json->'network_id')='number'
         AND network.record_json->>'network_id'=parsed.network_id::text
       WHERE binding.approved_revision=$1 AND binding.record_kind='network_binding'
         AND binding.record_json->'archived'='false'::jsonb AND parsed.network_id=ANY($2::integer[])
-    ), selected AS MATERIALIZED (
-      SELECT evidence.* FROM ONLY {_relation(schema_name)} evidence
-      WHERE network_id=ANY($2::integer[]) AND EXISTS(
-        SELECT 1 FROM selected_bindings approved WHERE approved.network_id=evidence.network_id)
-    """
-    from process.registry_effective_network_catalog import apply_effective_catalog_sql
+    ), identities AS MATERIALIZED (
+      SELECT DISTINCT evidence.provider_system,evidence.provider_id
+      FROM selected_bindings approved
+      JOIN ONLY {evidence_relation} evidence
+        ON evidence.network_id=approved.network_id
+      WHERE evidence.network_id=ANY($2::integer[])
+    ), page AS MATERIALIZED (
+      SELECT * FROM identities ORDER BY provider_system COLLATE "C",provider_id COLLATE "C"
+      LIMIT $3 OFFSET $4
+    ), page_evidence AS MATERIALIZED (
+      SELECT evidence.provider_system,evidence.provider_id,evidence.network_id,evidence.evidence_id
+      FROM page
+      CROSS JOIN selected_bindings approved
+      JOIN ONLY {evidence_relation} evidence
+        ON evidence.network_id=approved.network_id
+       AND evidence.provider_system=page.provider_system
+       AND evidence.provider_id=page.provider_id
+    ), evidence_counts AS MATERIALIZED (
+      SELECT provider_system,provider_id,network_id,count(*) AS evidence_count,
+        sum(octet_length(evidence_id)+4) AS evidence_bytes
+      FROM page_evidence
+      GROUP BY provider_system,provider_id,network_id
+    ), bounds AS (
+      SELECT NOT EXISTS(SELECT 1 FROM unnest($2::integer[]) selected_id
+          WHERE NOT EXISTS(SELECT 1 FROM selected_bindings WHERE network_id=selected_id))
+        AND coalesce(bool_and(evidence_count<=$5),true) AS valid,
+        coalesce(sum(evidence_bytes+512+octet_length(provider_id)),0)+4096<=$6 AS bounded
+      FROM evidence_counts
+    ), memberships AS MATERIALIZED (
+      SELECT counts.provider_system,counts.provider_id,counts.network_id,jsonb_build_object(
+        'network_id',counts.network_id,'evidence_ids',jsonb_agg(page_evidence.evidence_id ORDER BY page_evidence.evidence_id COLLATE "C"))
+        AS document
+      FROM evidence_counts counts JOIN page_evidence USING(provider_system,provider_id,network_id),bounds
+      WHERE bounds.valid AND bounds.bounded
+      GROUP BY counts.provider_system,counts.provider_id,counts.network_id
+    ), providers AS (
+      SELECT provider_system,provider_id,jsonb_build_object('provider_system',provider_system,
+        'provider_id',provider_id,'display_name',NULL::text,
+        'npi',CASE WHEN provider_system='npi' THEN provider_id::bigint END,
+        'network_memberships',jsonb_agg(document ORDER BY network_id)) AS document
+      FROM memberships GROUP BY provider_system,provider_id
+    ), totals AS MATERIALIZED (
+      SELECT count(*)::bigint AS total_count FROM identities
+    ), result AS (
+      SELECT jsonb_build_object('membership_level','provider','generation_id',$7::bigint,
+        'total_count',totals.total_count,'limit',$3::integer,'offset',$4::integer,
+        'has_more',totals.total_count>$4+$3,'providers',coalesce(
+          (SELECT jsonb_agg(document ORDER BY provider_system COLLATE "C",provider_id COLLATE "C") FROM providers),
+          '[]'::jsonb))::text AS document
+      FROM totals
+    )
+    SELECT bounds.valid,bounds.bounded AND octet_length(result.document)<=$6 AS bounded,
+      CASE WHEN bounds.valid AND bounds.bounded AND octet_length(result.document)<=$6
+        THEN result.document END AS result FROM bounds,result"""
 
-    return apply_effective_catalog_sql(
-        prefix + suffix.format(first=2, limit=3, offset=4, maximum_evidence=5, maximum_bytes=6, generation=7),
-        catalog_records,
-        namespace[1:-1],
+
+def provider_only_page_sql(schema_name, *, control_schema=None, catalog_records=None):
+    """Constant-shape SQL after independent closure; arguments are revision, networks,
+    limit, offset, maximum evidence, maximum bytes and pinned generation.
+
+    Uses the primary key (network_id, provider_system, provider_id, evidence_id) to
+    enumerate distinct identities and hydrate evidence only for the bounded page.
+    """
+    namespace, inventory = _control_namespace(control_schema), _identifier(schema_name) + "." + INVENTORY_TABLE
+    source_predicate, scope_predicate = _provider_only_binding_scope(catalog_records is not None)
+    if catalog_records is None:
+        catalog_cte, approved_relation = "", f"ONLY {namespace}.registry_approved_record"
+    else:
+        catalog_cte = (
+            "effective_catalog_records AS MATERIALIZED ("
+            "SELECT approved_revision,record_kind,record_key,record_json "
+            f"FROM {catalog_records} records), "
+        )
+        approved_relation = "effective_catalog_records"
+    return _PROVIDER_ONLY_PAGE_TEMPLATE.format(
+        catalog_cte=catalog_cte,
+        approved_relation=approved_relation,
+        inventory=inventory,
+        source_predicate=source_predicate,
+        scope_predicate=scope_predicate,
+        evidence_relation=_relation(schema_name),
     )

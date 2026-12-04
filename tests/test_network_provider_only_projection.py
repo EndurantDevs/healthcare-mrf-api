@@ -173,11 +173,16 @@ def test_source_parameters_keep_original_capture_and_all_six_coordinates():
 
 def test_read_shape_reuses_entire_legacy_response_and_bounds_without_recipes():
     query = projection.provider_only_page_sql("candidate", control_schema="controls")
-    marker = "), identities AS MATERIALIZED ("
-    legacy = _PAGE_SQL.split(marker, 1)[1].format(
+    marker = "), bounds AS ("
+    legacy_tail = _PAGE_SQL.split(marker, 1)[1].format(
         first=2, limit=3, offset=4, maximum_evidence=5, maximum_bytes=6, generation=7
     )
-    assert query.split(marker, 1)[1] == legacy
+    assert (
+        re.sub(r"\s+", " ", query.split(marker, 1)[1].replace("page_evidence", "selected")).strip()
+        == re.sub(r"\s+", " ", legacy_tail).strip()
+    )
+    assert "selected AS MATERIALIZED" not in query
+    assert "page_evidence AS MATERIALIZED" in query
     assert set(re.findall(r"\$(\d+)", query)) == set("1234567")
     assert all(
         field in query
@@ -209,7 +214,7 @@ def test_read_shape_reuses_entire_legacy_response_and_bounds_without_recipes():
 
 def _inventory_networks(recipe, binding_changes=None):
     query = projection.provider_only_page_sql("candidate", control_schema="controls")
-    query = query.split("WITH selected_bindings AS MATERIALIZED (", 1)[1].split("), selected AS MATERIALIZED (", 1)[0]
+    query = query.split("WITH selected_bindings AS MATERIALIZED (", 1)[1].split("), identities AS MATERIALIZED (", 1)[0]
     # Only the already tested numeric parser/parameter syntax differs in SQLite.
     query = re.sub(r"CROSS JOIN LATERAL \(SELECT CASE.*?END AS network_id\) parsed", "", query, flags=re.S)
     query = query.replace("parsed.network_id", "binding.network_id")

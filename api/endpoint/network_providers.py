@@ -137,6 +137,35 @@ async def _read_provider_page(connection, scope, parameters_by_name):
     )
 
 
+_DEFAULT_EFFECTIVE_CATALOG_SQL = catalog.effective_catalog_sql
+_DEFAULT_EFFECTIVE_CATALOG_NETWORKS_SQL = catalog.effective_catalog_networks_sql
+
+
+async def _provider_catalog_scope(driver, manifest, parameters_by_name, *, is_detail: bool):
+    """Resolve bindings-only or full catalog SQL for the requested membership level."""
+    selected_ids = parameters_by_name["network_ids"]
+    if (
+        not is_detail
+        and parameters_by_name["membership_level"] == "provider"
+        and catalog.effective_catalog_sql is _DEFAULT_EFFECTIVE_CATALOG_SQL
+        and catalog.effective_catalog_networks_sql is _DEFAULT_EFFECTIVE_CATALOG_NETWORKS_SQL
+    ):
+        bindings_sql = await catalog.effective_catalog_bindings_sql(
+            driver, manifest, registry_schema(), selected_networks="$2::integer[]"
+        )
+        return bindings_sql, None
+    selected_sql = (
+        "ARRAY[" + ",".join(str(int(network_id)) for network_id in selected_ids) + "]::integer[]"
+        if selected_ids
+        else None
+    )
+    records_sql = await catalog.effective_catalog_sql(
+        driver, manifest, registry_schema(), selected_networks=selected_sql
+    )
+    networks_sql = await catalog.effective_catalog_networks_sql(driver, manifest, registry_schema())
+    return records_sql, networks_sql
+
+
 async def _provider_response(request, *, provider_system=None, provider_id=None):
     """Pin and read one complete result in a request-owned read-only transaction."""
     require_registry_auth(request)
@@ -153,16 +182,9 @@ async def _provider_response(request, *, provider_system=None, provider_id=None)
             manifest = await resolve_network_serving_manifest(
                 driver, generation_id=parameters_by_name["generation_id"], api_read=True
             )
-            selected_ids = parameters_by_name["network_ids"]
-            selected_sql = (
-                "ARRAY[" + ",".join(str(int(network_id)) for network_id in selected_ids) + "]::integer[]"
-                if selected_ids
-                else None
+            catalog_records_sql, catalog_networks_sql = await _provider_catalog_scope(
+                driver, manifest, parameters_by_name, is_detail=is_detail
             )
-            catalog_records_sql = await catalog.effective_catalog_sql(
-                driver, manifest, registry_schema(), selected_networks=selected_sql
-            )
-            catalog_networks_sql = await catalog.effective_catalog_networks_sql(driver, manifest, registry_schema())
             with (
                 catalog.effective_catalog_read_scope(catalog_records_sql, catalog_networks_sql),
                 network_address_read_scope(

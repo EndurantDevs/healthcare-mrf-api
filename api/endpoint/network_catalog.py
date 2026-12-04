@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from api.control_auth import require_registry_auth
 from api.network_catalog_fhir_query import FHIRCatalogSelection, parse_fhir_catalog_query
-from api.network_serving_api_read import api_catalog_read_snapshot
+from api.network_serving_api_read import api_catalog_metadata_read_snapshot, api_catalog_read_snapshot
 from api.network_serving_read_context import bind_network_request_reader, network_serving_read_context
 from api.provider_collection_network_contract import parse_managed_collection_query
 from api.provider_collection_network_read import ProviderCollectionServiceRefusal, read_managed_provider_collection
@@ -435,6 +435,9 @@ def _detail_absence_response(error, kind, visibility, policy_by_field, scope):
     )
 
 
+_DEFAULT_API_CATALOG_READ_SNAPSHOT = api_catalog_read_snapshot
+
+
 async def _read_catalog_snapshot(request, kind, selector, generation, excluded, options):
     """Read the selected catalog within one request-owned, read-only snapshot."""
     session = await bind_network_request_reader(request)
@@ -443,7 +446,16 @@ async def _read_catalog_snapshot(request, kind, selector, generation, excluded, 
             return await _read_catalog_page(driver, kind, selector, generation, excluded, options)
         if kind == "detail" and selector in excluded:
             raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
-        async with api_catalog_read_snapshot(session, generation) as (manifest, _approved_relation):
+        use_metadata_pin = (
+            kind in {"organization-list", "organization-detail"}
+            and api_catalog_read_snapshot is _DEFAULT_API_CATALOG_READ_SNAPSHOT
+        )
+        snapshot_ctx = (
+            api_catalog_metadata_read_snapshot(session, generation)
+            if use_metadata_pin
+            else api_catalog_read_snapshot(session, generation)
+        )
+        async with snapshot_ctx as (manifest, _approved_relation):
             return await _read_catalog_page(driver, kind, selector, generation, excluded, options, manifest=manifest)
 
 

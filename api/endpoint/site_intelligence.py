@@ -5,19 +5,18 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sys
 import time
 from collections import defaultdict
 from decimal import Decimal
+from types import SimpleNamespace
 
 from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import (
     Double,
     Numeric,
-    String,
     and_,
-    any_,
-    bindparam,
     func,
     literal,
     literal_column,
@@ -26,8 +25,12 @@ from sqlalchemy import (
     text,
     true,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
 
+from api.site_intelligence_queries import (
+    SiteTradeAreaQuery,
+    fetch_site_trade_area_datasets,
+    load_state_economics,
+)
 from db.models import (
     DoctorClinicianAddress,
     EntityAddressUnified,
@@ -76,6 +79,7 @@ ANCHOR_COUNT_RADIUS_MILES = 3.0
 MAX_ANCHOR_LIST_ITEMS = 25
 TABLE_EXISTS_CACHE_TTL_SECONDS = 300.0
 _TABLE_EXISTS_CACHE: dict[str, tuple[float, bool]] = {}
+_ECONOMICS_STATE_CACHE: dict[str, tuple[float, list[SimpleNamespace]]] = {}
 ADDRESS_SERVING_SOURCE_UNIFIED = "entity_address_unified"
 _ZCTA_OVERLAP_CACHE_KEY = "tiger.zcta5:overlap_available"
 
@@ -199,8 +203,8 @@ async def _is_zcta_overlap_available(session) -> bool:
 
 
 def _radius_zip_overlap_sql():
-    # Geodesic edges bow outside their planar envelope: 2 degrees covers east-west edges up to ~1,950 km at 70N,
-    # far beyond loaded TIGER ZCTA edges (longest about 215 km, largest bulge under 0.01 degree).
+    # Geodesic edges bow outside their planar envelope: 2.0 degrees safely covers long high-latitude
+    # polygon edges (up to ~1.74 degrees at 70N) while still letting GiST prune distant ZCTAs.
     return text(
         """
         WITH circle AS (
@@ -667,6 +671,16 @@ def _pharmacy_geo_stmt(
     return addresses.join(pharmacy.limit(1).lateral(), true())
 
 
+async def _load_state_economics(session, nearest_state: str | None, *, economics_available: bool):
+    return await load_state_economics(
+        session,
+        nearest_state,
+        economics_available=economics_available,
+        cache_by_state=_ECONOMICS_STATE_CACHE,
+        ttl_seconds=TABLE_EXISTS_CACHE_TTL_SECONDS,
+    )
+
+
 @blueprint.get("/score")
 async def get_site_score(request):
     """Return validated site-intelligence metrics for one coordinate pair."""
@@ -881,20 +895,33 @@ async def get_site_score(request):
             }
         )
 
-    zip_codes_param = bindparam("zip_codes", value=all_zip_codes, type_=ARRAY(String))
+    pharmacy_radius_value = pharmacy_radius_miles or radius_by_minutes[15]
+    (
+        medicare_rows,
+        lodes_rows,
+        places_rows,
+        provider_zip_rows,
+        partd_pharmacy_rows,
+        pharmacy_rows,
+        (zip_weight_by_code, selected_radius_method),
+        anchor_candidates,
+        economics_rows,
+    ) = await fetch_site_trade_area_datasets(
+        session,
+        SiteTradeAreaQuery(
+            all_zip_codes=all_zip_codes,
+            table_availability_by_name=table_availability_by_name,
+            lat=lat,
+            lng=lng,
+            lat_delta=lat_delta,
+            lng_delta=lng_delta,
+            max_radius=max_radius,
+            pharmacy_radius_value=pharmacy_radius_value,
+            nearest_state=nearest_state,
+        ),
+        sys.modules[__name__],
+    )
 
-    medicare_rows = []
-    if table_availability_by_name["medicare"]:
-        medicare_rows = (
-            await session.execute(
-                select(
-                    MedicareEnrollmentStats.zcta_code,
-                    MedicareEnrollmentStats.year,
-                    MedicareEnrollmentStats.total_beneficiaries,
-                    MedicareEnrollmentStats.part_d_beneficiaries,
-                ).where(MedicareEnrollmentStats.zcta_code == any_(zip_codes_param))
-            )
-        ).all()
     medicare_by_zip: dict[str, dict] = {}
     for medicare_row in medicare_rows:
         zip_code = str(medicare_row.zcta_code)
@@ -907,17 +934,6 @@ async def get_site_score(request):
                 "part_d_beneficiaries": _safe_int(medicare_row.part_d_beneficiaries),
             }
 
-    lodes_rows = []
-    if table_availability_by_name["lodes"]:
-        lodes_rows = (
-            await session.execute(
-                select(
-                    LODESWorkplaceAggregate.zcta_code,
-                    LODESWorkplaceAggregate.year,
-                    LODESWorkplaceAggregate.total_workers,
-                ).where(LODESWorkplaceAggregate.zcta_code == any_(zip_codes_param))
-            )
-        ).all()
     workers_by_zip: dict[str, dict] = {}
     for workplace_row in lodes_rows:
         zip_code = str(workplace_row.zcta_code)
@@ -929,25 +945,6 @@ async def get_site_score(request):
                 "total_workers": _safe_int(workplace_row.total_workers),
             }
 
-    places_rows = []
-    if table_availability_by_name["places"]:
-        places_rows = (
-            await session.execute(
-                select(
-                    PricingPlacesZcta.zcta,
-                    PricingPlacesZcta.year,
-                    PricingPlacesZcta.measure_id,
-                    PricingPlacesZcta.measure_name,
-                    PricingPlacesZcta.data_value,
-                ).where(
-                    and_(
-                        PricingPlacesZcta.zcta == any_(zip_codes_param),
-                        PricingPlacesZcta.measure_id.in_(tuple(CHRONIC_MEASURE_IDS)),
-                        PricingPlacesZcta.data_value.isnot(None),
-                    )
-                )
-            )
-        ).all()
     latest_places_by_key: dict[tuple[str, str], tuple[int, float]] = {}
     chronic_measure_name_by_key: dict[str, str] = {}
     for place_row in places_rows:
@@ -972,18 +969,6 @@ async def get_site_score(request):
 
     all_providers_by_zip: dict[str, set[int]] = defaultdict(set)
     np_pa_by_zip: dict[str, set[int]] = defaultdict(set)
-
-    provider_zip_rows = []
-    if table_availability_by_name["doctors"]:
-        provider_zip_rows = (
-            await session.execute(
-                select(
-                    DoctorClinicianAddress.zip_code,
-                    DoctorClinicianAddress.npi,
-                    DoctorClinicianAddress.provider_type,
-                ).where(DoctorClinicianAddress.zip_code == any_(zip_codes_param))
-            )
-        ).all()
     for provider_zip_row in provider_zip_rows:
         zip_code = str(provider_zip_row.zip_code or "")
         npi = _safe_int(provider_zip_row.npi, default=0)
@@ -995,17 +980,6 @@ async def get_site_score(request):
             np_pa_by_zip[zip_code].add(npi)
 
     active_pharmacy_rows = []
-    partd_pharmacy_rows = []
-    if table_availability_by_name["partd_pharmacy"]:
-        partd_pharmacy_rows = (
-            await session.execute(
-                select(
-                    PartDPharmacyActivity.zip_code,
-                    PartDPharmacyActivity.npi,
-                    PartDPharmacyActivity.medicare_active,
-                ).where(PartDPharmacyActivity.zip_code == any_(zip_codes_param))
-            )
-        ).all()
     for partd_pharmacy_row in partd_pharmacy_rows:
         if bool(partd_pharmacy_row.medicare_active):
             active_pharmacy_rows.append(partd_pharmacy_row)
@@ -1022,28 +996,6 @@ async def get_site_score(request):
         if zip_code and npi > 0:
             partd_pharmacies_by_zip[zip_code].add(npi)
 
-    pharmacy_rows = []
-    use_unified_addresses = (
-        _address_serving_source() == ADDRESS_SERVING_SOURCE_UNIFIED and table_availability_by_name["entity_address"]
-    )
-    if table_availability_by_name["npi_taxonomy"] and (
-        use_unified_addresses or table_availability_by_name["npi_address"]
-    ):
-        pharmacy_geo_radius = (
-            max_radius if use_unified_addresses and await _should_use_pharmacy_geo_index(session) else None
-        )
-        pharmacy_rows = (
-            await session.execute(
-                _pharmacy_geo_stmt(
-                    use_unified_addresses=use_unified_addresses,
-                    lat=lat,
-                    lng=lng,
-                    lat_delta=lat_delta,
-                    lng_delta=lng_delta,
-                    geography_radius_miles=pharmacy_geo_radius,
-                )
-            )
-        ).all()
     pharmacy_distance_map: dict[int, float] = {}
     for pharmacy_row in pharmacy_rows:
         npi = _safe_int(pharmacy_row.npi, default=0)
@@ -1058,13 +1010,6 @@ async def get_site_score(request):
         if current is None or distance < current:
             pharmacy_distance_map[npi] = distance
 
-    pharmacy_radius_value = pharmacy_radius_miles or radius_by_minutes[15]
-    zip_weight_by_code, selected_radius_method = await _radius_zip_weights(
-        session,
-        lat,
-        lng,
-        pharmacy_radius_value,
-    )
     # Fallback to centroid inclusion when polygon overlap is unavailable.
     if not zip_weight_by_code:
         zip_weight_by_code = {
@@ -1170,14 +1115,6 @@ async def get_site_score(request):
         )
     )
 
-    anchor_candidates = await _load_anchor_candidates(
-        session,
-        lat,
-        lng,
-        search_miles=40.0,
-        facility_table_available=table_availability_by_name["facility_anchor"],
-    )
-
     def _nearest_from_candidates(items: list[dict]) -> dict | None:
         if not items:
             return None
@@ -1207,21 +1144,6 @@ async def get_site_score(request):
     nearest_fqhc = _nearest_from_candidates(anchor_candidates.get("FQHC", []))
     hospitals_3mi = _within_radius_from_candidates(anchor_candidates.get("Hospital", []), ANCHOR_COUNT_RADIUS_MILES)
     fqhcs_3mi = _within_radius_from_candidates(anchor_candidates.get("FQHC", []), ANCHOR_COUNT_RADIUS_MILES)
-
-    economics_rows = []
-    if nearest_state and table_availability_by_name["economics"]:
-        economics_rows = (
-            await session.execute(
-                select(
-                    PharmacyEconomicsSummary.drug_name,
-                    PharmacyEconomicsSummary.sdud_volume,
-                    PharmacyEconomicsSummary.estimated_gross_margin,
-                )
-                .where(PharmacyEconomicsSummary.state == nearest_state)
-                .order_by(PharmacyEconomicsSummary.sdud_volume.desc())
-                .limit(20)
-            )
-        ).all()
 
     weighted_margin_numerator = 0.0
     weighted_margin_denominator = 0

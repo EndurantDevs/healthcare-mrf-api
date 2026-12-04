@@ -71,7 +71,7 @@ def test_nearby_count_sql_matches_page_filters_and_identity():
         bbox_clause=("AND a.lat BETWEEN :min_lat AND :max_lat AND a.long BETWEEN :min_long AND :max_long"),
     )
 
-    assert "COUNT(DISTINCT (a.npi, a.address_key))" in sql
+    assert "COUNT(DISTINCT a.address_key)" in sql and "AS total_count" in sql
     assert "a.address_key IS NOT NULL" in sql
     assert "classification = :classification" in sql
     assert "a.taxonomy_array && (SELECT ARRAY_AGG(int_code) FROM mrf.nucc_taxonomy" in sql

@@ -100,6 +100,38 @@ async def effective_catalog_sql(connection, manifest, control_schema, *, selecte
     return f"(WITH {ctes},{records} SELECT * FROM effective_records)"
 
 
+async def effective_catalog_bindings_sql(connection, manifest, control_schema, *, selected_networks=None):
+    """Read only effective network and binding rows without company or group projections."""
+    coordinates = await _checked_catalog_coordinates(connection, manifest, control_schema)
+    if coordinates is None:
+        return None
+    control, catalog, generation, revision = coordinates
+    ctes = _catalog_ctes(
+        control,
+        catalog,
+        generation,
+        revision,
+        selected_networks=selected_networks,
+        record_kinds=("network", "network_binding"),
+    )
+    return f"""(WITH {ctes}, effective_binding_records AS (
+      SELECT * FROM manual WHERE record_kind IN ('network','network_binding')
+      UNION ALL
+      SELECT {revision}::bigint,'network',n.network_id::text,n.revision,0,
+        jsonb_build_object('network_id',n.network_id,'display_name',n.display_name,'aliases',n.aliases,
+          'archived',n.archived,'benefit_codes',n.benefit_codes)
+      FROM catalogue_networks n WHERE NOT EXISTS(SELECT FROM manual m
+        WHERE m.record_kind='network' AND m.record_key=n.network_id::text)
+      UNION ALL
+      SELECT {revision}::bigint,'network_binding',b.binding_id::text,
+        (b.document_json->>'revision')::bigint,0,
+        (b.document_json-'source_scope')||jsonb_build_object('network_id',b.effective_network_id,
+          'source_scope_json',b.document_json->'source_scope','archived',false)
+      FROM effective_bindings b WHERE NOT EXISTS(SELECT FROM manual m
+        WHERE m.record_kind='network_binding' AND m.record_key=b.binding_id::text)
+    ) SELECT * FROM effective_binding_records)"""
+
+
 async def effective_catalog_organizations_sql(connection, manifest, control_schema):
     """Resolve organizations using indexed evidence for each source company."""
     coordinates = await _checked_catalog_coordinates(connection, manifest, control_schema)
@@ -230,7 +262,7 @@ def _manual_catalog_cte(control, revision, *, record_kinds=None):
     )"""
 
 
-def _catalog_ctes(control, catalog, generation, revision, *, selected_networks=None):
+def _catalog_ctes(control, catalog, generation, revision, *, selected_networks=None, record_kinds=None):
     override_identity = binding_override_identity_sql("m.record_json", "b.document_json", "b.source_aliases")
     keys, network_filter, effective_filter = "", "", ""
     manual_match = "manual m ON m.record_kind='network_binding'"
@@ -243,7 +275,7 @@ def _catalog_ctes(control, catalog, generation, revision, *, selected_networks=N
         manual_match = "manual_keys m ON m.match_key=b.document_json->>'source_key'"
         network_filter = f"AND n.network_id=ANY({selected_networks})"
         effective_filter = f"AND coalesce(o.network_id,b.network_id)=ANY({selected_networks})"
-    return f"""{_manual_catalog_cte(control, revision)}, {keys}imported AS MATERIALIZED (
+    return f"""{_manual_catalog_cte(control, revision, record_kinds=record_kinds)}, {keys}imported AS MATERIALIZED (
       SELECT b.*,s.descriptor_json->'source_aliases' AS source_aliases
       FROM {imported_bindings}
       LEFT JOIN ONLY {catalog}.registry_fhir_catalog_source s

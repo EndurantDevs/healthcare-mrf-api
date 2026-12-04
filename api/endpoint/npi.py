@@ -125,9 +125,7 @@ from api.provider_geo_sql import (
     nearby_batch_identities,
     nearby_extra_clauses,
 )
-from api.provider_geo_sql import (
-    normalize_state_filter as _normalize_state_filter,
-)
+from api.provider_geo_sql import normalize_state_filter as _normalize_state_filter
 from api.provider_list_sql import (
     _CUSTOM_IMPORT_PROVIDER_RELATION,
     _NATIVE_PROVIDER_RELATION,
@@ -9069,6 +9067,7 @@ async def list_providers(
             start + limit,
             is_plain=is_npi_order and is_native_only and page_import_context is None and not phone_digits,
             taxonomy_page=(taxonomy_source if use_taxonomy_filter else "", selected_keys, taxonomy_code_placeholders),
+            address_source=address_source,
         )
         hydration_source = address_source
         if network_page is not None:
