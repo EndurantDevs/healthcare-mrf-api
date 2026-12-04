@@ -71,17 +71,25 @@ _READ_SQL = """WITH requested_offices AS MATERIALIZED (
  AS requested(npi,address_key)
 ), offices AS MATERIALIZED (
  SELECT DISTINCT requested.npi,address.address_key,binding.provider_system,binding.provider_id,binding.location_id
- FROM requested_offices requested JOIN {addresses} address
- ON (coalesce(address.npi,address.inferred_npi),address.address_key)=(requested.npi,requested.address_key)
+ FROM requested_offices requested
+ JOIN LATERAL (
+  SELECT address.address_key,address.location_key,address.entity_type,address.entity_id
+  FROM {addresses} address
+  WHERE address.address_key=requested.address_key
+    AND coalesce(address.npi,address.inferred_npi)=requested.npi
+  OFFSET 0
+ ) address ON true
  JOIN {candidate}.provider_location_binding binding
- ON (binding.location_key,binding.entity_type,binding.entity_id)=
-    (address.location_key,address.entity_type,address.entity_id)
+ ON binding.location_key=address.location_key
+  AND binding.entity_type=address.entity_type
+  AND binding.entity_id=address.entity_id
 ), member_rows AS MATERIALIZED (
  SELECT DISTINCT office.npi,office.address_key::text AS address_key,member.network_id,member.provider_system,
    member.provider_id,member.location_id::text AS location_id,member.evidence_id
  FROM offices office JOIN {candidate}.network_membership member
- ON (member.provider_system,member.provider_id,member.location_id)=
-    (office.provider_system,office.provider_id,office.location_id)
+ ON member.provider_system=office.provider_system
+  AND member.provider_id=office.provider_id
+  AND member.location_id=office.location_id
  WHERE NOT member.network_id=ANY(CAST(:metadata_excluded AS integer[]))
  AND (CAST(:metadata_selected AS integer[]) IS NULL OR member.network_id=ANY(CAST(:metadata_selected AS integer[])))
 ), {fact_rows}, documents AS MATERIALIZED (SELECT to_jsonb(fact_rows) AS document FROM fact_rows), bounds AS (
@@ -97,8 +105,9 @@ _FACTORED_READ_SQL = _READ_SQL.replace(
  SELECT DISTINCT office.npi,office.address_key::text AS address_key,member.network_id,member.provider_system,
    member.provider_id,member.location_id::text AS location_id,member.evidence_id
  FROM offices office JOIN {candidate}.network_membership member
- ON (member.provider_system,member.provider_id,member.location_id)=
-    (office.provider_system,office.provider_id,office.location_id)
+ ON member.provider_system=office.provider_system
+  AND member.provider_id=office.provider_id
+  AND member.location_id=office.location_id
  WHERE NOT member.network_id=ANY(CAST(:metadata_excluded AS integer[]))
  AND (CAST(:metadata_selected AS integer[]) IS NULL OR member.network_id=ANY(CAST(:metadata_selected AS integer[])))
 )""",
@@ -109,8 +118,9 @@ _FACTORED_READ_SQL = _READ_SQL.replace(
      member.provider_system,member.provider_id,member.location_id),'UTF8')),'hex') AS evidence_id
  FROM offices office
  JOIN ONLY {candidate}.network_office_membership member
- ON (member.provider_system,member.provider_id,member.location_id)=
-    (office.provider_system,office.provider_id,office.location_id)
+ ON member.provider_system=office.provider_system
+  AND member.provider_id=office.provider_id
+  AND member.location_id=office.location_id
  JOIN ONLY {candidate}.network_set_dict nset ON nset.network_set_id=member.network_set_id
  CROSS JOIN LATERAL unnest(nset.network_ids) AS net(network_id)
  WHERE NOT net.network_id=ANY(CAST(:metadata_excluded AS integer[]))
@@ -262,9 +272,14 @@ async def _read_memberships(session, manifest, copies_by_office, scope, include_
             if networks is not None
             else _APPROVED_FACT_ROWS.format(control=_identifier(registry_schema()))
         )
+        office_columns = ("npi", "inferred_npi", "address_key", "location_key", "entity_type", "entity_id")
+        if scope.legacy_checksums is not None:
+            office_columns += ("plans_network_array",)
         read_template = _FACTORED_READ_SQL if manifest.is_factored_membership else _READ_SQL
         statement = read_template.format(
-            addresses=scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True),
+            addresses=scoped_address_relation_sql(
+                "mrf.entity_address_unified", location_lookup=True, columns=office_columns
+            ),
             candidate=_identifier(manifest.schema_name),
             fact_rows=fact_rows,
         )

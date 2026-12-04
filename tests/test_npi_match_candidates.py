@@ -208,7 +208,8 @@ def test_match_candidate_query_keeps_explicit_taxonomy_scope_restrictive():
     assert "273R00000X" not in repr(query_params)
     assert "n.npi = COALESCE(a.npi, a.inferred_npi)" in candidate_locations_sql
     assert "n.entity_type_code = :entity_type_code" in candidate_locations_sql
-    assert "a.taxonomy_array &&" not in candidate_locations_sql
+    assert "a.taxonomy_array &&" in candidate_locations_sql
+    assert "nu.code LIKE :match_taxonomy_prefix_0" in candidate_locations_sql
     assert "t.npi = COALESCE(a.npi, a.inferred_npi)" in candidate_locations_sql
     assert "filtered AS (" not in sql
 

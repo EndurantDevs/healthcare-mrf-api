@@ -764,6 +764,7 @@ class Database:
                 session.info.pop("native_plan_workspace", None)
                 session.info.pop("provider_profile_relations", None)
                 session.info.pop("snapshot_claims_dictionary_tables", None)
+                session.info.pop("_reader_metadata_cache", None)
 
     async def bind_request_reader(self, request):
         """Replace only this request's unused ordinary session with a genuine Reader."""
@@ -842,6 +843,7 @@ class Database:
             finally:
                 session.info.pop("provider_profile_relations", None)
                 session.info.pop("snapshot_claims_dictionary_tables", None)
+                session.info.pop("_reader_metadata_cache", None)
                 _SESSION.reset(session_token)
 
     @staticmethod

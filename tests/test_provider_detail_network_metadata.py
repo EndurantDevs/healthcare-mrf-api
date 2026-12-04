@@ -129,8 +129,12 @@ async def test_exact_membership_replaces_legacy_arrays_without_changing_public_f
     assert other_address["telephone_number"] == "555-0102" and other_address["network_memberships"] == []
     statement, parameters = session.execute.await_args.args
     sql = str(statement)
-    assert "binding.location_key,binding.entity_type,binding.entity_id" in sql
-    assert "member.provider_system,member.provider_id,member.location_id" in sql
+    assert "binding.location_key=address.location_key" in sql
+    assert "binding.entity_type=address.entity_type" in sql
+    assert "binding.entity_id=address.entity_id" in sql
+    assert "member.provider_system=office.provider_system" in sql
+    assert "member.provider_id=office.provider_id" in sql
+    assert "member.location_id=office.location_id" in sql
     assert "network.approved_revision=:metadata_revision" in sql
     assert parameters["metadata_excluded"] == [84] and parameters["metadata_selected"] is None
     assert parameters["metadata_npis"] == [int(_NPI), int(_NPI)]
@@ -290,7 +294,8 @@ async def test_shared_office_collection_preserves_exact_memberships():
     assert parameters_by_name["metadata_address_keys"] == [_ADDRESS, _ADDRESS]
     sql = str(statement)
     assert "unnest(CAST(:metadata_npis AS bigint[]),CAST(:metadata_address_keys AS uuid[]))" in sql
-    assert "(requested.npi,requested.address_key)" in sql
+    assert "address.address_key=requested.address_key" in sql
+    assert "coalesce(address.npi,address.inferred_npi)=requested.npi" in sql
     assert "SELECT DISTINCT office.npi,office.address_key" in sql
     assert "count(*)<=:metadata_max_facts" in sql and "octet_length(document::text)" in sql
     assert "CASE WHEN bounded THEN" in sql
@@ -1065,4 +1070,12 @@ async def test_metadata_read_requests_bounded_location_lookup(monkeypatch):
     monkeypatch.setattr(metadata, "scoped_address_relation_sql", recording)
     session = _session([_fact()])
     await _project(session, {"npi": int(_NPI), "address_list": [{"address_key": _ADDRESS}]}, selected=(42,))
-    assert calls == [("mrf.entity_address_unified", {"location_lookup": True})]
+    assert calls == [
+        (
+            "mrf.entity_address_unified",
+            {
+                "location_lookup": True,
+                "columns": ("npi", "inferred_npi", "address_key", "location_key", "entity_type", "entity_id"),
+            },
+        )
+    ]

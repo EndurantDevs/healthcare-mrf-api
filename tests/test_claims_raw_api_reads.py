@@ -354,7 +354,7 @@ async def test_guarded_npi_capabilities_preserve_schema_refusal_without_fallback
         assert capability_cache_by_entry == {"entry": None}
 
 
-@pytest.mark.parametrize("basis", ["quality_signal", "fallback_signal", "quality_feature", "raw"])
+@pytest.mark.parametrize("basis", ["quality_signal", "fallback_signal", "local_signal", "quality_feature", "raw"])
 async def test_each_current_taxonomy_evidence_basis_bypasses_the_ordinary_cache(monkeypatch, basis):
     taxonomy_evidence_by_field = {
         "taxonomy_code": "207Q00000X",
@@ -364,7 +364,8 @@ async def test_each_current_taxonomy_evidence_basis_bypasses_the_ordinary_cache(
         "provider_types": ["Family Medicine"],
     }
     if basis.endswith("signal"):
-        monkeypatch.setenv("HLTHPRT_PRICING_TAXONOMY_PUBLICATION_SCHEMA", "taxonomy_publication")
+        if basis != "local_signal":
+            monkeypatch.setenv("HLTHPRT_PRICING_TAXONOMY_PUBLICATION_SCHEMA", "taxonomy_publication")
         taxonomy_evidence_by_field["evidence_source"] = (
             "quality_feature" if basis == "quality_signal" else "quality_or_nppes"
         )
@@ -374,10 +375,17 @@ async def test_each_current_taxonomy_evidence_basis_bypasses_the_ordinary_cache(
         ordinary_set = Mock(side_effect=AssertionError("guarded taxonomy basis entered process cache"))
         monkeypatch.setattr(pricing, "_procedure_taxonomy_evidence_cache_get", ordinary_get)
         monkeypatch.setattr(pricing, "_procedure_taxonomy_evidence_cache_set", ordinary_set)
+        expected_table = (
+            pricing.PROCEDURE_TAXONOMY_SIGNAL_TABLE_NAME
+            if basis == "local_signal"
+            else pricing.QUALITY_FEATURE_TABLE_NAME
+            if basis == "quality_feature"
+            else None
+        )
         monkeypatch.setattr(
             pricing,
             "_is_table_available",
-            AsyncMock(return_value=basis == "quality_feature"),
+            AsyncMock(side_effect=lambda _session, name: name == expected_table),
         )
         current = await pricing._load_procedure_taxonomy_evidence(session, year=2024, internal_codes=[7], limit=9)
         assert current[0]["taxonomy_code"] == "207Q00000X"

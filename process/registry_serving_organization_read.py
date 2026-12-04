@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Explicitly scoped organization metadata from one retained serving approval."""
 
+import json
 import os
 import time
 from collections import OrderedDict
@@ -161,6 +162,25 @@ def _read_scope(query, organization_policy):
 
 _ORGANIZATION_READ_CACHE: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
 _ORGANIZATION_READ_CACHE_MAX_KEYS = 256
+_ORGANIZATION_SNAPSHOT_CACHE: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_ORGANIZATION_SNAPSHOT_CACHE_MAX_KEYS = 8
+_ORGANIZATION_SNAPSHOT_MAX_ROWS = 20_000
+_ORGANIZATION_SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024
+
+_SNAPSHOT_SQL = """WITH pinned_organizations AS MATERIALIZED (
+              SELECT approved_revision,record_kind,record_key,record_json FROM {effective_records_sql} records
+            ), active AS MATERIALIZED (
+              SELECT record_kind,record_key,record_json,octet_length(record_json::text) AS doc_bytes
+              FROM pinned_organizations
+              WHERE approved_revision=$1 AND record_kind IN ('company','group')
+                AND record_json->'archived'='false'::jsonb
+            ), bounds AS (
+              SELECT count(*)<=$2 AND coalesce(sum(doc_bytes),0)<=$3 AS bounded FROM active
+            ) SELECT bounds.bounded,
+              CASE WHEN bounds.bounded THEN coalesce((SELECT jsonb_agg(
+                jsonb_build_object('record_kind',record_kind,'record_key',record_key,'record_json',record_json,'doc_bytes',doc_bytes)
+                ORDER BY record_kind,record_key) FROM active),'[]'::jsonb)::text END AS rows_json
+              FROM bounds"""
 
 
 def _organization_cache_ttl() -> float:
@@ -194,6 +214,181 @@ def _organization_cache_set(cache_key: tuple, payload: dict) -> dict:
     while len(_ORGANIZATION_READ_CACHE) > _ORGANIZATION_READ_CACHE_MAX_KEYS:
         _ORGANIZATION_READ_CACHE.popitem(last=False)
     return dict(payload)
+
+
+def _snapshot_cache_key(control_schema, manifest):
+    generations = getattr(manifest, "source_generations", None)
+    metadata_generation = generations.get("fhir_catalog") if isinstance(generations, dict) else None
+    if metadata_generation is None:
+        return None
+    return (control_schema, str(manifest.approved_custom_revision), str(metadata_generation))
+
+
+def _snapshot_cache_get(snapshot_key: tuple):
+    entry = _ORGANIZATION_SNAPSHOT_CACHE.get(snapshot_key)
+    if entry is None:
+        return None
+    expires_at, snapshot_by_kind = entry
+    if time.monotonic() >= expires_at:
+        _ORGANIZATION_SNAPSHOT_CACHE.pop(snapshot_key, None)
+        return None
+    _ORGANIZATION_SNAPSHOT_CACHE.move_to_end(snapshot_key)
+    return snapshot_by_kind
+
+
+def _snapshot_cache_set(snapshot_key: tuple, snapshot_by_kind: dict):
+    ttl_seconds = _organization_cache_ttl()
+    if ttl_seconds <= 0:
+        return snapshot_by_kind
+    _ORGANIZATION_SNAPSHOT_CACHE[snapshot_key] = (time.monotonic() + ttl_seconds, snapshot_by_kind)
+    _ORGANIZATION_SNAPSHOT_CACHE.move_to_end(snapshot_key)
+    while len(_ORGANIZATION_SNAPSHOT_CACHE) > _ORGANIZATION_SNAPSHOT_CACHE_MAX_KEYS:
+        _ORGANIZATION_SNAPSHOT_CACHE.popitem(last=False)
+    return snapshot_by_kind
+
+
+def _filter_group_assertions(
+    assertions, record_key: str, group_kinds_by_id: dict, group_id_set: set, *, has_exclusions: bool
+) -> list:
+    filtered_assertions = []
+    for assertion in assertions or ():
+        if type(assertion) is not dict or assertion.get("company_id") != record_key:
+            continue
+        target_group_id = assertion.get("group_id")
+        is_no_affiliation = assertion.get("relationship_kind") == "verified_no_affiliation" and target_group_id is None
+        is_allowed_group = (
+            target_group_id is not None
+            and group_kinds_by_id.get(target_group_id) == assertion.get("group_kind")
+            and (target_group_id not in group_id_set if has_exclusions else target_group_id in group_id_set)
+        )
+        if is_no_affiliation or is_allowed_group:
+            filtered_assertions.append(assertion)
+    return filtered_assertions
+
+
+def _project_snapshot_document(
+    record_kind: str,
+    record_key: str,
+    raw_document_by_field: dict,
+    group_kinds_by_id: dict,
+    group_id_set: set,
+    *,
+    has_exclusions: bool,
+) -> dict:
+    projected_by_field: dict = {}
+    for name in _FIELDS[record_kind]:
+        field_value = raw_document_by_field.get(name)
+        if name in ("aliases", "role_assertions", "identifier_assertions"):
+            projected_by_field[name] = [] if field_value is None else field_value
+        elif name == "display_name_origin":
+            projected_by_field[name] = "unknown" if field_value is None else field_value
+        elif name == "group_assertions":
+            projected_by_field[name] = _filter_group_assertions(
+                field_value, record_key, group_kinds_by_id, group_id_set, has_exclusions=has_exclusions
+            )
+        else:
+            projected_by_field[name] = field_value
+    return projected_by_field
+
+
+def _page_from_snapshot(
+    snapshot_by_kind: dict, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
+) -> dict:
+    has_exclusions = organization_policy is not None
+    record_id_set = set(record_ids) if record_ids is not None else None
+    excluded_id_set = set(excluded_ids)
+    matched_rows = [
+        entry
+        for entry in snapshot_by_kind[query.record_kind]
+        if (record_id_set is None or entry["record_key"] in record_id_set)
+        and (not has_exclusions or entry["record_key"] not in excluded_id_set)
+    ]
+    total = len(matched_rows)
+    page_rows = matched_rows[query.offset : query.offset + query.limit]
+    if sum(entry["doc_bytes"] for entry in page_rows) + query.limit * 1024 > MAX_RESPONSE_BYTES:
+        raise ValueError("registry_serving_organization_response_bounds")
+    group_kinds_by_id = snapshot_by_kind["group_kinds_by_id"]
+    group_id_set = set(group_ids)
+    projected_documents = [
+        _project_snapshot_document(
+            query.record_kind,
+            entry["record_key"],
+            entry["record_json"],
+            group_kinds_by_id,
+            group_id_set,
+            has_exclusions=has_exclusions,
+        )
+        for entry in page_rows
+    ]
+    organization_records = _items(
+        json.dumps(projected_documents, ensure_ascii=False, separators=(",", ":")),
+        query.record_kind,
+        record_ids,
+        excluded_ids,
+    )
+    if len(organization_records) != min(query.limit, max(total - query.offset, 0)):
+        raise ValueError("registry_serving_organization_document_invalid")
+    return {
+        "generation": str(manifest.generation_id),
+        "approved_custom_revision": str(manifest.approved_custom_revision),
+        "record_kind": query.record_kind,
+        "total": total,
+        "offset": query.offset,
+        "limit": query.limit,
+        "items": organization_records,
+    }
+
+
+async def _load_organization_snapshot(connection, manifest, effective_records_sql: str):
+    snapshot_row = await connection.fetchrow(
+        _SNAPSHOT_SQL.format(effective_records_sql=effective_records_sql),
+        manifest.approved_custom_revision,
+        _ORGANIZATION_SNAPSHOT_MAX_ROWS,
+        _ORGANIZATION_SNAPSHOT_MAX_BYTES,
+    )
+    if snapshot_row is None or snapshot_row["bounded"] is not True or snapshot_row["rows_json"] is None:
+        return None
+    raw_entries = json.loads(snapshot_row["rows_json"])
+    snapshot_by_kind: dict = {"company": [], "group": [], "group_kinds_by_id": {}}
+    for entry in raw_entries:
+        kind = entry["record_kind"]
+        snapshot_by_kind[kind].append(entry)
+        if kind == "group":
+            snapshot_by_kind["group_kinds_by_id"][entry["record_key"]] = entry["record_json"].get("group_kind")
+    return snapshot_by_kind
+
+
+async def _try_snapshot_organization_page(
+    connection,
+    control_schema: str,
+    manifest,
+    query,
+    organization_policy,
+    record_ids,
+    excluded_ids,
+    group_ids,
+):
+    snapshot_key = _snapshot_cache_key(control_schema, manifest)
+    if snapshot_key is not None and (cached_snapshot := _snapshot_cache_get(snapshot_key)) is not None:
+        return _page_from_snapshot(
+            cached_snapshot, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
+        ), None
+    pushdown_company_ids = (
+        record_ids
+        if query.record_kind == "company" and record_ids is not None and _organization_cache_ttl() <= 0
+        else None
+    )
+    effective_records_sql = await effective_catalog_organizations_sql(
+        connection, manifest, control_schema, company_ids=pushdown_company_ids
+    )
+    if effective_records_sql is not None and snapshot_key is not None and _organization_cache_ttl() > 0:
+        loaded_snapshot = await _load_organization_snapshot(connection, manifest, effective_records_sql)
+        if loaded_snapshot is not None:
+            _snapshot_cache_set(snapshot_key, loaded_snapshot)
+            return _page_from_snapshot(
+                loaded_snapshot, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
+            ), effective_records_sql
+    return None, effective_records_sql
 
 
 def _organization_cache_key(control_schema, manifest, query, organization_policy, record_ids, excluded_ids, group_ids):
@@ -274,7 +469,11 @@ async def read_registry_serving_organizations(
         )
         if cache_key is not None and (cached_page := _organization_cache_get(cache_key)) is not None:
             return cached_page
-        effective_records_sql = await effective_catalog_organizations_sql(connection, manifest, control_schema)
+        snapshot_page, effective_records_sql = await _try_snapshot_organization_page(
+            connection, control_schema, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
+        )
+        if snapshot_page is not None:
+            return _organization_cache_set(cache_key, snapshot_page) if cache_key is not None else snapshot_page
         statement, parameters = _organization_read_statement_and_params(
             control_schema=control_schema,
             manifest=manifest,

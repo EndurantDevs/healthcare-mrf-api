@@ -61,19 +61,18 @@ def _taxonomy_filter_conditions(
     return taxonomy_conditions, nucc_conditions, needs_nucc_join
 
 
-def build_match_candidate_taxonomy_filter_sql(
+def _taxonomy_sql_parts(
     params: dict[str, Any],
     query_params: dict[str, Any],
     *,
     taxonomy_table_sql: str,
     nucc_table_sql: str,
-    npi_sql: str = "cl.npi",
-    use_taxonomy_array: bool = False,
-) -> str:
-    """Build taxonomy filter SQL using taxonomy_array on unified rows when enabled."""
+    npi_sql: str,
+) -> tuple[str, str, str, list[str]] | None:
+    """Build shared exists, resolved NUCC array, and unmapped-term SQL fragments."""
     taxonomy_conditions, nucc_conditions, needs_nucc_join = _taxonomy_filter_conditions(params, query_params)
     if not taxonomy_conditions:
-        return "1=1"
+        return None
     nucc_join_sql = (
         f"\n         LEFT JOIN {nucc_table_sql} AS nu\n                ON nu.code = t.healthcare_provider_taxonomy_code"
         if needs_nucc_join
@@ -87,30 +86,137 @@ def build_match_candidate_taxonomy_filter_sql(
                AND ({" OR ".join(taxonomy_conditions)})
         )
     """
-    if not use_taxonomy_array or params.get("taxonomy_prefixes"):
-        return exists_sql
-    unmapped_code_guard_sql = (
-        f" OR EXISTS (SELECT 1 FROM UNNEST(CAST(:match_taxonomy_codes AS varchar[])) AS req_code "
-        f"WHERE NOT EXISTS (SELECT 1 FROM {nucc_table_sql} AS nu WHERE nu.code = req_code))"
-        if "match_taxonomy_codes" in query_params
-        else ""
-    )
-    # Use precomputed taxonomy_array on unified rows when predicates resolve via exact codes or
-    # classification; retain direct EXISTS for prefixes and fall back for facility anchors,
-    # empty/sentinel/null arrays, or requested exact codes absent from the NUCC integer code table.
-    return f"""(
-        a.taxonomy_array && (
-            SELECT ARRAY_AGG(nu.int_code)
-              FROM {nucc_table_sql} AS nu
-             WHERE {" OR ".join(nucc_conditions)}
+    unmapped_guards: list[str] = []
+    if "match_taxonomy_codes" in query_params:
+        unmapped_guards.append(
+            f"EXISTS (SELECT 1 FROM UNNEST(CAST(:match_taxonomy_codes AS varchar[])) AS req_code "
+            f"WHERE NOT EXISTS (SELECT 1 FROM {nucc_table_sql} AS nu WHERE nu.code = req_code))"
         )
+    for idx in range(len(params.get("taxonomy_prefixes") or [])):
+        key = f"match_taxonomy_prefix_{idx}"
+        unmapped_guards.append(f"NOT EXISTS (SELECT 1 FROM {nucc_table_sql} AS nu WHERE nu.code LIKE :{key})")
+    resolved_int_codes_sql = (
+        f"COALESCE((SELECT ARRAY_AGG(nu.int_code) FROM {nucc_table_sql} AS nu WHERE {' OR '.join(nucc_conditions)}), "
+        "ARRAY[]::integer[])"
+    )
+    return exists_sql, resolved_int_codes_sql, " OR ".join(unmapped_guards), unmapped_guards
+
+
+def build_match_candidate_taxonomy_filter_sql(
+    params: dict[str, Any],
+    query_params: dict[str, Any],
+    *,
+    taxonomy_table_sql: str,
+    nucc_table_sql: str,
+    npi_sql: str = "cl.npi",
+    use_taxonomy_array: bool = False,
+) -> str:
+    """Build single-predicate taxonomy filter SQL with lossless fallback branches."""
+    parts = _taxonomy_sql_parts(
+        params,
+        query_params,
+        taxonomy_table_sql=taxonomy_table_sql,
+        nucc_table_sql=nucc_table_sql,
+        npi_sql=npi_sql,
+    )
+    if parts is None:
+        return "1=1"
+    exists_sql, resolved_int_codes_sql, unmapped_sql, _unmapped_guards = parts
+    if not use_taxonomy_array:
+        return exists_sql
+    unmapped_clause = f" OR {unmapped_sql}" if unmapped_sql else ""
+    return f"""(
+        a.taxonomy_array && {resolved_int_codes_sql}
         OR (
             (
                 a.entity_type = 'facility_anchor'
                 OR a.taxonomy_array IS NULL
                 OR cardinality(a.taxonomy_array) = 0
-                OR 0 = ANY(a.taxonomy_array){unmapped_code_guard_sql}
+                OR 0 = ANY(a.taxonomy_array){unmapped_clause}
             )
             AND {exists_sql.strip()}
         )
     )"""
+
+
+def build_match_candidate_taxonomy_arms(
+    params: dict[str, Any],
+    query_params: dict[str, Any],
+    *,
+    taxonomy_table_sql: str,
+    nucc_table_sql: str,
+    npi_sql: str = "cl.npi",
+    use_taxonomy_array: bool = False,
+) -> list[str]:
+    """Build index-backed mapped arm plus one-time-filtered unmapped fallback arm.
+
+    Unified address builders emit ``taxonomy_array int[] NOT NULL`` and always assign
+    ``ARRAY[0]`` to ``facility_anchor`` rows (grouped by ``entity_type``), so every
+    published facility anchor and sentinel row matches ``ARRAY[0] || resolved`` while
+    unmapped exact codes or prefixes route to the second ``InitPlan``-gated arm.
+    """
+    parts = _taxonomy_sql_parts(
+        params,
+        query_params,
+        taxonomy_table_sql=taxonomy_table_sql,
+        nucc_table_sql=nucc_table_sql,
+        npi_sql=npi_sql,
+    )
+    if parts is None:
+        return []
+    exists_sql, resolved_int_codes_sql, unmapped_sql, _unmapped_guards = parts
+    if not use_taxonomy_array:
+        return [exists_sql]
+    mapped_predicate = f"""(
+        a.taxonomy_array && (ARRAY[0] || {resolved_int_codes_sql})
+        AND (
+            a.taxonomy_array && {resolved_int_codes_sql}
+            OR (0 = ANY(a.taxonomy_array) AND {exists_sql.strip()})
+        )
+    )"""
+    if not unmapped_sql:
+        return [mapped_predicate]
+    return [
+        f"(NOT ({unmapped_sql}) AND {mapped_predicate})",
+        f"(({unmapped_sql}) AND {exists_sql.strip()})",
+    ]
+
+
+def build_match_candidate_locations_sql(
+    select_columns_sql: str,
+    from_join_sql: str,
+    shared_predicates: list[str],
+    taxonomy_arms: list[str],
+    order_clauses_sql: tuple[str, str],
+) -> str:
+    """Assemble candidate_locations CTE SQL, using gated UNION ALL when two taxonomy arms exist."""
+    provider_npi_sql, order_tail_sql = order_clauses_sql
+    if len(taxonomy_arms) <= 1:
+        predicates = [*shared_predicates, *taxonomy_arms]
+        return f"""
+            SELECT DISTINCT ON ({provider_npi_sql})
+                   {select_columns_sql}
+              {from_join_sql}
+             WHERE {" AND ".join(predicates)}
+          ORDER BY {provider_npi_sql},
+                   {order_tail_sql}
+             LIMIT :candidate_limit
+        """
+    arm_selects = [
+        f"""(
+                SELECT {select_columns_sql}
+                  {from_join_sql}
+                 WHERE {" AND ".join([*shared_predicates, arm_sql])}
+            )"""
+        for arm_sql in taxonomy_arms
+    ]
+    return f"""
+            SELECT DISTINCT ON (candidate.npi)
+                   candidate.*
+              FROM (
+                {" UNION ALL ".join(arm_selects)}
+              ) AS candidate
+          ORDER BY candidate.npi,
+                   {order_tail_sql}
+             LIMIT :candidate_limit
+        """
