@@ -654,34 +654,51 @@ non-importable coverage blockers from unresolved endpoint-discovery gaps.
 - `provider_directory_organization_affiliation`
 - `provider_directory_endpoint`
 
-### Excellus institutional network snapshots
+### Excellus BlueCross BlueShield full A6 directory
 
-Select Excellus to acquire the network Organizations discovered from its public
-FHIR directory and their institutional affiliations. It searches for network
-Organizations by carrier name and by each configured single character. The
-published scope lists the additional searches and the unverified characters.
-Each search follows its issued pages sequentially. The importer deduplicates
-the resulting Organizations, verifies native ownership and follows network
-references in canonical OrganizationAffiliation records. It reconciles
-each owned network's distinct search result IDs with the total reported by the
-server. An affiliation shared by two networks is stored once with both links.
-Some completed searches omit links present in canonical affiliations. The
-importer checks those links with an exact read of each affected affiliation.
-The snapshot reports search edges and exact-confirmed additional edges
-separately in its membership reconciliation metadata.
+Excellus BlueCross BlueShield (`pdfhir_16514e416a13c8b817e820bf`,
+`https://fhir.excellusbcbs.com/fhir/api`) is configured for full six-collection
+(`A6`) anonymous Plan-Net acquisition (`Organization`,
+`OrganizationAffiliation`, `Practitioner`, `PractitionerRole`, `Location`, and
+`InsurancePlan`) with Profile participation enabled. `HealthcareService`
+returns zero records and `Endpoint` is not advertised.
 
-The snapshot records unresolved references. Its institution count includes
-distinct resolved Organizations named in an affiliation's `organization` or
-`participatingOrganization` field. Commercial market coverage, product
-coverage and individual clinician participation remain unverified.
+Because the HAPI FHIR server rejects unfiltered searches with HTTP 400,
+acquisition runs six checkpointed phases in dependency order with internal
+parallelism (`HLTHPRT_EXCELLUS_CONCURRENCY`, default 24, cap 48) over gzip
+transport:
 
-A membership page that contradicts an already retained affiliation rolls back
-with its cursor. The same candidate can resume if the upstream search is
-corrected. If the retained canonical resource itself must change, preserve the
-candidate for inspection and start a separately authorized replacement. Readers
-keep their previous published snapshot throughout acquisition and validation.
-After acquisition succeeds, the named publisher verifies the coverage recorded
-in the edition header and switches the current pointer in one transaction.
+1. `Organization` fetches payer records (`10-40-0001`, `10-40-0002`) by direct
+   GET and scans `10-50-0000` through `10-50-9999` in 20-ID batches (with
+   direct-GET fallback on count or duplicate anomalies) to capture all live
+   Excellus, Univera Healthcare, and partner networks.
+2. `OrganizationAffiliation` queries each discovered network using server-issued
+   `_searchmeta`/`_page` continuations to collect distinct affiliation IDs and
+   hydrates every affiliation canonically via `_id` batches (with direct-GET
+   fallback), preserving all network and location references.
+3. `Practitioner` scans `family=A..Z` in parallel contiguous chunks using
+   server-issued `_searchmeta`/`_page` continuations and follows any tail links.
+4. `PractitionerRole` streams acquired `Practitioner` IDs and reads matching
+   roles in 100-ID `_id` batches (with direct-GET confirmation of any missing
+   IDs).
+5. `Location` collects all distinct `Location` references from acquired
+   `PractitionerRole` and `OrganizationAffiliation` rows and reads them in
+   100-ID `_id` batches.
+6. `InsurancePlan` scans `name=A..Z,0..9` in parallel contiguous chunks using
+   server-issued `_searchmeta`/`_page` continuations.
+7. Post-scan reference closure resolves remaining referenced provider/facility
+   `Organization` nodes (`10-70-*` by batch, `10-40-*` by direct GET) and
+   records server-confirmed HTTP 404 references as `confirmed_not_found` while
+   failing closed on transport errors.
+
+### Legacy institutional network snapshot helpers
+
+The earlier two-resource (`Organization`, `OrganizationAffiliation`) scoped
+snapshot helpers (`provider_directory_network_traversal`,
+`provider_directory_network_first_intake`, and
+`provider_directory_network_snapshot_scope`) remain retained for historical
+editions and regression coverage while active Excellus imports use the full A6
+compact-v2 path.
 
 ### Retained artifact byte access
 

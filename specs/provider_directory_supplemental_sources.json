@@ -317,35 +317,67 @@
     "org_name": "Excellus BlueCross BlueShield",
     "plan_name": null,
     "api_base": "https://fhir.excellusbcbs.com/fhir/api",
+    "endpoint_insurance_plan": "https://fhir.excellusbcbs.com/fhir/api/InsurancePlan",
+    "endpoint_location": "https://fhir.excellusbcbs.com/fhir/api/Location",
     "endpoint_organization": "https://fhir.excellusbcbs.com/fhir/api/Organization?name=Excellus&type=ntwk",
+    "endpoint_organization_affiliation": "https://fhir.excellusbcbs.com/fhir/api/OrganizationAffiliation",
+    "endpoint_practitioner": "https://fhir.excellusbcbs.com/fhir/api/Practitioner",
+    "endpoint_practitioner_role": "https://fhir.excellusbcbs.com/fhir/api/PractitionerRole",
     "auth_type": "none",
     "requires_registration": false,
     "fhir_version": "4.0.1",
+    "last_validated_status": "valid",
     "source": "excellus-provider-directory",
     "source_detail": "official public Provider Directory FHIR API",
     "source_url": "https://news.excellusbcbs.com/developer-info/interoperability-apis",
+    "note": "Public Plan-Net directory covering Excellus BlueCross BlueShield, Univera Healthcare, and partner networks across all six populated collections via parallel prefix and _id-batched scans with reference closure.",
     "metadata_json": {
       "provider_directory_confirmed_base": "https://fhir.excellusbcbs.com/fhir/api",
       "provider_directory_confirmed_metadata_url": "https://fhir.excellusbcbs.com/fhir/api/metadata",
+      "provider_directory_confirmed_catalog_url": "https://news.excellusbcbs.com/developer-info/interoperability-apis",
       "provider_directory_supported_resources": [
         "InsurancePlan",
-        "PractitionerRole",
-        "Practitioner",
-        "Organization",
         "Location",
-        "HealthcareService",
-        "OrganizationAffiliation"
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
       ],
-      "provider_directory_fully_enumerable_resources": [],
-      "provider_directory_network_snapshot": {
-        "name": "Excellus",
-        "name_search_characters": "ABCDEFGHIJLMNOPRSTUVWXY012345789",
-        "owner_reference": "Organization/10-40-0001"
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole",
+        "Location",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Location": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100
       },
       "provider_directory_probe_resource": "Organization",
-      "provider_directory_resource_scan_concurrency": 8,
-      "provider_directory_pagination_same_collection": true,
-      "provider_directory_coverage_mode": "network_institutional_snapshot",
+      "provider_directory_resource_scan_concurrency": 1,
+      "provider_directory_coverage_mode": "full",
       "provider_directory_acquisition_enabled": true
     }
   },

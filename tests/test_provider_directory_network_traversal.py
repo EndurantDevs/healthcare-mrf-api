@@ -17,7 +17,14 @@ def source():
     seed = json.loads(
         (Path(__file__).resolve().parents[1] / "specs/provider_directory_supplemental_sources.json").read_text()
     )
-    return directory._source_row_from_seed(next(row for row in seed if row["api_base"] == walk.API_BASE))
+    row = directory._source_row_from_seed(next(row for row in seed if row["api_base"] == walk.API_BASE))
+    row["metadata_json"] = {
+        **row["metadata_json"],
+        "provider_directory_network_snapshot": dict(walk.CONFIG),
+        "provider_directory_coverage_mode": "network_institutional_snapshot",
+        "provider_directory_pagination_same_collection": True,
+    }
+    return row
 
 
 def organization(key, *, owner=None):

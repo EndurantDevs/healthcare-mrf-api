@@ -164,10 +164,13 @@ def published_header_scope(publication_metadata: dict[str, Any], *, source_id: s
 
 async def followup_scope_metadata(directory: Any, dataset: Any, followup: dict[str, Any]) -> dict[str, Any]:
     """Attach validated coverage from the selected current edition."""
+    from process.provider_directory_excellus import RESOURCES as EXCELLUS_FULL_RESOURCES
     from process.provider_directory_network_traversal import SOURCE_ID
 
     is_scoped_source = dataset.source_id == SOURCE_ID
     if set(dataset.selected_resources) != set(RESOURCE_TYPES):
+        if is_scoped_source and set(dataset.selected_resources) == set(EXCELLUS_FULL_RESOURCES):
+            return followup
         _require(not is_scoped_source)
         return followup
     if dataset.storage_schema is None:

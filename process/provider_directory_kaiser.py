@@ -88,33 +88,59 @@ def _retired_census_row_expression(target_metadata, incoming_metadata):
 
 
 def retired_metadata_sql(target_metadata, incoming_metadata, otherwise):
-    """A retired census row drops its census state and takes the seed metadata."""
+    """A retired census or institutional-snapshot row drops old state and takes the seed metadata."""
+    from process import provider_directory_excellus as excellus
+
     keys = ", ".join(f"'{key}'" for key in RETIRED_CENSUS_KEYS)
     retired = f"({target_metadata} - ARRAY[{keys}]::text[]) || {incoming_metadata}"
+    excellus_cond = excellus.retired_snapshot_condition_sql(target_metadata, incoming_metadata)
+    excellus_retired = excellus.retired_metadata_value_sql(target_metadata, incoming_metadata)
     return (
-        f"CASE WHEN {_retired_census_row_sql(target_metadata, incoming_metadata)} THEN {retired} ELSE {otherwise} END"
+        f"CASE WHEN {excellus_cond} THEN {excellus_retired} "
+        f"WHEN {_retired_census_row_sql(target_metadata, incoming_metadata)} THEN {retired} "
+        f"ELSE {otherwise} END"
     )
 
 
 def retired_metadata_expression(target_metadata, incoming_metadata, otherwise):
     """Expression twin of retired_metadata_sql for VALUES upserts."""
+    from process import provider_directory_excellus as excellus
+
     retired = target_metadata.op("-")(array(RETIRED_CENSUS_KEYS, type_=Text)).op("||")(incoming_metadata)
-    return case((_retired_census_row_expression(target_metadata, incoming_metadata), retired), else_=otherwise)
+    return case(
+        (
+            excellus.retired_snapshot_condition_expression(target_metadata, incoming_metadata),
+            excellus.retired_metadata_value_expression(target_metadata, incoming_metadata),
+        ),
+        (_retired_census_row_expression(target_metadata, incoming_metadata), retired),
+        else_=otherwise,
+    )
 
 
 def retired_endpoint_sql(target_prefix, incoming_prefix):
-    """A retired census row moves to the seed endpoint; every other row keeps its stored endpoint."""
-    row = _retired_census_row_sql(
-        f'{target_prefix}."metadata_json"::jsonb', f'{incoming_prefix}."metadata_json"::jsonb'
-    )
+    """A retired census or institutional-snapshot row moves to the seed endpoint."""
+    from process import provider_directory_excellus as excellus
+
+    target_meta = f'{target_prefix}."metadata_json"::jsonb'
+    incoming_meta = f'{incoming_prefix}."metadata_json"::jsonb'
+    row = _retired_census_row_sql(target_meta, incoming_meta)
+    excellus_row = excellus.retired_snapshot_condition_sql(target_meta, incoming_meta)
     incoming = f'{incoming_prefix}."endpoint_id"'
-    return f'CASE WHEN {row} THEN {incoming} ELSE COALESCE({target_prefix}."endpoint_id", {incoming}) END'
+    return f'CASE WHEN ({row} OR {excellus_row}) THEN {incoming} ELSE COALESCE({target_prefix}."endpoint_id", {incoming}) END'
 
 
 def retired_endpoint_expression(table, excluded):
     """Expression twin of retired_endpoint_sql for VALUES upserts."""
-    row = _retired_census_row_expression(table.c.metadata_json.cast(JSONB), excluded.metadata_json.cast(JSONB))
-    return case((row, excluded.endpoint_id), else_=func.coalesce(table.c.endpoint_id, excluded.endpoint_id))
+    from process import provider_directory_excellus as excellus
+
+    target_meta = table.c.metadata_json.cast(JSONB)
+    incoming_meta = excluded.metadata_json.cast(JSONB)
+    row = _retired_census_row_expression(target_meta, incoming_meta)
+    excellus_row = excellus.retired_snapshot_condition_expression(target_meta, incoming_meta)
+    return case(
+        (or_(row, excellus_row), excluded.endpoint_id),
+        else_=func.coalesce(table.c.endpoint_id, excluded.endpoint_id),
+    )
 
 
 def seed_rows():

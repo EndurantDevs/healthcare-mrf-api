@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Keep the network snapshot on its exact source and resource selection."""
+"""Verify Excellus BlueCross BlueShield full A6 registration and legacy snapshot guards."""
 
 import copy
 import importlib
@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from process import provider_directory_excellus as excellus
+from process import provider_directory_network_traversal as network_traversal
 from scripts import generate_provider_directory_support_docs as generator
 
 importer = importlib.import_module("process.provider_directory_fhir")
@@ -25,6 +27,18 @@ def _source():
     return importer._source_row_from_seed(matches[0])
 
 
+def _legacy_snapshot_source():
+    row = copy.deepcopy(_source())
+    row["metadata_json"] = {
+        **row["metadata_json"],
+        "provider_directory_network_snapshot": dict(network_traversal.CONFIG),
+        "provider_directory_coverage_mode": "network_institutional_snapshot",
+        "provider_directory_pagination_same_collection": True,
+        "provider_directory_fully_enumerable_resources": [],
+    }
+    return row
+
+
 def _select(source, requested):
     return importer._select_resource_import_sources(
         [source],
@@ -35,27 +49,44 @@ def _select(source, requested):
     )
 
 
-def test_excellus_registration_is_exact_scoped_acquisition(monkeypatch):
+def test_excellus_registration_is_full_a6_profile_acquisition():
     source = _source()
     manifest = generator.load_manifest(generator.DEFAULT_MANIFEST)
     entry = next(entry for entry in manifest["entries"] if entry["entry_id"] == ENTRY_ID)
+    assert source["source_id"] == excellus.SOURCE_ID
     assert source["canonical_api_base"] == entry["canonical_base"] == BASE
     assert entry["source_ids"] == [source["source_id"]]
     assert entry["classification"] == "acquisition"
-    assert entry["resources"] == ["Organization", "OrganizationAffiliation"]
-    assert entry["resource_profile"] == "A2"
+    assert entry["resource_profile"] == "A6"
+    assert entry["resources"] == list(excellus.RESOURCES)
     metadata = source["metadata_json"]
     assert metadata["provider_directory_acquisition_enabled"] is True
-    assert metadata["provider_directory_fully_enumerable_resources"] == []
-    monkeypatch.setattr(importer, "is_source_storage_required", lambda: True)
-    assert (
-        importer._endpoint_dataset_selected_resources([source], list(importer.DEFAULT_RESOURCES)) == entry["resources"]
+    assert metadata["provider_directory_coverage_mode"] == "full"
+    assert metadata["provider_directory_fully_enumerable_resources"] == list(excellus.RESOURCES)
+    assert metadata["provider_directory_resource_fetch_order"] == list(excellus.FETCH_ORDER)
+    assert metadata["provider_directory_resource_scan_concurrency"] == 1
+    assert "provider_directory_network_snapshot" not in metadata
+    assert excellus.is_source(importer, source) is True
+    assert network_traversal.is_registered_origin(source) is False
+    assert sorted(importer._endpoint_dataset_selected_resources([source], list(importer.DEFAULT_RESOURCES))) == list(
+        excellus.RESOURCES
     )
-    selected, metrics = _select(source, entry["resources"])
+    selected, metrics = _select(source, list(excellus.RESOURCES))
     assert selected == [source]
     assert metrics["source_import_sources_selected"] == 1
     verification = json.loads((ROOT / "specs/provider_directory_endpoint_verification.json").read_text())
     assert verification["entries"][ENTRY_ID]["proof_state"] == "not_recorded"
+
+
+def test_normal_catalog_exposes_excellus_as_profile_enabled_a6():
+    from api.provider_directory_sources import provider_directory_source_catalog
+
+    item = next(item for item in provider_directory_source_catalog()["items"] if item["entry_id"] == ENTRY_ID)
+    assert item["runnable"] is True
+    assert item["profile_enabled"] is True
+    assert item["resource_profile"] == "A6"
+    assert item["supported_resources"] == item["resources"] == list(excellus.RESOURCES)
+    assert "coverage_warning" not in item
 
 
 @pytest.mark.parametrize(
@@ -68,70 +99,25 @@ def test_excellus_registration_is_exact_scoped_acquisition(monkeypatch):
         (True, ["Practitioner"]),
     ],
 )
-def test_broad_raw_and_wrong_resource_requests_are_blocked(monkeypatch, named, requested):
-    source = _source()
+def test_legacy_snapshot_source_keeps_broad_and_wrong_resource_guards(monkeypatch, named, requested):
+    source = _legacy_snapshot_source()
+    assert excellus.is_source(importer, source) is False
+    assert network_traversal.is_registered_origin(source) is True
     monkeypatch.setattr(importer, "is_source_storage_required", lambda: named)
     selected, metrics = _select(source, requested)
     assert selected == []
     assert metrics["source_import_skipped_blocked_source"] == 1
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("source_id", "other-source"),
-        ("api_base", "https://example.org/fhir"),
-        ("canonical_api_base", "https://example.org/fhir"),
-        ("snapshot", {"name": "Other", "owner_reference": "Organization/owner"}),
-        ("snapshot", None),
-    ],
-)
-def test_altered_source_identity_is_blocked(monkeypatch, field, value):
-    source = copy.deepcopy(_source())
-    if field == "snapshot":
-        source["metadata_json"]["provider_directory_network_snapshot"] = value
-    else:
-        source[field] = value
-    monkeypatch.setattr(importer, "is_source_storage_required", lambda: True)
-    selected, metrics = _select(source, ["Organization", "OrganizationAffiliation"])
-    assert selected == []
-    assert metrics["source_import_skipped_blocked_source"] == 1
-
-
-def test_snapshot_selection_is_bound_to_endpoint_and_acquisition_contracts():
+def test_legacy_snapshot_retirement_sql_and_endpoint_upgrade():
     source = _source()
-    changed = copy.deepcopy(source)
-    changed["metadata_json"]["provider_directory_network_snapshot"]["name"] = "Other"
-    assert importer._resource_endpoint_signature(source) != importer._resource_endpoint_signature(changed)
-    for artifact in (False, True):
-        assert "provider_directory_network_snapshot" in importer._source_contract_metadata_keys(
-            source["metadata_json"],
-            artifact=artifact,
-        )
-
-
-def test_normal_catalog_exposes_an_acquisition_only_network_snapshot(monkeypatch):
-    from api.provider_directory_source_worker import ROUTES_ENV
-    from api.provider_directory_sources import provider_directory_source_catalog
-
-    monkeypatch.setenv(
-        ROUTES_ENV,
-        json.dumps(
-            [
-                {
-                    "root_run_id": None,
-                    "source_id": _source()["source_id"],
-                    "endpoint_scope": BASE,
-                    "image": "ghcr.io/example/worker@sha256:" + "a" * 64,
-                    "secret_name": "source-runtime",
-                }
-            ]
-        ),
+    legacy = _legacy_snapshot_source()
+    assert importer._resource_endpoint_signature(source) != importer._resource_endpoint_signature(legacy)
+    metadata_sql = excellus.retired_metadata_sql(
+        "target.metadata_json::jsonb", "excluded.metadata_json::jsonb", "OTHER"
     )
-    item = next(item for item in provider_directory_source_catalog()["items"] if item["entry_id"] == ENTRY_ID)
-    assert item["runnable"] is True and item["profile_enabled"] is False
-    assert item["supported_resources"] == item["resources"] == ["Organization", "OrganizationAffiliation"]
-    assert item["coverage_warning"] == (
-        "Networks discovered in the FHIR directory and their institutional affiliations. "
-        "Commercial market coverage and individual clinician membership are unverified."
-    )
+    assert "provider_directory_network_snapshot" in metadata_sql
+    assert "provider_directory_pagination_same_collection" in metadata_sql
+    assert "provider_directory_coverage_mode" in metadata_sql
+    endpoint_sql = excellus.retired_endpoint_sql("target", "excluded", "DEFAULT_EP")
+    assert 'excluded."endpoint_id"' in endpoint_sql

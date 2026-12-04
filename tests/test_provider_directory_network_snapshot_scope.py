@@ -111,3 +111,26 @@ def test_rejects_false_accounting(counts):
     value["discovery_counts"].update(counts)
     with pytest.raises(RuntimeError, match="scope_invalid"):
         scope.validate_scope(value)
+
+
+@pytest.mark.asyncio
+async def test_followup_scope_allows_full_a6_excellus_and_rejects_partial_drift():
+    from types import SimpleNamespace
+
+    from process import provider_directory_excellus as excellus
+
+    followup_by_field = {"source_id": excellus.SOURCE_ID, "dataset_id": "pdds_full_a6"}
+    full_dataset = SimpleNamespace(
+        source_id=excellus.SOURCE_ID,
+        selected_resources=list(excellus.RESOURCES),
+        storage_schema=None,
+    )
+    assert await scope.followup_scope_metadata(SimpleNamespace(), full_dataset, followup_by_field) == followup_by_field
+
+    partial_dataset = SimpleNamespace(
+        source_id=excellus.SOURCE_ID,
+        selected_resources=["Organization", "OrganizationAffiliation", "Practitioner"],
+        storage_schema=None,
+    )
+    with pytest.raises(RuntimeError, match="scope_invalid"):
+        await scope.followup_scope_metadata(SimpleNamespace(), partial_dataset, followup_by_field)

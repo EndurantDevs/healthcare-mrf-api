@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Scoped acquisition advertisement follows the existing fresh executor route."""
+"""Full A6 catalog advertisement and fresh executor route validation."""
 
 import copy
 import json
@@ -7,10 +7,11 @@ import json
 import pytest
 
 from api import provider_directory_sources as catalog
-from api.provider_directory_source_worker import ROUTES_ENV, _configured_routes
+from api.provider_directory_source_worker import ROUTES_ENV, _configured_routes, has_fresh_source_route
+from process import provider_directory_excellus as excellus
 
-SOURCE = catalog.NETWORK_SNAPSHOT_SOURCE_ID
-BASE = catalog.NETWORK_SNAPSHOT_API_BASE
+SOURCE = excellus.SOURCE_ID
+BASE = excellus.API_BASE
 IMAGE = "ghcr.io/example/worker@sha256:" + "a" * 64
 
 
@@ -24,20 +25,18 @@ def fresh_route():
     }
 
 
-def test_catalog_preserves_entries_and_digest(monkeypatch):
+def test_full_a6_excellus_advertised_without_route_gating(monkeypatch):
     monkeypatch.delenv(ROUTES_ENV, raising=False)
-    dormant = catalog.provider_directory_source_catalog()
+    without_route = catalog.provider_directory_source_catalog()
     monkeypatch.setenv(ROUTES_ENV, json.dumps([fresh_route()]))
-    active = catalog.provider_directory_source_catalog()
-    reserved = next(item for item in active["items"] if item["source_ids"] == [SOURCE])
-    assert reserved["runnable"] is True and reserved["profile_enabled"] is False
-    assert dormant["items"] == [item for item in active["items"] if item is not reserved]
-    assert active["entry_count"] == dormant["entry_count"] + 1
-    assert active["runnable_count"] == dormant["runnable_count"] + 1
-    for field in ("catalog_digest", "profile_source_count", "schema_version", "campaign_id"):
-        assert dormant[field] == active[field]
-    monkeypatch.delenv(ROUTES_ENV)
-    assert catalog.provider_directory_source_catalog() == dormant
+    with_route = catalog.provider_directory_source_catalog()
+    assert without_route == with_route
+    entry = next(item for item in without_route["items"] if item["source_ids"] == [SOURCE])
+    assert entry["runnable"] is True
+    assert entry["profile_enabled"] is True
+    assert entry["resource_profile"] == "A6"
+    assert entry["resources"] == list(excellus.RESOURCES)
+    assert not entry.get("coverage_warning")
 
 
 @pytest.mark.parametrize(
@@ -49,17 +48,15 @@ def test_catalog_preserves_entries_and_digest(monkeypatch):
         ("endpoint_scope", BASE + "/"),
     ],
 )
-def test_catalog_requires_exact_fresh_route(monkeypatch, field, value):
+def test_has_fresh_source_route_requires_exact_match(monkeypatch, field, value):
     route = fresh_route()
     route[field] = value
     monkeypatch.setenv(ROUTES_ENV, json.dumps([route]))
-    assert all(item["source_ids"] != [SOURCE] for item in catalog.provider_directory_source_catalog()["items"])
+    assert has_fresh_source_route(SOURCE, BASE) is False
 
 
 @pytest.mark.parametrize("mutation", ["tag", "secret", "duplicate", "json"])
-def test_malformed_routes_disable_advertisement(monkeypatch, mutation):
-    monkeypatch.delenv(ROUTES_ENV, raising=False)
-    dormant = catalog.provider_directory_source_catalog()
+def test_malformed_routes_raise_and_disable_route_match(monkeypatch, mutation):
     route = fresh_route()
     routes = [route]
     if mutation == "tag":
@@ -71,14 +68,9 @@ def test_malformed_routes_disable_advertisement(monkeypatch, mutation):
     monkeypatch.setenv(ROUTES_ENV, "{" if mutation == "json" else json.dumps(routes))
     with pytest.raises(ValueError, match="fhir_source_worker_route_invalid"):
         _configured_routes()
-    assert catalog.provider_directory_source_catalog() == dormant
+    assert has_fresh_source_route(SOURCE, BASE) is False
 
 
-def test_other_manifests_skip_route_lookup(monkeypatch, tmp_path):
-    manifest = json.loads(catalog.DEFAULT_MANIFEST.read_text())
-    manifest["entries"] = [entry for entry in manifest["entries"] if entry["source_ids"] != [SOURCE]]
-    manifest_path = tmp_path / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest))
-    monkeypatch.setattr(catalog, "has_fresh_source_route", lambda *args: pytest.fail("unexpected route lookup"))
-    result = catalog.provider_directory_source_catalog(manifest_path)
-    assert all(entry["source_ids"] != [SOURCE] for entry in result["items"])
+def test_valid_fresh_source_route_matches_exact_scope(monkeypatch):
+    monkeypatch.setenv(ROUTES_ENV, json.dumps([fresh_route()]))
+    assert has_fresh_source_route(SOURCE, BASE) is True

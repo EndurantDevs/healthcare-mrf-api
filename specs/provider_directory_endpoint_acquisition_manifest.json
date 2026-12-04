@@ -29,7 +29,7 @@
     "verification_snapshot": "specs/provider_directory_endpoint_verification.json",
     "blocker_registry": "specs/provider_directory_blocker_registry.json",
     "entry_support": {
-      "excellus-provider-directory": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-11-22", "method": "rest", "limitation": "The scoped snapshot follows typed network Organizations from the carrier-name search and checks native ownership. It reads institutional affiliations by network and resolves canonical references. Commercial market coverage and individual clinician membership are unverified. Plans are optional. Other carrier origins remain separate."},
+      "excellus-provider-directory": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "The public anonymous HAPI FHIR R4 directory exposes six populated Plan-Net collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, and PractitionerRole) while HealthcareService returns zero entries and Endpoint is unadvertised. Unfiltered searches return HTTP 400, so acquisition scans payers and all 10-50-XXXX network Organizations (including Excellus BlueCross BlueShield, Univera Healthcare, and partner networks), discovers institutional OrganizationAffiliations per network with canonical _id hydration, partitions Practitioner (family=A..Z) and InsurancePlan (name=A..Z) with server-issued _searchmeta/_page continuations, batches PractitionerRole and referenced Location reads by _id, and closes remaining Organization references with direct-GET confirmation of upstream 404s. Complete terminal acquisition, publication, and downstream search readiness require separate verification."},
       "highmark-hm": {"support_level": "acquisition-configured", "access_requirement": "api-key", "requires_registration": true, "reviewed_at": "2026-11-19", "method": "rest", "limitation": "Uses API-key REST transport, gzip, partition-scoped server-issued paging links and durable checkpoints. Search pages are capped at 500 resources. Bounded authenticated reads confirmed plan and role network references. Complete traversal, publication and live network membership require separate verification."},
       "highmark-hmpams": {"support_level": "acquisition-configured", "access_requirement": "api-key", "requires_registration": true, "reviewed_at": "2026-11-19", "method": "rest", "limitation": "Uses API-key REST transport, gzip, partition-scoped server-issued paging links and durable checkpoints. Search pages are capped at 500 resources. Bounded authenticated reads confirmed plan and role network references. Complete traversal, publication and live network membership require separate verification."},
       "highmark-hmwvms": {"support_level": "acquisition-configured", "access_requirement": "api-key", "requires_registration": true, "reviewed_at": "2026-11-19", "method": "rest", "limitation": "Uses API-key REST transport, gzip, partition-scoped server-issued paging links and durable checkpoints. Search pages are capped at 500 resources. Bounded authenticated reads confirmed plan and role network references. Complete traversal, publication and live network membership require separate verification."},
@@ -174,8 +174,15 @@
       "canonical_base": "https://fhir.excellusbcbs.com/fhir/api",
       "classification": "acquisition",
       "launch_mode": "create",
-      "resource_profile": "A2",
-      "resources": ["Organization", "OrganizationAffiliation"]
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
     },
     {
       "entry_id": "iowa-medicaid",

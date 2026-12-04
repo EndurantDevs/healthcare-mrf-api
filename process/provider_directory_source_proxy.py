@@ -129,6 +129,26 @@ def _record_proxy_latency(directory, binding, proxy_id, fetch_result, attempt_el
         )
 
 
+def _is_proxy_403_block(directory, base, url) -> bool:
+    """Identify continuation or partitioned URLs whose HTTP 403 warrants proxy rotation."""
+    if directory._is_humana_continuation_token_url(url):
+        return True
+    if base in {
+        directory.selecthealth.API_BASE,
+        directory.source_selection.bcbs_la.API_BASE,
+        *directory.source_selection.carefirst.API_BASES,
+    }:
+        return directory._has_fhir_continuation_query(url)
+    for module in (
+        directory.source_selection.bcbs_mi,
+        directory.source_selection.excellus,
+        directory.source_selection.medica,
+    ):
+        if base == module.API_BASE:
+            return module.is_partition_or_continuation_url(directory, url)
+    return False
+
+
 def _proxy_deferral(directory, source_record, base, url, fetch_result):
     """Return deferral kind and ISO boundary when one proxy route is rate-limited."""
     status_code, response_payload, error, _elapsed = fetch_result
@@ -136,48 +156,18 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         return "quota", directory._molina_quota_retry_not_before(source_record, status_code, response_payload)
     if error is not None:
         return None, None
-    is_humana_block = status_code == 403 and directory._is_humana_continuation_token_url(url)
-    is_selecthealth_block = (
-        status_code == 403 and base == directory.selecthealth.API_BASE and directory._has_fhir_continuation_query(url)
-    )
-    is_bcbs_la_block = (
-        status_code == 403
-        and base == directory.source_selection.bcbs_la.API_BASE
-        and directory._has_fhir_continuation_query(url)
-    )
-    is_bcbs_mi_block = (
-        status_code == 403
-        and base == directory.source_selection.bcbs_mi.API_BASE
-        and directory.source_selection.bcbs_mi.is_partition_or_continuation_url(directory, url)
-    )
-    is_medica_block = (
-        status_code == 403
-        and base == directory.source_selection.medica.API_BASE
-        and directory.source_selection.medica.is_partition_or_continuation_url(directory, url)
-    )
-    is_carefirst_block = (
-        status_code == 403
-        and base in directory.source_selection.carefirst.API_BASE_SET
-        and directory._has_fhir_continuation_query(url)
-    )
+    is_blocked = status_code == 403 and _is_proxy_403_block(directory, base, url)
     is_throttled = status_code == 429 and base in {
         directory.HUMANA_PROVIDER_DIRECTORY_BASE,
         directory.CIGNA_PROVIDER_DIRECTORY_BASE,
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
+        directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
-    if not (
-        is_humana_block
-        or is_selecthealth_block
-        or is_bcbs_la_block
-        or is_bcbs_mi_block
-        or is_medica_block
-        or is_carefirst_block
-        or is_throttled
-    ):
+    if not (is_blocked or is_throttled):
         return None, None
     delay = directory._source_retry_after_seconds(response_payload, max_delay_seconds=600.0)
     seconds = RATE_LIMIT_PROXY_COOLDOWN_SECONDS if delay is None else max(1.0, float(delay))
@@ -386,6 +376,7 @@ class SourceProxyRun:
                     directory.UHC_PROVIDER_DIRECTORY_BASE,
                     directory.source_selection.bcbs_la.API_BASE,
                     directory.source_selection.bcbs_mi.API_BASE,
+                    directory.source_selection.excellus.API_BASE,
                     directory.source_selection.medica.API_BASE,
                     *directory.source_selection.carefirst.API_BASES,
                 },
