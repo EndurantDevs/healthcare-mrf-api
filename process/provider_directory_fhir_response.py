@@ -98,12 +98,27 @@ class AdaptiveRequestSlots:
         return response
 
 
+def _transient_failure_kind(response: tuple[Any, Any, Any, Any]) -> str:
+    status_code, _payload, error, _elapsed = response
+    if status_code in {503, 504}:
+        return f"transient_http_{status_code}"
+    if _request_timed_out(error):
+        return "transient_timeout"
+    return "transient_other"
+
+
 class _AnthemRequestSlots(AdaptiveRequestSlots):
-    """Halve concurrency on transient throttling with slow-start, burst cooldown, and AIMD recovery."""
+    """Windowed transient tolerance with slow-start, immediate 429/403 backoff, and AIMD recovery."""
 
     INITIAL_SLOW_START_CAP = 16
-    RECOVERY_CLEAN_RESPONSES = 25
+    RECOVERY_CLEAN_RESPONSES = 15
+    RECOVERY_STEP = 2
     REDUCTION_COOLDOWN_SECONDS = 15.0
+    RESPONSE_WINDOW_SIZE = 24
+    MIN_TRANSIENT_SAMPLE = 8
+    TRANSIENT_FAILURE_PERCENT = 25
+    CONSECUTIVE_TRANSIENT_LIMIT = 3
+    MAX_TRANSIENT_FLOOR = 6
 
     def __init__(self, capacity):
         initial_limit = (
@@ -114,34 +129,96 @@ class _AnthemRequestSlots(AdaptiveRequestSlots):
         self.consecutive_clean = 0
         self.last_reduced_at: float | None = None
         self.has_seen_success = False
+        self.waiters = self.started = self.completed = 0
+        self.request_seconds = 0.0
+        self.reductions = self.recoveries = 0
+        self.throttled_responses = self.transient_failures = 0
+        self.transient_by_kind: dict[str, int] = {}
+        self.recent_outcomes = deque(maxlen=self.RESPONSE_WINDOW_SIZE)
+
+    async def __aenter__(self):
+        self.waiters += 1
+        try:
+            return await super().__aenter__()
+        finally:
+            self.waiters -= 1
+
+    def _has_excess_transients(self) -> bool:
+        window = self.recent_outcomes
+        failures = window.count("transient")
+        has_sustained = (
+            len(window) >= self.MIN_TRANSIENT_SAMPLE and failures * 100 >= len(window) * self.TRANSIENT_FAILURE_PERCENT
+        )
+        tail_length = self.CONSECUTIVE_TRANSIENT_LIMIT
+        return has_sustained or list(window)[-tail_length:] == ["transient"] * tail_length
+
+    def _reduce_with_cooldown(self, directory, *, floor: int = 1) -> None:
+        now = directory.time.monotonic()
+        if self.last_reduced_at is not None and now - self.last_reduced_at < self.REDUCTION_COOLDOWN_SECONDS:
+            return
+        if self.limit > floor:
+            self.last_reduced_at = now
+            self.limit = max(floor, self.limit // 2)
+            self.reductions += 1
+        self.recent_outcomes.clear()
 
     async def _record_clean_response(self):
         self.has_seen_success = True
+        self.recent_outcomes.append("healthy")
         if self.limit >= self.capacity:
             return
         self.consecutive_clean += 1
         if self.consecutive_clean < self.RECOVERY_CLEAN_RESPONSES:
             return
         self.consecutive_clean = 0
-        self.limit = min(self.capacity, self.limit + 1)
+        self.limit = min(self.capacity, self.limit + self.RECOVERY_STEP)
+        self.recoveries += 1
         async with self.condition:
             self.condition.notify_all()
 
-    async def send(self, directory, send, _pacing_state):
-        """Apply AIMD concurrency adaptation for long-running Anthem partitioned scans."""
-        response = await send()
-        previous = self.limit
-        is_waf_block = response is not None and response[0] == 403 and self.has_seen_success
-        if _response_limits_concurrency(response) or is_waf_block:
+    async def _record_outcome(self, directory, response) -> None:
+        if response is None:
+            return
+        status_code = response[0]
+        is_waf_block = status_code == 403 and self.has_seen_success
+        retry_after_seconds = (
+            directory._source_retry_after_seconds(response[1])
+            if status_code in {503, 504} and isinstance(response[1], Mapping)
+            else None
+        )
+        has_retry_after = retry_after_seconds is not None and retry_after_seconds > 0
+        if status_code == 429 or is_waf_block or has_retry_after:
+            self.throttled_responses += 1
             self.consecutive_clean = 0
-            now = directory.time.monotonic()
-            if self.last_reduced_at is None or now - self.last_reduced_at >= self.REDUCTION_COOLDOWN_SECONDS:
-                self.last_reduced_at = now
-                self.reduce()
-        elif response is not None and response[0] == 200 and not response[2]:
+            self._reduce_with_cooldown(directory, floor=1)
+        elif _response_limits_concurrency(response):
+            self.transient_failures += 1
+            kind = _transient_failure_kind(response)
+            self.transient_by_kind[kind] = self.transient_by_kind.get(kind, 0) + 1
+            self.consecutive_clean = 0
+            self.recent_outcomes.append("transient")
+            if self._has_excess_transients():
+                transient_floor = min(self.MAX_TRANSIENT_FLOOR, max(1, self.capacity // 4))
+                self._reduce_with_cooldown(directory, floor=transient_floor)
+        elif status_code == 200 and not response[2]:
             await self._record_clean_response()
-        self._log_limit_change(directory, previous)
-        return response
+        else:
+            self.recent_outcomes.append("other")
+
+    async def send(self, directory, send, _pacing_state):
+        """Tolerate isolated transient hiccups while backing off immediately on 429/403 or clusters."""
+        started_at = directory.time.monotonic()
+        self.started += 1
+        response = None
+        try:
+            response = await send()
+            return response
+        finally:
+            self.completed += 1
+            self.request_seconds += max(0.0, directory.time.monotonic() - started_at)
+            previous = self.limit
+            await self._record_outcome(directory, response)
+            self._log_limit_change(directory, previous)
 
 
 class _ProxiedAimdRequestSlots(AdaptiveRequestSlots):
@@ -184,73 +261,9 @@ class _ProxiedAimdRequestSlots(AdaptiveRequestSlots):
 
 
 class _BcbsMiRequestSlots(_AnthemRequestSlots):
-    """Windowed transient tolerance with immediate 429/403 backoff and fast AIMD recovery for BCBSM."""
+    """Windowed transient tolerance with higher slow-start cap for BCBSM."""
 
     INITIAL_SLOW_START_CAP = 24
-    RECOVERY_CLEAN_RESPONSES = 15
-    RECOVERY_STEP = 2
-    RESPONSE_WINDOW_SIZE = 24
-    MIN_TRANSIENT_SAMPLE = 8
-    TRANSIENT_FAILURE_PERCENT = 25
-    CONSECUTIVE_TRANSIENT_LIMIT = 3
-    MAX_TRANSIENT_FLOOR = 6
-
-    def __init__(self, capacity):
-        super().__init__(capacity)
-        self.recent_outcomes = deque(maxlen=self.RESPONSE_WINDOW_SIZE)
-
-    def _has_excess_transients(self) -> bool:
-        window = self.recent_outcomes
-        failures = window.count("transient")
-        has_sustained = (
-            len(window) >= self.MIN_TRANSIENT_SAMPLE and failures * 100 >= len(window) * self.TRANSIENT_FAILURE_PERCENT
-        )
-        tail_length = self.CONSECUTIVE_TRANSIENT_LIMIT
-        return has_sustained or list(window)[-tail_length:] == ["transient"] * tail_length
-
-    def _reduce_with_cooldown(self, directory, *, floor: int = 1) -> None:
-        now = directory.time.monotonic()
-        if self.last_reduced_at is not None and now - self.last_reduced_at < self.REDUCTION_COOLDOWN_SECONDS:
-            return
-        if self.limit > floor:
-            self.last_reduced_at = now
-            self.limit = max(floor, self.limit // 2)
-        self.recent_outcomes.clear()
-
-    async def _record_clean_response(self):
-        self.has_seen_success = True
-        self.recent_outcomes.append("healthy")
-        if self.limit >= self.capacity:
-            return
-        self.consecutive_clean += 1
-        if self.consecutive_clean < self.RECOVERY_CLEAN_RESPONSES:
-            return
-        self.consecutive_clean = 0
-        self.limit = min(self.capacity, self.limit + self.RECOVERY_STEP)
-        async with self.condition:
-            self.condition.notify_all()
-
-    async def send(self, directory, send, _pacing_state):
-        """Tolerate isolated transient hiccups while backing off immediately on 429/403 or clusters."""
-        response = await send()
-        previous = self.limit
-        status_code = response[0] if response is not None else None
-        is_waf_block = status_code == 403 and self.has_seen_success
-        if status_code == 429 or is_waf_block:
-            self.consecutive_clean = 0
-            self._reduce_with_cooldown(directory, floor=1)
-        elif response is not None and _response_limits_concurrency(response):
-            self.consecutive_clean = 0
-            self.recent_outcomes.append("transient")
-            if self._has_excess_transients():
-                transient_floor = min(self.MAX_TRANSIENT_FLOOR, max(1, self.capacity // 4))
-                self._reduce_with_cooldown(directory, floor=transient_floor)
-        elif status_code == 200 and not response[2]:
-            await self._record_clean_response()
-        elif response is not None:
-            self.recent_outcomes.append("other")
-        self._log_limit_change(directory, previous)
-        return response
 
 
 class _OptumRequestSlots(AdaptiveRequestSlots):
@@ -383,13 +396,12 @@ class _OptumRequestSlots(AdaptiveRequestSlots):
 
 
 def request_concurrency_snapshot(source_record: Mapping[str, Any]) -> dict[str, int] | None:
-    """Return numeric Optum transport totals shared by resource views and progress callbacks."""
+    """Return numeric adaptive transport totals shared by resource views and progress callbacks."""
     pacing_state = source_record.get("_provider_directory_request_pacing_state") or {}
-    slots = pacing_state.get("optum_request_slots")
+    slots = pacing_state.get("optum_request_slots") or pacing_state.get("adaptive_request_slots")
     if slots is None or not slots.started:
         return None
-    outage = slots.outage
-    return {
+    snapshot_by_metric = {
         "capacity": slots.capacity,
         "limit": slots.limit,
         "active": slots.started - slots.completed,
@@ -402,6 +414,12 @@ def request_concurrency_snapshot(source_record: Mapping[str, Any]) -> dict[str, 
         "throttled_responses": slots.throttled_responses,
         "transient_failures": slots.transient_failures,
         **slots.transient_by_kind,
+    }
+    outage = getattr(slots, "outage", None)
+    if outage is None:
+        return snapshot_by_metric
+    return {
+        **snapshot_by_metric,
         **outage.http_500_by_family,
         **({"http_500_responses": outage.http_500_responses} if outage.http_500_responses else {}),
         **(
@@ -694,6 +712,8 @@ def _source_response_slots(directory, source_record, url):
     request_slots = slot_map[slot_key]
     if isinstance(request_slots, _OptumRequestSlots):
         pacing_state["optum_request_slots"] = request_slots
+    elif isinstance(request_slots, _AnthemRequestSlots):
+        pacing_state["adaptive_request_slots"] = request_slots
     return pacing_state, request_slots, total_slots
 
 

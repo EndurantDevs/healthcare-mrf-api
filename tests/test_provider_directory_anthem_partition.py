@@ -184,31 +184,128 @@ def test_decoded_body_limit_is_scoped_to_anthem_practitioner_role():
 
 
 @pytest.mark.asyncio
-async def test_anthem_request_slots_halves_on_throttle_and_recovers_after_clean_pages():
-    slots = fhir_response._AnthemRequestSlots(capacity=8)
+async def test_anthem_request_slots_tolerates_isolated_transients_and_recovers():
+    """Isolated 504/timeouts hold concurrency, clusters halve once per cooldown, and clean pages recover."""
+    slots = fhir_response._AnthemRequestSlots(capacity=32)
+    assert slots.limit == 16
     slots.RECOVERY_CLEAN_RESPONSES = 3
     slots.REDUCTION_COOLDOWN_SECONDS = 15.0
 
-    async def send_503():
-        return (503, None, None, 10)
+    async def send_504():
+        return (504, None, None, 10)
+
+    async def send_timeout():
+        return (None, None, "TimeoutError", 10)
 
     async def send_200():
         return (200, {"resourceType": "Bundle"}, None, 10)
 
-    await slots.send(importer, send_503, {})
-    assert slots.limit == 4
-    # Concurrent throttle responses inside the cooldown window must not cascade reductions.
-    await slots.send(importer, send_503, {})
-    assert slots.limit == 4
+    await slots.send(importer, send_200, {})
+    await slots.send(importer, send_504, {})
+    await slots.send(importer, send_200, {})
+    await slots.send(importer, send_timeout, {})
+    assert slots.limit == 16 and slots.reductions == 0
+    assert slots.transient_by_kind == {"transient_http_504": 1, "transient_timeout": 1}
+
+    await slots.send(importer, send_504, {})
+    await slots.send(importer, send_504, {})
+    await slots.send(importer, send_timeout, {})
+    assert slots.limit == 8 and slots.reductions == 1
+    await slots.send(importer, send_504, {})
+    assert slots.limit == 8
+
     await slots.send(importer, send_200, {})
     await slots.send(importer, send_200, {})
-    assert slots.limit == 4
+    assert slots.limit == 8
     await slots.send(importer, send_200, {})
-    assert slots.limit == 5
-    await slots.send(importer, send_200, {})
+    assert slots.limit == 10 and slots.recoveries == 1
+
+
+@pytest.mark.asyncio
+async def test_anthem_request_slots_429_and_transient_floor_snapshot():
+    """HTTP 429 halves toward floor=1 while clustered transients keep the transient floor and telemetry."""
+    slots = fhir_response._AnthemRequestSlots(capacity=32)
+    slots.REDUCTION_COOLDOWN_SECONDS = 15.0
+
+    async def send_429():
+        return (429, None, None, 10)
+
+    async def send_504():
+        return (504, None, None, 10)
+
+    await slots.send(importer, send_429, {})
+    assert slots.limit == 8 and slots.throttled_responses == 1 and slots.reductions == 1
+    await slots.send(importer, send_429, {})
+    assert slots.limit == 8 and slots.throttled_responses == 2
+
     slots.last_reduced_at -= 20.0
-    await slots.send(importer, send_503, {})
-    assert slots.limit == 2 and slots.consecutive_clean == 0
+    for _ in range(3):
+        await slots.send(importer, send_504, {})
+    assert slots.limit == 6 and slots.reductions == 2
+
+    slots.last_reduced_at -= 20.0
+    await slots.send(importer, send_429, {})
+    assert slots.limit == 3 and slots.consecutive_clean == 0 and slots.reductions == 3
+
+    source_by_field = {
+        **_source(),
+        "_provider_directory_request_pacing_state": {"adaptive_request_slots": slots},
+    }
+    snapshot = fhir_response.request_concurrency_snapshot(source_by_field)
+    assert snapshot is not None
+    assert snapshot["capacity"] == 32 and snapshot["limit"] == 3 and snapshot["active"] == 0
+    assert snapshot["started"] == snapshot["completed"] == 6
+    assert snapshot["throttled_responses"] == 3 and snapshot["transient_failures"] == 3
+    assert snapshot["transient_http_504"] == 3
+
+
+@pytest.mark.asyncio
+async def test_anthem_request_slots_retry_after_requires_positive_delay():
+    """Zero or expired Retry-After headers stay in the transient window; positive delays halve immediately."""
+    slots = fhir_response._AnthemRequestSlots(capacity=32)
+    slots.REDUCTION_COOLDOWN_SECONDS = 15.0
+
+    async def send_503_zero():
+        return (503, {importer.SOURCE_RETRY_AFTER_FIELD: "0"}, None, 10)
+
+    async def send_504_expired():
+        return (504, {importer.SOURCE_RETRY_AFTER_FIELD: "Thu, 01 Jan 1970 00:00:00 GMT"}, None, 10)
+
+    async def send_503_positive():
+        return (503, {importer.SOURCE_RETRY_AFTER_FIELD: "2"}, None, 10)
+
+    await slots.send(importer, send_503_zero, {})
+    await slots.send(importer, send_504_expired, {})
+    assert slots.limit == 16 and slots.throttled_responses == 0 and slots.transient_failures == 2
+
+    await slots.send(importer, send_503_positive, {})
+    assert slots.limit == 8 and slots.throttled_responses == 1 and slots.reductions == 1
+
+
+@pytest.mark.asyncio
+async def test_anthem_source_response_slots_exposes_live_concurrency_snapshot(monkeypatch):
+    """Paced Anthem sends register slots in pacing_state so progress views expose live limits."""
+    source_by_field = {**_source(), "_provider_directory_request_pacing_state": {}}
+    assert fhir_response.request_concurrency_snapshot(source_by_field) is None
+
+    async def send_ok(_source_record, _url, *, timeout):
+        return (200, {"resourceType": "Bundle"}, None, 12)
+
+    monkeypatch.setattr(importer.source_selection, "uses_credentialed_rest_transport", lambda *_a: False)
+    monkeypatch.setattr(importer, "_fetch_source_json_unpaced", send_ok)
+    async with importer._source_http_session_scope(force=True, request_concurrency=32):
+        response = await fhir_response.fetch_paced_source_response(
+            importer,
+            source_by_field,
+            f"{BASE}/PractitionerRole?_count=1000&_sort=_id",
+            timeout=30,
+        )
+    assert response[0] == 200
+    snapshot = fhir_response.request_concurrency_snapshot(source_by_field)
+    assert snapshot is not None
+    assert snapshot["capacity"] == 32
+    assert snapshot["limit"] == 16
+    assert snapshot["started"] == 1 and snapshot["completed"] == 1 and snapshot["active"] == 0
 
 
 def test_network_and_bidirectional_url_and_boundary_validation():
