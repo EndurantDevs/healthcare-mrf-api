@@ -28,6 +28,7 @@ from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
+from process import provider_directory_hmsa as hmsa
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -84,6 +85,7 @@ def full_refresh_page_counts(directory):
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
+        hmsa.API_BASE: hmsa.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -106,6 +108,7 @@ def resource_timeout_mins(directory):
             for base in carefirst.API_BASES
             for resource_type in carefirst.RESOURCES
         },
+        **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -1555,6 +1558,8 @@ def normalize_resource_and_url(
         return bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
     if carefirst.lob_for_source_id(source_id) is not None:
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == hmsa.SOURCE_ID:
+        return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 

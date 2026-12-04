@@ -869,5 +869,139 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Organization"
     }
+  },
+  {
+    "id": "hmsa-public-provider-directory",
+    "org_name": "Hawaii Medical Service Association",
+    "plan_name": null,
+    "api_base": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory",
+    "source": "https://hmsa.com/help-center/developing-a-mobile-health-app/",
+    "source_url": "https://hmsa.com/help-center/developing-a-mobile-health-app/",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "HMSA (Blue Cross and Blue Shield of Hawaii) public Plan-Net Provider Directory FHIR R4 endpoint; versioned InterSystems HealthShare searches cap at 1,000 results and use adaptive half-open _lastUpdated partitions with 100-row pages and post-scan network Organization closure.",
+    "endpoint_organization": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/Organization",
+    "endpoint_location": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/Location",
+    "endpoint_practitioner": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/Practitioner",
+    "endpoint_healthcare_service": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/HealthcareService",
+    "endpoint_practitioner_role": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/PractitionerRole",
+    "endpoint_insurance_plan": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/InsurancePlan",
+    "endpoint_organization_affiliation": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/OrganizationAffiliation",
+    "endpoint_endpoint": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory",
+      "provider_directory_confirmed_metadata_url": "https://io-api.hmsa-services.com:9443/fhir/r4/providerdirectory/metadata",
+      "provider_directory_confirmed_catalog_url": "https://hmsa.com/help-center/developing-a-mobile-health-app/",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole",
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole",
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "Location": 100,
+        "Practitioner": 100,
+        "HealthcareService": 100,
+        "PractitionerRole": 100,
+        "InsurancePlan": 100,
+        "OrganizationAffiliation": 100,
+        "Endpoint": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole",
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 8,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_last_updated_partition_acquisition": {
+        "enabled": true,
+        "resources": {
+          "Organization": {
+            "start": "1900-01-01T00:00:00Z",
+            "end": "resolved_now",
+            "ceiling": 800,
+            "minimum_width_seconds": 1,
+            "boundary_precision_seconds": 1,
+            "page_count": 100,
+            "volatile_metadata_paths": [],
+            "versioned_search_limit": 1000
+          },
+          "Location": {
+            "start": "1900-01-01T00:00:00Z",
+            "end": "resolved_now",
+            "ceiling": 800,
+            "minimum_width_seconds": 1,
+            "boundary_precision_seconds": 1,
+            "page_count": 100,
+            "volatile_metadata_paths": [],
+            "versioned_search_limit": 1000
+          },
+          "Practitioner": {
+            "start": "1900-01-01T00:00:00Z",
+            "end": "resolved_now",
+            "ceiling": 800,
+            "minimum_width_seconds": 1,
+            "boundary_precision_seconds": 1,
+            "page_count": 100,
+            "volatile_metadata_paths": [],
+            "versioned_search_limit": 1000
+          },
+          "HealthcareService": {
+            "start": "1900-01-01T00:00:00Z",
+            "end": "resolved_now",
+            "ceiling": 800,
+            "minimum_width_seconds": 1,
+            "boundary_precision_seconds": 1,
+            "page_count": 100,
+            "volatile_metadata_paths": [],
+            "versioned_search_limit": 1000
+          },
+          "PractitionerRole": {
+            "start": "1900-01-01T00:00:00Z",
+            "end": "resolved_now",
+            "ceiling": 800,
+            "minimum_width_seconds": 1,
+            "boundary_precision_seconds": 1,
+            "page_count": 100,
+            "volatile_metadata_paths": [],
+            "versioned_search_limit": 1000
+          }
+        }
+      }
+    }
   }
 ]

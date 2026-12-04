@@ -1714,7 +1714,17 @@ normalized into canonical network references; on `carefirst-dsnp` and
 `carefirst-chpmd`, checksum-validated 10-digit `PRN` identifiers are projected
 to standard US NPI identifiers and each `PractitionerRole` receives the
 canonical LOB network reference, with canonical `plannet-Network` organizations
-persisted at reference closure.
+persisted at reference closure. The Hawaii Medical Service Association (`hmsa`)
+public Plan-Net FHIR R4 directory on port 9443 enforces a 1,000-result
+`SearchTooCostly` search cap with 100-row `page`/`queryId` continuations across
+its `R8` collections; its five populated collections (`Organization`, `Location`,
+`Practitioner`, `HealthcareService`, and `PractitionerRole`) use the shared
+versioned capped `_lastUpdated` partition strategy (ceiling 800, 1-second
+minimum width, twin content passes, and pre/post census verification),
+checksum-validated `HMSA-<NPI>` Organization IDs are projected to standard US
+NPI identifiers, flat `newpatients` extensions are normalized, and missing
+`plannet-Network` Organizations referenced by `PractitionerRole` are closed
+after completed scans.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
