@@ -708,3 +708,22 @@ async def test_frozen_reader_pool_parallelizes_stage3_validate_storage_and_conte
         seq_proof.resource_counts,
     )
     assert case.database.engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_idle_timeout_guard_survives_limit(intake_case):
+    """Verify SET LOCAL idle_in_transaction_session_timeout = '0' keeps long CPU-bound tx alive."""
+    import asyncio
+
+    import asyncpg
+
+    dsn = intake_case.database.engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute("SET idle_in_transaction_session_timeout = '100ms'")
+        async with conn.transaction(isolation="repeatable_read"):
+            await stage2_parallel.disable_idle_in_transaction_timeout(conn)
+            await asyncio.sleep(0.25)
+            assert await conn.fetchval("SELECT 1") == 1
+    finally:
+        await conn.close()

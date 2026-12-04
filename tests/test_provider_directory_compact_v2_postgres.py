@@ -219,6 +219,49 @@ async def _assert_v2_tamper_and_bounds(connection, tables):
         )
 
 
+async def test_v2_reference_set_relational_edges():
+    """Verify relational set validation across empty arrays, duplicates, JSON escapes, and tamper cases."""
+    special_ref = 'HealthcareService/quote"slash\\comma,1'
+    edge_observations = [
+        {
+            **resource("role-edge-1", healthcare_service_refs=[special_ref, special_ref], network_refs=[]),
+            "resource_type": "PractitionerRole",
+        },
+        {
+            **resource("role-edge-2", healthcare_service_refs=[], network_refs=["Organization/net-1"]),
+            "resource_type": "PractitionerRole",
+        },
+    ]
+    tamper_statements = (
+        "UPDATE compact_v2_test.sets SET set_hash=decode(repeat('00',32),'hex') WHERE cardinality(token_ids)=0",
+        "UPDATE compact_v2_test.sets SET token_ids=array_append(token_ids,999999) WHERE cardinality(token_ids)>0",
+        "UPDATE compact_v2_test.sets SET token_ids=ARRAY[token_ids[1],NULL] WHERE cardinality(token_ids)>0",
+        "INSERT INTO compact_v2_test.sets "
+        "SELECT 'dataset',9999,sha256(convert_to('[\"Organization/net-1\",\"Organization/net-1\"]','UTF8')),"
+        "ARRAY[token_id,token_id] FROM compact_v2_test.reference_tokens "
+        "WHERE reference_text='Organization/net-1'",
+    )
+    async with _v2_storage() as (connection, tables):
+        async with connection.transaction():
+            await compact.append_compact_payload_batch(
+                connection,
+                tables,
+                edge_observations,
+                dataset_id="dataset",
+                batch_ordinal=1,
+                format_id=compact.COMPACT_V2_FORMAT,
+            )
+        alias_sql = f"SELECT * FROM {tables.relation('aliases')}"
+        await compact_v2.validate_v2_storage(connection, tables, alias_sql, "dataset")
+
+        for statement in tamper_statements:
+            async with connection.transaction():
+                await connection.execute(statement)
+                with pytest.raises(candidate.GenericCandidateError, match="compact_reference_changed"):
+                    await compact_v2.validate_v2_storage(connection, tables, alias_sql, "dataset")
+                await connection.execute("ROLLBACK")
+
+
 async def test_compact_v2_roundtrip_cache_replay_and_tamper():
     """Verify lossless v2 round-trip, rollback-safe cache replay, and set-based tamper detection."""
     sample_rows = _sample_observations()

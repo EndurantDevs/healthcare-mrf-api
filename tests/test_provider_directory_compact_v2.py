@@ -365,3 +365,22 @@ async def test_v2_token_cache_fast_path_and_capped_body_miss(monkeypatch):
     assert loc_by_hash == {hit_hash: (0, 0)}
     assert unchecked_by_hash == {miss_hash: '{"b":2}'}
     assert pending_by_hash == {}
+
+
+@pytest.mark.asyncio
+async def test_relational_token_validation_avoids_jsonb_agg():
+    """Keep compact-v2 and shared-body token validation purely relational without 256 MB JSONB caps."""
+    from process import provider_directory_compact_source_completion as compact_completion
+
+    tables = _v2_tables(with_index=True)
+    connection = AsyncMock()
+    connection.fetchval.return_value = False
+    await compact_v2.validate_v2_storage(connection, tables, f"SELECT * FROM {tables.relation('aliases')}", "dataset")
+    emitted_queries = [call.args[0] for call in connection.fetchval.await_args_list]
+    assert emitted_queries
+    assert all("jsonb_object_agg" not in sql for sql in emitted_queries)
+    assert any("to_jsonb(t.reference_text)::text" in sql for sql in emitted_queries)
+
+    chunk_sql = compact_completion._shared_body_tid_chunk_sql('"s"."rt"', '"s"."sb"', " AND ctid<$2::text::tid")
+    assert "jsonb_object_agg" not in chunk_sql
+    assert "to_jsonb(t.reference_text)::text" in chunk_sql
