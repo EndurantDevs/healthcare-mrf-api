@@ -27,6 +27,8 @@ from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
+from process import provider_directory_excellus as excellus
+from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
@@ -46,6 +48,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
     *carefirst.API_BASES,
+    excellus.API_BASE,
     medica.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
@@ -88,6 +91,7 @@ def full_refresh_page_counts(directory):
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
+        excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
@@ -111,6 +115,9 @@ def resource_timeout_mins(directory):
             (base, resource_type): carefirst.REQUEST_TIMEOUT_SECONDS
             for base in carefirst.API_BASES
             for resource_type in carefirst.RESOURCES
+        },
+        **{
+            (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
         },
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
@@ -409,6 +416,7 @@ def requires_verified_session(directory, source_record):
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
         or is_credentialed_rest_source(directory, source_record)
+        or excellus.is_source(directory, source_record)
         or directory._source_metadata(source_record).get("provider_directory_pagination_same_collection") is True
     )
 
@@ -428,6 +436,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         directory.uhc_scan.request_concurrency(directory, source_records),
         directory.anthem.request_concurrency(directory, source_records),
         bcbs_mi.request_concurrency(directory, source_records),
+        excellus.request_concurrency(directory, source_records),
         medica.request_concurrency(directory, source_records),
     )
     async with directory._source_http_session_scope(
@@ -1209,6 +1218,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
         or carefirst.is_source(directory, source_record)
+        or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
     )
 
@@ -1223,6 +1233,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await bcbs_mi.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if carefirst.is_source(directory, source_record):
         return await carefirst.fetch_json(directory, source_record, url, timeout=timeout)
+    if excellus.is_source(directory, source_record):
+        return await excellus.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if medica.is_source(directory, source_record):
         return await medica.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
@@ -1604,4 +1616,8 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         from process import provider_directory_medica_partition as medica_partition
 
         return await medica_partition.maybe_fetch_resource_rows(directory, **request_fields)
+    if excellus.is_source(directory, request_fields["source_record"]):
+        return await excellus_partition.maybe_fetch_partitioned(
+            directory, excellus_partition.ExcellusPartitionRequest(**request_fields)
+        )
     return await bcbs_mi.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)

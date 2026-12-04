@@ -23,11 +23,17 @@ def _config(source_record):
 
 
 def is_registered_origin(source_record):
-    """Recognize the source or an attempted use of its traversal configuration."""
-    return (
-        source_record.get("source_id") == SOURCE_ID
-        or API_BASE in (source_record.get("api_base"), source_record.get("canonical_api_base"))
-        or _config(source_record) is not None
+    """Recognize the legacy network-snapshot configuration without blocking full A6 acquisition."""
+    from process.provider_directory_fhir import _source_metadata
+
+    metadata = _source_metadata(source_record)
+    if metadata.get(METADATA_KEY) is not None:
+        return True
+    if metadata.get("provider_directory_coverage_mode") == "full":
+        return False
+    return source_record.get("source_id") == SOURCE_ID or API_BASE in (
+        source_record.get("api_base"),
+        source_record.get("canonical_api_base"),
     )
 
 

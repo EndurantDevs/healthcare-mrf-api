@@ -30,8 +30,6 @@ from process import united_concordia_dental_directory_integration as united_conc
 from process import unum_vision_directory_integration as unum_vision_directory
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
 from process.delta_dental_directory_json import SOURCE_ID as DELTA_DENTAL_SOURCE_ID
-from process.provider_directory_network_traversal import API_BASE as NETWORK_SNAPSHOT_API_BASE
-from process.provider_directory_network_traversal import SOURCE_ID as NETWORK_SNAPSHOT_SOURCE_ID
 from process.provider_directory_publication_catalog_authority import (
     canonical_manifest_digest,
 )
@@ -45,9 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "specs/provider_directory_endpoint_acquisition_manifest.json"
 RUNNABLE_CLASSIFICATIONS = frozenset({"acquisition", "bulk_acquisition"})
 # These sources can publish an acquisition before separate Profile qualification.
-PROFILE_OPT_IN_SOURCES = frozenset(
-    {"cms-npd", VSP_DIRECTORY_SOURCE_ID, "pdfhir_0b5cfd565c53364a73981dcb", NETWORK_SNAPSHOT_SOURCE_ID}
-)
+PROFILE_OPT_IN_SOURCES = frozenset({"cms-npd", VSP_DIRECTORY_SOURCE_ID, "pdfhir_0b5cfd565c53364a73981dcb"})
 PUBLIC_ENTRY_FIELDS = (
     "entry_id",
     "display_name",
@@ -95,11 +91,6 @@ def _public_catalog_entry(
         documented_resources if documented_resources is not None else executable_resources or []
     )
     catalog_entry_by_field["runnable"] = is_runnable
-    if source_ids == [NETWORK_SNAPSHOT_SOURCE_ID]:
-        catalog_entry_by_field["coverage_warning"] = (
-            "Networks discovered in the FHIR directory and their institutional affiliations. "
-            "Commercial market coverage and individual clinician membership are unverified."
-        )
     if any(acquisition_coverage_blocked_reason(source_id) for source_id in source_ids):
         catalog_entry_by_field["acquisition_blocked_reason"] = "upstream_search_window_incomplete"
         catalog_entry_by_field["coverage_warning"] = MICHIGAN_COVERAGE_WARNING
@@ -306,10 +297,6 @@ def provider_directory_source_catalog(
     required_profile_source_ids = (runnable_source_ids - PROFILE_OPT_IN_SOURCES) | nonrunnable_profile_source_ids
     if required_profile_source_ids != profile_source_ids - PROFILE_OPT_IN_SOURCES:
         raise RuntimeError("provider_directory_profile_source_catalog_drift")
-    if NETWORK_SNAPSHOT_SOURCE_ID in runnable_source_ids and not has_fresh_source_route(
-        NETWORK_SNAPSHOT_SOURCE_ID, NETWORK_SNAPSHOT_API_BASE
-    ):
-        catalog_items = [entry for entry in catalog_items if entry["source_ids"] != [NETWORK_SNAPSHOT_SOURCE_ID]]
     if manifest_path == DEFAULT_MANIFEST:
         _append_locator_sources(catalog_items)
     _append_observation_entries(catalog_items, manifest.get("observation_entries", []))

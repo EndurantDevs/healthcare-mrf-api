@@ -29,9 +29,10 @@ def test_rendered_support_matrix_represents_each_manifest_entry_once():
     assert "Cigna (`cigna`) | Acquisition-configured | None | REST" in rendered_document
     assert (
         "Excellus BlueCross BlueShield (`excellus-provider-directory`) | Acquisition-configured | None | REST | "
-        "Organization, OrganizationAffiliation | https://fhir.excellusbcbs.com/fhir/api" in rendered_document
+        "InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole | "
+        "https://fhir.excellusbcbs.com/fhir/api" in rendered_document
     )
-    assert "Commercial market coverage and individual clinician membership are unverified" in rendered_document
+    assert "six populated Plan-Net collections" in rendered_document
     assert (
         "Michigan (`michigan`) | Acquisition-configured | None | REST | Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole"
         in rendered_document

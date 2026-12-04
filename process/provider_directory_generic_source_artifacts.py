@@ -11,6 +11,7 @@ from uuid import uuid4
 from process import provider_directory_anthem as anthem
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_cigna as cigna
+from process import provider_directory_excellus as excellus
 from process import provider_directory_generic_source_policy as source
 from process import provider_directory_network_snapshot_scope as network_scope
 from process import provider_directory_profile_source_inputs as inputs
@@ -257,6 +258,7 @@ async def import_resources_with_source_session(directory, source_records, rest_p
                     bcbs_mi.request_concurrency(directory, source_records),
                     directory.source_selection.medica.request_concurrency(directory, source_records),
                     cigna.request_concurrency(directory, source_records),
+                    excellus.request_concurrency(directory, source_records),
                 ),
                 source_concurrency=max(1, min(len(source_records), options.get("source_concurrency", 1))),
             ):
