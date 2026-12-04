@@ -241,7 +241,9 @@ async def _prepare_direct_typed_provider_only(connection, relation, recipes, sta
     matches.require_ready(matches.address_source, approved)
     typed_arms = [f"SELECT {COLUMNS} FROM {mapping.relation('provider_only')}" for mapping in matches.mappings]
     native_arms, native_ids = await _native_provider_only_arms(connection, recipes, stage, control_schema)
-    all_arms = [*typed_arms, *native_arms]
+    carried_po = getattr(getattr(stage, "network_preservation", None), "provider_only_table", None)
+    carried_arms = [f"SELECT {COLUMNS} FROM {carried_po}"] if carried_po is not None else []
+    all_arms = [*typed_arms, *native_arms, *carried_arms]
     if all_arms:
         union_sql = " UNION ALL ".join(all_arms)
         statement = f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {COLUMNS} FROM ({union_sql}) combined"
@@ -771,6 +773,11 @@ async def _append_typed_staged_sources(
             f"INSERT INTO {expected}({COLUMNS}) SELECT {COLUMNS} FROM "
             + mapping.relation("provider_only")
             + conflict_clause
+        )
+    carried_po = getattr(getattr(stage, "network_preservation", None), "provider_only_table", None)
+    if carried_po is not None:
+        await connection.execute(
+            f"INSERT INTO {expected}({COLUMNS}) SELECT {COLUMNS} FROM {carried_po}{conflict_clause}"
         )
     recipes_by_sha = {
         hashlib.sha256(canonical_registry_source_recipes((recipe,)).encode()).hexdigest(): recipe for recipe in recipes

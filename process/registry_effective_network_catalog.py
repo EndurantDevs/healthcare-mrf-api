@@ -276,7 +276,7 @@ def _catalog_ctes(control, catalog, generation, revision, *, selected_networks=N
         network_filter = f"AND n.network_id=ANY({selected_networks})"
         effective_filter = f"AND coalesce(o.network_id,b.network_id)=ANY({selected_networks})"
     return f"""{_manual_catalog_cte(control, revision, record_kinds=record_kinds)}, {keys}imported AS MATERIALIZED (
-      SELECT b.*,s.descriptor_json->'source_aliases' AS source_aliases
+      SELECT b.*,coalesce(s.descriptor_json->'source_aliases',jsonb_build_array(b.source_id)) AS source_aliases
       FROM {imported_bindings}
       LEFT JOIN ONLY {catalog}.registry_fhir_catalog_source s
         ON s.source_generation=split_part(b.document_json->>'evidence_id',':',1)
