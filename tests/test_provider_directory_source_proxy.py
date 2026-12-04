@@ -1275,3 +1275,48 @@ async def test_carefirst_proxy_headers_and_deferrals(monkeypatch):
         assert bare_result[:3] == (403, None, None)
         assert len(session.requests) == 1
         assert run.bindings[lob.source_id].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+async def test_medica_proxy_gzip_and_partition_rotation(monkeypatch):
+    medica_base = importer.source_selection.medica.API_BASE
+    medica_source_by_field = {
+        "source_id": "synthetic-medica",
+        "canonical_api_base": medica_base,
+        "api_base": medica_base,
+        "auth_type": "none",
+    }
+    partition_url = f"{medica_base}/PractitionerRole?network=Organization/network-CNAT&_count=100"
+    _configure_source_proxy(monkeypatch, medica_source_by_field)
+    async with scope(
+        monkeypatch,
+        [(403, None), (429, {importer.SOURCE_RETRY_AFTER_FIELD: "30"}), (200, BUNDLE)],
+        [medica_source_by_field],
+    ) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(medica_source_by_field, partition_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert all(
+            "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
+        )
+        cooldowns = run.bindings[medica_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 2
+
+
+@pytest.mark.asyncio
+async def test_medica_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
+    medica_base = importer.source_selection.medica.API_BASE
+    medica_source_by_field = {
+        "source_id": "synthetic-medica",
+        "canonical_api_base": medica_base,
+        "api_base": medica_base,
+        "auth_type": "none",
+    }
+    bare_url = f"{medica_base}/Organization?_count=100"
+    _configure_source_proxy(monkeypatch, medica_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [medica_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(medica_source_by_field, bare_url, timeout=2)
+        assert fetch_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[medica_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
