@@ -4,7 +4,7 @@
 import hashlib
 import os
 import re
-from urllib.parse import parse_qsl, quote, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 API_BASE = "https://totalview.healthos.elevancehealth.com/resources/unregistered/api/v1/fhir/cms_mandate/mcd"
 TOKEN_URL = "https://totalview.healthos.elevancehealth.com/client.oauth2/unregistered/api/v1/token"
@@ -149,6 +149,34 @@ def _checked_query(
 
 def _page_query(url: str, resource_type: str, page_count_cap: int) -> dict[str, str]:
     return _checked_query(url, resource_type, page_count_cap)
+
+
+def halved_page_count_url(
+    url: str,
+    resource_type: str,
+    page_count_cap: int,
+    *,
+    expected_sort: str = "_id",
+    required_extra: dict[str, str] | None = None,
+) -> str | None:
+    """Return the validated Anthem page URL with `_count` halved, or None when already 1."""
+    query_by_name = _checked_query(
+        url,
+        resource_type,
+        page_count_cap,
+        expected_sort=expected_sort,
+        required_extra=required_extra,
+    )
+    current_count = int(query_by_name["_count"])
+    if current_count <= 1:
+        return None
+    halved_count = max(1, current_count // 2)
+    parts = urlsplit(url)
+    updated_pairs = [
+        (key, str(halved_count) if key == "_count" else value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True)
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(updated_pairs), ""))
 
 
 def _continuation_query(

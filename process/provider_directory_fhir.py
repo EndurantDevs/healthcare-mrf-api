@@ -39616,10 +39616,7 @@ def _source_fetch_retry_attempts() -> int:
     return max(1, _env_int("HLTHPRT_PROVIDER_DIRECTORY_FETCH_ATTEMPTS", 3))
 
 
-def _is_transient_source_fetch_failure(
-    status_code: int | None,
-    fetch_error: str | None,
-) -> bool:
+def _is_transient_source_fetch_failure(status_code: int | None, fetch_error: str | None) -> bool:
     if fetch_error:
         return fetch_error not in {
             AETNA_RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR,
@@ -39627,6 +39624,7 @@ def _is_transient_source_fetch_failure(
             CIGNA_AMBIGUOUS_EMPTY_CONTINUATION_ERROR,
             SOURCE_QUOTA_EXHAUSTED_ERROR,
             "provider_directory_credentials_unavailable",
+            *fhir_response.OVERSIZED_RESPONSE_ERRORS,
         }
     return status_code in SOURCE_TRANSIENT_HTTP_STATUSES
 

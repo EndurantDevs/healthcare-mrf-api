@@ -997,3 +997,22 @@ async def test_bcbs_mi_canceled_retry_refuses_changed_or_active_authority(monkey
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "failed"
     assert all(method == "GET" for method, _path, _body in calls)
+
+
+def test_anthem_retry_wait_scan_admitted():
+    """Admit stopped scan snapshots paused in retry_wait while rejecting malformed wait states."""
+    from api.provider_directory_rooted_source_retry import _is_valid_anthem_scan
+
+    valid_wait_by_field = {
+        "error": "source_fetch_error",
+        "state": "retry_wait",
+        "attempt": 2,
+        "complete": False,
+        "rows_processed": 1000,
+        "pages_processed": 1,
+    }
+    assert _is_valid_anthem_scan(valid_wait_by_field)
+    assert not _is_valid_anthem_scan({**valid_wait_by_field, "attempt": 1})
+    assert not _is_valid_anthem_scan({**valid_wait_by_field, "error": None})
+    assert not _is_valid_anthem_scan({**valid_wait_by_field, "error": "   "})
+    assert not _is_valid_anthem_scan({**valid_wait_by_field, "complete": True})
