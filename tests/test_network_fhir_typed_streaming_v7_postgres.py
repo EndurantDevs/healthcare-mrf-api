@@ -220,11 +220,18 @@ def _make_export_and_origin(source_id, dataset_id, witness_rows, *, page_size=4)
 
     @asynccontextmanager
     async def source_export(**_selection):
+        active_streams = set()
+
         async def _pages():
+            token = object()
+            active_streams.add(token)
             for start in range(0, len(witness_rows), page_size):
                 yield tuple(witness_rows[start : start + page_size])
+            active_streams.discard(token)
 
         yield {"contract": CONTRACT, "origin": origin, "resources": _pages}
+        if active_streams:
+            raise ValueError("fhir_source_worker_catalog_source_stream_incomplete")
 
     return source_export, origin, profile
 
@@ -357,10 +364,12 @@ async def test_v7_streaming_capture_matches_v6_and_replay_and_mapping(source_id,
 
 @pytest.mark.asyncio
 async def test_v7_streaming_falls_back_on_dict_payload():
-    """Pages with non-string payload dicts return None from streaming capture so v6 handles them cleanly."""
+    """Pages with non-string payload dicts unwind strict Source exports cleanly and return None for v6 fallback."""
     dataset_id = "dataset-" + uuid4().hex[:8]
     witness_rows = _build_fixture_rows(dataset_id, as_string=False)
-    source_export, origin, profile = _make_export_and_origin("pdfhir_fallback_source", dataset_id, witness_rows)
+    source_export, origin, profile = _make_export_and_origin(
+        "pdfhir_fallback_source", dataset_id, witness_rows, page_size=2
+    )
     streamed = await streaming_mod.stream_typed_source_hyperedges(
         source_export,
         source_profile=profile,
