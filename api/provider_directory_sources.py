@@ -17,6 +17,7 @@ from api.provider_directory_source_worker import has_fresh_source_route, is_delt
 from process import ameritas_directory_integration as ameritas_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
+from process import cofinity_directory_integration as cofinity_directory
 from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
@@ -247,6 +248,12 @@ _LOCATOR_SOURCE_SPECS = (
         "canopy-dental",
         "Canopy Insurance Dental",
         "Commercial dental provider directory covering published DenteMax Plus and DentaNet networks.",
+    ),
+    (
+        cofinity_directory,
+        "cofinity",
+        "Cofinity",
+        "Commercial PPO provider directory covering Cofinity participating clinicians and facilities.",
     ),
 )
 

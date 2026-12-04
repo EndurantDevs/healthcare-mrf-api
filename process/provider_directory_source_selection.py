@@ -16,6 +16,7 @@ from typing import Any
 from process import ameritas_directory_integration as ameritas_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
+from process import cofinity_directory_integration as cofinity_directory
 from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import guardian_directory_integration as guardian_directory
@@ -533,6 +534,7 @@ LOCATOR_ADAPTERS = (
     unum_vision_directory,
     truassure_dental_directory,
     canopy_dental_directory,
+    cofinity_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
