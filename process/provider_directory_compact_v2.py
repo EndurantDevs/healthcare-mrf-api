@@ -1163,6 +1163,37 @@ async def _validate_v2_shared_index(connection, sb, si, dataset_id):
     storage._require(not invalid_shared, "compact_shared_body_changed")
 
 
+async def _validate_v2_reference_sets(connection, rs, rt, alias_sql, dataset_id):
+    """Verify every reference set is used, well-shaped, and matches its token hash without JSONB limits."""
+    from process import provider_directory_generic_source_storage as storage
+
+    invalid_usage = await connection.fetchval(
+        f"WITH aliases AS ({alias_sql}),uses AS ("
+        "SELECT DISTINCT a.dataset_id,v.set_id FROM aliases a "
+        "CROSS JOIN LATERAL (VALUES (a.service_set_id),(a.network_set_id)) v(set_id) "
+        "WHERE v.set_id IS NOT NULL) "
+        f"SELECT EXISTS(SELECT FROM {rs} s LEFT JOIN uses u USING(dataset_id,set_id) "
+        "WHERE s.dataset_id<>$1 OR u.set_id IS NULL "
+        "OR coalesce(array_ndims(s.token_ids),1)<>1 OR array_position(s.token_ids,NULL) IS NOT NULL)",
+        dataset_id,
+    )
+    storage._require(not invalid_usage, "compact_reference_changed")
+    invalid_hashes = await connection.fetchval(
+        "WITH enc AS ("
+        "SELECT s.dataset_id,s.set_id,count(t.token_id) AS matched,"
+        "convert_to('['||coalesce(string_agg(to_jsonb(t.reference_text)::text,',' ORDER BY e.ordinal),'')||']','UTF8') "
+        f"AS ref_bytes FROM {rs} s "
+        "CROSS JOIN LATERAL unnest(s.token_ids) WITH ORDINALITY e(token_id,ordinal) "
+        f"LEFT JOIN {rt} t ON t.dataset_id=$1 AND t.token_id=e.token_id "
+        "GROUP BY s.dataset_id,s.set_id) "
+        f"SELECT EXISTS(SELECT FROM {rs} s LEFT JOIN enc USING(dataset_id,set_id) "
+        "WHERE coalesce(enc.matched,0) IS DISTINCT FROM cardinality(s.token_ids) "
+        "OR s.set_hash<>sha256(coalesce(enc.ref_bytes,'[]'::bytea)))",
+        dataset_id,
+    )
+    storage._require(not invalid_hashes, "compact_reference_changed")
+
+
 async def validate_v2_storage(connection, tables, alias_sql, dataset_id):
     """Verify complete compact-v2 integrity with set-based SQL anti-joins (zero FKs/triggers)."""
     from process import provider_directory_generic_source_storage as storage
@@ -1178,27 +1209,7 @@ async def validate_v2_storage(connection, tables, alias_sql, dataset_id):
         dataset_id,
     )
     storage._require(not invalid_tokens, "compact_reference_changed")
-    invalid_sets = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}),uses AS MATERIALIZED ("
-        "SELECT dataset_id,service_set_id AS set_id FROM aliases WHERE service_set_id IS NOT NULL "
-        "UNION SELECT dataset_id,network_set_id AS set_id FROM aliases WHERE network_set_id IS NOT NULL), "
-        f"token_map AS MATERIALIZED (SELECT coalesce(jsonb_object_agg(token_id::text,reference_text),'{{}}'::jsonb) "
-        f"AS refs FROM {rt} WHERE dataset_id=$1), "
-        "checked AS (SELECT s.dataset_id,s.set_id,s.set_hash,s.token_ids,u.set_id AS used_id,"
-        "enc.matched,enc.ref_bytes "
-        f"FROM {rs} s LEFT JOIN uses u USING(dataset_id,set_id) CROSS JOIN token_map tm "
-        "CROSS JOIN LATERAL ("
-        "SELECT count(ref) AS matched,"
-        "convert_to('['||coalesce(string_agg(ref::text,',' ORDER BY ordinal),'')||']','UTF8') AS ref_bytes "
-        "FROM (SELECT e.ordinal,tm.refs->(e.token_id::text) AS ref "
-        "FROM unnest(s.token_ids) WITH ORDINALITY e(token_id,ordinal)) looked_up) enc) "
-        "SELECT count(*) FILTER (WHERE dataset_id<>$1 OR used_id IS NULL "
-        "OR coalesce(array_ndims(token_ids),1)<>1 OR array_position(token_ids,NULL) IS NOT NULL "
-        "OR matched IS DISTINCT FROM cardinality(token_ids) "
-        "OR set_hash<>sha256(ref_bytes))>0 FROM checked",
-        dataset_id,
-    )
-    storage._require(not invalid_sets, "compact_reference_changed")
+    await _validate_v2_reference_sets(connection, rs, rt, alias_sql, dataset_id)
     if tables.shared_body_index is not None:
         si = tables.relation("shared_body_index")
         await _validate_v2_shared_index(connection, sb, si, dataset_id)

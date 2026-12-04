@@ -131,15 +131,34 @@ def available_sibling_readers(
     return desired_extra
 
 
+async def disable_idle_in_transaction_timeout(connection: Any) -> None:
+    """Disable idle-in-transaction timeout for CPU-bound validation and proof transactions."""
+    execute = getattr(connection, "execute", None)
+    if not callable(execute):
+        return
+    in_transaction = getattr(connection, "is_in_transaction", None)
+    if callable(in_transaction) and not in_transaction():
+        return
+    await execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
+
+
+async def _disable_bound_publisher_idle_timeout() -> None:
+    publisher = policy_scope._PUBLISHER.get()
+    if publisher is not None:
+        await disable_idle_in_transaction_timeout(getattr(publisher, "connection", None))
+
+
 @asynccontextmanager
 async def _sibling_reader_transaction(database: Any) -> AsyncIterator[Any]:
     """Open an isolated repeatable-read source transaction on the dedicated reader pool when available."""
     factory = policy_scope._FACTORY.get()
     if factory is not None and callable(getattr(factory, "readonly_transaction", None)):
         async with policy_scope.source_readonly_transaction(database, isolation="repeatable read") as session:
+            await _disable_bound_publisher_idle_timeout()
             yield session
         return
     async with policy_scope.source_transaction(database, isolation="repeatable read") as session:
+        await _disable_bound_publisher_idle_timeout()
         yield session
 
 
@@ -206,6 +225,7 @@ class _ReaderPoolRunner(Generic[_WorkT, _OutputT]):
         if frozen_pool is not None and not isinstance(self.database, Database):
             connect_readonly, _ = frozen_pool
             async with connect_readonly() as connection:
+                await disable_idle_in_transaction_timeout(connection)
                 await self.run_on_connection(connection)
             return
         async with _sibling_reader_transaction(self.database):
@@ -299,6 +319,7 @@ class _OrderedMapRunner(Generic[_WorkT, _OutputT]):
             if frozen_pool is not None and not isinstance(self.database, Database):
                 connect_readonly, _ = frozen_pool
                 async with connect_readonly() as driver:
+                    await disable_idle_in_transaction_timeout(driver)
                     await self.run_loop(driver, None)
                 return
             async with _sibling_reader_transaction(self.database) as session:
@@ -428,9 +449,11 @@ async def _validate_with_committed_prepared_checkpoint(
     database = directory_module.db
     async with policy_scope.source_transaction(database, isolation="repeatable read"):
         adapters.require_source_transaction(repeatable_read=True)
+        await _disable_bound_publisher_idle_timeout()
         await complete_generic_source_candidate(database, directory_module, candidate, rebuild_proof_shards=False)
     async with policy_scope.source_transaction(database, isolation="repeatable read"):
         adapters.require_source_transaction(repeatable_read=True)
+        await _disable_bound_publisher_idle_timeout()
         async with source_storage.generic_source_relation_scope(database, directory_module, candidate) as (
             publisher,
             binding_by_field,
@@ -484,6 +507,7 @@ async def validate_endpoint_dataset_candidate_staged(
     else:
         async with policy_scope.source_transaction(database, isolation="repeatable read"):
             adapters.require_source_transaction(repeatable_read=True)
+            await _disable_bound_publisher_idle_timeout()
             async with adapters.completed_source_scope(directory_module, candidate) as (publisher, binding_by_field):
                 async with database.acquire() as connection:
                     validation_outcome = await directory_module._persist_endpoint_dataset_validation(

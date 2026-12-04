@@ -1416,11 +1416,14 @@ async def validate_frozen_source_handoff(connection, directory, handoff, *, prot
 
 
 async def _validate_frozen_source_handoff(connection, directory, handoff, *, protected_owner_role):
+    from process.provider_directory_stage2_parallel import disable_idle_in_transaction_timeout
+
     storage._require(connection.is_in_transaction(), "transaction_required")
     document = handoff.document
     storage.validate_handoff_document(document, document.get("storage"))
     policy = SimpleNamespace(schema=document["storage"]["storage_schema"])
     relations = sorted(storage_relation(table["schema"], table["name"]) for table in document["tables"].values())
+    await disable_idle_in_transaction_timeout(connection)
     await connection.execute("LOCK TABLE " + ",".join(relations) + " IN ACCESS SHARE MODE NOWAIT")
     await _frozen_source_inventory(connection, policy, document)
     header = await _frozen_handoff_header(connection, policy, document)

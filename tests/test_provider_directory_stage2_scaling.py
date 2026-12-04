@@ -791,3 +791,62 @@ def test_compact_identity_and_serving_helpers_skip_views_for_compact_bindings():
         assert "sb.bodies[a.shared_body_ordinal + 1]" in v2_sql and f"{prefix}_rb" not in v2_sql
 
     assert compact_reader.compact_affiliation_org_source_ctes('"source_schema"."ds"', resource_ref, "") is None
+
+
+@pytest.mark.asyncio
+async def test_idle_timeout_guards_stage2_and_stage3(monkeypatch):
+    """Disable idle-in-transaction timeouts across Stage 2 split/sibling tx and Stage 3 frozen readers."""
+    active_conn = SimpleNamespace(is_in_transaction=lambda: True, execute=AsyncMock())
+    idle_conn = SimpleNamespace(is_in_transaction=lambda: False, execute=AsyncMock())
+    await stage2_parallel.disable_idle_in_transaction_timeout(active_conn)
+    await stage2_parallel.disable_idle_in_transaction_timeout(idle_conn)
+    await stage2_parallel.disable_idle_in_transaction_timeout(object())
+    active_conn.execute.assert_awaited_once_with("SET LOCAL idle_in_transaction_session_timeout = '0'")
+    idle_conn.execute.assert_not_awaited()
+
+    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "2")
+    directory = import_module("process.provider_directory_fhir")
+    database = Database()
+    database.engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 6, checkedout=lambda: 0, _max_overflow=0))
+    trace_events = []
+    _wire_split_tx_mocks(monkeypatch, directory, database, trace_events)
+    tx_conns = []
+
+    @asynccontextmanager
+    async def tx_with_publisher(_db, *, isolation="read committed"):
+        conn = SimpleNamespace(is_in_transaction=lambda: True, execute=AsyncMock())
+        tx_conns.append(conn)
+        publisher: Any = SimpleNamespace(connection=conn, transaction_isolation=isolation)
+        pub_token = policy_scope._PUBLISHER.set(publisher)
+        try:
+            yield SimpleNamespace()
+        finally:
+            policy_scope._PUBLISHER.reset(pub_token)
+
+    monkeypatch.setattr(policy_scope, "source_transaction", tx_with_publisher)
+    factory: Any = SimpleNamespace(transaction=lambda *_a, **_kw: None)
+    token = policy_scope._FACTORY.set(factory)
+    try:
+        candidate: Any = SimpleNamespace(dataset_id="ds-timeout", verification_role=None)
+        await directory._validate_endpoint_dataset_candidate(candidate, {})
+    finally:
+        policy_scope._FACTORY.reset(token)
+    assert len(tx_conns) == 2
+    for conn in tx_conns:
+        conn.execute.assert_awaited_once_with("SET LOCAL idle_in_transaction_session_timeout = '0'")
+
+    frozen_conns = []
+
+    @asynccontextmanager
+    async def connect_readonly():
+        conn = SimpleNamespace(is_in_transaction=lambda: True, execute=AsyncMock())
+        frozen_conns.append(conn)
+        yield conn
+
+    with stage2_parallel.frozen_reader_pool_scope(connect_readonly, max_workers=2):
+        await stage2_parallel.run_source_reader_tasks(
+            None, SimpleNamespace(), [1, 2], lambda _c, v: asyncio.sleep(0, result=v), include_primary=True
+        )
+    assert frozen_conns
+    for conn in frozen_conns:
+        conn.execute.assert_awaited_once_with("SET LOCAL idle_in_transaction_session_timeout = '0'")
