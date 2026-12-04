@@ -358,3 +358,341 @@ async def test_anthem_canceled_retry_refuses_changed_or_active_authority(monkeyp
     result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
     assert result["status"] == "failed"
     assert all(method == "GET" for method, _path, _body in calls)
+
+
+def _molina_proxy_payload(cooldown_iso_by_proxy):
+    from process import provider_directory_molina as molina
+
+    return {
+        "binding": {
+            "source_id": molina.SOURCE_ID,
+            "endpoint_scope": molina.API_BASE,
+            "policy_revision": "source-proxy-policy-v1",
+            "pool_revision": "source-proxy-pool-v2",
+        },
+        "cooldowns": {
+            "version": 1,
+            "pool_revision": "source-proxy-pool-v2",
+            "origin": "https://api.interop.molinahealthcare.com",
+            "cooldowns": [
+                {"proxy_id": proxy_id, "retry_not_before": retry_not_before}
+                for proxy_id, retry_not_before in cooldown_iso_by_proxy.items()
+            ],
+        },
+    }
+
+
+def _molina_audit_by_field(retry_parent_id, root_ref, proxy_payload, *, role_fetch_mode="checkpointed_paged"):
+    from process import provider_directory_molina as molina
+    from process.provider_directory_fhir import _selected_resources
+
+    resources = _selected_resources(None)
+    scans_by_resource = {
+        name: (
+            {
+                "error": None,
+                "state": "fetching",
+                "attempt": 1,
+                "complete": False,
+                "rows_processed": None,
+                "pages_processed": None,
+            }
+            if name == "PractitionerRole"
+            else {
+                "error": None,
+                "state": "complete",
+                "attempt": 1,
+                "complete": True,
+                "rows_processed": 100,
+                "pages_processed": 2,
+            }
+        )
+        for name in resources
+    }
+    timings_by_resource = {
+        name: {"fetch_mode": role_fetch_mode if name == "PractitionerRole" else "checkpoint_complete"}
+        for name in resources
+    }
+    return {
+        "provider_directory_pagination_root_run_id": root_ref,
+        "retry_of_run_id": retry_parent_id,
+        "source_ids": [molina.SOURCE_ID],
+        "provider_directory_endpoint_scope": molina.API_BASE,
+        "provider_directory_endpoint_scope_resolved": molina.API_BASE,
+        "allow_retained_pagination_reset": False,
+        "pagination_checkpoints_enabled": True,
+        "full_refresh": True,
+        "bulk_export": False,
+        "resource_limit": 0,
+        "page_limit": 0,
+        "source_http_proxy": proxy_payload,
+        "active_source_groups": [
+            {
+                "api_base": molina.API_BASE,
+                "source_ids": [molina.SOURCE_ID],
+                "source_count": 1,
+                "resource_scans": scans_by_resource,
+                "resource_fetch_timing": timings_by_resource,
+            }
+        ],
+    }
+
+
+def _molina_unstarted_row(root_id, stopped_id, params_by_name):
+    unstarted_id = "run_" + "3" * 32
+    return {
+        **_recorded(),
+        "run_id": unstarted_id,
+        "status": "canceled",
+        "retry_of_run_id": stopped_id,
+        "params": {
+            **deepcopy(params_by_name),
+            "retry_of_run_id": stopped_id,
+            "provider_directory_pagination_root_run_id": root_id,
+            "provider_directory_pagination_attempt": 3,
+        },
+        "cancel_signal": {
+            "redis": True,
+            "removed": True,
+            "deleted_job_key": True,
+            "deleted_keys": 1,
+            "queue": "arq:ProviderDirectoryFHIR",
+            "job_id": "provider_directory_start_" + unstarted_id,
+            "kubernetes": {"enabled": True, "namespace": "default", "deleted": 0, "items": []},
+        },
+        "source_audit": None,
+        "source_http_proxy_binding": None,
+        "source_http_proxy_cooldowns": None,
+        "started_at": None,
+        "finished_at": datetime(2026, 12, 4, 1, tzinfo=UTC),
+        "phase_detail": "canceled before start",
+    }
+
+
+def _molina_stopped_row(root_id, stopped_id, params_by_name, stopped_proxy, role_fetch_mode):
+    return {
+        **_recorded(),
+        "run_id": stopped_id,
+        "status": "canceled",
+        "retry_of_run_id": root_id,
+        "params": {
+            **deepcopy(params_by_name),
+            "retry_of_run_id": root_id,
+            "provider_directory_pagination_root_run_id": root_id,
+            "provider_directory_pagination_attempt": 2,
+        },
+        "cancel_signal": {
+            "redis": True,
+            "kubernetes": {"enabled": True, "deleted": 1, "items": [{"deleted": True}]},
+        },
+        "source_audit": _molina_audit_by_field(root_id, root_id, stopped_proxy, role_fetch_mode=role_fetch_mode),
+        "source_http_proxy_binding": stopped_proxy["binding"],
+        "source_http_proxy_cooldowns": stopped_proxy["cooldowns"],
+        "started_at": datetime(2026, 12, 3, tzinfo=UTC),
+        "finished_at": datetime(2026, 12, 4, tzinfo=UTC),
+        "phase_detail": "canceled active worker",
+    }
+
+
+def _molina_queued_row(root_id, parent_id, next_attempt, params_by_name):
+    return {
+        **_recorded(),
+        "run_id": RUN_ID,
+        "status": "queued",
+        "retry_of_run_id": parent_id,
+        "params": {
+            **deepcopy(params_by_name),
+            "retry_of_run_id": parent_id,
+            "provider_directory_pagination_root_run_id": root_id,
+            "provider_directory_pagination_attempt": next_attempt,
+        },
+        "source_audit": None,
+        "source_http_proxy_binding": None,
+        "source_http_proxy_cooldowns": None,
+        "started_at": None,
+        "finished_at": None,
+    }
+
+
+def _molina_rows(*, include_unstarted_intermediate=False, role_fetch_mode="checkpointed_paged"):
+    """Build a stopped Molina proxied lineage matching the live audit payload."""
+    from process import provider_directory_molina as molina
+
+    root_id, stopped_id = "run_" + "1" * 32, "run_" + "2" * 32
+    params_by_name = {
+        "probe": False,
+        "open_only": False,
+        "full_refresh": True,
+        "bulk_export": False,
+        "resource_limit": 0,
+        "page_limit": 0,
+        "import_resources": True,
+        "defer_typed_materialization": True,
+        "allow_retained_pagination_reset": False,
+        "source_ids": [molina.SOURCE_ID],
+        "provider_directory_endpoint_scope": molina.API_BASE,
+    }
+    root_proxy = _molina_proxy_payload({"egress-1": "2026-12-03T00:01:00Z", "egress-2": "2026-12-03T00:01:00Z"})
+    stopped_proxy = _molina_proxy_payload({"egress-1": "2026-12-04T00:01:00Z", "egress-2": "2026-12-05T00:01:00Z"})
+    lineage_rows = [
+        {
+            **_recorded(),
+            "run_id": root_id,
+            "status": "failed",
+            "retry_of_run_id": None,
+            "params": deepcopy(params_by_name),
+            "source_audit": _molina_audit_by_field(None, None, root_proxy),
+            "source_http_proxy_binding": root_proxy["binding"],
+            "source_http_proxy_cooldowns": root_proxy["cooldowns"],
+            "started_at": datetime(2026, 12, 1, tzinfo=UTC),
+            "finished_at": datetime(2026, 12, 2, tzinfo=UTC),
+            "phase_detail": "worker job failed",
+        },
+        _molina_stopped_row(root_id, stopped_id, params_by_name, stopped_proxy, role_fetch_mode),
+    ]
+    parent_id, next_attempt = stopped_id, 3
+    if include_unstarted_intermediate:
+        unstarted_row = _molina_unstarted_row(root_id, stopped_id, params_by_name)
+        lineage_rows.append(unstarted_row)
+        parent_id, next_attempt = unstarted_row["run_id"], 4
+    lineage_rows.append(_molina_queued_row(root_id, parent_id, next_attempt, params_by_name))
+    return lineage_rows
+
+
+def _configure_molina_proxy_launch(monkeypatch, lineage_rows, *, use_proxy=True, active=False, unavailable=False):
+    from process import provider_directory_molina as molina
+
+    if use_proxy:
+        monkeypatch.setenv(
+            source.PROXY_POLICY_ENV,
+            json.dumps(
+                {
+                    "version": 1,
+                    "revision": "source-proxy-policy-v1",
+                    "sources": [{"source_id": molina.SOURCE_ID, "endpoint_scope": molina.API_BASE, "use_proxy": True}],
+                }
+            ),
+        )
+        monkeypatch.setenv(source.PROXY_POOL_SECRET_ENV, "source-http-proxy-pool-v2")
+        monkeypatch.setenv(source.PROXY_POOL_REVISION_ENV, "source-proxy-pool-v2")
+    else:
+        monkeypatch.delenv(source.PROXY_POLICY_ENV, raising=False)
+        monkeypatch.delenv(source.PROXY_POOL_SECRET_ENV, raising=False)
+        monkeypatch.delenv(source.PROXY_POOL_REVISION_ENV, raising=False)
+    monkeypatch.setenv("HLTHPRT_WORKER_K8S_NAMESPACE", "default")
+    connection, calls, route_by_field = configured_launch(
+        monkeypatch, lineage_rows, active=active, unavailable=unavailable
+    )
+    if use_proxy:
+        secret_entries = json.loads(workers.os.environ["HLTHPRT_WORKER_JOB_SECRET_ENV_JSON"])
+        secret_entries.append(
+            {
+                "name": source.PROXY_POOL_ENV,
+                "secretName": "source-http-proxy-pool-v2",
+                "key": source.PROXY_POOL_ENV,
+                "sourceProxyPool": True,
+                "workerClasses": [SPEC.worker_class],
+                "purposes": [source.PURPOSE],
+                "importers": ["provider-directory-fhir"],
+            }
+        )
+        monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps(secret_entries))
+    return connection, calls, route_by_field
+
+
+def _apply_molina_drift(lineage_rows, drift):
+    stopped = lineage_rows[1]
+    group = stopped["source_audit"]["active_source_groups"][0]
+    if drift == "unfinished":
+        stopped["finished_at"] = None
+        return
+    if drift == "missing_cancel_signal":
+        stopped["cancel_signal"] = None
+        return
+    if drift == "missing_proxy_binding":
+        stopped["source_http_proxy_binding"] = None
+        return
+    if drift == "missing_proxy_cooldowns":
+        stopped["source_http_proxy_cooldowns"] = None
+        return
+    if drift == "scan_error":
+        group["resource_scans"]["Location"]["error"] = "http_503"
+        return
+    if drift == "wrong_source":
+        for lineage_record in lineage_rows:
+            lineage_record["params"]["source_ids"] = ["pdfhir_other"]
+            if lineage_record["source_audit"] is not None:
+                lineage_record["source_audit"]["source_ids"] = ["pdfhir_other"]
+                lineage_record["source_audit"]["active_source_groups"][0]["source_ids"] = ["pdfhir_other"]
+        return
+    if drift == "reset_allowed":
+        stopped["params"]["allow_retained_pagination_reset"] = True
+        stopped["source_audit"]["allow_retained_pagination_reset"] = True
+        return
+    if drift == "bad_fetch_mode":
+        group["resource_fetch_timing"]["PractitionerRole"]["fetch_mode"] = "unexpected_mode"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("include_unstarted", "role_fetch_mode"),
+    [
+        (False, "checkpointed_paged"),
+        (True, "checkpointed_paged"),
+        (False, "molina_cursormark_partitioned"),
+    ],
+)
+async def test_started_canceled_molina_proxied_chain_preserves_cooldowns(
+    monkeypatch, include_unstarted, role_fetch_mode
+):
+    lineage_rows = _molina_rows(
+        include_unstarted_intermediate=include_unstarted,
+        role_fetch_mode=role_fetch_mode,
+    )
+    connection, calls, route_by_field = _configure_molina_proxy_launch(monkeypatch, lineage_rows)
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "started"
+    jobs = [body for method, _path, body in calls if method == "POST"]
+    assert len(jobs) == 1
+    container = jobs[0]["spec"]["template"]["spec"]["containers"][0]
+    assert container["image"] == route_by_field["image"]
+    env_by_name = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
+    merged = json.loads(env_by_name[source.PROXY_COOLDOWNS_ENV])
+    by_proxy = {item["proxy_id"]: item["retry_not_before"] for item in merged["cooldowns"]}
+    assert by_proxy == {
+        "egress-1": "2026-12-04T00:01:00Z",
+        "egress-2": "2026-12-05T00:01:00Z",
+    }
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_rows[1]["run_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "active",
+        "unavailable",
+        "unfinished",
+        "missing_cancel_signal",
+        "missing_proxy_binding",
+        "missing_proxy_cooldowns",
+        "scan_error",
+        "wrong_source",
+        "reset_allowed",
+        "bad_fetch_mode",
+        "non_proxied_launch",
+    ],
+)
+async def test_molina_canceled_retry_refuses_changed_or_active_authority(monkeypatch, drift):
+    lineage_rows = _molina_rows()
+    _apply_molina_drift(lineage_rows, drift)
+    _connection, calls, _route = _configure_molina_proxy_launch(
+        monkeypatch,
+        lineage_rows,
+        use_proxy=drift != "non_proxied_launch",
+        active=drift == "active",
+        unavailable=drift == "unavailable",
+    )
+    result = await workers.guarded_ensure_worker({"run_id": RUN_ID, "importer": "provider-directory-fhir"})
+    assert result["status"] == "failed"
+    assert all(method == "GET" for method, _path, _body in calls)
