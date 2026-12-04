@@ -1701,7 +1701,20 @@ interval, 1000-row pages across its six populated Plan-Net collections (`A6`),
 gateway-accepted browser `User-Agent` headers, durable checkpoints over
 server-issued `ct` continuations, and the primary-organization affiliation
 fallback in typed FHIR cell projection where `OrganizationAffiliation` omits
-`participatingOrganization`.
+`participatingOrganization`. The four public CareFirst BlueCross BlueShield
+CMS Interop 1.0 directories (`carefirst-mapd`, `carefirst-egwp`,
+`carefirst-dsnp`, and `carefirst-chpmd`) use a 0.25-second shared interval,
+gzipped 250-row pages across their five Plan-Net collections (`M5`), browser
+`User-Agent` headers, and durable checkpoints over validated root-relative `ct`
+continuations; `Organization` is probed directly because `/metadata` returns
+HTTP 404. On `carefirst-mapd` and `carefirst-egwp`, `Organization` completes in
+wave 1 before `PractitionerRole` and `OrganizationAffiliation` run so
+per-provider `plannet-Network` rows can be indexed from candidate storage and
+normalized into canonical network references; on `carefirst-dsnp` and
+`carefirst-chpmd`, checksum-validated 10-digit `PRN` identifiers are projected
+to standard US NPI identifiers and each `PractitionerRole` receives the
+canonical LOB network reference, with canonical `plannet-Network` organizations
+persisted at reference closure.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

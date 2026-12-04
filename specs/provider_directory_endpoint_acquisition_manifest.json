@@ -92,7 +92,11 @@
       "contra-costa": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-11-26", "method": "rest", "limitation": "Seven public collections are configured with opaque next-link pagination; Endpoint remains excluded. The configured fallback base is retained for historical catalog HTTP 403 responses. Current artifact and unified/API readiness require separate verification."},
       "alohr": {"support_level": "acquisition-configured", "access_requirement": "private-connector", "requires_registration": true, "reviewed_at": "2026-11-26", "method": "graphql", "limitation": "Retained source notes record auth-gated FHIR REST reads; the maintained connector uses GraphQL and does not emit organization-affiliation relationships. A fresh four-resource GraphQL acquisition must validate before artifact publication, and unified/API readiness requires separate proof."},
       "kaiser": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-11-27", "method": "rest", "limitation": "Offset pagination with stable _id sorting and 250-row pages; the server filters rows inside each window, so pages can be short or empty before the last one. PractitionerRole, OrganizationAffiliation and InsurancePlan are crawled with _include=*, and referenced resources missing from those pages are read by _id. Resources that nothing references are not acquired. Endpoint is excluded."},
-      "selecthealth": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-03", "method": "rest", "limitation": "Five official public R4 Plan-Net collections (InsurancePlan, Location, Organization, Practitioner, PractitionerRole) use sequential server-issued ct continuation links, durable checkpoints, 1000-row pages (500-row pages for PractitionerRole), and shared request pacing. Metadata is hosted separately from the FHIR resource base; collection qualification probes Practitioner directly. PractitionerRole network and accepting-patient extensions published under the FHIR base URL are normalized to standard Plan-Net extension URLs during parsing. OrganizationAffiliation, HealthcareService, and Endpoint return empty bundles and are excluded. Bounded anonymous probes and successive next links do not establish complete acquisition, validated publication, or search readiness."}
+      "selecthealth": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-03", "method": "rest", "limitation": "Five official public R4 Plan-Net collections (InsurancePlan, Location, Organization, Practitioner, PractitionerRole) use sequential server-issued ct continuation links, durable checkpoints, 1000-row pages (500-row pages for PractitionerRole), and shared request pacing. Metadata is hosted separately from the FHIR resource base; collection qualification probes Practitioner directly. PractitionerRole network and accepting-patient extensions published under the FHIR base URL are normalized to standard Plan-Net extension URLs during parsing. OrganizationAffiliation, HealthcareService, and Endpoint return empty bundles and are excluded. Bounded anonymous probes and successive next links do not establish complete acquisition, validated publication, or search readiness."},
+      "carefirst-mapd": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Medicare Advantage (MAPD) public FHIR R4 endpoint exposes five populated Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly. Per-provider plannet-Network Organization rows are indexed after Organization completes and normalized into canonical network references on PractitionerRole and OrganizationAffiliation, with canonical plannet-Network Organizations persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
+      "carefirst-egwp": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Employer Group Waiver Plan (EGWP) public FHIR R4 endpoint exposes five populated Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly. Per-provider plannet-Network Organization rows are indexed after Organization completes and normalized into canonical network references on PractitionerRole and OrganizationAffiliation, with canonical plannet-Network Organizations persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
+      "carefirst-dsnp": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Medicare Advantage Dual Prime (DSNP) public FHIR R4 endpoint exposes five Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly, and OrganizationAffiliation returns an empty search set. Checksum-validated 10-digit PRN identifiers on Practitioner and Organization are projected as standard US NPI identifiers, PractitionerRole receives a canonical LOB network reference, and the canonical plannet-Network Organization is persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
+      "carefirst-chpmd": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Community Health Plan Maryland (CHPMD) public FHIR R4 endpoint exposes five Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly, and OrganizationAffiliation returns an empty search set. Checksum-validated 10-digit PRN identifiers on Practitioner and Organization are projected as standard US NPI identifiers, PractitionerRole receives a canonical LOB network reference, and the canonical plannet-Network Organization is persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."}
     }
   },
   "parameter_profiles": {
@@ -1070,6 +1074,82 @@
       "resource_profile": "A6",
       "resources": [
         "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "carefirst-mapd",
+      "display_name": "CareFirst BlueCross BlueShield Medicare Advantage",
+      "owner_id": "carefirst-mapd",
+      "source_ids": [
+        "pdfhir_a1c7f84e185636a4848e8571"
+      ],
+      "canonical_base": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "carefirst-egwp",
+      "display_name": "CareFirst BlueCross BlueShield Employer Group Waiver Plan",
+      "owner_id": "carefirst-egwp",
+      "source_ids": [
+        "pdfhir_fcd982558c3af5a5d741de09"
+      ],
+      "canonical_base": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "carefirst-dsnp",
+      "display_name": "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime",
+      "owner_id": "carefirst-dsnp",
+      "source_ids": [
+        "pdfhir_742c39df275b6f9b7c28c315"
+      ],
+      "canonical_base": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "carefirst-chpmd",
+      "display_name": "CareFirst BlueCross BlueShield Community Health Plan Maryland",
+      "owner_id": "carefirst-chpmd",
+      "source_ids": [
+        "pdfhir_960b6f3905fee195393274dc"
+      ],
+      "canonical_base": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
         "Location",
         "Organization",
         "OrganizationAffiliation",

@@ -1209,3 +1209,38 @@ async def test_bcbs_la_proxy_sends_browser_user_agent_and_defers_continuation_40
         assert len(session.requests) == 1
         assert session.requests[0][1]["headers"]["User-Agent"] == bcbs_la_mod.BROWSER_USER_AGENT
         assert run.bindings[bcbs_la_mod.SOURCE_ID].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+async def test_carefirst_proxy_headers_and_deferrals(monkeypatch):
+    """Proxied CareFirst sends browser headers, rotates continuation 403 and 429, and keeps bare 403 fail-closed."""
+    carefirst_mod = importer.source_selection.carefirst
+    lob = carefirst_mod.MAPD
+    carefirst_source_by_field = {
+        "source_id": lob.source_id,
+        "canonical_api_base": lob.api_base,
+        "api_base": lob.api_base,
+        "auth_type": "none",
+    }
+    continuation_url = f"{lob.api_base}/Organization?_count=250&identifier=MAPD&ct=synthetic-token"
+    bare_url = f"{lob.api_base}/Organization?_count=250"
+    _configure_source_proxy(monkeypatch, carefirst_source_by_field)
+    async with scope(monkeypatch, [(403, None), (200, BUNDLE)], [carefirst_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(carefirst_source_by_field, continuation_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert session.requests[0][1]["headers"]["User-Agent"] == carefirst_mod.BROWSER_USER_AGENT
+        assert session.requests[0][1]["headers"]["Accept-Encoding"] == "gzip"
+        assert len(run.bindings[lob.source_id].cooldown_snapshot()["cooldowns"]) == 1
+    _configure_source_proxy(monkeypatch, carefirst_source_by_field)
+    async with scope(monkeypatch, [(429, None), (200, BUNDLE)], [carefirst_source_by_field]) as (run, session):
+        throttled_result = await importer._fetch_source_json_unpaced(carefirst_source_by_field, bare_url, timeout=2)
+        assert throttled_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 2
+        assert len(run.bindings[lob.source_id].cooldown_snapshot()["cooldowns"]) == 1
+    _configure_source_proxy(monkeypatch, carefirst_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [carefirst_source_by_field]) as (run, session):
+        bare_result = await importer._fetch_source_json_unpaced(carefirst_source_by_field, bare_url, timeout=2)
+        assert bare_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[lob.source_id].cooldown_snapshot()["cooldowns"] == []

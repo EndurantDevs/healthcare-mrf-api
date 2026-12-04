@@ -619,5 +619,255 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Practitioner"
     }
+  },
+  {
+    "id": "carefirst-mapd-public-provider-directory",
+    "org_name": "CareFirst BlueCross BlueShield Medicare Advantage",
+    "plan_name": null,
+    "api_base": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1",
+    "source": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "CareFirst CMS Interop 1.0 Medicare Advantage (MAPD) public FHIR R4 provider directory; root-relative ct continuations and per-provider plannet-Network rows are normalized into canonical networks.",
+    "endpoint_location": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1/Location",
+    "endpoint_organization": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1/Organization",
+    "endpoint_organization_affiliation": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1/OrganizationAffiliation",
+    "endpoint_practitioner": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1/Practitioner",
+    "endpoint_practitioner_role": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1",
+      "provider_directory_confirmed_catalog_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+      "provider_directory_supported_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Location": 250,
+        "Organization": 250,
+        "OrganizationAffiliation": 250,
+        "Practitioner": 250,
+        "PractitionerRole": 250
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_scan_concurrency": 3,
+      "provider_directory_request_interval_seconds": 0.25,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
+  },
+  {
+    "id": "carefirst-egwp-public-provider-directory",
+    "org_name": "CareFirst BlueCross BlueShield Employer Group Waiver Plan",
+    "plan_name": null,
+    "api_base": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1",
+    "source": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "CareFirst CMS Interop 1.0 Employer Group Waiver Plan (EGWP) public FHIR R4 provider directory; root-relative ct continuations and per-provider plannet-Network rows are normalized into canonical networks.",
+    "endpoint_location": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1/Location",
+    "endpoint_organization": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1/Organization",
+    "endpoint_organization_affiliation": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1/OrganizationAffiliation",
+    "endpoint_practitioner": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1/Practitioner",
+    "endpoint_practitioner_role": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://egwp-apix.carefirst.com/extfhirproviderdir/v1",
+      "provider_directory_confirmed_catalog_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+      "provider_directory_supported_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Location": 250,
+        "Organization": 250,
+        "OrganizationAffiliation": 250,
+        "Practitioner": 250,
+        "PractitionerRole": 250
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_scan_concurrency": 3,
+      "provider_directory_request_interval_seconds": 0.25,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
+  },
+  {
+    "id": "carefirst-dsnp-public-provider-directory",
+    "org_name": "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime",
+    "plan_name": null,
+    "api_base": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1",
+    "source": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "CareFirst CMS Interop 1.0 Medicare Advantage Dual Prime (DSNP) public FHIR R4 provider directory; root-relative ct continuations, checksum-validated PRN NPIs, and canonical LOB network references are normalized during parsing.",
+    "endpoint_location": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1/Location",
+    "endpoint_organization": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1/Organization",
+    "endpoint_organization_affiliation": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1/OrganizationAffiliation",
+    "endpoint_practitioner": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1/Practitioner",
+    "endpoint_practitioner_role": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://dsnp-apix.carefirst.com/extfhirproviderdir/v1",
+      "provider_directory_confirmed_catalog_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+      "provider_directory_supported_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Location",
+        "Organization",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Location": 250,
+        "Organization": 250,
+        "OrganizationAffiliation": 250,
+        "Practitioner": 250,
+        "PractitionerRole": 250
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_scan_concurrency": 3,
+      "provider_directory_request_interval_seconds": 0.25,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
+  },
+  {
+    "id": "carefirst-chpmd-public-provider-directory",
+    "org_name": "CareFirst BlueCross BlueShield Community Health Plan Maryland",
+    "plan_name": null,
+    "api_base": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1",
+    "source": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "CareFirst CMS Interop 1.0 Community Health Plan Maryland (CHPMD) public FHIR R4 provider directory; root-relative ct continuations, checksum-validated PRN NPIs, and canonical LOB network references are normalized during parsing.",
+    "endpoint_location": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1/Location",
+    "endpoint_organization": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1/Organization",
+    "endpoint_organization_affiliation": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1/OrganizationAffiliation",
+    "endpoint_practitioner": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1/Practitioner",
+    "endpoint_practitioner_role": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://chpmd-apix.carefirst.com/extfhirproviderdir/v1",
+      "provider_directory_confirmed_catalog_url": "https://developer.carefirst.com/product/fhir-provider-directory",
+      "provider_directory_supported_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Location",
+        "Organization",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Location": 250,
+        "Organization": 250,
+        "OrganizationAffiliation": 250,
+        "Practitioner": 250,
+        "PractitionerRole": 250
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_scan_concurrency": 3,
+      "provider_directory_request_interval_seconds": 0.25,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]
