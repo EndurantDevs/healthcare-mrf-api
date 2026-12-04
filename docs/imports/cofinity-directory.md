@@ -1,0 +1,15 @@
+# Cofinity provider directory
+
+The `cofinity-directory` source imports the official public Cofinity provider locator (`https://providerlocator.firsthealth.com`, which `https://www.cofinity.net/` redirects to using client code `COFI`) into canonical Plan-Net `M5` FHIR resources (`Location`, `Organization`, `OrganizationAffiliation`, `Practitioner`, and `PractitionerRole`).
+
+## Network covered
+
+- `cofinity-network-ppo` (`COFI`): **Cofinity PPO** (managing payer `cofinity-payer`: **Cofinity**)
+
+## Acquisition and normalization flow
+
+1. **Jurisdiction census and adaptive partitioning**: Enumerates all jurisdictions via `POST /LocateProvider/GetState`, probes each state under `ClientSpecificCode=COFI` and `ProviderTypeID=0` (`All`), and captures small states (`<= 1,000` rows) directly. Large states (`> 1,000` rows) verify exact additive decomposition across `LocationType` (`0` Physical, `1` Virtual, `2` Hybrid), capture Virtual and Hybrid slices directly, and partition Physical locations across all counties from `POST /LocateProvider/GetCountiesByState` with an exact integer coverage-ratio guard (`county_sum * 1000 >= physical_total * 995` and `county_sum <= physical_total`).
+2. **Session-isolated concurrent pagination**: Paginates every slice deterministically (`SortField=LastName`, `SortDirection=Asc`, 20 rows per page) across isolated cookie-bearing worker sessions routed through the shared US proxy pool with adaptive AIMD pacing and per-proxy deferral on `403`/`429`. Every page validates exact card counts and distinct composite keys across the slice before staging.
+3. **Authoritative publisher detail enrichment**: Fetches `POST /LocateProvider/GetDetailedProviderInfo` once per unique `ProviderNumber` using lightweight initialized sessions to capture publisher-supplied Luhn-validated 10-digit NPIs, provider type, gender, accepting-new-patients status, medical license numbers, board certifications, county, fax, email, and ADA accessibility.
+4. **Off-plan completeness verification**: Probes a stratified sample of packaged U.S. Census Michigan ZCTAs (`48xxx`–`49xxx`) via 5-mile radius queries (checking every page when `<= 3` pages, or first, middle, and final pages for dense metro ZCTAs) and fails closed if distinct missing keys exceed Michigan's bounded unmapped-county gap.
+5. **Durable retries and Plan-Net M5 projection**: Raw compressed search pages, page-to-provider memberships, provider details, and staged Plan-Net `M5` resource blocks persist in local SQLite under the capture root while holding no database locks during HTTP capture. Completed retained captures replay with zero upstream HTTP requests; interrupted captures resume without refetching already-persisted slices, pages, or details (incomplete discovery probes may repeat and atomically replace any abandoned page rows). Individual clinicians (`ProviderTypeID=1` / `Physician`) emit `Practitioner` and `PractitionerRole`; hospitals, urgent care centers, labs, and facility/group rows emit `Organization` and `OrganizationAffiliation` without polluting `Practitioner`.
