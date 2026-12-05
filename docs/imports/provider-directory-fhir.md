@@ -1750,7 +1750,22 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The public UCare (Minnesota) Plan-Net FHIR R4 directory (`ucare`,
+`https://api.ucarefhir.com/r4/public`, hosted on 1upHealth; `/r4` requires
+authentication) configures all eight `R8` collections with anonymous unfiltered
+scans over byte-preserved server-issued `_after`/`_offset` cursors capped at
+100 rows per page, same-collection continuation enforcement, and durable
+pagination checkpoints. Five collections are populated (`Organization`,
+`PractitionerRole`, `Practitioner`, `Location`, and `OrganizationAffiliation`),
+while `InsurancePlan`, `HealthcareService`, and `Endpoint` return empty HTTP
+200 search sets. Display-only network references on `PractitionerRole`
+(`network-reference`) and `OrganizationAffiliation` (`network`) are normalized
+to deterministic canonical `Organization` references during parsing, and
+post-scan reference closure reads missing target nodes by direct GET and
+persists the canonical `plannet-Network` and payer `Organization` records.
+UCare is in Minnesota rehabilitation transitioning Medicaid (`2026-10-01`) and
+Individual (`2027`) plans to Medica while the public FHIR directory remains
+live.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
