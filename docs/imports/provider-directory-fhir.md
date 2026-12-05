@@ -1750,7 +1750,17 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The Network Health Wisconsin (`network-health-wi`) public 1upHealth
+Plan-Net FHIR R4 directory uses gzipped 100-row pages across its `R8`
+collections with byte-preserved server-issued `_after`/`_offset` cursors,
+same-collection continuation boundaries, and durable checkpoints; its four
+populated collections (`Organization`, `Location`, `Practitioner`, and
+`PractitionerRole`) run alongside empty `InsurancePlan`,
+`OrganizationAffiliation`, `HealthcareService`, and `Endpoint` collections,
+empty `PractitionerRole` `network-reference` stubs are normalized to the
+canonical Network Health Wisconsin network reference, `Location` uses its first
+alias as a fallback name when `name` is absent, and the canonical
+`plannet-Network` Organization is persisted at reference closure.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

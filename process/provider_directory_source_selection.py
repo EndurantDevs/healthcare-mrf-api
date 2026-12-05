@@ -34,6 +34,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_network_health_wi as network_health_wi
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -51,6 +52,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     excellus.API_BASE,
     medica.API_BASE,
+    network_health_wi.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -95,6 +97,7 @@ def full_refresh_page_counts(directory):
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
+        network_health_wi.API_BASE: network_health_wi.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -122,6 +125,10 @@ def resource_timeout_mins(directory):
         },
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
+        **{
+            (network_health_wi.API_BASE, resource_type): network_health_wi.REQUEST_TIMEOUT_SECONDS
+            for resource_type in network_health_wi.RESOURCES
+        },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -686,6 +693,10 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["active"] += 1
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
+        if network_health_wi.is_source(directory, source_record):
+            return await directory._fetch_json_with_source_session(
+                session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True, allow_gzip=True
+            )
         return await directory._fetch_json_with_source_session(
             session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
         )
@@ -1586,6 +1597,8 @@ def normalize_resource_and_url(
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == hmsa.SOURCE_ID:
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == network_health_wi.SOURCE_ID:
+        return network_health_wi.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
