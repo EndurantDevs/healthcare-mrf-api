@@ -515,8 +515,25 @@ async def estimate_ceiling(
     return high, None
 
 
+def has_oversized_network_union(raw_plan: Any) -> bool:
+    """Return True when a saved plan contains a legacy HealthSparq comma-OR union exceeding the current bound."""
+    if not isinstance(raw_plan, dict):
+        return False
+    partitions = raw_plan.get("partitions")
+    if not isinstance(partitions, list):
+        return False
+    for part in partitions:
+        raw_net = part.get("n") if isinstance(part, dict) else None
+        if not isinstance(raw_net, str) or not raw_net:
+            continue
+        tokens = raw_net.split(",")
+        if len(tokens) > bcbs_mi.NETWORK_UNION_CHUNK_SIZE and all(bcbs_mi.is_healthsparq_id(token) for token in tokens):
+            return True
+    return False
+
+
 def _chunk_network_groups(prefix_base: str, raw_ids: list[str]) -> list[tuple[str, str]]:
-    """Group HealthSparq network IDs into server-side FHIR comma-OR union queries within safe URL length."""
+    """Group HealthSparq network IDs into server-side FHIR comma-OR union queries within safe relay width."""
     unique_raw_ids = list(dict.fromkeys(raw_ids))
     chunk_size = bcbs_mi.NETWORK_UNION_CHUNK_SIZE
     groups: list[tuple[str, str]] = []
@@ -530,24 +547,181 @@ def _chunk_network_groups(prefix_base: str, raw_ids: list[str]) -> list[tuple[st
     return groups
 
 
-def _select_practitioner_role_groups(
-    catalog: NetworkCatalog,
-) -> tuple[list[tuple[str, str]], dict[str, Any]]:
-    """Batch national BCBSA*, MI, and extra-insurer networks into deduplicated FHIR comma-OR union groups."""
+def _partition_national_bcbsa_ids(catalog: NetworkCatalog) -> tuple[list[str], list[str]]:
+    """Split discovered BCBSA* networks into the minimal primary cover and candidate remainder networks."""
     bcbsa_set = set(catalog.bcbsa_raw_ids)
-    primary_cover_ids = [nid for nid in bcbs_mi.BCBSA_PRIMARY_COVER_NETWORKS if nid in bcbsa_set]
-    secondary_cover_ids = [nid for nid in bcbs_mi.BCBSA_SECONDARY_COVER_NETWORKS if nid in bcbsa_set]
-    prioritized_national = set(primary_cover_ids) | set(secondary_cover_ids)
-    remaining_national_ids = sorted(
+    cover_ids = list(
+        dict.fromkeys(
+            nid
+            for nid in (*bcbs_mi.BCBSA_PRIMARY_COVER_NETWORKS, *bcbs_mi.BCBSA_SECONDARY_COVER_NETWORKS)
+            if nid in bcbsa_set
+        )
+    )
+    cover_set = set(cover_ids)
+    candidate_remainder_ids = sorted(
         nid
         for nid in catalog.bcbsa_raw_ids
-        if nid.startswith(_HEALTHSPARQ_BCBSA_NETWORK_PREFIX) and nid not in prioritized_national
+        if nid.startswith(_HEALTHSPARQ_BCBSA_NETWORK_PREFIX) and nid not in cover_set
     )
-    national_ids = list(dict.fromkeys([*primary_cover_ids, *secondary_cover_ids, *remaining_national_ids]))
+    return cover_ids, candidate_remainder_ids
+
+
+_INCONCLUSIVE_EMPTY_ERROR = "bcbs_mi_probe_empty_inconclusive"
+
+
+async def _find_exact_row_count(
+    runner: Any,
+    *,
+    network_raw_id: str,
+    max_ceiling: int,
+    cursor_prefix: str,
+) -> tuple[int | None, Any]:
+    """Binary-search exact 1-row cardinality N so offset N-1 is populated and offset N is confirmed empty."""
+    populated_zero, zero_failure = await runner._probe_offset_populated(
+        offset=0, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix, strict_empty=True
+    )
+    if zero_failure is not None:
+        return (None, None) if zero_failure.error == _INCONCLUSIVE_EMPTY_ERROR else (None, zero_failure)
+    if not populated_zero:
+        return 0, None
+    low, high = 0, bcbs_mi.WINDOW_SIZE
+    while high <= max_ceiling:
+        populated, probe_failure = await runner._probe_offset_populated(
+            offset=high, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix, strict_empty=True
+        )
+        if probe_failure is not None:
+            return (None, None) if probe_failure.error == _INCONCLUSIVE_EMPTY_ERROR else (None, probe_failure)
+        if not populated:
+            break
+        low = high
+        high *= 2
+    if high > max_ceiling:
+        return None, None
+    while high - low > 1:
+        mid = (low + high) // 2
+        populated, mid_failure = await runner._probe_offset_populated(
+            offset=mid, network_raw_id=network_raw_id, cursor_prefix=cursor_prefix, strict_empty=True
+        )
+        if mid_failure is not None:
+            return (None, None) if mid_failure.error == _INCONCLUSIVE_EMPTY_ERROR else (None, mid_failure)
+        if populated:
+            low = mid
+        else:
+            high = mid
+    return high, None
+
+
+async def _is_batch_exact_subset(
+    runner: Any,
+    *,
+    cover_ids: list[str],
+    batch_ids: list[str],
+    cover_count: int,
+) -> tuple[bool, Any]:
+    """Prove B subset A via |A union B| == |A|: populated at N-1 (anti-truncation) and strictly empty at N."""
+    union_filter = ",".join([*cover_ids, *batch_ids])
+    suffix = "-".join(nid.split("network-", 1)[-1] for nid in batch_ids)
+    prev_ok, prev_err = await runner._probe_offset_populated(
+        offset=cover_count - 1, network_raw_id=union_filter, cursor_prefix=f"nat-proof-prev:{suffix}", strict_empty=True
+    )
+    if prev_err is not None:
+        if prev_err.is_deadline or runner.stop_event.is_set():
+            return False, prev_err
+        return False, None
+    if not prev_ok:
+        return False, None
+    end_populated, end_err = await runner._probe_offset_populated(
+        offset=cover_count, network_raw_id=union_filter, cursor_prefix=f"nat-proof-end:{suffix}", strict_empty=True
+    )
+    if end_err is not None:
+        if end_err.is_deadline or runner.stop_event.is_set():
+            return False, end_err
+        return False, None
+    return not end_populated, None
+
+
+async def _resolve_uncovered_in_batch(
+    runner: Any,
+    *,
+    cover_ids: list[str],
+    batch_ids: list[str],
+    cover_count: int,
+) -> tuple[list[str], Any]:
+    """Return any candidate IDs in batch_ids not exhaustively proved to be subsets of cover_ids."""
+    is_subset, fatal_err = await _is_batch_exact_subset(
+        runner, cover_ids=cover_ids, batch_ids=batch_ids, cover_count=cover_count
+    )
+    if fatal_err is not None:
+        return [], fatal_err
+    if is_subset:
+        return [], None
+    if len(batch_ids) == 1:
+        return list(batch_ids), None
+    uncovered_ids: list[str] = []
+    for candidate_id in batch_ids:
+        single_subset, single_err = await _is_batch_exact_subset(
+            runner, cover_ids=cover_ids, batch_ids=[candidate_id], cover_count=cover_count
+        )
+        if single_err is not None:
+            return [], single_err
+        if not single_subset:
+            uncovered_ids.append(candidate_id)
+    return uncovered_ids, None
+
+
+async def _find_uncovered_national_networks(
+    runner: Any,
+    cover_ids: list[str],
+    candidate_ids: list[str],
+) -> tuple[list[str] | None, int | None, Any]:
+    """Exhaustively prove which non-cover BCBSA* networks are exact subsets of cover_ids via union cardinality."""
+    if not cover_ids or not candidate_ids:
+        return list(candidate_ids), None, None
+    batch_width = bcbs_mi.NETWORK_UNION_CHUNK_SIZE - len(cover_ids)
+    if batch_width <= 0:
+        return list(candidate_ids), None, None
+    cover_count, count_failure = await _find_exact_row_count(
+        runner,
+        network_raw_id=",".join(cover_ids),
+        max_ceiling=bcbs_mi.WINDOW_SIZE * _ROLE_MAX_CEILING_MULTIPLIER,
+        cursor_prefix="nat-cover-count",
+    )
+    if count_failure is not None:
+        return None, None, count_failure
+    if cover_count is None or cover_count <= 0:
+        return list(candidate_ids), cover_count, None
+    batches = [candidate_ids[idx : idx + batch_width] for idx in range(0, len(candidate_ids), batch_width)]
+    batch_results = await asyncio.gather(
+        *(
+            _resolve_uncovered_in_batch(runner, cover_ids=cover_ids, batch_ids=batch_ids, cover_count=cover_count)
+            for batch_ids in batches
+        )
+    )
+    uncovered_ids: list[str] = []
+    for batch_uncovered, fatal_err in batch_results:
+        if fatal_err is not None:
+            return None, None, fatal_err
+        uncovered_ids.extend(batch_uncovered)
+    return uncovered_ids, cover_count, None
+
+
+def _select_practitioner_role_groups(
+    catalog: NetworkCatalog,
+    *,
+    uncovered_national_ids: list[str] | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+    """Batch verified national BCBSA* cover, uncovered remainders, MI, and extra networks into safe unions."""
+    cover_ids, candidate_remainder_ids = _partition_national_bcbsa_ids(catalog)
+    remainder_ids = (
+        list(dict.fromkeys(uncovered_national_ids))
+        if uncovered_national_ids is not None
+        else list(candidate_remainder_ids)
+    )
     mi_ids = list(dict.fromkeys(catalog.mi_raw_ids))
     extra_ids = list(dict.fromkeys(catalog.extra_insurer_network_ids))
     groups = [
-        *_chunk_network_groups("nat", national_ids),
+        *_chunk_network_groups("nat", cover_ids),
+        *_chunk_network_groups("natrem", remainder_ids),
         *_chunk_network_groups("mi", mi_ids),
         *_chunk_network_groups("ext", extra_ids),
     ]
@@ -556,7 +730,9 @@ def _select_practitioner_role_groups(
         "scan_strategy": "comma_or_network_unions",
         "union_chunk_size": bcbs_mi.NETWORK_UNION_CHUNK_SIZE,
         "union_group_count": len(groups),
-        "national_network_count": len(national_ids),
+        "national_cover_network_count": len(cover_ids),
+        "national_remainder_network_count": len(remainder_ids),
+        "national_verified_covered_count": max(0, len(candidate_remainder_ids) - len(remainder_ids)),
         "mi_network_count": len(mi_ids),
         "extra_insurer_network_count": len(extra_ids),
     }
@@ -566,13 +742,15 @@ def _select_practitioner_role_groups(
 async def _probe_group_ceilings(
     runner: Any,
     groups: list[tuple[str, str]],
+    *,
+    known_ceilings_by_prefix: dict[str, int] | None = None,
 ) -> tuple[dict[str, int] | None, Any]:
-    """Probe PractitionerRole offset ceilings in parallel for all union groups."""
-    ceilings_by_prefix: dict[str, int] = {}
+    """Probe PractitionerRole offset ceilings in parallel for groups without a known exact row count."""
+    ceilings_by_prefix: dict[str, int] = dict(known_ceilings_by_prefix or {})
     failures: list[Any] = []
 
     async def _probe_one(prefix: str, network_filter: str) -> None:
-        if failures or runner.stop_event.is_set():
+        if prefix in ceilings_by_prefix or failures or runner.stop_event.is_set():
             return
         ceiling, err = await estimate_ceiling(
             runner,
@@ -672,12 +850,24 @@ async def initialize_affiliation_plan(runner: Any) -> tuple[dict[str, Any] | Non
 
 
 async def initialize_practitioner_role_plan(runner: Any) -> tuple[dict[str, Any] | None, Any]:
-    """Build deduplicated comma-OR union PractitionerRole plan across all national BCBSA* and MI networks."""
+    """Build bounded comma-OR union PractitionerRole plan across exhaustively verified national cover and MI."""
     catalog, failure = await get_network_catalog(runner)
     if failure is not None or catalog is None:
         return None, failure
-    groups, coverage_by_field = _select_practitioner_role_groups(catalog)
-    ceilings_by_prefix, probe_failure = await _probe_group_ceilings(runner, groups)
+    cover_ids, candidate_remainder_ids = _partition_national_bcbsa_ids(catalog)
+    uncovered_national_ids, cover_count, cover_failure = await _find_uncovered_national_networks(
+        runner, cover_ids, candidate_remainder_ids
+    )
+    if cover_failure is not None or uncovered_national_ids is None:
+        return None, cover_failure
+    groups, coverage_by_field = _select_practitioner_role_groups(catalog, uncovered_national_ids=uncovered_national_ids)
+    known_ceilings_by_prefix: dict[str, int] = {}
+    if cover_count is not None and cover_count > 0 and groups and groups[0][1] == ",".join(cover_ids):
+        known_ceilings_by_prefix[groups[0][0]] = max(bcbs_mi.WINDOW_SIZE, cover_count)
+        coverage_by_field["national_cover_exact_rows"] = cover_count
+    ceilings_by_prefix, probe_failure = await _probe_group_ceilings(
+        runner, groups, known_ceilings_by_prefix=known_ceilings_by_prefix
+    )
     if probe_failure is not None or ceilings_by_prefix is None:
         return None, probe_failure
     partitions: list[dict[str, Any]] = []

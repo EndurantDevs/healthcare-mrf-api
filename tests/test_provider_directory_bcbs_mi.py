@@ -1247,7 +1247,6 @@ def _build_national_plan_handler():
         if parsed.path.endswith("/Organization"):
             return _national_org_response(query_by_name)
         offset = int(query_by_name.get("_getpagesoffset", "0"))
-        count = int(query_by_name.get("_count", "100"))
         if parsed.path.endswith("/OrganizationAffiliation"):
             assert "network" not in query_by_name
             entries = (
@@ -1258,15 +1257,20 @@ def _build_national_plan_handler():
             return 200, _search_bundle(entries), None, 10
         network = query_by_name.get("network", "")
         net_tokens = network.split(",")
-        max_ceil = max(
-            (
-                ceil
-                for suffix, ceil in _NATIONAL_PLAN_CEILINGS.items()
-                if any(tok.endswith(suffix) for tok in net_tokens)
-            ),
-            default=0,
-        )
-        if offset < max_ceil:
+        has_cover = any(tok.endswith(("network-BCBSA_DFLT", "network-BCBSAHPN")) for tok in net_tokens)
+        has_custom = any(tok.endswith("network-BCBSACUSTOM") for tok in net_tokens)
+        if has_cover:
+            total_rows = 2_400_001 if has_custom else 2_400_000
+        else:
+            total_rows = max(
+                (
+                    ceil
+                    for suffix, ceil in _NATIONAL_PLAN_CEILINGS.items()
+                    if any(tok.endswith(suffix) for tok in net_tokens)
+                ),
+                default=0,
+            )
+        if offset < total_rows:
             entries = [{"resource": {"resourceType": "PractitionerRole", "id": "bcbsm_healthsparq|pr-probe"}}]
             return 200, _search_bundle(entries), None, 10
         return 200, _search_bundle([]), None, 10
@@ -1318,12 +1322,15 @@ def test_affiliation_single_pass_and_role_national_cover_plan(monkeypatch, carri
     assert pr_err is None and pr_plan is not None
     bcbs_mi.validate_partition_plan(pr_plan, "PractitionerRole", bcbs_mi.PAGE_COUNT)
     assert pr_plan["coverage"]["scan_strategy"] == "comma_or_network_unions"
+    assert pr_plan["coverage"]["national_cover_network_count"] == 2
+    assert pr_plan["coverage"]["national_remainder_network_count"] == 1
+    assert pr_plan["coverage"]["national_verified_covered_count"] == 2
     planned_filters = list(dict.fromkeys(part["n"] for part in pr_plan["partitions"]))
-    assert len(planned_filters) == 2 and planned_filters[1] == "bcbsm_healthsparq|network-MIPPO"
-    nat_tokens = planned_filters[0].split(",")
-    assert nat_tokens[0] == "bcbsm_healthsparq|network-BCBSA_DFLT" and set(_NATIONAL_PLAN_BCBSA_IDS[:5]) == set(
-        nat_tokens
-    )
+    assert planned_filters == [
+        "bcbsm_healthsparq|network-BCBSA_DFLT,bcbsm_healthsparq|network-BCBSAHPN",
+        "bcbsm_healthsparq|network-BCBSACUSTOM",
+        "bcbsm_healthsparq|network-MIPPO",
+    ]
     nat_parts = [part for part in pr_plan["partitions"] if part["id"].startswith("nat-u0-")]
     assert nat_parts[0]["en"] == bcbs_mi.LARGE_WINDOW_SIZE and nat_parts[-1]["st"] >= 2_000_000
     nat_url, _, _ = pr_runner._build_current_url(bcbs_mi_partition._PartitionCursor.from_part(nat_parts[0]))
@@ -1569,27 +1576,249 @@ def test_discovery_propagates_transient_payer_and_partof_failures(
 
 
 def test_union_chunking_bounds_groups():
-    """Chunking splits >32 networks into bounded comma-OR union groups and rejects oversized filters."""
+    """Chunking keeps comma-OR union groups within the safe 8-network bound and rejects oversized filters."""
     from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
 
-    mi_ids = [f"bcbsm_healthsparq|network-MI{idx:03d}" for idx in range(70)]
-    bcbsa_ids = [f"bcbsm_healthsparq|network-BCBSA{idx:02d}" for idx in range(22)]
+    mi_ids = [f"bcbsm_healthsparq|network-MI{idx:03d}" for idx in range(18)]
+    cover_ids = list((*bcbs_mi.BCBSA_PRIMARY_COVER_NETWORKS, *bcbs_mi.BCBSA_SECONDARY_COVER_NETWORKS))
+    extra_bcbsa_ids = ["bcbsm_healthsparq|network-BCBSAPPO", "bcbsm_healthsparq|network-BCBSAPAR"]
     catalog = bcbs_mi_plan.NetworkCatalog(
         all_entries=[],
-        all_raw_ids=[*mi_ids, *bcbsa_ids],
+        all_raw_ids=[*mi_ids, *cover_ids, *extra_bcbsa_ids],
         mi_raw_ids=mi_ids,
-        bcbsa_raw_ids=bcbsa_ids,
+        bcbsa_raw_ids=[*cover_ids, *extra_bcbsa_ids],
         insurer_raw_ids=list(bcbs_mi.INSURER_RAW_IDS),
     )
-    groups, coverage = bcbs_mi_plan._select_practitioner_role_groups(catalog)
-    assert coverage["union_group_count"] == 4
-    assert groups[0][0] == "nat-u0" and len(groups[0][1].split(",")) == 22
+    groups, coverage = bcbs_mi_plan._select_practitioner_role_groups(catalog, uncovered_national_ids=[])
+    assert coverage["union_chunk_size"] == 8 and coverage["union_group_count"] == 4
+    assert coverage["national_cover_network_count"] == 6 and coverage["national_verified_covered_count"] == 2
+    assert groups[0][0] == "nat-u0" and len(groups[0][1].split(",")) == 6
     assert [prefix for prefix, _ in groups[1:]] == ["mi-u0", "mi-u1", "mi-u2"]
-    assert [len(val.split(",")) for _, val in groups[1:]] == [32, 32, 6]
+    assert [len(val.split(",")) for _, val in groups[1:]] == [8, 8, 2]
     oversized_union = ",".join(
         f"bcbsm_healthsparq|network-N{idx}" for idx in range(bcbs_mi.NETWORK_UNION_CHUNK_SIZE + 1)
     )
     assert not bcbs_mi.is_network_filter_value(oversized_union)
+
+
+def _phase_lock_requests(carrier_source, harness):
+    specs = (
+        (
+            "PractitionerRole",
+            directory.ProviderDirectoryPractitionerRole,
+            "nat-u0-off-0",
+            "bcbsm_healthsparq|network-BCBSA_DFLT",
+        ),
+        ("OrganizationAffiliation", directory.ProviderDirectoryOrganizationAffiliation, "oa-off-0", None),
+        ("Organization", directory.ProviderDirectoryOrganization, "org-off-0", None),
+    )
+    return [
+        _plan_request(
+            carrier_source,
+            harness,
+            rt,
+            model,
+            partitions=[{"id": pid, "n": net, "st": 0, "en": 10, "o": 0, "p": 0, "r": 0, "s": "a"}],
+            page_count=10,
+            run_id="run-phase-order",
+        )
+        for rt, model, pid, net in specs
+    ]
+
+
+def test_resource_phase_lock_serializes_org_oa_pr_in_order(monkeypatch, carrier_source):
+    """Concurrent BCBSM Org, OA, and PR scans execute strictly sequentially in Org -> OA -> PR order."""
+    monkeypatch.setattr(
+        bcbs_mi_partition,
+        "_PHASE_START_DELAY_SECONDS",
+        {"Organization": 0.0, "OrganizationAffiliation": 0.01, "PractitionerRole": 0.02},
+    )
+    events: list[tuple[str, str]] = []
+    active_resources: set[str] = set()
+
+    async def fake_fetch(_source, url, **_kwargs):
+        resource_type = urlsplit(url).path.rsplit("/", 1)[-1]
+        assert not (active_resources - {resource_type})
+        active_resources.add(resource_type)
+        events.append(("start", resource_type))
+        await asyncio.sleep(0.02)
+        events.append(("end", resource_type))
+        active_resources.discard(resource_type)
+        return (
+            200,
+            _search_bundle(
+                [{"resource": {"resourceType": resource_type, "id": f"bcbsm_healthsparq|{resource_type}-1"}}]
+            ),
+            None,
+            10,
+        )
+
+    harness = _FakePartitionHarness(lambda _url: (200, _search_bundle([]), None, 10))
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", fake_fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    async def _run_all():
+        reqs = _phase_lock_requests(carrier_source, harness)
+        return await asyncio.gather(*(bcbs_mi_partition.maybe_fetch_partitioned(directory, req) for req in reqs))
+
+    outcomes = asyncio.run(_run_all())
+    assert all(outcome is not None and outcome.complete and outcome.error is None for outcome in outcomes)
+    assert events == [
+        ("start", "Organization"),
+        ("end", "Organization"),
+        ("start", "OrganizationAffiliation"),
+        ("end", "OrganizationAffiliation"),
+        ("start", "PractitionerRole"),
+        ("end", "PractitionerRole"),
+    ]
+
+
+def test_exact_cardinality_cover_retains_candidate_with_row_21_only(monkeypatch, carrier_source):
+    """Candidate with 20 covered rows plus one uncovered row at position 21 is retained by exact union proof."""
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    cover_id = "bcbsm_healthsparq|network-BCBSA_DFLT"
+    subset_id = "bcbsm_healthsparq|network-BCBSAPPO"
+    extra_id = "bcbsm_healthsparq|network-BCBSACUSTOM"
+    rows_by_net = {
+        cover_id: {f"pr-{idx}" for idx in range(20)},
+        subset_id: {f"pr-{idx}" for idx in range(20)},
+        extra_id: {f"pr-{idx}" for idx in range(21)},
+    }
+
+    def handler(url):
+        query_by_name = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+        offset = int(query_by_name.get("_getpagesoffset", "0"))
+        tokens = [tok.split("/", 1)[-1] for tok in query_by_name.get("network", "").split(",") if tok]
+        union_rows = sorted(set().union(*(rows_by_net.get(tok, set()) for tok in tokens)))
+        if offset < len(union_rows):
+            return (
+                200,
+                _search_bundle(
+                    [
+                        {
+                            "resource": {
+                                "resourceType": "PractitionerRole",
+                                "id": f"bcbsm_healthsparq|{union_rows[offset]}",
+                            }
+                        }
+                    ]
+                ),
+                None,
+                10,
+            )
+        return 200, _search_bundle([]), None, 10
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+
+    async def _check():
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(
+            directory,
+            _national_plan_request(
+                carrier_source, harness, "PractitionerRole", directory.ProviderDirectoryPractitionerRole
+            ),
+        )
+        return await bcbs_mi_plan._find_uncovered_national_networks(runner, [cover_id], [subset_id, extra_id])
+
+    uncovered_ids, cover_count, err = asyncio.run(_check())
+    assert err is None and cover_count == 20 and uncovered_ids == [extra_id]
+
+
+def test_exact_cardinality_cover_retains_candidate_on_repeated_slow_empties(monkeypatch, carrier_source):
+    """Repeated suspect slow empty responses at offset N are treated as inconclusive and retain the candidate."""
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    cover_id = "bcbsm_healthsparq|network-BCBSA_DFLT"
+    flaky_id = "bcbsm_healthsparq|network-BCBSACUSTOM"
+
+    def handler(url):
+        query_by_name = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+        offset = int(query_by_name.get("_getpagesoffset", "0"))
+        tokens = [tok.split("/", 1)[-1] for tok in query_by_name.get("network", "").split(",") if tok]
+        if flaky_id in tokens and offset == 20:
+            return 200, _search_bundle([]), None, bcbs_mi_partition._SUSPECT_TIMEOUT_MS + 500
+        total_rows = 25 if flaky_id in tokens else 20
+        if offset < total_rows:
+            return (
+                200,
+                _search_bundle(
+                    [{"resource": {"resourceType": "PractitionerRole", "id": f"bcbsm_healthsparq|pr-{offset}"}}]
+                ),
+                None,
+                10,
+            )
+        return 200, _search_bundle([]), None, 10
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+
+    async def _check():
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(
+            directory,
+            _national_plan_request(
+                carrier_source, harness, "PractitionerRole", directory.ProviderDirectoryPractitionerRole
+            ),
+        )
+        return await bcbs_mi_plan._find_uncovered_national_networks(runner, [cover_id], [flaky_id])
+
+    uncovered_ids, cover_count, err = asyncio.run(_check())
+    assert err is None and cover_count == 20 and uncovered_ids == [flaky_id]
+
+
+def test_resume_rebuilds_legacy_oversized_union_plan(monkeypatch, carrier_source):
+    """Resuming a saved checkpoint with a legacy >8-network union rebuilds bounded <=8-network groups."""
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    legacy_union = ",".join(f"bcbsm_healthsparq|network-BCBSA{idx:02d}" for idx in range(12))
+    harness = _FakePartitionHarness(_build_national_plan_handler())
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", harness.save)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_a, **_k: contextlib.nullcontext())
+
+    req = _plan_request(
+        carrier_source,
+        harness,
+        "PractitionerRole",
+        directory.ProviderDirectoryPractitionerRole,
+        partitions=[{"id": "nat-u0-off-0", "n": legacy_union, "st": 0, "en": 100, "o": 0, "p": 0, "r": 0, "s": "a"}],
+        page_count=100,
+        run_id="run-legacy-rebuild",
+    )
+
+    async def _check():
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+        early = await runner._prepare_plan()
+        return early, runner.plan_by_field["partitions"]
+
+    early, rebuilt_parts = asyncio.run(_check())
+    assert early is None
+    assert rebuilt_parts and all(
+        len((part["n"] or "").split(",")) <= bcbs_mi.NETWORK_UNION_CHUNK_SIZE for part in rebuilt_parts
+    )
+
+
+def test_run_runtime_preserves_locked_phase_runtime_on_eviction(carrier_source):
+    """Evicting idle cached runtimes never drops an active runtime whose phase lock is held."""
+
+    async def _check():
+        harness = _FakePartitionHarness(lambda _u: (200, _search_bundle([]), None, 10))
+        req0 = _national_plan_request(carrier_source, harness, "Organization", directory.ProviderDirectoryOrganization)
+        rt0 = bcbs_mi_partition._run_runtime(req0)
+        await rt0.resource_phase_lock.acquire()
+        try:
+            for idx in range(bcbs_mi_partition._MAX_ACTIVE_RUNTIMES + 2):
+                other = bcbs_mi_partition.BcbsMiPartitionRequest(
+                    **{**req0.__dict__, "run_id": f"run-other-{idx}", "checkpoint_context": None}
+                )
+                bcbs_mi_partition._run_runtime(other)
+            assert bcbs_mi_partition._run_runtime(req0) is rt0
+        finally:
+            rt0.resource_phase_lock.release()
+
+    asyncio.run(_check())
 
 
 def test_deep_offset_empty_requires_lightweight_probes(monkeypatch, carrier_source):
