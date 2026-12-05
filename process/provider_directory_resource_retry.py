@@ -331,7 +331,9 @@ async def fetch(directory, runner, resource, source_record_by_field, *, report_s
 async def import_one(directory, runner, resource, report_start, resource_semaphore):
     """Fetch one task-local source view and merge its guarded outcome once."""
     source_by_field = dict(runner.source_record)
-    blocked = directory.source_selection.carefirst.blocked_dependent_scan(directory, runner, resource)
+    blocked = directory.source_selection.carefirst.blocked_dependent_scan(
+        directory, runner, resource
+    ) or directory.source_selection.priority_health.blocked_dependent_scan(directory, runner, resource)
     if blocked is not None:
         return await runner.record(resource, source_by_field, blocked)
     result = await fetch(

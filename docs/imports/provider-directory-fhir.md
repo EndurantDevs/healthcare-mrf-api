@@ -1777,7 +1777,19 @@ empty search set) and is configured without a source-specific module: four
 collections scan in parallel over byte-preserved server-issued `_after` cursors
 with 100-row page caps and durable checkpoints, and every `PractitionerRole` and
 `OrganizationAffiliation` already references the single typed `plannet-Network`
-Organization, so no network normalization is applied.
+Organization, so no network normalization is applied. The Priority Health
+(`priority-health`) public Plan-Net FHIR R4 directory on 1upHealth exposes all
+eight `R8` collections anonymously using byte-preserved server-issued
+`_after`/`_offset` cursors, 100-row pages, same-collection continuation
+validation, and durable checkpoints across its five populated collections
+(`Organization`, `OrganizationAffiliation`, `Location`, `Practitioner`, and
+`PractitionerRole`, with empty `InsurancePlan`, `HealthcareService`, and
+`Endpoint` search sets); `PractitionerRole` `newpatients.fromNetwork` references
+are promoted into standard Plan-Net `network-reference` extensions,
+`Organization` completes in wave 1 so `plannet-Network` identifier codes resolve
+identifier-only `OrganizationAffiliation.network` references, and typed FHIR
+cell projection enables the verified primary-organization fallback when
+`OrganizationAffiliation` omits `participatingOrganization`.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
