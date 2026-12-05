@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Parallel type-, offset-, and network-partitioned FHIR scanner for Medica."""
+"""Parallel type- and offset-partitioned FHIR scanner for Medica."""
 
 from __future__ import annotations
 
@@ -74,8 +74,6 @@ class _RunRuntime:
     checkpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cooldown_gate: _SharedCooldownGate = field(default_factory=_SharedCooldownGate)
     committed_ids: set[int] = field(default_factory=set)
-    network_ids_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    discovered_network_raw_ids: list[str] | None = None
 
     def __post_init__(self) -> None:
         self.semaphore = asyncio.Semaphore(self.concurrency)
@@ -196,6 +194,11 @@ class _VerifiedPage:
     requested_page_count: int = 1
     is_verified_end: bool = False
     failure: _PageFetchOutcome | None = None
+
+
+def _is_past_reported_total(bundle: dict[str, Any], offset: int) -> bool:
+    raw_total = bundle.get("total")
+    return type(raw_total) is int and raw_total > 0 and offset >= raw_total
 
 
 async def _is_stopped_during_sleep(stop_event: asyncio.Event, delay_seconds: float) -> bool:
@@ -477,7 +480,10 @@ class MedicaPartitionRunner:
             primary, _included = self._split_bundle_entries(outcome.bundle)
             if primary:
                 return True, None
-            confirmed_fast_empties = confirmed_fast_empties + 1 if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS else 0
+            is_confirmed_empty = (
+                _is_past_reported_total(outcome.bundle, offset) or outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS
+            )
+            confirmed_fast_empties = confirmed_fast_empties + 1 if is_confirmed_empty else 0
             if confirmed_fast_empties >= 2:
                 return False, None
             if attempt < 2 and await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[attempt]):
@@ -527,16 +533,6 @@ class MedicaPartitionRunner:
             else:
                 high = mid
         return high, None
-
-    async def _get_network_raw_ids(self) -> tuple[list[str] | None, _PageFetchOutcome | None]:
-        async with self.runtime.network_ids_lock:
-            if self.runtime.discovered_network_raw_ids is not None:
-                return list(self.runtime.discovered_network_raw_ids), None
-            _entries, raw_ids, failure = await medica_plan.discover_networks(self)
-            if failure is not None or raw_ids is None:
-                return None, failure
-            self.runtime.discovered_network_raw_ids = list(raw_ids)
-            return list(raw_ids), None
 
     def _dedup_rows_by_model(
         self,
@@ -928,7 +924,10 @@ class MedicaPartitionRunner:
                 return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
             if primary:
                 return _VerifiedPage(primary, included, resolved_next, page_url, requested_count)
-            confirmed_fast_empties = confirmed_fast_empties + 1 if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS else 0
+            is_confirmed_empty = (
+                resolved_next is None and _is_past_reported_total(outcome.bundle, cursor.offset)
+            ) or outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS
+            confirmed_fast_empties = confirmed_fast_empties + 1 if is_confirmed_empty else 0
             if confirmed_fast_empties >= (3 if is_bounded_window else 2):
                 return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
             if empty_retry >= len(_FALSE_EMPTY_RETRY_DELAYS):
