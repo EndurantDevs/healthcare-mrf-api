@@ -1777,7 +1777,14 @@ empty search set) and is configured without a source-specific module: four
 collections scan in parallel over byte-preserved server-issued `_after` cursors
 with 100-row page caps and durable checkpoints, and every `PractitionerRole` and
 `OrganizationAffiliation` already references the single typed `plannet-Network`
-Organization, so no network normalization is applied.
+Organization, so no network normalization is applied. The Upper Peninsula Health
+Plan MI Coordinated Health (D-SNP) public 1upHealth Plan-Net FHIR R4 route
+`uphp/r4/public-dsnp` (`uphp-dsnp`) on the 1upHealth gateway uses gzipped
+byte-preserved server-issued `_after`/`_offset` cursors, 100-row page caps,
+same-collection continuations, and durable checkpoints; every
+`PractitionerRole` network reference is normalized to the route's single
+`plannet-Network` Organization, which its `InsurancePlan` and
+`OrganizationAffiliation` resources also reference.
 
 The following public 1upHealth Plan-Net FHIR R4 directories are also registered
 without source-specific modules. Each uses the same anonymous byte-preserved

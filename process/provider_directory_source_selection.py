@@ -37,6 +37,7 @@ from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
 from process import provider_directory_univera as univera
+from process import provider_directory_uphp as uphp
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -85,6 +86,7 @@ BCBS_CHECKPOINT_API_BASES = (
     ZING_HEALTH_API_BASE,
     "https://gateway.1up.health/v1/mcs/r4/public",
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
+    uphp.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -135,6 +137,7 @@ def full_refresh_page_counts(directory):
         univera.API_BASE: univera.PAGE_COUNT,
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
+        uphp.API_BASE: uphp.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -169,6 +172,7 @@ def resource_timeout_mins(directory):
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
+        **{(uphp.API_BASE, resource_type): uphp.REQUEST_TIMEOUT_SECONDS for resource_type in uphp.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -1646,6 +1650,8 @@ def normalize_resource_and_url(
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == countycare.SOURCE_ID:
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == uphp.SOURCE_ID:
+        return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
