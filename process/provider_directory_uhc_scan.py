@@ -752,6 +752,7 @@ def _reference_closure_modules():
     from process import provider_directory_premera as premera
     from process import provider_directory_priority_health as priority_health
     from process import provider_directory_sentara_avmed as sentara_avmed
+    from process import provider_directory_subject_token_fhir as subject_token_fhir
     from process import provider_directory_summacare as summacare
     from process import provider_directory_ucare as ucare
     from process import provider_directory_univera as univera
@@ -762,6 +763,7 @@ def _reference_closure_modules():
         bcbs_mi,
         blue_shield_ca,
         medica,
+        subject_token_fhir,
         carefirst,
         hmsa,
         countycare,

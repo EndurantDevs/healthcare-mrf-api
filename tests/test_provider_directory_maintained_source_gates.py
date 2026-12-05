@@ -139,6 +139,12 @@ _MAINTAINED_SOURCE_ID_BY_ENTRY = {
     "upmc": "pdfhir_3d8542d6efd2a20aeaaa5bd1",
     "summacare": "pdfhir_2a5a2cc06f95cb81d17f1c83",
     "sentara-avmed": "pdfhir_9f506b78e8a6b7b9c6e1a733",
+    "regence": "pdfhir_1400aece4f1a8a3665e7d9b6",
+    "bridgespan": "pdfhir_bcdca50c8ab042d67deead35",
+    "health-advantage": "pdfhir_18dcf5060e94580be80ac9bc",
+    "quartz": "pdfhir_deeec35f635e279401008155",
+    "amerihealth-caritas-oh": "pdfhir_e9f01ca724c9d5e0c0d8f2ec",
+    "performcare-nj": "pdfhir_51e3000c1c00463e5fed4fc3",
 }
 _MAINTAINED_TABLE_ENTRIES = (
     "bcbs-alabama",
@@ -166,6 +172,19 @@ _MAINTAINED_TABLE_ENTRIES = (
     "ucare",
     "sentara-avmed",
     "paramount",
+    "regence",
+    "asuris",
+    "bridgespan",
+    "health-advantage",
+    "arkansas-bcbs-medicare",
+    "independent-health",
+    "cdphp",
+    "quartz",
+    "hpn-shl",
+    "mercycare",
+    "amerihealth-caritas-oh",
+    "keystone-first-pa",
+    "performcare-nj",
     "aetna-commercial-medicare",
     "florida-blue",
     "selecthealth",
@@ -180,15 +199,15 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     """Every maintained source keeps its stable source ID, a ready status and a table row."""
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 103
+    assert report["maintained_source_count"] == 127
     assert report["ready"] is True
-    assert len(report["sources"]) == 103
+    assert len(report["sources"]) == 127
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     for entry_id, source_id in _MAINTAINED_SOURCE_ID_BY_ENTRY.items():
         assert source_id_by_entry[entry_id] == source_id, entry_id
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 104
+    assert table.count("\n") == 128
     for expected_entry in _MAINTAINED_TABLE_ENTRIES:
         assert expected_entry in table
     assert "current_terminal_acquisition" not in table

@@ -146,6 +146,20 @@ _REST_ACQUISITION_CARRIER_ENTRIES = (
     "UCare (`ucare`)",
     "Sentara Health Plans / Optima Health / AvMed (`sentara-avmed`)",
     "Paramount Health Care (`paramount`)",
+    "Regence (`regence`)",
+    "Asuris Northwest Health (`asuris`)",
+    "BridgeSpan Health (`bridgespan`)",
+    "Health Advantage (`health-advantage`)",
+    "Arkansas Blue Cross and Blue Shield Medicare (`arkansas-bcbs-medicare`)",
+    "Independent Health (`independent-health`)",
+    "CDPHP (`cdphp`)",
+    "Quartz Health Solutions (`quartz`)",
+    "Health Plan of Nevada and Sierra Health and Life (`hpn-shl`)",
+    "MercyCare Health Plans (`mercycare`)",
+    "AmeriHealth Caritas Ohio (`amerihealth-caritas-oh`)",
+    "Keystone First (`keystone-first-pa`)",
+    "Select Health of South Carolina (`select-health-sc`)",
+    "PerformCare New Jersey (`performcare-nj`)",
 )
 
 
@@ -155,11 +169,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 103 |" in rendered_document
+    assert "| Acquisition-configured | 127 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 118 |" in rendered_document
+    assert "| Total tracked | 142 |" in rendered_document
     for carrier_entry in _REST_ACQUISITION_CARRIER_ENTRIES:
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document

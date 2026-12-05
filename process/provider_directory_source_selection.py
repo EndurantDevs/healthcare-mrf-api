@@ -53,6 +53,7 @@ from process import provider_directory_paramount as paramount
 from process import provider_directory_premera as premera
 from process import provider_directory_priority_health as priority_health
 from process import provider_directory_sentara_avmed as sentara_avmed
+from process import provider_directory_subject_token_fhir as subject_token_fhir
 from process import provider_directory_summacare as summacare
 from process import provider_directory_trillium as trillium
 from process import provider_directory_ucare as ucare
@@ -107,6 +108,7 @@ BCBS_CHECKPOINT_API_BASES = (
     medica.API_BASE,
     *mmm.API_BASES,
     priority_health.API_BASE,
+    *subject_token_fhir.API_BASES,
     univera.API_BASE,
     "https://gateway.1up.health/v1/global/r4/public",
     THE_HEALTH_PLAN_API_BASE,
@@ -198,6 +200,7 @@ def full_refresh_page_counts(directory):
         medica.API_BASE: medica.PAGE_COUNT,
         **dict.fromkeys(mmm.API_BASES, mmm.PAGE_COUNT),
         priority_health.API_BASE: priority_health.PAGE_COUNT,
+        **dict.fromkeys(subject_token_fhir.API_BASES, subject_token_fhir.PAGE_COUNT),
         univera.API_BASE: univera.PAGE_COUNT,
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
@@ -237,6 +240,7 @@ def resource_timeout_mins(directory):
             for resource_type in directory.selecthealth.RESOURCES
         },
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
+        **_module_timeout_mins(summacare, sentara_avmed, paramount),
         **_module_timeout_mins(
             blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
         ),
@@ -262,21 +266,14 @@ def resource_timeout_mins(directory):
         **{(FALLON_HEALTH_API_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
+        **{
+            (insurer.api_base, resource_type): subject_token_fhir.REQUEST_TIMEOUT_SECONDS
+            for insurer in subject_token_fhir.INSURER_DIRECTORIES
+            for resource_type in insurer.resources
+        },
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(uphp.API_BASE, resource_type): uphp.REQUEST_TIMEOUT_SECONDS for resource_type in uphp.RESOURCES},
-        **{
-            (summacare.API_BASE, resource_type): summacare.REQUEST_TIMEOUT_SECONDS
-            for resource_type in summacare.RESOURCES
-        },
-        **{
-            (sentara_avmed.API_BASE, resource_type): sentara_avmed.REQUEST_TIMEOUT_SECONDS
-            for resource_type in sentara_avmed.RESOURCES
-        },
-        **{
-            (paramount.API_BASE, resource_type): paramount.REQUEST_TIMEOUT_SECONDS
-            for resource_type in paramount.RESOURCES
-        },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -580,6 +577,7 @@ def requires_verified_session(directory, source_record):
             premera.API_BASE,
             blue_shield_ca.API_BASE,
         }
+        or subject_token_fhir.is_source(directory, source_record)
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
@@ -588,6 +586,18 @@ def requires_verified_session(directory, source_record):
         or univera.is_source(directory, source_record)
         or directory._source_metadata(source_record).get("provider_directory_pagination_same_collection") is True
     )
+
+
+_VERIFIED_SESSION_CONCURRENCY_SOURCES = (
+    bcbs_mi,
+    blue_shield_ca,
+    excellus,
+    medica,
+    univera,
+    premera,
+    paramount,
+    subject_token_fhir,
+)
 
 
 @contextlib.asynccontextmanager
@@ -606,7 +616,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         directory.anthem.request_concurrency(directory, source_records),
         *(
             source_module.request_concurrency(directory, source_records)
-            for source_module in (bcbs_mi, blue_shield_ca, excellus, medica, univera, premera, paramount)
+            for source_module in _VERIFIED_SESSION_CONCURRENCY_SOURCES
         ),
     )
     async with directory._source_http_session_scope(
@@ -1040,11 +1050,13 @@ def open_source_request(directory, request, *, timeout):
     is_credentialed = bool(
         reviewed_base and credentialed_rest_request_allowed(directory, {"api_base": reviewed_base}, request.full_url)
     )
-    context = directory._ssl_context(require_verified=True) if is_credentialed else directory._ssl_context()
+    is_subject_token = subject_token_fhir.is_request_url(directory, request.full_url)
+    is_verified = is_credentialed or is_subject_token  # a Subject-Token header never travels over unverified TLS
+    context = directory._ssl_context(require_verified=True) if is_verified else directory._ssl_context()
     if (
         QUALIFICATION_API_BASE.get() is None
         and not directory._has_fhir_continuation_query(request.full_url)
-        and not is_credentialed
+        and not is_verified
         and not carefirst.is_request_url(request.full_url)
         and not sentara_avmed.is_request_url(request.full_url)
     ):
@@ -1401,6 +1413,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or carefirst.is_source(directory, source_record)
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
+        or subject_token_fhir.is_source(directory, source_record)
         or univera.is_source(directory, source_record)
         or premera.is_source(directory, source_record)
         or summacare.is_source(directory, source_record)
@@ -1432,6 +1445,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await summacare.fetch_json(directory, source_record, url, timeout=timeout)
     if sentara_avmed.is_source(directory, source_record):
         return await sentara_avmed.fetch_json(directory, source_record, url, timeout=timeout)
+    if subject_token_fhir.is_source(directory, source_record):
+        return await subject_token_fhir.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )
@@ -1779,6 +1794,8 @@ def normalize_resource_and_url(
         return bcbs_ne.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == medica.SOURCE_ID:
         return medica.normalize_resource_and_url(source_id, resource, resource_url)
+    if subject_token_fhir.insurer_for_source_id(source_id) is not None:
+        return subject_token_fhir.normalize_resource_and_url(source_id, resource, resource_url)
     if carefirst.lob_for_source_id(source_id) is not None:
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == hmsa.SOURCE_ID:
@@ -1901,6 +1918,9 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return sentara_avmed.resolved_next_url(api_base, current_url, next_link)
     if api_base == paramount.API_BASE:
         return paramount.resolved_next_url(api_base, current_url, next_link)
+    if subject_token_fhir.is_api_base(api_base):
+        assert api_base is not None
+        return subject_token_fhir.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
     return None
@@ -1965,4 +1985,8 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         )
     if upmc.is_source(directory, request_fields["source_record"]):
         return await upmc_bulk.maybe_fetch_resource_rows(directory, **request_fields)
+    if subject_token_fhir.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_subject_token_partition as subject_token_partition
+
+        return await subject_token_partition.maybe_fetch_resource_rows(directory, **request_fields)
     return await bcbs_mi.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)
