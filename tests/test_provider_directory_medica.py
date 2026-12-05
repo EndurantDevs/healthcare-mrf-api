@@ -89,9 +89,11 @@ def _sample_role(rid: str, nets: list[str], prac_id: str, loc_id: str) -> dict:
 
 
 class _FakePartitionHarness:
-    def __init__(self, handler, saved=None):
+    def __init__(self, handler, saved=None, *, cancel_error=None):
         self.handler = handler
         self.saved = saved
+        self.cancel_error = cancel_error
+        self.cancel_checks: list[tuple[object, object]] = []
         self.persisted_records: list[tuple[str, str]] = []
         self.cursor_keys: list[str | None] = []
         self.urls: list[str] = []
@@ -104,15 +106,30 @@ class _FakePartitionHarness:
             dataset_id="synthetic_medica_dataset",
         )
 
-    async def save(self, _ctx, _resource_type, **values):
+    async def save(
+        self,
+        _ctx,
+        _resource_type,
+        *,
+        next_url,
+        pages_processed,
+        rows_processed,
+        recent_url_hashes,
+        completeness=None,
+    ):
         self.saved = directory.PaginationResumeState(
-            values["next_url"],
-            values["pages_processed"],
-            values["rows_processed"],
-            tuple(values.get("recent_urls") or ()),
-            complete=values["next_url"] is None,
-            completeness=values.get("completeness"),
+            next_url,
+            pages_processed,
+            rows_processed,
+            tuple(recent_url_hashes),
+            complete=next_url is None,
+            completeness=completeness,
         )
+
+    async def check_cancel(self, cancel_ctx, cancel_task):
+        self.cancel_checks.append((cancel_ctx, cancel_task))
+        if self.cancel_error is not None:
+            raise self.cancel_error
 
     async def persist(self, model, resource_rows):
         resource_type = directory.RESOURCE_TYPES_BY_MODEL[model]
@@ -135,6 +152,7 @@ class _FakePartitionHarness:
         monkeypatch.setattr(directory, "source_checkpoint_transaction", noop_tx)
         monkeypatch.setattr(directory, "_save_pagination_checkpoint", self.save)
         monkeypatch.setattr(directory, "_fetch_source_json", self.fetch)
+        monkeypatch.setattr(directory, "_raise_if_resource_import_cancelled", self.check_cancel)
         monkeypatch.setattr(medica_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
         monkeypatch.setattr(medica_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0, 0.0))
 
@@ -480,9 +498,12 @@ async def test_organization_scan_seeds_payer_and_networks_and_handles_false_empt
         deadline_at=None,
         run_id="run-1",
         row_batch_handler=harness.persist,
+        cancel_ctx={"run_id": "run-1"},
+        cancel_task={"run_id": "run-1", "importer": "provider-directory-fhir"},
     )
     assert fetch_outcome is not None and fetch_outcome.complete is True and fetch_outcome.error is None
     assert harness.saved is not None and harness.saved.complete is True
+    assert harness.cancel_checks
     assert org_stub.prvgrp_tail_calls == 3
     org_ids = {rid for rt, rid in harness.persisted_records if rt == "Organization"}
     assert org_ids == {"network-CNAT", medica.normalize_id("insurer-MEDICA_I"), "org-p1", "org-p2", "org-f1"}
@@ -723,3 +744,31 @@ def test_compact_v2_fast_path_detection(monkeypatch, carrier_source):
     )
     fast_path = medica_plan.detect_compact_v2_fast_path(directory, req)
     assert fast_path is not None and fast_path.dataset_id == "ds-1" and fast_path.endpoint_id == "ep-1"
+
+
+@pytest.mark.asyncio
+async def test_partition_runner_propagates_cancellation_from_dict_context(monkeypatch, carrier_source):
+    """Honor dict cancel_ctx/cancel_task via _raise_if_resource_import_cancelled."""
+    harness = _FakePartitionHarness(_affiliation_stub, cancel_error=directory.ImportCancelledError("cancelled"))
+    harness.install(monkeypatch)
+    with pytest.raises(directory.ImportCancelledError, match="cancelled"):
+        await medica_partition.maybe_fetch_resource_rows(
+            directory,
+            source_record=carrier_source,
+            resource_type="OrganizationAffiliation",
+            model=directory.ProviderDirectoryOrganizationAffiliation,
+            checkpoint_context=harness.context,
+            checkpoint_start_url=f"{BASE}/OrganizationAffiliation?_count=100",
+            resume_state=None,
+            page_count=2,
+            timeout=30,
+            deadline_at=None,
+            run_id="run-cancel",
+            row_batch_handler=harness.persist,
+            cancel_ctx={"run_id": "run-cancel"},
+            cancel_task={"run_id": "run-cancel", "importer": "provider-directory-fhir"},
+        )
+    assert harness.cancel_checks == [
+        ({"run_id": "run-cancel"}, {"run_id": "run-cancel", "importer": "provider-directory-fhir"})
+    ]
+    assert harness.urls == []

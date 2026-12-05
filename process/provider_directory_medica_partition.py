@@ -250,22 +250,35 @@ class MedicaPartitionRunner:
     def _is_deadline_exceeded(self) -> bool:
         return self.request.deadline_at is not None and time.monotonic() >= self.request.deadline_at
 
-    def _is_cancelled(self) -> bool:
-        cancel_ctx = self.request.cancel_ctx
-        cancel_task = self.request.cancel_task
-        return bool(
-            (cancel_ctx is not None and cancel_ctx.is_cancelled()) or (cancel_task is not None and cancel_task.done())
-        )
+    async def _check_cancelled(self) -> None:
+        if self.request.cancel_ctx is not None:
+            try:
+                await self.directory._raise_if_resource_import_cancelled(
+                    self.request.cancel_ctx, self.request.cancel_task
+                )
+            except BaseException:
+                self.stop_event.set()
+                raise
 
     def _is_stopped(self) -> bool:
-        if self._is_cancelled():
-            self.stop_event.set()
-            return True
         if self._is_deadline_exceeded():
             self.is_deadline_reached = True
             self.stop_event.set()
             return True
         return self.stop_event.is_set()
+
+    async def _is_stopped_during_cooldown(self, delay_seconds: float) -> bool:
+        deadline = time.monotonic() + max(0.0, delay_seconds)
+        while True:
+            if self._is_stopped():
+                return True
+            await self._check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._is_stopped()
+            sleep_slice = min(remaining, 1.0) if self.request.cancel_ctx is not None else remaining
+            if await _is_stopped_during_sleep(self.stop_event, sleep_slice):
+                return True
 
     def _plan_totals(self) -> tuple[int, int]:
         partitions = self.plan_by_field.get("partitions") or ()
@@ -285,8 +298,8 @@ class MedicaPartitionRunner:
             next_url=next_url,
             pages_processed=total_pages,
             rows_processed=total_rows,
+            recent_url_hashes=[],
             completeness=self._checkpoint_completeness(),
-            recent_urls=(),
         )
 
     def _report_timing(self) -> None:
@@ -366,7 +379,7 @@ class MedicaPartitionRunner:
             if wait_seconds > 0:
                 if not self._can_sleep(wait_seconds):
                     return self._deferred_outcome(wait_seconds, 0)
-                if await _is_stopped_during_sleep(self.stop_event, wait_seconds):
+                if await self._is_stopped_during_cooldown(wait_seconds):
                     return _PageFetchOutcome(None, None, "medica_scan_stopped", 0, is_deadline=self.is_deadline_reached)
             generation = gate.throttle_generation
             status, payload, error, elapsed = await self._send_once(url, cursor_key=f"{cursor_key}:probe")
@@ -386,6 +399,7 @@ class MedicaPartitionRunner:
         gate = self.runtime.cooldown_gate
         total_elapsed_ms = 0
         for attempt in range(len(_TRANSIENT_COOLDOWN_DELAYS) + 1):
+            await self._check_cancelled()
             if self._is_stopped():
                 return _PageFetchOutcome(
                     None, None, "medica_scan_stopped", total_elapsed_ms, is_deadline=self.is_deadline_reached
@@ -416,7 +430,7 @@ class MedicaPartitionRunner:
             gate.record_throttle(delay)
             if not self._can_sleep(delay):
                 return self._deferred_outcome(delay, total_elapsed_ms)
-            if await _is_stopped_during_sleep(self.stop_event, delay):
+            if await self._is_stopped_during_cooldown(delay):
                 return _PageFetchOutcome(
                     None, None, "medica_scan_stopped", total_elapsed_ms, is_deadline=self.is_deadline_reached
                 )
@@ -961,6 +975,7 @@ class MedicaPartitionRunner:
     async def _run_partition(self, part: dict[str, Any]) -> None:
         cursor = _PartitionCursor.from_part(part)
         while not self._is_stopped():
+            await self._check_cancelled()
             if part["en"] is not None and cursor.offset >= part["en"]:
                 await self._flush_cursor(cursor, mark_complete=True)
                 return
@@ -988,6 +1003,7 @@ class MedicaPartitionRunner:
 
     async def _worker_loop(self) -> None:
         while not self._is_stopped():
+            await self._check_cancelled()
             try:
                 part = self.active_queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -1027,7 +1043,7 @@ class MedicaPartitionRunner:
             checkpoint_persist_elapsed_seconds=self.checkpoint_persist_elapsed_seconds,
         )
 
-    async def run(self) -> ResourceFetchResult:
+    async def fetch_partitioned_rows(self) -> ResourceFetchResult:
         """Initialize or resume the Medica partition plan and drive parallel workers."""
         early_result = await self._prepare_plan()
         if early_result is not None:
@@ -1039,12 +1055,18 @@ class MedicaPartitionRunner:
             if part["s"] == "a":
                 self.active_queue.put_nowait(part)
         worker_count = max(1, min(medica.partition_concurrency(), self.active_queue.qsize() or 1))
-        await asyncio.gather(*(self._worker_loop() for _ in range(worker_count)))
+        workers = [asyncio.create_task(self._worker_loop()) for _ in range(worker_count)]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            self.stop_event.set()
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+        await self._check_cancelled()
         is_complete = bool(
-            self.fatal_error is None
-            and not self.is_deadline_reached
-            and not self._is_cancelled()
-            and all(part["s"] == "c" for part in partitions)
+            self.fatal_error is None and not self.is_deadline_reached and all(part["s"] == "c" for part in partitions)
         )
         if is_complete:
             async with (
@@ -1062,4 +1084,4 @@ async def maybe_fetch_resource_rows(directory: Any, **request_fields: Any) -> Re
     if not medica.is_source(directory, source_record) or resource_type not in medica.PARTITIONED_RESOURCES:
         return None
     request = MedicaPartitionRequest(**request_fields)
-    return await MedicaPartitionRunner(directory, request).run()
+    return await MedicaPartitionRunner(directory, request).fetch_partitioned_rows()
