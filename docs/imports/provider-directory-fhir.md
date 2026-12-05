@@ -1779,6 +1779,30 @@ with 100-row page caps and durable checkpoints, and every `PractitionerRole` and
 `OrganizationAffiliation` already references the single typed `plannet-Network`
 Organization, so no network normalization is applied.
 
+The following public 1upHealth Plan-Net FHIR R4 directories are also registered
+without source-specific modules. Each uses the same anonymous byte-preserved
+server-issued `_after`/`_offset` cursors, 100-row page caps, same-collection
+continuations, durable checkpoints and parallel collection scans, and their
+`PractitionerRole` resources carry native network references to typed
+`plannet-Network` Organizations, so no network normalization is applied:
+The Health Plan Medicare (`the-health-plan`, `A6`; the plan's separate public
+Medicaid `publicMHT` and WV CHIP `publicCHIP` directories are not included),
+Fallon Health (`fallon-health`, `R8`), Johns Hopkins Advantage MD
+(`johns-hopkins-advantage-md`, `R8`), Johns Hopkins Priority Partners
+(`johns-hopkins-priority-partners`, `R8`), AIDS Healthcare Foundation (`ahf`,
+`A6`), Viva Health (`viva-health`, `A6`), South Country Health Alliance
+(`south-country`, `A6`), Advanced Health (`advanced-health`, `A6`), Hamaspik
+Choice (`hamaspik`, `A6`), VNS Health (`vns-health`, `R8`), MMM Healthcare
+Medicare Advantage (`mmm-medicare-advantage`, `R8`), MMM Multihealth Medicaid
+(`mmm-multihealth-medicaid`, `R8`), Health First Health Plans
+(`health-first-fl`, `A6`), Zing Health (`zing-health`, `R8`), MCS Classicare
+(`mcs`, `A7`) and HealthTeam Advantage (`healthteam-advantage`, `A6`). `A6`
+and `A7` entries skip collections that returned empty search sets. On VNS
+Health, network references on pharmacy `OrganizationAffiliation` and on
+`InsurancePlan` rows that the server reports as deleted are kept as unresolved
+references. MMM addresses in Puerto Rico use the `PR` state code and ZIP+4
+postal codes, which the existing address normalization accepts.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any
@@ -2529,7 +2553,10 @@ common HTTPS origin checks. It preserves opaque query bytes and participates in
 the durable checkpoint and publication contract identities. Acquisition forces
 the existing verified-TLS asynchronous session, preserves query bytes at the HTTP
 boundary and refuses redirects; standalone calls without an anonymous session
-fail closed. The products use
+fail closed. The companion opt-in `provider_directory_pagination_gzip` asks
+for gzip on those same-collection requests; sources without it keep their
+existing request options, and the decoder keeps the existing response size
+limits. The products use
 existing candidate storage, checkpoints, adaptive throttling, bounded COPY and
 atomic publication; no synthetic offsets or timestamp filters are configured.
 Normal acquisition requests up to eight independent resource cursors per source,

@@ -95,17 +95,37 @@ def test_rendered_support_matrix_separates_live_evidence_and_blockers():
     assert "[campaign report]" not in rendered_document
 
 
+PLAN_NET_BATCH_CARRIER_ENTRIES = (
+    "The Health Plan Medicare (`the-health-plan`)",
+    "Fallon Health (`fallon-health`)",
+    "Johns Hopkins Advantage MD (`johns-hopkins-advantage-md`)",
+    "Johns Hopkins Priority Partners (`johns-hopkins-priority-partners`)",
+    "Viva Health (`viva-health`)",
+    "South Country Health Alliance (`south-country`)",
+    "Advanced Health (`advanced-health`)",
+    "VNS Health (`vns-health`)",
+    "MMM Healthcare Medicare Advantage (`mmm-medicare-advantage`)",
+    "MMM Multihealth Medicaid (`mmm-multihealth-medicaid`)",
+    "Health First Health Plans (`health-first-fl`)",
+    "Zing Health (`zing-health`)",
+    "MCS Classicare (`mcs`)",
+    "HealthTeam Advantage (`healthteam-advantage`)",
+    "AIDS Healthcare Foundation (`ahf`)",
+    "Hamaspik Choice (`hamaspik`)",
+)
+
+
 def test_rendered_inventory_summary_and_access_requirements():
     """Inventory totals and access requirements remain separate from live proof."""
     manifest = generator.load_manifest(generator.DEFAULT_MANIFEST)
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 61 |" in rendered_document
+    assert "| Acquisition-configured | 77 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 76 |" in rendered_document
+    assert "| Total tracked | 92 |" in rendered_document
     for carrier_entry in (
         "SelectHealth Provider Directory (`selecthealth`)",
         "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
@@ -150,6 +170,14 @@ def test_rendered_inventory_summary_and_access_requirements():
     )
     assert "| Not required | 2026-11-26 | 2027-01-10 |" in cigna_row
     assert "Sequential REST pagination" in cigna_row
+
+
+def test_rendered_plan_net_batch_rows_are_anonymous_rest():
+    """Registration-only Plan-Net entries render as anonymous REST acquisition rows."""
+    rendered_document = generator.render_markdown(generator.load_manifest(generator.DEFAULT_MANIFEST))
+
+    for carrier_entry in PLAN_NET_BATCH_CARRIER_ENTRIES:
+        assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
 
 
 def test_caresource_manifest_entry_is_public_carrier_level_r8_rest_support():
