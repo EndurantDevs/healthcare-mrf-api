@@ -1750,7 +1750,16 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The CountyCare Health Plan (`countycare`) public 1upHealth Plan-Net
+FHIR R4 directory at `/r4/publiccountycare` exposes all eight `R8` collections
+(with `Organization`, `Location`, `Practitioner`, `PractitionerRole`, and
+`OrganizationAffiliation` populated and `InsurancePlan`, `HealthcareService`,
+and `Endpoint` returning empty search sets) using byte-preserved server-issued
+`_after`/`_offset` cursors, 100-row page caps, same-collection continuations,
+and durable checkpoints; `PractitionerRole` resources without native network
+extensions receive the canonical CountyCare network reference, and missing
+`plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
+`OrganizationAffiliation` are closed after completed scans.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

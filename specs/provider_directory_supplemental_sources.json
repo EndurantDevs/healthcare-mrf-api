@@ -1094,5 +1094,88 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "InsurancePlan"
     }
+  },
+  {
+    "id": "countycare-public-provider-directory",
+    "org_name": "CountyCare Health Plan",
+    "plan_name": null,
+    "api_base": "https://api.cookcountyhealthfhir.com/r4/publiccountycare",
+    "source": "https://countycare.com/transparency-in-coverage/",
+    "source_url": "https://countycare.com/transparency-in-coverage/",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "CountyCare Health Plan (Cook County Health Illinois Medicaid) public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint; anonymous unfiltered collections use byte-preserved server-issued cursors, pages capped at 100, same-collection continuations, durable checkpoints, canonical PractitionerRole network references, and post-scan plannet-Network Organization closure.",
+    "endpoint_organization": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/Organization",
+    "endpoint_location": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/Location",
+    "endpoint_practitioner": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/Practitioner",
+    "endpoint_practitioner_role": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/PractitionerRole",
+    "endpoint_organization_affiliation": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/OrganizationAffiliation",
+    "endpoint_insurance_plan": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/InsurancePlan",
+    "endpoint_healthcare_service": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/HealthcareService",
+    "endpoint_endpoint": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api.cookcountyhealthfhir.com/r4/publiccountycare",
+      "provider_directory_confirmed_metadata_url": "https://api.cookcountyhealthfhir.com/r4/publiccountycare/metadata",
+      "provider_directory_confirmed_catalog_url": "https://countycare.com/transparency-in-coverage/",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "Location": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100,
+        "OrganizationAffiliation": 100,
+        "InsurancePlan": 100,
+        "HealthcareService": 100,
+        "Endpoint": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "OrganizationAffiliation",
+        "Location",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 5,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]

@@ -28,6 +28,7 @@ from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
+from process import provider_directory_countycare as countycare
 from process import provider_directory_excellus as excellus
 from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
@@ -49,6 +50,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
     *carefirst.API_BASES,
+    countycare.API_BASE,
     excellus.API_BASE,
     medica.API_BASE,
 )
@@ -92,6 +94,7 @@ def full_refresh_page_counts(directory):
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
+        countycare.API_BASE: countycare.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
@@ -116,6 +119,10 @@ def resource_timeout_mins(directory):
             (base, resource_type): carefirst.REQUEST_TIMEOUT_SECONDS
             for base in carefirst.API_BASES
             for resource_type in carefirst.RESOURCES
+        },
+        **{
+            (countycare.API_BASE, resource_type): countycare.REQUEST_TIMEOUT_SECONDS
+            for resource_type in countycare.RESOURCES
         },
         **{
             (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
@@ -1586,6 +1593,8 @@ def normalize_resource_and_url(
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == hmsa.SOURCE_ID:
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == countycare.SOURCE_ID:
+        return countycare.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
