@@ -1246,5 +1246,85 @@
       "provider_directory_coverage_mode": "full",
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "allcare-public-provider-directory",
+    "org_name": "AllCare Health",
+    "plan_name": null,
+    "api_base": "https://interop-cco.api.allcarehealth.com",
+    "source": "https://devportal.allcarehealth.com/developer/docs/provider-directory-api",
+    "source_url": "https://devportal.allcarehealth.com/developer/docs/provider-directory-api",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "AllCare Health public Plan-Net Provider Directory FHIR R4 endpoint covering the AllCare CCO and AllCare Advantage networks; anonymous unfiltered collections use server-issued _offset next links, 1,000-row pages, durable checkpoints, and merging of repeated resource ids.",
+    "endpoint_organization": "https://interop-cco.api.allcarehealth.com/Organization",
+    "endpoint_location": "https://interop-cco.api.allcarehealth.com/Location",
+    "endpoint_practitioner": "https://interop-cco.api.allcarehealth.com/Practitioner",
+    "endpoint_practitioner_role": "https://interop-cco.api.allcarehealth.com/PractitionerRole",
+    "endpoint_organization_affiliation": "https://interop-cco.api.allcarehealth.com/OrganizationAffiliation",
+    "endpoint_insurance_plan": "https://interop-cco.api.allcarehealth.com/InsurancePlan",
+    "endpoint_healthcare_service": "https://interop-cco.api.allcarehealth.com/HealthcareService",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://interop-cco.api.allcarehealth.com",
+      "provider_directory_confirmed_metadata_url": "https://interop-cco.api.allcarehealth.com/metadata",
+      "provider_directory_confirmed_catalog_url": "https://devportal.allcarehealth.com/developer/docs/provider-directory-api",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 1000,
+        "PractitionerRole": 1000,
+        "Practitioner": 1000,
+        "Organization": 1000,
+        "Location": 1000,
+        "HealthcareService": 1000,
+        "OrganizationAffiliation": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Practitioner",
+        "HealthcareService",
+        "Organization",
+        "Location",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_scan_concurrency": 7,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]
