@@ -1750,7 +1750,19 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The unified public Sentara Health Plans / Optima Health / AvMed
+Plan-Net FHIR R4 directory (`sentara-avmed`) serves Sentara, Optima Health,
+Virginia Medicaid, and AvMed across seven populated collections (`A7`) with
+durable checkpoints over validated `_count`/`page` continuations (250-row pages
+for `Organization`, `InsurancePlan`, `HealthcareService`, and
+`OrganizationAffiliation`, and 1000-row pages for `Location`, `Practitioner`,
+and `PractitionerRole`), shared 0.1-second pacing, and four-way bounded
+collection concurrency; `/metadata` and `/Endpoint` return HTTP 404, so
+qualification probes `InsurancePlan` directly, confirmed past-end HTTP 404
+continuations terminate cleanly, valueless identifier stubs are stripped,
+non-Luhn `us-npi` values are quarantined from NPI projection, and missing
+`InsurancePlan` network and payer `Organization` records are closed after
+completed scans.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

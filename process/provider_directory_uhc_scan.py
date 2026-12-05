@@ -738,31 +738,13 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
     from process import provider_directory_medica as medica
+    from process import provider_directory_sentara_avmed as sentara_avmed
 
-    if kaiser.is_source(directory, source_record):
-        return await kaiser.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if bcbs_mi.is_source(directory, source_record):
-        return await bcbs_mi.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if medica.is_source(directory, source_record):
-        return await medica.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if carefirst.is_source(directory, source_record):
-        return await carefirst.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if hmsa.is_source(directory, source_record):
-        return await hmsa.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if excellus.is_source(directory, source_record):
-        return await excellus.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
+    for source_module in (kaiser, bcbs_mi, medica, carefirst, hmsa, excellus, sentara_avmed):
+        if source_module.is_source(directory, source_record):
+            return await source_module.close_references(
+                directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
+            )
     if (
         not is_source(directory, source_record)
         or not directory._is_uhc_role_postal_partition_enabled(source_record)
