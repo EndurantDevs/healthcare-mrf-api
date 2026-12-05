@@ -104,9 +104,9 @@ PLAN_NET_BATCH_SOURCE_ID_BY_ENTRY = {
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 78
+    assert report["maintained_source_count"] == 79
     assert report["ready"] is True
-    assert len(report["sources"]) == 78
+    assert len(report["sources"]) == 79
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
@@ -115,6 +115,7 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["bcbs-louisiana"] == "pdfhir_298c025806d67f633c4b3ff8"
     assert source_id_by_entry["bcbs-michigan"] == "pdfhir_2061c7c73aa5cc8c95a2fa1b"
     assert source_id_by_entry["bcbs-minnesota"] == "pdfhir_69fc4cc6c4ce23447dc03058"
+    assert source_id_by_entry["bcbs-nebraska"] == "pdfhir_b6691fa31c9cb54c0bdebbab"
     assert source_id_by_entry["bcbs-north-carolina"] == "pdfhir_c8ddf7fb760b7e5b87e592c3"
     assert source_id_by_entry["carefirst-mapd"] == "pdfhir_a1c7f84e185636a4848e8571"
     assert source_id_by_entry["carefirst-egwp"] == "pdfhir_fcd982558c3af5a5d741de09"
@@ -129,11 +130,12 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 79
+    assert table.count("\n") == 80
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",
         "bcbs-michigan",
+        "bcbs-nebraska",
         "bcbs-north-carolina",
         "carefirst-mapd",
         "carefirst-egwp",
