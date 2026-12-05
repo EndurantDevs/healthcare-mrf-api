@@ -1841,6 +1841,24 @@ references after completed scans. Individual clinician collections
 sets upstream while populated institutional, network, plan, service, and
 location collections are captured in full.
 
+The unified public Sentara Health Plans / Optima Health / AvMed Plan-Net FHIR R4
+directory (`sentara-avmed`) serves Sentara, Optima Health, Virginia Medicaid,
+and AvMed across seven populated collections (`A7`) with durable checkpoints
+over validated `_count`/`page` continuations (250-row pages for `Organization`,
+`InsurancePlan`, `HealthcareService`, and `OrganizationAffiliation`, and
+1000-row pages for `Location`, `Practitioner`, and `PractitionerRole`), shared
+0.1-second pacing, and four-way bounded collection concurrency; `/metadata` and
+`/Endpoint` return HTTP 404, so qualification probes `InsurancePlan` directly,
+confirmed past-end HTTP 404 continuations terminate cleanly, valueless
+identifier stubs are stripped, non-Luhn `us-npi` values are quarantined from NPI
+projection, and missing `InsurancePlan` network and payer `Organization` records
+are closed after completed scans. AvMed's documented base
+`https://avmp.interop.avmed.com/avmp/api/plannet` serves the same backend
+(identical ordered resource IDs on live `InsurancePlan`, `Practitioner`, and
+`Location` pages, with links pointing to the canonical host), and the canonical
+`InsurancePlan` collection carries the six AvMed Florida plans, so the alias is
+not registered separately.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any

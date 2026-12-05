@@ -137,6 +137,7 @@ def _is_proxy_403_block(directory, base, url) -> bool:
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.summacare.API_BASE,
+        directory.source_selection.sentara_avmed.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }:
         return directory._has_fhir_continuation_query(url)
@@ -169,6 +170,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,
         directory.source_selection.summacare.API_BASE,
+        directory.source_selection.sentara_avmed.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
     if not (is_blocked or is_throttled):
@@ -187,6 +189,8 @@ def _source_request_headers(directory, base: str | None) -> dict[str, str]:
         return directory.source_selection.carefirst.request_headers()
     if base == directory.source_selection.summacare.API_BASE:
         return directory.source_selection.summacare.request_headers()
+    if base == directory.source_selection.sentara_avmed.API_BASE:
+        return directory.source_selection.sentara_avmed.request_headers()
     return {}
 
 
@@ -202,6 +206,7 @@ def _uses_proxy_gzip(directory, source_record, base: str | None) -> bool:
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,
         directory.source_selection.summacare.API_BASE,
+        directory.source_selection.sentara_avmed.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
 
