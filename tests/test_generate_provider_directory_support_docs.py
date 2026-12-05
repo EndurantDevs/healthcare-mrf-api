@@ -121,11 +121,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 83 |" in rendered_document
+    assert "| Acquisition-configured | 84 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 98 |" in rendered_document
+    assert "| Total tracked | 99 |" in rendered_document
     for carrier_entry in (
         "SelectHealth Provider Directory (`selecthealth`)",
         "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
@@ -143,6 +143,7 @@ def test_rendered_inventory_summary_and_access_requirements():
         "Upper Peninsula Health Plan MI Coordinated Health (D-SNP) (`uphp-dsnp`)",
         "SummaCare (`summacare`)",
         "Sentara Health Plans / Optima Health / AvMed (`sentara-avmed`)",
+        "Paramount Health Care (`paramount`)",
     ):
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document

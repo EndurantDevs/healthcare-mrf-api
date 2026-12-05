@@ -37,6 +37,7 @@ from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
+from process import provider_directory_paramount as paramount
 from process import provider_directory_sentara_avmed as sentara_avmed
 from process import provider_directory_summacare as summacare
 from process import provider_directory_univera as univera
@@ -93,6 +94,7 @@ BCBS_CHECKPOINT_API_BASES = (
     uphp.API_BASE,
     summacare.API_BASE,
     sentara_avmed.API_BASE,
+    paramount.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -147,6 +149,7 @@ def full_refresh_page_counts(directory):
         uphp.API_BASE: uphp.PAGE_COUNT,
         summacare.API_BASE: summacare.PAGE_COUNT,
         sentara_avmed.API_BASE: sentara_avmed.PAGE_COUNT,
+        paramount.API_BASE: paramount.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -194,6 +197,10 @@ def resource_timeout_mins(directory):
         **{
             (sentara_avmed.API_BASE, resource_type): sentara_avmed.REQUEST_TIMEOUT_SECONDS
             for resource_type in sentara_avmed.RESOURCES
+        },
+        **{
+            (paramount.API_BASE, resource_type): paramount.REQUEST_TIMEOUT_SECONDS
+            for resource_type in paramount.RESOURCES
         },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
@@ -492,6 +499,7 @@ def requires_verified_session(directory, source_record):
             medica.API_BASE,
             summacare.API_BASE,
             sentara_avmed.API_BASE,
+            paramount.API_BASE,
         }
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
@@ -521,6 +529,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         excellus.request_concurrency(directory, source_records),
         medica.request_concurrency(directory, source_records),
         univera.request_concurrency(directory, source_records),
+        paramount.request_concurrency(directory, source_records),
     )
     async with directory._source_http_session_scope(
         force=True, require_verified_tls=True, request_concurrency=effective_concurrency
@@ -1694,6 +1703,8 @@ def normalize_resource_and_url(
         return summacare.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == sentara_avmed.SOURCE_ID:
         return sentara_avmed.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == paramount.SOURCE_ID:
+        return paramount.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
@@ -1766,13 +1777,15 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return medica.resolved_next_url(api_base, current_url, next_link)
     if sentara_avmed.is_api_base(api_base):
         return sentara_avmed.resolved_next_url(api_base, current_url, next_link)
+    if api_base == paramount.API_BASE:
+        return paramount.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
     return None
 
 
 async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request_fields: Any) -> Any:
-    """Prepare CareFirst network indexes and route partitioned checkpoint scans."""
+    """Prepare CareFirst/Paramount network indexes and route partitioned checkpoint scans."""
     if carefirst.is_source(directory, request_fields["source_record"]):
         blocked = await carefirst.prepare_network_index(
             directory,
@@ -1784,6 +1797,20 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         )
         if blocked is not None:
             return blocked
+    if paramount.is_source(directory, request_fields["source_record"]):
+        blocked = await paramount.prepare_network_index(
+            directory,
+            source_record=request_fields["source_record"],
+            resource_type=request_fields["resource_type"],
+            model=request_fields["model"],
+            checkpoint_context=request_fields["checkpoint_context"],
+            resume_state=request_fields["resume_state"],
+        )
+        if blocked is not None:
+            return blocked
+        from process import provider_directory_paramount_partition as paramount_partition
+
+        return await paramount_partition.maybe_fetch_resource_rows(directory, **request_fields)
     if medica.is_source(directory, request_fields["source_record"]):
         from process import provider_directory_medica_partition as medica_partition
 

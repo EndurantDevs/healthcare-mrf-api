@@ -3098,5 +3098,80 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "InsurancePlan"
     }
+  },
+  {
+    "id": "paramount-public-provider-directory",
+    "org_name": "Paramount Health Care",
+    "plan_name": null,
+    "api_base": "https://portal.aidbox.myparamount.org/fhir",
+    "source": "https://portal.aidbox.myparamount.org/#/login",
+    "source_url": "https://portal.aidbox.myparamount.org/#/login",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Paramount Health Care public Aidbox Plan-Net FHIR R4 directory across seven anonymous collections (A7; Endpoint returns HTTP 401 and is excluded). Uses strict root-relative /fhir continuation resolution, bidirectional _id-sorted page-window checkpoints with _total=none and active-split PractitionerRole slices, Plan-Net InsurancePlan product-type normalization, dual-tagged ntwk/prvgrp provider-group separation with canonical plannet-Network Organization closure, and PractitionerRole qualification NUCC promotion.",
+    "endpoint_insurance_plan": "https://portal.aidbox.myparamount.org/fhir/InsurancePlan",
+    "endpoint_organization": "https://portal.aidbox.myparamount.org/fhir/Organization",
+    "endpoint_healthcare_service": "https://portal.aidbox.myparamount.org/fhir/HealthcareService",
+    "endpoint_practitioner": "https://portal.aidbox.myparamount.org/fhir/Practitioner",
+    "endpoint_organization_affiliation": "https://portal.aidbox.myparamount.org/fhir/OrganizationAffiliation",
+    "endpoint_location": "https://portal.aidbox.myparamount.org/fhir/Location",
+    "endpoint_practitioner_role": "https://portal.aidbox.myparamount.org/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://portal.aidbox.myparamount.org/fhir",
+      "provider_directory_confirmed_metadata_url": "https://portal.aidbox.myparamount.org/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://portal.aidbox.myparamount.org/#/login",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "HealthcareService",
+        "Practitioner",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "HealthcareService",
+        "Practitioner",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "HealthcareService",
+        "Practitioner",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 1000,
+        "Organization": 1000,
+        "HealthcareService": 1000,
+        "Practitioner": 1000,
+        "OrganizationAffiliation": 1000,
+        "Location": 1000,
+        "PractitionerRole": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "HealthcareService",
+        "Practitioner",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_scan_concurrency": 1,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]
