@@ -2518,7 +2518,12 @@ common HTTPS origin checks. It preserves opaque query bytes and participates in
 the durable checkpoint and publication contract identities. Acquisition forces
 the existing verified-TLS asynchronous session, preserves query bytes at the HTTP
 boundary and refuses redirects; standalone calls without an anonymous session
-fail closed. The products use
+fail closed. The companion opt-in `provider_directory_pagination_gzip` asks
+for gzip on those same-collection requests; the decoder keeps the existing
+response size limits. MCS Classicare (`mcs`,
+`https://gateway.1up.health/v1/mcs/r4/public`) is configured through these two
+opt-ins alone: its roles and affiliations already carry native network
+references to typed `plannet-Network` Organizations. The products use
 existing candidate storage, checkpoints, adaptive throttling, bounded COPY and
 atomic publication; no synthetic offsets or timestamp filters are configured.
 Normal acquisition requests up to eight independent resource cursors per source,

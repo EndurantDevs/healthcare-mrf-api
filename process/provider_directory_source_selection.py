@@ -55,6 +55,7 @@ BCBS_CHECKPOINT_API_BASES = (
     excellus.API_BASE,
     medica.API_BASE,
     univera.API_BASE,
+    "https://gateway.1up.health/v1/mcs/r4/public",
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -699,8 +700,14 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["active"] += 1
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
+        # Opt-in only, so sources without the metadata key keep their existing request options.
+        gzip_options = (
+            {"allow_gzip": True}
+            if directory._source_metadata(source_record).get("provider_directory_pagination_gzip") is True
+            else {}
+        )
         return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
+            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True, **gzip_options
         )
     finally:
         if observation is not None:
