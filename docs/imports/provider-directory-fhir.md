@@ -1767,6 +1767,12 @@ and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
 `OrganizationAffiliation` are closed after completed scans.
+The South Country Health Alliance (`south-country`) public 1upHealth
+Plan-Net FHIR R4 directory uses the same anonymous cursor, page-cap,
+same-collection and checkpoint contract; its `PractitionerRole` and
+`OrganizationAffiliation` resources already carry native network references to
+typed `plannet-Network` Organizations, so it needs no source-specific
+normalization.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

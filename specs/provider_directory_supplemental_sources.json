@@ -1246,5 +1246,79 @@
       "provider_directory_coverage_mode": "full",
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "south-country-public-provider-directory",
+    "org_name": "South Country Health Alliance",
+    "plan_name": null,
+    "api_base": "https://gateway.1up.health/v1/mnscha/r4/public",
+    "source": "https://mnscha.org/",
+    "source_url": "https://mnscha.org/",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "South Country Health Alliance (Minnesota) public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint; anonymous unfiltered collections use gzipped byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole carries native network-reference extensions to typed plannet-Network Organizations, so no source-specific normalization is applied.",
+    "endpoint_organization": "https://gateway.1up.health/v1/mnscha/r4/public/Organization",
+    "endpoint_location": "https://gateway.1up.health/v1/mnscha/r4/public/Location",
+    "endpoint_practitioner": "https://gateway.1up.health/v1/mnscha/r4/public/Practitioner",
+    "endpoint_practitioner_role": "https://gateway.1up.health/v1/mnscha/r4/public/PractitionerRole",
+    "endpoint_organization_affiliation": "https://gateway.1up.health/v1/mnscha/r4/public/OrganizationAffiliation",
+    "endpoint_insurance_plan": "https://gateway.1up.health/v1/mnscha/r4/public/InsurancePlan",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://gateway.1up.health/v1/mnscha/r4/public",
+      "provider_directory_confirmed_metadata_url": "https://gateway.1up.health/v1/mnscha/r4/public/metadata",
+      "provider_directory_confirmed_catalog_url": "https://mnscha.org/",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "Location": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100,
+        "OrganizationAffiliation": 100,
+        "InsurancePlan": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Practitioner",
+        "OrganizationAffiliation",
+        "Location",
+        "Organization",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_scan_concurrency": 6,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]
