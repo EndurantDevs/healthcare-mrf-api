@@ -1772,6 +1772,26 @@ extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
 `OrganizationAffiliation` are closed after completed scans.
 
+The shared public `Subject-Token` Plan-Net FHIR R4 insurer connector serves
+twenty-four additional insurer directories (`regence`, `asuris`, `bridgespan`,
+`health-advantage`, `arkansas-bcbs-medicare`, `independent-health`, `cdphp`,
+`quartz`, `hpn-shl`, `mercycare`, `amerihealth-caritas-oh`,
+`amerihealth-caritas-next`, `amerihealth-caritas-nc`, `amerihealth-caritas-pa`,
+`amerihealth-caritas-la`, `amerihealth-caritas-de`, `amerihealth-caritas-nh`,
+`amerihealth-caritas-dc`, `keystone-first-chc`, `keystone-first-pa`,
+`first-choice-next`, `select-health-sc`, `performcare-pa`, and `performcare-nj`)
+with per-insurer anonymous `Subject-Token` caching and HTTP 401 refresh, gzipped
+100-row pages across `A6` or `M5` profiles (`bridgespan` and `health-advantage`
+use `M5` where `InsurancePlan` is empty; `performcare-nj` uses `A6` as a
+facility-focused directory with empty `Practitioner` and `PractitionerRole`),
+validated root-relative `/v1/fhir` continuation links rewritten onto each
+insurer's canonical gateway base, deterministic normalization for non-FHIR
+insurer and network identifiers, swapped US `Location.position` coordinates and
+`Address(...)` debug text suffixes, `Organization?type=ntwk`/`type=payer`
+seeding alongside unfiltered offset-window partitions with explicit `_include`
+harvesting, false-empty HTTP 200 verification retries, and post-scan direct-GET
+reference closure.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any

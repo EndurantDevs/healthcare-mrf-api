@@ -739,9 +739,10 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
     from process import provider_directory_medica as medica
+    from process import provider_directory_subject_token_fhir as subject_token_fhir
     from process import provider_directory_univera as univera
 
-    for source_module in (kaiser, bcbs_mi, medica, carefirst, hmsa, countycare, excellus, univera):
+    for source_module in (kaiser, bcbs_mi, medica, subject_token_fhir, carefirst, hmsa, countycare, excellus, univera):
         if source_module.is_source(directory, source_record):
             return await source_module.close_references(
                 directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id

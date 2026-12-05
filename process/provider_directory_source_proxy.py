@@ -147,6 +147,8 @@ def _is_proxy_403_block(directory, base, url) -> bool:
     ):
         if base == module.API_BASE:
             return module.is_partition_or_continuation_url(directory, url)
+    if base in directory.source_selection.subject_token_fhir.API_BASE_SET:
+        return bool(directory.source_selection.subject_token_fhir.is_partition_or_continuation_url(directory, url))
     return False
 
 
@@ -167,6 +169,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,
+        *directory.source_selection.subject_token_fhir.API_BASES,
         *directory.source_selection.carefirst.API_BASES,
     }
     if not (is_blocked or is_throttled):
@@ -195,6 +198,7 @@ def _uses_proxy_gzip(directory, base: str | None) -> bool:
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,
+        *directory.source_selection.subject_token_fhir.API_BASES,
         *directory.source_selection.carefirst.API_BASES,
     }
 
@@ -350,6 +354,41 @@ class SourceProxyRun:
                 unavailable = SourceProxyUnavailable(datetime.datetime.now(datetime.UTC).isoformat())
             return None, self._unavailable(binding, unavailable, last_result)
 
+    async def _send_proxy_request(
+        self,
+        session,
+        source_record,
+        request_url,
+        *,
+        timeout,
+        selection,
+        request_headers_by_name,
+    ):
+        """Send one proxied request, injecting and refreshing Subject-Token headers when required."""
+        directory = self.directory
+        base = self._identity(source_record)[1]
+        if directory.source_selection.subject_token_fhir.is_api_base(base):
+            return await directory.source_selection.subject_token_fhir.fetch_json(
+                directory,
+                source_record,
+                request_url,
+                timeout=timeout,
+                session=session,
+                proxy_options=selection.request_options,
+                extra_headers=request_headers_by_name,
+                preserve_url_bytes=True,
+            )
+        return await directory._fetch_json_with_source_session(
+            session,
+            request_url,
+            timeout=timeout,
+            allow_redirects=False,
+            preserve_url_bytes=True,
+            proxy_options=selection.request_options,
+            extra_headers=request_headers_by_name,
+            allow_gzip=_uses_proxy_gzip(directory, base),
+        )
+
     async def fetch(self, source_record, url, *, timeout):
         """Retry an unchanged cursor only through explicitly eligible frozen routes."""
         directory = self.directory
@@ -378,15 +417,13 @@ class SourceProxyRun:
                 return unavailable_result
             attempted_proxy_ids.add(selection.proxy_id)
             request_headers_by_name = {**options["headers"], **_source_request_headers(directory, base)}
-            fetch_result = await directory._fetch_json_with_source_session(
+            fetch_result = await self._send_proxy_request(
                 session,
+                source_record,
                 request_url,
                 timeout=timeout,
-                allow_redirects=False,
-                preserve_url_bytes=True,
-                proxy_options=selection.request_options,
-                extra_headers=request_headers_by_name,
-                allow_gzip=_uses_proxy_gzip(directory, base),
+                selection=selection,
+                request_headers_by_name=request_headers_by_name,
             )
             attempt_elapsed_ms = fetch_result[3]
             total_elapsed_ms += attempt_elapsed_ms
