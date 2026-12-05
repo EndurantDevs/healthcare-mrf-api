@@ -1767,6 +1767,16 @@ and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
 `OrganizationAffiliation` are closed after completed scans.
+The Empower Healthcare Solutions (`empower`) public 1upHealth Plan-Net FHIR R4
+directory scans only `Organization`, `Practitioner`, and `PractitionerRole`.
+Its `PractitionerRole` resources reference a practitioner and a practice-site
+`Organization` but no `Location` or network; each `Organization` carries one
+`work` address, and the upstream `Location` collection holds unreferenced
+weekly copies of those site addresses. Each role therefore receives the
+canonical Empower network reference and a reference to a `Location` derived
+from its `Organization` work address (same resource id, inactive when the
+`Organization` is inactive), and the derived `Location` rows and the canonical
+`plannet-Network` Organization are persisted after completed scans.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

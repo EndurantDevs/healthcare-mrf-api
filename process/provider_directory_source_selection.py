@@ -29,6 +29,7 @@ from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
 from process import provider_directory_countycare as countycare
+from process import provider_directory_empower as empower
 from process import provider_directory_excellus as excellus
 from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
@@ -52,6 +53,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_nc.API_BASE,
     *carefirst.API_BASES,
     countycare.API_BASE,
+    empower.API_BASE,
     excellus.API_BASE,
     medica.API_BASE,
     univera.API_BASE,
@@ -97,6 +99,7 @@ def full_refresh_page_counts(directory):
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
+        empower.API_BASE: empower.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
@@ -127,6 +130,7 @@ def resource_timeout_mins(directory):
             (countycare.API_BASE, resource_type): countycare.REQUEST_TIMEOUT_SECONDS
             for resource_type in countycare.RESOURCES
         },
+        **{(empower.API_BASE, resource_type): empower.REQUEST_TIMEOUT_SECONDS for resource_type in empower.RESOURCES},
         **{
             (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
         },
@@ -1604,6 +1608,8 @@ def normalize_resource_and_url(
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == countycare.SOURCE_ID:
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == empower.SOURCE_ID:
+        return empower.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
