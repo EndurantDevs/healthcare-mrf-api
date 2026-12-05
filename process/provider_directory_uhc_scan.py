@@ -734,35 +734,17 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
     from process import provider_directory_bcbs_mi as bcbs_mi
     from process import provider_directory_carefirst as carefirst
+    from process import provider_directory_countycare as countycare
     from process import provider_directory_excellus as excellus
     from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
     from process import provider_directory_medica as medica
 
-    if kaiser.is_source(directory, source_record):
-        return await kaiser.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if bcbs_mi.is_source(directory, source_record):
-        return await bcbs_mi.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if medica.is_source(directory, source_record):
-        return await medica.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if carefirst.is_source(directory, source_record):
-        return await carefirst.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if hmsa.is_source(directory, source_record):
-        return await hmsa.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
-    if excellus.is_source(directory, source_record):
-        return await excellus.close_references(
-            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-        )
+    for source_module in (kaiser, bcbs_mi, medica, carefirst, hmsa, countycare, excellus):
+        if source_module.is_source(directory, source_record):
+            return await source_module.close_references(
+                directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
+            )
     if (
         not is_source(directory, source_record)
         or not directory._is_uhc_role_postal_partition_enabled(source_record)
