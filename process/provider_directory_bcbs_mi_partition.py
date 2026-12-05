@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime
-import hashlib
 import logging
 import time
 from collections import deque
@@ -40,8 +39,8 @@ _MAX_PARTITION_TRANSIENT_RETRIES = 4
 _EMPTY_RETRY_FALLBACK_COUNTS_BY_ATTEMPT = {2: 25, 3: 10, 4: 10}
 _PHASE_START_DELAY_SECONDS: dict[str, float] = {
     "Organization": 0.0,
-    "OrganizationAffiliation": 0.05,
-    "PractitionerRole": 0.10,
+    "OrganizationAffiliation": 0.5,
+    "PractitionerRole": 1.0,
 }
 
 
@@ -50,10 +49,7 @@ def _empty_suspect_timeout_ms(offset: int) -> int:
     return _DEEP_OFFSET_SUSPECT_TIMEOUT_MS if offset >= _DEEP_OFFSET_THRESHOLD else _SUSPECT_TIMEOUT_MS
 
 
-def _resource_key_digest(resource_type: str, resource_id: str) -> int:
-    """Return a compact 96-bit digest key so dedup scales to 25M+ rows without memory overflow."""
-    raw_bytes = hashlib.blake2b(f"{resource_type}\0{resource_id}".encode(), digest_size=12).digest()
-    return int.from_bytes(raw_bytes, "little")
+_resource_key_digest = bcbs_mi_plan.resource_key_digest
 
 
 @dataclass
@@ -107,6 +103,7 @@ class _RunRuntime:
     checkpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cooldown_gate: _SharedCooldownGate = field(default_factory=_SharedCooldownGate)
     committed_ids: set[int] = field(default_factory=set)
+    is_committed_ids_prewarmed: bool = False
     network_ids_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     network_catalog: bcbs_mi_plan.NetworkCatalog | None = None
     discovered_network_raw_ids: list[str] | None = None
@@ -1438,6 +1435,10 @@ class BcbsMiPartitionRunner:
 
     async def _execute_scan_under_phase_lock(self) -> ResourceFetchResult:
         """Initialize or resume the partition plan, execute parallel workers, and finalize checkpoint."""
+        await bcbs_mi_plan.prewarm_committed_ids(self, max_cache=_MAX_COMMITTED_ID_CACHE)
+        if self.request.deadline_at is not None and time.monotonic() >= self.request.deadline_at:
+            self.is_deadline_reached = True
+            return self._build_outcome(is_complete=False)
         early_outcome = await self._prepare_plan()
         if early_outcome is not None:
             return early_outcome

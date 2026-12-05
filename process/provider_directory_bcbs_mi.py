@@ -34,6 +34,41 @@ BCBSA_SECONDARY_COVER_NETWORKS = (
     "bcbsm_healthsparq|network-BCBSAPOS",
     "bcbsm_healthsparq|network-BCBSAALT",
 )
+BCBSMI_COVER_NETWORKS = (
+    "bcbsm_healthsparq|network-MIPPO",
+    "bcbsm_healthsparq|network-TRAD",
+    "bcbsm_healthsparq|network-UMPREMCARET2",
+    "bcbsm_healthsparq|network-MAPPO",
+    "bcbsm_healthsparq|network-BPP",
+)
+BCBSMI_REMAINDER_CLUSTER_ORDER = (
+    "bcbsm_healthsparq|network-M002T1",
+    "bcbsm_healthsparq|network-M064T1",
+    "bcbsm_healthsparq|network-M069T1",
+    "bcbsm_healthsparq|network-M511T1",
+    "bcbsm_healthsparq|network-M520T1",
+    "bcbsm_healthsparq|network-M525T1",
+    "bcbsm_healthsparq|network-M526T1",
+    "bcbsm_healthsparq|network-M529T1",
+    "bcbsm_healthsparq|network-M074T1",
+    "bcbsm_healthsparq|network-M075T1",
+    "bcbsm_healthsparq|network-M086T1",
+    "bcbsm_healthsparq|network-M474T1",
+    "bcbsm_healthsparq|network-M513T1",
+    "bcbsm_healthsparq|network-M521T1",
+    "bcbsm_healthsparq|network-M523T1",
+    "bcbsm_healthsparq|network-M527T1",
+    "bcbsm_healthsparq|network-M044T1",
+    "bcbsm_healthsparq|network-M053T1",
+    "bcbsm_healthsparq|network-M063T1",
+    "bcbsm_healthsparq|network-M065T1",
+    "bcbsm_healthsparq|network-M073T1",
+    "bcbsm_healthsparq|network-M522T1",
+    "bcbsm_healthsparq|network-M524T1",
+    "bcbsm_healthsparq|network-M528T1",
+    "bcbsm_healthsparq|network-M087T1",
+    "bcbsm_healthsparq|network-M056T1",
+)
 
 RESOURCES = (
     "Location",
