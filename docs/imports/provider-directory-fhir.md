@@ -1766,7 +1766,14 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The Cascade Health
+Alliance (`cascade-health-alliance`) public 1upHealth Plan-Net FHIR R4
+directory on the 1upHealth gateway exposes all eight `R8` collections (with
+`Organization`, `Location`, `Practitioner`, and `PractitionerRole` populated)
+using the same cursors, page caps, and checkpoints; its `PractitionerRole`
+resources carry no network extension and receive the canonical Cascade Health
+Alliance network reference, whose `plannet-Network` Organization is persisted
+after completed scans.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
