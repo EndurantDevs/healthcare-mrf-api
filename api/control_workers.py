@@ -1645,7 +1645,17 @@ def _worker_job_secret_env_specs() -> list[Any]:
     Linux refuses to start a process whose single environment string exceeds
     128 KiB, so a long list is split across ``..._JSON``, ``..._JSON_2``, ...
     and concatenated here in order. Any invalid part yields no selectors.
+
+    ``HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE`` names a file that holds the
+    whole list instead; when set, the variables are not read.
     """
+
+    if path := os.getenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE", "").strip():
+        try:
+            parsed = json.loads(Path(path).read_text(encoding="utf-8"))
+        except OSError, ValueError:
+            return []
+        return parsed if isinstance(parsed, list) else []
 
     secret_env_spec_list: list[Any] = []
     part = 1
