@@ -30,6 +30,7 @@ from process import provider_directory_capital_health_plan as capital_health_pla
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
 from process import provider_directory_countycare as countycare
+from process import provider_directory_empower as empower
 from process import provider_directory_excellus as excellus
 from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
@@ -70,6 +71,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     "https://gateway.1up.health/v1/ahf/r4/public",
     countycare.API_BASE,
+    empower.API_BASE,
     excellus.API_BASE,
     FALLON_HEALTH_API_BASE,
     "https://gateway.1up.health/v1/hamaspik/r4/public",
@@ -132,6 +134,7 @@ def full_refresh_page_counts(directory):
         **dict.fromkeys(capital_health_plan.API_BASES, capital_health_plan.PAGE_COUNT),
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
+        empower.API_BASE: empower.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
         FALLON_HEALTH_API_BASE: 100,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
@@ -172,6 +175,7 @@ def resource_timeout_mins(directory):
             (countycare.API_BASE, resource_type): countycare.REQUEST_TIMEOUT_SECONDS
             for resource_type in countycare.RESOURCES
         },
+        **{(empower.API_BASE, resource_type): empower.REQUEST_TIMEOUT_SECONDS for resource_type in empower.RESOURCES},
         **{
             (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
         },
@@ -1662,6 +1666,8 @@ def normalize_resource_and_url(
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == empower.SOURCE_ID:
+        return empower.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
