@@ -1331,5 +1331,87 @@
       "provider_directory_bulk_export_eligible": false,
       "provider_directory_probe_resource": "Organization"
     }
+  },
+  {
+    "id": "priority-health-public-provider-directory",
+    "org_name": "Priority Health",
+    "plan_name": null,
+    "api_base": "https://api.priorityfhir.com/r4/public",
+    "source": "https://www.priorityhealth.com/developers",
+    "source_url": "https://www.priorityhealth.com/developers",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Priority Health Plan-Net FHIR R4 directory on 1upHealth using byte-preserved server-issued _after/_offset cursors, 100-row pages, same-collection continuation checks, durable checkpoints, PractitionerRole newpatients.fromNetwork promotion to network-reference extensions, and Organization network-code indexing before OrganizationAffiliation.",
+    "endpoint_insurance_plan": "https://api.priorityfhir.com/r4/public/InsurancePlan",
+    "endpoint_practitioner_role": "https://api.priorityfhir.com/r4/public/PractitionerRole",
+    "endpoint_practitioner": "https://api.priorityfhir.com/r4/public/Practitioner",
+    "endpoint_organization": "https://api.priorityfhir.com/r4/public/Organization",
+    "endpoint_location": "https://api.priorityfhir.com/r4/public/Location",
+    "endpoint_healthcare_service": "https://api.priorityfhir.com/r4/public/HealthcareService",
+    "endpoint_organization_affiliation": "https://api.priorityfhir.com/r4/public/OrganizationAffiliation",
+    "endpoint_endpoint": "https://api.priorityfhir.com/r4/public/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api.priorityfhir.com/r4/public",
+      "provider_directory_confirmed_metadata_url": "https://api.priorityfhir.com/r4/public/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.priorityhealth.com/developers",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "Location",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "Location": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100,
+        "OrganizationAffiliation": 100,
+        "InsurancePlan": 100,
+        "HealthcareService": 100,
+        "Endpoint": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]
