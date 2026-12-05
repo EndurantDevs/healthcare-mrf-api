@@ -6,6 +6,7 @@ import json
 import os
 import time
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from process import network_generation_retirement as retirement
 from process import registry_fhir_catalog_read as catalog_read
 from process import registry_native_provider_source as native_providers
 from process import registry_network_import_runtime as import_runtime
+from process import storage_retention_sweep as retention_sweep
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_compact_layout import CompactAddressRelation
 from process.network_compact_retention import (
@@ -964,3 +966,263 @@ async def test_interrupted_phase1_withdrawal_resumes_and_preserves_unpublished_d
     )
     assert _is_retired_snapshot_error(control_missing) is False
     assert _is_retired_snapshot_error(snapshot_missing) is True
+
+
+async def _freeze_schema_for_owner(connection, schema_name, owner_role, retention_role):
+    """Transfer schema and table ownership to owner_role and revoke all table privileges like production freeze."""
+    await connection.execute(f'ALTER SCHEMA "{schema_name}" OWNER TO "{owner_role}"')
+    table_entries = await connection.fetch(
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+        "WHERE n.nspname=$1 AND c.relkind IN ('r','p')",
+        schema_name,
+    )
+    for table_entry in table_entries:
+        rel = f'"{schema_name}"."{table_entry["relname"]}"'
+        await connection.execute(f'ALTER TABLE {rel} OWNER TO "{owner_role}"')
+        await connection.execute(f'REVOKE ALL ON TABLE {rel} FROM PUBLIC, "{owner_role}", "{retention_role}"')
+
+
+async def _grant_retention_role_privileges(connection, control_schema, retention_role, owner_role, current_catalog):
+    """Mirror production catalog-retention-role.sql and storage-retention-role.sql least-privilege grants."""
+    control = f'"{control_schema}"'
+    await connection.execute(f'GRANT pg_read_all_stats, "{owner_role}" TO "{retention_role}"')
+    await connection.execute(f'GRANT USAGE ON SCHEMA {control}, hp_snapshot_retention TO "{retention_role}"')
+    await connection.execute(
+        f"GRANT SELECT, UPDATE, DELETE ON {control}.network_serving_manifest, "
+        f"{control}.network_membership_candidate, {control}.network_membership_batch, "
+        f'{control}.network_candidate_custody TO "{retention_role}"'
+    )
+    await connection.execute(
+        f"GRANT SELECT, DELETE, UPDATE (published_at, accounting_json) "
+        f'ON {control}.registry_fhir_catalog_snapshot TO "{retention_role}"'
+    )
+    await connection.execute(
+        f"GRANT SELECT, UPDATE ON {control}.network_serving_control, {control}.registry_publication_request, "
+        f"{control}.registry_revision_control, {control}.registry_site_binding, "
+        f"{control}.registry_approved_record, {control}.registry_network_binding, "
+        f'{control}.registry_ptg_office_hold, {control}.registry_ptg_office_approval TO "{retention_role}"'
+    )
+    await connection.execute(
+        "GRANT SELECT, DELETE ON hp_snapshot_retention.preparation, "
+        f'hp_snapshot_retention.preparation_claim, hp_snapshot_retention.preparation_relation TO "{retention_role}"'
+    )
+    await connection.execute(f'GRANT SELECT, UPDATE ON hp_snapshot_retention.relation TO "{retention_role}"')
+    await connection.execute(f'GRANT USAGE ON SCHEMA "{current_catalog}" TO "{retention_role}"')
+    await connection.execute(f'GRANT SELECT ON "{current_catalog}".registry_fhir_catalog_source TO "{retention_role}"')
+
+
+async def test_non_superuser_retention_role_drops_frozen_generation_and_catalog(compact_publication_db):
+    """Non-superuser storage owner drops frozen read-only generations without requiring table UPDATE privileges."""
+    fixture = compact_publication_db
+    first = await _generation(fixture, 0)
+    current = await _generation(fixture, first.generation_id, networks=(88, 42))
+    retired_catalog = await _readable_catalog(fixture, first, "a" * 64)
+    current_catalog = await _readable_catalog(fixture, current, "b" * 64)
+    control = f'"{fixture.control_schema}"'
+    await fixture.connection.execute(f"UPDATE {control}.network_serving_control SET metadata_generation=$1", "b" * 64)
+
+    owner_role = "ret_owner_" + uuid4().hex[:16]
+    retention_role = "ret_login_" + uuid4().hex[:16]
+    retention_password = "pw_" + uuid4().hex
+    retention_conn = None
+    try:
+        await fixture.connection.execute(f'CREATE ROLE "{owner_role}" NOLOGIN')
+        await fixture.connection.execute(f"CREATE ROLE \"{retention_role}\" LOGIN PASSWORD '{retention_password}'")
+        await _grant_retention_role_privileges(
+            fixture.connection, fixture.control_schema, retention_role, owner_role, current_catalog
+        )
+        await _freeze_schema_for_owner(fixture.connection, first.schema_name, owner_role, retention_role)
+        await _freeze_schema_for_owner(fixture.connection, retired_catalog, owner_role, retention_role)
+
+        retention_dsn = fixture.address.reader_url.set(
+            drivername="postgresql", username=retention_role, password=retention_password
+        ).render_as_string(hide_password=False)
+        retention_conn = await asyncpg.connect(retention_dsn)
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            async with retention_conn.transaction():
+                await retention_conn.execute(
+                    f'LOCK TABLE ONLY "{retired_catalog}".registry_fhir_catalog_source IN ACCESS EXCLUSIVE MODE NOWAIT'
+                )
+
+        retired = await retire_network_generations(
+            retention_conn,
+            generation_ids=[first.generation_id],
+            expected_head=current.generation_id,
+            control_schema=fixture.control_schema,
+            execute=True,
+        )
+        assert retired["state"] == "retired"
+        assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", first.schema_name)
+        assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", retired_catalog)
+    finally:
+        if retention_conn is not None and not retention_conn.is_closed():
+            await retention_conn.close()
+        for role_name in (retention_role, owner_role):
+            await fixture.connection.execute(f'DROP OWNED BY "{role_name}"')
+            await fixture.connection.execute(f'DROP ROLE IF EXISTS "{role_name}"')
+
+
+async def test_unrelated_writer_and_post_withdraw_reader_allow_retirement(compact_publication_db, monkeypatch):
+    """Unrelated writers pinning RecentGlobalXmin and post-withdrawal readers never block retirement."""
+    fixture = compact_publication_db
+    first = await _generation(fixture, 0)
+    current = await _generation(fixture, first.generation_id, networks=(88, 42))
+    control = f'"{fixture.control_schema}"'
+    scratch_schema = "unrelated_writer_" + uuid4().hex[:16]
+    writer_conn = None
+    mixed_conn = None
+    try:
+        await fixture.connection.execute(f'CREATE SCHEMA "{scratch_schema}"')
+        await fixture.connection.execute(f'CREATE TABLE "{scratch_schema}".stage_rows(id integer)')
+
+        # A pre-withdrawal session touching both control_schema and an unrelated table must still defer retirement.
+        mixed_conn = await asyncpg.connect(_test_dsn())
+        async with mixed_conn.transaction(isolation="repeatable_read"):
+            await mixed_conn.fetchval(f"SELECT count(*) FROM {control}.network_serving_manifest")
+            await mixed_conn.execute(f'INSERT INTO "{scratch_schema}".stage_rows VALUES (1)')
+            with pytest.raises(NetworkGenerationRetirementError, match="pin_or_writer_active"):
+                await retire_network_generations(
+                    fixture.connection,
+                    generation_ids=[first.generation_id],
+                    expected_head=current.generation_id,
+                    control_schema=fixture.control_schema,
+                    execute=True,
+                )
+
+        # An unrelated writer holding an active XID pins RecentGlobalXmin for new readers, yet retirement succeeds.
+        writer_conn = await asyncpg.connect(_test_dsn())
+        original_finalize = retirement._finalize_withdrawn_retirement
+
+        async def finalize_with_post_withdraw_reader(connection, plan, withdrawn):
+            async with _reader(fixture) as (_session, post_reader):
+                await post_reader.fetchval("SELECT 1")
+                return await original_finalize(connection, plan, withdrawn)
+
+        monkeypatch.setattr(retirement, "_finalize_withdrawn_retirement", finalize_with_post_withdraw_reader)
+        async with writer_conn.transaction():
+            await writer_conn.execute(f'LOCK TABLE "{scratch_schema}".stage_rows IN ACCESS EXCLUSIVE MODE')
+            await writer_conn.execute(f'INSERT INTO "{scratch_schema}".stage_rows VALUES (2)')
+            retired = await retire_network_generations(
+                fixture.connection,
+                generation_ids=[first.generation_id],
+                expected_head=current.generation_id,
+                control_schema=fixture.control_schema,
+                execute=True,
+            )
+        assert retired["state"] == "retired"
+        assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", first.schema_name)
+    finally:
+        if mixed_conn is not None and not mixed_conn.is_closed():
+            await mixed_conn.close()
+        if writer_conn is not None and not writer_conn.is_closed():
+            await writer_conn.close()
+        await fixture.connection.execute(f'DROP SCHEMA IF EXISTS "{scratch_schema}" CASCADE')
+
+
+async def test_bounded_drain_timeout_waits_for_short_pre_withdrawal_reader(compact_publication_db):
+    """A bounded drain wait lets short pre-withdrawal readers finish naturally before Phase 2 drop."""
+    fixture = compact_publication_db
+    first = await _generation(fixture, 0)
+    current = await _generation(fixture, first.generation_id, networks=(88, 42))
+    reader_started = asyncio.Event()
+
+    async def short_pre_withdrawal_reader():
+        async with _reader(fixture) as (_session, pre_reader):
+            await pre_reader.fetchval("SELECT 1")
+            reader_started.set()
+            await asyncio.sleep(0.25)
+
+    reader_task = asyncio.create_task(short_pre_withdrawal_reader())
+    await asyncio.wait_for(reader_started.wait(), timeout=5)
+    retired = await retire_network_generations(
+        fixture.connection,
+        generation_ids=[first.generation_id],
+        expected_head=current.generation_id,
+        control_schema=fixture.control_schema,
+        execute=True,
+        drain_timeout_seconds=5.0,
+    )
+    await asyncio.wait_for(reader_task, timeout=5)
+    assert retired["state"] == "retired"
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", first.schema_name)
+
+
+async def _enqueue_and_claim_reactivation(fixture, actor, target_gen, expected_gen, key):
+    from process.registry_publication_queue import (
+        RegistryReactivationCommand,
+        claim_registry_publication_request,
+        enqueue_registry_reactivation,
+    )
+
+    async with fixture.connection.transaction():
+        receipt = await enqueue_registry_reactivation(
+            fixture.connection,
+            RegistryReactivationCommand(target_gen, expected_gen, 0, "fixture", key),
+            actor,
+            session_token_sha256="a" * 64,
+            control_schema=fixture.control_schema,
+        )
+        claimed = await claim_registry_publication_request(
+            fixture.connection, operation_family="publication", control_schema=fixture.control_schema
+        )
+    assert claimed is not None and str(claimed["request_id"]) == receipt["request_id"]
+    return receipt["request_id"]
+
+
+async def test_sweep_expired_publication_requests_unblocks_retirement(compact_publication_db):
+    """Expired superseded running requests are rejected cleanly while fresh or current-head leases stay intact."""
+    from process.registry_publication_queue import read_registry_publication_request
+    from process.registry_record_store import RegistryActor
+
+    fixture = compact_publication_db
+    first = await _generation(fixture, 0)
+    control = f'"{fixture.control_schema}"'
+    actor = RegistryActor("platform_admin", uuid4(), "system")
+
+    stale_superseded = await _enqueue_and_claim_reactivation(
+        fixture, actor, first.generation_id, first.generation_id, "stale-old"
+    )
+    fresh_expired = await _enqueue_and_claim_reactivation(
+        fixture, actor, first.generation_id, first.generation_id, "fresh-old"
+    )
+    current = await _generation(fixture, first.generation_id, networks=(88, 42))
+    stale_rollback = await _enqueue_and_claim_reactivation(
+        fixture, actor, first.generation_id, current.generation_id, "stale-head"
+    )
+    for request_id, expired_hours in ((stale_superseded, 72), (fresh_expired, 1), (stale_rollback, 72)):
+        await fixture.connection.execute(
+            f"UPDATE {control}.registry_publication_request "
+            "SET lease_expires_at = clock_timestamp() - $2::interval WHERE request_id = $1",
+            UUID(request_id),
+            timedelta(hours=expired_hours),
+        )
+
+    listed = await retention_sweep._sweep_expired_publication_requests(
+        fixture.connection, fixture.control_schema, timedelta(hours=48), should_execute=False
+    )
+    assert listed == {"state": "listed", "request_ids": [stale_superseded]}
+
+    retired = await retention_sweep._sweep_expired_publication_requests(
+        fixture.connection, fixture.control_schema, timedelta(hours=48), should_execute=True
+    )
+    assert retired == {"state": "retired", "request_ids": [stale_superseded]}
+
+    status = await read_registry_publication_request(
+        fixture.connection, UUID(stale_superseded), control_schema=fixture.control_schema
+    )
+    assert status["state"] == "rejected"
+    assert status["result"] == {"error": {"code": "registry_publication_rejected"}}
+    for preserved_id in (fresh_expired, stale_rollback):
+        state = await fixture.connection.fetchval(
+            f"SELECT state FROM {control}.registry_publication_request WHERE request_id=$1", UUID(preserved_id)
+        )
+        assert state == "running"
+
+    await fixture.connection.execute(
+        f"DELETE FROM {control}.registry_publication_request WHERE request_id = ANY($1::uuid[])",
+        [UUID(fresh_expired), UUID(stale_rollback)],
+    )
+    gen_report = await retire_superseded_network_generations(
+        fixture.connection, keep_recent=1, control_schema=fixture.control_schema, execute=True
+    )
+    assert gen_report["state"] == "retired" and gen_report["generation_ids"] == [first.generation_id]
