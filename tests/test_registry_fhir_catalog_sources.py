@@ -158,21 +158,54 @@ async def test_inventory_requires_a_pinned_transaction(active, isolation):
 
 
 @pytest.mark.asyncio
-async def test_current_recheck_preserves_logical_generation_and_refuses_changed_content(monkeypatch):
+async def test_pinned_recheck_preserves_logical_generation_and_refuses_changed_content(monkeypatch):
     from process import registry_fhir_catalog_observed_source as observed
 
     connection = MagicMock(
         is_in_transaction=Mock(return_value=True), fetchval=AsyncMock(return_value="repeatable read")
     )
     selected = descriptor()
-    collect = AsyncMock(return_value=Mock(descriptor=selected))
-    monkeypatch.setattr(observed, "collect_fhir_catalog_observation", collect)
-    assert await sources.require_current_fhir_catalog_sources(connection, (selected,)) == (
+    observe = AsyncMock(return_value=Mock(descriptor=selected))
+    monkeypatch.setattr(observed, "observe_pinned_fhir_catalog_edition", observe)
+    assert await sources.require_pinned_fhir_catalog_sources(connection, (selected,)) == (
         sources.fhir_catalog_source_generation(selected),
     )
-    collect.return_value.descriptor = {**selected, "dataset_sha256": "b" * 64}
+    observe.assert_awaited_once_with(connection, sources.validate_fhir_catalog_source_descriptor(selected))
+    observe.return_value.descriptor = {**selected, "dataset_sha256": "b" * 64}
     with pytest.raises(ValueError, match="source_changed"):
-        await sources.require_current_fhir_catalog_sources(connection, (selected,))
+        await sources.require_pinned_fhir_catalog_sources(connection, (selected,))
+
+
+def _named_descriptor():
+    selected = descriptor()
+    selected["tables"]["header"]["schema"] = selected["tables"]["resource"]["schema"]
+    return selected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dropped", [False, True])
+async def test_pinned_recheck_reads_the_inventoried_edition_not_the_current_pointer(monkeypatch, dropped):
+    from process import registry_fhir_catalog_observed_source as observed
+
+    selected = _named_descriptor()
+    transaction = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    connection = MagicMock(
+        is_in_transaction=Mock(return_value=True),
+        fetchval=AsyncMock(side_effect=["repeatable read", dropped]),
+        transaction=Mock(return_value=transaction),
+    )
+    observe = AsyncMock(return_value=Mock(descriptor=selected))
+    monkeypatch.setattr(observed, "_observe_registered_edition", observe)
+    if dropped:
+        with pytest.raises(observed.FHIRCatalogObservedSourceError, match="pinned_edition_dropped"):
+            await observed.observe_pinned_fhir_catalog_edition(connection, selected)
+        observe.assert_not_awaited()
+        return
+    await observed.observe_pinned_fhir_catalog_edition(connection, selected)
+    edition = selected["tables"]["resource"]["schema"]
+    observe.assert_awaited_once_with(
+        connection, read_profile(), selected["endpoint_id"], selected["coordinates"]["dataset_id"], False, edition
+    )
 
 
 def legacy_descriptor():

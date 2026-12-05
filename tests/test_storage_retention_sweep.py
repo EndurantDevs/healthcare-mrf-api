@@ -667,3 +667,17 @@ async def test_binding_edition_uuid_protects_capture_schema_and_failed_catalog_d
         "schemas": [retry_cat],
         "deferred": [],
     }
+
+
+@pytest.mark.asyncio
+async def test_catalog_still_being_prepared_pins_its_inventoried_directory_editions():
+    """An unregistered catalog candidate keeps the editions it inventoried out of edition retention."""
+    preparing, edition = "fhir_catalog_" + "a" * 32, "directory_edition_" + "b" * 32
+    connection = _FakeConnection(
+        existing_relations={f'"{preparing}"."registry_fhir_catalog_source"'},
+        catalog_namespace_schemas=[preparing],
+        catalog_tokens_by_schema={preparing: [edition]},
+        directory_edition_schemas=[edition],
+        stale_editions={edition},
+    )
+    assert edition in await sweep._collect_referenced_tokens(connection, '"registry"')
