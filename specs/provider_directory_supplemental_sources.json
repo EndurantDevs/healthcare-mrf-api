@@ -1094,5 +1094,80 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "InsurancePlan"
     }
+  },
+  {
+    "id": "sentara-avmed-public-provider-directory",
+    "org_name": "Sentara Health Plans / Optima Health / AvMed",
+    "plan_name": null,
+    "api_base": "https://shpp.interop.sentara.com/shpp/api/plannet",
+    "source": "https://www.sentara.com/en/health-plans/vendor/machine-readable-data",
+    "source_url": "https://www.sentara.com/en/health-plans/vendor/machine-readable-data",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Unified public Plan-Net FHIR R4 provider directory serving Sentara Health Plans, Optima Health, Virginia Medicaid, and AvMed across seven populated collections (A7); /metadata and /Endpoint return HTTP 404 so qualification probes InsurancePlan directly, pages advance via validated _count/page links with confirmed past-end 404 handling, and missing InsurancePlan network and payer Organizations are closed after completed scans.",
+    "endpoint_insurance_plan": "https://shpp.interop.sentara.com/shpp/api/plannet/InsurancePlan",
+    "endpoint_healthcare_service": "https://shpp.interop.sentara.com/shpp/api/plannet/HealthcareService",
+    "endpoint_location": "https://shpp.interop.sentara.com/shpp/api/plannet/Location",
+    "endpoint_organization": "https://shpp.interop.sentara.com/shpp/api/plannet/Organization",
+    "endpoint_organization_affiliation": "https://shpp.interop.sentara.com/shpp/api/plannet/OrganizationAffiliation",
+    "endpoint_practitioner": "https://shpp.interop.sentara.com/shpp/api/plannet/Practitioner",
+    "endpoint_practitioner_role": "https://shpp.interop.sentara.com/shpp/api/plannet/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://shpp.interop.sentara.com/shpp/api/plannet",
+      "provider_directory_confirmed_catalog_url": "https://www.sentara.com/en/health-plans/vendor/machine-readable-data",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 250,
+        "HealthcareService": 250,
+        "OrganizationAffiliation": 250,
+        "Organization": 250,
+        "Location": 1000,
+        "Practitioner": 1000,
+        "PractitionerRole": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Organization",
+        "Practitioner",
+        "Location",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_request_interval_seconds": 0.1,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
   }
 ]

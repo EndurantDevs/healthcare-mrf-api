@@ -34,6 +34,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_sentara_avmed as sentara_avmed
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -51,6 +52,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     excellus.API_BASE,
     medica.API_BASE,
+    sentara_avmed.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -95,6 +97,7 @@ def full_refresh_page_counts(directory):
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
+        sentara_avmed.API_BASE: sentara_avmed.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -122,6 +125,10 @@ def resource_timeout_mins(directory):
         },
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
+        **{
+            (sentara_avmed.API_BASE, resource_type): sentara_avmed.REQUEST_TIMEOUT_SECONDS
+            for resource_type in sentara_avmed.RESOURCES
+        },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -412,7 +419,7 @@ def requires_verified_session(directory, source_record):
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE}
+        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE, sentara_avmed.API_BASE}
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
@@ -869,6 +876,7 @@ def open_source_request(directory, request, *, timeout):
         and not directory._has_fhir_continuation_query(request.full_url)
         and not is_credentialed
         and not carefirst.is_request_url(request.full_url)
+        and not sentara_avmed.is_request_url(request.full_url)
     ):
         return directory.christus.open_source_request(request, timeout=timeout, context=context)
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoQualificationRedirects())
@@ -1222,6 +1230,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or carefirst.is_source(directory, source_record)
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
+        or sentara_avmed.is_source(directory, source_record)
     )
 
 
@@ -1239,6 +1248,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await excellus.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if medica.is_source(directory, source_record):
         return await medica.fetch_json(directory, source_record, url, timeout=timeout)
+    if sentara_avmed.is_source(directory, source_record):
+        return await sentara_avmed.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )
@@ -1586,6 +1597,8 @@ def normalize_resource_and_url(
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == hmsa.SOURCE_ID:
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == sentara_avmed.SOURCE_ID:
+        return sentara_avmed.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
@@ -1596,6 +1609,8 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return carefirst.resolved_next_url(api_base, current_url, next_link)
     if api_base == medica.API_BASE:
         return medica.resolved_next_url(api_base, current_url, next_link)
+    if sentara_avmed.is_api_base(api_base):
+        return sentara_avmed.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
     return None
