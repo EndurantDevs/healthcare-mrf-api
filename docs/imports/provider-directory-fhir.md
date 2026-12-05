@@ -1786,6 +1786,20 @@ same-collection continuations, and durable checkpoints; every
 `plannet-Network` Organization, which its `InsurancePlan` and
 `OrganizationAffiliation` resources also reference.
 
+The public Medical Mutual of Ohio Plan-Net FHIR R4 directory
+(`medmutual`, case-sensitive `/provider/R4` base) uses 200-row pages, a
+0.05-second shared interval, bounded three-collection concurrency, and durable
+checkpoints over validated server-issued HAPI `_getpages` continuations
+rewritten onto the canonical public base across its `R8` collections (seven
+populated collections plus empty `Endpoint`); `InsurancePlan` is probed
+directly because `/provider/metadata` is hosted outside `/provider/R4`,
+expired resumed cursors rejected by the gateway restart cleanly from page one,
+leaked internal `fullUrl` hosts are canonicalized, `plannet-Network`
+`Organization` resources receive the Plan-Net `ntwk` type coding, Edifecs
+boolean new-patients extensions on `PractitionerRole` and `HealthcareService`
+normalize to Plan-Net `newpatients` codes, and placeholder `InsurancePlan`
+display entries are stripped.
+
 The following public 1upHealth Plan-Net FHIR R4 directories are also registered
 without source-specific modules. Each uses the same anonymous byte-preserved
 server-issued `_after`/`_offset` cursors, 100-row page caps, same-collection

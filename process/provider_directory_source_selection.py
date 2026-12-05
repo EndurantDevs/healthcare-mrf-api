@@ -36,6 +36,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_medmutual as medmutual
 from process import provider_directory_mmm as mmm
 from process import provider_directory_univera as univera
 from process import provider_directory_uphp as uphp
@@ -89,6 +90,7 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://gateway.1up.health/v1/mcs/r4/public",
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
     uphp.API_BASE,
+    medmutual.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -141,6 +143,7 @@ def full_refresh_page_counts(directory):
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
         uphp.API_BASE: uphp.PAGE_COUNT,
+        medmutual.API_BASE: medmutual.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -181,6 +184,10 @@ def resource_timeout_mins(directory):
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(uphp.API_BASE, resource_type): uphp.REQUEST_TIMEOUT_SECONDS for resource_type in uphp.RESOURCES},
+        **{
+            (medmutual.API_BASE, resource_type): medmutual.REQUEST_TIMEOUT_SECONDS
+            for resource_type in medmutual.RESOURCES
+        },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -1662,6 +1669,8 @@ def normalize_resource_and_url(
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == medmutual.SOURCE_ID:
+        return medmutual.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
@@ -1672,9 +1681,30 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return carefirst.resolved_next_url(api_base, current_url, next_link)
     if api_base == medica.API_BASE:
         return medica.resolved_next_url(api_base, current_url, next_link)
+    if api_base == medmutual.API_BASE:
+        return medmutual.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
     return None
+
+
+def is_expired_continuation_outcome(
+    directory: Any,
+    status_code: int | None,
+    fetch_error: str | None,
+    request_url: str,
+) -> bool:
+    """Identify HTTP 200 expired-cursor responses that require a clean collection restart."""
+    if status_code != 200:
+        return False
+    if fetch_error == directory.RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR and directory._is_url_within_api_base(
+        request_url, directory.CIGNA_PROVIDER_DIRECTORY_BASE
+    ):
+        return True
+    return bool(
+        fetch_error == medmutual.EXPIRED_CONTINUATION_ERROR
+        and directory._is_url_within_api_base(request_url, medmutual.API_BASE)
+    )
 
 
 async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request_fields: Any) -> Any:
