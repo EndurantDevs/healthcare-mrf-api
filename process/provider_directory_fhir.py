@@ -95,6 +95,7 @@ from process import provider_directory_christus as christus
 from process import provider_directory_cigna as cigna
 from process import provider_directory_cigna_partition as cigna_partition
 from process import provider_directory_cms_desired_fence as cms_desired_fence
+from process import provider_directory_compact_v2 as compact_v2
 from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
 from process import provider_directory_highmark as highmark
@@ -36712,7 +36713,7 @@ def _json_default(value: Any) -> Any:
 
 def _strip_postgres_nuls(value: Any) -> Any:
     if isinstance(value, str):
-        return value.replace("\x00", "")
+        return value.replace("\x00", "") if "\x00" in value else value
     if isinstance(value, list):
         return [_strip_postgres_nuls(item) for item in value]
     if isinstance(value, tuple):
@@ -37308,16 +37309,9 @@ async def _clear_resource_rows_seen(run_id: str | None) -> int:
 
 def _canonical_resource_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {
-        key: value
+        key: value if key == "resource_id" else compact_v2.strip_payload_value_nuls(value)
         for key, value in row.items()
-        if key
-        not in {
-            "source_id",
-            "last_seen_run_id",
-            "observed_at",
-            "updated_at",
-            "_acquired_resource_sha256",
-        }
+        if key not in {"source_id", "last_seen_run_id", "observed_at", "updated_at", "_acquired_resource_sha256"}
     }
 
 

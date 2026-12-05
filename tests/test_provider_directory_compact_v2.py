@@ -384,3 +384,56 @@ async def test_relational_token_validation_avoids_jsonb_agg():
     chunk_sql = compact_completion._shared_body_tid_chunk_sql('"s"."rt"', '"s"."sb"', " AND ctid<$2::text::tid")
     assert "jsonb_object_agg" not in chunk_sql
     assert "to_jsonb(t.reference_text)::text" in chunk_sql
+
+
+def test_fhir_canonical_payload_strips_postgres_nuls_without_colliding_keys():
+    """Strip PostgreSQL-incompatible NUL values without merging resource IDs or colliding object keys."""
+    import importlib
+
+    fhir = importlib.import_module("process.provider_directory_fhir")
+    practitioner_rows = fhir._endpoint_dataset_resource_rows(
+        fhir.ProviderDirectoryPractitioner,
+        [
+            {"resource_id": "prac-1", "full_name": "Jane\x00 Doe", "given_names": ["Jane\x00"]},
+            {"resource_id": "prac-\x001", "full_name": "Other\x00 Person"},
+            {
+                "resource_id": "prac-2",
+                "city": "Metro",
+                "ci\x00ty": "Other",
+                "addresses": [{"city": "A", "ci\x00ty": "B"}],
+            },
+        ],
+        dataset_id="pdds_test",
+        resource_hash_contract=fhir.DEFAULT_RESOURCE_HASH_CONTRACT,
+    )
+    rows_by_id = {practitioner_row["resource_id"]: practitioner_row for practitioner_row in practitioner_rows}
+    assert set(rows_by_id) == {"prac-1", "prac-\x001", "prac-2"}
+    assert rows_by_id["prac-1"]["payload_json"]["full_name"] == "Jane Doe"
+    assert rows_by_id["prac-1"]["payload_json"]["given_names"] == ["Jane"]
+    assert rows_by_id["prac-2"]["payload_json"]["city"] == "Metro"
+    assert rows_by_id["prac-2"]["payload_json"]["ci\x00ty"] == "Other"
+    assert rows_by_id["prac-2"]["payload_json"]["addresses"] == [{"city": "A", "ci\x00ty": "B"}]
+    assert len(compact_v2.prepare_v2_batch_rows("pdds_test", [rows_by_id["prac-1"]]).row_metas) == 1
+    for invalid_resource_id in ("prac-\x001", "prac-2"):
+        with pytest.raises(candidate.GenericCandidateError, match="nul_character_unsupported"):
+            compact_v2.prepare_v2_batch_rows("pdds_test", [rows_by_id[invalid_resource_id]])
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        resource("bad-body", full_name="Jane\x00 Doe"),
+        resource("bad-slash-nul", full_name="Jane\\\x00 Doe"),
+        resource("bad-prov", fhir_meta={"note": "bad\x00"}),
+        resource("bad-url", resource_url="https://bad\x00.example/PractitionerRole/bad-url"),
+        resource("bad-\x00id", full_name="Jane Doe"),
+        resource("bad-net", network_refs=["Organization/net\x00-1"]),
+        resource("bad-svc", healthcare_service_refs=["HealthcareService/svc\x00-1"]),
+    ],
+)
+def test_compact_v2_rejects_raw_nuls_and_allows_literal_escapes(bad_row):
+    """Fail fast on raw NUL bytes in body, provenance, extracted URL prefixes, IDs, or ref tokens."""
+    with pytest.raises(candidate.GenericCandidateError, match="nul_character_unsupported"):
+        compact_v2.prepare_v2_batch_rows("dataset", [bad_row])
+    literal_row = resource("literal-escape", note=r"\u0000", other=r"\\u0000")
+    assert len(compact_v2.prepare_v2_batch_rows("dataset", [literal_row]).row_metas) == 1

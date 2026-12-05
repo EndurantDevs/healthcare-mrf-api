@@ -365,6 +365,41 @@ def _extract_url_prefix(provenance_by_field, resource_type, resource_id):
     return prefixes_by_bit[bit], bit
 
 
+def strip_payload_value_nuls(value):
+    """Strip PostgreSQL-incompatible NUL characters from payload values while keeping object keys intact."""
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, list):
+        return [strip_payload_value_nuls(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(strip_payload_value_nuls(item) for item in value)
+    if isinstance(value, dict):
+        return {key: strip_payload_value_nuls(item) for key, item in value.items()}
+    return value
+
+
+def _has_json_nul_escape(encoded: bytes) -> bool:
+    """Detect JSON \\u0000 escapes (actual NUL code points) without matching literal \\\\u0000 text."""
+    start = 0
+    while (idx := encoded.find(b"\\u0000", start)) != -1:
+        backslashes = 0
+        pos = idx
+        while pos > 0 and encoded[pos - 1] == 0x5C:
+            backslashes += 1
+            pos -= 1
+        if backslashes % 2 == 0:
+            return True
+        start = idx + 6
+    return False
+
+
+def _has_extracted_nul(resource_id, resource_type, url_prefix, svc_refs, net_refs) -> bool:
+    """Reject raw NUL characters in columns and token strings extracted before JSON serialization."""
+    if "\x00" in resource_id or "\x00" in resource_type or (url_prefix is not None and "\x00" in url_prefix):
+        return True
+    return any("\x00" in ref for refs in (svc_refs, net_refs) if refs for ref in refs)
+
+
 def _split_v2_row(resource_row, *, has_float):
     """Decompose one normalized observation into canonical body, provenance, ref sets, and URL prefix."""
     from process.provider_directory_role_merge import is_unfinalized_merged_role_payload
@@ -385,10 +420,19 @@ def _split_v2_row(resource_row, *, has_float):
     url_prefix, url_mask = _extract_url_prefix(
         provenance_by_field, resource_row["resource_type"], resource_row["resource_id"]
     )
+    compact._require(
+        not _has_extracted_nul(
+            resource_row["resource_id"], resource_row["resource_type"], url_prefix, svc_refs, net_refs
+        ),
+        "nul_character_unsupported",
+    )
     body_bytes = compact._json_bytes(body_by_field, has_float=has_float)
+    compact._require(not _has_json_nul_escape(body_bytes), "nul_character_unsupported")
     body_text = body_bytes.decode()
     body_hash = hashlib.sha256(body_bytes).digest()
-    prov_text = compact._json(provenance_by_field, has_float=has_float) if provenance_by_field else None
+    prov_bytes = compact._json_bytes(provenance_by_field, has_float=has_float) if provenance_by_field else None
+    compact._require(prov_bytes is None or not _has_json_nul_escape(prov_bytes), "nul_character_unsupported")
+    prov_text = prov_bytes.decode() if prov_bytes is not None else None
     return (
         body_hash,
         body_text,
