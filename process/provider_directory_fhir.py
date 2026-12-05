@@ -52302,7 +52302,7 @@ async def _fetch_resource_rows(
                     break
                 if response_payload.get("total") is not None:
                     cached_total = response_payload["total"]
-            entries = await kaiser.page_entries(
+            entries = await source_selection.page_entries(
                 sys.modules[__name__], source_record, resource_type, response_payload, url, row_batch_handler, run_id
             )
             current_version_next_link: str | None = None

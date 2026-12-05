@@ -1766,7 +1766,15 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The AllCare Health (`allcare`)
+public Plan-Net FHIR R4 directory exposes seven `A7` collections (`Endpoint`
+search requires an `organization` parameter and is not enumerated) using
+absolute server-issued `_offset` next links, 1,000-row pages, and durable
+checkpoints. The upstream repeats some `PractitionerRole` and
+`HealthcareService` ids on adjacent rows with differing list fields; each
+repeat is merged into one resource by list-field union, within a page and
+across a page edge by reading the single neighboring row, and any repeat that
+differs outside list fields still fails the payload conflict check.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
