@@ -35,6 +35,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_mmm as mmm
 from process import provider_directory_univera as univera
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
@@ -54,6 +55,7 @@ BCBS_CHECKPOINT_API_BASES = (
     countycare.API_BASE,
     excellus.API_BASE,
     medica.API_BASE,
+    *mmm.API_BASES,
     univera.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
@@ -100,6 +102,7 @@ def full_refresh_page_counts(directory):
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
+        **dict.fromkeys(mmm.API_BASES, mmm.PAGE_COUNT),
         univera.API_BASE: univera.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
@@ -700,7 +703,12 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
         return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
+            session,
+            url,
+            timeout=timeout,
+            allow_redirects=False,
+            preserve_url_bytes=True,
+            allow_gzip=mmm.is_source(directory, source_record),
         )
     finally:
         if observation is not None:
