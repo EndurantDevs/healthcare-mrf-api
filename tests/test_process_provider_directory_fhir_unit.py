@@ -3592,6 +3592,21 @@ def test_source_row_from_seed_overrides_uhc_dead_fhir_host():
     )
 
 
+def test_globalhealth_configured_source_uses_checkpointed_same_collection_scans():
+    base = "https://gateway.1up.health/v1/global/r4/public"
+    row = next(row for row in importer.source_selection.configured_seed_rows() if row["api_base"] == base)
+    metadata = row["metadata_json"]
+
+    assert importer._stable_source_id(row) == "pdfhir_dcb52e671b18d291de4e7c8e"
+    assert base in importer.PAGINATION_CHECKPOINT_API_BASES
+    assert metadata["provider_directory_pagination_same_collection"] is True
+    assert metadata["provider_directory_resource_scan_concurrency"] == 4
+    assert set(metadata["provider_directory_resource_fetch_order"]) == set(importer.DEFAULT_RESOURCES)
+    assert {importer._source_resource_page_count(row, resource, 1000) for resource in importer.DEFAULT_RESOURCES} == {
+        100
+    }
+
+
 def test_source_resource_timeout_uses_uhc_floor():
     assert (
         importer._source_resource_timeout(
@@ -15403,8 +15418,8 @@ def _write_supplemental_catalog_fixtures(tmp_path):
 
 
 def _assert_supplemental_catalog_metrics(metrics) -> None:
-    assert metrics["sources_seeded"] == 50
-    assert metrics["supplemental_catalog_sources_considered"] == 50
+    assert metrics["sources_seeded"] == 51
+    assert metrics["supplemental_catalog_sources_considered"] == 51
     catalog_metrics = metrics["supplemental_catalogs"]["catalogs"]
     assert catalog_metrics["reviewed_provider_directory_candidates"]["rows"] == 8
     assert catalog_metrics["amerihealth_caritas"]["rows"] == 1
@@ -15415,7 +15430,7 @@ def _assert_supplemental_catalog_metrics(metrics) -> None:
     assert catalog_metrics["anthem"]["rows"] == 1
     assert catalog_metrics["aetna_provider_directorydata"]["rows"] == 1
     assert catalog_metrics["mvp_health_care"]["rows"] == 1
-    assert catalog_metrics["configured_sources"]["rows"] == 28
+    assert catalog_metrics["configured_sources"]["rows"] == 29
     assert catalog_metrics["provider_directory_blockers"]["rows"] == 3
 
 

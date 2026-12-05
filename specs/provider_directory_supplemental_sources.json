@@ -1246,5 +1246,90 @@
       "provider_directory_coverage_mode": "full",
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "globalhealth-public-provider-directory",
+    "org_name": "GlobalHealth",
+    "plan_name": null,
+    "api_base": "https://gateway.1up.health/v1/global/r4/public",
+    "source": "https://www.globalhealth.com/",
+    "source_url": "https://www.globalhealth.com/",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "GlobalHealth (Oklahoma Medicare Advantage) public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint; anonymous unfiltered collections use byte-preserved server-issued cursors, pages capped at 100, same-collection continuations, durable checkpoints, and native network references.",
+    "endpoint_insurance_plan": "https://gateway.1up.health/v1/global/r4/public/InsurancePlan",
+    "endpoint_practitioner_role": "https://gateway.1up.health/v1/global/r4/public/PractitionerRole",
+    "endpoint_practitioner": "https://gateway.1up.health/v1/global/r4/public/Practitioner",
+    "endpoint_organization": "https://gateway.1up.health/v1/global/r4/public/Organization",
+    "endpoint_location": "https://gateway.1up.health/v1/global/r4/public/Location",
+    "endpoint_healthcare_service": "https://gateway.1up.health/v1/global/r4/public/HealthcareService",
+    "endpoint_organization_affiliation": "https://gateway.1up.health/v1/global/r4/public/OrganizationAffiliation",
+    "endpoint_endpoint": "https://gateway.1up.health/v1/global/r4/public/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://gateway.1up.health/v1/global/r4/public",
+      "provider_directory_confirmed_metadata_url": "https://gateway.1up.health/v1/global/r4/public/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.globalhealth.com/",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "PractitionerRole": 100,
+        "Practitioner": 100,
+        "Organization": 100,
+        "Location": 100,
+        "HealthcareService": 100,
+        "OrganizationAffiliation": 100,
+        "Endpoint": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Organization",
+        "PractitionerRole",
+        "Practitioner",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_pagination_gzip": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]
