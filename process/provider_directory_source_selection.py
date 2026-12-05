@@ -37,6 +37,7 @@ from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
+from process import provider_directory_summacare as summacare
 from process import provider_directory_univera as univera
 from process import provider_directory_uphp as uphp
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -89,6 +90,7 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://gateway.1up.health/v1/mcs/r4/public",
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
     uphp.API_BASE,
+    summacare.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -141,6 +143,7 @@ def full_refresh_page_counts(directory):
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
         uphp.API_BASE: uphp.PAGE_COUNT,
+        summacare.API_BASE: summacare.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -181,6 +184,10 @@ def resource_timeout_mins(directory):
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(uphp.API_BASE, resource_type): uphp.REQUEST_TIMEOUT_SECONDS for resource_type in uphp.RESOURCES},
+        **{
+            (summacare.API_BASE, resource_type): summacare.REQUEST_TIMEOUT_SECONDS
+            for resource_type in summacare.RESOURCES
+        },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -199,6 +206,7 @@ def pagination_start_url(directory, source, url):
         directory.FHIR_OFFSET_PAGINATION_BASES
         | directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
         | directory.FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES
+        | directory.FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES
     )
     if api_base not in position_pagination_bases:
         return url
@@ -471,7 +479,7 @@ def requires_verified_session(directory, source_record):
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE}
+        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE, summacare.API_BASE}
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
@@ -1290,6 +1298,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
         or univera.is_source(directory, source_record)
+        or summacare.is_source(directory, source_record)
     )
 
 
@@ -1309,6 +1318,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await univera.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if medica.is_source(directory, source_record):
         return await medica.fetch_json(directory, source_record, url, timeout=timeout)
+    if summacare.is_source(directory, source_record):
+        return await summacare.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )
@@ -1662,7 +1673,69 @@ def normalize_resource_and_url(
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == summacare.SOURCE_ID:
+        return summacare.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
+
+
+def normalize_resource_and_acquisition(
+    directory,
+    source_id: str,
+    resource_by_field: dict[str, Any],
+    resource_url: str | None,
+    acquisition: Any,
+) -> tuple[dict[str, Any], str | None, Any]:
+    """Normalize resource payload, URL, and matching acquisition self_url together."""
+    raw_resource_url = resource_url
+    normalized_resource, normalized_url = normalize_resource_and_url(source_id, resource_by_field, resource_url)
+    if (
+        acquisition is not None
+        and normalized_url != raw_resource_url
+        and acquisition.self_url is not None
+        and acquisition.self_url == directory._clean_text(raw_resource_url)
+    ):
+        acquisition = directory.replace(acquisition, self_url=normalized_url)
+    return normalized_resource, normalized_url, acquisition
+
+
+def uses_synthetic_position_guard(directory, api_base: str | None) -> bool:
+    """Return whether an endpoint requires synthetic page-identity and resume guards."""
+    return api_base in (
+        directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
+        | directory.FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES
+        | directory.FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES
+        | {bcbs_minnesota.API_BASE}
+    )
+
+
+def uses_synthetic_pagination(directory, api_base: str | None) -> bool:
+    """Return whether an endpoint ignores advertised next links for synthetic position pages."""
+    return api_base in (
+        directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
+        | directory.FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES
+        | directory.FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES
+    )
+
+
+def synthetic_pagination_next_url(directory, source_record: dict[str, Any], current_url: str, entry_count: int):
+    """Advance the configured synthetic skip, page-index, or row-offset cursor."""
+    api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
+    if api_base in directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES:
+        return directory._synthetic_skip_pagination_next_url(source_record, current_url, entry_count)
+    if api_base in directory.FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES:
+        return directory._synthetic_offset_pagination_next_url(source_record, current_url, entry_count)
+    return summacare.next_page_url(directory, source_record, current_url, entry_count)
+
+
+def synthetic_checkpoint_strategy(directory, canonical_api_base: str | None) -> str | None:
+    """Return the durable checkpoint strategy version for synthetic position endpoints."""
+    if canonical_api_base in directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES:
+        return directory.SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION
+    if canonical_api_base in directory.FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES:
+        return directory.NETSMART_PAGE_INDEX_PAGINATION_STRATEGY_VERSION
+    if canonical_api_base in directory.FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES:
+        return directory.SYNTHETIC_ROW_OFFSET_PAGINATION_STRATEGY_VERSION
+    return None
 
 
 def resolved_source_next_url(api_base: str | None, current_url: str, next_link: str) -> str | None:

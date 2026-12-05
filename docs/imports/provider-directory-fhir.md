@@ -1824,6 +1824,23 @@ network Organizations referenced but absent from the `Organization` collection
 are read by id after completed scans, with a clean `404` persisted as a
 `plannet-Network` Organization and any other failure failing closed.
 
+The public SummaCare Plan-Net FHIR R4 directory (`summacare`) uses strict
+`Accept: application/fhir+json` gzipped fetches across its seven `A7`
+collections (`Organization`, `Location`, `OrganizationAffiliation`,
+`HealthcareService`, `InsurancePlan`, `Practitioner`, and `PractitionerRole`);
+`/metadata` and `/Endpoint` return HTTP 401 Bearer, so `Endpoint` is excluded
+and qualification probes `Organization` directly. Because advertised `next`
+links and entry `fullUrl` values leak an internal NXDOMAIN host whose
+`_getpages` continuations return HTTP 401 when rewritten, acquisition ignores
+server `next` links, advances synthetic `_sort=_id&_count=200&_offset=<M>` row
+offsets with duplicate-page guards and durable checkpoints, rewrites leaked
+internal resource URLs onto the canonical public base, trims padded
+`Organization.alias` strings, and closes missing `Organization` and `Location`
+references after completed scans. Individual clinician collections
+(`Practitioner` and `PractitionerRole`) currently return empty HTTP 200 search
+sets upstream while populated institutional, network, plan, service, and
+location collections are captured in full.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any
