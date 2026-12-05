@@ -506,6 +506,61 @@ async def test_hmsa_close_references_projects_org_only_roles_to_affiliations(mon
 
 
 @pytest.mark.asyncio
+async def test_hmsa_affiliation_skips_missing_org_refs(monkeypatch):
+    """Verify rows without an organization reference are skipped and writes wait for the scan to close."""
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    carrier_source = _hmsa_source(monkeypatch)
+    carrier_source["_endpoint_dataset_id"] = "dataset-hmsa-affil-no-org"
+    monkeypatch.setattr(hmsa, "ORG_AFFILIATION_BATCH_SIZE", 1)
+    monkeypatch.setattr(importer, "is_source_storage_required", lambda: True)
+    stored_by_type = _org_affiliation_stored_rows_by_type()
+    stored_by_type["PractitionerRole"].append({"resource_id": "HMSA-1111111112-NOORG", "practitioner_ref": None})
+    stored_by_type["PractitionerRole"].append(
+        {
+            "resource_id": "HMSA-1234567893-ORG003",
+            "practitioner_ref": None,
+            "organization_ref": "Organization/HMSA-1234567893",
+            "network_refs": ["Organization/HMSA-MEDICAID"],
+        }
+    )
+    stored_by_type["OrganizationAffiliation"].insert(0, {"resource_id": "HMSA-NATIVE-AFFIL-NOORG"})
+    open_scans: list[str] = []
+
+    async def fake_stored_rows(_directory, _dataset_id, resource_type):
+        open_scans.append(resource_type)
+        try:
+            for stored_record in stored_by_type.get(resource_type, ()):
+                yield stored_record
+        finally:
+            open_scans.remove(resource_type)
+
+    persisted_batches: list[list[str]] = []
+
+    async def fake_persist(_model, rows):
+        assert not open_scans
+        persisted_batches.append([row["resource_id"] for row in rows])
+        return len(rows)
+
+    monkeypatch.setattr(uhc_scan, "_stored_rows", fake_stored_rows)
+    diagnostics_by_type = {
+        name: {"complete": True, "error": None}
+        for name in ("Organization", "PractitionerRole", "OrganizationAffiliation")
+    }
+    await uhc_scan.close_references(
+        importer, carrier_source, fake_persist, diagnostics_by_type, {}, timeout=60, run_id="run-hmsa"
+    )
+    assert diagnostics_by_type["OrganizationAffiliation"]["hmsa_org_affiliations"] == {
+        "projected_rows": 2,
+        "skipped_existing": 1,
+    }
+    assert persisted_batches == [
+        ["hmsa-org-affil-HMSA-1234567893-ORG001"],
+        ["hmsa-org-affil-HMSA-1234567893-ORG003"],
+    ]
+
+
+@pytest.mark.asyncio
 async def test_hmsa_org_affiliation_projection_is_idempotent_on_retry(monkeypatch):
     """Verify already-projected synthesized IDs are skipped on a repeated closure pass."""
     from process import provider_directory_uhc_scan as uhc_scan
