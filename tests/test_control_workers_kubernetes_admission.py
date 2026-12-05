@@ -167,6 +167,27 @@ def test_worker_secret_env_concatenates_numbered_continuations(monkeypatch):
     assert control_workers._worker_job_secret_env() == []
 
 
+def test_worker_secret_env_reads_selector_file(monkeypatch, tmp_path):
+    def entry(name):
+        return {"name": name, "secretName": "runtime-secret", "key": name.lower()}
+
+    selector_file = tmp_path / "selectors.json"
+    selector_file.write_text(json.dumps([entry("FROM_FILE")]), encoding="utf-8")
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps([entry("FROM_VARIABLE")]))
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE", str(selector_file))
+    assert [item["name"] for item in control_workers._worker_job_secret_env()] == ["FROM_FILE"]
+
+    for invalid in ("not-json", "{}"):
+        selector_file.write_text(invalid, encoding="utf-8")
+        assert control_workers._worker_job_secret_env() == []
+
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE", str(tmp_path / "missing.json"))
+    assert control_workers._worker_job_secret_env() == []
+
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE", " ")
+    assert [item["name"] for item in control_workers._worker_job_secret_env()] == ["FROM_VARIABLE"]
+
+
 def test_ensure_kubernetes_job_requires_worker_image(monkeypatch):
     monkeypatch.delenv("HLTHPRT_WORKER_JOB_IMAGE", raising=False)
     spec = control_workers._BY_QUEUE["arq:ClaimsPricing"]
