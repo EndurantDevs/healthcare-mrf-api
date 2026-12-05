@@ -1784,7 +1784,18 @@ byte-preserved server-issued `_after`/`_offset` cursors, 100-row page caps,
 same-collection continuations, and durable checkpoints; every
 `PractitionerRole` network reference is normalized to the route's single
 `plannet-Network` Organization, which its `InsurancePlan` and
-`OrganizationAffiliation` resources also reference.
+`OrganizationAffiliation` resources also reference. The Neighborhood Health
+Plan of Rhode Island (`nhpri`) public Plan-Net FHIR R4 directory uses 500-row
+pages across its eight declared collections (`R8`), same-collection
+byte-preserved `ct` continuations with durable checkpoints, shared 0.05-second
+pacing with 4-way collection scan concurrency, and pre/post `_summary=count`
+opaque-cursor census reconciliation across its four populated collections
+(`Organization`, `Location`, `Practitioner`, and `PractitionerRole`) and four
+empty collections (`InsurancePlan`, `HealthcareService`,
+`OrganizationAffiliation`, and `Endpoint`). Swapped `Practitioner.qualification`
+NUCC taxonomy codings that place the 10-character NUCC code in `display` and an
+internal integer in `code` are normalized before parsing so downstream
+projection extracts the standard taxonomy code.
 
 The following public 1upHealth Plan-Net FHIR R4 directories are also registered
 without source-specific modules. Each uses the same anonymous byte-preserved
