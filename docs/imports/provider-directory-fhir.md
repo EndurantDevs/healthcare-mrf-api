@@ -1808,7 +1808,15 @@ and `A7` entries skip collections that returned empty search sets. On VNS
 Health, network references on pharmacy `OrganizationAffiliation` and on
 `InsurancePlan` rows that the server reports as deleted are kept as unresolved
 references. MMM addresses in Puerto Rico use the `PR` state code and ZIP+4
-postal codes, which the existing address normalization accepts.
+postal codes, which the existing address normalization accepts. The AllCare
+Health (`allcare`) public Plan-Net FHIR R4 directory exposes seven `A7`
+collections (`Endpoint` search requires an `organization` parameter and is not
+enumerated) using absolute server-issued `_offset` next links, 1,000-row pages,
+and durable checkpoints. The upstream repeats some `PractitionerRole` and
+`HealthcareService` ids on adjacent rows with differing list fields; each
+repeat is merged into one resource by list-field union, within a page and
+across a page edge by reading the single neighboring row, and any repeat that
+differs outside list fields still fails the payload conflict check.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

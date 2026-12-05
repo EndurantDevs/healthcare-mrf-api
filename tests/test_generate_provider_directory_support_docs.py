@@ -110,6 +110,7 @@ PLAN_NET_BATCH_CARRIER_ENTRIES = (
     "Zing Health (`zing-health`)",
     "MCS Classicare (`mcs`)",
     "HealthTeam Advantage (`healthteam-advantage`)",
+    "AllCare Health (`allcare`)",
     "AIDS Healthcare Foundation (`ahf`)",
     "Hamaspik Choice (`hamaspik`)",
 )
@@ -121,11 +122,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 78 |" in rendered_document
+    assert "| Acquisition-configured | 79 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 93 |" in rendered_document
+    assert "| Total tracked | 94 |" in rendered_document
     for carrier_entry in (
         "SelectHealth Provider Directory (`selecthealth`)",
         "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
