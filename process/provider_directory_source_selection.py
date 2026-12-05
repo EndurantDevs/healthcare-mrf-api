@@ -22,6 +22,7 @@ from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import provider_directory_alliant as alliant
 from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
@@ -62,6 +63,7 @@ VIVA_HEALTH_API_BASE = "https://gateway.1up.health/v1/viva/r4/public"
 VNS_HEALTH_API_BASE = "https://api.vnshealthfhir.com/r4/public"
 ZING_HEALTH_API_BASE = "https://gateway.1up.health/v1/zing/r4/public"
 BCBS_CHECKPOINT_API_BASES = (
+    alliant.API_BASE,
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
@@ -125,6 +127,7 @@ def full_refresh_page_counts(directory):
         directory.CARESOURCE_PROVIDER_DIRECTORY_BASE: 1000,
         directory.HAP_PROVIDER_DIRECTORY_BASE: 1000,
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
+        alliant.API_BASE: alliant.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
@@ -153,6 +156,7 @@ def resource_timeout_mins(directory):
             (directory.selecthealth.API_BASE, resource_type): directory.selecthealth.REQUEST_TIMEOUT_SECONDS
             for resource_type in directory.selecthealth.RESOURCES
         },
+        **{(alliant.API_BASE, resource_type): alliant.REQUEST_TIMEOUT_SECONDS for resource_type in alliant.RESOURCES},
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
         **{
@@ -1652,6 +1656,8 @@ def normalize_resource_and_url(
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == uphp.SOURCE_ID:
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == alliant.SOURCE_ID:
+        return alliant.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
