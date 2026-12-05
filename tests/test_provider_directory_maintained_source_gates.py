@@ -104,9 +104,9 @@ PLAN_NET_BATCH_SOURCE_ID_BY_ENTRY = {
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 78
+    assert report["maintained_source_count"] == 81
     assert report["ready"] is True
-    assert len(report["sources"]) == 78
+    assert len(report["sources"]) == 81
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
@@ -129,7 +129,7 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 79
+    assert table.count("\n") == 82
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",
