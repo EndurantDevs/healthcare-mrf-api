@@ -1471,3 +1471,16 @@ async def test_complete_payloads_takes_sql_reduction_and_rebuilds_proofs_for_pos
     reduce_sql_mock.assert_awaited_once()
     reduce_python_mock.assert_not_awaited()
     rebuild_mock.assert_awaited_once()
+
+
+def test_latest_observation_merge_covers_molina_relisted_resources(monkeypatch):
+    import importlib
+
+    directory = importlib.import_module("process.provider_directory_fhir")
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    candidate = SimpleNamespace(
+        source_ids=(directory.molina.SOURCE_ID,),
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base=f"{directory.molina.API_BASE}/"),
+    )
+    assert completion._uses_latest_observation_merge(directory, candidate) is True

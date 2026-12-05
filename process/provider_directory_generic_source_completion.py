@@ -72,14 +72,15 @@ def _payload(row):
 
 
 def _uses_latest_observation_merge(directory, candidate):
-    """Keep the latest observation for signed postal completion or SelectHealth cursor replays."""
+    """Keep the latest observation for signed postal completion or SelectHealth/Molina re-listed resources."""
     context = getattr(candidate, "checkpoint_context", None)
     if context is None or is_role_repeat_source(getattr(candidate, "source_ids", None)):
         return False
     canonical_base = directory._canonical_base(context.canonical_api_base)
-    selecthealth_module = getattr(directory, "selecthealth", None)
-    if selecthealth_module is not None and canonical_base == selecthealth_module.API_BASE:
-        return True
+    for module_name in ("selecthealth", "molina"):
+        source_module = getattr(directory, module_name, None)
+        if source_module is not None and canonical_base == source_module.API_BASE:
+            return True
     return bool(
         getattr(candidate, "import_completion", None) is not None
         and canonical_base == directory.UHC_PROVIDER_DIRECTORY_BASE
@@ -195,7 +196,14 @@ async def _observed_divergence(connection, policy, binding_by_field, key):
     )
 
 
-async def _reduce_input_sql(connection, policy, binding_by_field, key, target, columns):
+# A server can list two versions of one resource; the one it updated last wins over listing order.
+_NEWEST_VERSION_ORDER = (
+    "CASE WHEN pg_input_is_valid(payload_json->'fhir_meta'->>'lastUpdated','timestamptz') "
+    "THEN (payload_json->'fhir_meta'->>'lastUpdated')::timestamptz END DESC NULLS LAST,"
+)
+
+
+async def _reduce_input_sql(connection, policy, binding_by_field, key, target, columns, *, is_newest_first=False):
     """Keep the last observation of every complete key with one set-based statement.
 
     Identical duplicates make the pure semantic union a no-op, so this equals the
@@ -203,11 +211,12 @@ async def _reduce_input_sql(connection, policy, binding_by_field, key, target, c
     """
     table = storage_relation(policy.schema, binding_by_field["tables"][key]["name"])
     fields = ",".join(storage_identifier(name) for name in columns)
+    newest_order = _NEWEST_VERSION_ORDER if is_newest_first else ""
     status = await connection.execute(
         f"INSERT INTO {storage_relation(policy.schema, target)} ({fields}) "
         f'SELECT DISTINCT ON (resource_type COLLATE "C",resource_id COLLATE "C") {fields} FROM {table} '
         + _active_where(key)
-        + 'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",batch_ordinal DESC,row_ordinal DESC',
+        + f'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",{newest_order}batch_ordinal DESC,row_ordinal DESC',
         *_active_arguments(binding_by_field),
     )
     storage._require(status.startswith("INSERT 0 "), "copy_incomplete")
@@ -247,7 +256,13 @@ async def _reduce_payloads_sql(connection, policy, previous, candidate, director
     await connection.execute(f"SET LOCAL work_mem='{_SET_REDUCTION_WORK_MEM}'")
     resource_name = tables_by_root[storage.RESOURCE]["name"]
     resource_count = await _reduce_input_sql(
-        connection, policy, previous, "resource_input", resource_name, RESOURCE_COLUMNS
+        connection,
+        policy,
+        previous,
+        "resource_input",
+        resource_name,
+        RESOURCE_COLUMNS,
+        is_newest_first=_uses_latest_observation_merge(directory, candidate),
     )
     await _recheck_reduced_rows(connection, policy, resource_name, RESOURCE_COLUMNS, prepare, resource_count)
     witness_name = tables_by_root[storage.WITNESS]["name"]

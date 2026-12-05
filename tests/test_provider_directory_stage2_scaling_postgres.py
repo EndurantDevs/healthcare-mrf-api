@@ -727,3 +727,47 @@ async def test_idle_timeout_guard_survives_limit(intake_case):
             assert await conn.fetchval("SELECT 1") == 1
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_newest_first_reduction_keeps_the_version_updated_last(intake_case):
+    """A re-listed older version loses to the server's newest one; unparseable times keep listing order."""
+    connection = intake_case.connection
+    await connection.execute(
+        "CREATE TEMP TABLE observed_input "
+        "(resource_type text,resource_id text,payload_json json,batch_ordinal bigint,row_ordinal int)"
+    )
+    await connection.execute("CREATE TEMP TABLE reduced_output (resource_type text,resource_id text,payload_json json)")
+    observation_rows = [
+        ("plan-1", {"fhir_meta": {"lastUpdated": "2024-04-01T05:52:36.1366276+00:00"}}, 5),
+        ("plan-1", {"fhir_meta": {"lastUpdated": "2022-09-20T01:15:28.1218522+00:00"}}, 78),
+        ("plan-2", {"fhir_meta": {"lastUpdated": "not-a-time"}}, 1),
+        ("plan-2", {"fhir_meta": {}}, 2),
+    ]
+    await connection.executemany(
+        "INSERT INTO observed_input VALUES ('InsurancePlan',$1,$2::json,$3,1)",
+        [
+            (resource_id, json.dumps(payload_by_field), ordinal)
+            for resource_id, payload_by_field, ordinal in observation_rows
+        ],
+    )
+    binding_by_field = {"tables": {"resource_input": {"name": "observed_input"}}, "resets": {}}
+
+    async def reduced_by_id(is_newest_first):
+        await connection.execute("TRUNCATE reduced_output")
+        await completion._reduce_input_sql(
+            connection,
+            SimpleNamespace(schema="pg_temp"),
+            binding_by_field,
+            "resource_input",
+            "reduced_output",
+            ("resource_type", "resource_id", "payload_json"),
+            is_newest_first=is_newest_first,
+        )
+        reduced_rows = await connection.fetch("SELECT resource_id,payload_json FROM reduced_output")
+        return {reduced_row["resource_id"]: json.loads(reduced_row["payload_json"]) for reduced_row in reduced_rows}
+
+    newest_by_id = await reduced_by_id(True)
+    assert newest_by_id["plan-1"]["fhir_meta"]["lastUpdated"].startswith("2024")
+    assert newest_by_id["plan-2"] == {"fhir_meta": {}}
+    assert (await reduced_by_id(False))["plan-1"]["fhir_meta"]["lastUpdated"].startswith("2022")
