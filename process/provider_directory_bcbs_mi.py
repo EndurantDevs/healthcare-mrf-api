@@ -71,12 +71,13 @@ PAGE_COUNT = 100
 WINDOW_SIZE = 25_000
 LARGE_WINDOW_SIZE = 50_000
 LARGE_NETWORK_CEILING_THRESHOLD = 2_000_000
+NETWORK_UNION_CHUNK_SIZE = 32
 REQUEST_TIMEOUT_SECONDS = 60
 CONCURRENCY_ENV = "HLTHPRT_BCBS_MI_CONCURRENCY"
-DEFAULT_CONCURRENCY = 48
-MAX_CONCURRENCY = 64
+DEFAULT_CONCURRENCY = 20
+MAX_CONCURRENCY = 32
 PARTITION_PLAN_KEY = "bcbs_mi_partition_plan"
-REPAIR_CONCURRENCY = 24
+REPAIR_CONCURRENCY = 16
 REPAIR_ROUNDS = 3
 REPAIR_RETRY_DELAYS = (2.0, 5.0, 15.0)
 REPAIR_FLUSH_ROWS = 1000
@@ -379,6 +380,14 @@ def build_direct_read_url(resource_type: str, raw_or_normalized_id: str) -> str:
     return f"{API_BASE}/{resource_type}/{quote(raw_id, safe='')}"
 
 
+def is_network_filter_value(raw_value: Any) -> bool:
+    """Return True when raw_value is one HealthSparq ID or a bounded comma-OR union of them."""
+    if not isinstance(raw_value, str) or not raw_value:
+        return False
+    tokens = raw_value.split(",")
+    return 1 <= len(tokens) <= NETWORK_UNION_CHUNK_SIZE and all(is_healthsparq_id(token) for token in tokens)
+
+
 def build_partition_url(
     resource_type: str,
     *,
@@ -392,7 +401,7 @@ def build_partition_url(
         raise ValueError("untrusted_bcbs_mi_resource_type")
     parts: list[str] = []
     if network_raw_id is not None:
-        encoded_net = quote(f"Organization/{network_raw_id}", safe="/")
+        encoded_net = ",".join(quote(f"Organization/{token}", safe="/") for token in network_raw_id.split(","))
         parts.append(f"network={encoded_net}")
     parts.append(f"_count={page_count}")
     if offset > 0:
@@ -667,7 +676,7 @@ def validate_partition_plan(plan: Any, resource_type: str, page_count_cap: int) 
             or part["r"] < 0
         ):
             raise ValueError("bcbs_mi_partition_plan_invalid")
-        if part.get("n") is not None and not is_healthsparq_id(part["n"]):
+        if part.get("n") is not None and not is_network_filter_value(part["n"]):
             raise ValueError("bcbs_mi_partition_plan_invalid")
         if "inc" in part and type(part["inc"]) is not bool:
             raise ValueError("bcbs_mi_partition_plan_invalid")

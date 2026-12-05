@@ -261,16 +261,16 @@ class _ProxiedAimdRequestSlots(AdaptiveRequestSlots):
 
 
 class _BcbsMiRequestSlots(_AnthemRequestSlots):
-    """Windowed transient tolerance with higher slow-start cap for BCBSM."""
+    """Windowed transient tolerance tuned to the measured BCBSM origin capacity."""
 
-    INITIAL_SLOW_START_CAP = 48
+    INITIAL_SLOW_START_CAP = 12
     RECOVERY_CLEAN_RESPONSES = 12
-    RECOVERY_STEP = 4
-    RESPONSE_WINDOW_SIZE = 48
-    MIN_TRANSIENT_SAMPLE = 12
+    RECOVERY_STEP = 2
+    RESPONSE_WINDOW_SIZE = 32
+    MIN_TRANSIENT_SAMPLE = 8
     TRANSIENT_FAILURE_PERCENT = 25
-    CONSECUTIVE_TRANSIENT_LIMIT = 6
-    MAX_TRANSIENT_FLOOR = 12
+    CONSECUTIVE_TRANSIENT_LIMIT = 4
+    MAX_TRANSIENT_FLOOR = 6
 
 
 class _OptumRequestSlots(AdaptiveRequestSlots):

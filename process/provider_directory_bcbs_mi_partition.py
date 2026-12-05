@@ -25,9 +25,11 @@ _COOLDOWN_QUORUM_COUNT = 6
 _COOLDOWN_QUORUM_WINDOW_SECONDS = 10.0
 _FALSE_EMPTY_RETRY_DELAYS = (1.0, 3.0, 8.0, 15.0)
 _SUSPECT_TIMEOUT_MS = 5800
+_DEEP_OFFSET_THRESHOLD = 1_000_000
+_DEEP_OFFSET_SUSPECT_TIMEOUT_MS = 12_000
 _JWT_REFRESH_AGE_SECONDS = 45 * 60.0
 _MAX_COMMIT_BATCH_ROWS = 12_000
-_WORKER_FLUSH_THRESHOLD_ROWS = 4_000
+_WORKER_FLUSH_THRESHOLD_ROWS = 1_200
 _MAX_COMMITTED_ID_CACHE = 25_000_000
 _PROGRESS_LOG_PARTITION_INTERVAL = 10
 _PROGRESS_LOG_ROW_INTERVAL = 50_000
@@ -36,6 +38,11 @@ _COOLDOWN_DEFERRED_ERROR = "bcbs_mi_cooldown_deferred"
 _MAX_CONSECUTIVE_EXCLUDED_PAGES = 10
 _MAX_PARTITION_TRANSIENT_RETRIES = 4
 _EMPTY_RETRY_FALLBACK_COUNTS_BY_ATTEMPT = {2: 25, 3: 10, 4: 10}
+
+
+def _empty_suspect_timeout_ms(offset: int) -> int:
+    """Allow expected deep-offset empty latencies (5-8s at 5M+) while rejecting gateway timeouts."""
+    return _DEEP_OFFSET_SUSPECT_TIMEOUT_MS if offset >= _DEEP_OFFSET_THRESHOLD else _SUSPECT_TIMEOUT_MS
 
 
 def _resource_key_digest(resource_type: str, resource_id: str) -> int:
@@ -634,6 +641,8 @@ class BcbsMiPartitionRunner:
             include_related=False,
         )
         confirmed_empties = 0
+        required_empties = 2 if offset >= _DEEP_OFFSET_THRESHOLD else 1
+        suspect_ms = _empty_suspect_timeout_ms(offset)
         for attempt in range(3):
             outcome = await self._fetch_url(url, cursor_key=f"{cursor_prefix}:p{offset}:a{attempt}", is_data_page=False)
             self.source_fetch_elapsed_ms += outcome.elapsed_ms
@@ -642,8 +651,8 @@ class BcbsMiPartitionRunner:
             primary, _included = self._extract_hs_entries(outcome.bundle)
             if primary:
                 return True, None
-            confirmed_empties += 1
-            if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS and confirmed_empties >= 1:
+            confirmed_empties = confirmed_empties + 1 if outcome.elapsed_ms < suspect_ms else 0
+            if confirmed_empties >= required_empties:
                 return False, None
             if attempt < 2 and await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[attempt]):
                 return None, _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
@@ -1052,7 +1061,7 @@ class BcbsMiPartitionRunner:
                 resolved_next = bcbs_mi.next_link(self.directory, self.request.source_record, url, outcome.bundle)
             except ValueError:
                 return False
-            if primary or resolved_next is not None or outcome.elapsed_ms >= _SUSPECT_TIMEOUT_MS:
+            if primary or resolved_next is not None or outcome.elapsed_ms >= _empty_suspect_timeout_ms(cursor.offset):
                 return False
         return True
 
@@ -1116,6 +1125,7 @@ class BcbsMiPartitionRunner:
         part = cursor.part
         is_bounded_window = part["en"] is not None and cursor.offset < part["en"]
         confirmed_fast_empties = 0
+        has_suspect_empty = False
         should_force_direct = False
         active_prefetch = prefetched
         try:
@@ -1137,8 +1147,10 @@ class BcbsMiPartitionRunner:
                 if decoded is not None:
                     return decoded
                 cursor.jwt_next_url, cursor.jwt_page_count, should_force_direct = None, None, True
-                confirmed_fast_empties = confirmed_fast_empties + 1 if outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS else 0
-                if confirmed_fast_empties >= (3 if is_bounded_window else 2):
+                is_fast_empty = outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS
+                confirmed_fast_empties = confirmed_fast_empties + 1 if is_fast_empty else 0
+                has_suspect_empty = has_suspect_empty or not is_fast_empty
+                if not has_suspect_empty and confirmed_fast_empties >= (3 if is_bounded_window else 2):
                     return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
                 if empty_retry >= len(_FALSE_EMPTY_RETRY_DELAYS):
                     break
@@ -1249,7 +1261,13 @@ class BcbsMiPartitionRunner:
         self, cursor: _PartitionCursor, part: dict[str, Any], page: _VerifiedPage, effective_count: int
     ) -> _PrefetchedPage | None:
         """Start fetching the next JWT continuation immediately so network overlaps parsing and DB commits."""
-        if self.stop_event.is_set() or page.resolved_next is None:
+        gate = self.runtime.cooldown_gate
+        if (
+            self.stop_event.is_set()
+            or page.resolved_next is None
+            or gate.is_recovering
+            or gate.cooldown_until > time.monotonic()
+        ):
             return None
         plan_page_count = int(self.plan_by_field["page_count"])
         end_offset = part["en"]
