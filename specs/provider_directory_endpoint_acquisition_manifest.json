@@ -99,7 +99,8 @@
       "carefirst-dsnp": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Medicare Advantage Dual Prime (DSNP) public FHIR R4 endpoint exposes five Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly, and OrganizationAffiliation returns an empty search set. Checksum-validated 10-digit PRN identifiers on Practitioner and Organization are projected as standard US NPI identifiers, PractitionerRole receives a canonical LOB network reference, and the canonical plannet-Network Organization is persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
       "carefirst-chpmd": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "CareFirst CMS Interop 1.0 Community Health Plan Maryland (CHPMD) public FHIR R4 endpoint exposes five Plan-Net collections (M5: Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole) using gzipped 250-row pages, shared request pacing, and durable checkpoints over root-relative server-issued ct continuations. Metadata, InsurancePlan, and Endpoint return HTTP 404; collection qualification probes Organization directly, and OrganizationAffiliation returns an empty search set. Checksum-validated 10-digit PRN identifiers on Practitioner and Organization are projected as standard US NPI identifiers, PractitionerRole receives a canonical LOB network reference, and the canonical plannet-Network Organization is persisted at reference closure. Complete acquisition, publication, and search readiness require separate verification."},
       "hmsa": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "The public versioned R4 directory on port 9443 uses source-issued page/queryId continuations with pages of at most 100 records and rejects broad searches over 1,000 results with HTTP 413 SearchTooCostly. Populated collections (Organization, Location, Practitioner, HealthcareService, PractitionerRole) use adaptive half-open _lastUpdated partitions with ceiling 800, exact-zero historical and future tail witnesses, exact leaf counts, twin content passes, and post-census reconciliation; InsurancePlan, OrganizationAffiliation, and Endpoint return empty search sets. Checksum-validated 10-digit HMSA-<NPI> Organization identifiers are projected as standard US NPIs, flat PractitionerRole newpatients extensions are normalized, and missing plannet-Network Organization references are closed after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
-      "countycare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "CountyCare Health Plan (Cook County Health Illinois Medicaid) public 1upHealth Plan-Net FHIR R4 endpoint at /r4/publiccountycare declares all eight R8 collections; Organization, Location, Practitioner, PractitionerRole, and OrganizationAffiliation are populated while InsurancePlan, HealthcareService, and Endpoint return empty search sets. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole resources without native network extensions receive the canonical CountyCare network reference, and missing plannet-Network Organization references across PractitionerRole and pharmacy OrganizationAffiliation are closed after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."}
+      "countycare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "CountyCare Health Plan (Cook County Health Illinois Medicaid) public 1upHealth Plan-Net FHIR R4 endpoint at /r4/publiccountycare declares all eight R8 collections; Organization, Location, Practitioner, PractitionerRole, and OrganizationAffiliation are populated while InsurancePlan, HealthcareService, and Endpoint return empty search sets. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole resources without native network extensions receive the canonical CountyCare network reference, and missing plannet-Network Organization references across PractitionerRole and pharmacy OrganizationAffiliation are closed after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "upmc": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "bulk", "limitation": "UPMC Health Plan exposes its public Provider Directory only through unauthenticated Bulk FHIR Group/ProviderDirectory/$export NDJSON files on content.upmchp.com (synchronous REST resource searches return HTTP 401/404; /metadata returns CapabilityStatement JSON with Content-Type application/xml). Six NDJSON files (Organization, OrganizationAffiliation, Practitioner, PractitionerRole, Location, HealthcareService; ~3.10 GB uncompressed) stream with bounded memory and strong-ETag byte-range checkpoints, while listed InsurancePlan.ndjson currently returns HTTP 404 and completes cleanly as an optional empty collection. Caveat: as verified on 2026-12-05, all six downloadable NDJSON blobs carry Last-Modified: Wed, 15 Jan 2025 despite live $exportStatus transactionTime timestamps; upstream Last-Modified and transactionTime are recorded in diagnostics. Swapped US Location.position coordinates, Organization/--1 payer references, and PractitionerRole Network/<id> network-reference extensions are normalized during ingestion, and missing plannet-Network Organizations are closed after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."}
     }
   },
   "parameter_profiles": {
@@ -1229,6 +1230,27 @@
         "HealthcareService",
         "OrganizationAffiliation",
         "Endpoint"
+      ]
+    },
+    {
+      "entry_id": "upmc",
+      "display_name": "UPMC Health Plan",
+      "owner_id": "upmc",
+      "source_ids": [
+        "pdfhir_3d8542d6efd2a20aeaaa5bd1"
+      ],
+      "canonical_base": "https://apis.upmchp.com/FHIR/R4",
+      "classification": "bulk_acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A7",
+      "resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
       ]
     }
   ]
