@@ -51,6 +51,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
     *carefirst.API_BASES,
+    "https://gateway.1up.health/v1/ahf/r4/public",
     countycare.API_BASE,
     excellus.API_BASE,
     medica.API_BASE,

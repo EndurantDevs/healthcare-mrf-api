@@ -416,6 +416,13 @@
       "checked_at": null,
       "proof_state": "not_recorded"
     },
+    "ahf": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
     "countycare": {
       "terminal_status": null,
       "run_id": null,
