@@ -1768,6 +1768,16 @@ extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
 `OrganizationAffiliation` are closed after completed scans.
 
+HealthTeam Advantage (`healthteam-advantage`) is registered without a
+source-specific module: its public 1upHealth Plan-Net directory on the shared
+`gateway.1up.health` host exposes six populated `A6` collections whose
+`PractitionerRole` and `OrganizationAffiliation` resources already carry native
+network references to one typed `plannet-Network` Organization. Acquisition
+uses the same-collection cursor contract, durable checkpoints, 100-row pages and
+parallel collection scans. Same-collection sources that set
+`provider_directory_transport_gzip` to `true` in their metadata request gzip
+responses; the decoded payload and its size limits are unchanged.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any

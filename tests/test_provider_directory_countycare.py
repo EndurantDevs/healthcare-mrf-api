@@ -119,7 +119,12 @@ async def test_countycare_transport_preserves_cursor_bytes_and_requires_verified
     with _source_http_test_session():
         await importer._fetch_source_json_unpaced(carrier_source, url, timeout=60)
         assert fetch.call_args.args[1] == url
-        assert fetch.call_args.kwargs == {"timeout": 60, "allow_redirects": False, "preserve_url_bytes": True}
+        assert fetch.call_args.kwargs == {
+            "timeout": 60,
+            "allow_redirects": False,
+            "preserve_url_bytes": True,
+            "allow_gzip": False,
+        }
     with pytest.raises(RuntimeError, match="anonymous_session_required"):
         await importer._fetch_source_json_unpaced(carrier_source, url, timeout=60)
 
