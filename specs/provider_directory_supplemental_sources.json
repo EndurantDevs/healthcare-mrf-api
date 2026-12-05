@@ -1246,5 +1246,87 @@
       "provider_directory_coverage_mode": "full",
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "blue-shield-ca-public-provider-directory",
+    "org_name": "Blue Shield of California",
+    "plan_name": null,
+    "api_base": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory",
+    "source": "https://devportal-dev.blueshieldca.com/bsc/fhir-sandbox/node/1194",
+    "source_url": "https://devportal-dev.blueshieldca.com/bsc/fhir-sandbox/node/1194",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Blue Shield of California and Promise Health Plan Plan-Net FHIR R4 directory across all eight R8 collections using indexed-predicate partitions (Endpoint/InsurancePlan status, Organization payer/network/partof/endpoint, Location/HealthcareService/OrganizationAffiliation/PractitionerRole endpoint, Practitioner gender), gzipped 100-row pages over stateless _getpages/_pageId JWE cursors with preserved trailing-slash continuation paths, US Location longitude sign repair, BSCA ?NPI promotion, and 50-ID batched reference closure.",
+    "endpoint_endpoint": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/Endpoint",
+    "endpoint_healthcare_service": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/HealthcareService",
+    "endpoint_insurance_plan": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/InsurancePlan",
+    "endpoint_location": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/Location",
+    "endpoint_organization": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/Organization",
+    "endpoint_organization_affiliation": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/OrganizationAffiliation",
+    "endpoint_practitioner": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/Practitioner",
+    "endpoint_practitioner_role": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory",
+      "provider_directory_confirmed_metadata_url": "https://api.blueshieldca.com/bsc/fhir/fhir-server/api/v4/cloud/provider-directory/metadata",
+      "provider_directory_confirmed_catalog_url": "https://devportal-dev.blueshieldca.com/bsc/fhir-sandbox/node/1194",
+      "provider_directory_supported_resources": [
+        "Endpoint",
+        "InsurancePlan",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Endpoint",
+        "InsurancePlan",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Endpoint",
+        "InsurancePlan",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Endpoint": 100,
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "Location": 100,
+        "HealthcareService": 100,
+        "OrganizationAffiliation": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Endpoint",
+        "InsurancePlan",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_scan_concurrency": 6,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]

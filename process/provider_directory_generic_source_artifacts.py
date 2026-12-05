@@ -256,6 +256,7 @@ async def import_resources_with_source_session(directory, source_records, rest_p
                     uhc_scan.request_concurrency(directory, source_records),
                     anthem.request_concurrency(directory, source_records),
                     bcbs_mi.request_concurrency(directory, source_records),
+                    directory.source_selection.blue_shield_ca.request_concurrency(directory, source_records),
                     directory.source_selection.medica.request_concurrency(directory, source_records),
                     cigna.request_concurrency(directory, source_records),
                     excellus.request_concurrency(directory, source_records),
