@@ -37,6 +37,7 @@ from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
+from process import provider_directory_ucare as ucare
 from process import provider_directory_univera as univera
 from process import provider_directory_uphp as uphp
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -89,6 +90,7 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://gateway.1up.health/v1/mcs/r4/public",
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
     uphp.API_BASE,
+    ucare.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -141,6 +143,7 @@ def full_refresh_page_counts(directory):
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
         uphp.API_BASE: uphp.PAGE_COUNT,
+        ucare.API_BASE: ucare.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -181,6 +184,7 @@ def resource_timeout_mins(directory):
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(uphp.API_BASE, resource_type): uphp.REQUEST_TIMEOUT_SECONDS for resource_type in uphp.RESOURCES},
+        **{(ucare.API_BASE, resource_type): ucare.REQUEST_TIMEOUT_SECONDS for resource_type in ucare.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -1662,6 +1666,8 @@ def normalize_resource_and_url(
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == ucare.SOURCE_ID:
+        return ucare.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 

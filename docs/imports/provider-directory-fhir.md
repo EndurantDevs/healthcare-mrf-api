@@ -1824,6 +1824,23 @@ network Organizations referenced but absent from the `Organization` collection
 are read by id after completed scans, with a clean `404` persisted as a
 `plannet-Network` Organization and any other failure failing closed.
 
+The public UCare (Minnesota) Plan-Net FHIR R4 directory (`ucare`,
+`https://api.ucarefhir.com/r4/public`, hosted on 1upHealth; `/r4` requires
+authentication) configures all eight `R8` collections with anonymous unfiltered
+scans over byte-preserved server-issued `_after`/`_offset` cursors capped at
+100 rows per page, same-collection continuation enforcement, and durable
+pagination checkpoints. Five collections are populated (`Organization`,
+`PractitionerRole`, `Practitioner`, `Location`, and `OrganizationAffiliation`),
+while `InsurancePlan`, `HealthcareService`, and `Endpoint` return empty HTTP
+200 search sets. Display-only network references on `PractitionerRole`
+(`network-reference`) and `OrganizationAffiliation` (`network`) are normalized
+to deterministic canonical `Organization` references during parsing, and
+post-scan reference closure reads missing target nodes by direct GET and
+persists the canonical `plannet-Network` and payer `Organization` records.
+UCare is in Minnesota rehabilitation transitioning Medicaid (`2026-10-01`) and
+Individual (`2027`) plans to Medica while the public FHIR directory remains
+live.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any

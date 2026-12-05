@@ -121,7 +121,8 @@
       "healthteam-advantage": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "HealthTeam Advantage (North Carolina Medicare Advantage) public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint on the shared gateway exposes six populated collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use gzipped 100-row pages, byte-preserved server-issued _after cursors on the same collection, durable checkpoints and parallel collection scans. Every PractitionerRole and OrganizationAffiliation carries a native network reference to the single typed plannet-Network Organization, so no normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "capital-health-plan-commercial": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Capital Health Plan Commercial (commercial) public 1upHealth Plan-Net FHIR R4 route at gateway.1up.health /v1/chp/r4/public-comm declares all eight R8 collections; Endpoint returns an empty search set. Anonymous unfiltered collections use gzip, byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, durable checkpoints and six-way collection scan concurrency. PractitionerRole resources without a network-reference extension receive the shared commercial network id that every commercial OrganizationAffiliation references. Network Organizations referenced by PractitionerRole or OrganizationAffiliation but absent from the Organization collection are read by id after complete scans; a clean 404 on a source-shaped id is persisted as a plannet-Network Organization and any other failure fails closed. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "capital-health-plan-medicare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Capital Health Plan Medicare (Medicare Advantage) public 1upHealth Plan-Net FHIR R4 route at gateway.1up.health /v1/chp/r4/public-ma declares all eight R8 collections; Endpoint returns an empty search set. Anonymous unfiltered collections use gzip, byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, durable checkpoints and six-way collection scan concurrency. PractitionerRole resources without a network-reference extension receive the published In Network - Medicare network. Network Organizations referenced by PractitionerRole or OrganizationAffiliation but absent from the Organization collection are read by id after complete scans; a clean 404 on a source-shaped id is persisted as a plannet-Network Organization and any other failure fails closed. Complete acquisition, publication, and Profile/API readiness require separate verification."},
-      "capital-health-plan-individual": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Capital Health Plan Individual (individual (QHP)) public 1upHealth Plan-Net FHIR R4 route at gateway.1up.health /v1/chp/r4/public-qhp declares all eight R8 collections; Endpoint returns an empty search set. Anonymous unfiltered collections use gzip, byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, durable checkpoints and six-way collection scan concurrency. PractitionerRole resources without a network-reference extension receive the published In Network - Commercial network. Network Organizations referenced by PractitionerRole or OrganizationAffiliation but absent from the Organization collection are read by id after complete scans; a clean 404 on a source-shaped id is persisted as a plannet-Network Organization and any other failure fails closed. Complete acquisition, publication, and Profile/API readiness require separate verification."}
+      "capital-health-plan-individual": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Capital Health Plan Individual (individual (QHP)) public 1upHealth Plan-Net FHIR R4 route at gateway.1up.health /v1/chp/r4/public-qhp declares all eight R8 collections; Endpoint returns an empty search set. Anonymous unfiltered collections use gzip, byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, durable checkpoints and six-way collection scan concurrency. PractitionerRole resources without a network-reference extension receive the published In Network - Commercial network. Network Organizations referenced by PractitionerRole or OrganizationAffiliation but absent from the Organization collection are read by id after complete scans; a clean 404 on a source-shaped id is persisted as a plannet-Network Organization and any other failure fails closed. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "ucare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Public 1upHealth FHIR R4 provider directory at /r4/public (/r4 requires auth; US-egress geo-fenced). Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors capped at 100 rows per page, same-collection continuation checks, and durable pagination checkpoints. Five collections are populated (Organization, PractitionerRole, Practitioner, Location, OrganizationAffiliation); InsurancePlan, HealthcareService, and Endpoint return HTTP 200 empty bundles. Display-only network references on PractitionerRole and OrganizationAffiliation are normalized to deterministic canonical Organization references, with post-scan direct-GET closure for missing referenced target nodes and canonical plannet-Network plus payer Organizations persisted after complete scans. UCare is in Minnesota rehabilitation transitioning Medicaid (2026-10-01) and Individual (2027) plans to Medica while the public FHIR directory remains live. Complete acquisition, publication, and Profile/API readiness require separate verification."}
     }
   },
   "parameter_profiles": {
@@ -1704,6 +1705,28 @@
         "pdfhir_ab047c5c56b40527f36aa317"
       ],
       "canonical_base": "https://gateway.1up.health/v1/chp/r4/public-qhp",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "R8",
+      "resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ]
+    },
+    {
+      "entry_id": "ucare",
+      "display_name": "UCare",
+      "owner_id": "ucare",
+      "source_ids": [
+        "pdfhir_0e5ac772cfc00146b0f97923"
+      ],
+      "canonical_base": "https://api.ucarefhir.com/r4/public",
       "classification": "acquisition",
       "launch_mode": "create",
       "resource_profile": "R8",
