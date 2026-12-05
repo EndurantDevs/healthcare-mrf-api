@@ -22,7 +22,11 @@ from process.registry_fhir_catalog_reference_rollup import (
     fhir_catalog_reference_workspace,
     staged_fhir_catalog_references,
 )
-from process.registry_fhir_catalog_sources import FHIRCatalogSourceReadProfile, validate_fhir_catalog_source_descriptor
+from process.registry_fhir_catalog_sources import (
+    FHIRCatalogSourceReadProfile,
+    fhir_catalog_source_generation,
+    validate_fhir_catalog_source_descriptor,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -386,6 +390,30 @@ async def test_superseded_source_can_be_replayed_without_requiring_current_head(
     assert historical.accepted_at == first.accepted_at
 
 
+async def test_generation_finishes_on_its_inventoried_edition_after_a_mid_run_publication(observed_source_db):
+    """A Source publishing a newer edition mid-run neither fails nor changes the running generation."""
+    from process.registry_fhir_catalog_sources import require_pinned_fhir_catalog_sources
+
+    fixture = observed_source_db
+    inventoried = await _observe(fixture)
+    await fixture.admin.execute(
+        f"UPDATE \"{fixture.header_schema}\".provider_directory_endpoint_dataset SET status='superseded',is_current=false"
+    )
+    await fixture.admin.execute(
+        f'INSERT INTO "{fixture.header_schema}".provider_directory_endpoint_dataset '
+        "SELECT 'dataset-two',endpoint_id,'next-root',dataset_hash,'published',true,published_at,resource_count,"
+        "'dataset-one',publication_metadata_json,publication_metadata_sha256,content_proof_admission_version,"
+        "content_proof_admission_kind,content_proof_admission_sha256,"
+        f"jsonb_set(candidate_storage_json,'{{identity,dataset_id}}','\"dataset-two\"') "
+        f'FROM "{fixture.header_schema}".provider_directory_endpoint_dataset'
+    )
+    reader = await fixture.connect()
+    async with reader.transaction(isolation="repeatable_read", readonly=True):
+        assert await require_pinned_fhir_catalog_sources(reader, (inventoried.descriptor,)) == (
+            fhir_catalog_source_generation(inventoried.descriptor),
+        )
+
+
 @pytest.mark.parametrize(
     "transaction",
     [None, ("read_committed", True), ("repeatable_read", False)],
@@ -620,8 +648,8 @@ async def test_named_reader_reads_published_facts_and_denies_private_data_and_wr
 @pytest.mark.parametrize("observed_source_db", [("SCOPED", 2)], indirect=True)
 @pytest.mark.parametrize("damage", ["header", "alias"])
 async def test_logical_publication_drift_refuses_the_original_descriptor(observed_source_db, damage):
-    """Current-source revalidation compares complete publication and registration data."""
-    from process.registry_fhir_catalog_sources import require_current_fhir_catalog_sources
+    """Pinned-source revalidation compares complete publication and registration data."""
+    from process.registry_fhir_catalog_sources import require_pinned_fhir_catalog_sources
 
     fixture = observed_source_db
     first = await _observe(fixture)
@@ -636,7 +664,7 @@ async def test_logical_publication_drift_refuses_the_original_descriptor(observe
     reader = await fixture.connect()
     async with reader.transaction(isolation="repeatable_read", readonly=True):
         with pytest.raises(ValueError, match="source_changed"):
-            await require_current_fhir_catalog_sources(reader, (first.descriptor,))
+            await require_pinned_fhir_catalog_sources(reader, (first.descriptor,))
 
 
 @pytest.mark.parametrize("observed_source_db", [("SCOPED", 2)], indirect=True)

@@ -78,70 +78,42 @@ async def _authorize(fixture):
     )
 
 
-async def _current_head(fixture, reader, descriptors, *, lock):
-    assert lock is True and descriptors == (fixture.source_descriptor,)
-    assert await reader.fetchval("SHOW transaction_isolation") == "repeatable read"
-    assert await reader.fetchval("SHOW transaction_read_only") == "on"
-    return await reader.fetchval(f'SELECT head FROM "{fixture.source_schema}".source_state')
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("grant_reader", ["ordinary", "mixed_case"], indirect=True)
-async def test_fresh_reader_snapshot_after_publisher_commit_and_fence_through_writer_commit(grant_reader, monkeypatch):
-    fixture, entered = grant_reader, asyncio.Event()
-    observed_heads = []
+async def test_metadata_publication_and_source_publisher_never_wait_for_each_other(grant_reader, monkeypatch):
+    fixture = grant_reader
+    endpoint = fixture.source_descriptor["endpoint_id"]
 
-    async def current(reader, descriptors, *, lock):
-        observed_heads.append(await _current_head(fixture, reader, descriptors, lock=lock))
+    async def pinned(reader, descriptors):
+        assert descriptors == (fixture.source_descriptor,)
+        assert await reader.fetchval("SHOW transaction_isolation") == "repeatable read"
+        assert await reader.fetchval("SHOW transaction_read_only") == "on"
         return (fixture.snapshot["source_vector_json"][0]["source_generation"],)
 
-    monkeypatch.setattr(grants, "require_current_fhir_catalog_sources", current)
+    monkeypatch.setattr(grants, "require_pinned_fhir_catalog_sources", pinned)
     publisher = fixture.native.publisher
-    transaction = publisher.transaction()
-    await transaction.start()
-    await publisher.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", fixture.source_descriptor["endpoint_id"]
-    )
-    await publisher.execute(f"UPDATE \"{fixture.source_schema}\".source_state SET head='new'")
-
-    async def publish_metadata():
-        async with fixture.runtime.source_fence(snapshot=fixture.snapshot, connection=fixture.native.connection):
-            entered.set()
-            await _authorize(fixture)
-            assert (
-                await fixture.runtime.verify_sources(snapshot=fixture.snapshot, connection=fixture.native.connection)
-                is True
-            )
-            async with fixture.native.connection.transaction():
-                await fixture.native.connection.execute("SELECT 1")
-            # The Source session fence still spans the writer's successful transaction completion.
-            assert not await publisher.fetchval(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.source_descriptor["endpoint_id"]
-            )
-
-    publication = asyncio.create_task(publish_metadata())
-    try:
-        await asyncio.sleep(0.05)
-        assert not entered.is_set()
-        await transaction.commit()
-        await publication
-        assert observed_heads == ["new"]
-        assert await publisher.fetchval(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.source_descriptor["endpoint_id"]
-        )
-    finally:
-        if publisher.is_in_transaction():
-            await transaction.rollback()
-        if not publication.done():
-            publication.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await publication
+    # A Source publication in progress holds its endpoint lock; the metadata publication must not wait for it.
+    async with publisher.transaction():
+        await publisher.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", endpoint)
+        async with asyncio.timeout(5):
+            async with fixture.runtime.source_fence(snapshot=fixture.snapshot, connection=fixture.native.connection):
+                await _authorize(fixture)
+                assert (
+                    await fixture.runtime.verify_sources(
+                        snapshot=fixture.snapshot, connection=fixture.native.connection
+                    )
+                    is True
+                )
+    # And a Source publisher can take its endpoint lock while a metadata publication is open.
+    async with fixture.runtime.source_fence(snapshot=fixture.snapshot, connection=fixture.native.connection):
+        async with publisher.transaction():
+            assert await publisher.fetchval("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", endpoint)
 
 
 @pytest.mark.asyncio
 async def test_reader_snapshot_and_native_locks_close_after_cancellation(grant_reader, monkeypatch):
     fixture, entered = grant_reader, asyncio.Event()
-    monkeypatch.setattr(grants, "require_current_fhir_catalog_sources", AsyncMock(return_value=()))
+    monkeypatch.setattr(grants, "require_pinned_fhir_catalog_sources", AsyncMock(return_value=()))
 
     async def publication():
         async with fixture.runtime.source_fence(snapshot=fixture.snapshot, connection=fixture.native.connection):

@@ -480,7 +480,7 @@ def test_standing_policy_text_bounds_refuse_before_configuration_can_be_used(doc
 
 
 @pytest.mark.asyncio
-async def test_current_source_fence_keeps_original_reader_until_verified_writer_exit(custody, monkeypatch):
+async def test_source_fence_keeps_original_reader_without_locking_publishers_until_writer_exit(custody, monkeypatch):
     grant, source_descriptor = standing_grant(), descriptor()
     selected = snapshot(grant, (source_descriptor,))
     writer = CatalogConnection((selected,), (source_descriptor,))
@@ -502,27 +502,19 @@ async def test_current_source_fence_keeps_original_reader_until_verified_writer_
         finally:
             events.append("release")
 
-    @asynccontextmanager
-    async def fence(actual_reader, descriptors):
-        assert actual_reader is reader and descriptors == (source_descriptor,)
-        events.append("fence")
-        yield
-        events.append("unfence")
-
-    current = AsyncMock()
-    monkeypatch.setattr(grants, "fhir_catalog_source_publication_fence", fence)
-    monkeypatch.setattr(grants, "require_current_fhir_catalog_sources", current)
+    pinned = AsyncMock()
+    monkeypatch.setattr(grants, "require_pinned_fhir_catalog_sources", pinned)
     runtime = grants.build_fhir_catalog_publication_runtime(grant, SimpleNamespace(acquire=acquire))
     async with runtime.source_fence(snapshot=selected, connection=writer):
         await runtime.authorize_metadata(command=command(grant, selected), snapshot=selected, connection=writer)
         assert await runtime.verify_sources(snapshot=selected, connection=writer) is True
-        current.assert_awaited_once_with(reader, (source_descriptor,), lock=True)
+        pinned.assert_awaited_once_with(reader, (source_descriptor,))
         reader.is_in_transaction.return_value = False
         with pytest.raises(grants.FHIRCatalogGrantError, match="source_context_changed"):
             await runtime.verify_sources(snapshot=selected, connection=writer)
         reader.is_in_transaction.return_value = True
-        assert events == ["borrow", "fence"]
-    assert events == ["borrow", "fence", "unfence", "release"]
+        assert events == ["borrow"]
+    assert events == ["borrow", "release"]
     transaction.rollback.assert_awaited_once()
     assert grants._CONTEXT.get() is None
 

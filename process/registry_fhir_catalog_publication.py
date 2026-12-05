@@ -255,7 +255,7 @@ async def complete_queued_fhir_catalog_publication(
     control_schema=None,
     preparation_roles=None,
 ):
-    """Fence source publishers before opening the final repeatable-read snapshot."""
+    """Open the Source reader snapshot before the final repeatable-read publication."""
     if connection.is_in_transaction() or not callable(source_fence):
         raise ValueError("registry_fhir_catalog_source_fence_required")
     namespace = source_observation_namespace(control_schema)

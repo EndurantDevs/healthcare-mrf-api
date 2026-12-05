@@ -201,6 +201,33 @@ async def collect_fhir_catalog_observation(connection, profile, *, endpoint_id, 
         raise FHIRCatalogObservedSourceError("registry_fhir_catalog_observed_source_read_unavailable") from error
 
 
+async def observe_pinned_fhir_catalog_edition(connection, descriptor):
+    """Re-read the exact edition a descriptor names, whether or not a newer one is current."""
+    from process.registry_fhir_catalog_sources import _profile, require_fhir_catalog_snapshot_transaction
+
+    profile = _profile(descriptor["native_read_profile"])
+    tables = descriptor["tables"]
+    # A named edition keeps its header beside its resources; a legacy one reads the catalog header.
+    edition_schema = tables["header"]["schema"] if tables["header"]["schema"] == tables["resource"]["schema"] else None
+    try:
+        await require_fhir_catalog_snapshot_transaction(connection)
+        async with connection.transaction():
+            if edition_schema is not None and await connection.fetchval(
+                "SELECT to_regclass($1) IS NULL", storage_relation(edition_schema, _HEADER)
+            ):
+                _fail("pinned_edition_dropped")
+            return await _observe_registered_edition(
+                connection,
+                profile,
+                descriptor["endpoint_id"],
+                descriptor["coordinates"]["dataset_id"],
+                False,
+                edition_schema,
+            )
+    except asyncpg.PostgresError as error:
+        raise FHIRCatalogObservedSourceError("registry_fhir_catalog_observed_source_read_unavailable") from error
+
+
 async def _observe_registered_edition(
     connection, profile, endpoint_id, dataset_id, require_current, header_schema, registration=None
 ):

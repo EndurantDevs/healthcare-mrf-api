@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Native paged inventory SQL and existing endpoint advisory publication ordering."""
+"""Native paged inventory SQL."""
 
 import asyncio
 import copy
@@ -13,7 +13,6 @@ import asyncpg
 import pytest
 
 from process import registry_fhir_catalog_observed_source as observed_source
-from process import registry_fhir_catalog_source_fence as fence
 from process import registry_fhir_catalog_sources as sources
 from tests.test_registry_fhir_catalog_sources import descriptor, published_row, uhc_published_row
 
@@ -25,20 +24,14 @@ async def source_database():
         pytest.skip("NETWORK_REGISTRY_TEST_DSN must select an isolated database")
     connections, schemas = [], []
     try:
-        for _ in range(3):
-            connections.append(await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://")))
-        fixture = SimpleNamespace(connection=connections[0], publisher=connections[1], observer=connections[2])
+        connections.append(await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://")))
+        fixture = SimpleNamespace(connection=connections[0])
         for kind in ("catalog", "payload"):
             schema = "fc_sources_" + kind + "_" + uuid4().hex
             schemas.append(schema)
             await fixture.connection.execute(f'CREATE SCHEMA "{schema}"')
             setattr(fixture, kind, schema)
         fixture.profile = sources.FHIRCatalogSourceReadProfile(fixture.payload, fixture.catalog)
-        fixture.endpoint = "source-fence-" + uuid4().hex
-        # The observation digest covers the endpoint, so the descriptor is built for it rather than edited.
-        fixture.descriptor = descriptor(endpoint_id=fixture.endpoint)
-        await fixture.connection.execute(f'CREATE TABLE "{fixture.catalog}".publication_state(head text NOT NULL)')
-        await fixture.connection.execute(f"INSERT INTO \"{fixture.catalog}\".publication_state VALUES('old')")
         yield fixture
     finally:
         for connection in connections:
@@ -143,160 +136,3 @@ async def test_native_inventory_groups_aliases_and_reports_legacy_and_missing_he
     assert dispositions_by_endpoint["endpoint-one"].descriptor == {"dataset_id": published_header["dataset_id"]}
     assert dispositions_by_endpoint["endpoint-two"].reason == "catalog_observation_unavailable"
     assert dispositions_by_endpoint["endpoint-three"].reason == "current_dataset_missing"
-
-
-@pytest.mark.asyncio
-async def test_publisher_commit_precedes_fenced_repeatable_snapshot(source_database):
-    fixture = source_database
-    transaction = fixture.publisher.transaction()
-    await transaction.start()
-    await fixture.publisher.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint)
-    entered = asyncio.Event()
-
-    async def metadata_publication():
-        async with fence.fhir_catalog_source_publication_fence(
-            fixture.connection, (fixture.descriptor,), timeout_seconds=2
-        ):
-            async with fixture.connection.transaction(isolation="repeatable_read"):
-                entered.set()
-                return await fixture.connection.fetchval(f'SELECT head FROM "{fixture.catalog}".publication_state')
-
-    publication = asyncio.create_task(metadata_publication())
-    try:
-        await asyncio.sleep(0.05)
-        assert not entered.is_set()
-        await fixture.publisher.execute(f"UPDATE \"{fixture.catalog}\".publication_state SET head='new'")
-        await transaction.commit()
-        assert await publication == "new"
-    finally:
-        if not publication.done():
-            publication.cancel()
-        await asyncio.gather(publication, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_shared_fence_blocks_existing_publisher_lock_until_metadata_commit(source_database):
-    fixture = source_database
-    async with fence.fhir_catalog_source_publication_fence(fixture.connection, (fixture.descriptor,)):
-        async with fixture.connection.transaction(isolation="repeatable_read"):
-            async with fixture.publisher.transaction():
-                assert (
-                    await fixture.publisher.fetchval(
-                        "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint
-                    )
-                    is False
-                )
-    async with fixture.publisher.transaction():
-        assert (
-            await fixture.publisher.fetchval(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint
-            )
-            is True
-        )
-
-
-@pytest.mark.asyncio
-async def test_cancelled_owner_releases_exact_locks_and_preserves_unrelated_session_lock(source_database):
-    fixture = source_database
-    unrelated = "other-source-fence-" + uuid4().hex
-    await fixture.connection.execute("SELECT pg_advisory_lock_shared(hashtextextended($1,0))", unrelated)
-    entered = asyncio.Event()
-
-    async def cancelled_publication():
-        async with fence.fhir_catalog_source_publication_fence(fixture.connection, (fixture.descriptor,)):
-            async with fixture.connection.transaction(isolation="repeatable_read"):
-                entered.set()
-                await asyncio.Event().wait()
-
-    publication = asyncio.create_task(cancelled_publication())
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        publication.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await publication
-        async with fixture.observer.transaction():
-            assert (
-                await fixture.observer.fetchval(
-                    "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint
-                )
-                is True
-            )
-            assert (
-                await fixture.observer.fetchval("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", unrelated)
-                is False
-            )
-    finally:
-        if not publication.done():
-            publication.cancel()
-        await asyncio.gather(publication, return_exceptions=True)
-        assert (
-            await fixture.connection.fetchval("SELECT pg_advisory_unlock_shared(hashtextextended($1,0))", unrelated)
-            is True
-        )
-
-
-@pytest.mark.asyncio
-async def test_busy_fence_timeout_releases_partial_acquisition(source_database):
-    fixture = source_database
-    second = descriptor(endpoint_id=fixture.endpoint + "-two")
-    async with fixture.publisher.transaction():
-        await fixture.publisher.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", second["endpoint_id"])
-        with pytest.raises(fence.FHIRCatalogSourceFenceError, match="busy"):
-            async with fence.fhir_catalog_source_publication_fence(
-                fixture.connection, (fixture.descriptor, second), timeout_seconds=0.1
-            ):
-                pytest.fail("busy endpoint was admitted")
-        async with fixture.observer.transaction():
-            assert (
-                await fixture.observer.fetchval(
-                    "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint
-                )
-                is True
-            )
-
-
-@pytest.mark.asyncio
-async def test_preexisting_exact_lock_survives_the_fence_release(source_database):
-    fixture = source_database
-    await fixture.connection.execute("SELECT pg_advisory_lock_shared(hashtextextended($1,0))", fixture.endpoint)
-    try:
-        async with fence.fhir_catalog_source_publication_fence(fixture.connection, (fixture.descriptor,)):
-            async with fixture.observer.transaction():
-                assert (
-                    await fixture.observer.fetchval(
-                        "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint
-                    )
-                    is False
-                )
-        async with fixture.observer.transaction():
-            assert (
-                await fixture.observer.fetchval(
-                    "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint
-                )
-                is False
-            )
-    finally:
-        assert (
-            await fixture.connection.fetchval(
-                "SELECT pg_advisory_unlock_shared(hashtextextended($1,0))", fixture.endpoint
-            )
-            is True
-        )
-
-
-@pytest.mark.asyncio
-async def test_uncommitted_metadata_transaction_retires_connection_and_rolls_back(source_database):
-    fixture = source_database
-    with pytest.raises(fence.FHIRCatalogSourceFenceError, match="transaction_open"):
-        async with fence.fhir_catalog_source_publication_fence(fixture.connection, (fixture.descriptor,)):
-            await fixture.connection.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
-            await fixture.connection.execute(f"UPDATE \"{fixture.catalog}\".publication_state SET head='uncommitted'")
-    assert fixture.connection.is_closed()
-    assert await fixture.observer.fetchval(f'SELECT head FROM "{fixture.catalog}".publication_state') == "old"
-    async with fixture.observer.transaction():
-        assert (
-            await fixture.observer.fetchval(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))", fixture.endpoint
-            )
-            is True
-        )

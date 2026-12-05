@@ -7,7 +7,7 @@ import asyncio
 import hashlib
 import json
 import re
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from uuid import UUID
@@ -31,14 +31,13 @@ from process.registry_fhir_catalog_retained import (
     retained_fhir_catalog_recipe,
 )
 from process.registry_fhir_catalog_source_companies import collect_fhir_catalog_source_companies
-from process.registry_fhir_catalog_source_fence import fhir_catalog_source_publication_fence
 from process.registry_fhir_catalog_source_producer import open_source_owned_catalog_export
 from process.registry_fhir_catalog_sources import (
     MAX_PAGE,
     FHIRCatalogSourceReadProfile,
     fhir_catalog_source_generation,
     is_delta_positive_catalog_descriptor,
-    require_current_fhir_catalog_sources,
+    require_pinned_fhir_catalog_sources,
     validate_fhir_catalog_source_descriptor,
 )
 from process.registry_fhir_catalog_sources import parse_fhir_catalog_source_profile as source_profile
@@ -559,7 +558,7 @@ class _GrantCallbacks:
 
     @asynccontextmanager
     async def source_fence(self, *, snapshot, connection):
-        """Own the SourceReader and pre-snapshot endpoint locks through writer commit."""
+        """Own the SourceReader snapshot through writer commit."""
         if connection.is_in_transaction() or _CONTEXT.get() is not None:
             _fail("source_context_changed")
         async with connection.transaction(isolation="repeatable_read", readonly=True):
@@ -581,12 +580,10 @@ class _GrantCallbacks:
         async with self.source_reader_pool.acquire() as reader:
             if reader is connection:
                 _fail("reader_required")
-            async with AsyncExitStack() as stack:
-                if current:
-                    await stack.enter_async_context(fhir_catalog_source_publication_fence(reader, current))
-                async with _readonly_snapshot(reader):
-                    async with self._brand(connection, reader, stored, current, retained):
-                        yield
+            # Pinned editions are immutable, so Source publishers are never fenced out here.
+            async with _readonly_snapshot(reader):
+                async with self._brand(connection, reader, stored, current, retained):
+                    yield
 
     @asynccontextmanager
     async def _brand(self, writer, reader, snapshot, current, retained=()):
@@ -607,7 +604,7 @@ class _GrantCallbacks:
             _CONTEXT.reset(token)
 
     async def is_source_snapshot_current(self, *, snapshot, connection):
-        """Recheck only admitted current Sources inside this owned, authenticated fence."""
+        """Recheck that admitted Sources still hold their inventoried editions inside this owned snapshot."""
         context = _active_context(connection, snapshot, self.grant)
         if context.authorized is not True:
             _fail("source_authorization_required")
@@ -615,8 +612,8 @@ class _GrantCallbacks:
             if context.reader is None or not context.reader.is_in_transaction():
                 _fail("source_context_changed")
             for position in range(0, len(context.current), MAX_PAGE):
-                await require_current_fhir_catalog_sources(
-                    context.reader, context.current[position : position + MAX_PAGE], lock=True
+                await require_pinned_fhir_catalog_sources(
+                    context.reader, context.current[position : position + MAX_PAGE]
                 )
         if context.retained:
             await require_retained_fhir_catalog_sources(

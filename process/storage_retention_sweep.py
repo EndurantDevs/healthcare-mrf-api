@@ -190,20 +190,26 @@ async def _collect_candidate_tokens(connection: Any, control_ident: str, found_t
 
 async def _collect_catalog_and_retention_tokens(connection: Any, control_ident: str, found_tokens: set[str]) -> None:
     catalog_table = f"{control_ident}.registry_fhir_catalog_snapshot"
+    catalog_schemas: set[str] = set()
     if await _has_relation(connection, catalog_table):
         catalog_entries = await connection.fetch(f"SELECT schema_name FROM {catalog_table}")
-        for catalog_entry in catalog_entries:
-            catalog_schema = catalog_entry["schema_name"]
-            if not isinstance(catalog_schema, str):
-                continue
-            source_ref = storage_relation(catalog_schema, "registry_fhir_catalog_source")
-            if not await _has_relation(connection, source_ref):
-                continue
-            token_entries = await connection.fetch(
-                f"SELECT DISTINCT (regexp_matches(descriptor_json::text,$1,'g'))[1] AS token FROM {source_ref}",
-                _REFERENCE_TOKEN_REGEX.pattern,
-            )
-            found_tokens.update(entry["token"] for entry in token_entries if entry["token"])
+        catalog_schemas.update(
+            entry["schema_name"] for entry in catalog_entries if isinstance(entry["schema_name"], str)
+        )
+    # A catalog still being prepared is not registered yet but already pins the editions it inventoried.
+    namespace_entries = await connection.fetch(
+        "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname ~ $1", _FHIR_CATALOG_REGEX
+    )
+    catalog_schemas.update(entry["nspname"] for entry in namespace_entries)
+    for catalog_schema in sorted(catalog_schemas):
+        source_ref = storage_relation(catalog_schema, "registry_fhir_catalog_source")
+        if not await _has_relation(connection, source_ref):
+            continue
+        token_entries = await connection.fetch(
+            f"SELECT DISTINCT (regexp_matches(descriptor_json::text,$1,'g'))[1] AS token FROM {source_ref}",
+            _REFERENCE_TOKEN_REGEX.pattern,
+        )
+        found_tokens.update(entry["token"] for entry in token_entries if entry["token"])
     for retention_table in ("hp_snapshot_retention.relation", "hp_snapshot_retention.preparation_relation"):
         if not await _has_relation(connection, retention_table):
             continue

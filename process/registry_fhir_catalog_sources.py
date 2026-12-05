@@ -650,24 +650,21 @@ async def _observed_disposition(connection, profile, row, page_bytes=DEFAULT_BYT
     )
 
 
-async def require_current_fhir_catalog_sources(connection, descriptors, *, lock=False):
-    """Recheck exact logical publication data in the caller's selected snapshot."""
-    if type(descriptors) is not tuple or not 1 <= len(descriptors) <= MAX_PAGE or type(lock) is not bool:
+async def require_pinned_fhir_catalog_sources(connection, descriptors):
+    """Recheck that each inventoried edition still exists unchanged; a newer publication does not matter.
+
+    A generation finishes with the editions it inventoried, so a Source that publishes mid-run is
+    picked up by the next generation instead of failing this one.
+    """
+    if type(descriptors) is not tuple or not 1 <= len(descriptors) <= MAX_PAGE:
         _fail("bounds_invalid")
     await _transaction(connection)
-    from process.registry_fhir_catalog_observed_source import collect_fhir_catalog_observation
+    from process.registry_fhir_catalog_observed_source import observe_pinned_fhir_catalog_edition
 
     generations = []
     for descriptor in descriptors:
         selected = validate_fhir_catalog_source_descriptor(descriptor)
-        observed = await collect_fhir_catalog_observation(
-            connection,
-            _profile(selected["native_read_profile"]),
-            endpoint_id=selected["endpoint_id"],
-            dataset_id=selected["coordinates"]["dataset_id"],
-            require_current=True,
-        )
-        if observed.descriptor != selected:
+        if (await observe_pinned_fhir_catalog_edition(connection, selected)).descriptor != selected:
             _fail("source_changed")
         generations.append(fhir_catalog_source_generation(selected))
     return tuple(generations)
