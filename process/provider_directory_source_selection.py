@@ -19,6 +19,7 @@ from process import canopy_dental_directory_integration as canopy_dental_directo
 from process import cofinity_directory_integration as cofinity_directory
 from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
+from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
 from process import provider_directory_bcbs_la as bcbs_la
@@ -544,6 +545,7 @@ LOCATOR_ADAPTERS = (
     truassure_dental_directory,
     canopy_dental_directory,
     cofinity_directory,
+    first_health_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))

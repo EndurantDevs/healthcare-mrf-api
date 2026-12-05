@@ -1,0 +1,545 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Resumable 50-egress multi-network capture for First Health, FCOM, and Cofinity."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import json
+import os
+import re
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import gettempdir
+
+from process.ext.source_http_proxy import SourceProxyError
+from process.first_health_directory_contract import (
+    ADAPTER_ID,
+    COVERAGE_MODE,
+    DEFAULT_OFF_PLAN_PROBES,
+    ENDPOINT_SCOPE,
+    ENTRY_ID,
+    MAX_ORIGIN_REQUESTS,
+    MAX_PROXY_CONCURRENCY,
+    MAX_SNAPSHOT_DRIFT_BPS,
+    NETWORK_SPECS,
+    OFF_PLAN_MAX_PAGES_PER_ZIP,
+    OFF_PLAN_RADIUS_MILES,
+    ORG_NAME,
+    PAGE_CHUNK_SIZE,
+    PREFIX,
+    RESOURCE_TYPES,
+    SOURCE_ID,
+    TRANSPORT,
+    URN,
+    FirstHealthOffPlanProbe,
+    FirstHealthSearchSlice,
+    make_slice_key,
+    network_spec_for_slug,
+    require,
+)
+from process.first_health_directory_http import FirstHealthHTTPTransport
+from process.first_health_directory_normalization import normalize_and_stage
+from process.first_health_directory_store import FirstHealthCapture, is_initialized_capture
+from process.provider_directory_generic_source_policy import source_transaction as candidate_write_scope
+from process.ptg_parts.artifacts import PTG2ArtifactStore
+from process.vsp_directory_contract import canonical_json
+from process.vsp_directory_store import _directory
+
+_PLAN_PATH = Path("/var/run/provider-directory/first-health/plan.json")
+_PAGE_BATCH_FLUSH_SIZE = 25
+_DETAIL_BATCH_FLUSH_SIZE = 250
+_WAL_CHECKPOINT_EVERY_PAGES = 500
+_WAL_CHECKPOINT_EVERY_DETAILS = 5000
+_PROGRESS_EVERY_PAGES = 100
+_PROGRESS_EVERY_DETAILS = 2500
+
+__all__ = (
+    "ADAPTER_ID",
+    "COVERAGE_MODE",
+    "ENDPOINT_SCOPE",
+    "ENTRY_ID",
+    "ORG_NAME",
+    "PREFIX",
+    "RESOURCE_TYPES",
+    "SOURCE_ID",
+    "TRANSPORT",
+    "URN",
+    "SearchPlan",
+    "acquire_directory",
+    "candidate_write_scope",
+    "load_plan",
+    "load_search_plan",
+    "prepare_capture",
+)
+
+
+@dataclass(frozen=True)
+class SearchPlan:
+    """Validated multi-network capture configuration for First Health."""
+
+    root: Path
+    network_slugs: tuple[str, ...]
+    page_chunk_size: int
+    max_concurrency: int
+    max_origin_requests: int
+    off_plan_probes: tuple[FirstHealthOffPlanProbe, ...]
+    identity: str
+
+
+def _artifact_root():
+    configured = Path(os.environ.get("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", ""))
+    resolved = configured.resolve()
+    require(
+        configured.is_absolute()
+        and resolved != Path("/")
+        and not resolved.is_relative_to(Path(gettempdir()).resolve()),
+        "first_health_artifact_root_invalid",
+    )
+    return _directory(resolved / SOURCE_ID)
+
+
+def _read_optional_plan_overrides(path):
+    if path is None or not path.is_file():
+        return {}
+    parsed = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(parsed, dict), "first_health_plan_invalid")
+    return parsed
+
+
+def _parse_off_plan_probes(raw_probes, selected_slugs):
+    if raw_probes is None:
+        return tuple(probe for probe in DEFAULT_OFF_PLAN_PROBES if probe.network_slug in selected_slugs)
+    probes = []
+    for entry in raw_probes:
+        if isinstance(entry, FirstHealthOffPlanProbe):
+            if entry.network_slug in selected_slugs:
+                probes.append(entry)
+            continue
+        require(isinstance(entry, dict), "first_health_plan_invalid")
+        slug = str(entry.get("network_slug") or "")
+        state_code = str(entry.get("state_code") or "").upper()
+        zip_code = str(entry.get("zip_code") or "")
+        network_spec_for_slug(slug)
+        if slug in selected_slugs:
+            probes.append(FirstHealthOffPlanProbe(slug, state_code, zip_code))
+    return tuple(probes)
+
+
+def load_plan(path=None, root=None, network_slugs=None, off_plan_probes=None):
+    """Build a deterministic capture plan with optional mounted overrides."""
+    overrides_by_key = _read_optional_plan_overrides(path)
+    resolved_root = _artifact_root() if root is None else Path(root)
+    raw_slugs = network_slugs if network_slugs is not None else overrides_by_key.get("network_slugs")
+    if raw_slugs is None:
+        resolved_slugs = tuple(spec.slug for spec in NETWORK_SPECS)
+    else:
+        resolved_slugs = tuple(dict.fromkeys(str(slug) for slug in raw_slugs))
+    require(bool(resolved_slugs), "first_health_plan_invalid")
+    for slug in resolved_slugs:
+        network_spec_for_slug(slug)
+    chunk_size = int(overrides_by_key.get("page_chunk_size", PAGE_CHUNK_SIZE))
+    max_concurrency = int(overrides_by_key.get("max_concurrency", MAX_PROXY_CONCURRENCY))
+    max_requests = int(overrides_by_key.get("max_origin_requests", MAX_ORIGIN_REQUESTS))
+    probes = _parse_off_plan_probes(
+        off_plan_probes if off_plan_probes is not None else overrides_by_key.get("off_plan_probes"),
+        set(resolved_slugs),
+    )
+    require(
+        chunk_size >= 1 and 1 <= max_concurrency <= 128 and max_requests >= 100,
+        "first_health_plan_invalid",
+    )
+    identity_by_field = {
+        "adapter_id": ADAPTER_ID,
+        "coverage_mode": COVERAGE_MODE,
+        "networks": list(resolved_slugs),
+        "page_chunk_size": chunk_size,
+        "off_plan_probes": [[probe.network_slug, probe.state_code, probe.zip_code] for probe in probes],
+    }
+    return SearchPlan(
+        root=resolved_root,
+        network_slugs=resolved_slugs,
+        page_chunk_size=chunk_size,
+        max_concurrency=max_concurrency,
+        max_origin_requests=max_requests,
+        off_plan_probes=probes,
+        identity=canonical_json(identity_by_field),
+    )
+
+
+def load_search_plan():
+    """Load the runtime First Health capture plan from the standard mount path if present."""
+    return load_plan(_PLAN_PATH if _PLAN_PATH.is_file() else None)
+
+
+async def _run_session_workers(work_units, transport, worker_count, handler):
+    if not work_units:
+        return
+    queue: asyncio.Queue = asyncio.Queue()
+    for work_unit in work_units:
+        queue.put_nowait(work_unit)
+    actual_workers = max(1, min(int(worker_count), len(work_units)))
+
+    async def _worker(worker_index):
+        worker_session = transport.make_worker_session(worker_id=f"fh-worker-{worker_index:03d}")
+        try:
+            while True:
+                try:
+                    work_unit = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    await handler(worker_session, work_unit, queue)
+                finally:
+                    queue.task_done()
+        finally:
+            await worker_session.close()
+
+    tasks = [asyncio.create_task(_worker(idx)) for idx in range(actual_workers)]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def _ensure_states(capture, transport, cancel_check):
+    existing_states = capture.get_meta("states")
+    if existing_states is not None:
+        return tuple(existing_states)
+    await cancel_check()
+    worker_session = transport.make_worker_session(worker_id="fh-worker-states")
+    try:
+        states, sha256_hex = await worker_session.fetch_states()
+    finally:
+        await worker_session.close()
+    capture.set_meta("states", list(states))
+    capture.set_meta("states_sha256", sha256_hex)
+    return states
+
+
+async def _discover_network_state_slices(capture, transport, plan, states, cancel_check, progress):
+    """Probe page 0 of every (network, state) slice once and immediately stage page-0 cards."""
+    pending_slices = []
+    for network_slug in plan.network_slugs:
+        for state_code in states:
+            slice_key = make_slice_key(network_slug, state_code)
+            if capture.get_slice(slice_key) is None:
+                pending_slices.append(
+                    FirstHealthSearchSlice(slice_key=slice_key, network_slug=network_slug, state_code=state_code)
+                )
+
+    probed_entries = []
+
+    def _flush_discovery():
+        if not probed_entries:
+            return
+        flush_entries = list(probed_entries)
+        probed_entries.clear()
+        page_entries = []
+        for search_slice, page, sha256_hex in flush_entries:
+            capture.record_slice(search_slice, page.total_records, page.page_count)
+            if page.total_records > 0:
+                page_entries.append((search_slice, 0, page, sha256_hex))
+        capture.record_search_pages_batch(page_entries)
+
+    async def _probe_slice(worker_session, search_slice, _queue):
+        await cancel_check()
+        page, sha256_hex = await worker_session.fetch_slice_page(search_slice, 0)
+        require(page.current_page_index == 0, "first_health_page_index_mismatch")
+        probed_entries.append((search_slice, page, sha256_hex))
+        if len(probed_entries) >= _PAGE_BATCH_FLUSH_SIZE:
+            _flush_discovery()
+
+    if pending_slices:
+        await _run_session_workers(pending_slices, transport, plan.max_concurrency, _probe_slice)
+        _flush_discovery()
+        await progress({"first_health_slices_discovered": len(capture.list_slices()), **transport.transport_snapshot()})
+
+    total_rows = sum(entry["total_records"] for entry in capture.list_slices())
+    require(total_rows > 0, "first_health_empty_directory")
+
+
+def _build_interleaved_page_chunks(capture, chunk_size):
+    """Build contiguous page chunks interleaved round-robin across slices descending by size."""
+    per_slice_queues = []
+    for slice_entry in capture.list_slices():
+        search_slice = slice_entry["slice"]
+        total_records = slice_entry["latest_records"]
+        total_pages = slice_entry["latest_pages"]
+        if total_records <= 0 or total_pages <= 0:
+            continue
+        completed = capture.completed_page_indices(search_slice.slice_key)
+        pending_indices = [idx for idx in range(total_pages) if idx not in completed]
+        if not pending_indices:
+            continue
+        slice_chunks = [
+            (search_slice, total_records, total_pages, pending_indices[start : start + chunk_size])
+            for start in range(0, len(pending_indices), chunk_size)
+        ]
+        per_slice_queues.append(slice_chunks)
+    interleaved_chunks = []
+    round_index = 0
+    while True:
+        has_added_chunk = False
+        for slice_chunks in per_slice_queues:
+            if round_index < len(slice_chunks):
+                interleaved_chunks.append(slice_chunks[round_index])
+                has_added_chunk = True
+        if not has_added_chunk:
+            break
+        round_index += 1
+    return interleaved_chunks
+
+
+def _verify_slice_completeness(capture):
+    for slice_entry in capture.list_slices():
+        if slice_entry["latest_records"] <= 0:
+            continue
+        slice_key = slice_entry["slice"].slice_key
+        counts_by_page = capture.slice_page_card_counts(slice_key)
+        latest_pages = slice_entry["latest_pages"]
+        latest_records = slice_entry["latest_records"]
+        require(len(counts_by_page) >= latest_pages, "first_health_slice_pages_incomplete")
+        distinct_keys = capture.slice_distinct_key_count(slice_key)
+        if slice_entry["drift_events"] == 0:
+            require(sum(counts_by_page.values()) == latest_records, "first_health_slice_card_count_mismatch")
+            require(distinct_keys == latest_records, "first_health_slice_rows_incomplete")
+            continue
+        min_expected = latest_records * (10_000 - MAX_SNAPSHOT_DRIFT_BPS)
+        require(distinct_keys * 10_000 >= min_expected, "first_health_slice_drift_exceeded")
+
+
+async def _run_slice_page_sweep(capture, transport, plan, cancel_check, progress):
+    chunks = _build_interleaved_page_chunks(capture, plan.page_chunk_size)
+    pending_pages = []
+    fetched_counts = [0]
+    max_pages_by_slice = {entry["slice"].slice_key: entry["latest_pages"] for entry in capture.list_slices()}
+
+    def _flush_pages(*, force_checkpoint=False):
+        if pending_pages:
+            flush_entries = list(pending_pages)
+            pending_pages.clear()
+            capture.record_search_pages_batch(flush_entries)
+        if force_checkpoint:
+            capture.checkpoint_wal()
+
+    async def _fetch_chunk(worker_session, chunk_spec, queue):
+        search_slice, expected_records, expected_pages, page_indices = chunk_spec
+        active_records = expected_records
+        active_pages = expected_pages
+        for page_index in page_indices:
+            await cancel_check()
+            if page_index >= active_pages:
+                break
+            page, sha256_hex = await worker_session.fetch_slice_page(
+                search_slice,
+                page_index,
+                total_records=active_records,
+                page_count=active_pages,
+            )
+            require(page.current_page_index == page_index, "first_health_page_index_mismatch")
+            if page.total_records != active_records or page.page_count != active_pages:
+                capture.record_slice_drift(search_slice.slice_key, page.total_records, page.page_count)
+                prev_max = max_pages_by_slice.get(search_slice.slice_key, active_pages)
+                if page.page_count > prev_max:
+                    extra_pages = list(range(prev_max, page.page_count))
+                    max_pages_by_slice[search_slice.slice_key] = page.page_count
+                    queue.put_nowait((search_slice, page.total_records, page.page_count, extra_pages))
+                active_records = page.total_records
+                active_pages = page.page_count
+            pending_pages.append((search_slice, page_index, page, sha256_hex))
+            fetched_counts[0] += 1
+            if len(pending_pages) >= _PAGE_BATCH_FLUSH_SIZE:
+                _flush_pages(force_checkpoint=(fetched_counts[0] % _WAL_CHECKPOINT_EVERY_PAGES == 0))
+            if fetched_counts[0] % _PROGRESS_EVERY_PAGES == 0:
+                _flush_pages()
+                await progress({**capture.progress(), **transport.transport_snapshot()})
+
+    try:
+        await _run_session_workers(chunks, transport, plan.max_concurrency, _fetch_chunk)
+    finally:
+        _flush_pages(force_checkpoint=True)
+    _verify_slice_completeness(capture)
+
+
+async def _run_detail_enrichment(capture, transport, plan, cancel_check, progress):
+    """Fetch GetDetailedProviderInfo once per unique provider_id across all networks over 50 egress proxies."""
+    pending_details = capture.pending_provider_details()
+    buffered_details = []
+    fetched_counts = [0]
+
+    def _flush_details(*, force_checkpoint=False):
+        if buffered_details:
+            flush_entries = list(buffered_details)
+            buffered_details.clear()
+            capture.record_provider_details_batch(flush_entries)
+        if force_checkpoint:
+            capture.checkpoint_wal()
+
+    async def _fetch_detail(worker_session, detail_spec, _queue):
+        provider_id, sample_composite_key, virtual_check = detail_spec
+        await cancel_check()
+        detail, sha256_hex = await worker_session.fetch_provider_detail(
+            sample_composite_key, provider_id, virtual_check
+        )
+        buffered_details.append((sample_composite_key, detail, sha256_hex))
+        fetched_counts[0] += 1
+        if len(buffered_details) >= _DETAIL_BATCH_FLUSH_SIZE:
+            _flush_details(force_checkpoint=(fetched_counts[0] % _WAL_CHECKPOINT_EVERY_DETAILS == 0))
+        if fetched_counts[0] % _PROGRESS_EVERY_DETAILS == 0:
+            _flush_details()
+            await progress({**capture.progress(), **transport.transport_snapshot()})
+
+    try:
+        await _run_session_workers(pending_details, transport, plan.max_concurrency, _fetch_detail)
+    finally:
+        _flush_details(force_checkpoint=True)
+    require(len(capture.pending_provider_details()) == 0, "first_health_provider_details_incomplete")
+
+
+def _off_plan_extra_page_indices(page_count):
+    if page_count <= 1 or OFF_PLAN_MAX_PAGES_PER_ZIP <= 1:
+        return ()
+    if page_count <= OFF_PLAN_MAX_PAGES_PER_ZIP:
+        return tuple(range(1, page_count))
+    return tuple(dict.fromkeys((page_count // 2, page_count - 1)))
+
+
+async def _run_off_plan_verification(capture, transport, plan, cancel_check):
+    completed_keys = capture.completed_off_plan_keys()
+    pending_probes = [
+        probe for probe in plan.off_plan_probes if f"{probe.network_slug}|{probe.zip_code}" not in completed_keys
+    ]
+    if pending_probes:
+
+        async def _probe_zip(worker_session, probe, _queue):
+            await cancel_check()
+            page_zero, _sha0 = await worker_session.fetch_zip_probe_page(
+                probe.network_slug,
+                probe.zip_code,
+                0,
+                expected_state=probe.state_code,
+                radius_miles=OFF_PLAN_RADIUS_MILES,
+            )
+            require(page_zero.current_page_index == 0, "first_health_page_index_mismatch")
+            total_returned = len(page_zero.cards)
+            missing_keys = {
+                card.composite_key
+                for card in page_zero.cards
+                if not capture.has_network_composite_key(probe.network_slug, card.composite_key)
+            }
+            for extra_index in _off_plan_extra_page_indices(page_zero.page_count):
+                await cancel_check()
+                extra_page, _sha = await worker_session.fetch_zip_probe_page(
+                    probe.network_slug,
+                    probe.zip_code,
+                    extra_index,
+                    expected_state=probe.state_code,
+                    radius_miles=OFF_PLAN_RADIUS_MILES,
+                    total_records=page_zero.total_records,
+                    page_count=page_zero.page_count,
+                )
+                require(extra_page.current_page_index == extra_index, "first_health_page_index_mismatch")
+                total_returned += len(extra_page.cards)
+                missing_keys.update(
+                    card.composite_key
+                    for card in extra_page.cards
+                    if not capture.has_network_composite_key(probe.network_slug, card.composite_key)
+                )
+            capture.record_off_plan_check(
+                probe.network_slug, probe.zip_code, total_returned, page_zero.total_records, sorted(missing_keys)
+            )
+
+        await _run_session_workers(pending_probes, transport, min(8, plan.max_concurrency), _probe_zip)
+
+    summary_by_field = capture.off_plan_summary()
+    total_drifts = sum(entry["drift_events"] for entry in capture.list_slices())
+    max_missing = 0 if total_drifts == 0 else max(5, summary_by_field["checked_rows"] // 50)
+    require(summary_by_field["missing_row_count"] <= max_missing, "first_health_off_plan_missing_rows")
+    return summary_by_field
+
+
+async def prepare_capture(_directory, capture, proof_by_field, *, progress, cancel_check):
+    """Project retained First Health multi-network rows and NPI details into compressed M5 blocks."""
+    await cancel_check()
+    if not capture.has_resource_blocks():
+        telemetry_by_field = normalize_and_stage(capture)
+        gc.collect()
+    else:
+        telemetry_by_field = capture.get_meta("normalization_telemetry") or {}
+    summary_by_field = capture.summary(RESOURCE_TYPES)
+    proof_by_field.update(telemetry_by_field)
+    proof_by_field.update(summary_by_field)
+    await progress({"first_health_resource_counts": summary_by_field["resource_counts"]})
+
+
+async def _run_capture_phases(capture, plan, transport, cancel_check, progress):
+    states = await _ensure_states(capture, transport, cancel_check)
+    await _discover_network_state_slices(capture, transport, plan, states, cancel_check, progress)
+    await _run_slice_page_sweep(capture, transport, plan, cancel_check, progress)
+    await _run_detail_enrichment(capture, transport, plan, cancel_check, progress)
+    off_plan_proof = await _run_off_plan_verification(capture, transport, plan, cancel_check)
+    slices_list = capture.list_slices()
+    return {
+        **capture.summary(RESOURCE_TYPES),
+        "adapter_id": ADAPTER_ID,
+        "coverage_mode": COVERAGE_MODE,
+        "networks": list(plan.network_slugs),
+        "states_discovered": len(states),
+        "state_census_total": sum(int(entry["total_records"]) for entry in slices_list),
+        "snapshot_drift_events": sum(int(entry["drift_events"]) for entry in slices_list),
+        "off_plan_check": off_plan_proof,
+        **transport.transport_snapshot(),
+    }
+
+
+@asynccontextmanager
+async def acquire_directory(
+    plan,
+    root_run_id,
+    binding,
+    *,
+    cancel_check,
+    progress,
+    pause,
+    require_retained=False,
+    transport_overrides=None,
+):
+    """Acquire First Health networks inside the source lock with zero DB locks held during HTTP capture."""
+    require(
+        isinstance(root_run_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", root_run_id) is not None,
+        "first_health_acquisition_root_invalid",
+    )
+    if binding is None:
+        raise SourceProxyError("first_health_directory_authenticated_proxy_required")
+    lock = PTG2ArtifactStore(plan.root).named_lock(SOURCE_ID, "source-acquisition")
+    if lock.try_acquire() is None:
+        raise ValueError("first_health_directory_capture_active")
+    try:
+        db_path = plan.root / root_run_id / "capture.sqlite3"
+        has_file = db_path.is_file()
+        require(has_file or not require_retained, "first_health_directory_retained_capture_required")
+        _directory(db_path.parent)
+        mode = "rw" if has_file else "rwc"
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode={mode}", uri=True)) as connection:
+            is_fresh = not has_file or not is_initialized_capture(connection)
+            require(not (is_fresh and require_retained), "first_health_directory_retained_capture_required")
+            capture = FirstHealthCapture(connection, plan.identity, plan.max_origin_requests, is_fresh=is_fresh)
+            transport = FirstHealthHTTPTransport(
+                binding,
+                pause=pause,
+                max_requests=plan.max_origin_requests,
+                max_concurrency=plan.max_concurrency,
+                cancel_check=cancel_check,
+                overrides_by_key=transport_overrides,
+            )
+            proof_by_field = await _run_capture_phases(capture, plan, transport, cancel_check, progress)
+            yield capture, proof_by_field
+    finally:
+        lock.release()

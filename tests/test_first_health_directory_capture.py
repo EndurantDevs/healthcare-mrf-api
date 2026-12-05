@@ -1,0 +1,334 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Unit tests for 50-egress First Health capture, request minimization, drift safety, and zero-fetch retries."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import Counter
+
+import pytest
+
+from process.ext.source_http_proxy import SourceProxySelection
+from process.first_health_directory_capture import (
+    acquire_directory,
+    load_plan,
+    prepare_capture,
+)
+from process.first_health_directory_contract import FirstHealthOffPlanProbe
+
+
+def _card_html(composite_key, name, practice, street, city_state_zip, *, ptype_id="1"):
+    return (
+        "<div class='panel panelBodyStyle'>"
+        f"<a onclick=\"ShowHideDetails('{composite_key}','ExtendedProviderInfo','false','')\" "
+        f'aria-label="Details about {name}">{name}</a>'
+        f"<a onclick=\"CompareProviders('{composite_key}','x','{ptype_id}','Physician')\">Compare</a>"
+        '<div class="disclaimer col-md-3">'
+        f'<div style="font-weight:bold">{practice}</div>'
+        f'<div style="font-weight:bold">{street}</div>'
+        f'<div style="font-weight:bold">{city_state_zip}</div>'
+        "</div>"
+        '<div class="disclaimer col-md-3">'
+        '<div style="font-weight:bold">555-234-5678</div>'
+        '<div style="font-weight:bold">Specialty Type : Family Medicine</div>'
+        '<div style="font-weight:bold">Primary Care Provider: Yes</div>'
+        "</div>"
+        '<div class="disclaimer col-md-3"></div>'
+        "</div>"
+    )
+
+
+def _result_page_html(cards, *, total_records, page_index, page_size=20, forgery_value="verify-1234567890abcdef"):
+    page_count = 0 if total_records == 0 else (total_records + page_size - 1) // page_size
+    hidden = (
+        f'<input id="forgeryToken" value="{forgery_value}" />'
+        f'<input id="ProviderCount" type="hidden" value="{total_records}" />'
+        f'<input id="PageCount" type="hidden" value="{page_count}" />'
+        f'<input id="PageSize" type="hidden" value="{page_size}" />'
+        f'<input id="CurrentPageIndex" type="hidden" value="{page_index}" />'
+        '<input id="SortField" type="hidden" value="LastName" />'
+    )
+    return f"<html><body>{hidden}{''.join(cards)}</body></html>"
+
+
+def _detail_html(provider_id, npi, *, provider_type="Physician", practice="Clinic One"):
+    return (
+        "<div><h3>ACCEPTING NEW PATIENTS</h3><table>"
+        f"<tr><th>Provider Number</th><td>{provider_id}</td></tr>"
+        f"<tr><th>Provider Type</th><td>{provider_type}</td></tr>"
+        f"<tr><th>National Provider Identifier (NPI) Number:</th><td>{npi}</td></tr>"
+        "<tr><th>Gender</th><td>Female</td></tr>"
+        f"<tr><th>Practice Name</th><td>{practice}</td></tr>"
+        "<tr><th>Specialty Type/Service Type</th><td>Family Medicine</td></tr>"
+        "<tr><th>Address</th><td>100 Main St<br/>Austin<br/>TX<br/>78701</td></tr>"
+        "<tr><th>County</th><td>Travis</td></tr>"
+        "<tr><th>ADA Accessible</th><td>Yes</td></tr>"
+        "</table></div>"
+    )
+
+
+class _FakeResponse:
+    def __init__(self, status, body_bytes):
+        self.status = status
+        self.headers = {"Content-Encoding": "identity"}
+        self._body = body_bytes
+        self.content = self
+
+    async def iter_chunked(self, _size):
+        await asyncio.sleep(0)
+        yield self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class _RoundRobin50ProxyBinding:
+    """Deterministic 50-egress round-robin mock mirroring source_http_proxy._sticky_proxy_id."""
+
+    def __init__(self, count=50):
+        self.proxy_ids = [f"egress-{idx}" for idx in range(1, count + 1)]
+        self._assignments = {}
+        self._next = 0
+        self.latency_observations = []
+
+    def select(self, _url, cursor_key, exclude_ids=frozenset()):
+        existing = self._assignments.get(cursor_key)
+        if existing and existing not in exclude_ids:
+            return SourceProxySelection(existing, {})
+        for offset in range(len(self.proxy_ids)):
+            candidate = self.proxy_ids[(self._next + offset) % len(self.proxy_ids)]
+            if candidate not in exclude_ids:
+                self._next = (self._next + offset + 1) % len(self.proxy_ids)
+                self._assignments[cursor_key] = candidate
+                return SourceProxySelection(candidate, {})
+        raise RuntimeError("no_proxy")
+
+    def observe_latency(self, proxy_id, elapsed_ms):
+        self.latency_observations.append((proxy_id, elapsed_ms))
+
+    def cooldown_snapshot(self):
+        return {
+            "version": 1,
+            "pool_revision": "test-proxy-pool",
+            "origin": "https://providerlocator.firsthealth.com",
+            "cooldowns": [],
+        }
+
+
+class _FakeFirstHealthSession:
+    """One stateful simulated ASP.NET session bound to a fake First Health server."""
+
+    def __init__(self, server):
+        self.server = server
+        self.net_code = ""
+        self.state = ""
+        self.zip_code = ""
+        self.page_index = 0
+        self.is_initialized = False
+        self.is_refined = False
+
+    def _serve_search_result(self):
+        assert self.is_initialized and self.is_refined
+        slug = {"": "first-health", "FCOM": "first-choice-midwest", "COFI": "cofinity"}[self.net_code]
+        if self.zip_code:
+            cards = self.server.slices_by_key.get(f"ZIP|{slug}|{self.zip_code}", [])
+            return _FakeResponse(200, _result_page_html(cards, total_records=len(cards), page_index=0).encode("utf-8"))
+        slice_key = f"{slug}|{self.state}"
+        cards = list(self.server.slices_by_key.get(slice_key, []))
+        if self.server.drift_on_slice == slice_key and self.page_index == 1 and not self.server.drift_triggered:
+            self.server.drift_triggered = True
+            cards.append(
+                _card_html(
+                    "999999_1_111111111", "Zeta  Added", "Added Clinic", "99 New Rd", f"Austin, {self.state} 78701"
+                )
+            )
+            self.server.slices_by_key[slice_key] = cards
+        self.server.page_fetches[(slice_key, self.page_index)] += 1
+        page_cards = cards[self.page_index * 20 : (self.page_index + 1) * 20]
+        html_bytes = _result_page_html(page_cards, total_records=len(cards), page_index=self.page_index).encode("utf-8")
+        return _FakeResponse(200, html_bytes)
+
+    def request(self, _method, url, **kwargs):
+        """Route one simulated locator HTTP call and track request counts."""
+        path = url.split("providerlocator.firsthealth.com", 1)[1]
+        self.server.endpoint_counts[path] += 1
+        raw_body = kwargs.get("data")
+        body_by_key = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        if path == "/LocateProvider/SelectNetworkType":
+            self.is_initialized = True
+            return _FakeResponse(200, b'<input id="forgeryToken" value="tok-1234567890abcdef" />')
+        if path == "/LocateProvider/SaveSearchRequestToSession":
+            search_by_field = body_by_key.get("search") or {}
+            self.net_code = search_by_field.get("ClientSpecificCode", "")
+            self.state = search_by_field.get("State", "")
+            self.zip_code = search_by_field.get("Zipcode", "")
+            self.page_index = 0
+            return _FakeResponse(200, b"")
+        if path == "/LocateProvider/SaveRefineRequestToSession":
+            self.is_refined = True
+            return _FakeResponse(200, b"")
+        if path == "/LocateProvider/SaveSortingPagingInfoToSession":
+            paging_by_field = body_by_key.get("sortingPagingInfo") or {}
+            self.page_index = int(paging_by_field.get("CurrentPageIndex", "0"))
+            return _FakeResponse(200, b"")
+        if path == "/LocateProvider/GetState":
+            return _FakeResponse(200, json.dumps([{"StateCode": st} for st in self.server.states]).encode("utf-8"))
+        if path == "/LocateProvider/LocateProviderSearchResult/":
+            return self._serve_search_result()
+        if path == "/LocateProvider/GetDetailedProviderInfo":
+            pid = body_by_key["providerNumber"].split("_")[0]
+            self.server.detail_calls_by_pid[pid] += 1
+            return _FakeResponse(200, self.server.details_by_pid[pid].encode("utf-8"))
+        raise AssertionError(f"unexpected path {path}")
+
+    async def close(self):
+        return None
+
+
+class _FakeFirstHealthServer:
+    """Stateful session simulator validating minimal SaveRefine, page-0 no-double-fetch, and detail dedup."""
+
+    def __init__(self, states, slices_by_key, details_by_pid, *, drift_on_slice=None):
+        self.states = states
+        self.slices_by_key = slices_by_key
+        self.details_by_pid = details_by_pid
+        self.drift_on_slice = drift_on_slice
+        self.drift_triggered = False
+        self.endpoint_counts = Counter()
+        self.detail_calls_by_pid = Counter()
+        self.page_fetches = Counter()
+
+    def make_session(self):
+        """Create one isolated simulated ASP.NET session."""
+        return _FakeFirstHealthSession(self)
+
+
+def _make_valid_npi(seed_num):
+    """Compute a deterministic Luhn-valid 10-digit US NPI (80840 prefix) for tests."""
+    body = f"{100000000 + seed_num:09d}"
+    digits = [int(ch) for ch in "80840" + body]
+    total = 0
+    for idx, digit in enumerate(reversed(digits)):
+        if idx % 2 == 0:
+            doubled = digit * 2
+            total += doubled - 9 if doubled > 9 else doubled
+        else:
+            total += digit
+    check = (10 - (total % 10)) % 10
+    return f"{body}{check}"
+
+
+def _synthetic_universe(state_count=20):
+    """Build a 3-network synthetic First Health universe with shared providers across networks."""
+    states = [f"{chr(65 + idx // 10)}{chr(65 + idx % 10)}" for idx in range(state_count)]
+    slices_by_key = {}
+    details_by_pid = {}
+    shared_card = _card_html(
+        "100001_10_123456789", "Adams  Alice MD", "Shared Health", "100 Main St", f"Austin, {states[0]} 78701"
+    )
+    details_by_pid["100001"] = _detail_html("100001", _make_valid_npi(1), practice="Shared Health")
+    state0_cards = [shared_card]
+    for offset in range(1, 40):
+        pid = str(200000 + offset)
+        state0_cards.append(
+            _card_html(
+                f"{pid}_{offset}_123456789",
+                f"Doc{offset:02d}  Jane MD",
+                "Shared Health",
+                f"{offset} Oak St",
+                f"Austin, {states[0]} 78701",
+            )
+        )
+        details_by_pid[pid] = _detail_html(pid, _make_valid_npi(offset + 1), practice="Shared Health")
+    slices_by_key[f"first-health|{states[0]}"] = state0_cards
+    slices_by_key[f"first-choice-midwest|{states[0]}"] = [shared_card]
+    slices_by_key[f"cofinity|{states[0]}"] = [shared_card]
+    for st_idx, st_code in enumerate(states[1:], start=1):
+        pid = str(300000 + st_idx)
+        slices_by_key[f"first-health|{st_code}"] = [
+            _card_html(
+                f"{pid}_1_999888777",
+                f"State{st_idx:02d}  Bob MD",
+                "Regional Clinic",
+                f"{st_idx} Elm St",
+                f"Denver, {st_code} 80202",
+            )
+        ]
+        details_by_pid[pid] = _detail_html(pid, _make_valid_npi(100 + st_idx), practice="Regional Clinic")
+    details_by_pid["999999"] = _detail_html("999999", _make_valid_npi(999), practice="Added Clinic")
+    for slug in ("first-health", "first-choice-midwest", "cofinity"):
+        slices_by_key[f"ZIP|{slug}|78701"] = [shared_card]
+    return states, slices_by_key, details_by_pid
+
+
+async def _async_zero_wait(_seconds):
+    return None
+
+
+async def _noop(*_args):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_capture_uses_all_50_proxies_deduplicates_details_and_handles_drift(tmp_path):
+    """Prove 50-egress round-robin usage, minimal requests, drift tail-page enqueueing, and zero-fetch replay."""
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=20)
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid, drift_on_slice=f"first-health|{states[0]}")
+    binding = _RoundRobin50ProxyBinding(count=50)
+    probes = tuple(
+        FirstHealthOffPlanProbe(slug, states[0], "78701")
+        for slug in ("first-health", "first-choice-midwest", "cofinity")
+    )
+    plan = load_plan(root=tmp_path, off_plan_probes=probes)
+    overrides_by_key = {"session_factory": server.make_session, "wait": _async_zero_wait, "min_interval": 0.0}
+
+    async with acquire_directory(
+        plan,
+        "run-50-egress",
+        binding,
+        cancel_check=_noop,
+        progress=_noop,
+        pause=_noop,
+        transport_overrides=overrides_by_key,
+    ) as (capture, proof):
+        assert proof["distinct_proxies_used"] == 50
+        assert server.endpoint_counts["/LocateProvider/GetState"] == 1
+        assert all(count == 1 for count in server.page_fetches.values())
+        assert (f"first-health|{states[0]}", 2) in server.page_fetches
+        assert proof["snapshot_drift_events"] == 1
+        assert server.detail_calls_by_pid["100001"] == 1
+        assert all(count == 1 for count in server.detail_calls_by_pid.values())
+        assert len(binding.latency_observations) == len(server.detail_calls_by_pid)
+        assert proof["off_plan_check"]["missing_row_count"] == 0
+        await prepare_capture(None, capture, proof, progress=_noop, cancel_check=_noop)
+        assert proof["resource_counts"]["Organization"] >= 4
+        assert proof["resource_counts"]["Practitioner"] == 60
+
+    requests_before_replay = sum(server.endpoint_counts.values())
+    async with acquire_directory(
+        plan,
+        "run-50-egress",
+        binding,
+        cancel_check=_noop,
+        progress=_noop,
+        pause=_noop,
+        require_retained=True,
+        transport_overrides=overrides_by_key,
+    ) as (retained_capture, replay_proof):
+        assert sum(server.endpoint_counts.values()) == requests_before_replay
+        assert replay_proof["origin_requests"] == 0
+        await prepare_capture(None, retained_capture, replay_proof, progress=_noop, cancel_check=_noop)
+        assert replay_proof["resource_counts"]["Practitioner"] == 60
+
+
+@pytest.mark.asyncio
+async def test_acquire_requires_proxy_binding(tmp_path):
+    """Fail closed when no authenticated proxy binding is provided."""
+    plan = load_plan(root=tmp_path, off_plan_probes=())
+    with pytest.raises(Exception, match="first_health_directory_authenticated_proxy_required"):
+        async with acquire_directory(plan, "run-no-proxy", None, cancel_check=_noop, progress=_noop, pause=_noop):
+            raise AssertionError("proxy binding guard did not trigger")
