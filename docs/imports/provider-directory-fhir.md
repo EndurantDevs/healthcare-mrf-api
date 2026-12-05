@@ -1750,7 +1750,17 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The public Blue Cross and Blue Shield of Nebraska (`bcbs-nebraska`)
+Plan-Net FHIR R4 directory at `/r4/public` advertises all eight Plan-Net
+collections (`R8`; six populated plus empty `InsurancePlan` and `Endpoint`)
+using gzipped 100-row pages, byte-preserved server-issued `_after`/`_offset`
+cursors, same-collection continuation guards, and durable checkpoints;
+checksum-validated 10-digit NPI identifiers without an explicit system are
+promoted to standard US NPI identifiers, BCBSNE `netwk`/`ins` Organization
+types are mapped to canonical Plan-Net `ntwk`/`payer` codings with
+`plannet-Network` profile tags, and BCBS BPD `networkreference` and
+`newpatients` extensions are normalized to standard Plan-Net extensions during
+parsing.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
