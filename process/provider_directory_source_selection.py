@@ -53,6 +53,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     countycare.API_BASE,
     excellus.API_BASE,
+    "https://api.healthfirstfhir.com/r4/public",
     medica.API_BASE,
     univera.API_BASE,
 )
