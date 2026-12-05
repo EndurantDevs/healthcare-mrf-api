@@ -1319,3 +1319,27 @@ async def test_medica_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
         assert fetch_result[:3] == (403, None, None)
         assert len(session.requests) == 1
         assert run.bindings[medica_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+async def test_paramount_proxy_partition_rotation(monkeypatch):
+    paramount_base = importer.source_selection.paramount.API_BASE
+    paramount_source_by_field = {
+        "source_id": "synthetic-paramount",
+        "canonical_api_base": paramount_base,
+        "api_base": paramount_base,
+        "auth_type": "none",
+    }
+    partition_url = f"{paramount_base}/Location?_count=2000&_sort=_id&_total=none&page=2"
+    _configure_source_proxy(monkeypatch, paramount_source_by_field)
+    async with scope(
+        monkeypatch,
+        [(403, None), (429, {importer.SOURCE_RETRY_AFTER_FIELD: "30"}), (200, BUNDLE)],
+        [paramount_source_by_field],
+    ) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(paramount_source_by_field, partition_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        cooldowns = run.bindings[paramount_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 2

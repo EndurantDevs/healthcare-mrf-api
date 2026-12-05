@@ -1786,6 +1786,24 @@ same-collection continuations, and durable checkpoints; every
 `plannet-Network` Organization, which its `InsurancePlan` and
 `OrganizationAffiliation` resources also reference.
 
+The public Paramount Health Care Plan-Net FHIR R4 directory (`paramount`) on
+Aidbox exposes seven anonymous collections (`A7`: `InsurancePlan`,
+`Organization`, `HealthcareService`, `Practitioner`, `OrganizationAffiliation`,
+`Location`, and `PractitionerRole`; `Endpoint` returns HTTP 401 and is
+excluded). Root-relative `/fhir` continuation links are resolved strictly onto
+the canonical base; large collections run sequentially with checkpointed
+bidirectional `_id`-sorted page windows (`_total=none`, midpoint overlap
+bridging, bounded deep-page concurrency, and `active`-split slices for
+`PractitionerRole`), and a collection whose server counts or newest
+`meta.lastUpdated` change during the scan is failed closed and its staged rows
+discarded so the next attempt plans it again; `OrganizationAffiliation` and
+`PractitionerRole` wait for a complete `Organization` scan; `InsurancePlan` records with uniform
+`medi` coding are normalized from official plan names; dual-tagged
+`ntwk`/`prvgrp` provider groups are separated from payer networks with canonical
+`plannet-Network` organizations persisted at reference closure; and NUCC
+`qualification` extensions on `PractitionerRole` are promoted to specialty
+codes.
+
 The following public 1upHealth Plan-Net FHIR R4 directories are also registered
 without source-specific modules. Each uses the same anonymous byte-preserved
 server-issued `_after`/`_offset` cursors, 100-row page caps, same-collection
