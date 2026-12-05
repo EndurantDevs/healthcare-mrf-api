@@ -288,7 +288,7 @@ def test_prepare_and_bind_v2_batch_matches_segment_preparation():
 
 
 def test_live_compact_v2_cache_commit_rollback_mvcc_and_reset(monkeypatch):
-    """Promote only committed entries, support MVCC ordinal handoff, and reset on drift."""
+    """Promote only committed entries and support MVCC ordinal handoff."""
     cache_by_key = {}
     tables = _v2_tables(with_index=True)
     live = compact_v2.live_compact_v2_cache(cache_by_key, tables, "dataset")
@@ -323,10 +323,6 @@ def test_live_compact_v2_cache_commit_rollback_mvcc_and_reset(monkeypatch):
     on_commit_2()
     assert live.committed_ordinal == 12
 
-    # External ordinal jump resets cache cleanly.
-    reset_cache = live.checkout(99, tx_scope_id=104)
-    assert live.committed_ordinal is None and not reset_cache.is_token_cache_loaded
-
     # Bounded dataset store evicts oldest entries beyond _MAX_LIVE_CACHE_DATASETS.
     monkeypatch.setattr(compact_v2, "_MAX_LIVE_CACHE_DATASETS", 2)
     bounded_cache_by_key = {}
@@ -334,6 +330,33 @@ def test_live_compact_v2_cache_commit_rollback_mvcc_and_reset(monkeypatch):
     compact_v2.live_compact_v2_cache(bounded_cache_by_key, tables, "ds-2")
     compact_v2.live_compact_v2_cache(bounded_cache_by_key, tables, "ds-3")
     assert len(bounded_cache_by_key) == 2
+
+
+def test_live_compact_v2_cache_catches_up_after_uncached_commits():
+    """Keep committed lookups on a forward ordinal jump; reset only when the ordinal moves backwards."""
+    live = compact_v2.LiveCompactV2Cache()
+    live.cache.token_id_by_ref.update({"Organization/n1": 1, "Organization/n2": 2})
+    live.cache.next_token_id = 3
+    live.committed_ordinal = 12
+    # Uncached commits (later batches of one transaction) advance the ordinal: keep lookups, drop counters.
+    live.cache.is_token_cache_loaded = live.cache.is_token_cache_complete = True
+    live.cache.next_set_id = live.cache.next_shared_block_ordinal = 7
+    caught_up = live.checkout(99, tx_scope_id=104)
+    assert caught_up is live.cache and live.committed_ordinal == 99
+    assert caught_up.is_token_cache_loaded and not caught_up.is_token_cache_complete
+    assert caught_up.token_id_by_ref == {"Organization/n1": 1, "Organization/n2": 2}
+    assert (caught_up.next_token_id, caught_up.next_set_id, caught_up.next_shared_block_ordinal) == (None,) * 3
+
+    # A staged commit whose prior ordinal is behind still lands its committed lookups after catching up.
+    on_commit_3, _on_rollback_3 = live.record_pending(99, 120, 105, {"token_id_by_ref": {"Organization/n3": 3}})
+    live.committed_ordinal = 98
+    assert live.checkout(120, tx_scope_id=106) is live.cache and live.committed_ordinal == 120
+    assert live.cache.token_id_by_ref["Organization/n3"] == 3 and live.cache.next_token_id is None
+    on_commit_3()
+
+    # An ordinal moving backwards means different storage: reset cleanly.
+    reset_cache = live.checkout(5, tx_scope_id=107)
+    assert live.committed_ordinal is None and not reset_cache.is_token_cache_loaded
 
 
 @pytest.mark.asyncio
@@ -365,6 +388,31 @@ async def test_v2_token_cache_fast_path_and_capped_body_miss(monkeypatch):
     assert loc_by_hash == {hit_hash: (0, 0)}
     assert unchecked_by_hash == {miss_hash: '{"b":2}'}
     assert pending_by_hash == {}
+
+
+@pytest.mark.asyncio
+async def test_v2_token_cache_after_catch_up_never_reloads_full_map():
+    """A caught-up cache looks up only misses by index and re-reads the next id, never the full token map."""
+    tables = _v2_tables(with_index=True)
+    live = compact_v2.LiveCompactV2Cache()
+    live.cache.token_id_by_ref.update({"Organization/n1": 1})
+    live.cache.is_token_cache_loaded = live.cache.is_token_cache_complete = True
+    live.committed_ordinal = 10
+    cache = live.checkout(14, tx_scope_id=1)
+    connection = AsyncMock()
+    connection.fetch.return_value = [{"token_id": 2, "reference_text": "Organization/n2"}]
+    connection.fetchval.return_value = 2
+    token_by_ref, new_tokens, pending = await compact_v2._resolve_v2_tokens(
+        connection, tables, "dataset", {"Organization/n1", "Organization/n2", "Organization/n3"}, cache=cache
+    )
+    assert token_by_ref == {"Organization/n1": 1, "Organization/n2": 2, "Organization/n3": 3}
+    assert [row[1:3] for row in new_tokens] == [(3, "Organization/n3")]
+    assert pending["next_token_id"] == 4 and "tokens_loaded" not in pending
+    issued_statements = [
+        call.args[0] for call in (*connection.fetch.await_args_list, *connection.fetchval.await_args_list)
+    ]
+    assert not any("ORDER BY token_id" in sql for sql in issued_statements)
+    assert any("reference_text=ANY" in sql for sql in issued_statements)
 
 
 @pytest.mark.asyncio
