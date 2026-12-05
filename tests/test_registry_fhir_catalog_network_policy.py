@@ -7,6 +7,7 @@ import pytest
 
 from process.registry_fhir_catalog_network_policy import (
     AUTOMATIC_NETWORK_HYGIENE_VERSION,
+    CAREFIRST_HYGIENE_KIND,
     HIGHMARK_HYGIENE_KIND,
     IBX_HYGIENE_KIND,
     SUPPORTED_NETWORK_HYGIENE_POLICIES,
@@ -28,6 +29,10 @@ from process.registry_fhir_catalog_network_policy import (
         ("https://apicms.hmhs.com/fhir/v4/providers/BCBSDE", HIGHMARK_HYGIENE_KIND),
         ("https://eapics.ibx.com/provider/v1/fhir", IBX_HYGIENE_KIND),
         ("HTTPS://EAPICS.IBX.COM/provider/v1/fhir/", IBX_HYGIENE_KIND),
+        ("https://mapd-apix.carefirst.com/extfhirproviderdir/v1", CAREFIRST_HYGIENE_KIND),
+        ("HTTPS://EGWP-APIX.CAREFIRST.COM/extfhirproviderdir/v1/", CAREFIRST_HYGIENE_KIND),
+        ("https://dsnp-apix.carefirst.com/extfhirproviderdir/v1", None),
+        ("https://chpmd-apix.carefirst.com/extfhirproviderdir/v1", None),
         ("https://apicms.hmhs.com/fhir/v4/providers", None),
         ("https://fhir.example.test/provider-directory/v1", None),
         ("https://eapics.ibx.com/provider/v1/fhir/extra", None),
@@ -54,8 +59,12 @@ def test_retained_or_non_dict_descriptors_skip_hygiene():
     ibx_policy = automatic_network_hygiene_policy(
         {"profile": "published_normalized", "source_uri": "https://eapics.ibx.com/provider/v1/fhir"}
     )
+    carefirst_policy = automatic_network_hygiene_policy(
+        {"profile": "published_normalized", "source_uri": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1"}
+    )
     assert highmark_policy in SUPPORTED_NETWORK_HYGIENE_POLICIES
     assert ibx_policy in SUPPORTED_NETWORK_HYGIENE_POLICIES
+    assert carefirst_policy in SUPPORTED_NETWORK_HYGIENE_POLICIES
     assert automatic_network_hygiene_policy(retained_by_field) is None
 
 
@@ -63,6 +72,7 @@ def test_network_targets_table_usage_by_hygiene_kind():
     assert uses_network_targets_table(None) is True
     assert uses_network_targets_table(IBX_HYGIENE_KIND) is True
     assert uses_network_targets_table(HIGHMARK_HYGIENE_KIND) is False
+    assert uses_network_targets_table(CAREFIRST_HYGIENE_KIND) is False
 
 
 def test_automatic_network_sql_clauses():
@@ -75,6 +85,12 @@ def test_automatic_network_sql_clauses():
     assert "declared_network'='true'::jsonb" in highmark_sql
     assert "NOT ILIKE 'UCD-%'" in highmark_sql
     assert "fhir_catalog_network_targets" not in highmark_sql
+
+    carefirst_sql = automatic_network_organizations_sql('"cat"', CAREFIRST_HYGIENE_KIND)
+    assert "declared_network'='true'::jsonb" in carefirst_sql
+    assert "o.resource_id LIKE 'carefirst-mapd-%'" in carefirst_sql
+    assert "o.resource_id LIKE 'carefirst-egwp-%'" in carefirst_sql
+    assert "fhir_catalog_network_targets" not in carefirst_sql
 
     ibx_sql = automatic_network_organizations_sql('"cat"', IBX_HYGIENE_KIND)
     assert "fhir_catalog_network_targets" in ibx_sql
@@ -93,8 +109,14 @@ def test_hygiene_reprojected_generations_collects_matching_only():
                 "source_uri": "https://apicms.hmhs.com/fhir/v4/providers/HM",
             }
         ),
+        "d" * 64: SimpleNamespace(
+            descriptor={
+                "profile": "published_normalized",
+                "source_uri": "https://mapd-apix.carefirst.com/extfhirproviderdir/v1",
+            }
+        ),
         "c" * 64: SimpleNamespace(
             descriptor={"profile": "published_normalized", "source_uri": "https://fhir.example.test/v1"}
         ),
     }
-    assert hygiene_reprojected_generations(current_by_generation) == ("a" * 64, "b" * 64)
+    assert hygiene_reprojected_generations(current_by_generation) == ("a" * 64, "b" * 64, "d" * 64)

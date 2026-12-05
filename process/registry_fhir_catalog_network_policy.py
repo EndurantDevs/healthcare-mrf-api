@@ -3,20 +3,30 @@
 
 from urllib.parse import urlsplit
 
+from process.provider_directory_carefirst import EGWP as CAREFIRST_EGWP
+from process.provider_directory_carefirst import MAPD as CAREFIRST_MAPD
 from process.provider_directory_highmark import API_ROOT as HIGHMARK_API_ROOT
 from process.registry_fhir_catalog_extraction import fhir_source_uri
 
 AUTOMATIC_NETWORK_HYGIENE_VERSION = "fhir-automatic-org-hygiene-v1"
 HIGHMARK_HYGIENE_KIND = "highmark_hmhs_v1"
 IBX_HYGIENE_KIND = "ibx_pharmacy_tier_v1"
+CAREFIRST_HYGIENE_KIND = "carefirst_inverted_network_v1"
 SUPPORTED_NETWORK_HYGIENE_POLICIES = frozenset(
     {
         f"{AUTOMATIC_NETWORK_HYGIENE_VERSION}:{HIGHMARK_HYGIENE_KIND}",
         f"{AUTOMATIC_NETWORK_HYGIENE_VERSION}:{IBX_HYGIENE_KIND}",
+        f"{AUTOMATIC_NETWORK_HYGIENE_VERSION}:{CAREFIRST_HYGIENE_KIND}",
     }
 )
 _HIGHMARK_FEED_PREFIX = HIGHMARK_API_ROOT.rstrip("/") + "/"
 _IBX_FEED_URI = "https://eapics.ibx.com/provider/v1/fhir"
+_CAREFIRST_INVERTED_FEED_URIS = frozenset(
+    {
+        CAREFIRST_MAPD.api_base.rstrip("/").lower(),
+        CAREFIRST_EGWP.api_base.rstrip("/").lower(),
+    }
+)
 _IBX_PHARMACY_TIER_REGEX = (
     "^(Retail Chain|Retail Non Chain|LTC|Home Infusion|Specialty|Mail|Mail Order)(-(Preferred|Non-Preferred))?$"
 )
@@ -48,6 +58,8 @@ def automatic_network_hygiene_kind(descriptor):
         return HIGHMARK_HYGIENE_KIND
     if normalized_uri == _IBX_FEED_URI:
         return IBX_HYGIENE_KIND
+    if normalized_uri in _CAREFIRST_INVERTED_FEED_URIS:
+        return CAREFIRST_HYGIENE_KIND
     return None
 
 
@@ -60,8 +72,8 @@ def automatic_network_hygiene_policy(descriptor):
 
 
 def uses_network_targets_table(hygiene_kind):
-    """Highmark network projection relies strictly on source-declared networks."""
-    return hygiene_kind != HIGHMARK_HYGIENE_KIND
+    """Highmark and inverted-network CareFirst LOBs rely strictly on canonical declared networks."""
+    return hygiene_kind not in {HIGHMARK_HYGIENE_KIND, CAREFIRST_HYGIENE_KIND}
 
 
 def automatic_network_organizations_sql(namespace, hygiene_kind=None):
@@ -75,6 +87,12 @@ def automatic_network_organizations_sql(namespace, hygiene_kind=None):
             base_query
             + "AND o.document_json->'declared_network'='true'::jsonb "
             + "AND o.resource_id NOT ILIKE 'UCD-%'"
+        )
+    if hygiene_kind == CAREFIRST_HYGIENE_KIND:
+        return (
+            base_query
+            + "AND o.document_json->'declared_network'='true'::jsonb "
+            + "AND (o.resource_id LIKE 'carefirst-mapd-%' OR o.resource_id LIKE 'carefirst-egwp-%')"
         )
     candidate_clause = (
         base_query
