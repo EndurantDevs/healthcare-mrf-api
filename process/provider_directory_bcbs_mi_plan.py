@@ -515,79 +515,91 @@ async def estimate_ceiling(
     return high, None
 
 
-def _select_practitioner_role_networks(
+def _chunk_network_groups(prefix_base: str, raw_ids: list[str]) -> list[tuple[str, str]]:
+    """Group HealthSparq network IDs into server-side FHIR comma-OR union queries within safe URL length."""
+    unique_raw_ids = list(dict.fromkeys(raw_ids))
+    chunk_size = bcbs_mi.NETWORK_UNION_CHUNK_SIZE
+    groups: list[tuple[str, str]] = []
+    for chunk_index, start in enumerate(range(0, len(unique_raw_ids), chunk_size)):
+        chunk_raw_ids = unique_raw_ids[start : start + chunk_size]
+        if len(chunk_raw_ids) == 1:
+            code = chunk_raw_ids[0].split("network-", 1)[-1]
+            groups.append((f"net-{code}", chunk_raw_ids[0]))
+        else:
+            groups.append((f"{prefix_base}-u{chunk_index}", ",".join(chunk_raw_ids)))
+    return groups
+
+
+def _select_practitioner_role_groups(
     catalog: NetworkCatalog,
-) -> tuple[list[str], set[str], dict[str, Any]]:
-    """Keep every MI, extra-insurer, and BCBSA* national network in the plan without sample-based omission."""
+) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+    """Batch national BCBSA*, MI, and extra-insurer networks into deduplicated FHIR comma-OR union groups."""
     bcbsa_set = set(catalog.bcbsa_raw_ids)
     primary_cover_ids = [nid for nid in bcbs_mi.BCBSA_PRIMARY_COVER_NETWORKS if nid in bcbsa_set]
     secondary_cover_ids = [nid for nid in bcbs_mi.BCBSA_SECONDARY_COVER_NETWORKS if nid in bcbsa_set]
-    include_related_ids = set(catalog.mi_raw_ids) | set(primary_cover_ids) | set(secondary_cover_ids)
-    include_related_ids.update(catalog.extra_insurer_network_ids)
+    prioritized_national = set(primary_cover_ids) | set(secondary_cover_ids)
     remaining_national_ids = sorted(
         nid
         for nid in catalog.bcbsa_raw_ids
-        if nid.startswith(_HEALTHSPARQ_BCBSA_NETWORK_PREFIX) and nid not in include_related_ids
+        if nid.startswith(_HEALTHSPARQ_BCBSA_NETWORK_PREFIX) and nid not in prioritized_national
     )
-    scan_network_ids = [
-        *primary_cover_ids,
-        *catalog.mi_raw_ids,
-        *secondary_cover_ids,
-        *catalog.extra_insurer_network_ids,
-        *remaining_national_ids,
+    national_ids = list(dict.fromkeys([*primary_cover_ids, *secondary_cover_ids, *remaining_national_ids]))
+    mi_ids = list(dict.fromkeys(catalog.mi_raw_ids))
+    extra_ids = list(dict.fromkeys(catalog.extra_insurer_network_ids))
+    groups = [
+        *_chunk_network_groups("nat", national_ids),
+        *_chunk_network_groups("mi", mi_ids),
+        *_chunk_network_groups("ext", extra_ids),
     ]
-    ordered_scan_ids = list(dict.fromkeys(scan_network_ids))
     coverage_by_field = {
         "catalog": catalog.summary(),
-        "primary_cover": primary_cover_ids,
-        "secondary_cover": secondary_cover_ids,
-        "additional_national_count": len(remaining_national_ids),
-        "scan_network_count": len(ordered_scan_ids),
+        "scan_strategy": "comma_or_network_unions",
+        "union_chunk_size": bcbs_mi.NETWORK_UNION_CHUNK_SIZE,
+        "union_group_count": len(groups),
+        "national_network_count": len(national_ids),
+        "mi_network_count": len(mi_ids),
+        "extra_insurer_network_count": len(extra_ids),
     }
-    return ordered_scan_ids, include_related_ids, coverage_by_field
+    return groups, coverage_by_field
 
 
-async def _probe_network_ceilings(
+async def _probe_group_ceilings(
     runner: Any,
-    scan_network_ids: list[str],
+    groups: list[tuple[str, str]],
 ) -> tuple[dict[str, int] | None, Any]:
-    """Probe PractitionerRole offset ceilings in parallel for all selected scan networks."""
-    ceilings_by_network: dict[str, int] = {}
+    """Probe PractitionerRole offset ceilings in parallel for all union groups."""
+    ceilings_by_prefix: dict[str, int] = {}
     failures: list[Any] = []
 
-    async def _probe_one(network_raw_id: str) -> None:
+    async def _probe_one(prefix: str, network_filter: str) -> None:
         if failures or runner.stop_event.is_set():
             return
-        code = network_raw_id.split("network-", 1)[-1]
         ceiling, err = await estimate_ceiling(
             runner,
-            network_raw_id=network_raw_id,
+            network_raw_id=network_filter,
             initial_step=bcbs_mi.WINDOW_SIZE,
             max_ceiling=bcbs_mi.WINDOW_SIZE * _ROLE_MAX_CEILING_MULTIPLIER,
-            cursor_prefix=f"PractitionerRole:net-{code}",
+            cursor_prefix=f"PractitionerRole:{prefix}",
         )
         if err is not None or ceiling is None:
             if err is not None:
                 failures.append(err)
             return
-        ceilings_by_network[network_raw_id] = ceiling
+        ceilings_by_prefix[prefix] = ceiling
 
-    await asyncio.gather(*(_probe_one(raw_id) for raw_id in scan_network_ids))
+    await asyncio.gather(*(_probe_one(prefix, net_filter) for prefix, net_filter in groups))
     if failures:
         return None, failures[0]
-    return ceilings_by_network, None
+    return ceilings_by_prefix, None
 
 
 async def initialize_organization_plan(
     runner: Any,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], Any]:
-    """Discover all MI + BCBSA networks, seed their Organization rows, and build offset windows."""
-    catalog, failure = await discover_all_networks(runner)
+    """Discover all MI + BCBSA networks once, seed their Organization rows, and build offset windows."""
+    catalog, failure = await get_network_catalog(runner)
     if failure is not None or catalog is None:
         return None, [], failure
-    async with runner.runtime.network_ids_lock:
-        runner.runtime.network_catalog = catalog
-        runner.runtime.discovered_network_raw_ids = list(catalog.all_raw_ids)
     seed_rows, seed_failure = await fetch_organization_seeds(runner, catalog)
     if seed_failure is not None or seed_rows is None:
         return None, [], seed_failure
@@ -660,34 +672,24 @@ async def initialize_affiliation_plan(runner: Any) -> tuple[dict[str, Any] | Non
 
 
 async def initialize_practitioner_role_plan(runner: Any) -> tuple[dict[str, Any] | None, Any]:
-    """Build MI + complete BCBSA* national PractitionerRole plan with high ceilings and adaptive windows."""
+    """Build deduplicated comma-OR union PractitionerRole plan across all national BCBSA* and MI networks."""
     catalog, failure = await get_network_catalog(runner)
     if failure is not None or catalog is None:
         return None, failure
-    scan_network_ids, include_related_ids, coverage_by_field = _select_practitioner_role_networks(catalog)
-    ceilings_by_network, probe_failure = await _probe_network_ceilings(runner, scan_network_ids)
-    if probe_failure is not None or ceilings_by_network is None:
+    groups, coverage_by_field = _select_practitioner_role_groups(catalog)
+    ceilings_by_prefix, probe_failure = await _probe_group_ceilings(runner, groups)
+    if probe_failure is not None or ceilings_by_prefix is None:
         return None, probe_failure
-    primary_cover_set = set(bcbs_mi.BCBSA_PRIMARY_COVER_NETWORKS)
-    ordered_networks = sorted(
-        scan_network_ids,
-        key=lambda nid: (
-            0 if nid in primary_cover_set else (1 if nid in include_related_ids else 2),
-            -ceilings_by_network.get(nid, 0),
-            nid,
-        ),
-    )
     partitions: list[dict[str, Any]] = []
-    for network_raw_id in ordered_networks:
-        code = network_raw_id.split("network-", 1)[-1]
-        ceiling = ceilings_by_network.get(network_raw_id, bcbs_mi.WINDOW_SIZE)
+    for prefix, network_filter in groups:
+        ceiling = ceilings_by_prefix.get(prefix, bcbs_mi.WINDOW_SIZE)
         partitions.extend(
             bcbs_mi.build_offset_partitions(
-                prefix=f"net-{code}",
-                network_raw_id=network_raw_id,
+                prefix=prefix,
+                network_raw_id=network_filter,
                 ceiling=ceiling,
                 window_size=bcbs_mi.window_size_for_ceiling(ceiling),
-                include_related=network_raw_id in include_related_ids,
+                include_related=True,
             )
         )
     plan_by_field = {
@@ -698,10 +700,10 @@ async def initialize_practitioner_role_plan(runner: Any) -> tuple[dict[str, Any]
         "partitions": partitions,
     }
     _LOGGER.info(
-        "BCBSM PractitionerRole plan ready: networks=%s partitions=%s large_networks=%s coverage=%s",
-        len(ordered_networks),
+        "BCBSM PractitionerRole union plan ready: groups=%s partitions=%s ceilings=%s coverage=%s",
+        len(groups),
         len(partitions),
-        sum(1 for cid in ceilings_by_network.values() if cid > bcbs_mi.WINDOW_SIZE),
+        ceilings_by_prefix,
         coverage_by_field,
     )
     return plan_by_field, None
