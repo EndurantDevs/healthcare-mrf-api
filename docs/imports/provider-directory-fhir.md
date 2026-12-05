@@ -1750,7 +1750,18 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The Blue Cross & Blue Shield of Rhode Island (`bcbs-rhode-island`)
+public Plan-Net FHIR R4 directory uses a 0.1-second shared interval, 1000-row
+pages, and durable checkpoints over validated `_count`-stepped `_skip`
+continuations across its six populated collections (`A6`: `InsurancePlan`,
+`Location`, `Organization`, `OrganizationAffiliation`, `Practitioner`, and
+`PractitionerRole`), with EOF verification across filtered
+`OrganizationAffiliation` windows, Plan-Net normalization of inverted
+payer/provider `OrganizationAffiliation` references, and post-scan direct-GET
+reference closure for `plannet-Network` `Organization` resources, coverage-area
+`Location` resources, and any remaining missing referenced `Organization`,
+`Location`, or `Practitioner` records (`HealthcareService` and `Endpoint` are
+excluded).
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

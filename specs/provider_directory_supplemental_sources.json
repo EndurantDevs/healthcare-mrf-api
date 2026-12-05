@@ -1094,5 +1094,75 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "InsurancePlan"
     }
+  },
+  {
+    "id": "bcbs-rhode-island-public-provider-directory",
+    "org_name": "Blue Cross & Blue Shield of Rhode Island",
+    "plan_name": null,
+    "api_base": "https://transmitapi.goperspecta.com/v2/bcbsri",
+    "source": "https://www.bcbsri.com/developers",
+    "source_url": "https://www.bcbsri.com/developers",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Blue Cross & Blue Shield of Rhode Island public Plan-Net FHIR R4 directory across six populated A6 collections using _count-stepped _skip continuations, inverted OrganizationAffiliation payer/provider reference normalization, and post-scan direct-GET reference closure for plannet-Network Organizations, coverage-area Locations, and missing managing Organizations.",
+    "endpoint_organization": "https://transmitapi.goperspecta.com/v2/bcbsri/Organization",
+    "endpoint_location": "https://transmitapi.goperspecta.com/v2/bcbsri/Location",
+    "endpoint_practitioner": "https://transmitapi.goperspecta.com/v2/bcbsri/Practitioner",
+    "endpoint_practitioner_role": "https://transmitapi.goperspecta.com/v2/bcbsri/PractitionerRole",
+    "endpoint_organization_affiliation": "https://transmitapi.goperspecta.com/v2/bcbsri/OrganizationAffiliation",
+    "endpoint_insurance_plan": "https://transmitapi.goperspecta.com/v2/bcbsri/InsurancePlan",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://transmitapi.goperspecta.com/v2/bcbsri",
+      "provider_directory_confirmed_metadata_url": "https://transmitapi.goperspecta.com/v2/bcbsri/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.bcbsri.com/developers",
+      "provider_directory_confirmed_doc_url": "https://www.bcbsri.com/sites/default/files/developers/BCBSRI_FHIR_Technical_Documentation_v2.2.pdf",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 1000,
+        "Location": 1000,
+        "Practitioner": 1000,
+        "PractitionerRole": 1000,
+        "OrganizationAffiliation": 1000,
+        "InsurancePlan": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_scan_concurrency": 3,
+      "provider_directory_request_interval_seconds": 0.1,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]

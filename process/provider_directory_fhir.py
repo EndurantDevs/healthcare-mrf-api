@@ -41343,15 +41343,14 @@ def _resolved_fhir_next_url(
     if api_base == bcbs_minnesota.API_BASE and resource_type in bcbs_minnesota.CACHED_RESOURCES:
         page_count = _source_resource_page_count(source_record, resource_type, _max_page_count())
         return bcbs_minnesota.next_url(current_url, next_link, resource_type, page_count, page_entry_count)
+    if api_base == source_selection.bcbs_ri.API_BASE:
+        return source_selection.bcbs_ri.resolved_next_url(
+            current_url, next_link, resource_type=resource_type, page_entry_count=page_entry_count
+        )
     if not next_link:
         return None
     census_page_url = _resolved_current_version_census_page_url(
-        source_record,
-        current_url,
-        next_link,
-        resource_type,
-        page_entry_count,
-        pre_total,
+        source_record, current_url, next_link, resource_type, page_entry_count, pre_total
     )
     if census_page_url is not None:
         return census_page_url
