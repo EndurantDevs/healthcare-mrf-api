@@ -1177,5 +1177,74 @@
       "provider_directory_bulk_export_eligible": false,
       "provider_directory_probe_resource": "Organization"
     }
+  },
+  {
+    "id": "univera-public-provider-directory",
+    "org_name": "Univera Healthcare",
+    "plan_name": null,
+    "api_base": "https://fhir.univerahealthcare.com/fhir/api",
+    "endpoint_insurance_plan": "https://fhir.univerahealthcare.com/fhir/api/InsurancePlan",
+    "endpoint_location": "https://fhir.univerahealthcare.com/fhir/api/Location",
+    "endpoint_organization": "https://fhir.univerahealthcare.com/fhir/api/Organization?_id=10-40-0002",
+    "endpoint_organization_affiliation": "https://fhir.univerahealthcare.com/fhir/api/OrganizationAffiliation",
+    "endpoint_practitioner": "https://fhir.univerahealthcare.com/fhir/api/Practitioner",
+    "endpoint_practitioner_role": "https://fhir.univerahealthcare.com/fhir/api/PractitionerRole",
+    "auth_type": "none",
+    "requires_registration": false,
+    "fhir_version": "4.0.1",
+    "last_validated_status": "valid",
+    "source": "https://news.excellusbcbs.com/developer-info/interoperability-apis",
+    "source_detail": "official public Provider Directory FHIR API",
+    "source_url": "https://news.excellusbcbs.com/developer-info/interoperability-apis",
+    "note": "Public Plan-Net directory for Univera Healthcare exposing Univera-owned InsurancePlan records and all six populated collections via parallel prefix and _id-batched scans with reference closure.",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://fhir.univerahealthcare.com/fhir/api",
+      "provider_directory_confirmed_metadata_url": "https://fhir.univerahealthcare.com/fhir/api/metadata",
+      "provider_directory_confirmed_catalog_url": "https://news.excellusbcbs.com/developer-info/interoperability-apis",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole",
+        "Location",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Location": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_probe_resource": "Organization",
+      "provider_directory_resource_scan_concurrency": 1,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]

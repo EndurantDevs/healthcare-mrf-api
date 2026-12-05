@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Parallel partitioned and _id-batched FHIR scanner for Excellus BlueCross BlueShield."""
+"""Parallel partitioned and _id-batched FHIR scanner for Lifetime Healthcare (Excellus / Univera)."""
 
 from __future__ import annotations
 
@@ -78,12 +78,15 @@ class _RunRuntime:
 _RUNTIMES_BY_KEY: dict[tuple[int, str, str], _RunRuntime] = {}
 
 
-def _run_runtime(request: ExcellusPartitionRequest) -> _RunRuntime:
+def _run_runtime(
+    request: ExcellusPartitionRequest,
+    profile: excellus.LifetimeEndpointProfile = excellus.EXCELLUS_PROFILE,
+) -> _RunRuntime:
     loop_id = id(asyncio.get_running_loop())
     root_run_id = getattr(request.checkpoint_context, "acquisition_root_run_id", None) or request.run_id or "default"
-    key = (loop_id, str(request.source_record.get("source_id") or excellus.SOURCE_ID), str(root_run_id))
+    key = (loop_id, str(request.source_record.get("source_id") or profile.source_id), str(root_run_id))
     runtime = _RUNTIMES_BY_KEY.get(key)
-    desired_concurrency = excellus.partition_concurrency()
+    desired_concurrency = excellus.partition_concurrency(profile)
     if runtime is None or runtime.concurrency != desired_concurrency:
         if len(_RUNTIMES_BY_KEY) >= _MAX_ACTIVE_RUNTIMES:
             _RUNTIMES_BY_KEY.pop(next(iter(_RUNTIMES_BY_KEY)), None)
@@ -180,10 +183,11 @@ def _build_search_page_url(
     page_number: int,
     page_size: int,
     searchmeta: str | None,
+    api_base: str = excellus.API_BASE,
 ) -> str:
     if page_number <= 1 or not searchmeta:
         query = urlencode({param_name: param_value, "_count": page_size})
-        return f"{excellus.API_BASE}/{resource_type}?{query}"
+        return f"{api_base}/{resource_type}?{query}"
     query = urlencode(
         {
             param_name: param_value,
@@ -192,7 +196,7 @@ def _build_search_page_url(
             "_page": page_number,
         }
     )
-    return f"{excellus.API_BASE}/{resource_type}?{query}"
+    return f"{api_base}/{resource_type}?{query}"
 
 
 def _valid_batch_bundle(
@@ -234,12 +238,19 @@ def _is_failed_bundle_outcome(outcome: _FetchOutcome) -> bool:
 
 
 class ExcellusPartitionRunner:
-    """Execute one checkpointed Excellus A6 collection scan."""
+    """Execute one checkpointed Lifetime Healthcare A6 collection scan."""
 
-    def __init__(self, directory: Any, request: ExcellusPartitionRequest) -> None:
+    def __init__(
+        self,
+        directory: Any,
+        request: ExcellusPartitionRequest,
+        *,
+        profile: excellus.LifetimeEndpointProfile = excellus.EXCELLUS_PROFILE,
+    ) -> None:
         self.directory = directory
         self.request = request
-        self.runtime = _run_runtime(request)
+        self.profile = profile
+        self.runtime = _run_runtime(request, profile)
         self.started_at = time.monotonic()
         self.page_size = min(request.page_count or excellus.PAGE_COUNT, excellus.PAGE_COUNT)
         self.commit_batch_rows = max(1, min(request.row_batch_size or _MAX_COMMIT_BATCH_ROWS, _MAX_COMMIT_BATCH_ROWS))
@@ -328,6 +339,29 @@ class ExcellusPartitionRunner:
                 self.retry_not_before = outcome.retry_not_before
         self.stop_event.set()
 
+    def _error_code(self, suffix: str) -> str:
+        return f"{self.profile.error_prefix}_{suffix}"
+
+    def _search_url(
+        self,
+        resource_type: str,
+        param_name: str,
+        param_value: str,
+        *,
+        page_number: int = 1,
+        page_size: int | None = None,
+        searchmeta: str | None = None,
+    ) -> str:
+        return _build_search_page_url(
+            resource_type,
+            param_name,
+            param_value,
+            page_number=page_number,
+            page_size=self.page_size if page_size is None else page_size,
+            searchmeta=searchmeta,
+            api_base=self.profile.api_base,
+        )
+
     async def _persist_checkpoint(self, next_url: str | None) -> None:
         total_pages, total_rows = self._plan_totals()
         await self.directory._save_pagination_checkpoint(
@@ -337,7 +371,7 @@ class ExcellusPartitionRunner:
             pages_processed=total_pages,
             rows_processed=total_rows,
             recent_url_hashes=[],
-            completeness={excellus.PARTITION_PLAN_KEY: self.plan_by_field},
+            completeness={self.profile.partition_plan_key: self.plan_by_field},
         )
 
     async def _wait_for_cooldown(self) -> tuple[bool, bool, str | None]:
@@ -420,7 +454,7 @@ class ExcellusPartitionRunner:
         async with gate.probe_lock:
             is_deadline, is_stopped, wait_rnb = await self._wait_for_cooldown()
             if is_deadline or is_stopped:
-                err = None if is_deadline else "excellus_scan_stopped"
+                err = None if is_deadline else self._error_code("scan_stopped")
                 return _FetchOutcome(None, None, err, total_elapsed_ms, is_deadline, wait_rnb), total_elapsed_ms, False
             if not gate.is_recovering:
                 return None, total_elapsed_ms, False
@@ -461,7 +495,7 @@ class ExcellusPartitionRunner:
                 return _FetchOutcome(None, None, None, total_elapsed_ms, is_deadline=True)
             is_deadline, is_stopped, wait_rnb = await self._wait_for_cooldown()
             if is_deadline or is_stopped:
-                err = None if is_deadline else "excellus_scan_stopped"
+                err = None if is_deadline else self._error_code("scan_stopped")
                 return _FetchOutcome(None, None, err, total_elapsed_ms, is_deadline, wait_rnb)
             attempt_key = cursor_key if attempt == 0 else f"{cursor_key}:t{attempt}"
             if gate.is_recovering:
@@ -498,12 +532,12 @@ class ExcellusPartitionRunner:
                 return _FetchOutcome(None, None, None, total_elapsed_ms, True, rnb)
             attempt += 1
         self.source_fetch_elapsed_ms += total_elapsed_ms
-        return _FetchOutcome(None, None, "excellus_transient_exhausted", total_elapsed_ms)
+        return _FetchOutcome(None, None, self._error_code("transient_exhausted"), total_elapsed_ms)
 
     async def _fetch_direct_resource(
         self, resource_type: str, resource_id: str, cursor_key: str
     ) -> tuple[str, dict[str, Any] | None, _FetchOutcome | None]:
-        url = excellus.build_direct_read_url(resource_type, resource_id)
+        url = excellus.build_direct_read_url(resource_type, resource_id, api_base=self.profile.api_base)
         outcome = await self._fetch_json(url, cursor_key, is_not_found_allowed=True)
         if outcome.is_deadline or (outcome.error is not None and outcome.status_code not in {404, 410}):
             return "failed", None, outcome
@@ -517,7 +551,11 @@ class ExcellusPartitionRunner:
             or resource_body.get("id") != resource_id
             or excellus.is_subsetted_resource(resource_body)
         ):
-            return "failed", None, _FetchOutcome(outcome.status_code, resource_body, "excellus_invalid_direct_read", 0)
+            return (
+                "failed",
+                None,
+                _FetchOutcome(outcome.status_code, resource_body, self._error_code("invalid_direct_read"), 0),
+            )
         return "found", {"resource": resource_body, "fullUrl": url}, None
 
     async def _fetch_id_batch_entries(
@@ -529,7 +567,12 @@ class ExcellusPartitionRunner:
         should_verify_missing: bool,
     ) -> tuple[list[tuple[dict[str, Any], str]] | None, _FetchOutcome | None]:
         """Fetch an _id batch with direct-GET fallback on anomaly or missing-ID verification."""
-        url = excellus.build_id_batch_url(resource_type, resource_ids, count=max(self.page_size, len(resource_ids)))
+        url = excellus.build_id_batch_url(
+            resource_type,
+            resource_ids,
+            count=max(self.page_size, len(resource_ids)),
+            api_base=self.profile.api_base,
+        )
         outcome = await self._fetch_json(url, cursor_key)
         if outcome.is_deadline:
             return None, outcome
@@ -660,7 +703,8 @@ class ExcellusPartitionRunner:
             return
         elapsed = max(0.001, time.monotonic() - self.started_at)
         _LOGGER.info(
-            "Excellus %s progress: pages=%d rows=%d written=%d elapsed=%.1fs",
+            "%s %s progress: pages=%d rows=%d written=%d elapsed=%.1fs",
+            self.profile.label,
             self.request.resource_type,
             total_pages,
             total_rows,
@@ -673,7 +717,7 @@ class ExcellusPartitionRunner:
         resume = self.request.resume_state
         if resume is None or not isinstance(resume.completeness, dict):
             return None
-        saved = resume.completeness.get(excellus.PARTITION_PLAN_KEY)
+        saved = resume.completeness.get(self.profile.partition_plan_key)
         if isinstance(saved, dict) and saved.get("kind") == expected_kind:
             return copy.deepcopy(saved)
         return None
@@ -691,16 +735,16 @@ class ExcellusPartitionRunner:
     async def _fetch_payer_organizations(self) -> None:
         """Read known Excellus and Univera payer Organizations directly by logical ID."""
         payer_entries: list[tuple[dict[str, Any], str]] = []
-        for payer_id in excellus.PAYER_ORG_IDS:
+        for payer_id in self.profile.payer_org_ids:
             status_label, entry, failure = await self._fetch_direct_resource(
                 "Organization", payer_id, f"org:payer:{payer_id}"
             )
             if status_label == "failed":
-                self._record_failure(failure or _FetchOutcome(None, None, "excellus_payer_fetch_failed", 0))
+                self._record_failure(failure or _FetchOutcome(None, None, self._error_code("payer_fetch_failed"), 0))
                 return
             if status_label == "not_found":
-                if payer_id == excellus.PRIMARY_PAYER_ORG_ID:
-                    self._record_failure(_FetchOutcome(404, None, "excellus_primary_payer_missing", 0))
+                if payer_id == self.profile.primary_payer_org_id:
+                    self._record_failure(_FetchOutcome(404, None, self._error_code("primary_payer_missing"), 0))
                     return
                 continue
             assert entry is not None
@@ -709,13 +753,13 @@ class ExcellusPartitionRunner:
 
         def _mark_payers() -> None:
             self.plan_by_field["payers_done"] = True
-            self.plan_by_field["p"] += len(excellus.PAYER_ORG_IDS)
+            self.plan_by_field["p"] += len(self.profile.payer_org_ids)
             self.plan_by_field["r"] += len(payer_rows)
 
         await self._commit_batch(
             payer_rows,
             plan_updater=_mark_payers,
-            added_pages=len(excellus.PAYER_ORG_IDS),
+            added_pages=len(self.profile.payer_org_ids),
             added_rows=len(payer_rows),
         )
 
@@ -727,7 +771,7 @@ class ExcellusPartitionRunner:
         window_net_ids: list[str] = []
         for entries_list, failure in outcomes:
             if failure is not None or entries_list is None:
-                self._record_failure(failure or _FetchOutcome(None, None, "excellus_network_block_failed", 0))
+                self._record_failure(failure or _FetchOutcome(None, None, self._error_code("network_block_failed"), 0))
                 return None
             for entry, page_url in entries_list:
                 window_entries.append((entry, page_url))
@@ -789,7 +833,7 @@ class ExcellusPartitionRunner:
         if self.stop_event.is_set():
             return
         if int(self.plan_by_field["n"]) <= 0:
-            await self._reset_cursor_and_fail("next_block", "excellus_network_discovery_empty")
+            await self._reset_cursor_and_fail("next_block", self._error_code("network_discovery_empty"))
             return
         if not is_resumed and discovered_nets:
             self.runtime.discovered_network_ids = sorted(discovered_nets)
@@ -861,7 +905,7 @@ class ExcellusPartitionRunner:
         current_next = last_next
         while current_next and pages_fetched < _MAX_TAIL_PAGES and not self.stop_event.is_set():
             tail_url = (
-                _build_search_page_url(
+                self._search_url(
                     "OrganizationAffiliation",
                     "network",
                     network_id,
@@ -871,7 +915,7 @@ class ExcellusPartitionRunner:
                 )
                 if searchmeta
                 else self.directory._resolved_fhir_next_url(
-                    self.request.source_record, f"{excellus.API_BASE}/OrganizationAffiliation", current_next
+                    self.request.source_record, f"{self.profile.api_base}/OrganizationAffiliation", current_next
                 )
             )
             page_outcome = await self._fetch_json(tail_url, f"oa:net:{network_id}:tail:{next_page}")
@@ -883,7 +927,11 @@ class ExcellusPartitionRunner:
             current_next = _extract_next_link(page_outcome.body)
             next_page += 1
         if not self.stop_event.is_set() and current_next is not None:
-            return None, pages_fetched, _FetchOutcome(None, None, f"excellus_affiliation_{network_id}_tail_exceeded", 0)
+            return (
+                None,
+                pages_fetched,
+                _FetchOutcome(None, None, self._error_code(f"affiliation_{network_id}_tail_exceeded"), 0),
+            )
         return found_ids, pages_fetched, None
 
     async def _discover_network_affiliation_chunks(
@@ -904,7 +952,7 @@ class ExcellusPartitionRunner:
             page_outcomes = await asyncio.gather(
                 *(
                     self._fetch_json(
-                        _build_search_page_url(
+                        self._search_url(
                             "OrganizationAffiliation",
                             "network",
                             network_id,
@@ -931,9 +979,7 @@ class ExcellusPartitionRunner:
         self, network_id: str
     ) -> tuple[set[str] | None, int, _FetchOutcome | None]:
         """Collect every OrganizationAffiliation logical ID belonging to one network."""
-        first_url = _build_search_page_url(
-            "OrganizationAffiliation", "network", network_id, page_number=1, page_size=self.page_size, searchmeta=None
-        )
+        first_url = self._search_url("OrganizationAffiliation", "network", network_id)
         first_outcome = await self._fetch_json(first_url, f"oa:net:{network_id}:p1")
         if _is_failed_bundle_outcome(first_outcome):
             return None, 0, first_outcome
@@ -993,7 +1039,8 @@ class ExcellusPartitionRunner:
             for entries_list, failure in outcomes:
                 if failure is not None or entries_list is None:
                     self._record_failure(
-                        failure or _FetchOutcome(None, None, "excellus_OrganizationAffiliation_batch_failed", 0)
+                        failure
+                        or _FetchOutcome(None, None, self._error_code("OrganizationAffiliation_batch_failed"), 0)
                     )
                     return
                 chunk_entries.extend(entries_list)
@@ -1027,7 +1074,9 @@ class ExcellusPartitionRunner:
         discover_pages = 0
         for ids_found, net_pages, failure in discover_outcomes:
             if failure is not None or ids_found is None:
-                self._record_failure(failure or _FetchOutcome(None, None, "excellus_affiliation_discover_failed", 0))
+                self._record_failure(
+                    failure or _FetchOutcome(None, None, self._error_code("affiliation_discover_failed"), 0)
+                )
                 return
             window_ids.update(ids_found)
             discover_pages += net_pages
@@ -1056,7 +1105,7 @@ class ExcellusPartitionRunner:
         """Discover OrganizationAffiliations per network window and hydrate canonical _id records."""
         network_ids = await self._load_discovered_network_ids()
         if not network_ids:
-            self._record_failure(_FetchOutcome(None, None, "excellus_networks_missing_for_affiliations", 0))
+            self._record_failure(_FetchOutcome(None, None, self._error_code("networks_missing_for_affiliations"), 0))
             return
         saved = self._load_saved_plan("organization_affiliation")
         self.plan_by_field = saved or {
@@ -1075,7 +1124,7 @@ class ExcellusPartitionRunner:
             )
             next_net_idx = window_end
         if not self.stop_event.is_set() and int(self.plan_by_field["r"]) <= 0:
-            await self._reset_cursor_and_fail("next_net_idx", "excellus_affiliations_empty")
+            await self._reset_cursor_and_fail("next_net_idx", self._error_code("affiliations_empty"))
 
     async def _scan_sorted_id_batches(
         self,
@@ -1108,7 +1157,7 @@ class ExcellusPartitionRunner:
             for entries_list, failure in outcomes:
                 if failure is not None or entries_list is None:
                     self._record_failure(
-                        failure or _FetchOutcome(None, None, f"excellus_{resource_type}_batch_failed", 0)
+                        failure or _FetchOutcome(None, None, self._error_code(f"{resource_type}_batch_failed"), 0)
                     )
                     return
                 window_entries.extend(entries_list)
@@ -1135,11 +1184,11 @@ class ExcellusPartitionRunner:
         """Fetch PractitionerRoles 1:1 from all stored Practitioner logical IDs."""
         dataset_id = self.directory._clean_text(self.request.source_record.get("_endpoint_dataset_id"))
         if not dataset_id:
-            self._record_failure(_FetchOutcome(None, None, "excellus_dataset_id_required", 0))
+            self._record_failure(_FetchOutcome(None, None, self._error_code("dataset_id_required"), 0))
             return
         practitioner_ids = await self._load_stored_resource_ids("Practitioner")
         if not practitioner_ids:
-            self._record_failure(_FetchOutcome(None, None, "excellus_practitioners_missing_for_roles", 0))
+            self._record_failure(_FetchOutcome(None, None, self._error_code("practitioners_missing_for_roles"), 0))
             return
         sorted_ids = sorted(practitioner_ids)
         saved = self._load_saved_plan("id_batch")
@@ -1164,7 +1213,7 @@ class ExcellusPartitionRunner:
 
         dataset_id = self.directory._clean_text(self.request.source_record.get("_endpoint_dataset_id"))
         if not dataset_id:
-            self._record_failure(_FetchOutcome(None, None, "excellus_dataset_id_required", 0))
+            self._record_failure(_FetchOutcome(None, None, self._error_code("dataset_id_required"), 0))
             return
         location_ids: set[str] = set()
         for source_type in ("PractitionerRole", "OrganizationAffiliation"):
@@ -1174,7 +1223,7 @@ class ExcellusPartitionRunner:
                     if key and excellus.is_valid_id(key[1]):
                         location_ids.add(key[1])
         if not location_ids:
-            self._record_failure(_FetchOutcome(None, None, "excellus_location_references_missing", 0))
+            self._record_failure(_FetchOutcome(None, None, self._error_code("location_references_missing"), 0))
             return
         sorted_ids = sorted(location_ids)
         saved = self._load_saved_plan("id_batch")
@@ -1196,9 +1245,7 @@ class ExcellusPartitionRunner:
     async def _fetch_letter_first_page(self, part: dict[str, Any], param_name: str) -> None:
         letter = part["id"]
         resource_type = self.request.resource_type
-        url = _build_search_page_url(
-            resource_type, param_name, letter, page_number=1, page_size=self.page_size, searchmeta=None
-        )
+        url = self._search_url(resource_type, param_name, letter)
         outcome = await self._fetch_json(url, f"{resource_type}:{letter}:p1")
         if _is_failed_bundle_outcome(outcome):
             self._record_failure(outcome)
@@ -1237,7 +1284,7 @@ class ExcellusPartitionRunner:
             end_pg = min(expected_pages, start_pg + _CHUNK_PAGES - 1)
             page_nums = list(range(start_pg, end_pg + 1))
             page_urls = [
-                _build_search_page_url(
+                self._search_url(
                     resource_type, param_name, letter, page_number=pg, page_size=page_size, searchmeta=searchmeta
                 )
                 for pg in page_nums
@@ -1292,12 +1339,12 @@ class ExcellusPartitionRunner:
         ):
             pg = int(part["np"])
             tail_url = (
-                _build_search_page_url(
+                self._search_url(
                     resource_type, param_name, letter, page_number=pg, page_size=page_size, searchmeta=searchmeta
                 )
                 if searchmeta
                 else self.directory._resolved_fhir_next_url(
-                    self.request.source_record, f"{excellus.API_BASE}/{resource_type}", current_next
+                    self.request.source_record, f"{self.profile.api_base}/{resource_type}", current_next
                 )
             )
             pg_out = await self._fetch_json(tail_url, f"{resource_type}:{letter}:tail:{pg}")
@@ -1326,7 +1373,9 @@ class ExcellusPartitionRunner:
             await self._commit_batch(parsed_rows, plan_updater=_apply_tail, added_pages=1, added_rows=len(parsed_rows))
             tail_steps += 1
         if not self.stop_event.is_set() and part["s"] != "c":
-            self._record_failure(_FetchOutcome(None, None, f"excellus_{resource_type}_{letter}_tail_exceeded", 0))
+            self._record_failure(
+                _FetchOutcome(None, None, self._error_code(f"{resource_type}_{letter}_tail_exceeded"), 0)
+            )
 
     async def _run_letter_partition(self, part: dict[str, Any], param_name: str) -> None:
         """Scan one A-Z prefix partition via parallel _searchmeta pages plus tail catch-up."""
@@ -1402,10 +1451,10 @@ class ExcellusPartitionRunner:
             and not self.is_deadline_reached
             and not all(part["s"] == "c" for part in self.plan_by_field["partitions"])
         ):
-            self._record_failure(_FetchOutcome(None, None, "excellus_alphabet_incomplete", 0))
+            self._record_failure(_FetchOutcome(None, None, self._error_code("alphabet_incomplete"), 0))
 
     async def execute_scan(self) -> ResourceFetchResult:
-        """Dispatch the requested Excellus A6 resource family and finalize its checkpoint."""
+        """Dispatch the requested Lifetime Healthcare A6 resource family and finalize its checkpoint."""
         resource_type = self.request.resource_type
         handlers_by_type: dict[str, Any] = {
             "Organization": self._scan_organization_networks,
@@ -1417,7 +1466,9 @@ class ExcellusPartitionRunner:
         }
         handler = handlers_by_type.get(resource_type)
         if handler is None:
-            self._record_failure(_FetchOutcome(None, None, f"excellus_unsupported_resource_{resource_type}", 0))
+            self._record_failure(
+                _FetchOutcome(None, None, self._error_code(f"unsupported_resource_{resource_type}"), 0)
+            )
             return self._build_outcome(is_complete=False)
         await handler()
         if not self.stop_event.is_set() and self.fatal_error is None and not self.is_deadline_reached:
@@ -1426,10 +1477,15 @@ class ExcellusPartitionRunner:
         return self._build_outcome(is_complete=False)
 
 
-async def maybe_fetch_partitioned(directory: Any, request: ExcellusPartitionRequest) -> ResourceFetchResult | None:
-    """Dispatch eligible Excellus A6 collections to parallel checkpointed acquisition."""
-    if not excellus.is_source(directory, request.source_record):
+async def maybe_fetch_partitioned(
+    directory: Any,
+    request: ExcellusPartitionRequest,
+    *,
+    profile: excellus.LifetimeEndpointProfile = excellus.EXCELLUS_PROFILE,
+) -> ResourceFetchResult | None:
+    """Dispatch eligible Lifetime Healthcare A6 collections to parallel checkpointed acquisition."""
+    if not excellus.is_source(directory, request.source_record, profile=profile):
         return None
     if request.resource_type not in excellus.FETCH_ORDER:
         return None
-    return await ExcellusPartitionRunner(directory, request).execute_scan()
+    return await ExcellusPartitionRunner(directory, request, profile=profile).execute_scan()

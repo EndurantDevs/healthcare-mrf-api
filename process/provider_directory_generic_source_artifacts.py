@@ -259,6 +259,7 @@ async def import_resources_with_source_session(directory, source_records, rest_p
                     directory.source_selection.medica.request_concurrency(directory, source_records),
                     cigna.request_concurrency(directory, source_records),
                     excellus.request_concurrency(directory, source_records),
+                    directory.source_selection.univera.request_concurrency(directory, source_records),
                 ),
                 source_concurrency=max(1, min(len(source_records), options.get("source_concurrency", 1))),
             ):

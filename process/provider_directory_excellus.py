@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Excellus BlueCross BlueShield public FHIR transport, seed retirement, and reference closure."""
+"""Lifetime Healthcare (Excellus / Univera) public FHIR transport, seed retirement, and reference closure."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from collections import Counter
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -56,13 +57,47 @@ NETWORK_BATCH_SIZE = 20
 AFFILIATION_BATCH_SIZE = 50
 ROLE_BATCH_SIZE = 100
 LOCATION_BATCH_SIZE = 100
-ORGANIZATION_BATCH_SIZE = 50
+ORGANIZATION_BATCH_SIZE = 25
 
 REPAIR_CONCURRENCY = 12
 REPAIR_ROUNDS = 3
 REPAIR_RETRY_DELAYS = (2.0, 5.0, 15.0)
 REPAIR_FLUSH_ROWS = 500
 REFERENCE_REPAIR_ERROR = "excellus_reference_repair_incomplete"
+
+
+@dataclass(frozen=True)
+class LifetimeEndpointProfile:
+    """Brand-scoped configuration for a Lifetime Healthcare public Plan-Net FHIR endpoint."""
+
+    api_base: str
+    source_id: str
+    entry_id: str
+    label: str
+    concurrency_env: str
+    partition_plan_key: str
+    payer_org_ids: tuple[str, ...]
+    primary_payer_org_id: str
+    diagnostic_key: str
+    error_prefix: str
+    reference_repair_error: str
+    exclude_legacy_network_snapshot: bool = False
+
+
+EXCELLUS_PROFILE = LifetimeEndpointProfile(
+    api_base=API_BASE,
+    source_id=SOURCE_ID,
+    entry_id=ENTRY_ID,
+    label="Excellus",
+    concurrency_env=CONCURRENCY_ENV,
+    partition_plan_key=PARTITION_PLAN_KEY,
+    payer_org_ids=PAYER_ORG_IDS,
+    primary_payer_org_id=PRIMARY_PAYER_ORG_ID,
+    diagnostic_key="excellus_acquisition",
+    error_prefix="excellus",
+    reference_repair_error=REFERENCE_REPAIR_ERROR,
+    exclude_legacy_network_snapshot=True,
+)
 
 RETIRED_SNAPSHOT_KEYS = (
     "provider_directory_network_snapshot",
@@ -101,18 +136,25 @@ def is_network_organization(directory: Any, resource: dict[str, Any]) -> bool:
     )
 
 
-def is_source(directory: Any, source_record: dict[str, Any]) -> bool:
-    """Match the Excellus public FHIR endpoint when configured for full A6 acquisition."""
+def is_source(
+    directory: Any,
+    source_record: dict[str, Any],
+    *,
+    profile: LifetimeEndpointProfile = EXCELLUS_PROFILE,
+) -> bool:
+    """Match a Lifetime Healthcare public FHIR endpoint configured for full A6 acquisition."""
     canonical = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if canonical != API_BASE:
+    if canonical != profile.api_base:
         return False
-    metadata = directory._source_metadata(source_record)
-    return "provider_directory_network_snapshot" not in metadata
+    if profile.exclude_legacy_network_snapshot:
+        metadata = directory._source_metadata(source_record)
+        return "provider_directory_network_snapshot" not in metadata
+    return True
 
 
-def partition_concurrency() -> int:
-    """Return bounded worker concurrency for Excellus partitioned scans."""
-    raw = os.getenv(CONCURRENCY_ENV, "").strip()
+def partition_concurrency(profile: LifetimeEndpointProfile = EXCELLUS_PROFILE) -> int:
+    """Return bounded worker concurrency for Lifetime Healthcare partitioned scans."""
+    raw = os.getenv(profile.concurrency_env, "").strip()
     if raw:
         try:
             parsed = int(raw)
@@ -123,22 +165,27 @@ def partition_concurrency() -> int:
     return max(1, min(MAX_CONCURRENCY, parsed))
 
 
-def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) -> int:
-    """Size the verified HTTP connector pool when Excellus is in the active source group."""
-    if not any(is_source(directory, entry) for entry in source_records):
+def request_concurrency(
+    directory: Any,
+    source_records: list[dict[str, Any]],
+    *,
+    profile: LifetimeEndpointProfile = EXCELLUS_PROFILE,
+) -> int:
+    """Size the verified HTTP connector pool when a Lifetime Healthcare source is active."""
+    if not any(is_source(directory, entry, profile=profile) for entry in source_records):
         return 0
-    return min(100, max(partition_concurrency() * 2, 32))
+    return min(100, max(partition_concurrency(profile) * 2, 32))
 
 
-def is_partition_or_continuation_url(directory: Any, url: str) -> bool:
-    """Recognize Excellus partition, _id batch, or direct-read URLs eligible for proxy rotation on HTTP 403."""
+def is_partition_or_continuation_url(directory: Any, url: str, *, api_base: str = API_BASE) -> bool:
+    """Recognize partition, _id batch, or direct-read URLs eligible for proxy rotation on HTTP 403."""
     if directory._has_fhir_continuation_query(url):
         return True
     parsed = urlsplit(url)
     query_names = {name.lower() for name, _value in parse_qsl(parsed.query, keep_blank_values=True)}
     if query_names & {"_id", "_searchmeta", "_page", "family", "name", "network"}:
         return True
-    base_path = urlsplit(API_BASE).path.rstrip("/")
+    base_path = urlsplit(api_base).path.rstrip("/")
     rel_parts = [part for part in parsed.path.removeprefix(base_path).strip("/").split("/") if part]
     return len(rel_parts) == 2 and rel_parts[0] in RESOURCES and is_valid_id(rel_parts[1])
 
@@ -154,15 +201,21 @@ def is_confirmed_not_found(status_code: int | None, response_body: Any) -> bool:
     return True
 
 
-def build_direct_read_url(resource_type: str, resource_id: str) -> str:
+def build_direct_read_url(resource_type: str, resource_id: str, *, api_base: str = API_BASE) -> str:
     """Build an exact same-origin FHIR read URL for one logical ID."""
-    return f"{API_BASE}/{resource_type}/{resource_id}"
+    return f"{api_base}/{resource_type}/{resource_id}"
 
 
-def build_id_batch_url(resource_type: str, resource_ids: list[str], *, count: int = PAGE_COUNT) -> str:
+def build_id_batch_url(
+    resource_type: str,
+    resource_ids: list[str],
+    *,
+    count: int = PAGE_COUNT,
+    api_base: str = API_BASE,
+) -> str:
     """Build a bounded same-origin _id batch search URL."""
     query = urlencode({"_id": ",".join(resource_ids), "_count": count})
-    return f"{API_BASE}/{resource_type}?{query}"
+    return f"{api_base}/{resource_type}?{query}"
 
 
 async def fetch_gzip_json(
@@ -285,11 +338,12 @@ async def _fetch_single_repair_node(
     *,
     timeout: int,
     run_id: str | None,
+    api_base: str = API_BASE,
 ) -> tuple[str, tuple[type, dict[str, Any]] | None]:
     """Read one missing referenced node by direct GET with bounded transient retry."""
     from process import provider_directory_source_proxy as source_proxy
 
-    url = build_direct_read_url(resource_type, resource_id)
+    url = build_direct_read_url(resource_type, resource_id, api_base=api_base)
     effective_timeout = max(timeout, REQUEST_TIMEOUT_SECONDS)
     cursor_token = source_proxy.PARTITION_CURSOR_KEY.set(f"repair:{resource_type}:{resource_id}")
     try:
@@ -344,34 +398,16 @@ async def _gather_canceling(coroutines: list[Any]) -> None:
         raise
 
 
-async def _fetch_batch_repair_nodes(
+def _parse_batch_repair_entries(
     directory: Any,
     source_record: dict[str, Any],
     resource_type: str,
     resource_ids: list[str],
+    bundle_body: dict[str, Any],
     *,
-    timeout: int,
     run_id: str | None,
+    api_base: str,
 ) -> dict[str, tuple[type, dict[str, Any]]] | None:
-    """Attempt one _id batch lookup; return None when direct-GET fallback is required."""
-    from process import provider_directory_source_proxy as source_proxy
-
-    url = build_id_batch_url(resource_type, resource_ids, count=max(PAGE_COUNT, len(resource_ids)))
-    cursor_token = source_proxy.PARTITION_CURSOR_KEY.set(f"repair:batch:{resource_type}:{resource_ids[0]}")
-    try:
-        status, bundle_body, error, _elapsed = await directory._fetch_source_json(
-            source_record, url, timeout=max(timeout, REQUEST_TIMEOUT_SECONDS)
-        )
-    finally:
-        source_proxy.PARTITION_CURSOR_KEY.reset(cursor_token)
-    if (
-        status != 200
-        or error
-        or not isinstance(bundle_body, dict)
-        or bundle_body.get("resourceType") != "Bundle"
-        or _has_next_bundle_link(bundle_body)
-    ):
-        return None
     entries = directory._bundle_entries(bundle_body)
     requested_id_set = set(resource_ids)
     total = bundle_body.get("total")
@@ -390,20 +426,48 @@ async def _fetch_batch_repair_nodes(
             or is_subsetted_resource(resource)
         ):
             return None
-        parsed = _parse_single_resource(
-            directory,
-            source_record,
-            resource_type,
-            resource,
-            directory._clean_text(entry.get("fullUrl")) or build_direct_read_url(resource_type, rid),
-            run_id=run_id,
+        entry_url = directory._clean_text(entry.get("fullUrl")) or build_direct_read_url(
+            resource_type, rid, api_base=api_base
         )
+        parsed = _parse_single_resource(directory, source_record, resource_type, resource, entry_url, run_id=run_id)
         if parsed is None:
             return None
         parsed_by_id[rid] = parsed
-    if isinstance(total, int) and total != len(parsed_by_id):
+    return None if isinstance(total, int) and total != len(parsed_by_id) else parsed_by_id
+
+
+async def _fetch_batch_repair_nodes(
+    directory: Any,
+    source_record: dict[str, Any],
+    resource_type: str,
+    resource_ids: list[str],
+    *,
+    timeout: int,
+    run_id: str | None,
+    api_base: str = API_BASE,
+) -> dict[str, tuple[type, dict[str, Any]]] | None:
+    """Attempt one _id batch lookup; return None when direct-GET fallback is required."""
+    from process import provider_directory_source_proxy as source_proxy
+
+    url = build_id_batch_url(resource_type, resource_ids, count=max(PAGE_COUNT, len(resource_ids)), api_base=api_base)
+    cursor_token = source_proxy.PARTITION_CURSOR_KEY.set(f"repair:batch:{resource_type}:{resource_ids[0]}")
+    try:
+        status, bundle_body, error, _elapsed = await directory._fetch_source_json(
+            source_record, url, timeout=max(timeout, REQUEST_TIMEOUT_SECONDS)
+        )
+    finally:
+        source_proxy.PARTITION_CURSOR_KEY.reset(cursor_token)
+    if (
+        status != 200
+        or error
+        or not isinstance(bundle_body, dict)
+        or bundle_body.get("resourceType") != "Bundle"
+        or _has_next_bundle_link(bundle_body)
+    ):
         return None
-    return parsed_by_id
+    return _parse_batch_repair_entries(
+        directory, source_record, resource_type, resource_ids, bundle_body, run_id=run_id, api_base=api_base
+    )
 
 
 def _partition_repair_batches(missing_keys: list[tuple[str, str]]) -> list[tuple[str, list[str], bool]]:
@@ -424,6 +488,56 @@ def _partition_repair_batches(missing_keys: list[tuple[str, str]]) -> list[tuple
     return batches
 
 
+@dataclass(frozen=True)
+class _RepairOptions:
+    """Shared execution options for one post-scan reference closure run."""
+
+    semaphore: asyncio.Semaphore
+    timeout: int
+    run_id: str | None
+    api_base: str
+
+
+async def _fetch_repair_batch_outcomes(
+    directory: Any,
+    source_record: dict[str, Any],
+    resource_type: str,
+    ids: list[str],
+    use_batch: bool,
+    options: _RepairOptions,
+) -> tuple[dict[str, tuple[type, dict[str, Any]]], list[tuple[str, str, tuple[type, dict[str, Any]] | None]]]:
+    found_by_id: dict[str, tuple[type, dict[str, Any]]] = {}
+    remaining_ids = list(ids)
+    if use_batch:
+        async with options.semaphore:
+            batch_by_id = await _fetch_batch_repair_nodes(
+                directory,
+                source_record,
+                resource_type,
+                ids,
+                timeout=options.timeout,
+                run_id=options.run_id,
+                api_base=options.api_base,
+            )
+        if batch_by_id is not None:
+            found_by_id = batch_by_id
+            remaining_ids = [rid for rid in ids if rid not in found_by_id]
+    direct_outcomes: list[tuple[str, str, tuple[type, dict[str, Any]] | None]] = []
+    for rid in remaining_ids:
+        async with options.semaphore:
+            outcome, parsed = await _fetch_single_repair_node(
+                directory,
+                source_record,
+                resource_type,
+                rid,
+                timeout=options.timeout,
+                run_id=options.run_id,
+                api_base=options.api_base,
+            )
+        direct_outcomes.append((rid, outcome, parsed))
+    return found_by_id, direct_outcomes
+
+
 async def _run_repair_round(
     directory: Any,
     source_record: dict[str, Any],
@@ -431,9 +545,7 @@ async def _run_repair_round(
     missing_keys: list[tuple[str, str]],
     counts_by_type: dict[str, Counter[str]],
     *,
-    semaphore: asyncio.Semaphore,
-    timeout: int,
-    run_id: str | None,
+    options: _RepairOptions,
 ) -> list[tuple[str, str]]:
     """Resolve missing references via batched _id lookups with direct-GET confirmation fallback."""
     failed_keys: list[tuple[str, str]] = []
@@ -448,23 +560,9 @@ async def _run_repair_round(
                 await persist(model, batch_rows)
 
     async def _process_batch(resource_type: str, ids: list[str], use_batch: bool) -> None:
-        found_by_id: dict[str, tuple[type, dict[str, Any]]] = {}
-        remaining_ids = list(ids)
-        if use_batch:
-            async with semaphore:
-                batch_by_id = await _fetch_batch_repair_nodes(
-                    directory, source_record, resource_type, ids, timeout=timeout, run_id=run_id
-                )
-            if batch_by_id is not None:
-                found_by_id = batch_by_id
-                remaining_ids = [rid for rid in ids if rid not in found_by_id]
-        direct_outcomes: list[tuple[str, str, tuple[type, dict[str, Any]] | None]] = []
-        for rid in remaining_ids:
-            async with semaphore:
-                outcome, parsed = await _fetch_single_repair_node(
-                    directory, source_record, resource_type, rid, timeout=timeout, run_id=run_id
-                )
-            direct_outcomes.append((rid, outcome, parsed))
+        found_by_id, direct_outcomes = await _fetch_repair_batch_outcomes(
+            directory, source_record, resource_type, ids, use_batch, options
+        )
         async with flush_lock:
             for parsed in found_by_id.values():
                 counts_by_type[resource_type]["found"] += 1
@@ -492,6 +590,7 @@ async def _repair_missing_references(
     *,
     timeout: int,
     run_id: str | None,
+    api_base: str = API_BASE,
 ) -> tuple[dict[str, dict[str, int]], list[tuple[str, str]]]:
     """Repair all missing Organization, Practitioner, and Location references."""
     from process import provider_directory_uhc_scan as uhc_scan
@@ -502,7 +601,12 @@ async def _repair_missing_references(
     fields_by_source |= NODE_REFERENCE_FIELDS
     counts_by_type: dict[str, Counter[str]] = {rt: Counter() for rt in target_types}
     attempted_keys: set[tuple[str, str]] = set()
-    semaphore = asyncio.Semaphore(REPAIR_CONCURRENCY)
+    options = _RepairOptions(
+        semaphore=asyncio.Semaphore(REPAIR_CONCURRENCY),
+        timeout=timeout,
+        run_id=run_id,
+        api_base=api_base,
+    )
 
     for repair_round in range(REPAIR_ROUNDS + 1):
         stored_missing = await uhc_scan.missing_references(directory, dataset_id, fields_by_source)
@@ -516,9 +620,7 @@ async def _repair_missing_references(
             persist,
             missing_keys,
             counts_by_type,
-            semaphore=semaphore,
-            timeout=timeout,
-            run_id=run_id,
+            options=options,
         )
         if failed_keys:
             return {rt: dict(counter) for rt, counter in counts_by_type.items()}, failed_keys
@@ -543,6 +645,7 @@ async def close_references(
     *,
     timeout: int,
     run_id: str | None,
+    profile: LifetimeEndpointProfile = EXCELLUS_PROFILE,
 ) -> None:
     """Verify referential closure across all six A6 collections and repair missing nodes."""
     from process import provider_directory_excellus_partition as excellus_partition
@@ -555,7 +658,7 @@ async def close_references(
     if not dataset_id or not directory.is_source_storage_required():
         for diagnostic in crawled_diagnostics:
             assert diagnostic is not None
-            diagnostic["error"] = REFERENCE_REPAIR_ERROR
+            diagnostic["error"] = profile.reference_repair_error
         return
     repair_counts, unresolved_keys = await _repair_missing_references(
         directory,
@@ -564,6 +667,7 @@ async def close_references(
         dataset_id,
         timeout=timeout,
         run_id=run_id,
+        api_base=profile.api_base,
     )
     stored_by_type = {
         resource_type: await _stored_count(directory, dataset_id, resource_type) for resource_type in RESOURCES
@@ -575,7 +679,8 @@ async def close_references(
     for target_type in ("Organization", "Practitioner", "Location"):
         count_by_type[target_type] = stored_by_type[target_type]
     _LOGGER.info(
-        "Excellus reference closure finished: stored=%s repair=%s not_found=%s unresolved=%s",
+        "%s reference closure finished: stored=%s repair=%s not_found=%s unresolved=%s",
+        profile.label,
         stored_by_type,
         repair_counts,
         confirmed_not_found,
@@ -583,11 +688,11 @@ async def close_references(
     )
     for resource_type, diagnostic in zip(FETCH_ORDER, crawled_diagnostics, strict=True):
         assert diagnostic is not None
-        diagnostic["excellus_acquisition"] = {
+        diagnostic[profile.diagnostic_key] = {
             "rows_stored": stored_by_type[resource_type],
             "reference_repair": repair_counts,
             "confirmed_not_found": confirmed_not_found,
             "unresolved_references": len(unresolved_keys),
         }
         if unresolved_keys:
-            diagnostic["error"] = REFERENCE_REPAIR_ERROR
+            diagnostic["error"] = profile.reference_repair_error
