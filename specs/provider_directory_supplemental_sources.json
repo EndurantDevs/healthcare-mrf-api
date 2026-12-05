@@ -2949,5 +2949,86 @@
       "provider_directory_probe_resource": "Organization",
       "provider_directory_pagination_gzip": true
     }
+  },
+  {
+    "id": "upmc-public-provider-directory",
+    "org_name": "UPMC Health Plan",
+    "plan_name": null,
+    "api_base": "https://apis.upmchp.com/FHIR/R4",
+    "source": "https://www.upmchealthplan.com/interop/api-documentation",
+    "source_url": "https://www.upmchealthplan.com/interop/api-documentation",
+    "source_detail": "official public Bulk FHIR R4 Provider Directory API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "UPMC Health Plan (Pennsylvania) public Bulk FHIR R4 Provider Directory using unauthenticated Group/ProviderDirectory/$export NDJSON files on content.upmchp.com. Six NDJSON files (Organization, OrganizationAffiliation, Practitioner, PractitionerRole, Location, HealthcareService; ~3.10 GB uncompressed) stream with bounded memory and byte-range ETag checkpoints; listed InsurancePlan.ndjson currently returns HTTP 404 and completes cleanly as an optional empty collection. Upstream NDJSON files currently carry Last-Modified: Wed, 15 Jan 2025.",
+    "endpoint_insurance_plan": "https://apis.upmchp.com/FHIR/R4/InsurancePlan",
+    "endpoint_practitioner_role": "https://apis.upmchp.com/FHIR/R4/PractitionerRole",
+    "endpoint_practitioner": "https://apis.upmchp.com/FHIR/R4/Practitioner",
+    "endpoint_organization": "https://apis.upmchp.com/FHIR/R4/Organization",
+    "endpoint_location": "https://apis.upmchp.com/FHIR/R4/Location",
+    "endpoint_healthcare_service": "https://apis.upmchp.com/FHIR/R4/HealthcareService",
+    "endpoint_organization_affiliation": "https://apis.upmchp.com/FHIR/R4/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://apis.upmchp.com/FHIR/R4",
+      "provider_directory_confirmed_metadata_url": "https://apis.upmchp.com/FHIR/R4/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.upmchealthplan.com/interop/api-documentation",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole",
+        "Location",
+        "HealthcareService"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "PractitionerRole": 100,
+        "Practitioner": 100,
+        "Organization": 100,
+        "Location": 100,
+        "HealthcareService": 100,
+        "OrganizationAffiliation": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole",
+        "Location",
+        "HealthcareService",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_group_url": "https://apis.upmchp.com/FHIR/R4/Group/ProviderDirectory/$export",
+      "provider_directory_bulk_export_output_hosts": [
+        "content.upmchp.com"
+      ],
+      "provider_directory_upstream_ndjson_last_modified_observed": "Wed, 15 Jan 2025 03:08:05 GMT"
+    }
   }
 ]

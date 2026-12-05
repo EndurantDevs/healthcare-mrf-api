@@ -1824,6 +1824,27 @@ network Organizations referenced but absent from the `Organization` collection
 are read by id after completed scans, with a clean `404` persisted as a
 `plannet-Network` Organization and any other failure failing closed.
 
+The public UPMC Health Plan Bulk FHIR R4 directory (`upmc`) exposes its provider
+directory exclusively through unauthenticated `Group/ProviderDirectory/$export`
+NDJSON files hosted on `content.upmchp.com` across its `A7` profile
+(`Organization`, `OrganizationAffiliation`, `Practitioner`, `PractitionerRole`,
+`Location`, `HealthcareService`, and optional `InsurancePlan`); synchronous REST
+resource searches return HTTP `401`/`404` and `/metadata` returns
+`CapabilityStatement` JSON with `Content-Type: application/xml`. Each
+downloadable NDJSON (~3.10 GB total uncompressed across the six populated files)
+streams in bounded 64 KiB chunks with strong-`ETag` `Range`/`If-Match`
+checkpoints and exact byte-length verification, while the listed
+`InsurancePlan.ndjson` completes cleanly as an optional empty collection on
+confirmed HTTP `404`. All six downloadable NDJSON blobs currently carry
+`Last-Modified: Wed, 15 Jan 2025` even though `$exportStatus` emits current
+`transactionTime` timestamps; both values are preserved in collection
+diagnostics. Swapped US `Location.position` coordinates, `Organization/--1`
+payer references on `OrganizationAffiliation`, and `Network/<id>`
+`network-reference` extensions on `PractitionerRole` are normalized before
+persistence, and missing `plannet-Network` Organizations referenced by
+`PractitionerRole` or `OrganizationAffiliation` are closed after completed
+scans.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any

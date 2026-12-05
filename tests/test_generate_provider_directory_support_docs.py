@@ -121,11 +121,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 81 |" in rendered_document
+    assert "| Acquisition-configured | 82 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 96 |" in rendered_document
+    assert "| Total tracked | 97 |" in rendered_document
     for carrier_entry in (
         "SelectHealth Provider Directory (`selecthealth`)",
         "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
@@ -179,6 +179,18 @@ def test_rendered_plan_net_batch_rows_are_anonymous_rest():
 
     for carrier_entry in PLAN_NET_BATCH_CARRIER_ENTRIES:
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
+
+
+def test_upmc_manifest_entry_is_public_a7_bulk_support():
+    manifest = generator.load_manifest(generator.DEFAULT_MANIFEST)
+    rendered_document = generator.render_markdown(manifest)
+    entry = next(candidate for candidate in manifest["entries"] if candidate["entry_id"] == "upmc")
+    support = manifest["support_documentation"]["entry_support"]["upmc"]
+
+    assert entry["classification"] == "bulk_acquisition"
+    assert entry["resource_profile"] == "A7"
+    assert support["method"] == "bulk"
+    assert "UPMC Health Plan (`upmc`) | Acquisition-configured | None | Bulk" in rendered_document
 
 
 def test_caresource_manifest_entry_is_public_carrier_level_r8_rest_support():
