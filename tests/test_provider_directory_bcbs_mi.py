@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import importlib
 import re
+import time
 from collections import Counter
 from urllib.parse import parse_qsl, urlsplit
 
@@ -1867,3 +1868,313 @@ def test_deep_offset_empty_requires_lightweight_probes(monkeypatch, carrier_sour
     assert (
         slow_timeout is not None and not slow_timeout.complete and slow_timeout.error == "bcbs_mi_false_empty_exhausted"
     )
+
+
+def _mi_cover_plan_handler(rows_by_net: dict[str, set[str]], *, slow_empty_net: str | None = None):
+    mi_org_entries = [
+        {
+            "resource": {
+                "resourceType": "Organization",
+                "id": nid,
+                "partOf": {"reference": f"Organization/{bcbs_mi.BCBSMI_INSURER_RAW_ID}"},
+            }
+        }
+        for nid in rows_by_net
+    ]
+
+    def handler(url):
+        parsed = urlsplit(url)
+        query_by_name = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if parsed.path.endswith("/Organization"):
+            if query_by_name.get("type") == "ntwk":
+                return 200, _search_bundle(mi_org_entries), None, 10
+            return 200, _search_bundle([]), None, 10
+        offset = int(query_by_name.get("_getpagesoffset", "0"))
+        tokens = [tok.split("/", 1)[-1] for tok in query_by_name.get("network", "").split(",") if tok]
+        if slow_empty_net and slow_empty_net in tokens and offset == 20:
+            return 200, _search_bundle([]), None, bcbs_mi_partition._SUSPECT_TIMEOUT_MS + 500
+        union_rows = sorted(set().union(*(rows_by_net.get(tok, set()) for tok in tokens)))
+        if offset < len(union_rows):
+            entries = [
+                {"resource": {"resourceType": "PractitionerRole", "id": f"bcbsm_healthsparq|{union_rows[offset]}"}}
+            ]
+            return 200, _search_bundle(entries), None, 10
+        return 200, _search_bundle([]), None, 10
+
+    return handler
+
+
+def test_mi_cover_exact_subset_prunes_covered_and_clusters_remainders(monkeypatch, carrier_source):
+    """MI exact-cardinality cover prunes proved subsets/empty networks and orders remainders by overlap clusters."""
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    cover_rows = {f"pr-{idx:02d}" for idx in range(20)}
+    rows_by_net = {
+        "bcbsm_healthsparq|network-MIPPO": set(cover_rows),
+        "bcbsm_healthsparq|network-TRAD": set(cover_rows),
+        "bcbsm_healthsparq|network-UMPREMCARET2": set(cover_rows),
+        "bcbsm_healthsparq|network-MAPPO": set(cover_rows),
+        "bcbsm_healthsparq|network-BPP": set(cover_rows),
+        "bcbsm_healthsparq|network-PPO": {f"pr-{idx:02d}" for idx in range(10)},
+        "bcbsm_healthsparq|network-BCNCOMM": set(cover_rows),
+        "bcbsm_healthsparq|network-M031T1": set(),
+        "bcbsm_healthsparq|network-M999NEW": {*cover_rows, "pr-extra-new"},
+        "bcbsm_healthsparq|network-M087T1": {*cover_rows, "pr-extra-m087"},
+        "bcbsm_healthsparq|network-M074T1": {*cover_rows, "pr-extra-m074"},
+        "bcbsm_healthsparq|network-M526T1": {*cover_rows, "pr-extra-m526"},
+        "bcbsm_healthsparq|network-M069T1": {*cover_rows, "pr-extra-m069"},
+        "bcbsm_healthsparq|network-MFLAKY": set(cover_rows),
+    }
+    harness = _FakePartitionHarness(
+        _mi_cover_plan_handler(rows_by_net, slow_empty_net="bcbsm_healthsparq|network-MFLAKY")
+    )
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+
+    async def _build():
+        req = _national_plan_request(
+            carrier_source, harness, "PractitionerRole", directory.ProviderDirectoryPractitionerRole
+        )
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+        return await bcbs_mi_plan.initialize_practitioner_role_plan(runner)
+
+    plan_by_field, err = asyncio.run(_build())
+    assert err is None and plan_by_field is not None
+    bcbs_mi.validate_partition_plan(plan_by_field, "PractitionerRole", bcbs_mi.PAGE_COUNT)
+    cov_by_field = plan_by_field["coverage"]
+    assert cov_by_field["mi_cover_network_count"] == 5
+    assert cov_by_field["mi_verified_covered_count"] == 3
+    assert cov_by_field["mi_remainder_network_count"] == 6
+    assert cov_by_field["mi_cover_exact_rows"] == 20
+    filters = list(dict.fromkeys(part["n"] for part in plan_by_field["partitions"]))
+    assert filters == [
+        ",".join(bcbs_mi.BCBSMI_COVER_NETWORKS),
+        ",".join(
+            [
+                "bcbsm_healthsparq|network-M069T1",
+                "bcbsm_healthsparq|network-M526T1",
+                "bcbsm_healthsparq|network-M074T1",
+                "bcbsm_healthsparq|network-M087T1",
+                "bcbsm_healthsparq|network-M999NEW",
+                "bcbsm_healthsparq|network-MFLAKY",
+            ]
+        ),
+    ]
+
+
+def test_exact_subset_fails_open_on_truncation_at_n_minus_1(monkeypatch, carrier_source):
+    """Silent relay truncation where both N and N-1 return empty retains the candidate fail-open."""
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    monkeypatch.setattr(bcbs_mi_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
+    cover_id = "bcbsm_healthsparq|network-MIPPO"
+    truncated_id = "bcbsm_healthsparq|network-MTRUNC"
+
+    def handler(url):
+        query_by_name = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+        offset = int(query_by_name.get("_getpagesoffset", "0"))
+        tokens = [tok.split("/", 1)[-1] for tok in query_by_name.get("network", "").split(",") if tok]
+        limit = 10 if truncated_id in tokens else 20
+        if offset < limit:
+            entries = [{"resource": {"resourceType": "PractitionerRole", "id": f"bcbsm_healthsparq|pr-{offset}"}}]
+            return 200, _search_bundle(entries), None, 10
+        return 200, _search_bundle([]), None, 10
+
+    harness = _FakePartitionHarness(handler)
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+
+    async def _check():
+        req = _national_plan_request(
+            carrier_source, harness, "PractitionerRole", directory.ProviderDirectoryPractitionerRole
+        )
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+        return await bcbs_mi_plan._find_uncovered_mi_networks(runner, [cover_id], [truncated_id])
+
+    uncovered_ids, cover_count, err = asyncio.run(_check())
+    assert err is None and cover_count == 20 and uncovered_ids == [truncated_id]
+
+
+def test_phase_start_delays_guarantee_org_oa_pr_order():
+    """Phase start delays space Organization, OrganizationAffiliation, and PractitionerRole beyond DB read jitter."""
+    delays_by_type = bcbs_mi_partition._PHASE_START_DELAY_SECONDS
+    assert delays_by_type["Organization"] == 0.0
+    assert delays_by_type["OrganizationAffiliation"] >= 0.5
+    assert delays_by_type["PractitionerRole"] - delays_by_type["OrganizationAffiliation"] >= 0.5
+
+
+class _FakePrewarmConnection:
+    def __init__(self, entries: list[dict[str, str]]):
+        self.entries = entries
+        self.cursor_calls: list[tuple[str, tuple]] = []
+
+    async def cursor(self, query: str, *args, **_kwargs):
+        self.cursor_calls.append((query, args))
+        for entry in self.entries:
+            yield entry
+
+
+def _patch_fake_prewarm_storage(monkeypatch, fake_conn: _FakePrewarmConnection, state_by_field: dict[str, object]):
+    from types import SimpleNamespace
+
+    from process import provider_directory_generic_source_policy as source_policy
+    from process import provider_directory_generic_source_storage as source_storage
+
+    @contextlib.asynccontextmanager
+    async def fake_source_tx(_db):
+        if state_by_field["should_raise"]:
+            raise RuntimeError("transient_prewarm_error")
+        yield
+
+    @contextlib.asynccontextmanager
+    async def fake_owner_tx(_db):
+        yield SimpleNamespace(connection=fake_conn, policy=SimpleNamespace(schema="fhir_test"))
+
+    async def fake_resolve(_db, _dir, dataset_id):
+        return SimpleNamespace(identity={"dataset_id": dataset_id})
+
+    async def fake_locked(_conn, _policy, _identity, **_kwargs):
+        return {"ordinal": state_by_field["ordinal"], "resets": {"*": 0}, "tables": {}}
+
+    async def fake_verify(_conn, _policy, _binding):
+        return None
+
+    monkeypatch.setattr(directory, "is_source_storage_required", lambda: True)
+    monkeypatch.setattr(source_policy, "source_transaction", fake_source_tx)
+    monkeypatch.setattr(source_policy, "source_owner_transaction", fake_owner_tx)
+    monkeypatch.setattr(source_storage, "resolve_existing_source_candidate", fake_resolve)
+    monkeypatch.setattr(source_storage, "_locked", fake_locked)
+    monkeypatch.setattr(source_storage, "_verify_tables", fake_verify)
+    monkeypatch.setattr(source_storage, "_transition_observation_relation", lambda _p, _b: '"fhir_test"."cand_ra"')
+
+
+def test_resume_prewarm_committed_ids_loads_once_and_fails_open(monkeypatch, carrier_source):
+    """Resume prewarm loads persisted candidate digests once, honors max_cache and ordinal=0, and fails open."""
+    from types import SimpleNamespace
+
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    harness = _FakePartitionHarness(lambda _u: (200, _search_bundle([]), None, 10))
+    fake_conn = _FakePrewarmConnection(
+        [
+            {"resource_type": "Organization", "resource_id": "org-1"},
+            {"resource_type": "Organization", "resource_id": "org-2"},
+            {"resource_type": "Location", "resource_id": "loc-1"},
+        ]
+    )
+    state_by_field = {"ordinal": 5, "should_raise": False}
+    _patch_fake_prewarm_storage(monkeypatch, fake_conn, state_by_field)
+
+    def _runner(run_id: str):
+        req = _national_plan_request(carrier_source, harness, "Organization", directory.ProviderDirectoryOrganization)
+        req = bcbs_mi_partition.BcbsMiPartitionRequest(**{**req.__dict__, "run_id": run_id, "checkpoint_context": None})
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+        runner.fast_path = SimpleNamespace(dataset_id="pdds_prewarm_test")
+        return runner
+
+    async def _exercise():
+        r_resumed = _runner("run-prewarm-resumed")
+        loaded_first = await bcbs_mi_plan.prewarm_committed_ids(r_resumed, max_cache=2)
+        loaded_second = await bcbs_mi_plan.prewarm_committed_ids(r_resumed, max_cache=2)
+        assert loaded_first == 2 and loaded_second == 0 and len(fake_conn.cursor_calls) == 1
+        assert r_resumed._is_committed_raw_resource({"resourceType": "Organization", "id": "bcbsm_healthsparq|org-1"})
+        assert r_resumed._is_committed_raw_resource({"resourceType": "Organization", "id": "bcbsm_healthsparq|org-2"})
+        assert not r_resumed._is_committed_raw_resource({"resourceType": "Location", "id": "bcbsm_healthsparq|loc-1"})
+
+        state_by_field["ordinal"] = 0
+        r_fresh = _runner("run-prewarm-fresh")
+        assert await bcbs_mi_plan.prewarm_committed_ids(r_fresh, max_cache=10) == 0
+        assert len(fake_conn.cursor_calls) == 1
+
+        state_by_field["ordinal"] = 5
+        state_by_field["should_raise"] = True
+        r_err = _runner("run-prewarm-failopen")
+        assert await bcbs_mi_plan.prewarm_committed_ids(r_err, max_cache=10) == 0
+        assert r_err.runtime.is_committed_ids_prewarmed is True
+
+    asyncio.run(_exercise())
+
+
+class _SlowPrewarmConnection:
+    async def cursor(self, _query: str, *_args, **_kwargs):
+        yield {"resource_type": "Organization", "resource_id": "org-partial"}
+        await asyncio.sleep(0.5)
+        yield {"resource_type": "Organization", "resource_id": "org-late"}
+
+
+def test_resume_prewarm_bounds_by_deadline_and_retains_partial_digests(monkeypatch, carrier_source):
+    """Prewarm honors remaining deadline_at budget, keeps valid partial digests on timeout, and preserves cancel."""
+    from types import SimpleNamespace
+
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+    from process.control_cancel import ImportCancelledError
+
+    harness = _FakePartitionHarness(lambda _u: (200, _search_bundle([]), None, 10))
+    state_by_field = {"ordinal": 5, "should_raise": False}
+    _patch_fake_prewarm_storage(monkeypatch, _SlowPrewarmConnection(), state_by_field)
+
+    def _runner(run_id: str, *, deadline_at: float | None = None, cancel_ctx=None):
+        req = _national_plan_request(carrier_source, harness, "Organization", directory.ProviderDirectoryOrganization)
+        req = bcbs_mi_partition.BcbsMiPartitionRequest(
+            **{
+                **req.__dict__,
+                "run_id": run_id,
+                "checkpoint_context": None,
+                "deadline_at": deadline_at,
+                "cancel_ctx": cancel_ctx,
+            }
+        )
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+        runner.fast_path = SimpleNamespace(dataset_id="pdds_prewarm_budget")
+        return runner
+
+    async def _exercise():
+        r_expired = _runner("run-prewarm-expired", deadline_at=time.monotonic() - 1.0)
+        assert await bcbs_mi_plan.prewarm_committed_ids(r_expired, max_cache=10) == 0
+        assert not r_expired.runtime.is_committed_ids_prewarmed
+
+        r_timeout = _runner("run-prewarm-timeout", deadline_at=time.monotonic() + 0.05)
+        loaded = await bcbs_mi_plan.prewarm_committed_ids(r_timeout, max_cache=10)
+        assert loaded == 1
+        assert r_timeout._is_committed_raw_resource(
+            {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-partial"}
+        )
+        assert not r_timeout._is_committed_raw_resource(
+            {"resourceType": "Organization", "id": "bcbsm_healthsparq|org-late"}
+        )
+
+        async def _raise_cancel(_ctx, _task):
+            raise ImportCancelledError("cancelled")
+
+        monkeypatch.setattr(directory, "_raise_if_resource_import_cancelled", _raise_cancel)
+        r_cancel = _runner("run-prewarm-cancel", cancel_ctx={"run_id": "r"})
+        with pytest.raises(ImportCancelledError):
+            await bcbs_mi_plan.prewarm_committed_ids(r_cancel, max_cache=10)
+
+    asyncio.run(_exercise())
+
+
+def test_exact_count_transient_failure_fails_open_and_preserves_deadline(monkeypatch, carrier_source):
+    """Nonfatal exact-count errors retain candidates fail-open while deadline failures still abort plan init."""
+    from process import provider_directory_bcbs_mi_plan as bcbs_mi_plan
+
+    monkeypatch.setattr(bcbs_mi_partition, "_LOCAL_TRANSIENT_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(bcbs_mi_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0,))
+    harness = _FakePartitionHarness(lambda _u: (503, None, None, 10))
+    monkeypatch.setattr(directory, "_fetch_source_json", harness.fetch)
+    cover_ids = ["bcbsm_healthsparq|network-MIPPO"]
+    candidate_ids = ["bcbsm_healthsparq|network-M069T1", "bcbsm_healthsparq|network-M526T1"]
+
+    async def _check(deadline_at: float | None):
+        req = _national_plan_request(
+            carrier_source, harness, "PractitionerRole", directory.ProviderDirectoryPractitionerRole
+        )
+        req = bcbs_mi_partition.BcbsMiPartitionRequest(
+            **{**req.__dict__, "run_id": f"run-count-{deadline_at is not None}", "deadline_at": deadline_at}
+        )
+        runner = bcbs_mi_partition.BcbsMiPartitionRunner(directory, req)
+        return await bcbs_mi_plan._find_uncovered_mi_networks(runner, cover_ids, candidate_ids)
+
+    uncovered_ids, cover_count, err = asyncio.run(_check(None))
+    assert err is None and cover_count is None and uncovered_ids == candidate_ids
+    dl_uncovered, dl_count, dl_err = asyncio.run(_check(time.monotonic() - 1.0))
+    assert dl_uncovered is None and dl_count is None and dl_err is not None and dl_err.is_deadline
