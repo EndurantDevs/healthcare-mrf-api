@@ -1739,9 +1739,13 @@ its `R8` collections; its five populated collections (`Organization`, `Location`
 versioned capped `_lastUpdated` partition strategy (ceiling 800, 1-second
 minimum width, twin content passes, and pre/post census verification),
 checksum-validated `HMSA-<NPI>` Organization IDs are projected to standard US
-NPI identifiers, flat `newpatients` extensions are normalized, and missing
+NPI identifiers, flat `newpatients` extensions are normalized, missing
 `plannet-Network` Organizations referenced by `PractitionerRole` are closed
-after completed scans. The public Medica Plan-Net FHIR R4 directory
+after completed scans, and org-only `PractitionerRole` entries (carrying
+`organization` and `network` references without `practitioner`) are projected
+into canonical `plannet-OrganizationAffiliation` records during reference
+closure whenever upstream `/OrganizationAffiliation` does not already cover
+those participating-organization network memberships. The public Medica Plan-Net FHIR R4 directory
 (`medica`, `MEDICAHEALTHPLANS_I`/`MEDICAHEALTHPLANS` covering Medica, Dean
 Health Plan, and Prevea360) uses anonymous public `Subject-Token` headers,
 gzipped 100-row pages across its six populated collections (`A6`), validated
