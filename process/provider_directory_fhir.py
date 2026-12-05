@@ -5468,7 +5468,7 @@ def _amerihealth_caritas_provider_directory_override(seed_row_by_field: dict[str
         or "amerihealthcaritas.com" in portal_url
         or "amerihealthcaritas.com" in source_url
     )
-    if not should_override:
+    if not should_override or source_selection.subject_token_fhir.is_api_base(api_base):
         return None
     provider_base = _amerihealth_caritas_provider_directory_base(plan_code)
     is_carrier_acquisition = plan_code == AMERIHEALTH_CARITAS_CARRIER_ACQUISITION_PLAN_CODE

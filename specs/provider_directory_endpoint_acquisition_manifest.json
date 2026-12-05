@@ -143,7 +143,31 @@
       "mclaren": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "McLaren Health Plan public 1upHealth Plan-Net FHIR R4 endpoint for its Medicare Advantage product (McLaren Medicare) at /r4/public-ma. PractitionerRole, Practitioner, Organization and Location are populated; OrganizationAffiliation, InsurancePlan, HealthcareService and Endpoint return empty search sets, so InsurancePlan, HealthcareService and Endpoint are not scanned. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. No PractitionerRole carries a network reference and no Organization is typed as a network, so every PractitionerRole receives the canonical McLaren Medicare network reference and the canonical plannet-Network Organization is persisted at reference closure. Collection searches omit most Location rows that PractitionerRole references (instance reads still return them), so every referenced Practitioner, Organization and Location missing from the completed scans is read by id at reference closure; a 403 or 429 stops the closure. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "alliant": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Alliant Health Plans public 1upHealth Plan-Net FHIR R4 endpoint at /r4/public declares all eight R8 collections; Organization, Location, Practitioner, and PractitionerRole are populated while OrganizationAffiliation, InsurancePlan, HealthcareService, and Endpoint return empty search sets. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole links Practitioner and Location only through display strings carrying upstream business identifiers, so Practitioner and Location are keyed by their single NPI or Alliant location identifier, matching display strings become references, NUCC taxonomy code extensions become specialties, every PractitionerRole receives the canonical Alliant network reference, and the canonical plannet-Network Organization is persisted after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "allcare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "AllCare Health (Oregon Medicaid coordinated care organization and AllCare Advantage) public Plan-Net FHIR R4 endpoint exposes seven populated A7 collections (InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, OrganizationAffiliation); Endpoint search requires an organization parameter and is not enumerated. Anonymous unfiltered collections use absolute server-issued _offset next links, 1,000-row pages, and durable checkpoints. The upstream repeats some PractitionerRole and HealthcareService ids on adjacent rows with differing list fields; repeats are merged by list-field union within a page and across a page edge by reading the single neighboring row. PractitionerRole carries native Plan-Net network references to typed network Organizations. Complete acquisition, publication, and Profile/API readiness require separate verification."},
-      "empower": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Empower Healthcare Solutions (Arkansas PASSE) public 1upHealth Plan-Net FHIR R4 endpoint. Organization, Practitioner, and PractitionerRole are scanned with byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints; InsurancePlan, OrganizationAffiliation, HealthcareService, and Endpoint return empty search sets. PractitionerRole references only a Practitioner and a practice-site Organization, each Organization carries one work address, and the upstream Location collection holds unreferenced weekly copies of those site addresses, so Location is not scanned: each PractitionerRole receives the canonical Empower network reference and a reference to a Location derived from its Organization's work address, and the derived Locations and the canonical plannet-Network Organization are persisted after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."}
+      "empower": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Empower Healthcare Solutions (Arkansas PASSE) public 1upHealth Plan-Net FHIR R4 endpoint. Organization, Practitioner, and PractitionerRole are scanned with byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints; InsurancePlan, OrganizationAffiliation, HealthcareService, and Endpoint return empty search sets. PractitionerRole references only a Practitioner and a practice-site Organization, each Organization carries one work address, and the upstream Location collection holds unreferenced weekly copies of those site addresses, so Location is not scanned: each PractitionerRole receives the canonical Empower network reference and a reference to a Location derived from its Organization's work address, and the derived Locations and the canonical plannet-Network Organization are persisted after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "regence": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Regence Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "asuris": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Asuris Northwest Health Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "bridgespan": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public BridgeSpan Health Plan-Net FHIR R4 service exposes five populated directory collections (Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; M5 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; InsurancePlan and Endpoint return empty search sets and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "health-advantage": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Health Advantage Plan-Net FHIR R4 service exposes five populated directory collections (Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; M5 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; InsurancePlan and Endpoint return empty search sets and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "arkansas-bcbs-medicare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Arkansas Blue Cross and Blue Shield Medicare Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "independent-health": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Independent Health Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "cdphp": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public CDPHP Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "quartz": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Quartz Health Solutions Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "hpn-shl": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Health Plan of Nevada and Sierra Health and Life Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "mercycare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public MercyCare Health Plans Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-oh": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas Ohio Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-next": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas Next Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-nc": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas North Carolina Provider Directory Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-pa": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas Pennsylvania Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-la": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas Louisiana Provider Directory Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-de": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas Delaware Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-nh": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas New Hampshire Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "amerihealth-caritas-dc": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public AmeriHealth Caritas District of Columbia Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "keystone-first-chc": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Keystone First Community HealthChoices Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "keystone-first-pa": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Keystone First Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "first-choice-next": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public First Choice Next Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "select-health-sc": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Select Health of South Carolina Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "performcare-pa": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public PerformCare Pennsylvania Plan-Net FHIR R4 service exposes six populated directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty and HealthcareService is excluded. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole are scanned across unfiltered offset windows with explicit _include harvesting for Practitioner, Location and Organization, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."},
+      "performcare-nj": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public PerformCare New Jersey Plan-Net FHIR R4 service is configured across the six A6 directory collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole) using anonymous public Subject-Token headers, gzipped 100-row pages and root-relative /v1/fhir continuation links rewritten onto the canonical gateway base; Endpoint is empty, HealthcareService is excluded, and this facility-focused directory currently returns empty Practitioner and PractitionerRole search sets while populating InsurancePlan, Organization, OrganizationAffiliation and Location. Non-FHIR insurer and network identifiers, swapped US Location latitude/longitude coordinates and serialized Address debug suffixes in address.text are deterministically normalized during parsing. Organization is seeded from Organization?type=ntwk and type=payer alongside unfiltered offset windows; OrganizationAffiliation and PractitionerRole use unfiltered offset windows with explicit _include harvesting, false-empty HTTP 200 verification retries and post-scan direct-GET reference closure. Complete acquisition, publication and search readiness require separate verification."}
     }
   },
   "parameter_profiles": {
@@ -2191,6 +2215,484 @@
         "pdfhir_d38e59588eed5cbec316a79e"
       ],
       "canonical_base": "https://api.communitycarefhir.com/r4/public-prod-qhp",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "regence",
+      "display_name": "Regence",
+      "owner_id": "regence",
+      "source_ids": [
+        "pdfhir_1400aece4f1a8a3665e7d9b6"
+      ],
+      "canonical_base": "https://providers.regence.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "asuris",
+      "display_name": "Asuris Northwest Health",
+      "owner_id": "asuris-northwest-health",
+      "source_ids": [
+        "pdfhir_958ef17bde04323439d657c6"
+      ],
+      "canonical_base": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "bridgespan",
+      "display_name": "BridgeSpan Health",
+      "owner_id": "bridgespan-health",
+      "source_ids": [
+        "pdfhir_bcdca50c8ab042d67deead35"
+      ],
+      "canonical_base": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "health-advantage",
+      "display_name": "Health Advantage",
+      "owner_id": "health-advantage",
+      "source_ids": [
+        "pdfhir_18dcf5060e94580be80ac9bc"
+      ],
+      "canonical_base": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "arkansas-bcbs-medicare",
+      "display_name": "Arkansas Blue Cross and Blue Shield Medicare",
+      "owner_id": "arkansas-bcbs-medicare",
+      "source_ids": [
+        "pdfhir_00706f01c81c1974bc8b6325"
+      ],
+      "canonical_base": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "independent-health",
+      "display_name": "Independent Health",
+      "owner_id": "independent-health",
+      "source_ids": [
+        "pdfhir_435ace04d364178ef71d3849"
+      ],
+      "canonical_base": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "cdphp",
+      "display_name": "CDPHP",
+      "owner_id": "cdphp",
+      "source_ids": [
+        "pdfhir_36123fc4641fd6f8a4db2aa4"
+      ],
+      "canonical_base": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "quartz",
+      "display_name": "Quartz Health Solutions",
+      "owner_id": "quartz-health-solutions",
+      "source_ids": [
+        "pdfhir_deeec35f635e279401008155"
+      ],
+      "canonical_base": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "hpn-shl",
+      "display_name": "Health Plan of Nevada and Sierra Health and Life",
+      "owner_id": "health-plan-of-nevada-sierra-health-and-life",
+      "source_ids": [
+        "pdfhir_ea8cd30fe527b3cd7e23ac04"
+      ],
+      "canonical_base": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "mercycare",
+      "display_name": "MercyCare Health Plans",
+      "owner_id": "mercycare-health-plans",
+      "source_ids": [
+        "pdfhir_1f9c4da535aed9879eb8bf63"
+      ],
+      "canonical_base": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-oh",
+      "display_name": "AmeriHealth Caritas Ohio",
+      "owner_id": "amerihealth-caritas-oh",
+      "source_ids": [
+        "pdfhir_e9f01ca724c9d5e0c0d8f2ec"
+      ],
+      "canonical_base": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-next",
+      "display_name": "AmeriHealth Caritas Next",
+      "owner_id": "amerihealth-caritas-next",
+      "source_ids": [
+        "pdfhir_18406845d5a7ca489b233db4"
+      ],
+      "canonical_base": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-nc",
+      "display_name": "AmeriHealth Caritas North Carolina Provider Directory",
+      "owner_id": "amerihealth-caritas-nc",
+      "source_ids": [
+        "pdfhir_bd8686899477a1686556eb88"
+      ],
+      "canonical_base": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-pa",
+      "display_name": "AmeriHealth Caritas Pennsylvania",
+      "owner_id": "amerihealth-caritas-pa",
+      "source_ids": [
+        "pdfhir_ab4be9ae97b9b4e78d364b2c"
+      ],
+      "canonical_base": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-la",
+      "display_name": "AmeriHealth Caritas Louisiana Provider Directory",
+      "owner_id": "amerihealth-caritas-la",
+      "source_ids": [
+        "pdfhir_28d009f58453ef913b19869b"
+      ],
+      "canonical_base": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-de",
+      "display_name": "AmeriHealth Caritas Delaware",
+      "owner_id": "amerihealth-caritas-de",
+      "source_ids": [
+        "pdfhir_d9e6bc649e611d6b1d6457dd"
+      ],
+      "canonical_base": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-nh",
+      "display_name": "AmeriHealth Caritas New Hampshire",
+      "owner_id": "amerihealth-caritas-nh",
+      "source_ids": [
+        "pdfhir_e1d6b6e01f4f71a0b37e5e88"
+      ],
+      "canonical_base": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "amerihealth-caritas-dc",
+      "display_name": "AmeriHealth Caritas District of Columbia",
+      "owner_id": "amerihealth-caritas-dc",
+      "source_ids": [
+        "pdfhir_eb09b7f62240dac3c24a4a57"
+      ],
+      "canonical_base": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "keystone-first-chc",
+      "display_name": "Keystone First Community HealthChoices",
+      "owner_id": "keystone-first-chc",
+      "source_ids": [
+        "pdfhir_264d98d196e5af67fce06b20"
+      ],
+      "canonical_base": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "keystone-first-pa",
+      "display_name": "Keystone First",
+      "owner_id": "keystone-first-pa",
+      "source_ids": [
+        "pdfhir_44940de10c59bc93255b4414"
+      ],
+      "canonical_base": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "first-choice-next",
+      "display_name": "First Choice Next",
+      "owner_id": "first-choice-next",
+      "source_ids": [
+        "pdfhir_1ce0b03573d3c26bdacba45b"
+      ],
+      "canonical_base": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "select-health-sc",
+      "display_name": "Select Health of South Carolina",
+      "owner_id": "select-health-sc",
+      "source_ids": [
+        "pdfhir_c3f862910974eab4c29c26a1"
+      ],
+      "canonical_base": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "performcare-pa",
+      "display_name": "PerformCare Pennsylvania",
+      "owner_id": "performcare-pa",
+      "source_ids": [
+        "pdfhir_6425f75f71d36cc6de716801"
+      ],
+      "canonical_base": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "performcare-nj",
+      "display_name": "PerformCare New Jersey",
+      "owner_id": "performcare-nj",
+      "source_ids": [
+        "pdfhir_51e3000c1c00463e5fed4fc3"
+      ],
+      "canonical_base": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir",
       "classification": "acquisition",
       "launch_mode": "create",
       "resource_profile": "A6",

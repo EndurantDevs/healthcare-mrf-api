@@ -340,7 +340,7 @@ Use this sequence for a campaign or documentation review:
    PROVIDER_DIRECTORY_API_BASE_URL="$HEALTHPORTA_API_BASE_URL" \
    PROVIDER_DIRECTORY_API_BEARER_TOKEN="$HEALTHPORTA_API_TOKEN" \
    ./.venv/bin/python scripts/research/provider_directory_api_evidence_harness.py \
-     --max-sources 100
+     --max-sources 200
    ```
 
    Use `--data-only` when API credentials are intentionally unavailable. This
@@ -2074,6 +2074,26 @@ references. After completed scans, referenced network Organizations the scan did
 not return are read by id, and a network that returns `404` but is named by
 `InsurancePlan.network` is synthesized from those plan names; any other missing
 network fails the run.
+
+The shared public `Subject-Token` Plan-Net FHIR R4 insurer connector serves
+twenty-four additional insurer directories (`regence`, `asuris`, `bridgespan`,
+`health-advantage`, `arkansas-bcbs-medicare`, `independent-health`, `cdphp`,
+`quartz`, `hpn-shl`, `mercycare`, `amerihealth-caritas-oh`,
+`amerihealth-caritas-next`, `amerihealth-caritas-nc`, `amerihealth-caritas-pa`,
+`amerihealth-caritas-la`, `amerihealth-caritas-de`, `amerihealth-caritas-nh`,
+`amerihealth-caritas-dc`, `keystone-first-chc`, `keystone-first-pa`,
+`first-choice-next`, `select-health-sc`, `performcare-pa`, and `performcare-nj`)
+with per-insurer anonymous `Subject-Token` caching and HTTP 401 refresh, gzipped
+100-row pages across `A6` or `M5` profiles (`bridgespan` and `health-advantage`
+use `M5` where `InsurancePlan` is empty; `performcare-nj` uses `A6` as a
+facility-focused directory with empty `Practitioner` and `PractitionerRole`),
+validated root-relative `/v1/fhir` continuation links rewritten onto each
+insurer's canonical gateway base, deterministic normalization for non-FHIR
+insurer and network identifiers, swapped US `Location.position` coordinates and
+`Address(...)` debug text suffixes, `Organization?type=ntwk`/`type=payer`
+seeding alongside unfiltered offset-window partitions with explicit `_include`
+harvesting, false-empty HTTP 200 verification retries, and post-scan direct-GET
+reference closure.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

@@ -116,7 +116,10 @@ def test_amerihealth_uses_one_carrier_acquisition_and_five_probe_aliases():
     manifest = synthetic_support_manifest()
     support_by_entry = manifest["support_documentation"]["entry_support"]
     entries_by_id = {
-        entry["entry_id"]: entry for entry in manifest["entries"] if entry["entry_id"].startswith("amerihealth-")
+        entry["entry_id"]: entry
+        for entry in manifest["entries"]
+        if entry["entry_id"].startswith("amerihealth-")
+        and entry["canonical_base"].startswith("https://api-ext.amerihealthcaritas.com/")
     }
     carrier = entries_by_id.pop("amerihealth-caritas-carrier")
 
