@@ -1803,6 +1803,18 @@ Health, network references on pharmacy `OrganizationAffiliation` and on
 references. MMM addresses in Puerto Rico use the `PR` state code and ZIP+4
 postal codes, which the existing address normalization accepts.
 
+The CommunityCare of Oklahoma commercial (`communitycare-ok-commercial`),
+Medicare Advantage (`communitycare-ok-medicare`), and marketplace
+(`communitycare-ok-marketplace`) public 1upHealth Plan-Net FHIR R4 directories at
+`/r4/public-prod-comm`, `/r4/public-prod-ma`, and `/r4/public-prod-qhp` scan the
+six populated `A6` collections with the same cursor, page-cap, and checkpoint
+contract and request gzipped pages; `HealthcareService` and `Endpoint` are empty
+upstream and are not scanned. Roles and affiliations carry native network
+references. After completed scans, referenced network Organizations the scan did
+not return are read by id, and a network that returns `404` but is named by
+`InsurancePlan.network` is synthesized from those plan names; any other missing
+network fails the run.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any
