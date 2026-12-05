@@ -101,23 +101,15 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 58 |" in rendered_document
+    assert "| Acquisition-configured | 59 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 73 |" in rendered_document
-    assert (
-        "SelectHealth Provider Directory (`selecthealth`) | Acquisition-configured | None | REST" in rendered_document
-    )
-    assert (
-        "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`) | Acquisition-configured | None | REST"
-        in rendered_document
-    )
-    assert (
-        "Blue Cross Blue Shield of Michigan (`bcbs-michigan`) | Acquisition-configured | None | REST"
-        in rendered_document
-    )
+    assert "| Total tracked | 74 |" in rendered_document
     for carrier_entry in (
+        "SelectHealth Provider Directory (`selecthealth`)",
+        "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
+        "Blue Cross Blue Shield of Michigan (`bcbs-michigan`)",
         "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`)",
         "CareFirst BlueCross BlueShield Medicare Advantage (`carefirst-mapd`)",
         "CareFirst BlueCross BlueShield Employer Group Waiver Plan (`carefirst-egwp`)",
@@ -125,6 +117,7 @@ def test_rendered_inventory_summary_and_access_requirements():
         "CareFirst BlueCross BlueShield Community Health Plan Maryland (`carefirst-chpmd`)",
         "Hawaii Medical Service Association (`hmsa`)",
         "Medica (`medica`)",
+        "Neighborhood Health Plan of Rhode Island (`nhpri`)",
     ):
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document
