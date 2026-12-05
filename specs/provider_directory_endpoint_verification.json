@@ -4,19 +4,97 @@
   "campaign_id": "provider-directory-canonical-acquisition-2026-07-10-v2",
   "checked_at": null,
   "entries": {
-    "excellus-provider-directory": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-hm": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-hmpams": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-hmwvms": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-hmde": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-hmwv": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-hmny": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-bcbsde": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "highmark-bcbswy": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "independence-provider-directory": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "bcbs-minnesota": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "vsp-provider-directory": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "anthem-provider-directory": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "excellus-provider-directory": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-hm": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-hmpams": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-hmwvms": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-hmde": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-hmwv": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-hmny": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-bcbsde": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "highmark-bcbswy": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "independence-provider-directory": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "bcbs-minnesota": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "vsp-provider-directory": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "anthem-provider-directory": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
     "bcbs-alabama": {
       "terminal_status": null,
       "run_id": null,
@@ -417,6 +495,13 @@
       "proof_state": "not_recorded"
     },
     "countycare": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "paramount": {
       "terminal_status": null,
       "run_id": null,
       "access_verification": "not_recorded",

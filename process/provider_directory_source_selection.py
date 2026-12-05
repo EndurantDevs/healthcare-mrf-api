@@ -35,6 +35,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_paramount as paramount
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -53,6 +54,7 @@ BCBS_CHECKPOINT_API_BASES = (
     countycare.API_BASE,
     excellus.API_BASE,
     medica.API_BASE,
+    paramount.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -98,6 +100,7 @@ def full_refresh_page_counts(directory):
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
+        paramount.API_BASE: paramount.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -129,6 +132,10 @@ def resource_timeout_mins(directory):
         },
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
+        **{
+            (paramount.API_BASE, resource_type): paramount.REQUEST_TIMEOUT_SECONDS
+            for resource_type in paramount.RESOURCES
+        },
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -419,7 +426,7 @@ def requires_verified_session(directory, source_record):
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE}
+        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE, paramount.API_BASE}
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
@@ -446,6 +453,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         bcbs_mi.request_concurrency(directory, source_records),
         excellus.request_concurrency(directory, source_records),
         medica.request_concurrency(directory, source_records),
+        paramount.request_concurrency(directory, source_records),
     )
     async with directory._source_http_session_scope(
         force=True, require_verified_tls=True, request_concurrency=effective_concurrency
@@ -1595,6 +1603,8 @@ def normalize_resource_and_url(
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == countycare.SOURCE_ID:
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == paramount.SOURCE_ID:
+        return paramount.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
@@ -1605,13 +1615,15 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return carefirst.resolved_next_url(api_base, current_url, next_link)
     if api_base == medica.API_BASE:
         return medica.resolved_next_url(api_base, current_url, next_link)
+    if api_base == paramount.API_BASE:
+        return paramount.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
     return None
 
 
 async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request_fields: Any) -> Any:
-    """Prepare CareFirst network indexes and route partitioned checkpoint scans."""
+    """Prepare CareFirst/Paramount network indexes and route partitioned checkpoint scans."""
     if carefirst.is_source(directory, request_fields["source_record"]):
         blocked = await carefirst.prepare_network_index(
             directory,
@@ -1623,6 +1635,20 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         )
         if blocked is not None:
             return blocked
+    if paramount.is_source(directory, request_fields["source_record"]):
+        blocked = await paramount.prepare_network_index(
+            directory,
+            source_record=request_fields["source_record"],
+            resource_type=request_fields["resource_type"],
+            model=request_fields["model"],
+            checkpoint_context=request_fields["checkpoint_context"],
+            resume_state=request_fields["resume_state"],
+        )
+        if blocked is not None:
+            return blocked
+        from process import provider_directory_paramount_partition as paramount_partition
+
+        return await paramount_partition.maybe_fetch_resource_rows(directory, **request_fields)
     if medica.is_source(directory, request_fields["source_record"]):
         from process import provider_directory_medica_partition as medica_partition
 

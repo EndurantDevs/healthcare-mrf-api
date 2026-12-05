@@ -1759,7 +1759,20 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The public Paramount
+Health Care Plan-Net FHIR R4 directory (`paramount`) on Aidbox exposes seven
+anonymous collections (`A7`: `InsurancePlan`, `Organization`,
+`HealthcareService`, `Practitioner`, `OrganizationAffiliation`, `Location`, and
+`PractitionerRole`; `Endpoint` returns HTTP 401 and is excluded). Root-relative
+`/fhir` continuation links are resolved strictly onto the canonical base; large
+collections run sequentially with checkpointed bidirectional `_id`-sorted page
+windows (`_total=none`, midpoint overlap bridging, bounded deep-page
+concurrency, and `active`-split slices for `PractitionerRole`); `InsurancePlan`
+records with uniform `medi` coding are normalized from official plan names;
+dual-tagged `ntwk`/`prvgrp` provider groups are separated from payer networks
+with canonical `plannet-Network` organizations persisted at reference closure;
+and NUCC `qualification` extensions on `PractitionerRole` are promoted to
+specialty codes.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
