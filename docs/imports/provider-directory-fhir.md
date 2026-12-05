@@ -1766,7 +1766,14 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The GlobalHealth
+(`globalhealth`) public 1upHealth Plan-Net FHIR R4 directory at
+`/v1/global/r4/public` exposes all eight `R8` collections (`Endpoint` returns an
+empty search set) and is configured without a source-specific module: four
+collections scan in parallel over byte-preserved server-issued `_after` cursors
+with 100-row page caps and durable checkpoints, and every `PractitionerRole` and
+`OrganizationAffiliation` already references the single typed `plannet-Network`
+Organization, so no network normalization is applied.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
