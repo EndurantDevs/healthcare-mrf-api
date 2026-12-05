@@ -35,6 +35,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_trillium as trillium
 from process import provider_directory_univera as univera
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
@@ -55,6 +56,7 @@ BCBS_CHECKPOINT_API_BASES = (
     excellus.API_BASE,
     medica.API_BASE,
     univera.API_BASE,
+    trillium.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -1604,6 +1606,8 @@ def normalize_resource_and_url(
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == countycare.SOURCE_ID:
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == trillium.SOURCE_ID:
+        return trillium.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
