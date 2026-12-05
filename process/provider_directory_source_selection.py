@@ -32,6 +32,7 @@ from process import provider_directory_countycare as countycare
 from process import provider_directory_excellus as excellus
 from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
+from process import provider_directory_health_first_fl as health_first_fl
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
@@ -53,6 +54,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     countycare.API_BASE,
     excellus.API_BASE,
+    health_first_fl.API_BASE,
     medica.API_BASE,
     univera.API_BASE,
 )
@@ -98,6 +100,7 @@ def full_refresh_page_counts(directory):
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
+        health_first_fl.API_BASE: health_first_fl.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
         univera.API_BASE: univera.PAGE_COUNT,
@@ -129,6 +132,10 @@ def resource_timeout_mins(directory):
         },
         **{
             (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
+        },
+        **{
+            (health_first_fl.API_BASE, resource_type): health_first_fl.REQUEST_TIMEOUT_SECONDS
+            for resource_type in health_first_fl.RESOURCES
         },
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
@@ -700,7 +707,7 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
         return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
+            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True, allow_gzip=True
         )
     finally:
         if observation is not None:

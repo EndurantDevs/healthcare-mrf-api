@@ -1766,7 +1766,14 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The Health First
+Health Plans (`health-first-fl`) public 1upHealth Plan-Net FHIR R4 directory at
+`/r4/public` is scanned as `A6` (`HealthcareService` and `Endpoint` return empty
+search sets) with the same gzipped same-collection cursors; its
+`PractitionerRole` and `OrganizationAffiliation` resources carry native network
+references to typed `plannet-Network` Organizations, and its `Location`
+resources carry no address, so addresses come from `Practitioner` and
+`Organization`.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

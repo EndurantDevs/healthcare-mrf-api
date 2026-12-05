@@ -121,7 +121,8 @@ async def test_peak_observes_admitted_sends_and_survives_a_failed_request():
     both_sending = asyncio.Event()
     release = asyncio.Event()
 
-    async def fetch(_session, url, **_options):
+    async def fetch(_session, url, **options):
+        assert options["allow_gzip"] is True and options["preserve_url_bytes"] is True
         if counts_by_state["active"] == 2:
             both_sending.set()
         await release.wait()
