@@ -26,6 +26,7 @@ from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
+from process import provider_directory_capital_health_plan as capital_health_plan
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
 from process import provider_directory_countycare as countycare
@@ -65,6 +66,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
+    *capital_health_plan.API_BASES,
     *carefirst.API_BASES,
     "https://gateway.1up.health/v1/ahf/r4/public",
     countycare.API_BASE,
@@ -127,6 +129,7 @@ def full_refresh_page_counts(directory):
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
+        **dict.fromkeys(capital_health_plan.API_BASES, capital_health_plan.PAGE_COUNT),
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
@@ -155,6 +158,11 @@ def resource_timeout_mins(directory):
         },
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
+        **{
+            (base, resource_type): capital_health_plan.REQUEST_TIMEOUT_SECONDS
+            for base in capital_health_plan.API_BASES
+            for resource_type in capital_health_plan.RESOURCES
+        },
         **{
             (base, resource_type): carefirst.REQUEST_TIMEOUT_SECONDS
             for base in carefirst.API_BASES
@@ -1652,6 +1660,8 @@ def normalize_resource_and_url(
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == uphp.SOURCE_ID:
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id in capital_health_plan.SOURCE_IDS:
+        return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 

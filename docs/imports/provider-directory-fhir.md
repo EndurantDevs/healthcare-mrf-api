@@ -1810,6 +1810,20 @@ Health, network references on pharmacy `OrganizationAffiliation` and on
 references. MMM addresses in Puerto Rico use the `PR` state code and ZIP+4
 postal codes, which the existing address normalization accepts.
 
+Capital Health Plan (Florida) publishes three product routes on the public
+1upHealth gateway
+(`capital-health-plan-commercial`, `capital-health-plan-medicare` and
+`capital-health-plan-individual` at `/v1/chp/r4/public-comm`, `public-ma` and
+`public-qhp`), each scanned as its own `R8` source with gzip, byte-preserved
+server-issued `_after` cursors, 100-row page caps, same-collection
+continuations, durable checkpoints and six-way collection concurrency. A
+`PractitionerRole` without a `network-reference` extension receives its
+product's in-network reference (the shared commercial network on the commercial
+route, the published Medicare and commercial networks on the other two), and
+network Organizations referenced but absent from the `Organization` collection
+are read by id after completed scans, with a clean `404` persisted as a
+`plannet-Network` Organization and any other failure failing closed.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any
