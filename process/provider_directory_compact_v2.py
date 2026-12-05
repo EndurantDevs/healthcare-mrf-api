@@ -93,6 +93,16 @@ class LiveCompactV2Cache:
         self.committed_ordinal = None
         self.in_flight_by_ordinal.clear()
 
+    def _catch_up(self, previous_ordinal):
+        """Keep committed lookups after uncached commits; re-read allocation counters and token misses."""
+        if self.committed_ordinal is not None and previous_ordinal < self.committed_ordinal:
+            self._reset()
+            return
+        # Committed token, set and body ids are never reused, so only counters and completeness go stale.
+        self.cache.next_token_id = self.cache.next_set_id = self.cache.next_shared_block_ordinal = None
+        self.cache.is_token_cache_complete = False
+        self.committed_ordinal = previous_ordinal
+
     def checkout(self, previous_ordinal, tx_scope_id):
         """Return a verified cache for previous_ordinal, promoting MVCC-visible commits."""
         in_flight = self.in_flight_by_ordinal.get(previous_ordinal)
@@ -105,9 +115,12 @@ class LiveCompactV2Cache:
                 self.cache.apply(pending_cache)
                 self.committed_ordinal = previous_ordinal
             else:
-                self._reset()
+                self._catch_up(prior_ordinal)
+                if self.committed_ordinal is not None:
+                    self.cache.apply(pending_cache)
+                    self._catch_up(previous_ordinal)
         elif self.committed_ordinal is not None and self.committed_ordinal != previous_ordinal:
-            self._reset()
+            self._catch_up(previous_ordinal)
         return self.cache
 
     def record_pending(self, previous_ordinal, new_ordinal, tx_scope_id, pending_cache):
