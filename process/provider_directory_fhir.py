@@ -46891,10 +46891,8 @@ def _should_restart_expired_pagination_checkpoint(
     allow_retained_pagination_reset: bool = True,
 ) -> bool:
     """Re-enumerate one unusable resumed collection without accepting partial data."""
-    is_cigna_outcome = (
-        status_code == 200
-        and fetch_error == RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR
-        and _is_url_within_api_base(request_url, CIGNA_PROVIDER_DIRECTORY_BASE)
+    is_expired_outcome = source_selection.is_expired_continuation_outcome(
+        sys.modules[__name__], status_code, fetch_error, request_url
     )
     is_expired_status = status_code in {400, 404, 410} or (
         status_code == 403 and _is_humana_continuation_token_url(request_url)
@@ -46907,8 +46905,8 @@ def _should_restart_expired_pagination_checkpoint(
         and resume_state
         and resume_state.resumed
         and not has_restart_attempted
-        and (fetch_error is None or is_cigna_outcome)
-        and (is_expired_status or is_cigna_outcome)
+        and (fetch_error is None or is_expired_outcome)
+        and (is_expired_status or is_expired_outcome)
         and _has_fhir_continuation_query(request_url)
     )
 

@@ -1094,5 +1094,86 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "InsurancePlan"
     }
+  },
+  {
+    "id": "medmutual-public-provider-directory",
+    "org_name": "Medical Mutual of Ohio",
+    "plan_name": null,
+    "api_base": "https://fhirprovider.medmutual.com/provider/R4",
+    "source": "https://www.medmutual.com/About-Medical-Mutual/Interoperability-Information",
+    "source_url": "https://www.medmutual.com/About-Medical-Mutual/Interoperability-Information",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Medical Mutual of Ohio public Plan-Net Provider Directory FHIR R4 endpoint (Medicare Advantage and Ohio ACA plans) using 200-row pages, durable checkpoints over rewritten server-issued HAPI _getpages continuations, and Plan-Net network and new-patients normalization.",
+    "endpoint_organization": "https://fhirprovider.medmutual.com/provider/R4/Organization",
+    "endpoint_location": "https://fhirprovider.medmutual.com/provider/R4/Location",
+    "endpoint_healthcare_service": "https://fhirprovider.medmutual.com/provider/R4/HealthcareService",
+    "endpoint_practitioner": "https://fhirprovider.medmutual.com/provider/R4/Practitioner",
+    "endpoint_practitioner_role": "https://fhirprovider.medmutual.com/provider/R4/PractitionerRole",
+    "endpoint_organization_affiliation": "https://fhirprovider.medmutual.com/provider/R4/OrganizationAffiliation",
+    "endpoint_insurance_plan": "https://fhirprovider.medmutual.com/provider/R4/InsurancePlan",
+    "endpoint_endpoint": "https://fhirprovider.medmutual.com/provider/R4/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://fhirprovider.medmutual.com/provider/R4",
+      "provider_directory_confirmed_catalog_url": "https://www.medmutual.com/About-Medical-Mutual/Interoperability-Information",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 200,
+        "Location": 200,
+        "HealthcareService": 200,
+        "Practitioner": 200,
+        "PractitionerRole": 200,
+        "OrganizationAffiliation": 200,
+        "InsurancePlan": 200,
+        "Endpoint": 200
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 3,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
   }
 ]

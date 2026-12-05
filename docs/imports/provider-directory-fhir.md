@@ -1750,7 +1750,19 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The public Medical Mutual of Ohio Plan-Net FHIR R4 directory
+(`medmutual`, case-sensitive `/provider/R4` base) uses 200-row pages, a
+0.05-second shared interval, bounded three-collection concurrency, and durable
+checkpoints over validated server-issued HAPI `_getpages` continuations
+rewritten onto the canonical public base across its `R8` collections (seven
+populated collections plus empty `Endpoint`); `InsurancePlan` is probed
+directly because `/provider/metadata` is hosted outside `/provider/R4`,
+expired resumed cursors rejected by the gateway restart cleanly from page one,
+leaked internal `fullUrl` hosts are canonicalized, `plannet-Network`
+`Organization` resources receive the Plan-Net `ntwk` type coding, Edifecs
+boolean new-patients extensions on `PractitionerRole` and `HealthcareService`
+normalize to Plan-Net `newpatients` codes, and placeholder `InsurancePlan`
+display entries are stripped.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
