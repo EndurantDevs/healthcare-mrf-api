@@ -46,6 +46,7 @@ from process import vsp_directory_integration as vsp_directory
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
 CENSUS_REQUEST_DEFERRED_ERROR = "source_request_cooldown"
+FALLON_HEALTH_API_BASE = "https://gateway.1up.health/v1/fallon-health/r4/public"
 BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
@@ -53,6 +54,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     countycare.API_BASE,
     excellus.API_BASE,
+    FALLON_HEALTH_API_BASE,
     medica.API_BASE,
     univera.API_BASE,
 )
@@ -98,6 +100,7 @@ def full_refresh_page_counts(directory):
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
+        FALLON_HEALTH_API_BASE: 100,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
         univera.API_BASE: univera.PAGE_COUNT,
@@ -130,6 +133,7 @@ def resource_timeout_mins(directory):
         **{
             (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
         },
+        **{(FALLON_HEALTH_API_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
