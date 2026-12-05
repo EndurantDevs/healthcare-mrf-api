@@ -1750,7 +1750,17 @@ base, deterministic normalization for non-FHIR insurer identifiers, swapped US
 `Location.position` coordinates and `Address(...)` debug text suffixes, durable
 type- and offset-partitioned checkpoints with explicit `_include` harvesting,
 false-empty HTTP 200 verification retries, and post-scan direct-GET reference
-closure.
+closure. The Neighborhood Health Plan of Rhode Island (`nhpri`) public Plan-Net
+FHIR R4 directory uses 500-row pages across its eight declared collections
+(`R8`), same-collection byte-preserved `ct` continuations with durable
+checkpoints, shared 0.05-second pacing with 4-way collection scan concurrency,
+and pre/post `_summary=count` opaque-cursor census reconciliation across its
+four populated collections (`Organization`, `Location`, `Practitioner`, and
+`PractitionerRole`) and four empty collections (`InsurancePlan`,
+`HealthcareService`, `OrganizationAffiliation`, and `Endpoint`). Swapped
+`Practitioner.qualification` NUCC taxonomy codings that place the 10-character
+NUCC code in `display` and an internal integer in `code` are normalized before
+parsing so downstream projection extracts the standard taxonomy code.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
