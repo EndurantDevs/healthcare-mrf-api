@@ -34,6 +34,7 @@ from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
+from process import provider_directory_mclaren as mclaren
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
 from process import provider_directory_univera as univera
@@ -72,6 +73,7 @@ BCBS_CHECKPOINT_API_BASES = (
     FALLON_HEALTH_API_BASE,
     "https://gateway.1up.health/v1/hamaspik/r4/public",
     "https://api.healthfirstfhir.com/r4/public",
+    mclaren.API_BASE,
     medica.API_BASE,
     *mmm.API_BASES,
     univera.API_BASE,
@@ -129,6 +131,7 @@ def full_refresh_page_counts(directory):
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
+        mclaren.API_BASE: mclaren.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
         FALLON_HEALTH_API_BASE: 100,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
@@ -164,6 +167,7 @@ def resource_timeout_mins(directory):
             (countycare.API_BASE, resource_type): countycare.REQUEST_TIMEOUT_SECONDS
             for resource_type in countycare.RESOURCES
         },
+        **{(mclaren.API_BASE, resource_type): mclaren.REQUEST_TIMEOUT_SECONDS for resource_type in mclaren.RESOURCES},
         **{
             (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
         },
@@ -1652,6 +1656,8 @@ def normalize_resource_and_url(
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == uphp.SOURCE_ID:
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == mclaren.SOURCE_ID:
+        return mclaren.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 

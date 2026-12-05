@@ -2691,5 +2691,73 @@
       "provider_directory_bulk_export_eligible": false,
       "provider_directory_probe_resource": "Organization"
     }
+  },
+  {
+    "id": "mclaren-public-provider-directory",
+    "org_name": "McLaren Health Plan",
+    "plan_name": null,
+    "api_base": "https://api.mclarenfhir.com/r4/public-ma",
+    "source": "https://www.mclarenhealthplan.org/medicare",
+    "source_url": "https://www.mclarenhealthplan.org/medicare",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "McLaren Health Plan public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint for McLaren Medicare; anonymous unfiltered collections use byte-preserved server-issued cursors, pages capped at 100, same-collection continuations, durable checkpoints, a canonical McLaren Medicare PractitionerRole network reference, and post-scan direct-read closure of referenced Practitioner, Organization and Location rows that collection searches omit.",
+    "endpoint_organization": "https://api.mclarenfhir.com/r4/public-ma/Organization",
+    "endpoint_location": "https://api.mclarenfhir.com/r4/public-ma/Location",
+    "endpoint_practitioner": "https://api.mclarenfhir.com/r4/public-ma/Practitioner",
+    "endpoint_practitioner_role": "https://api.mclarenfhir.com/r4/public-ma/PractitionerRole",
+    "endpoint_organization_affiliation": "https://api.mclarenfhir.com/r4/public-ma/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api.mclarenfhir.com/r4/public-ma",
+      "provider_directory_confirmed_metadata_url": "https://api.mclarenfhir.com/r4/public-ma/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.mclarenhealthplan.org/medicare",
+      "provider_directory_supported_resources": [
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "PractitionerRole": 100,
+        "Practitioner": 100,
+        "Organization": 100,
+        "Location": 100,
+        "OrganizationAffiliation": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_scan_concurrency": 5,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_pagination_gzip": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]

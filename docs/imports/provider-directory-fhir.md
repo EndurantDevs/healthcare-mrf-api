@@ -1810,6 +1810,16 @@ Health, network references on pharmacy `OrganizationAffiliation` and on
 references. MMM addresses in Puerto Rico use the `PR` state code and ZIP+4
 postal codes, which the existing address normalization accepts.
 
+The McLaren Health Plan (`mclaren`) public 1upHealth Plan-Net FHIR R4 directory
+for McLaren Medicare at `/r4/public-ma` is acquired as profile `M5` with the
+same cursor, page-cap and checkpoint behavior. Its `PractitionerRole` resources
+carry no network reference, so each receives the canonical McLaren Medicare
+network reference and the canonical `plannet-Network` Organization is persisted
+at reference closure. Collection searches omit most `Location` rows that roles
+reference while instance reads still return them, so every referenced
+`Practitioner`, `Organization` and `Location` missing from the completed scans
+is read by id; a `403` or `429` response stops the closure instead of retrying.
+
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
 that origin's allowance down to one, without resetting or restarting any

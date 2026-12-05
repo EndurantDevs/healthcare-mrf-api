@@ -118,7 +118,8 @@
       "health-first-fl": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Health First Health Plans (Florida) public 1upHealth Plan-Net FHIR R4 endpoint at /r4/public exposes six populated collections (PractitionerRole, Practitioner, Organization, OrganizationAffiliation, Location, InsurancePlan) while HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole and OrganizationAffiliation carry native network references to typed plannet-Network Organizations; Location resources carry no address, so practitioner and facility addresses come from Practitioner and Organization. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "zing-health": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Zing Health (multi-state Medicare Advantage) public 1upHealth Plan-Net FHIR R4 endpoint at /v1/zing/r4/public declares all eight R8 collections; Organization, Location, Practitioner, PractitionerRole, OrganizationAffiliation, InsurancePlan, and HealthcareService are populated while Endpoint returns an empty search set. Anonymous unfiltered collections use byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole resources carry native network-reference extensions to plannet-Network Organizations, so no network normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "mcs": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "MCS Classicare (MCS Advantage, Puerto Rico Medicare Advantage) public 1upHealth Plan-Net FHIR R4 endpoint. Seven collections are populated (InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, OrganizationAffiliation) and Endpoint returns an empty search set, so the A7 profile is used. Anonymous unfiltered collections use gzipped byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole and OrganizationAffiliation carry native network references to typed plannet-Network Organizations (one per plan year), so no normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."},
-      "healthteam-advantage": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "HealthTeam Advantage (North Carolina Medicare Advantage) public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint on the shared gateway exposes six populated collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use gzipped 100-row pages, byte-preserved server-issued _after cursors on the same collection, durable checkpoints and parallel collection scans. Every PractitionerRole and OrganizationAffiliation carries a native network reference to the single typed plannet-Network Organization, so no normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."}
+      "healthteam-advantage": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "HealthTeam Advantage (North Carolina Medicare Advantage) public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint on the shared gateway exposes six populated collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use gzipped 100-row pages, byte-preserved server-issued _after cursors on the same collection, durable checkpoints and parallel collection scans. Every PractitionerRole and OrganizationAffiliation carries a native network reference to the single typed plannet-Network Organization, so no normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "mclaren": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "McLaren Health Plan public 1upHealth Plan-Net FHIR R4 endpoint for its Medicare Advantage product (McLaren Medicare) at /r4/public-ma. PractitionerRole, Practitioner, Organization and Location are populated; OrganizationAffiliation, InsurancePlan, HealthcareService and Endpoint return empty search sets, so InsurancePlan, HealthcareService and Endpoint are not scanned. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. No PractitionerRole carries a network reference and no Organization is typed as a network, so every PractitionerRole receives the canonical McLaren Medicare network reference and the canonical plannet-Network Organization is persisted at reference closure. Collection searches omit most Location rows that PractitionerRole references (instance reads still return them), so every referenced Practitioner, Organization and Location missing from the completed scans is read by id at reference closure; a 403 or 429 stops the closure. Complete acquisition, publication, and Profile/API readiness require separate verification."}
     }
   },
   "parameter_profiles": {
@@ -1642,6 +1643,25 @@
       "resource_profile": "A6",
       "resources": [
         "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "mclaren",
+      "display_name": "McLaren Health Plan",
+      "owner_id": "mclaren",
+      "source_ids": [
+        "pdfhir_57801012efb079508d4ba35f"
+      ],
+      "canonical_base": "https://api.mclarenfhir.com/r4/public-ma",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
         "Location",
         "Organization",
         "OrganizationAffiliation",
