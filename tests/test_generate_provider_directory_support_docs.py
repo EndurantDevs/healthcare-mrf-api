@@ -101,11 +101,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 59 |" in rendered_document
+    assert "| Acquisition-configured | 60 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 74 |" in rendered_document
+    assert "| Total tracked | 75 |" in rendered_document
     for carrier_entry in (
         "SelectHealth Provider Directory (`selecthealth`)",
         "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
@@ -118,6 +118,7 @@ def test_rendered_inventory_summary_and_access_requirements():
         "Hawaii Medical Service Association (`hmsa`)",
         "Medica (`medica`)",
         "CountyCare Health Plan (`countycare`)",
+        "Paramount Health Care (`paramount`)",
     ):
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document

@@ -143,6 +143,7 @@ def _is_proxy_403_block(directory, base, url) -> bool:
         directory.source_selection.bcbs_mi,
         directory.source_selection.excellus,
         directory.source_selection.medica,
+        directory.source_selection.paramount,
     ):
         if base == module.API_BASE:
             return module.is_partition_or_continuation_url(directory, url)
@@ -165,6 +166,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.source_selection.bcbs_mi.API_BASE,
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
+        directory.source_selection.paramount.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
     if not (is_blocked or is_throttled):
