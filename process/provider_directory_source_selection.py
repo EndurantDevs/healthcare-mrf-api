@@ -35,6 +35,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_mmm as mmm
 from process import provider_directory_univera as univera
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
@@ -46,16 +47,44 @@ from process import vsp_directory_integration as vsp_directory
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
 CENSUS_REQUEST_DEFERRED_ERROR = "source_request_cooldown"
+THE_HEALTH_PLAN_API_BASE = "https://gateway.1up.health/v1/thp/r4/public"
+THE_HEALTH_PLAN_RESOURCES = (
+    "InsurancePlan",
+    "Location",
+    "Organization",
+    "OrganizationAffiliation",
+    "Practitioner",
+    "PractitionerRole",
+)
+FALLON_HEALTH_API_BASE = "https://gateway.1up.health/v1/fallon-health/r4/public"
+VIVA_HEALTH_API_BASE = "https://gateway.1up.health/v1/viva/r4/public"
+VNS_HEALTH_API_BASE = "https://api.vnshealthfhir.com/r4/public"
+ZING_HEALTH_API_BASE = "https://gateway.1up.health/v1/zing/r4/public"
 BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
     *carefirst.API_BASES,
+    "https://gateway.1up.health/v1/ahf/r4/public",
     countycare.API_BASE,
     excellus.API_BASE,
+    FALLON_HEALTH_API_BASE,
+    "https://gateway.1up.health/v1/hamaspik/r4/public",
+    "https://api.healthfirstfhir.com/r4/public",
     medica.API_BASE,
+    *mmm.API_BASES,
     univera.API_BASE,
     "https://gateway.1up.health/v1/global/r4/public",
+    THE_HEALTH_PLAN_API_BASE,
+    "https://gateway.1up.health/v1/jhhp/r4/public-ma",
+    "https://gateway.1up.health/v1/jhhp/r4/public-pp",
+    VIVA_HEALTH_API_BASE,
+    "https://gateway.1up.health/v1/mnscha/r4/public",
+    "https://gateway.1up.health/v1/advanced/r4/public",
+    VNS_HEALTH_API_BASE,
+    ZING_HEALTH_API_BASE,
+    "https://gateway.1up.health/v1/mcs/r4/public",
+    "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -99,9 +128,13 @@ def full_refresh_page_counts(directory):
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
+        FALLON_HEALTH_API_BASE: 100,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
+        **dict.fromkeys(mmm.API_BASES, mmm.PAGE_COUNT),
         univera.API_BASE: univera.PAGE_COUNT,
+        THE_HEALTH_PLAN_API_BASE: 100,
+        VNS_HEALTH_API_BASE: 100,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -131,9 +164,11 @@ def resource_timeout_mins(directory):
         **{
             (excellus.API_BASE, resource_type): excellus.REQUEST_TIMEOUT_SECONDS for resource_type in excellus.RESOURCES
         },
+        **{(FALLON_HEALTH_API_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
+        **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -700,8 +735,14 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["active"] += 1
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
+        # Opt-in only, so sources without the metadata key keep their existing request options.
+        gzip_options = (
+            {"allow_gzip": True}
+            if directory._source_metadata(source_record).get("provider_directory_pagination_gzip") is True
+            else {}
+        )
         return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
+            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True, **gzip_options
         )
     finally:
         if observation is not None:

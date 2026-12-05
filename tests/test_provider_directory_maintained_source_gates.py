@@ -81,12 +81,32 @@ def _write_observations(tmp_path, observation_payload_by_kind):
     return path_by_label
 
 
+PLAN_NET_BATCH_SOURCE_ID_BY_ENTRY = {
+    "the-health-plan": "pdfhir_08822e1bf5263f3dd5a3d4ce",
+    "fallon-health": "pdfhir_5c938c87b055be49108e5227",
+    "johns-hopkins-advantage-md": "pdfhir_418b4763cacf36f99b9958f4",
+    "johns-hopkins-priority-partners": "pdfhir_291c52c50d492bd2942752ab",
+    "ahf": "pdfhir_ce28772fb23a99c4ea6b4814",
+    "viva-health": "pdfhir_f69ca89ba9bac422fdccbd52",
+    "south-country": "pdfhir_c8297209210c66b95b33e10e",
+    "advanced-health": "pdfhir_1eed5b7129942590a5c9b5cb",
+    "hamaspik": "pdfhir_3adba7f987062cfaa732e8e5",
+    "vns-health": "pdfhir_4226be2a279fe30fa2e9c677",
+    "mmm-medicare-advantage": "pdfhir_fe28faee8697d32d26fb5851",
+    "mmm-multihealth-medicaid": "pdfhir_268b82b02ce9e6079f1b66df",
+    "health-first-fl": "pdfhir_eca38d83f9d54f8bf03a73b9",
+    "zing-health": "pdfhir_a028e800fc0fab7709cddd4f",
+    "mcs": "pdfhir_00acc07f058fe59d9130639a",
+    "healthteam-advantage": "pdfhir_dbb43447f924f1262efe89d8",
+}
+
+
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 61
+    assert report["maintained_source_count"] == 77
     assert report["ready"] is True
-    assert len(report["sources"]) == 61
+    assert len(report["sources"]) == 77
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
@@ -108,7 +128,7 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 62
+    assert table.count("\n") == 78
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",
@@ -132,6 +152,18 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     ):
         assert expected_entry in table
     assert "current_terminal_acquisition" not in table
+
+
+def test_plan_net_batch_sources_produce_ready_rows():
+    """Every registration-only Plan-Net entry keeps its stable source ID and a ready table row."""
+    report = _report(_observation_payload_by_kind())
+
+    row_by_entry = {entry["entry_id"]: entry for entry in report["sources"]}
+    table = gates.format_table(report)
+    for entry_id, source_id in PLAN_NET_BATCH_SOURCE_ID_BY_ENTRY.items():
+        assert row_by_entry[entry_id]["source_id"] == source_id
+        assert row_by_entry[entry_id]["status"] == "ready"
+        assert entry_id in table
 
 
 def test_aetna_active_and_humana_failed_are_not_ready():
