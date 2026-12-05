@@ -104,9 +104,9 @@ PLAN_NET_BATCH_SOURCE_ID_BY_ENTRY = {
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 82
+    assert report["maintained_source_count"] == 83
     assert report["ready"] is True
-    assert len(report["sources"]) == 82
+    assert len(report["sources"]) == 83
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
@@ -128,9 +128,10 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["uphp-dsnp"] == "pdfhir_9325d6c3f98788e9cf8a99bc"
     assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert source_id_by_entry["summacare"] == "pdfhir_2a5a2cc06f95cb81d17f1c83"
+    assert source_id_by_entry["sentara-avmed"] == "pdfhir_9f506b78e8a6b7b9c6e1a733"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 83
+    assert table.count("\n") == 84
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",
@@ -147,6 +148,7 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
         "globalhealth",
         "uphp-dsnp",
         "summacare",
+        "sentara-avmed",
         "aetna-commercial-medicare",
         "florida-blue",
         "selecthealth",

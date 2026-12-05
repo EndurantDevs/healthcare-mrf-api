@@ -740,6 +740,7 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
     from process import provider_directory_medica as medica
+    from process import provider_directory_sentara_avmed as sentara_avmed
     from process import provider_directory_summacare as summacare
     from process import provider_directory_univera as univera
 
@@ -754,6 +755,7 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
         excellus,
         univera,
         summacare,
+        sentara_avmed,
     ):
         if source_module.is_source(directory, source_record):
             return await source_module.close_references(
