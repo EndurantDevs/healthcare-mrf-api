@@ -104,6 +104,61 @@ async def test_raise_if_cancelled_allows_missing_flag():
 
 
 @pytest.mark.asyncio
+async def test_raise_if_cancelled_retries_transient_redis_errors(monkeypatch):
+    from process import control_cancel
+
+    sleeps: list[float] = []
+    outcomes = iter([ConnectionError("reset"), TimeoutError("timeout"), b"1"])
+
+    class FlakyRedis:
+        async def get(self, key):
+            assert key == "cancel:run_1"
+            outcome = next(outcomes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(control_cancel.asyncio, "sleep", fake_sleep)
+    with pytest.raises(ImportCancelledError):
+        await raise_if_cancelled({"redis": FlakyRedis()}, {"run_id": "run_1"})
+    assert sleeps == list(control_cancel._CANCEL_PROBE_RETRY_DELAYS_SECONDS[:2])
+
+
+@pytest.mark.asyncio
+async def test_raise_if_cancelled_propagates_persistent_and_non_transient_errors(monkeypatch):
+    from process import control_cancel
+
+    sleeps: list[float] = []
+
+    class DownRedis:
+        def __init__(self, error):
+            self.error = error
+            self.calls = 0
+
+        async def get(self, _key):
+            self.calls += 1
+            raise self.error
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(control_cancel.asyncio, "sleep", fake_sleep)
+    transient = DownRedis(ConnectionError("redis down"))
+    with pytest.raises(ConnectionError, match="redis down"):
+        await raise_if_cancelled({"redis": transient}, {"run_id": "run_1"})
+    assert transient.calls == len(control_cancel._CANCEL_PROBE_RETRY_DELAYS_SECONDS) + 1
+    assert sleeps == list(control_cancel._CANCEL_PROBE_RETRY_DELAYS_SECONDS)
+
+    non_transient = DownRedis(ValueError("bad redis client"))
+    with pytest.raises(ValueError, match="bad redis client"):
+        await raise_if_cancelled({"redis": non_transient}, {"run_id": "run_1"})
+    assert non_transient.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_control_single_job_start_marks_success(monkeypatch):
     marks = []
     calls = []
