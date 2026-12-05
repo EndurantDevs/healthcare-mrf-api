@@ -4,9 +4,11 @@
 import argparse
 import asyncio
 import json
+import math
 import re
+import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 import asyncpg
@@ -29,6 +31,8 @@ _TYPED_COMMENT_PREFIXES = (
 _NATIVE_PROVIDER_COMMENT_PREFIXES = ("registry-native-provider-capture-v1:",)
 _FHIR_CAPTURE_COMMENT_PREFIXES = ("retained-normalized-fhir-v1:",)
 _MAX_TYPED_COMMENT_BYTES = 262144
+_DROP_LOCK_TIMEOUT_MS = 50
+_DRAIN_POLL_SECONDS = 0.25
 
 
 class NetworkGenerationRetirementError(ValueError):
@@ -283,58 +287,98 @@ async def _require_no_legacy_readers(connection, control, *, check_catalogs):
     _require(not has_legacy_catalog_reader, "pin_or_writer_active")
 
 
+async def _has_target_locks(connection, relations):
+    """Return whether another session holds any lock on a retiring table."""
+    sorted_relations = sorted(relations)
+    return bool(
+        await connection.fetchval(
+            """SELECT EXISTS(
+                SELECT 1 FROM pg_catalog.pg_locks l
+                JOIN pg_catalog.pg_class c ON c.oid=l.relation
+                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+                  AND l.locktype='relation' AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
+                  AND (n.nspname,c.relname) IN (
+                    SELECT schema_name,table_name FROM unnest($1::text[],$2::text[]) AS t(schema_name,table_name)
+                  )
+            )""",
+            [schema_name for schema_name, _ in sorted_relations],
+            [table_name for _, table_name in sorted_relations],
+        )
+    )
+
+
 async def _require_no_target_locks(connection, relations):
     """Fail fast without taking ACCESS EXCLUSIVE if another session holds any lock on a retiring table."""
-    sorted_relations = sorted(relations)
-    has_target_lock = await connection.fetchval(
-        """SELECT EXISTS(
-            SELECT 1 FROM pg_catalog.pg_locks l
-            JOIN pg_catalog.pg_class c ON c.oid=l.relation
-            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-            WHERE l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
-              AND l.locktype='relation' AND l.granted AND l.pid<>pg_catalog.pg_backend_pid()
-              AND (n.nspname,c.relname) IN (
-                SELECT schema_name,table_name FROM unnest($1::text[],$2::text[]) AS t(schema_name,table_name)
-              )
-        )""",
-        [schema_name for schema_name, _ in sorted_relations],
-        [table_name for _, table_name in sorted_relations],
-    )
-    _require(not has_target_lock, "pin_or_writer_active")
+    _require(not await _has_target_locks(connection, relations), "pin_or_writer_active")
 
 
-async def _require_no_pre_withdrawal_snapshots(connection, withdraw_xid, retiring_schemas):
-    """Defer physical drop while any client snapshot older than visibility withdrawal could still read retiring rows."""
-    has_pre_withdrawal_snapshot = await connection.fetchval(
-        """SELECT EXISTS(
-            SELECT 1 FROM pg_catalog.pg_stat_activity a
-            WHERE a.datname=current_database()
-              AND a.usesysid IS NOT NULL
-              AND a.pid<>pg_catalog.pg_backend_pid()
-              AND a.backend_xmin IS NOT NULL
-              AND pg_catalog.age(a.backend_xmin)>=pg_catalog.age($1::text::xid)
-              AND NOT EXISTS(
-                SELECT 1 FROM pg_catalog.pg_locks w
-                JOIN pg_catalog.pg_class wc ON wc.oid=w.relation
-                JOIN pg_catalog.pg_namespace wn ON wn.oid=wc.relnamespace
-                WHERE w.database=a.datid AND w.pid=a.pid AND w.locktype='relation' AND w.granted
-                  AND w.mode<>'AccessShareLock'
-                  AND (
-                    wn.nspname LIKE 'network_candidate_%'
-                    OR wn.nspname LIKE 'fhir_catalog_%'
-                    OR wn.nspname LIKE 'registry_fhir_typed_%'
-                    OR wn.nspname LIKE 'registry_fhir_capture_%'
-                    OR wn.nspname LIKE 'registry_native_provider_%'
-                    OR wn.nspname LIKE 'network_bootstrap_%'
-                    OR wn.nspname LIKE 'network_composition_%'
+async def _has_pre_withdrawal_snapshots(
+    connection, withdraw_xid, retiring_schemas, *, control_schema=None, withdraw_committed_at=None
+):
+    """Return whether any pre-withdrawal client snapshot could still read retiring rows."""
+    return bool(
+        await connection.fetchval(
+            """SELECT EXISTS(
+                SELECT 1 FROM pg_catalog.pg_stat_activity a
+                WHERE a.datname=current_database()
+                  AND a.usesysid IS NOT NULL
+                  AND a.pid<>pg_catalog.pg_backend_pid()
+                  AND a.backend_xmin IS NOT NULL
+                  AND pg_catalog.age(a.backend_xmin)>=pg_catalog.age($1::text::xid)
+                  AND ($3::timestamptz IS NULL OR a.xact_start IS NULL OR a.xact_start<=$3::timestamptz)
+                  AND NOT (
+                    EXISTS(
+                      SELECT 1 FROM pg_catalog.pg_locks w
+                      JOIN pg_catalog.pg_class wc ON wc.oid=w.relation
+                      JOIN pg_catalog.pg_namespace wn ON wn.oid=wc.relnamespace
+                      WHERE w.database=a.datid AND w.pid=COALESCE(a.leader_pid,a.pid)
+                        AND w.locktype='relation' AND w.granted AND w.mode<>'AccessShareLock'
+                        AND ($4::text IS NULL OR wn.nspname<>$4::text)
+                        AND wn.nspname<>'information_schema'
+                        AND wn.nspname NOT LIKE 'pg_%'
+                        AND NOT (wn.nspname=ANY($2::text[]))
+                    )
+                    AND NOT EXISTS(
+                      SELECT 1 FROM pg_catalog.pg_locks r
+                      JOIN pg_catalog.pg_class rc ON rc.oid=r.relation
+                      JOIN pg_catalog.pg_namespace rn ON rn.oid=rc.relnamespace
+                      WHERE r.database=a.datid AND (r.pid=a.pid OR r.pid=a.leader_pid)
+                        AND r.locktype='relation' AND r.granted
+                        AND (($4::text IS NOT NULL AND rn.nspname=$4::text) OR rn.nspname=ANY($2::text[]))
+                    )
                   )
-                  AND NOT (wn.nspname=ANY($2::text[]))
-              )
-        )""",
+            )""",
+            withdraw_xid,
+            retiring_schemas,
+            withdraw_committed_at,
+            control_schema,
+        )
+    )
+
+
+async def _require_no_pre_withdrawal_snapshots(
+    connection, withdraw_xid, retiring_schemas, *, control_schema=None, withdraw_committed_at=None
+):
+    """Defer physical drop while any client snapshot older than visibility withdrawal could still read retiring rows."""
+    has_snapshot = await _has_pre_withdrawal_snapshots(
+        connection,
         withdraw_xid,
         retiring_schemas,
+        control_schema=control_schema,
+        withdraw_committed_at=withdraw_committed_at,
     )
-    _require(not has_pre_withdrawal_snapshot, "pin_or_writer_active")
+    _require(not has_snapshot, "pin_or_writer_active")
+
+
+async def _set_local_lock_timeout_ms(connection, max_ms):
+    """Cap lock_timeout for the current transaction without relaxing a tighter caller limit."""
+    await connection.execute(
+        "SELECT set_config('lock_timeout',"
+        "LEAST(CASE WHEN setting::bigint=0 THEN $1::bigint ELSE setting::bigint END,$1::bigint)::text,true) "
+        "FROM pg_settings WHERE name='lock_timeout'",
+        max_ms,
+    )
 
 
 async def _require_no_external_partitions(connection, schemas):
@@ -352,10 +396,7 @@ async def _require_no_external_partitions(connection, schemas):
 
 async def _lock_controls(connection, control):
     """Acquire SHARE ROW EXCLUSIVE NOWAIT on control and retention tables without blocking live API SELECTs."""
-    await connection.execute(
-        "SELECT set_config('lock_timeout',LEAST(CASE WHEN setting::bigint=0 THEN 1000 ELSE setting::bigint END,1000)::text,true) "
-        "FROM pg_settings WHERE name='lock_timeout'"
-    )
+    await _set_local_lock_timeout_ms(connection, 1000)
     controls = (
         "network_serving_manifest",
         "registry_fhir_catalog_snapshot",
@@ -399,12 +440,12 @@ async def _retire(connection, control, preparation_ids, selection, relations):
         await connection.execute(
             f"DELETE FROM {control}.{table} WHERE candidate_id=ANY($1::uuid[])", selection.candidates
         )
+    schema_sql = ",".join(storage_identifier(schema) for schema in selection.schemas)
+    await connection.execute("GRANT USAGE ON SCHEMA " + schema_sql + " TO CURRENT_USER")
     await connection.execute(
         "DROP TABLE " + ",".join(storage_relation(*relation) for relation in sorted(relations)) + " RESTRICT"
     )
-    await connection.execute(
-        "DROP SCHEMA " + ",".join(storage_identifier(schema) for schema in selection.schemas) + " RESTRICT"
-    )
+    await connection.execute("DROP SCHEMA " + schema_sql + " RESTRICT")
 
 
 def _composition_schemas(networks):
@@ -883,6 +924,7 @@ class _WithdrawnVisibility:
     versions: list
     manifests: list
     catalogs: list
+    withdraw_committed_at: object = None
 
 
 @asynccontextmanager
@@ -1004,20 +1046,48 @@ async def _restore_withdrawn_visibility(connection, control, withdrawn):
             )
 
 
+async def _drain_withdrawn_readers(connection, plan, withdrawn, drain_timeout_seconds):
+    """Wait outside any transaction for pre-withdrawal snapshots and target locks to clear before Phase 2."""
+    deadline = time.monotonic() + drain_timeout_seconds
+    while True:
+        has_snapshot = await _has_pre_withdrawal_snapshots(
+            connection,
+            withdrawn.withdraw_xid,
+            plan.selection.schemas,
+            control_schema=plan.schema,
+            withdraw_committed_at=withdrawn.withdraw_committed_at,
+        )
+        has_target_lock = await _has_target_locks(connection, plan.relations)
+        if not has_snapshot and not has_target_lock:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(_DRAIN_POLL_SECONDS, remaining))
+
+
 async def _finalize_withdrawn_retirement(connection, plan, withdrawn):
-    """Phase 2: after pre-withdrawal readers have drained, lock only withdrawn tables and drop their storage."""
+    """Phase 2: after pre-withdrawal readers have drained, drop withdrawn storage under a bounded lock timeout."""
     selection = plan.selection
     async with connection.transaction(isolation="read_committed"):
         await _lock_controls(connection, plan.control)
         preparation_ids = await _verify_plan_invariants(connection, plan, withdrawn.versions)
         await _require_no_legacy_readers(connection, plan.control, check_catalogs=bool(selection.metadata))
-        await _require_no_pre_withdrawal_snapshots(connection, withdrawn.withdraw_xid, selection.schemas)
-        tables = ",".join("ONLY " + storage_relation(*relation) for relation in sorted(plan.relations))
-        await connection.execute("LOCK TABLE " + tables + " IN ACCESS EXCLUSIVE MODE NOWAIT")
+        await _require_no_pre_withdrawal_snapshots(
+            connection,
+            withdrawn.withdraw_xid,
+            selection.schemas,
+            control_schema=plan.schema,
+            withdraw_committed_at=withdrawn.withdraw_committed_at,
+        )
+        await _require_no_target_locks(connection, plan.relations)
+        await _set_local_lock_timeout_ms(connection, _DROP_LOCK_TIMEOUT_MS)
         await _retire(connection, plan.control, preparation_ids, selection, plan.relations)
 
 
-async def _execute_retirement(connection, control, schema, generations, expected_head, grant_capture_schemas):
+async def _execute_retirement(
+    connection, control, schema, generations, expected_head, grant_capture_schemas, *, drain_timeout_seconds=0.0
+):
     """Run lock-free two-phase retirement with automatic visibility restore if physical drop defers or fails."""
     async with _catalog_advisory_lock(connection, schema):
         async with connection.transaction(isolation="read_committed"):
@@ -1026,6 +1096,10 @@ async def _execute_retirement(connection, control, schema, generations, expected
             )
             withdrawn = await _withdraw_retiring_visibility(connection, plan, versions)
         try:
+            withdraw_committed_at = await connection.fetchval("SELECT clock_timestamp()")
+            withdrawn = replace(withdrawn, withdraw_committed_at=withdraw_committed_at)
+            if drain_timeout_seconds > 0:
+                await _drain_withdrawn_readers(connection, plan, withdrawn, drain_timeout_seconds)
             await _finalize_withdrawn_retirement(connection, plan, withdrawn)
         except BaseException:
             await _restore_withdrawn_visibility(connection, control, withdrawn)
@@ -1056,7 +1130,13 @@ async def select_retirable_network_generations(connection, *, keep_recent=2, con
 
 
 async def retire_superseded_network_generations(
-    connection, *, keep_recent=2, control_schema=None, execute=False, standing_grants=None
+    connection,
+    *,
+    keep_recent=2,
+    control_schema=None,
+    execute=False,
+    standing_grants=None,
+    drain_timeout_seconds=0.0,
 ):
     """List or retire published generations outside the newest keep_recent window."""
     _require(type(execute) is bool, "invalid_call")
@@ -1080,14 +1160,29 @@ async def retire_superseded_network_generations(
         control_schema=control_schema,
         execute=execute,
         standing_grants=standing_grants,
+        drain_timeout_seconds=drain_timeout_seconds,
     )
 
 
 async def retire_network_generations(
-    connection, *, generation_ids, expected_head, control_schema=None, execute=False, standing_grants=None
+    connection,
+    *,
+    generation_ids,
+    expected_head,
+    control_schema=None,
+    execute=False,
+    standing_grants=None,
+    drain_timeout_seconds=0.0,
 ):
     """List or atomically retire an explicit older batch. The administrative caller owns authorization."""
-    _require(not connection.is_in_transaction() and type(execute) is bool, "invalid_call")
+    _require(
+        not connection.is_in_transaction()
+        and type(execute) is bool
+        and type(drain_timeout_seconds) in (int, float)
+        and math.isfinite(drain_timeout_seconds)
+        and 0 <= drain_timeout_seconds <= 3600,
+        "invalid_call",
+    )
     _require(type(expected_head) is int and 0 < expected_head < 2**63, "head_invalid")
     _require(
         type(generation_ids) in (tuple, list)
@@ -1103,7 +1198,13 @@ async def retire_network_generations(
     try:
         if execute:
             selection = await _execute_retirement(
-                connection, control, schema, generations, expected_head, grant_capture_schemas
+                connection,
+                control,
+                schema,
+                generations,
+                expected_head,
+                grant_capture_schemas,
+                drain_timeout_seconds=float(drain_timeout_seconds),
             )
         else:
             async with connection.transaction(isolation="read_committed"):
@@ -1125,7 +1226,10 @@ async def _main(arguments):
         async with db.acquire_driver() as connection:
             if arguments.keep_recent is not None:
                 report = await retire_superseded_network_generations(
-                    connection, keep_recent=arguments.keep_recent, execute=arguments.execute
+                    connection,
+                    keep_recent=arguments.keep_recent,
+                    execute=arguments.execute,
+                    drain_timeout_seconds=arguments.drain_seconds,
                 )
             else:
                 report = await retire_network_generations(
@@ -1133,6 +1237,7 @@ async def _main(arguments):
                     generation_ids=arguments.generation,
                     expected_head=arguments.expected_head,
                     execute=arguments.execute,
+                    drain_timeout_seconds=arguments.drain_seconds,
                 )
     finally:
         await db.disconnect()
@@ -1148,11 +1253,19 @@ def main(argv=None):
         "--keep-recent", type=int, help="automatically select published generations older than the newest K"
     )
     parser.add_argument(
+        "--drain-seconds",
+        type=float,
+        default=0.0,
+        help="seconds to wait outside locks for in-flight pre-withdrawal readers before Phase 2 drop",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="withdraw publication visibility, then drop storage for all selected generations (safe to retry)",
     )
     arguments = parser.parse_args(argv)
+    if not math.isfinite(arguments.drain_seconds) or not 0 <= arguments.drain_seconds <= 3600:
+        parser.error("--drain-seconds must be between 0 and 3600")
     if arguments.keep_recent is not None:
         if arguments.generation is not None or arguments.expected_head is not None:
             parser.error("--keep-recent cannot be combined with --generation or --expected-head")

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import re
 from datetime import timedelta
 from typing import Any
@@ -23,7 +24,9 @@ from process.registry_fhir_catalog_retention import STALE_AFTER, retire_unpublis
 
 DEFAULT_KEEP_RECENT = 2
 DEFAULT_STALE_HOURS = int(STALE_AFTER.total_seconds() // 3600)
+DEFAULT_DRAIN_SECONDS = 30.0
 LOCK_TIMEOUT = "500ms"
+_REJECTED_PUBLICATION_RESULT_JSON = '{"error":{"code":"registry_publication_rejected"}}'
 _SWEEP_LOCK_PREFIX = "storage-retention-sweep:"
 _RETAINED_ADDRESS_REGEX = r"^entity_address_unified_(?:retained_[0-9a-f]{24}|prev_[0-9a-z_]+)$"
 _DIRECTORY_EDITION_REGEX = r"^directory_edition_[0-9a-f]{32}$"
@@ -112,6 +115,7 @@ async def _has_dropped_table_restrict(connection: Any, schema_name: str, table_n
 
 async def _drop_schema_objects_in_tx(connection: Any, schema_name: str) -> None:
     schema_ident = storage_identifier(schema_name)
+    await connection.execute(f"GRANT USAGE ON SCHEMA {schema_ident} TO CURRENT_USER")
     view_entries = await connection.fetch(
         "SELECT c.relname FROM pg_catalog.pg_class c "
         "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
@@ -241,8 +245,57 @@ async def _collect_referenced_tokens(connection: Any, control_ident: str) -> fro
     return frozenset(found_tokens)
 
 
+async def _sweep_expired_publication_requests(
+    connection: Any, control_schema: str, stale_after: timedelta, *, should_execute: bool
+) -> dict[str, Any]:
+    """Reject stale expired-lease running publication requests superseded by a newer serving head."""
+    control_ident = storage_identifier(control_schema)
+    control_table = f"{control_ident}.network_serving_control"
+    request_table = f"{control_ident}.registry_publication_request"
+    if not (await _has_relation(connection, control_table) and await _has_relation(connection, request_table)):
+        return {"state": "skipped", "reason": "control_table_missing", "request_ids": []}
+    head_generation = await connection.fetchval(f"SELECT generation_id FROM {control_table} WHERE id=1")
+    if head_generation is None:
+        return {"state": "skipped", "reason": "head_missing", "request_ids": []}
+    head_metadata = await connection.fetchval(f"SELECT metadata_generation FROM {control_table} WHERE id=1")
+    predicate = (
+        "state='running' AND lease_expires_at < clock_timestamp() - $1::interval AND ("
+        "(command_json->>'expected_serving_generation' ~ '^[0-9]+$' "
+        "AND (command_json->>'expected_serving_generation')::bigint < $2::bigint) "
+        "OR ($3::text IS NOT NULL AND command_json->>'expected_metadata_generation' IS NOT NULL "
+        "AND command_json->>'expected_metadata_generation' <> $3::text))"
+    )
+    if not should_execute:
+        entries = await connection.fetch(
+            f"SELECT request_id::text AS request_id FROM {request_table} WHERE {predicate} ORDER BY request_id",
+            stale_after,
+            head_generation,
+            head_metadata,
+        )
+        return {"state": "listed", "request_ids": [entry["request_id"] for entry in entries]}
+    try:
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL lock_timeout='{LOCK_TIMEOUT}'")
+            entries = await connection.fetch(
+                f"UPDATE {request_table} SET state='rejected',lease_id=NULL,lease_expires_at=NULL,"
+                f"result_json='{_REJECTED_PUBLICATION_RESULT_JSON}'::jsonb,updated_at=clock_timestamp() "
+                f"WHERE {predicate} RETURNING request_id::text AS request_id",
+                stale_after,
+                head_generation,
+                head_metadata,
+            )
+    except _DEFERRED_ERRORS:
+        return {"state": "deferred", "reason": "lock_busy", "request_ids": []}
+    return {"state": "retired", "request_ids": sorted(entry["request_id"] for entry in entries)}
+
+
 async def _sweep_network_generations(
-    connection: Any, control_schema: str, keep_recent: int, *, should_execute: bool
+    connection: Any,
+    control_schema: str,
+    keep_recent: int,
+    *,
+    drain_seconds: float = DEFAULT_DRAIN_SECONDS,
+    should_execute: bool,
 ) -> dict[str, Any]:
     control_ident = storage_identifier(control_schema)
     control_table = f"{control_ident}.network_serving_control"
@@ -261,6 +314,7 @@ async def _sweep_network_generations(
             keep_recent=keep_recent,
             control_schema=control_schema,
             execute=should_execute,
+            drain_timeout_seconds=drain_seconds,
         )
     except NetworkGenerationRetirementError as error:
         return {"state": "deferred", "reason": str(error)}
@@ -638,6 +692,7 @@ async def run_storage_retention_sweep(
     control_schema: str | None = None,
     keep_recent: int = DEFAULT_KEEP_RECENT,
     stale_after: timedelta = STALE_AFTER,
+    drain_seconds: float = DEFAULT_DRAIN_SECONDS,
     should_execute: bool = False,
 ) -> dict[str, Any]:
     """Run all non-blocking storage retention sweeps under a session advisory lock."""
@@ -649,11 +704,14 @@ async def run_storage_retention_sweep(
         return {"state": "sweep_already_running", "steps": {}}
     try:
         report_by_step: dict[str, Any] = {}
-        report_by_step["network_generations"] = await _sweep_network_generations(
-            connection, resolved_control, keep_recent, should_execute=should_execute
+        report_by_step["expired_publication_requests"] = await _sweep_expired_publication_requests(
+            connection, resolved_control, stale_after, should_execute=should_execute
         )
         report_by_step["unpublished_fhir_catalogs"] = await _sweep_unpublished_catalogs(
             connection, resolved_control, stale_after, should_execute=should_execute
+        )
+        report_by_step["network_generations"] = await _sweep_network_generations(
+            connection, resolved_control, keep_recent, drain_seconds=drain_seconds, should_execute=should_execute
         )
         report_by_step["superseded_published_catalogs"] = await _sweep_superseded_published_catalogs(
             connection, resolved_control, should_execute=should_execute
@@ -696,6 +754,7 @@ async def _run_sweep_cli(arguments: argparse.Namespace) -> dict[str, Any]:
                 control_schema=arguments.control_schema,
                 keep_recent=arguments.keep_recent,
                 stale_after=timedelta(hours=arguments.stale_hours),
+                drain_seconds=arguments.drain_seconds,
                 should_execute=arguments.execute,
             )
     finally:
@@ -719,12 +778,20 @@ def sweep_cli_entrypoint(argv: list[str] | None = None) -> None:
         default=DEFAULT_STALE_HOURS,
         help="minimum age in hours before unpublished catalogs or superseded directory editions are retired",
     )
+    parser.add_argument(
+        "--drain-seconds",
+        type=float,
+        default=DEFAULT_DRAIN_SECONDS,
+        help="seconds to wait outside locks for in-flight pre-withdrawal readers before dropping generations",
+    )
     parser.add_argument("--execute", action="store_true", help="drop eligible objects instead of listing them")
     arguments = parser.parse_args(argv)
     if arguments.keep_recent < 1:
         parser.error("--keep-recent must be at least 1")
     if arguments.stale_hours < 1:
         parser.error("--stale-hours must be at least 1")
+    if not math.isfinite(arguments.drain_seconds) or not 0 <= arguments.drain_seconds <= 3600:
+        parser.error("--drain-seconds must be between 0 and 3600")
     print(json.dumps(asyncio.run(_run_sweep_cli(arguments)), sort_keys=True))
 
 

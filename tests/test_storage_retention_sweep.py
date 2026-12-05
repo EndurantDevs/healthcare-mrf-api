@@ -30,6 +30,9 @@ class _FakeConnection:
         self.existing_relations = set(overrides.get("existing_relations") or ())
         self.has_active_request = overrides.get("has_active_request", False)
         self.head_generation = overrides.get("head_generation", 9)
+        self.head_metadata = overrides.get("head_metadata", "meta_head")
+        self.expired_request_ids = list(overrides.get("expired_request_ids") or ())
+        self.expired_request_locked = overrides.get("expired_request_locked", False)
         self.candidates = list(overrides.get("candidates") or ())
         self.inventory_tokens_by_table = dict(overrides.get("inventory_tokens_by_table") or {})
         self.catalog_schemas = list(overrides.get("catalog_schemas") or ())
@@ -77,7 +80,7 @@ class _FakeConnection:
         if "registry_publication_request" in sql:
             return self.has_active_request
         if "network_serving_control" in sql:
-            return self.head_generation
+            return self.head_metadata if "metadata_generation" in sql else self.head_generation
         if sweep._OPENADDRESSES_RECOVERY_REGEX in args:
             return self.has_openaddresses_recovery
         if "provider_directory_endpoint_dataset" in sql:
@@ -115,6 +118,10 @@ class _FakeConnection:
         self.statements.append(sql)
         if (catalog_rows := self._fetch_catalog_and_namespace(sql, args)) is not None:
             return catalog_rows
+        if "registry_publication_request" in sql and "lease_expires_at <" in sql:
+            if self.expired_request_locked:
+                raise asyncpg.LockNotAvailableError("busy")
+            return [{"request_id": request_id} for request_id in self.expired_request_ids]
         if "pg_catalog.pg_locks" in sql and "c.relname=ANY" in sql:
             return [{"relname": name} for name in args[1] if name in self.locked_tables]
         if "pg_catalog.pg_locks" in sql and "n.nspname=ANY" in sql:
@@ -525,6 +532,10 @@ def test_sweep_cli_validates_arguments_and_prints_json(monkeypatch, capsys):
         sweep.sweep_cli_entrypoint(["--keep-recent", "0"])
     with pytest.raises(SystemExit):
         sweep.sweep_cli_entrypoint(["--stale-hours", "0"])
+    with pytest.raises(SystemExit):
+        sweep.sweep_cli_entrypoint(["--drain-seconds", "-1"])
+    with pytest.raises(SystemExit):
+        sweep.sweep_cli_entrypoint(["--drain-seconds", "3601"])
 
     fake_connection = object()
 
@@ -537,7 +548,19 @@ def test_sweep_cli_validates_arguments_and_prints_json(monkeypatch, capsys):
     monkeypatch.setattr("db.connection.db", fake_db)
     monkeypatch.setattr(sweep, "run_storage_retention_sweep", run_mock)
 
-    sweep.sweep_cli_entrypoint(["--execute", "--keep-recent", "3", "--stale-hours", "24", "--control-schema", "reg"])
+    sweep.sweep_cli_entrypoint(
+        [
+            "--execute",
+            "--keep-recent",
+            "3",
+            "--stale-hours",
+            "24",
+            "--drain-seconds",
+            "15",
+            "--control-schema",
+            "reg",
+        ]
+    )
     output_by_field = json.loads(capsys.readouterr().out)
     assert output_by_field == {"state": "executed", "steps": {}}
     run_mock.assert_awaited_once_with(
@@ -546,10 +569,63 @@ def test_sweep_cli_validates_arguments_and_prints_json(monkeypatch, capsys):
         control_schema="reg",
         keep_recent=3,
         stale_after=timedelta(hours=24),
+        drain_seconds=15.0,
         should_execute=True,
     )
     fake_db.connect.assert_awaited_once()
     fake_db.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sweep_rejects_expired_requests_and_catalogs_before_generations(monkeypatch):
+    """Expired superseded requests and unpublished catalogs run before generation retirement."""
+    called_steps: list[str] = []
+
+    async def fake_catalogs(*_args, **_kwargs):
+        called_steps.append("unpublished_fhir_catalogs")
+        return {"state": "retired", "schemas": ["fhir_catalog_" + "a" * 32], "deferred": []}
+
+    async def fake_generations(*_args, **kwargs):
+        called_steps.append("network_generations")
+        assert kwargs["drain_timeout_seconds"] == 12.5
+        return {"state": "retired", "generation_ids": [1]}
+
+    monkeypatch.setattr(sweep, "retire_unpublished_fhir_catalog_candidates", fake_catalogs)
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", fake_generations)
+
+    expired_id = "11111111-1111-1111-1111-111111111111"
+    dry_conn = _FakeConnection(existing_relations=_full_relations(), expired_request_ids=[expired_id])
+    dry_report = await sweep.run_storage_retention_sweep(
+        dry_conn, control_schema="registry", drain_seconds=12.5, should_execute=False
+    )
+    assert list(dry_report["steps"].keys())[:3] == [
+        "expired_publication_requests",
+        "unpublished_fhir_catalogs",
+        "network_generations",
+    ]
+    assert dry_report["steps"]["expired_publication_requests"] == {"state": "listed", "request_ids": [expired_id]}
+    assert not any(sql.startswith("UPDATE") for sql in dry_conn.statements)
+
+    called_steps.clear()
+    exec_conn = _FakeConnection(existing_relations=_full_relations(), expired_request_ids=[expired_id])
+    exec_report = await sweep.run_storage_retention_sweep(
+        exec_conn, control_schema="registry", drain_seconds=12.5, should_execute=True
+    )
+    assert called_steps == ["unpublished_fhir_catalogs", "network_generations"]
+    assert exec_report["steps"]["expired_publication_requests"] == {"state": "retired", "request_ids": [expired_id]}
+    assert any(sql.startswith("UPDATE") and "registry_publication_rejected" in sql for sql in exec_conn.statements)
+
+    locked_conn = _FakeConnection(
+        existing_relations=_full_relations(), expired_request_ids=[expired_id], expired_request_locked=True
+    )
+    locked_report = await sweep.run_storage_retention_sweep(
+        locked_conn, control_schema="registry", drain_seconds=12.5, should_execute=True
+    )
+    assert locked_report["steps"]["expired_publication_requests"] == {
+        "state": "deferred",
+        "reason": "lock_busy",
+        "request_ids": [],
+    }
 
 
 @pytest.mark.asyncio
