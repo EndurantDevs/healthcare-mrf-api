@@ -46,6 +46,16 @@ from process import vsp_directory_integration as vsp_directory
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
 CENSUS_REQUEST_DEFERRED_ERROR = "source_request_cooldown"
+ONEUP_GATEWAY_HOST = "gateway.1up.health"
+THE_HEALTH_PLAN_API_BASE = f"https://{ONEUP_GATEWAY_HOST}/v1/thp/r4/public"
+THE_HEALTH_PLAN_RESOURCES = (
+    "InsurancePlan",
+    "Location",
+    "Organization",
+    "OrganizationAffiliation",
+    "Practitioner",
+    "PractitionerRole",
+)
 BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
@@ -56,6 +66,7 @@ BCBS_CHECKPOINT_API_BASES = (
     medica.API_BASE,
     univera.API_BASE,
     "https://gateway.1up.health/v1/global/r4/public",
+    THE_HEALTH_PLAN_API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -102,6 +113,7 @@ def full_refresh_page_counts(directory):
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
         univera.API_BASE: univera.PAGE_COUNT,
+        THE_HEALTH_PLAN_API_BASE: 100,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -134,6 +146,7 @@ def resource_timeout_mins(directory):
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
+        **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -700,8 +713,10 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["active"] += 1
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
+        # The 1upHealth gateway serves gzip; a 100-row page shrinks about sevenfold.
+        gzip_options = {"allow_gzip": True} if urllib.parse.urlsplit(url).hostname == ONEUP_GATEWAY_HOST else {}
         return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
+            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True, **gzip_options
         )
     finally:
         if observation is not None:

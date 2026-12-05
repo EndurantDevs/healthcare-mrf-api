@@ -146,3 +146,24 @@ async def test_peak_observes_admitted_sends_and_survives_a_failed_request():
     assert fetch_results[0] == "ok" and isinstance(fetch_results[1], TimeoutError)
     assert await selection.fetch_same_collection(directory, source_by_field, "last", timeout=1) == "ok"
     assert counts_by_state == {"active": 0, "peak": 2}
+
+
+@pytest.mark.asyncio
+async def test_same_collection_requests_gzip_only_from_the_oneup_gateway():
+    from process import provider_directory_source_selection as selection
+
+    gzip_by_url = {}
+
+    async def fetch(_session, url, **options):
+        gzip_by_url[url] = options.get("allow_gzip", False)
+        return "ok"
+
+    directory = SimpleNamespace(
+        _SOURCE_HTTP_PINNED_ANONYMOUS_SESSION=SimpleNamespace(get=object),
+        _fetch_json_with_source_session=fetch,
+    )
+    gateway_url = f"{selection.THE_HEALTH_PLAN_API_BASE}/Location?_count=100&_after=abc"
+    other_url = "https://api.example.test/r4/public/Location?_count=100"
+    for url in (gateway_url, other_url):
+        assert await selection.fetch_same_collection(directory, {}, url, timeout=1) == "ok"
+    assert gzip_by_url == {gateway_url: True, other_url: False}

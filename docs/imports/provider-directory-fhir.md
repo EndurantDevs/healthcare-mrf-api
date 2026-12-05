@@ -1778,6 +1778,15 @@ collections scan in parallel over byte-preserved server-issued `_after` cursors
 with 100-row page caps and durable checkpoints, and every `PractitionerRole` and
 `OrganizationAffiliation` already references the single typed `plannet-Network`
 Organization, so no network normalization is applied.
+The Health Plan Medicare (`the-health-plan`) public 1upHealth Plan-Net FHIR R4
+directory at `https://gateway.1up.health/v1/thp/r4/public` is scanned as the
+six-collection `A6` profile (`HealthcareService` and `Endpoint` return empty
+search sets) with the same cursor, page-cap, and checkpoint settings and six
+parallel collection scans; its roles, affiliations, and plans already reference a
+typed `plannet-Network` Organization, so no normalization is applied.
+Same-collection requests to the `gateway.1up.health` host ask for gzip. This
+entry covers the Medicare directory only; the plan's separate public Medicaid
+(`publicMHT`) and WV CHIP (`publicCHIP`) directories are not part of it.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
