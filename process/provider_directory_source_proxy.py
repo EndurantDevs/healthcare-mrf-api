@@ -141,6 +141,7 @@ def _is_proxy_403_block(directory, base, url) -> bool:
         return directory._has_fhir_continuation_query(url)
     for module in (
         directory.source_selection.bcbs_mi,
+        directory.source_selection.blue_shield_ca,
         directory.source_selection.excellus,
         directory.source_selection.medica,
         directory.source_selection.univera,
@@ -164,6 +165,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
+        directory.source_selection.blue_shield_ca.API_BASE,
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,
@@ -192,6 +194,7 @@ def _uses_proxy_gzip(directory, base: str | None) -> bool:
         directory.UHC_PROVIDER_DIRECTORY_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
+        directory.source_selection.blue_shield_ca.API_BASE,
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,

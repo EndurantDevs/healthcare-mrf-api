@@ -26,6 +26,7 @@ from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
+from process import provider_directory_blue_shield_ca as blue_shield_ca
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
 from process import provider_directory_countycare as countycare
@@ -50,6 +51,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
+    blue_shield_ca.API_BASE,
     *carefirst.API_BASES,
     countycare.API_BASE,
     excellus.API_BASE,
@@ -95,6 +97,7 @@ def full_refresh_page_counts(directory):
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
+        blue_shield_ca.API_BASE: blue_shield_ca.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
@@ -118,6 +121,10 @@ def resource_timeout_mins(directory):
         },
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
+        **{
+            (blue_shield_ca.API_BASE, resource_type): blue_shield_ca.REQUEST_TIMEOUT_SECONDS
+            for resource_type in blue_shield_ca.RESOURCES
+        },
         **{
             (base, resource_type): carefirst.REQUEST_TIMEOUT_SECONDS
             for base in carefirst.API_BASES
@@ -147,6 +154,8 @@ def pagination_start_url(directory, source, url):
     api_base = directory._canonical_base(source.get("canonical_api_base") or source.get("api_base"))
     if api_base == bcbs_minnesota.API_BASE:
         return bcbs_minnesota.start_url(directory, url)
+    if api_base == blue_shield_ca.API_BASE:
+        return blue_shield_ca.start_url(directory, url)
     position_pagination_bases = (
         directory.FHIR_OFFSET_PAGINATION_BASES
         | directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
@@ -423,7 +432,7 @@ def requires_verified_session(directory, source_record):
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE}
+        in {bcbs_minnesota.API_BASE, blue_shield_ca.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE}
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
@@ -449,6 +458,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         directory.uhc_scan.request_concurrency(directory, source_records),
         directory.anthem.request_concurrency(directory, source_records),
         bcbs_mi.request_concurrency(directory, source_records),
+        blue_shield_ca.request_concurrency(directory, source_records),
         excellus.request_concurrency(directory, source_records),
         medica.request_concurrency(directory, source_records),
         univera.request_concurrency(directory, source_records),
@@ -1232,6 +1242,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or bcbs_la.is_source(directory, source_record)
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
+        or blue_shield_ca.is_source(directory, source_record)
         or carefirst.is_source(directory, source_record)
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
@@ -1247,6 +1258,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_mi.is_source(directory, source_record):
         return await bcbs_mi.fetch_gzip_json(directory, source_record, url, timeout=timeout)
+    if blue_shield_ca.is_source(directory, source_record):
+        return await blue_shield_ca.fetch_json(directory, source_record, url, timeout=timeout)
     if carefirst.is_source(directory, source_record):
         return await carefirst.fetch_json(directory, source_record, url, timeout=timeout)
     if excellus.is_source(directory, source_record):
@@ -1596,6 +1609,8 @@ def normalize_resource_and_url(
     """Dispatch source-scoped resource and fullUrl normalization before FHIR parsing."""
     if source_id == bcbs_mi.SOURCE_ID:
         return bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == blue_shield_ca.SOURCE_ID:
+        return blue_shield_ca.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == medica.SOURCE_ID:
         return medica.normalize_resource_and_url(source_id, resource, resource_url)
     if carefirst.lob_for_source_id(source_id) is not None:
@@ -1612,6 +1627,8 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
     if carefirst.is_api_base(api_base):
         assert api_base is not None
         return carefirst.resolved_next_url(api_base, current_url, next_link)
+    if api_base == blue_shield_ca.API_BASE:
+        return blue_shield_ca.resolved_next_url(api_base, current_url, next_link)
     if api_base == medica.API_BASE:
         return medica.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
@@ -1632,6 +1649,10 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         )
         if blocked is not None:
             return blocked
+    if blue_shield_ca.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_blue_shield_ca_partition as bsca_partition
+
+        return await bsca_partition.maybe_fetch_resource_rows(directory, **request_fields)
     if medica.is_source(directory, request_fields["source_record"]):
         from process import provider_directory_medica_partition as medica_partition
 

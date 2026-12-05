@@ -683,9 +683,11 @@ def _request_slots_type(directory, source_record, url):
         return _OptumRequestSlots
     if directory._is_url_within_api_base(url, directory.anthem.API_BASE):
         return _AnthemRequestSlots
-    if directory._is_url_within_api_base(
-        url, directory.source_selection.bcbs_mi.API_BASE
-    ) or directory._is_url_within_api_base(url, directory.source_selection.medica.API_BASE):
+    if (
+        directory._is_url_within_api_base(url, directory.source_selection.bcbs_mi.API_BASE)
+        or directory._is_url_within_api_base(url, directory.source_selection.blue_shield_ca.API_BASE)
+        or directory._is_url_within_api_base(url, directory.source_selection.medica.API_BASE)
+    ):
         return _BcbsMiRequestSlots
     if (
         directory._is_url_within_api_base(url, directory.CIGNA_PROVIDER_DIRECTORY_BASE)

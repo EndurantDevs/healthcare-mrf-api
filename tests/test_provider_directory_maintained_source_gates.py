@@ -84,9 +84,9 @@ def _write_observations(tmp_path, observation_payload_by_kind):
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 60
+    assert report["maintained_source_count"] == 61
     assert report["ready"] is True
-    assert len(report["sources"]) == 60
+    assert len(report["sources"]) == 61
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
@@ -96,6 +96,7 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["bcbs-michigan"] == "pdfhir_2061c7c73aa5cc8c95a2fa1b"
     assert source_id_by_entry["bcbs-minnesota"] == "pdfhir_69fc4cc6c4ce23447dc03058"
     assert source_id_by_entry["bcbs-north-carolina"] == "pdfhir_c8ddf7fb760b7e5b87e592c3"
+    assert source_id_by_entry["blue-shield-ca"] == "pdfhir_d6444ea96f09f221567e10b6"
     assert source_id_by_entry["carefirst-mapd"] == "pdfhir_a1c7f84e185636a4848e8571"
     assert source_id_by_entry["carefirst-egwp"] == "pdfhir_fcd982558c3af5a5d741de09"
     assert source_id_by_entry["carefirst-dsnp"] == "pdfhir_742c39df275b6f9b7c28c315"
@@ -107,12 +108,13 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 61
+    assert table.count("\n") == 62
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",
         "bcbs-michigan",
         "bcbs-north-carolina",
+        "blue-shield-ca",
         "carefirst-mapd",
         "carefirst-egwp",
         "carefirst-dsnp",

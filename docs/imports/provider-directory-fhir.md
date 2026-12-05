@@ -1766,7 +1766,18 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The public Blue
+Shield of California and Promise Health Plan Plan-Net FHIR R4 directory
+(`blue-shield-ca`) covers all eight populated collections (`R8`) using gzipped
+100-row pages over stateless `_getpages`/`_pageId` JWE continuation links whose
+mandatory trailing slash before `?` is preserved, indexed-predicate partitions
+(`status` on `Endpoint` and `InsurancePlan`, `type`/`partof`/`endpoint` on
+`Organization`, `endpoint=Endpoint/BSCA-ENDPOINT` on `Location`,
+`HealthcareService`, `OrganizationAffiliation`, and `PractitionerRole`, and
+`gender` on `Practitioner`) to avoid unfiltered upstream timeouts, durable JWE
+cursor checkpoints, Western-hemisphere US `Location` longitude sign repair,
+checksum-validated BSCA `?NPI` identifier promotion, and 50-ID batched
+reference closure with confirmed HTTP 404 handling.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
