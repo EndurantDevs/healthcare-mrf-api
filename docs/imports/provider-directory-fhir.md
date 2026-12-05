@@ -1766,7 +1766,16 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. MMM Healthcare
+publishes two public 1upHealth Plan-Net FHIR R4 directories, Medicare Advantage
+(`mmm-medicare-advantage`, `/v1/mmm/r4/public-ma`) and MMM Multihealth Medicaid
+(`mmm-multihealth-medicaid`, `/v1/mmm/r4/public-mh`). Each exposes all eight
+`R8` collections with only `Endpoint` empty, and is read with gzipped 100-row
+pages, byte-preserved server-issued `_after`/`_offset` cursors, same-collection
+continuations, and durable checkpoints. `PractitionerRole` resources carry
+native `network-reference` extensions to typed network Organizations, so no
+canonical network is attached. Puerto Rico addresses use the `PR` state code
+and ZIP+4 postal codes, which the existing address normalization accepts.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

@@ -132,6 +132,7 @@ async def test_peak_observes_admitted_sends_and_survives_a_failed_request():
     directory = SimpleNamespace(
         _SOURCE_HTTP_PINNED_ANONYMOUS_SESSION=SimpleNamespace(get=object),
         _fetch_json_with_source_session=fetch,
+        _canonical_base=lambda base: base,
     )
     tasks = [
         asyncio.create_task(selection.fetch_same_collection(directory, source_by_field, url, timeout=1))
