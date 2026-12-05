@@ -1016,7 +1016,7 @@
     "auth_type": "none",
     "requires_registration": false,
     "last_validated_status": "valid",
-    "note": "Public Medica Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "note": "Public Medica Plan-Net FHIR R4 directory (MEDICAHEALTHPLANS_I/MEDICAHEALTHPLANS covering Medica, Dean Health Plan, and Prevea360) using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel type and offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
     "endpoint_insurance_plan": "https://medica.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
     "endpoint_location": "https://medica.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
     "endpoint_organization": "https://medica.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",

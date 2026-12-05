@@ -1725,13 +1725,15 @@ checksum-validated `HMSA-<NPI>` Organization IDs are projected to standard US
 NPI identifiers, flat `newpatients` extensions are normalized, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` are closed
 after completed scans. The public Medica Plan-Net FHIR R4 directory
-(`medica`) uses anonymous public `Subject-Token` headers, gzipped 100-row pages
-across its six populated collections (`A6`), validated root-relative `/v1/fhir`
-continuation links rewritten onto the canonical gateway base, deterministic
-normalization for non-FHIR insurer identifiers, swapped US `Location.position`
-coordinates and `Address(...)` debug text suffixes, durable offset- and
-network-partitioned checkpoints with explicit `_include` harvesting, false-empty
-HTTP 200 verification retries, and post-scan direct-GET reference closure.
+(`medica`, `MEDICAHEALTHPLANS_I`/`MEDICAHEALTHPLANS` covering Medica, Dean
+Health Plan, and Prevea360) uses anonymous public `Subject-Token` headers,
+gzipped 100-row pages across its six populated collections (`A6`), validated
+root-relative `/v1/fhir` continuation links rewritten onto the canonical gateway
+base, deterministic normalization for non-FHIR insurer identifiers, swapped US
+`Location.position` coordinates and `Address(...)` debug text suffixes, durable
+type- and offset-partitioned checkpoints with explicit `_include` harvesting,
+false-empty HTTP 200 verification retries, and post-scan direct-GET reference
+closure.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

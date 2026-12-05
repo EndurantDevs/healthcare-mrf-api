@@ -1,9 +1,8 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Network discovery, smart mega-network cover planning, and compact-v2 pre-prep for Medica."""
+"""Network seeding, offset-partition planning, and compact-v2 pre-prep for Medica."""
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import logging
 from dataclasses import dataclass
@@ -13,24 +12,9 @@ from process import provider_directory_medica as medica
 
 _LOGGER = logging.getLogger(__name__)
 _COMPACT_V2_CHUNK_ROWS = 4_096
-_MEGA_NETWORK_THRESHOLD = 200_000
-_MEGA_SAMPLE_OFFSETS = (0.0, 0.25, 0.50, 0.75, 0.999)
-_UNFILTERED_SAMPLE_OFFSETS = (
-    0,
-    250_000,
-    500_000,
-    750_000,
-    1_000_000,
-    1_250_000,
-    1_500_000,
-    1_750_000,
-    2_000_000,
-    2_250_000,
-)
 _MAX_ORG_TYPE_CEILING = medica.WINDOW_SIZE * 32
 _MAX_AFFILIATION_CEILING = medica.WINDOW_SIZE * 200
-_MAX_ROLE_NETWORK_CEILING = medica.WINDOW_SIZE * 200
-_NETWORK_EXTENSION_SUFFIX = "network-reference"
+_MAX_ROLE_CEILING = medica.WINDOW_SIZE * 320
 
 
 @dataclass(frozen=True)
@@ -390,8 +374,6 @@ async def initialize_organization_plan(
     network_entries, network_raw_ids, failure = await discover_networks(runner)
     if failure is not None or network_entries is None or network_raw_ids is None:
         return None, [], failure
-    async with runner.runtime.network_ids_lock:
-        runner.runtime.discovered_network_raw_ids = list(network_raw_ids)
     seed_rows, seed_failure = await fetch_organization_seeds(runner, network_entries)
     if seed_failure is not None or seed_rows is None:
         return None, [], seed_failure
@@ -440,259 +422,52 @@ async def initialize_organization_plan(
     return plan_by_field, seed_rows, None
 
 
-async def initialize_affiliation_plan(runner: Any) -> tuple[dict[str, Any] | None, Any]:
-    """Build one unfiltered offset-partitioned OrganizationAffiliation scan plan."""
+async def _initialize_unfiltered_plan(
+    runner: Any,
+    *,
+    resource_type: str,
+    prefix: str,
+    max_ceiling: int,
+) -> tuple[dict[str, Any] | None, Any]:
+    """Build one unfiltered offset-partitioned scan plan from Bundle.total or ceiling probe."""
     ceiling, failure = await _resolve_ceiling(
         runner,
-        resource_type="OrganizationAffiliation",
-        max_ceiling=_MAX_AFFILIATION_CEILING,
-        cursor_prefix="oa",
+        resource_type=resource_type,
+        max_ceiling=max_ceiling,
+        cursor_prefix=prefix,
     )
     if failure is not None or ceiling is None:
         return None, failure
     partitions = medica.build_offset_partitions(
-        prefix="oa",
+        prefix=prefix,
         ceiling=max(medica.WINDOW_SIZE, ceiling),
         window_size=medica.WINDOW_SIZE,
     )
     plan_by_field = {
         "version": 1,
-        "resource_type": "OrganizationAffiliation",
+        "resource_type": resource_type,
         "page_count": runner.effective_page_count,
         "partitions": partitions,
     }
-    _LOGGER.info("Medica OrganizationAffiliation plan ready: total=%s partitions=%s", ceiling, len(partitions))
+    _LOGGER.info("Medica %s plan ready: total=%s partitions=%s", resource_type, ceiling, len(partitions))
     return plan_by_field, None
 
 
-def _role_network_raw_ids(resource: dict[str, Any]) -> set[str]:
-    network_ids: set[str] = set()
-    for extension in resource.get("extension") or ():
-        if not isinstance(extension, dict):
-            continue
-        ext_url = extension.get("url")
-        if not isinstance(ext_url, str) or not ext_url.endswith(_NETWORK_EXTENSION_SUFFIX):
-            continue
-        value_ref = extension.get("valueReference")
-        ref_str = value_ref.get("reference") if isinstance(value_ref, dict) else None
-        if isinstance(ref_str, str) and "/" in ref_str:
-            network_id = ref_str.rsplit("/", 1)[-1].strip()
-            if network_id:
-                network_ids.add(network_id)
-    return network_ids
-
-
-def select_mega_network_cover(
-    mega_totals: dict[str, int],
-    sampled_rows: list[tuple[str, set[str]]],
-) -> list[str]:
-    """Select a minimal deterministic cover of mega networks covering every sampled role."""
-    candidate_ids = sorted(mega_totals, key=lambda nid: (-mega_totals[nid], nid))
-    if not candidate_ids:
-        return []
-    remaining_samples = [(owner_id, nets) for owner_id, nets in sampled_rows if nets]
-    selected_ids: list[str] = []
-    selected_set: set[str] = set()
-    while remaining_samples:
-        hits_by_network: dict[str, int] = {}
-        for _owner_id, nets in remaining_samples:
-            for network_id in nets:
-                if network_id in mega_totals and network_id not in selected_set:
-                    hits_by_network[network_id] = hits_by_network.get(network_id, 0) + 1
-        if not hits_by_network:
-            for owner_id, _nets in remaining_samples:
-                if owner_id not in selected_set:
-                    selected_ids.append(owner_id)
-                    selected_set.add(owner_id)
-            break
-        best_id = max(
-            hits_by_network,
-            key=lambda nid: (hits_by_network[nid], mega_totals.get(nid, 0), nid),
-        )
-        selected_ids.append(best_id)
-        selected_set.add(best_id)
-        remaining_samples = [(owner_id, nets) for owner_id, nets in remaining_samples if best_id not in nets]
-    if not selected_ids:
-        return candidate_ids
-    return selected_ids
-
-
-async def _sample_mega_network(
-    runner: Any,
-    network_raw_id: str,
-    total_rows: int,
-) -> tuple[list[tuple[str, set[str]]], Any]:
-    """Sample multiple offsets of one mega network to measure cross-network coverage."""
-    sampled_rows: list[tuple[str, set[str]]] = []
-    offsets = sorted(
-        {
-            min(max(0, total_rows - runner.effective_page_count), int(total_rows * ratio))
-            for ratio in _MEGA_SAMPLE_OFFSETS
-        }
+async def initialize_affiliation_plan(runner: Any) -> tuple[dict[str, Any] | None, Any]:
+    """Build one unfiltered offset-partitioned OrganizationAffiliation scan plan."""
+    return await _initialize_unfiltered_plan(
+        runner,
+        resource_type="OrganizationAffiliation",
+        prefix="oa",
+        max_ceiling=_MAX_AFFILIATION_CEILING,
     )
-    for sample_index, offset in enumerate(offsets):
-        sample_url = medica.build_partition_url(
-            "PractitionerRole",
-            offset=offset,
-            page_count=runner.effective_page_count,
-            network_raw_id=network_raw_id,
-            include_related=False,
-        )
-        outcome = await runner._fetch_url(
-            sample_url,
-            cursor_key=f"mega-sample:{network_raw_id}:{sample_index}",
-            is_data_page=True,
-        )
-        runner.source_fetch_elapsed_ms += outcome.elapsed_ms
-        if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
-            return [], outcome
-        for entry in runner.directory._bundle_entries(outcome.bundle):
-            resource = entry.get("resource")
-            if isinstance(resource, dict) and resource.get("resourceType") == "PractitionerRole":
-                nets = _role_network_raw_ids(resource)
-                nets.add(network_raw_id)
-                sampled_rows.append((network_raw_id, nets))
-    return sampled_rows, None
-
-
-async def _probe_role_totals(
-    runner: Any,
-    network_raw_ids: list[str],
-) -> tuple[dict[str, int] | None, Any]:
-    totals_by_network: dict[str, int] = {}
-    failures: list[Any] = []
-
-    async def _probe_one(network_raw_id: str) -> None:
-        if failures or runner.stop_event.is_set():
-            return
-        code = network_raw_id.split("network-", 1)[-1]
-        ceiling, err = await _resolve_ceiling(
-            runner,
-            resource_type="PractitionerRole",
-            network_raw_id=network_raw_id,
-            max_ceiling=_MAX_ROLE_NETWORK_CEILING,
-            cursor_prefix=f"pr-net-{code}",
-        )
-        if err is not None or ceiling is None:
-            if err is not None:
-                failures.append(err)
-            return
-        totals_by_network[network_raw_id] = ceiling
-
-    await asyncio.gather(*(_probe_one(raw_id) for raw_id in network_raw_ids))
-    if failures:
-        return None, failures[0]
-    return totals_by_network, None
-
-
-async def _sample_unfiltered_roles(
-    runner: Any,
-    regional_set: set[str],
-    totals_by_mega: dict[str, int],
-) -> list[tuple[str, set[str]]]:
-    """Cross-check unfiltered PractitionerRole pages for mega-only roles."""
-    sampled_rows: list[tuple[str, set[str]]] = []
-
-    async def _sample_offset(offset: int) -> None:
-        if runner.stop_event.is_set():
-            return
-        sample_url = medica.build_partition_url(
-            "PractitionerRole",
-            offset=offset,
-            page_count=runner.effective_page_count,
-            include_related=False,
-        )
-        outcome = await runner._fetch_url(sample_url, cursor_key=f"unfilt-sample:{offset}", is_data_page=True)
-        runner.source_fetch_elapsed_ms += outcome.elapsed_ms
-        if outcome.status_code != 200 or outcome.error or outcome.bundle is None:
-            return
-        for entry in runner.directory._bundle_entries(outcome.bundle):
-            resource = entry.get("resource")
-            if not isinstance(resource, dict) or resource.get("resourceType") != "PractitionerRole":
-                continue
-            nets = _role_network_raw_ids(resource)
-            if nets & regional_set:
-                continue
-            mega_nets = nets & set(totals_by_mega)
-            if mega_nets:
-                owner = max(mega_nets, key=lambda nid: (totals_by_mega[nid], nid))
-                sampled_rows.append((owner, mega_nets))
-
-    await asyncio.gather(*(_sample_offset(offset) for offset in _UNFILTERED_SAMPLE_OFFSETS))
-    return sampled_rows
-
-
-async def _select_role_networks(
-    runner: Any,
-    totals_by_network: dict[str, int],
-) -> tuple[list[str] | None, Any]:
-    regional_ids = [nid for nid, total in totals_by_network.items() if 0 < total <= _MEGA_NETWORK_THRESHOLD]
-    totals_by_mega = {nid: total for nid, total in totals_by_network.items() if total > _MEGA_NETWORK_THRESHOLD}
-    if not totals_by_mega:
-        return regional_ids, None
-    sampled_rows: list[tuple[str, set[str]]] = []
-    failures: list[Any] = []
-
-    async def _sample_one(network_raw_id: str, total_rows: int) -> None:
-        if failures or runner.stop_event.is_set():
-            return
-        rows, err = await _sample_mega_network(runner, network_raw_id, total_rows)
-        if err is not None:
-            failures.append(err)
-            return
-        sampled_rows.extend(rows)
-
-    await asyncio.gather(*(_sample_one(nid, total) for nid, total in totals_by_mega.items()))
-    if failures:
-        return None, failures[0]
-    sampled_rows.extend(await _sample_unfiltered_roles(runner, set(regional_ids), totals_by_mega))
-    selected_mega = select_mega_network_cover(totals_by_mega, sampled_rows)
-    _LOGGER.info(
-        "Medica PractitionerRole mega cover: total_mega=%s selected_mega=%s regional=%s",
-        len(totals_by_mega),
-        selected_mega,
-        len(regional_ids),
-    )
-    return [*selected_mega, *regional_ids], None
 
 
 async def initialize_role_plan(runner: Any) -> tuple[dict[str, Any] | None, Any]:
-    """Build PractitionerRole partitions covering all regional networks and a minimal mega cover."""
-    network_raw_ids, failure = await runner._get_network_raw_ids()
-    if failure is not None or network_raw_ids is None:
-        return None, failure
-    totals_by_network, probe_failure = await _probe_role_totals(runner, network_raw_ids)
-    if probe_failure is not None or totals_by_network is None:
-        return None, probe_failure
-    selected_networks, cover_failure = await _select_role_networks(runner, totals_by_network)
-    if cover_failure is not None or selected_networks is None:
-        return None, cover_failure
-    ordered_networks = sorted(
-        selected_networks,
-        key=lambda nid: (-totals_by_network.get(nid, 0), nid),
+    """Build one unfiltered offset-partitioned PractitionerRole scan plan."""
+    return await _initialize_unfiltered_plan(
+        runner,
+        resource_type="PractitionerRole",
+        prefix="pr",
+        max_ceiling=_MAX_ROLE_CEILING,
     )
-    partitions: list[dict[str, Any]] = []
-    for network_raw_id in ordered_networks:
-        code = network_raw_id.split("network-", 1)[-1]
-        partitions.extend(
-            medica.build_offset_partitions(
-                prefix=f"net-{code}",
-                network_raw_id=network_raw_id,
-                ceiling=max(medica.WINDOW_SIZE, totals_by_network.get(network_raw_id, medica.WINDOW_SIZE)),
-                window_size=medica.WINDOW_SIZE,
-            )
-        )
-    if not partitions:
-        return None, None
-    plan_by_field = {
-        "version": 1,
-        "resource_type": "PractitionerRole",
-        "page_count": runner.effective_page_count,
-        "partitions": partitions,
-    }
-    _LOGGER.info(
-        "Medica PractitionerRole plan ready: selected_networks=%s partitions=%s",
-        len(ordered_networks),
-        len(partitions),
-    )
-    return plan_by_field, None

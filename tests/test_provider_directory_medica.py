@@ -173,13 +173,13 @@ class _OrgScanStub:
                 "active": True,
                 "type": [{"coding": [{"code": "ntwk"}]}],
                 "name": "Choice National",
-                "partOf": {"reference": "Organization/insurer-MEDICA_I"},
+                "partOf": {"reference": "Organization/insurer-MEDICAHEALTHPLANS_I"},
             }
             return 200, _bundle([net_org_by_field], total=1), None, 50
         if org_type == "payer":
             payer_org_by_field = {
                 "resourceType": "Organization",
-                "id": "insurer-MEDICA_I",
+                "id": "insurer-MEDICAHEALTHPLANS_I",
                 "active": True,
                 "type": [{"coding": [{"code": "payer"}]}],
                 "name": "Medica",
@@ -240,58 +240,42 @@ def _affiliation_stub(url: str):
     return 200, _bundle([], total=2), None, 40
 
 
-def _role_scan_stub(url: str):
-    parsed = urlsplit(url)
-    params_by_name = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    if parsed.path.endswith("/Organization") and params_by_name.get("type") == "ntwk":
-        orgs = [
-            {"resourceType": "Organization", "id": "network-MEGA1", "active": True, "name": "Mega 1"},
-            {"resourceType": "Organization", "id": "network-MEGA2", "active": True, "name": "Mega 2"},
-            {"resourceType": "Organization", "id": "network-REG1", "active": True, "name": "Reg 1"},
-        ]
-        return 200, _bundle(orgs, total=3), None, 40
-    net = (params_by_name.get("network") or "").replace("Organization/", "")
-    count = int(params_by_name.get("_count", "100"))
-    offset = int(params_by_name.get("_getpagesoffset", "0"))
-    if not net:
-        role_sample = _sample_role("pr-m1", ["network-MEGA1", "network-MEGA2"], "p-1", "l-1")
-        return 200, _bundle([role_sample], total=4), None, 40
-    if net in {"network-MEGA1", "network-MEGA2"}:
-        return _role_mega_page(count, offset)
-    if net == "network-REG1":
+class _UnfilteredRoleScanStub:
+    def __init__(self) -> None:
+        self.tail_empty_calls = 0
+
+    def __call__(self, url: str):
+        parsed = urlsplit(url)
+        params_by_name = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        assert "network" not in params_by_name
+        count = int(params_by_name.get("_count", "100"))
+        offset = int(params_by_name.get("_getpagesoffset", "0"))
         if count == 1 and offset == 0:
-            return 200, _bundle([_sample_role("pr-r1", ["network-REG1"], "p-4", "l-4")], total=1), None, 40
-        reg_entries = [
-            _sample_role("pr-r1", ["network-REG1"], "p-4", "l-4"),
-            {"resourceType": "Practitioner", "id": "p-4", "active": True, "name": [{"family": "Four"}]},
-            {"resourceType": "Location", "id": "l-4", "status": "active", "name": "L4"},
-        ]
-        return 200, _bundle(reg_entries, total=1), None, 50
-    return 404, None, None, 20
-
-
-def _role_mega_page(count: int, offset: int):
-    mega_nets = ["network-MEGA1", "network-MEGA2"]
-    if count == 1 and offset == 0:
-        return 200, _bundle([_sample_role("pr-m1", mega_nets, "p-1", "l-1")], total=3), None, 40
-    if offset == 0:
-        first_entries = [
-            _sample_role("pr-m1", mega_nets, "p-1", "l-1"),
-            _sample_role("pr-m2", mega_nets, "p-2", "l-2"),
-            {"resourceType": "Practitioner", "id": "p-1", "active": True, "name": [{"family": "One"}]},
-            {"resourceType": "Practitioner", "id": "p-2", "active": True, "name": [{"family": "Two"}]},
-            {"resourceType": "Location", "id": "l-1", "status": "active", "name": "L1"},
-            {"resourceType": "Location", "id": "l-2", "status": "active", "name": "L2"},
-        ]
-        return 200, _bundle(first_entries, total=3), None, 60
-    if offset == 2:
-        second_entries = [
-            _sample_role("pr-m3", mega_nets, "p-3", "l-3"),
-            {"resourceType": "Practitioner", "id": "p-3", "active": True, "name": [{"family": "Three"}]},
-            {"resourceType": "Location", "id": "l-3", "status": "active", "name": "L3"},
-        ]
-        return 200, _bundle(second_entries, total=3), None, 60
-    return 200, _bundle([], total=3), None, 30
+            return 200, _bundle([_sample_role("pr-1", ["network-CNAT"], "p-1", "l-1")], total=4), None, 40
+        if offset == 0:
+            first_entries = [
+                _sample_role("pr-1", ["network-CNAT"], "p-1", "l-1"),
+                _sample_role("pr-2", ["network-CNAT"], "p-2", "l-2"),
+                {"resourceType": "Practitioner", "id": "p-1", "active": True, "name": [{"family": "One"}]},
+                {"resourceType": "Practitioner", "id": "p-2", "active": True, "name": [{"family": "Two"}]},
+                {"resourceType": "Location", "id": "l-1", "status": "active", "name": "L1"},
+                {"resourceType": "Location", "id": "l-2", "status": "active", "name": "L2"},
+            ]
+            next_url = "/v1/fhir/PractitionerRole?_count=2&_getpagesoffset=2"
+            return 200, _bundle(first_entries, total=4, next_url=next_url), None, 60
+        if offset == 2:
+            second_entries = [
+                _sample_role("pr-3", ["network-DEAN"], "p-3", "l-3"),
+                _sample_role("pr-4", ["network-P360"], "p-4", "l-4"),
+                {"resourceType": "Practitioner", "id": "p-3", "active": True, "name": [{"family": "Three"}]},
+                {"resourceType": "Practitioner", "id": "p-4", "active": True, "name": [{"family": "Four"}]},
+                {"resourceType": "Location", "id": "l-3", "status": "active", "name": "L3"},
+                {"resourceType": "Location", "id": "l-4", "status": "active", "name": "L4"},
+            ]
+            next_url = "/v1/fhir/PractitionerRole?_count=2&_getpagesoffset=4"
+            return 200, _bundle(second_entries, total=4, next_url=next_url), None, 80
+        self.tail_empty_calls += 1
+        return 200, _bundle([], total=4), None, 5200
 
 
 def test_baked_seed_and_catalog_match_a6_profile(carrier_seed, carrier_source):
@@ -342,8 +326,8 @@ def test_parse_fhir_resource_normalizes_insurer_id_coordinates_and_address_text(
         "id": "insuranceplan-736UMA",
         "status": "active",
         "name": "Medica Sample Plan",
-        "ownedBy": {"reference": "Organization/insurer-MEDICA_I"},
-        "administeredBy": {"reference": "Organization/insurer-MEDICA_I"},
+        "ownedBy": {"reference": "Organization/insurer-MEDICAHEALTHPLANS_I"},
+        "administeredBy": {"reference": "Organization/insurer-MEDICAHEALTHPLANS_I"},
         "network": [{"reference": "Organization/network-CNAT"}],
     }
     parsed_plan = directory.parse_fhir_resource(
@@ -352,13 +336,13 @@ def test_parse_fhir_resource_normalizes_insurer_id_coordinates_and_address_text(
     assert parsed_plan is not None
     plan_model, plan_row = parsed_plan
     assert plan_model is directory.ProviderDirectoryInsurancePlan
-    norm_insurer_id = medica.normalize_id("insurer-MEDICA_I")
+    norm_insurer_id = medica.normalize_id("insurer-MEDICAHEALTHPLANS_I")
     assert FHIR_ID_RE.fullmatch(norm_insurer_id)
-    assert medica.raw_id_for_fetch(norm_insurer_id) == "insurer-MEDICA_I"
+    assert medica.raw_id_for_fetch(norm_insurer_id) == "insurer-MEDICAHEALTHPLANS_I"
     assert plan_row["owned_by_ref"] == f"Organization/{norm_insurer_id}"
     assert plan_row["administered_by_ref"] == f"Organization/{norm_insurer_id}"
     assert plan_row["network_refs"] == ["Organization/network-CNAT"]
-    assert plan_by_field["ownedBy"]["reference"] == "Organization/insurer-MEDICA_I"
+    assert plan_by_field["ownedBy"]["reference"] == "Organization/insurer-MEDICAHEALTHPLANS_I"
 
     location_by_field = {
         "resourceType": "Location",
@@ -444,7 +428,10 @@ async def test_fetch_json_caches_public_subject_token_and_refreshes_on_401(monke
 
         def post(self, url, **kwargs):
             token_calls.append(url)
-            assert json.loads(kwargs["data"].decode("utf-8")) == {"insurerCode": "MEDICA_I", "brandCode": "MEDICA"}
+            assert json.loads(kwargs["data"].decode("utf-8")) == {
+                "insurerCode": "MEDICAHEALTHPLANS_I",
+                "brandCode": "MEDICAHEALTHPLANS",
+            }
             return _FakeResp(tokens.pop(0))
 
     async def fake_fetch_session(_session, _url, **kwargs):
@@ -506,7 +493,13 @@ async def test_organization_scan_seeds_payer_and_networks_and_handles_false_empt
     assert harness.cancel_checks
     assert org_stub.prvgrp_tail_calls == 3
     org_ids = {rid for rt, rid in harness.persisted_records if rt == "Organization"}
-    assert org_ids == {"network-CNAT", medica.normalize_id("insurer-MEDICA_I"), "org-p1", "org-p2", "org-f1"}
+    assert org_ids == {
+        "network-CNAT",
+        medica.normalize_id("insurer-MEDICAHEALTHPLANS_I"),
+        "org-p1",
+        "org-p2",
+        "org-f1",
+    }
 
 
 @pytest.mark.asyncio
@@ -540,34 +533,28 @@ async def test_affiliation_scan_harvests_included_locations_and_organizations(mo
     }
 
 
-def test_select_mega_network_cover_picks_minimal_deterministic_cover():
-    totals_by_mega = {
-        "network-CNAT": 2_250_000,
-        "network-035": 1_490_000,
-        "network-036": 1_480_000,
-        "network-UMR1": 1_400_000,
-    }
-    sampled_rows = [
-        ("network-CNAT", {"network-CNAT"}),
-        ("network-035", {"network-035", "network-UMR1"}),
-        ("network-UMR1", {"network-035", "network-UMR1"}),
-        ("network-036", {"network-036", "network-035"}),
-    ]
-    cover = medica_plan.select_mega_network_cover(totals_by_mega, sampled_rows)
-    assert cover == ["network-035", "network-CNAT"]
-    assert medica_plan.select_mega_network_cover(totals_by_mega, []) == sorted(
-        totals_by_mega, key=lambda nid: (-totals_by_mega[nid], nid)
+def test_build_offset_partitions_shrinks_windows_past_deep_threshold():
+    partitions = medica.build_offset_partitions(
+        prefix="pr",
+        ceiling=3_700_000,
+        window_size=25_000,
+        deep_threshold=1_500_000,
+        deep_window_size=10_000,
     )
+    assert len(partitions) == 60 + 220
+    assert partitions[0]["st"] == 0 and partitions[0]["en"] == 25_000
+    assert partitions[60]["st"] == 1_500_000 and partitions[60]["en"] == 1_510_000
+    assert partitions[-1]["st"] == 3_690_000 and partitions[-1]["en"] is None
+    assert all("n" not in part and "t" not in part for part in partitions)
 
 
 @pytest.mark.asyncio
-async def test_role_scan_selects_mega_cover_and_resumes_from_checkpoint(monkeypatch, carrier_source):
+async def test_role_scan_uses_unfiltered_offset_windows_and_resumes_from_checkpoint(monkeypatch, carrier_source):
     monkeypatch.setenv(medica.CONCURRENCY_ENV, "2")
     monkeypatch.setattr(medica, "WINDOW_SIZE", 2)
     monkeypatch.setattr(medica, "PAGE_COUNT", 2)
-    monkeypatch.setattr(medica_plan, "_MEGA_NETWORK_THRESHOLD", 2)
-    monkeypatch.setattr(medica_plan, "_UNFILTERED_SAMPLE_OFFSETS", (0,))
-    harness = _FakePartitionHarness(_role_scan_stub)
+    role_stub = _UnfilteredRoleScanStub()
+    harness = _FakePartitionHarness(role_stub)
     harness.install(monkeypatch)
     fetch_outcome = await medica_partition.maybe_fetch_resource_rows(
         directory,
@@ -585,13 +572,17 @@ async def test_role_scan_selects_mega_cover_and_resumes_from_checkpoint(monkeypa
     )
     assert fetch_outcome is not None and fetch_outcome.complete is True
     plan = harness.saved.completeness[medica.PARTITION_PLAN_KEY]
-    assert {part["n"] for part in plan["partitions"]} == {"network-MEGA2", "network-REG1"}
+    assert [part["id"] for part in plan["partitions"]] == ["pr:w0", "pr:w1"]
+    assert all("n" not in part for part in plan["partitions"])
+    assert role_stub.tail_empty_calls == 2
     assert {rid for rt, rid in harness.persisted_records if rt == "PractitionerRole"} == {
-        "pr-m1",
-        "pr-m2",
-        "pr-m3",
-        "pr-r1",
+        "pr-1",
+        "pr-2",
+        "pr-3",
+        "pr-4",
     }
+    assert {rid for rt, rid in harness.persisted_records if rt == "Practitioner"} == {"p-1", "p-2", "p-3", "p-4"}
+    assert {rid for rt, rid in harness.persisted_records if rt == "Location"} == {"l-1", "l-2", "l-3", "l-4"}
 
     harness.urls.clear()
     resumed = await medica_partition.maybe_fetch_resource_rows(
@@ -618,8 +609,13 @@ async def _fake_stored_rows(_dir, _ds, resource_type):
 
 async def _fake_repair_fetch(_source, url, *, timeout):
     _ = timeout
-    if url.endswith("/Organization/insurer-MEDICA_I"):
-        org_by_field = {"resourceType": "Organization", "id": "insurer-MEDICA_I", "active": True, "name": "Medica"}
+    if url.endswith("/Organization/insurer-MEDICAHEALTHPLANS_I"):
+        org_by_field = {
+            "resourceType": "Organization",
+            "id": "insurer-MEDICAHEALTHPLANS_I",
+            "active": True,
+            "name": "Medica",
+        }
         return 200, org_by_field, None, 30
     if url.endswith("/Practitioner/prac-miss"):
         prac_by_field = {
@@ -638,7 +634,7 @@ async def _fake_repair_fetch(_source, url, *, timeout):
 async def test_close_references_repairs_missing_nodes_and_fails_on_unresolved(monkeypatch, carrier_source):
     source_by_field = {**carrier_source, "_endpoint_dataset_id": "ds-medica"}
     persisted_rows: list[tuple[str, str]] = []
-    norm_insurer = medica.normalize_id("insurer-MEDICA_I")
+    norm_insurer = medica.normalize_id("insurer-MEDICAHEALTHPLANS_I")
     missing_rounds = [
         [("Organization", norm_insurer), ("Practitioner", "prac-miss"), ("Location", "loc-404")],
         [],

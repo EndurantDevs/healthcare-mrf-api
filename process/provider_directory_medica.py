@@ -23,9 +23,9 @@ TOKEN_URL = "https://medica.healthsparq.com/api/healthsparq-public-login-service
 DOC_URL = "https://medica.healthsparq.com/api/provider-fhir-service/v3/api-docs"
 SOURCE_ID = "pdfhir_51093e0848c72ff8828935ec"
 ENDPOINT_ID = "885af9c6cb77ea826c8925ae583df419a1975b8e5e1c5ae7a0062dda561bc723"
-INSURER_CODE = "MEDICA_I"
-BRAND_CODE = "MEDICA"
-INSURER_RAW_IDS = ("insurer-MEDICA_I",)
+INSURER_CODE = "MEDICAHEALTHPLANS_I"
+BRAND_CODE = "MEDICAHEALTHPLANS"
+INSURER_RAW_IDS = ("insurer-MEDICAHEALTHPLANS_I",)
 
 RESOURCES = (
     "InsurancePlan",
@@ -132,7 +132,7 @@ _LIST_REF_FIELDS = (
     "endpoint",
 )
 _MAX_RAW_ID_CACHE = 50_000
-_KNOWN_NON_FHIR_RAW_IDS = ("insurer-MEDICA_I",)
+_KNOWN_NON_FHIR_RAW_IDS = ("insurer-MEDICAHEALTHPLANS_I",)
 _KNOWN_RAW_ID_BY_NORMALIZED: dict[str, str] = {}
 _RAW_ID_BY_NORMALIZED: dict[str, str] = {}
 _TOKEN_STATE_BY_LOOP: dict[int, dict[str, Any]] = {}
