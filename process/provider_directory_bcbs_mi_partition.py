@@ -29,7 +29,7 @@ _DEEP_OFFSET_THRESHOLD = 1_000_000
 _DEEP_OFFSET_SUSPECT_TIMEOUT_MS = 12_000
 _JWT_REFRESH_AGE_SECONDS = 45 * 60.0
 _MAX_COMMIT_BATCH_ROWS = 12_000
-_WORKER_FLUSH_THRESHOLD_ROWS = 1_200
+_WORKER_FLUSH_THRESHOLD_ROWS = 600
 _MAX_COMMITTED_ID_CACHE = 25_000_000
 _PROGRESS_LOG_PARTITION_INTERVAL = 10
 _PROGRESS_LOG_ROW_INTERVAL = 50_000
@@ -38,6 +38,11 @@ _COOLDOWN_DEFERRED_ERROR = "bcbs_mi_cooldown_deferred"
 _MAX_CONSECUTIVE_EXCLUDED_PAGES = 10
 _MAX_PARTITION_TRANSIENT_RETRIES = 4
 _EMPTY_RETRY_FALLBACK_COUNTS_BY_ATTEMPT = {2: 25, 3: 10, 4: 10}
+_PHASE_START_DELAY_SECONDS: dict[str, float] = {
+    "Organization": 0.0,
+    "OrganizationAffiliation": 0.05,
+    "PractitionerRole": 0.10,
+}
 
 
 def _empty_suspect_timeout_ms(offset: int) -> int:
@@ -94,10 +99,11 @@ class _SharedCooldownGate:
 
 @dataclass
 class _RunRuntime:
-    """Run-scoped concurrency semaphore, commit lock, throttle gate, network cache, and compact dedup set."""
+    """Run-scoped concurrency semaphore, phase lock, commit lock, throttle gate, network cache, and dedup set."""
 
     concurrency: int
     semaphore: asyncio.Semaphore = field(init=False)
+    resource_phase_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     checkpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cooldown_gate: _SharedCooldownGate = field(default_factory=_SharedCooldownGate)
     committed_ids: set[int] = field(default_factory=set)
@@ -120,8 +126,16 @@ def _run_runtime(request: BcbsMiPartitionRequest) -> _RunRuntime:
     desired_concurrency = bcbs_mi.partition_concurrency()
     if runtime is None or runtime.concurrency != desired_concurrency:
         if len(_RUNTIMES_BY_KEY) >= _MAX_ACTIVE_RUNTIMES:
-            oldest_key = next(iter(_RUNTIMES_BY_KEY))
-            _RUNTIMES_BY_KEY.pop(oldest_key, None)
+            evict_key = next(
+                (
+                    existing_key
+                    for existing_key, existing_runtime in _RUNTIMES_BY_KEY.items()
+                    if not existing_runtime.resource_phase_lock.locked()
+                ),
+                None,
+            )
+            if evict_key is not None:
+                _RUNTIMES_BY_KEY.pop(evict_key, None)
         runtime = _RunRuntime(concurrency=desired_concurrency)
         _RUNTIMES_BY_KEY[key] = runtime
     return runtime
@@ -631,6 +645,7 @@ class BcbsMiPartitionRunner:
         offset: int,
         network_raw_id: str | None,
         cursor_prefix: str,
+        strict_empty: bool = False,
     ) -> tuple[bool | None, _PageFetchOutcome | None]:
         """Confirm whether at least one HealthSparq row exists at offset, guarding false-empty 200s."""
         url = bcbs_mi.build_partition_url(
@@ -656,6 +671,8 @@ class BcbsMiPartitionRunner:
                 return False, None
             if attempt < 2 and await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[attempt]):
                 return None, _PageFetchOutcome(None, None, "bcbs_mi_scan_stopped", 0)
+        if strict_empty:
+            return None, _PageFetchOutcome(None, None, "bcbs_mi_probe_empty_inconclusive", 0)
         return False, None
 
     async def _discover_networks(
@@ -748,10 +765,16 @@ class BcbsMiPartitionRunner:
     async def _prepare_plan(self) -> ResourceFetchResult | None:
         resume = self.request.resume_state
         completeness = dict(resume.completeness) if resume and resume.completeness else {}
-        if bcbs_mi.PARTITION_PLAN_KEY in completeness:
-            validated = validate_partition_plan(
-                completeness[bcbs_mi.PARTITION_PLAN_KEY], self.request.resource_type, self.page_count_cap
+        saved_plan = completeness.get(bcbs_mi.PARTITION_PLAN_KEY)
+        if saved_plan is not None and bcbs_mi_plan.has_oversized_network_union(saved_plan):
+            _LOGGER.info(
+                "BCBSM %s saved plan exceeds %s-network union bound; rebuilding bounded groups",
+                self.request.resource_type,
+                bcbs_mi.NETWORK_UNION_CHUNK_SIZE,
             )
+            saved_plan = None
+        if saved_plan is not None:
+            validated = validate_partition_plan(saved_plan, self.request.resource_type, self.page_count_cap)
             self.plan_by_field = copy.deepcopy(validated)
             if all(part["s"] == "c" for part in self.plan_by_field["partitions"]):
                 return self._build_outcome(is_complete=True)
@@ -1394,6 +1417,26 @@ class BcbsMiPartitionRunner:
             await self._run_partition(part)
 
     async def execute_scan(self) -> ResourceFetchResult:
+        """Serialize BCBSM resource phases (Org -> OA -> PR) so one origin never suffers cross-phase starvation."""
+        phase_delay = _PHASE_START_DELAY_SECONDS.get(self.request.resource_type, 0.0)
+        if phase_delay > 0 and await _is_stopped_during_sleep(self.stop_event, phase_delay):
+            return self._build_outcome(is_complete=False)
+        remaining = self.request.deadline_at - time.monotonic() if self.request.deadline_at is not None else None
+        if remaining is not None and remaining <= 0:
+            self.is_deadline_reached = True
+            return self._build_outcome(is_complete=False)
+        try:
+            async with asyncio.timeout(remaining):
+                await self.runtime.resource_phase_lock.acquire()
+        except TimeoutError:
+            self.is_deadline_reached = True
+            return self._build_outcome(is_complete=False)
+        try:
+            return await self._execute_scan_under_phase_lock()
+        finally:
+            self.runtime.resource_phase_lock.release()
+
+    async def _execute_scan_under_phase_lock(self) -> ResourceFetchResult:
         """Initialize or resume the partition plan, execute parallel workers, and finalize checkpoint."""
         early_outcome = await self._prepare_plan()
         if early_outcome is not None:
