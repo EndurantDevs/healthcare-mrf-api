@@ -95,17 +95,29 @@ def test_rendered_support_matrix_separates_live_evidence_and_blockers():
     assert "[campaign report]" not in rendered_document
 
 
+_PUBLIC_CARRIER_ENTRIES = (
+    "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`)",
+    "CareFirst BlueCross BlueShield Medicare Advantage (`carefirst-mapd`)",
+    "CareFirst BlueCross BlueShield Employer Group Waiver Plan (`carefirst-egwp`)",
+    "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime (`carefirst-dsnp`)",
+    "CareFirst BlueCross BlueShield Community Health Plan Maryland (`carefirst-chpmd`)",
+    "Hawaii Medical Service Association (`hmsa`)",
+    "Medica (`medica`)",
+    "Medical Mutual of Ohio (`medmutual`)",
+)
+
+
 def test_rendered_inventory_summary_and_access_requirements():
     """Inventory totals and access requirements remain separate from live proof."""
     manifest = generator.load_manifest(generator.DEFAULT_MANIFEST)
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 58 |" in rendered_document
+    assert "| Acquisition-configured | 59 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 73 |" in rendered_document
+    assert "| Total tracked | 74 |" in rendered_document
     assert (
         "SelectHealth Provider Directory (`selecthealth`) | Acquisition-configured | None | REST" in rendered_document
     )
@@ -117,15 +129,7 @@ def test_rendered_inventory_summary_and_access_requirements():
         "Blue Cross Blue Shield of Michigan (`bcbs-michigan`) | Acquisition-configured | None | REST"
         in rendered_document
     )
-    for carrier_entry in (
-        "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`)",
-        "CareFirst BlueCross BlueShield Medicare Advantage (`carefirst-mapd`)",
-        "CareFirst BlueCross BlueShield Employer Group Waiver Plan (`carefirst-egwp`)",
-        "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime (`carefirst-dsnp`)",
-        "CareFirst BlueCross BlueShield Community Health Plan Maryland (`carefirst-chpmd`)",
-        "Hawaii Medical Service Association (`hmsa`)",
-        "Medica (`medica`)",
-    ):
+    for carrier_entry in _PUBLIC_CARRIER_ENTRIES:
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document
     assert (
