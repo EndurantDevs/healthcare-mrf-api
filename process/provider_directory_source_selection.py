@@ -56,6 +56,7 @@ BCBS_CHECKPOINT_API_BASES = (
     medica.API_BASE,
     univera.API_BASE,
     "https://gateway.1up.health/v1/global/r4/public",
+    "https://gateway.1up.health/v1/advanced/r4/public",
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {

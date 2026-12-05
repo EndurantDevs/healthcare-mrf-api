@@ -1778,6 +1778,15 @@ collections scan in parallel over byte-preserved server-issued `_after` cursors
 with 100-row page caps and durable checkpoints, and every `PractitionerRole` and
 `OrganizationAffiliation` already references the single typed `plannet-Network`
 Organization, so no network normalization is applied.
+The Advanced Health
+(`advanced-health`) public 1upHealth Plan-Net FHIR R4 directory at
+`https://gateway.1up.health/v1/advanced/r4/public` is registered without a
+source module: its six populated `A6` collections (`HealthcareService` and
+`Endpoint` return empty search sets and are not scanned) use byte-preserved
+server-issued `_after`/`_offset` cursors, 100-row page caps, same-collection
+continuations, durable checkpoints, and parallel collection scans, and its
+`PractitionerRole` and `OrganizationAffiliation` resources already carry native
+network references to a typed `plannet-Network` Organization.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
