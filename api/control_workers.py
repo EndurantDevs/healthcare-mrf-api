@@ -1639,6 +1639,28 @@ def _has_broad_proxy_pool_reference(job):
         return True
 
 
+def _worker_job_secret_env_specs() -> list[Any]:
+    """Read the selector list from its base variable and numbered continuations.
+
+    Linux refuses to start a process whose single environment string exceeds
+    128 KiB, so a long list is split across ``..._JSON``, ``..._JSON_2``, ...
+    and concatenated here in order. Any invalid part yields no selectors.
+    """
+
+    secret_env_spec_list: list[Any] = []
+    part = 1
+    while raw := os.getenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON" + ("" if part == 1 else f"_{part}"), "").strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        secret_env_spec_list.extend(parsed)
+        part += 1
+    return secret_env_spec_list
+
+
 def _worker_job_secret_env(
     worker_class: str | None = None,
     *,
@@ -1647,15 +1669,7 @@ def _worker_job_secret_env(
 ) -> list[dict[str, Any]]:
     """Build explicitly named worker environment values from secret keys."""
 
-    raw = os.getenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", "").strip()
-    if not raw:
-        return []
-    try:
-        secret_env_spec_list = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(secret_env_spec_list, list):
-        return []
+    secret_env_spec_list = _worker_job_secret_env_specs()
 
     observed_launch = getattr(launch_request, "fhir_source_launch", None)
     if source_launch is None and provider_directory_source_worker.uses_isolated_delta_environment(observed_launch):

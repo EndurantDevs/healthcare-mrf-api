@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from api import control_workers
 
 
@@ -9,9 +11,7 @@ def test_ensure_worker_rejects_mismatched_explicit_ptg_lane():
     )
 
     assert result["status"] == "unsupported"
-    assert result["contract_id"] == (
-        control_workers.WORKER_ENSURE_RUN_IDENTITY_CONTRACT
-    )
+    assert result["contract_id"] == (control_workers.WORKER_ENSURE_RUN_IDENTITY_CONTRACT)
     assert result["run_id"] == "run_ptg"
     assert result["items"] == []
 
@@ -107,9 +107,7 @@ def test_ensure_worker_can_create_kubernetes_job(monkeypatch):
     )
 
     assert worker_response["status"] == "started"
-    assert worker_response["contract_id"] == (
-        control_workers.WORKER_ENSURE_RUN_IDENTITY_CONTRACT
-    )
+    assert worker_response["contract_id"] == (control_workers.WORKER_ENSURE_RUN_IDENTITY_CONTRACT)
     assert worker_response["run_id"] == "run_123"
     assert worker_response["items"][0]["run_id"] == "run_123"
     post = next(call for call in calls if call[0] == "POST")
@@ -151,6 +149,22 @@ def test_worker_secret_env_rejects_invalid_specs_and_supports_optional_keys(
             },
         }
     ]
+
+
+def test_worker_secret_env_concatenates_numbered_continuations(monkeypatch):
+    def entry(name):
+        return {"name": name, "secretName": "runtime-secret", "key": name.lower()}
+
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps([entry("FIRST")]))
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_2", json.dumps([entry("SECOND")]))
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_4", json.dumps([entry("SKIPPED")]))
+    assert [item["name"] for item in control_workers._worker_job_secret_env()] == ["FIRST", "SECOND"]
+
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_3", "{}")
+    assert control_workers._worker_job_secret_env() == []
+
+    monkeypatch.delenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON")
+    assert control_workers._worker_job_secret_env() == []
 
 
 def test_ensure_kubernetes_job_requires_worker_image(monkeypatch):
@@ -248,9 +262,7 @@ def test_ensure_kubernetes_job_reports_post_conflict(monkeypatch):
     monkeypatch.setattr(
         control_workers,
         "_kubernetes_request",
-        lambda *_args: (_ for _ in ()).throw(
-            control_workers._KubernetesApiError(409, "already exists")
-        ),
+        lambda *_args: (_ for _ in ()).throw(control_workers._KubernetesApiError(409, "already exists")),
     )
     monkeypatch.setattr(
         control_workers,
@@ -279,9 +291,7 @@ def test_ensure_kubernetes_job_reports_post_failure(monkeypatch):
     monkeypatch.setattr(
         control_workers,
         "_kubernetes_request",
-        lambda *_args: (_ for _ in ()).throw(
-            control_workers._KubernetesApiError(503, "api unavailable")
-        ),
+        lambda *_args: (_ for _ in ()).throw(control_workers._KubernetesApiError(503, "api unavailable")),
     )
     spec = control_workers._BY_QUEUE["arq:ClaimsPricing"]
 
@@ -300,9 +310,7 @@ def test_provider_directory_kubernetes_job_has_six_day_deadline_floor(
 ):
     monkeypatch.setenv("HLTHPRT_WORKER_JOB_ACTIVE_DEADLINE_SECONDS", "259200")
     provider_spec = next(
-        spec
-        for spec in control_workers._START_WORKERS
-        if spec.worker_class == "process.ProviderDirectoryFHIR"
+        spec for spec in control_workers._START_WORKERS if spec.worker_class == "process.ProviderDirectoryFHIR"
     )
 
     job = control_workers._worker_job_manifest(
@@ -312,4 +320,3 @@ def test_provider_directory_kubernetes_job_has_six_day_deadline_floor(
     )
 
     assert job["spec"]["activeDeadlineSeconds"] == 518400
-
