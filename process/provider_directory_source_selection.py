@@ -37,6 +37,7 @@ from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
+from process import provider_directory_priority_health as priority_health
 from process import provider_directory_univera as univera
 from process import provider_directory_uphp as uphp
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -76,6 +77,7 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://api.healthfirstfhir.com/r4/public",
     medica.API_BASE,
     *mmm.API_BASES,
+    priority_health.API_BASE,
     univera.API_BASE,
     "https://gateway.1up.health/v1/global/r4/public",
     THE_HEALTH_PLAN_API_BASE,
@@ -137,6 +139,7 @@ def full_refresh_page_counts(directory):
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
         **dict.fromkeys(mmm.API_BASES, mmm.PAGE_COUNT),
+        priority_health.API_BASE: priority_health.PAGE_COUNT,
         univera.API_BASE: univera.PAGE_COUNT,
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
@@ -178,6 +181,10 @@ def resource_timeout_mins(directory):
         **{(FALLON_HEALTH_API_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
+        **{
+            (priority_health.API_BASE, resource_type): priority_health.REQUEST_TIMEOUT_SECONDS
+            for resource_type in priority_health.RESOURCES
+        },
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(uphp.API_BASE, resource_type): uphp.REQUEST_TIMEOUT_SECONDS for resource_type in uphp.RESOURCES},
@@ -1662,6 +1669,8 @@ def normalize_resource_and_url(
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == priority_health.SOURCE_ID:
+        return priority_health.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
@@ -1681,6 +1690,17 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
     """Prepare CareFirst network indexes and route partitioned checkpoint scans."""
     if carefirst.is_source(directory, request_fields["source_record"]):
         blocked = await carefirst.prepare_network_index(
+            directory,
+            source_record=request_fields["source_record"],
+            resource_type=request_fields["resource_type"],
+            model=request_fields["model"],
+            checkpoint_context=request_fields["checkpoint_context"],
+            resume_state=request_fields["resume_state"],
+        )
+        if blocked is not None:
+            return blocked
+    if priority_health.is_source(directory, request_fields["source_record"]):
+        blocked = await priority_health.prepare_network_index(
             directory,
             source_record=request_fields["source_record"],
             resource_type=request_fields["resource_type"],

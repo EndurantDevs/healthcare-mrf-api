@@ -730,8 +730,8 @@ async def hydrate_after_scan(directory, runner, resource_type, role_done):
         diagnostic["prefetched_role_links"] = written
 
 
-async def close_references(directory, source_record, persist, diagnostics_by_type, count_by_type, *, timeout, run_id):
-    """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
+def _reference_closure_connector(directory, source_record):
+    """Return the source-specific post-scan reference closure connector when one matches."""
     from process import provider_directory_bcbs_mi as bcbs_mi
     from process import provider_directory_capital_health_plan as capital_health_plan
     from process import provider_directory_carefirst as carefirst
@@ -740,13 +740,33 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
     from process import provider_directory_medica as medica
+    from process import provider_directory_priority_health as priority_health
     from process import provider_directory_univera as univera
 
-    for source_module in (kaiser, bcbs_mi, medica, carefirst, hmsa, countycare, capital_health_plan, excellus, univera):
-        if source_module.is_source(directory, source_record):
-            return await source_module.close_references(
-                directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
-            )
+    for connector in (
+        kaiser,
+        bcbs_mi,
+        medica,
+        carefirst,
+        hmsa,
+        countycare,
+        capital_health_plan,
+        priority_health,
+        excellus,
+        univera,
+    ):
+        if connector.is_source(directory, source_record):
+            return connector
+    return None
+
+
+async def close_references(directory, source_record, persist, diagnostics_by_type, count_by_type, *, timeout, run_id):
+    """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
+    connector = _reference_closure_connector(directory, source_record)
+    if connector is not None:
+        return await connector.close_references(
+            directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
+        )
     if (
         not is_source(directory, source_record)
         or not directory._is_uhc_role_postal_partition_enabled(source_record)

@@ -9,6 +9,7 @@ from process.network_address_projection import _identifier
 from process.network_fhir_source_witness_contract import source_origin
 from process.provider_directory_anthem import SOURCE_ID as ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID
 from process.provider_directory_bcbs_la import SOURCE_ID as BCBS_LA_PROVIDER_DIRECTORY_SOURCE_ID
+from process.provider_directory_priority_health import SOURCE_ID as PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID
 
 POLICY = "fhir-direct-network-office-v3"
 DERIVATION_VERSION = 3
@@ -18,7 +19,11 @@ PLAN_TIER_NETWORK_POLICY = "uhc-plan-tier-network-v1"
 ROLE_NPI_POLICY = "practitioner-role-npi-v1"
 AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID = "pdfhir_d68a896335981928bdbbb80e"
 PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
-    {ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID, BCBS_LA_PROVIDER_DIRECTORY_SOURCE_ID}
+    {
+        ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID,
+        BCBS_LA_PROVIDER_DIRECTORY_SOURCE_ID,
+        PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID,
+    }
 )
 ROLE_NPI_POLICY_SOURCE_IDS = frozenset({AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID})
 
