@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
+
+_CANCEL_PROBE_RETRY_DELAYS_SECONDS = (0.5, 1.5, 4.0, 9.0)
+_TRANSIENT_REDIS_ERROR_NAMES = frozenset({"ConnectionError", "TimeoutError", "BusyLoadingError", "ReadOnlyError"})
 
 
 class ImportCancelledError(RuntimeError):
@@ -17,6 +21,26 @@ def run_id_from_task(task: dict[str, Any] | None) -> str | None:
     return run_id or None
 
 
+def _is_transient_cancel_probe_error(error: Exception) -> bool:
+    """Return whether a cancellation-probe backend error is safe to retry briefly."""
+    if isinstance(error, (ConnectionError, TimeoutError, OSError)):
+        return True
+    error_type = type(error)
+    return error_type.__module__.startswith("redis.") and error_type.__name__ in _TRANSIENT_REDIS_ERROR_NAMES
+
+
+async def _read_cancel_flag(redis: Any, cancel_key: str) -> Any:
+    """Read a control-plane cancellation key with bounded transient backend retries."""
+    for delay in _CANCEL_PROBE_RETRY_DELAYS_SECONDS:
+        try:
+            return await redis.get(cancel_key)
+        except Exception as error:
+            if not _is_transient_cancel_probe_error(error):
+                raise
+            await asyncio.sleep(delay)
+    return await redis.get(cancel_key)
+
+
 async def raise_if_cancelled(ctx: dict[str, Any], task: dict[str, Any] | None) -> None:
     """Raise the control-plane cancellation signal when requested."""
     run_id = run_id_from_task(task)
@@ -25,7 +49,7 @@ async def raise_if_cancelled(ctx: dict[str, Any], task: dict[str, Any] | None) -
     redis = ctx.get("redis")
     if redis is None:
         return
-    value = await redis.get(f"cancel:{run_id}")
+    value = await _read_cancel_flag(redis, f"cancel:{run_id}")
     if value in {b"1", "1", 1, True}:
         raise ImportCancelledError(f"import run {run_id} was cancelled")
 
