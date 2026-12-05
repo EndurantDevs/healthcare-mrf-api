@@ -10,6 +10,7 @@ from process import canopy_dental_directory_capture as canopy_dental
 from process import cofinity_directory_capture as cofinity
 from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
+from process import first_health_directory_capture as first_health
 from process import guardian_directory_capture as guardian
 from process import nomi_directory_capture as nomi
 from process import provider_directory_generic_source_storage as storage
@@ -41,6 +42,7 @@ def retry_locator(checkpoint):
         truassure_dental,
         canopy_dental,
         cofinity,
+        first_health,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
