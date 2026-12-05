@@ -27,6 +27,7 @@ from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_carefirst as carefirst
+from process import provider_directory_cascade as cascade
 from process import provider_directory_christus as christus
 from process import provider_directory_countycare as countycare
 from process import provider_directory_excellus as excellus
@@ -67,6 +68,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_nc.API_BASE,
     *carefirst.API_BASES,
     "https://gateway.1up.health/v1/ahf/r4/public",
+    cascade.API_BASE,
     countycare.API_BASE,
     excellus.API_BASE,
     FALLON_HEALTH_API_BASE,
@@ -128,6 +130,7 @@ def full_refresh_page_counts(directory):
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
+        cascade.API_BASE: cascade.PAGE_COUNT,
         countycare.API_BASE: countycare.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
         FALLON_HEALTH_API_BASE: 100,
@@ -160,6 +163,7 @@ def resource_timeout_mins(directory):
             for base in carefirst.API_BASES
             for resource_type in carefirst.RESOURCES
         },
+        **{(cascade.API_BASE, resource_type): cascade.REQUEST_TIMEOUT_SECONDS for resource_type in cascade.RESOURCES},
         **{
             (countycare.API_BASE, resource_type): countycare.REQUEST_TIMEOUT_SECONDS
             for resource_type in countycare.RESOURCES
@@ -1650,6 +1654,8 @@ def normalize_resource_and_url(
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == countycare.SOURCE_ID:
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == cascade.SOURCE_ID:
+        return cascade.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == uphp.SOURCE_ID:
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url

@@ -1770,7 +1770,14 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans. The GlobalHealth
+`OrganizationAffiliation` are closed after completed scans. The Cascade Health
+Alliance (`cascade-health-alliance`) public 1upHealth Plan-Net FHIR R4
+directory on the 1upHealth gateway exposes all eight `R8` collections (with
+`Organization`, `Location`, `Practitioner`, and `PractitionerRole` populated)
+using the same cursors, page caps, and checkpoints; its `PractitionerRole`
+resources carry no network extension and receive the canonical Cascade Health
+Alliance network reference, whose `plannet-Network` Organization is persisted
+after completed scans. The GlobalHealth
 (`globalhealth`) public 1upHealth Plan-Net FHIR R4 directory at
 `/v1/global/r4/public` exposes all eight `R8` collections (`Endpoint` returns an
 empty search set) and is configured without a source-specific module: four

@@ -121,11 +121,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 78 |" in rendered_document
+    assert "| Acquisition-configured | 79 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 93 |" in rendered_document
+    assert "| Total tracked | 94 |" in rendered_document
     for carrier_entry in (
         "SelectHealth Provider Directory (`selecthealth`)",
         "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
@@ -138,6 +138,7 @@ def test_rendered_inventory_summary_and_access_requirements():
         "Hawaii Medical Service Association (`hmsa`)",
         "Medica (`medica`)",
         "CountyCare Health Plan (`countycare`)",
+        "Cascade Health Alliance (`cascade-health-alliance`)",
         "Univera Healthcare (`univera`)",
         "GlobalHealth (`globalhealth`)",
         "Upper Peninsula Health Plan MI Coordinated Health (D-SNP) (`uphp-dsnp`)",
