@@ -429,6 +429,27 @@
       "access_verification": "not_recorded",
       "checked_at": null,
       "proof_state": "not_recorded"
+    },
+    "capital-health-plan-commercial": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "capital-health-plan-medicare": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
+    },
+    "capital-health-plan-individual": {
+      "terminal_status": null,
+      "run_id": null,
+      "access_verification": "not_recorded",
+      "checked_at": null,
+      "proof_state": "not_recorded"
     }
   }
 }
