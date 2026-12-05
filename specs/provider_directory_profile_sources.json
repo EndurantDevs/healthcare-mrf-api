@@ -60,7 +60,8 @@
     "highmark-hmny",
     "highmark-bcbsde",
     "highmark-bcbswy",
-    "selecthealth"
+    "selecthealth",
+    "summacare"
   ],
   "retained_entry_ids": [
     "uhc-provider-files"
@@ -136,7 +137,8 @@
     "pdfhir_9d5948bff9bc1873bf31c7b6",
     "pdfhir_1d60f9a500d59043037ed007",
     "pdfhir_02a83b647e7576ca2dfe0699",
-    "pdfhir_1570dd67cd52df0a5be7c341"
+    "pdfhir_1570dd67cd52df0a5be7c341",
+    "pdfhir_2a5a2cc06f95cb81d17f1c83"
   ],
   "authority_ids_by_source_id": {
     "pdfhir_1ceb7c0986c320b7eb924881": "unitedhealthcare",
@@ -224,7 +226,8 @@
       {"entry_id": "highmark-hmny", "source_id": "pdfhir_9d5948bff9bc1873bf31c7b6", "resource_profile": "R8"},
       {"entry_id": "highmark-bcbsde", "source_id": "pdfhir_1d60f9a500d59043037ed007", "resource_profile": "R8"},
       {"entry_id": "highmark-bcbswy", "source_id": "pdfhir_02a83b647e7576ca2dfe0699", "resource_profile": "R8"},
-      {"entry_id": "selecthealth", "source_id": "pdfhir_1570dd67cd52df0a5be7c341", "resource_profile": "H5"}
+      {"entry_id": "selecthealth", "source_id": "pdfhir_1570dd67cd52df0a5be7c341", "resource_profile": "H5"},
+      {"entry_id": "summacare", "source_id": "pdfhir_2a5a2cc06f95cb81d17f1c83", "resource_profile": "A7"}
     ]
   },
   "excluded_public_fields": [
