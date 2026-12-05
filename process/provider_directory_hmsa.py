@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from contextlib import aclosing
 from typing import Any
 
 from process.provider_directory_projection_fhir_values import is_valid_npi
@@ -215,6 +216,8 @@ def canonical_network_organization_resource(resource_id: str, name: str) -> dict
 
 
 def _safe_organization_id(directory: Any, reference: Any) -> str | None:
+    if type(reference) is not str:
+        return None
     identity = directory._organization_reference_identity(reference)
     if not identity or not identity.startswith("organization/"):
         return None
@@ -631,11 +634,37 @@ def _projected_affiliation_candidate(
             and organization_affiliation_resource_from_role(directory, stored_role_by_field) is not None
         )
         return None, 1 if was_covered else 0
-    affiliation_id = str(affiliation_by_field["id"])
-    if affiliation_id in existing_ids:
+    if str(affiliation_by_field["id"]) in existing_ids:
         return None, 1
-    existing_ids.add(affiliation_id)
     return affiliation_by_field, 0
+
+
+async def _scan_affiliation_batch(
+    directory: Any,
+    dataset_id: str,
+    existing_ids: set[str],
+    emitted_ids: set[str],
+    native_networks_by_org_id: dict[str, set[str]],
+    parse_row: Any,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Collect at most one batch of new projections; the scan closes before the caller writes."""
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    batch_rows: list[dict[str, Any]] = []
+    skipped_existing = 0
+    async with aclosing(uhc_scan._stored_rows(directory, dataset_id, "PractitionerRole")) as stored_roles:
+        async for stored_role_by_field in stored_roles:
+            affiliation_by_field, skipped_delta = _projected_affiliation_candidate(
+                directory, stored_role_by_field, existing_ids, native_networks_by_org_id
+            )
+            skipped_existing += skipped_delta
+            if affiliation_by_field is None or affiliation_by_field["id"] in emitted_ids:
+                continue
+            if len(batch_rows) >= ORG_AFFILIATION_BATCH_SIZE:
+                return batch_rows, skipped_existing, False
+            emitted_ids.add(affiliation_by_field["id"])
+            batch_rows.append(parse_row(affiliation_by_field, str(stored_role_by_field["resource_id"]).strip()))
+    return batch_rows, skipped_existing, True
 
 
 async def _project_organization_affiliations(
@@ -648,31 +677,25 @@ async def _project_organization_affiliations(
     *,
     run_id: str | None,
 ) -> None:
-    from process import provider_directory_uhc_scan as uhc_scan
-
     existing_ids, native_networks_by_org_id = await _existing_organization_affiliation_state(directory, dataset_id)
     semantic_as_of = directory._source_semantic_projection_as_of(source_record)
-    pending_rows: list[dict[str, Any]] = []
+
+    def parse_row(affiliation_by_field: dict[str, Any], role_id: str) -> dict[str, Any]:
+        """Build the stored affiliation row for one projected org-only role."""
+        return _parse_organization_affiliation_row(
+            directory, affiliation_by_field, role_id=role_id, semantic_as_of=semantic_as_of, run_id=run_id
+        )
+
+    emitted_ids: set[str] = set()
     written = 0
-    skipped_existing = 0
-    async for stored_role_by_field in uhc_scan._stored_rows(directory, dataset_id, "PractitionerRole"):
-        affiliation_by_field, skipped_delta = _projected_affiliation_candidate(
-            directory, stored_role_by_field, existing_ids, native_networks_by_org_id
+    is_complete = False
+    # Re-scan per batch so memory stays bounded and no write happens while the scan holds the connection.
+    while not is_complete:
+        batch_rows, skipped_existing, is_complete = await _scan_affiliation_batch(
+            directory, dataset_id, existing_ids, emitted_ids, native_networks_by_org_id, parse_row
         )
-        skipped_existing += skipped_delta
-        if affiliation_by_field is None:
-            continue
-        role_id = str(stored_role_by_field["resource_id"]).strip()
-        pending_rows.append(
-            _parse_organization_affiliation_row(
-                directory, affiliation_by_field, role_id=role_id, semantic_as_of=semantic_as_of, run_id=run_id
-            )
-        )
-        if len(pending_rows) >= ORG_AFFILIATION_BATCH_SIZE:
-            written += await persist(directory.ProviderDirectoryOrganizationAffiliation, pending_rows)
-            pending_rows = []
-    if pending_rows:
-        written += await persist(directory.ProviderDirectoryOrganizationAffiliation, pending_rows)
+        if batch_rows:
+            written += await persist(directory.ProviderDirectoryOrganizationAffiliation, batch_rows)
     if not written and not skipped_existing:
         return
     count_by_type["OrganizationAffiliation"] = count_by_type.get("OrganizationAffiliation", 0) + written
