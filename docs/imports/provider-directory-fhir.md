@@ -1766,7 +1766,13 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The VNS Health
+(`vns-health`) public 1upHealth Plan-Net FHIR R4 directory at `/r4/public` uses
+the same cursor transport across all eight `R8` collections (`HealthcareService`
+and `Endpoint` return empty search sets). `PractitionerRole` carries native
+`plannet-Network` references, so no normalization is applied; network references
+on pharmacy `OrganizationAffiliation` and two `InsurancePlan` rows that the
+server reports as deleted are kept as unresolved references.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

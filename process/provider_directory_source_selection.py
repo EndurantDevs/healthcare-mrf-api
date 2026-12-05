@@ -46,6 +46,7 @@ from process import vsp_directory_integration as vsp_directory
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
 CENSUS_REQUEST_DEFERRED_ERROR = "source_request_cooldown"
+VNS_HEALTH_API_BASE = "https://api.vnshealthfhir.com/r4/public"
 BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
@@ -55,6 +56,7 @@ BCBS_CHECKPOINT_API_BASES = (
     excellus.API_BASE,
     medica.API_BASE,
     univera.API_BASE,
+    VNS_HEALTH_API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -101,6 +103,7 @@ def full_refresh_page_counts(directory):
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
         univera.API_BASE: univera.PAGE_COUNT,
+        VNS_HEALTH_API_BASE: 100,
         directory.selecthealth.API_BASE: 1000,
     }
 
