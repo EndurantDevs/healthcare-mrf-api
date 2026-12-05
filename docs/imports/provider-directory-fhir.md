@@ -1766,7 +1766,16 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans.
+`OrganizationAffiliation` are closed after completed scans. The Alliant
+Health Plans (`alliant`) public 1upHealth Plan-Net FHIR R4 directory at
+`/r4/public` uses the same `R8` cursor contract with `Organization`,
+`Location`, `Practitioner`, and `PractitionerRole` populated. Its roles link
+practitioners and locations only through `display` strings carrying upstream
+business identifiers, so `Practitioner` and `Location` resources are keyed by
+their single NPI or Alliant location identifier, matching `display` strings
+become references, NUCC taxonomy `code` extensions become specialties, and
+every role receives the canonical Alliant network reference whose
+`plannet-Network` Organization is persisted after completed scans.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves

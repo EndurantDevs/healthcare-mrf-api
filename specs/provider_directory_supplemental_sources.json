@@ -1246,5 +1246,87 @@
       "provider_directory_coverage_mode": "full",
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "alliant-public-provider-directory",
+    "org_name": "Alliant Health Plans",
+    "plan_name": null,
+    "api_base": "https://api.allianthealthplansfhir.com/r4/public",
+    "source": "https://alliantplans.com/interoperability-and-patient-access-api/",
+    "source_url": "https://alliantplans.com/interoperability-and-patient-access-api/",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Alliant Health Plans public 1upHealth Plan-Net Provider Directory FHIR R4 endpoint; anonymous unfiltered collections use byte-preserved server-issued cursors, pages capped at 100, same-collection continuations, durable checkpoints, business-identifier keyed Practitioner and Location resources, display-derived PractitionerRole references, and a canonical Alliant network.",
+    "endpoint_organization": "https://api.allianthealthplansfhir.com/r4/public/Organization",
+    "endpoint_location": "https://api.allianthealthplansfhir.com/r4/public/Location",
+    "endpoint_practitioner": "https://api.allianthealthplansfhir.com/r4/public/Practitioner",
+    "endpoint_practitioner_role": "https://api.allianthealthplansfhir.com/r4/public/PractitionerRole",
+    "endpoint_organization_affiliation": "https://api.allianthealthplansfhir.com/r4/public/OrganizationAffiliation",
+    "endpoint_insurance_plan": "https://api.allianthealthplansfhir.com/r4/public/InsurancePlan",
+    "endpoint_healthcare_service": "https://api.allianthealthplansfhir.com/r4/public/HealthcareService",
+    "endpoint_endpoint": "https://api.allianthealthplansfhir.com/r4/public/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api.allianthealthplansfhir.com/r4/public",
+      "provider_directory_confirmed_metadata_url": "https://api.allianthealthplansfhir.com/r4/public/metadata",
+      "provider_directory_confirmed_catalog_url": "https://alliantplans.com/interoperability-and-patient-access-api/",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "Location": 100,
+        "Practitioner": 100,
+        "PractitionerRole": 100,
+        "OrganizationAffiliation": 100,
+        "InsurancePlan": 100,
+        "HealthcareService": 100,
+        "Endpoint": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Location",
+        "Practitioner",
+        "Organization",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "HealthcareService",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]
