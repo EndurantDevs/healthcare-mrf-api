@@ -733,6 +733,7 @@ async def hydrate_after_scan(directory, runner, resource_type, role_done):
 async def close_references(directory, source_record, persist, diagnostics_by_type, count_by_type, *, timeout, run_id):
     """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
     from process import provider_directory_bcbs_mi as bcbs_mi
+    from process import provider_directory_bcbs_ri as bcbs_ri
     from process import provider_directory_capital_health_plan as capital_health_plan
     from process import provider_directory_carefirst as carefirst
     from process import provider_directory_countycare as countycare
@@ -742,7 +743,7 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     from process import provider_directory_medica as medica
     from process import provider_directory_univera as univera
 
-    for source_module in (kaiser, bcbs_mi, medica, carefirst, hmsa, countycare, capital_health_plan, excellus, univera):
+    for source_module in (kaiser, bcbs_mi, medica, carefirst, hmsa, countycare, capital_health_plan, excellus, univera, bcbs_ri):
         if source_module.is_source(directory, source_record):
             return await source_module.close_references(
                 directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
