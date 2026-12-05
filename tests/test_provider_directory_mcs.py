@@ -53,3 +53,12 @@ async def test_same_collection_gzip_follows_metadata_opt_in(monkeypatch, is_gzip
     assert fetch.await_args.kwargs.get("allow_gzip", False) is is_gzip_enabled
     assert fetch.await_args.kwargs["preserve_url_bytes"] is True
     assert fetch.await_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("is_gzip_enabled", [True, False])
+def test_proxied_requests_follow_the_same_gzip_opt_in(is_gzip_enabled):
+    source_proxy = importlib.import_module("process.provider_directory_source_proxy")
+    source_record = _mcs_source_record()
+    source_record["metadata_json"]["provider_directory_pagination_gzip"] = is_gzip_enabled
+
+    assert source_proxy._uses_proxy_gzip(directory, source_record, MCS_BASE) is is_gzip_enabled
