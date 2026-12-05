@@ -15403,8 +15403,8 @@ def _write_supplemental_catalog_fixtures(tmp_path):
 
 
 def _assert_supplemental_catalog_metrics(metrics) -> None:
-    assert metrics["sources_seeded"] == 48
-    assert metrics["supplemental_catalog_sources_considered"] == 48
+    assert metrics["sources_seeded"] == 49
+    assert metrics["supplemental_catalog_sources_considered"] == 49
     catalog_metrics = metrics["supplemental_catalogs"]["catalogs"]
     assert catalog_metrics["reviewed_provider_directory_candidates"]["rows"] == 8
     assert catalog_metrics["amerihealth_caritas"]["rows"] == 1
@@ -15415,7 +15415,7 @@ def _assert_supplemental_catalog_metrics(metrics) -> None:
     assert catalog_metrics["anthem"]["rows"] == 1
     assert catalog_metrics["aetna_provider_directorydata"]["rows"] == 1
     assert catalog_metrics["mvp_health_care"]["rows"] == 1
-    assert catalog_metrics["configured_sources"]["rows"] == 26
+    assert catalog_metrics["configured_sources"]["rows"] == 27
     assert catalog_metrics["provider_directory_blockers"]["rows"] == 3
 
 

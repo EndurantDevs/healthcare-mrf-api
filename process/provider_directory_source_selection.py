@@ -26,6 +26,7 @@ from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
+from process import provider_directory_bcbs_ne as bcbs_ne
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_christus as christus
 from process import provider_directory_excellus as excellus
@@ -48,12 +49,14 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
+    bcbs_ne.API_BASE,
     *carefirst.API_BASES,
     excellus.API_BASE,
     medica.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
+        "_after",
         "_continuationtoken",
         "_cursor",
         "_getpages",
@@ -91,6 +94,7 @@ def full_refresh_page_counts(directory):
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
+        bcbs_ne.API_BASE: bcbs_ne.PAGE_COUNT,
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
@@ -112,6 +116,7 @@ def resource_timeout_mins(directory):
         },
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
+        **{(bcbs_ne.API_BASE, resource_type): bcbs_ne.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_ne.RESOURCES},
         **{
             (base, resource_type): carefirst.REQUEST_TIMEOUT_SECONDS
             for base in carefirst.API_BASES
@@ -686,9 +691,10 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["active"] += 1
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
-        return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
-        )
+        options_by_name: dict[str, Any] = {"allow_redirects": False, "preserve_url_bytes": True}
+        if bcbs_ne.is_source(directory, source_record):
+            options_by_name["allow_gzip"] = True
+        return await directory._fetch_json_with_source_session(session, url, timeout=timeout, **options_by_name)
     finally:
         if observation is not None:
             observation["active"] -= 1
@@ -1580,6 +1586,8 @@ def normalize_resource_and_url(
     """Dispatch source-scoped resource and fullUrl normalization before FHIR parsing."""
     if source_id == bcbs_mi.SOURCE_ID:
         return bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == bcbs_ne.SOURCE_ID:
+        return bcbs_ne.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == medica.SOURCE_ID:
         return medica.normalize_resource_and_url(source_id, resource, resource_url)
     if carefirst.lob_for_source_id(source_id) is not None:

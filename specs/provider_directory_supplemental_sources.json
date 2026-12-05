@@ -1094,5 +1094,88 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "InsurancePlan"
     }
+  },
+  {
+    "id": "bcbs-nebraska-public-provider-directory",
+    "org_name": "Blue Cross and Blue Shield of Nebraska",
+    "plan_name": null,
+    "api_base": "https://api.bcbsnefhir.com/r4/public",
+    "source": "https://www.nebraskablue.com/shop-plans/individual-and-family-plans/Interoperability-Resources",
+    "source_url": "https://www.nebraskablue.com/shop-plans/individual-and-family-plans/Interoperability-Resources",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Blue Cross and Blue Shield of Nebraska (BCBSNE) Plan-Net FHIR R4 directory at the anonymous 1upHealth base; six populated collections (HealthcareService, Practitioner, Organization, OrganizationAffiliation, Location, PractitionerRole) plus empty InsurancePlan and Endpoint use gzipped 100-row pages, byte-preserved server-issued _after/_offset cursors, same-collection continuation guards, durable checkpoints, and normalization for US NPIs, netwk/ins Organization types, and BCBS BPD networkreference/newpatients extensions.",
+    "endpoint_healthcare_service": "https://api.bcbsnefhir.com/r4/public/HealthcareService",
+    "endpoint_practitioner": "https://api.bcbsnefhir.com/r4/public/Practitioner",
+    "endpoint_organization": "https://api.bcbsnefhir.com/r4/public/Organization",
+    "endpoint_organization_affiliation": "https://api.bcbsnefhir.com/r4/public/OrganizationAffiliation",
+    "endpoint_location": "https://api.bcbsnefhir.com/r4/public/Location",
+    "endpoint_practitioner_role": "https://api.bcbsnefhir.com/r4/public/PractitionerRole",
+    "endpoint_insurance_plan": "https://api.bcbsnefhir.com/r4/public/InsurancePlan",
+    "endpoint_endpoint": "https://api.bcbsnefhir.com/r4/public/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api.bcbsnefhir.com/r4/public",
+      "provider_directory_confirmed_metadata_url": "https://api.bcbsnefhir.com/r4/public/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.nebraskablue.com/shop-plans/individual-and-family-plans/Interoperability-Resources",
+      "provider_directory_supported_resources": [
+        "HealthcareService",
+        "Practitioner",
+        "Organization",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "HealthcareService",
+        "Practitioner",
+        "Organization",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "HealthcareService",
+        "Practitioner",
+        "Organization",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "HealthcareService": 100,
+        "Practitioner": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "Location": 100,
+        "PractitionerRole": 100,
+        "InsurancePlan": 100,
+        "Endpoint": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "HealthcareService",
+        "Practitioner",
+        "Organization",
+        "OrganizationAffiliation",
+        "Location",
+        "PractitionerRole",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 6,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false
+    }
   }
 ]
