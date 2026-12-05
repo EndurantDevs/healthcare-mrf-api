@@ -37,6 +37,7 @@ from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
+from process import provider_directory_premera as premera
 from process import provider_directory_univera as univera
 from process import provider_directory_uphp as uphp
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -89,6 +90,7 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://gateway.1up.health/v1/mcs/r4/public",
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
     uphp.API_BASE,
+    premera.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -141,6 +143,7 @@ def full_refresh_page_counts(directory):
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
         uphp.API_BASE: uphp.PAGE_COUNT,
+        premera.API_BASE: premera.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -181,6 +184,7 @@ def resource_timeout_mins(directory):
         **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **dict.fromkeys(((THE_HEALTH_PLAN_API_BASE, resource_type) for resource_type in THE_HEALTH_PLAN_RESOURCES), 60),
         **{(uphp.API_BASE, resource_type): uphp.REQUEST_TIMEOUT_SECONDS for resource_type in uphp.RESOURCES},
+        **{(premera.API_BASE, resource_type): premera.REQUEST_TIMEOUT_SECONDS for resource_type in premera.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -471,7 +475,7 @@ def requires_verified_session(directory, source_record):
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE}
+        in {bcbs_minnesota.API_BASE, directory.UHC_PROVIDER_DIRECTORY_BASE, medica.API_BASE, premera.API_BASE}
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
         or uses_census_retry_policy(directory, source_record)
@@ -500,6 +504,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         excellus.request_concurrency(directory, source_records),
         medica.request_concurrency(directory, source_records),
         univera.request_concurrency(directory, source_records),
+        premera.request_concurrency(directory, source_records),
     )
     async with directory._source_http_session_scope(
         force=True, require_verified_tls=True, request_concurrency=effective_concurrency
@@ -1290,6 +1295,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
         or univera.is_source(directory, source_record)
+        or premera.is_source(directory, source_record)
     )
 
 
@@ -1309,6 +1315,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await univera.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if medica.is_source(directory, source_record):
         return await medica.fetch_json(directory, source_record, url, timeout=timeout)
+    if premera.is_source(directory, source_record):
+        return await premera.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
         directory._credential_request_options_for_source, source_record, url
     )
@@ -1662,6 +1670,8 @@ def normalize_resource_and_url(
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == premera.SOURCE_ID:
+        return premera.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
@@ -1672,6 +1682,8 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return carefirst.resolved_next_url(api_base, current_url, next_link)
     if api_base == medica.API_BASE:
         return medica.resolved_next_url(api_base, current_url, next_link)
+    if api_base == premera.API_BASE:
+        return premera.resolved_next_url(api_base, current_url, next_link)
     if api_base == christus.API_BASE:
         return christus.resolved_christus_next_url(current_url, urllib.parse.urljoin(current_url, next_link))
     return None
@@ -1694,6 +1706,10 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         from process import provider_directory_medica_partition as medica_partition
 
         return await medica_partition.maybe_fetch_resource_rows(directory, **request_fields)
+    if premera.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_premera_partition as premera_partition
+
+        return await premera_partition.maybe_fetch_resource_rows(directory, **request_fields)
     if excellus.is_source(directory, request_fields["source_record"]):
         return await excellus_partition.maybe_fetch_partitioned(
             directory, excellus_partition.ExcellusPartitionRequest(**request_fields)

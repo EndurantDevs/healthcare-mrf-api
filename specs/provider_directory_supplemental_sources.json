@@ -2949,5 +2949,84 @@
       "provider_directory_probe_resource": "Organization",
       "provider_directory_pagination_gzip": true
     }
+  },
+  {
+    "id": "premera-public-provider-directory",
+    "org_name": "Premera Blue Cross",
+    "plan_name": null,
+    "api_base": "https://opala.tech/provdir/premera/v1/fhir-r4",
+    "source": "https://www.premera.com/visitor/developers",
+    "source_url": "https://www.premera.com/visitor/developers",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Premera Blue Cross (WA and Premera BCBS Alaska) public Opala Plan-Net Provider Directory FHIR R4 endpoint; Organization, Location, Practitioner, HealthcareService, and PractitionerRole are populated while InsurancePlan, OrganizationAffiliation, and Endpoint return empty search sets. Pages cap at 50 rows with root opaque q query continuations; populated collections use bounded parallel offset windows (and lossless adaptive address-postalcode prefix partitioning for Location), pre/post _summary=count&_total=accurate census checks, same-origin reference normalization, and post-scan direct-GET reference closure.",
+    "endpoint_organization": "https://opala.tech/provdir/premera/v1/fhir-r4/Organization",
+    "endpoint_location": "https://opala.tech/provdir/premera/v1/fhir-r4/Location",
+    "endpoint_practitioner": "https://opala.tech/provdir/premera/v1/fhir-r4/Practitioner",
+    "endpoint_healthcare_service": "https://opala.tech/provdir/premera/v1/fhir-r4/HealthcareService",
+    "endpoint_practitioner_role": "https://opala.tech/provdir/premera/v1/fhir-r4/PractitionerRole",
+    "endpoint_insurance_plan": "https://opala.tech/provdir/premera/v1/fhir-r4/InsurancePlan",
+    "endpoint_organization_affiliation": "https://opala.tech/provdir/premera/v1/fhir-r4/OrganizationAffiliation",
+    "endpoint_endpoint": "https://opala.tech/provdir/premera/v1/fhir-r4/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://opala.tech/provdir/premera/v1/fhir-r4",
+      "provider_directory_confirmed_metadata_url": "https://opala.tech/provdir/premera/v1/fhir-r4/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.premera.com/visitor/developers",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole",
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole",
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 50,
+        "Location": 50,
+        "Practitioner": 50,
+        "HealthcareService": 50,
+        "PractitionerRole": 50,
+        "InsurancePlan": 50,
+        "OrganizationAffiliation": 50,
+        "Endpoint": 50
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "Practitioner",
+        "HealthcareService",
+        "PractitionerRole",
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 12,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]
