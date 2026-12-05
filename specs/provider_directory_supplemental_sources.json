@@ -1094,5 +1094,79 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "InsurancePlan"
     }
+  },
+  {
+    "id": "summacare-public-provider-directory",
+    "org_name": "SummaCare",
+    "plan_name": null,
+    "api_base": "https://apis.ssctech.com/interop-summa/open/fhir/R4",
+    "source": "https://www.summacare.com/legal-and-privacy/interoperability",
+    "source_url": "https://www.summacare.com/legal-and-privacy/interoperability",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public SummaCare Plan-Net FHIR R4 directory across A7 collections (Organization, Location, OrganizationAffiliation, HealthcareService, InsurancePlan, Practitioner, PractitionerRole); /metadata and /Endpoint return HTTP 401 Bearer and are excluded, strict Accept: application/fhir+json headers avoid HTML responses, synthetic _sort=_id&_count=200&_offset=M pagination replaces leaked internal _getpages next links, and Practitioner/PractitionerRole currently return empty HTTP 200 search sets upstream.",
+    "endpoint_organization": "https://apis.ssctech.com/interop-summa/open/fhir/R4/Organization",
+    "endpoint_location": "https://apis.ssctech.com/interop-summa/open/fhir/R4/Location",
+    "endpoint_organization_affiliation": "https://apis.ssctech.com/interop-summa/open/fhir/R4/OrganizationAffiliation",
+    "endpoint_healthcare_service": "https://apis.ssctech.com/interop-summa/open/fhir/R4/HealthcareService",
+    "endpoint_insurance_plan": "https://apis.ssctech.com/interop-summa/open/fhir/R4/InsurancePlan",
+    "endpoint_practitioner": "https://apis.ssctech.com/interop-summa/open/fhir/R4/Practitioner",
+    "endpoint_practitioner_role": "https://apis.ssctech.com/interop-summa/open/fhir/R4/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://apis.ssctech.com/interop-summa/open/fhir/R4",
+      "provider_directory_confirmed_catalog_url": "https://www.summacare.com/legal-and-privacy/interoperability",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "Location",
+        "OrganizationAffiliation",
+        "HealthcareService",
+        "InsurancePlan",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "Location",
+        "OrganizationAffiliation",
+        "HealthcareService",
+        "InsurancePlan",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "Location",
+        "OrganizationAffiliation",
+        "HealthcareService",
+        "InsurancePlan"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 200,
+        "Location": 200,
+        "OrganizationAffiliation": 200,
+        "HealthcareService": 200,
+        "InsurancePlan": 200,
+        "Practitioner": 200,
+        "PractitionerRole": 200
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "Location",
+        "OrganizationAffiliation",
+        "HealthcareService",
+        "InsurancePlan",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_scan_concurrency": 5,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
   }
 ]

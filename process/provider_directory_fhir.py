@@ -1393,9 +1393,11 @@ FHIR_SYNTHETIC_SKIP_PAGINATION_BASES = frozenset(
     }
 )
 FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES = NETSMART_PROVIDER_DIRECTORY_BASES
+FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES = frozenset({source_selection.summacare.API_BASE})
 REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES = frozenset(
     FHIR_OFFSET_PAGINATION_BASES
     | FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
+    | FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES
     | {
         SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE,
         SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE,
@@ -1581,6 +1583,7 @@ SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION = (
 NETSMART_PAGE_INDEX_PAGINATION_STRATEGY_VERSION = (
     f"{SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION}+netsmart-page-index-v1"
 )
+SYNTHETIC_ROW_OFFSET_PAGINATION_STRATEGY_VERSION = f"{SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION}+row-offset-v1"
 LAST_UPDATED_PARTITION_STRATEGY_VERSION = "provider-directory-fhir-last-updated-v4"
 V4_ORGANIZATION_PARTITION_VOLATILE_PATHS = ("/meta/lastUpdated",)
 LAST_UPDATED_PARTITION_METADATA_KEY = "provider_directory_last_updated_partition_acquisition"
@@ -7346,7 +7349,9 @@ def parse_fhir_resource(
     normalize_location_contacts: bool = True,
 ) -> tuple[type, dict[str, Any]] | None:
     """Parse fhir resource into normalized provider-directory records."""
-    resource, resource_url = source_selection.normalize_resource_and_url(source_id, resource, resource_url)
+    resource, resource_url, acquisition = source_selection.normalize_resource_and_acquisition(
+        sys.modules[__name__], source_id, resource, resource_url, acquisition
+    )
     base = _fhir_resource_base_fields(source_id, resource, resource_url, acquisition, run_id)
     resource_type = resource.get("resourceType")
     if resource_type == "InsurancePlan":
@@ -41044,9 +41049,7 @@ def _synthetic_position_page_identity(
     """Return a stable page identity for synthetic skip/offset pagination."""
 
     api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base not in (
-        FHIR_SYNTHETIC_SKIP_PAGINATION_BASES | FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES | {bcbs_minnesota.API_BASE}
-    ):
+    if not source_selection.uses_synthetic_position_guard(sys.modules[__name__], api_base):
         return None
     resource_identities: list[str] = []
     for entry in bundle_entries:
@@ -41106,9 +41109,7 @@ def _synthetic_position_resume_guard_error(
     resume_state: PaginationResumeState | None,
 ) -> str | None:
     api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base not in (
-        FHIR_SYNTHETIC_SKIP_PAGINATION_BASES | FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES | {bcbs_minnesota.API_BASE}
-    ):
+    if not source_selection.uses_synthetic_position_guard(sys.modules[__name__], api_base):
         return None
     if api_base == bcbs_minnesota.API_BASE and (error := bcbs_minnesota.resume_error(resume_state)):
         return error
@@ -52431,17 +52432,9 @@ async def _fetch_resource_rows(
             try:
                 if is_highmark_source or is_current_version_census_enabled:
                     resolved_next_url = highmark_next_url if is_highmark_source else current_version_resolved_next_url
-                elif source_api_base in FHIR_SYNTHETIC_SKIP_PAGINATION_BASES:
-                    resolved_next_url = _synthetic_skip_pagination_next_url(
-                        source_record,
-                        url,
-                        len(entries),
-                    )
-                elif source_api_base in FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES:
-                    resolved_next_url = _synthetic_offset_pagination_next_url(
-                        source_record,
-                        url,
-                        len(entries),
+                elif source_selection.uses_synthetic_pagination(sys.modules[__name__], source_api_base):
+                    resolved_next_url = source_selection.synthetic_pagination_next_url(
+                        sys.modules[__name__], source_record, url, len(entries)
                     )
                 else:
                     resolved_next_url = _resolved_fhir_next_url(
@@ -56391,10 +56384,8 @@ def _pagination_checkpoint_strategy_version(
         return LAST_UPDATED_PARTITION_STRATEGY_VERSION
     if canonical_api_base == UHC_PROVIDER_DIRECTORY_BASE:
         return UHC_PLAN_GRAPH_STRATEGY_VERSION
-    if canonical_api_base in FHIR_SYNTHETIC_SKIP_PAGINATION_BASES:
-        return SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION
-    if canonical_api_base in FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES:
-        return NETSMART_PAGE_INDEX_PAGINATION_STRATEGY_VERSION
+    if synthetic_strategy := source_selection.synthetic_checkpoint_strategy(sys.modules[__name__], canonical_api_base):
+        return synthetic_strategy
     return PAGINATION_CHECKPOINT_STRATEGY_VERSION
 
 
