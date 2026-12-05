@@ -356,3 +356,291 @@ async def test_hmsa_close_references_fails_closed_on_transport_error(monkeypatch
     )
     assert diagnostics_by_type["Organization"]["error"] == f"{hmsa.NETWORK_ORG_FETCH_FAILED_ERROR}:HMSA-MEDICAID"
     persist.assert_not_awaited()
+
+
+def test_hmsa_synthesized_affiliation_id_bounds_length_and_charset():
+    short_id = hmsa.synthesized_affiliation_id("HMSA-1234567893-ORG001")
+    assert short_id == "hmsa-org-affil-HMSA-1234567893-ORG001"
+    assert len(short_id) <= 64
+
+    long_id = hmsa.synthesized_affiliation_id("HMSA-" + ("A" * 60))
+    assert long_id.startswith(hmsa.ORG_AFFILIATION_ID_PREFIX)
+    assert len(long_id) <= 64
+    assert long_id == hmsa.synthesized_affiliation_id("HMSA-" + ("A" * 60))
+
+    unsafe_id = hmsa.synthesized_affiliation_id("HMSA_WITH_UNDERSCORE")
+    assert unsafe_id.startswith(hmsa.ORG_AFFILIATION_ID_PREFIX)
+    assert "_" not in unsafe_id
+
+
+def _sample_org_only_role_by_field() -> dict:
+    """Return one synthetic org-only HMSA PractitionerRole with networks and taxonomy."""
+    role_code_by_field = {
+        "system": "http://hl7.org/fhir/us/davinci-pdex-plan-net/CodeSystem/ProviderRoleCS",
+        "code": "Physical Therapy",
+        "display": None,
+    }
+    return {
+        "resource_id": "HMSA-1234567893-ORG001",
+        "active": True,
+        "practitioner_ref": None,
+        "organization_ref": "Organization/HMSA-1234567893",
+        "network_refs": ["Organization/HMSA-MEDICAID", "Organization/HMSA-MEDICARE"],
+        "location_refs": ["Location/HMSA-ORG001"],
+        "healthcare_service_refs": ["HealthcareService/HMSA-1234567893-ORG001"],
+        "code_codes": [role_code_by_field, dict(role_code_by_field)],
+        "specialty_codes": [
+            {"system": "http://nucc.org/provider-taxonomy", "code": "225100000X", "display": "Physical Therapist"}
+        ],
+        "telecom": [{"system": "phone", "value": "8085550100"}],
+        "identifiers": [{"system": hmsa.HMSA_IDENTIFIER_SYSTEM, "value": "HMSA-1234567893-ORG001"}],
+        "period_start": "2026-01-01",
+        "period_end": "2026-12-31",
+    }
+
+
+def _org_affiliation_stored_rows_by_type() -> dict[str, list[dict]]:
+    """Build synthetic HMSA stored families covering projected, skipped, and native rows."""
+    return {
+        "Organization": [
+            {"resource_id": "HMSA"},
+            {"resource_id": "HMSA-MEDICARE"},
+            {"resource_id": "HMSA-MEDICAID"},
+            {"resource_id": "HMSA-1234567893"},
+            {"resource_id": "HMSA-1992999991"},
+        ],
+        "PractitionerRole": [
+            _sample_org_only_role_by_field(),
+            {
+                "resource_id": "HMSA-1111111112-PRA001",
+                "active": True,
+                "practitioner_ref": "Practitioner/HMSA-1111111112",
+                "organization_ref": "Organization/HMSA-1234567893",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            },
+            {
+                "resource_id": "HMSA-1234567893-NONET",
+                "active": True,
+                "practitioner_ref": None,
+                "organization_ref": "Organization/HMSA-1234567893",
+                "network_refs": [],
+            },
+            {
+                "resource_id": "HMSA-PAYER-SELF",
+                "active": True,
+                "practitioner_ref": None,
+                "organization_ref": "Organization/HMSA",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            },
+            {
+                "resource_id": "HMSA-1992999991-ORG002",
+                "active": True,
+                "practitioner_ref": None,
+                "organization_ref": "Organization/HMSA-1992999991",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            },
+        ],
+        "OrganizationAffiliation": [
+            {
+                "resource_id": "HMSA-NATIVE-AFFIL-1",
+                "participating_organization_ref": "Organization/HMSA-1992999991",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_hmsa_close_references_projects_org_only_roles_to_affiliations(monkeypatch):
+    """Verify org-only PractitionerRoles become plannet-OrganizationAffiliation rows cleanly."""
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    carrier_source = _hmsa_source(monkeypatch)
+    carrier_source["_endpoint_dataset_id"] = "dataset-hmsa-affil"
+    monkeypatch.setattr(importer, "is_source_storage_required", lambda: True)
+    stored_by_type = _org_affiliation_stored_rows_by_type()
+
+    async def fake_stored_rows(_directory, _dataset_id, resource_type):
+        for stored_record in stored_by_type.get(resource_type, ()):
+            yield stored_record
+
+    monkeypatch.setattr(uhc_scan, "_stored_rows", fake_stored_rows)
+    persisted_by_model: dict[type, list[dict]] = {}
+
+    async def fake_persist(model, rows):
+        persisted_by_model.setdefault(model, []).extend(rows)
+        return len(rows)
+
+    diagnostics_by_type = {
+        "Organization": {"complete": True, "error": None},
+        "PractitionerRole": {"complete": True, "error": None},
+        "OrganizationAffiliation": {"complete": True, "error": None},
+    }
+    count_by_type = {"Organization": 5, "PractitionerRole": 5, "OrganizationAffiliation": 1}
+
+    await uhc_scan.close_references(
+        importer, carrier_source, fake_persist, diagnostics_by_type, count_by_type, timeout=60, run_id="run-hmsa"
+    )
+
+    assert importer.ProviderDirectoryOrganization not in persisted_by_model
+    affiliations = persisted_by_model[importer.ProviderDirectoryOrganizationAffiliation]
+    assert len(affiliations) == 1
+    projected = affiliations[0]
+    assert projected["resource_id"] == "hmsa-org-affil-HMSA-1234567893-ORG001"
+    assert projected["organization_ref"] == "Organization/HMSA"
+    assert projected["participating_organization_ref"] == "Organization/HMSA-1234567893"
+    assert projected["network_refs"] == ["Organization/HMSA-MEDICAID", "Organization/HMSA-MEDICARE"]
+    assert projected["location_refs"] == ["Location/HMSA-ORG001"]
+    assert projected["healthcare_service_refs"] == ["HealthcareService/HMSA-1234567893-ORG001"]
+    assert len(projected["code_codes"]) == 1
+    assert projected["code_codes"][0]["code"] == "Physical Therapy"
+    assert projected["specialty_codes"][0]["code"] == "225100000X"
+    assert projected["telecom"] == [{"system": "phone", "value": "8085550100"}]
+    assert projected["period_start"] == "2026-01-01"
+    assert projected["period_end"] == "2026-12-31"
+    assert count_by_type["OrganizationAffiliation"] == 2
+    assert diagnostics_by_type["OrganizationAffiliation"]["hmsa_org_affiliations"] == {
+        "projected_rows": 1,
+        "skipped_existing": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_hmsa_org_affiliation_projection_is_idempotent_on_retry(monkeypatch):
+    """Verify already-projected synthesized IDs are skipped on a repeated closure pass."""
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    carrier_source = _hmsa_source(monkeypatch)
+    carrier_source["_endpoint_dataset_id"] = "dataset-hmsa-affil-retry"
+    monkeypatch.setattr(importer, "is_source_storage_required", lambda: True)
+    stored_by_type = {
+        "Organization": [{"resource_id": "HMSA"}, {"resource_id": "HMSA-MEDICARE"}],
+        "PractitionerRole": [
+            {
+                "resource_id": "HMSA-1234567893-ORG001",
+                "active": True,
+                "practitioner_ref": None,
+                "organization_ref": "Organization/HMSA-1234567893",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            }
+        ],
+        "OrganizationAffiliation": [
+            {
+                "resource_id": "hmsa-org-affil-HMSA-1234567893-ORG001",
+                "participating_organization_ref": "Organization/HMSA-1234567893",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            }
+        ],
+    }
+
+    async def fake_stored_rows(_directory, _dataset_id, resource_type):
+        for stored_record in stored_by_type.get(resource_type, ()):
+            yield stored_record
+
+    monkeypatch.setattr(uhc_scan, "_stored_rows", fake_stored_rows)
+    persist = AsyncMock()
+    diagnostics_by_type = {
+        "Organization": {"complete": True, "error": None},
+        "PractitionerRole": {"complete": True, "error": None},
+        "OrganizationAffiliation": {"complete": True, "error": None},
+    }
+    count_by_type = {"Organization": 2, "PractitionerRole": 1, "OrganizationAffiliation": 1}
+
+    await uhc_scan.close_references(
+        importer, carrier_source, persist, diagnostics_by_type, count_by_type, timeout=60, run_id="run-hmsa"
+    )
+    persist.assert_not_awaited()
+    assert count_by_type["OrganizationAffiliation"] == 1
+    assert diagnostics_by_type["OrganizationAffiliation"]["hmsa_org_affiliations"] == {
+        "projected_rows": 0,
+        "skipped_existing": 1,
+    }
+
+
+def _network_affiliation_rows_by_type() -> dict[str, list[dict]]:
+    """Build synthetic HMSA rows with native network A and org-only roles for A, B, and A+C."""
+    return {
+        "Organization": [
+            {"resource_id": org_id}
+            for org_id in ("HMSA", "HMSA-MEDICARE", "HMSA-MEDICAID", "HMSA-COMMERCIAL", "HMSA-1992999991")
+        ],
+        "PractitionerRole": [
+            {
+                "resource_id": "HMSA-1992999991-ORG-NETA",
+                "active": True,
+                "practitioner_ref": None,
+                "organization_ref": "Organization/HMSA-1992999991",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            },
+            {
+                "resource_id": "HMSA-1992999991-ORG-NETB",
+                "active": True,
+                "practitioner_ref": None,
+                "organization_ref": "Organization/HMSA-1992999991",
+                "network_refs": ["Organization/HMSA-MEDICAID"],
+            },
+            {
+                "resource_id": "HMSA-1992999991-ORG-MIXED",
+                "active": True,
+                "practitioner_ref": None,
+                "organization_ref": "Organization/HMSA-1992999991",
+                "network_refs": ["Organization/HMSA-MEDICARE", "Organization/HMSA-COMMERCIAL"],
+            },
+        ],
+        "OrganizationAffiliation": [
+            {
+                "resource_id": "HMSA-NATIVE-AFFIL-NETA",
+                "participating_organization_ref": "Organization/HMSA-1992999991",
+                "network_refs": ["Organization/HMSA-MEDICARE"],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_hmsa_org_affiliation_projects_uncovered_networks(monkeypatch):
+    """Verify native coverage is scoped per (organization, network) so other networks still project."""
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    carrier_source = _hmsa_source(monkeypatch)
+    carrier_source["_endpoint_dataset_id"] = "dataset-hmsa-affil-per-network"
+    monkeypatch.setattr(importer, "is_source_storage_required", lambda: True)
+    stored_by_type = _network_affiliation_rows_by_type()
+
+    async def fake_stored_rows(_directory, _dataset_id, resource_type):
+        for stored_record in stored_by_type.get(resource_type, ()):
+            yield stored_record
+
+    monkeypatch.setattr(uhc_scan, "_stored_rows", fake_stored_rows)
+    persisted_rows: list[dict] = []
+
+    async def fake_persist(model, rows):
+        assert model is importer.ProviderDirectoryOrganizationAffiliation
+        persisted_rows.extend(rows)
+        return len(rows)
+
+    diagnostics_by_type = {
+        "Organization": {"complete": True, "error": None},
+        "PractitionerRole": {"complete": True, "error": None},
+        "OrganizationAffiliation": {"complete": True, "error": None},
+    }
+    count_by_type = {"Organization": 5, "PractitionerRole": 3, "OrganizationAffiliation": 1}
+
+    await uhc_scan.close_references(
+        importer, carrier_source, fake_persist, diagnostics_by_type, count_by_type, timeout=60, run_id="run-hmsa"
+    )
+
+    projected_by_id = {affiliation_row["resource_id"]: affiliation_row for affiliation_row in persisted_rows}
+    assert set(projected_by_id) == {
+        "hmsa-org-affil-HMSA-1992999991-ORG-NETB",
+        "hmsa-org-affil-HMSA-1992999991-ORG-MIXED",
+    }
+    assert projected_by_id["hmsa-org-affil-HMSA-1992999991-ORG-NETB"]["network_refs"] == ["Organization/HMSA-MEDICAID"]
+    assert projected_by_id["hmsa-org-affil-HMSA-1992999991-ORG-MIXED"]["network_refs"] == [
+        "Organization/HMSA-COMMERCIAL"
+    ]
+    assert count_by_type["OrganizationAffiliation"] == 3
+    assert diagnostics_by_type["OrganizationAffiliation"]["hmsa_org_affiliations"] == {
+        "projected_rows": 2,
+        "skipped_existing": 1,
+    }

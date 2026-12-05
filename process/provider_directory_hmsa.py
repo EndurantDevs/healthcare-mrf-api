@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from typing import Any
@@ -41,14 +42,20 @@ RESOURCE_SCAN_CONCURRENCY = 8
 HMSA_IDENTIFIER_SYSTEM = "https://www.HMSAhealthcare.com"
 US_NPI_SYSTEM = "http://hl7.org/fhir/sid/us-npi"
 PLANNET_NETWORK_PROFILE = "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/plannet-Network"
+PLANNET_ORG_AFFILIATION_PROFILE = (
+    "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/plannet-OrganizationAffiliation"
+)
 PLANNET_NEW_PATIENTS_URL = "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/newpatients"
 ORG_TYPE_SYSTEM = "http://hl7.org/fhir/us/davinci-pdex-plan-net/CodeSystem/OrgTypeCS"
 PAYER_ORGANIZATION_REF = "Organization/HMSA"
+ORG_AFFILIATION_ID_PREFIX = "hmsa-org-affil-"
+ORG_AFFILIATION_BATCH_SIZE = 500
 
 NETWORK_CLOSURE_STORAGE_ERROR = "hmsa_network_closure_storage_required"
 NETWORK_ORG_FETCH_FAILED_ERROR = "hmsa_network_organization_fetch_failed"
 
 _HMSA_NPI_ID_RE = re.compile(r"^HMSA-([0-9]{10})$")
+_FHIR_ID_RE = re.compile(r"^[A-Za-z0-9.-]{1,64}$")
 _SAFE_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CANONICAL_NETWORK_ID_RE = re.compile(r"^HMSA-([A-Za-z][A-Za-z0-9_-]{0,58})$")
 
@@ -319,34 +326,267 @@ async def _build_missing_network_rows(
     return parsed_rows, fetched_ids, synthesized_ids, None
 
 
-async def close_references(
+def synthesized_affiliation_id(role_id: str) -> str:
+    """Build a deterministic FHIR-safe OrganizationAffiliation ID from an org-only role ID."""
+    cleaned_id = role_id.strip()
+    candidate = f"{ORG_AFFILIATION_ID_PREFIX}{cleaned_id}"
+    if len(candidate) <= 64 and _FHIR_ID_RE.fullmatch(candidate):
+        return candidate
+    digest = hashlib.sha256(cleaned_id.encode("utf-8")).hexdigest()[:32]
+    return f"{ORG_AFFILIATION_ID_PREFIX}{digest}"
+
+
+def _fhir_reference_entries(raw_refs: Any, resource_type: str) -> list[dict[str, str]]:
+    if not isinstance(raw_refs, list):
+        return []
+    entries: list[dict[str, str]] = []
+    seen_refs: set[str] = set()
+    for raw_ref in raw_refs:
+        if not isinstance(raw_ref, str):
+            continue
+        cleaned_ref = raw_ref.strip()
+        if not cleaned_ref or cleaned_ref in seen_refs:
+            continue
+        seen_refs.add(cleaned_ref)
+        entries.append({"reference": cleaned_ref, "type": resource_type})
+    return entries
+
+
+def _codeable_concepts_from_codings(raw_codings: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_codings, list):
+        return []
+    concepts: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str | None, str | None, str | None, str | None]] = set()
+    for coding_by_field in raw_codings:
+        if not isinstance(coding_by_field, dict):
+            continue
+        system = str(coding_by_field.get("system") or "").strip() or None
+        code = str(coding_by_field.get("code") or "").strip() or None
+        display = str(coding_by_field.get("display") or "").strip() or None
+        text = str(coding_by_field.get("text") or "").strip() or None
+        dedupe_key = (system, code, display, text)
+        if not any(dedupe_key) or dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        coding_entry_by_field = {
+            field: value
+            for field, value in (("system", system), ("code", code), ("display", display))
+            if value is not None
+        }
+        concept_by_field: dict[str, Any] = {}
+        if coding_entry_by_field:
+            concept_by_field["coding"] = [coding_entry_by_field]
+        if text is not None:
+            concept_by_field["text"] = text
+        concepts.append(concept_by_field)
+    return concepts
+
+
+def _fhir_identifier_entry(stored_identifier_by_field: dict[str, Any]) -> dict[str, Any] | None:
+    identifier_by_field: dict[str, Any] = {}
+    for field_name in ("use", "system", "value"):
+        cleaned = str(stored_identifier_by_field.get(field_name) or "").strip()
+        if cleaned:
+            identifier_by_field[field_name] = cleaned
+    type_concepts = _codeable_concepts_from_codings(stored_identifier_by_field.get("type_codes"))
+    if type_concepts:
+        identifier_by_field["type"] = type_concepts[0]
+    period_by_field = _fhir_period(
+        stored_identifier_by_field.get("period_start"), stored_identifier_by_field.get("period_end")
+    )
+    if period_by_field:
+        identifier_by_field["period"] = period_by_field
+    assigner_by_field = _fhir_assigner(
+        stored_identifier_by_field.get("assigner_ref"), stored_identifier_by_field.get("assigner_display")
+    )
+    if assigner_by_field:
+        identifier_by_field["assigner"] = assigner_by_field
+    return identifier_by_field or None
+
+
+def _fhir_period(raw_start: Any, raw_end: Any) -> dict[str, str]:
+    period_by_field: dict[str, str] = {}
+    start_text = str(raw_start or "").strip()
+    end_text = str(raw_end or "").strip()
+    if start_text:
+        period_by_field["start"] = start_text
+    if end_text:
+        period_by_field["end"] = end_text
+    return period_by_field
+
+
+def _fhir_assigner(raw_ref: Any, raw_display: Any) -> dict[str, str]:
+    assigner_by_field: dict[str, str] = {}
+    ref_text = str(raw_ref or "").strip()
+    display_text = str(raw_display or "").strip()
+    if ref_text:
+        assigner_by_field["reference"] = ref_text
+    if display_text:
+        assigner_by_field["display"] = display_text
+    return assigner_by_field
+
+
+def _fhir_identifiers_from_stored(raw_identifiers: Any, role_id: str) -> list[dict[str, Any]]:
+    identifiers: list[dict[str, Any]] = []
+    if isinstance(raw_identifiers, list):
+        for entry_by_field in raw_identifiers:
+            if not isinstance(entry_by_field, dict):
+                continue
+            rebuilt_by_field = _fhir_identifier_entry(entry_by_field)
+            if rebuilt_by_field:
+                identifiers.append(rebuilt_by_field)
+    return identifiers or [{"system": HMSA_IDENTIFIER_SYSTEM, "value": role_id}]
+
+
+def _fhir_telecom_from_stored(raw_telecom: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_telecom, list):
+        return []
+    return [
+        dict(contact_by_field)
+        for contact_by_field in raw_telecom
+        if isinstance(contact_by_field, dict) and contact_by_field
+    ]
+
+
+def _safe_network_organization_refs(
+    directory: Any,
+    raw_network_refs: Any,
+    *,
+    excluded_network_ids: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    if not isinstance(raw_network_refs, list):
+        return []
+    refs: list[str] = []
+    seen_ids: set[str] = set()
+    for reference in raw_network_refs:
+        network_id = _safe_organization_id(directory, reference)
+        if (
+            not network_id
+            or not _FHIR_ID_RE.fullmatch(network_id)
+            or network_id in seen_ids
+            or network_id in excluded_network_ids
+        ):
+            continue
+        seen_ids.add(network_id)
+        refs.append(f"Organization/{network_id}")
+    return refs
+
+
+def organization_affiliation_resource_from_role(
+    directory: Any,
+    stored_role_by_field: dict[str, Any],
+    *,
+    excluded_network_ids: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, Any] | None:
+    """Project an HMSA org-only PractitionerRole record into a plannet-OrganizationAffiliation."""
+    if directory._clean_text(stored_role_by_field.get("practitioner_ref")):
+        return None
+    role_id = directory._clean_text(stored_role_by_field.get("resource_id"))
+    org_id = _safe_organization_id(directory, stored_role_by_field.get("organization_ref"))
+    if not role_id or not org_id or not _FHIR_ID_RE.fullmatch(org_id):
+        return None
+    participating_org_ref = f"Organization/{org_id}"
+    if participating_org_ref == PAYER_ORGANIZATION_REF:
+        return None
+    network_refs = _safe_network_organization_refs(
+        directory,
+        stored_role_by_field.get("network_refs"),
+        excluded_network_ids=excluded_network_ids,
+    )
+    if not network_refs:
+        return None
+    affiliation_by_field: dict[str, Any] = {
+        "resourceType": "OrganizationAffiliation",
+        "id": synthesized_affiliation_id(role_id),
+        "meta": {"profile": [PLANNET_ORG_AFFILIATION_PROFILE]},
+        "identifier": _fhir_identifiers_from_stored(stored_role_by_field.get("identifiers"), role_id),
+        "active": stored_role_by_field.get("active") if isinstance(stored_role_by_field.get("active"), bool) else True,
+        "organization": {"reference": PAYER_ORGANIZATION_REF, "type": "Organization"},
+        "participatingOrganization": {"reference": participating_org_ref, "type": "Organization"},
+        "network": [{"reference": network_ref, "type": "Organization"} for network_ref in network_refs],
+    }
+    optional_by_field: dict[str, Any] = {
+        "location": _fhir_reference_entries(stored_role_by_field.get("location_refs"), "Location"),
+        "healthcareService": _fhir_reference_entries(
+            stored_role_by_field.get("healthcare_service_refs"), "HealthcareService"
+        ),
+        "endpoint": _fhir_reference_entries(stored_role_by_field.get("endpoint_refs"), "Endpoint"),
+        "code": _codeable_concepts_from_codings(stored_role_by_field.get("code_codes")),
+        "specialty": _codeable_concepts_from_codings(stored_role_by_field.get("specialty_codes")),
+        "telecom": _fhir_telecom_from_stored(stored_role_by_field.get("telecom")),
+        "period": _fhir_period(stored_role_by_field.get("period_start"), stored_role_by_field.get("period_end")),
+    }
+    for field_name, field_value in optional_by_field.items():
+        if field_value:
+            affiliation_by_field[field_name] = field_value
+    return affiliation_by_field
+
+
+def _parse_organization_affiliation_row(
+    directory: Any,
+    affiliation_by_field: dict[str, Any],
+    *,
+    role_id: str,
+    semantic_as_of: Any,
+    run_id: str | None,
+) -> dict[str, Any]:
+    affiliation_id = str(affiliation_by_field["id"])
+    affiliation_url = f"{API_BASE}/OrganizationAffiliation/{affiliation_id}"
+    acquisition = directory.FHIRAcquisitionContext(
+        self_url=affiliation_url,
+        fetch_url=f"{API_BASE}/PractitionerRole/{role_id}",
+        fetch_mode="rest_bundle",
+        semantic_projection_as_of=semantic_as_of,
+    )
+    parsed = directory.parse_fhir_resource(
+        SOURCE_ID,
+        affiliation_by_field,
+        resource_url=affiliation_url,
+        acquisition=acquisition,
+        run_id=run_id,
+    )
+    if parsed is None or parsed[0] is not directory.ProviderDirectoryOrganizationAffiliation:
+        raise RuntimeError(f"hmsa_organization_affiliation_parse_failed:{affiliation_id}")
+    return parsed[1]
+
+
+async def _existing_organization_affiliation_state(
+    directory: Any,
+    dataset_id: str,
+) -> tuple[set[str], dict[str, set[str]]]:
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    existing_ids: set[str] = set()
+    native_networks_by_org_id: dict[str, set[str]] = {}
+    async for stored_affiliation_by_field in uhc_scan._stored_rows(directory, dataset_id, "OrganizationAffiliation"):
+        affiliation_id = directory._clean_text(stored_affiliation_by_field.get("resource_id"))
+        if not affiliation_id:
+            continue
+        existing_ids.add(affiliation_id)
+        if affiliation_id.startswith(ORG_AFFILIATION_ID_PREFIX):
+            continue
+        org_id = _safe_organization_id(directory, stored_affiliation_by_field.get("participating_organization_ref"))
+        if not org_id:
+            continue
+        covered_network_ids = native_networks_by_org_id.setdefault(org_id, set())
+        for reference in stored_affiliation_by_field.get("network_refs") or ():
+            network_id = _safe_organization_id(directory, reference)
+            if network_id:
+                covered_network_ids.add(network_id)
+    return existing_ids, native_networks_by_org_id
+
+
+async def _close_network_organizations(
     directory: Any,
     source_record: dict[str, Any],
+    dataset_id: str,
     persist: Any,
-    diagnostics_by_type: dict[str, dict[str, Any]],
+    org_diagnostic: dict[str, Any],
     count_by_type: dict[str, int],
     *,
     timeout: int,
     run_id: str | None,
 ) -> None:
-    """Resolve or persist missing plannet-Network Organizations referenced by PractitionerRole."""
-    from process import provider_directory_uhc_scan as uhc_scan
-
-    if not is_source(directory, source_record) or not diagnostics_by_type:
-        return
-    if not all(uhc_scan._is_scan_complete(directory, diagnostic) for diagnostic in diagnostics_by_type.values()):
-        return
-    org_diagnostic = diagnostics_by_type.get("Organization")
-    if (
-        org_diagnostic is None
-        or "PractitionerRole" not in diagnostics_by_type
-        or not directory.is_source_storage_required()
-    ):
-        return
-    dataset_id = directory._clean_text(source_record.get("_endpoint_dataset_id"))
-    if not dataset_id:
-        org_diagnostic["error"] = NETWORK_CLOSURE_STORAGE_ERROR
-        return
     missing_ids = await _missing_network_organization_ids(directory, dataset_id)
     if not missing_ids:
         return
@@ -369,4 +609,133 @@ async def close_references(
         written,
         fetched_ids,
         synthesized_ids,
+    )
+
+
+def _projected_affiliation_candidate(
+    directory: Any,
+    stored_role_by_field: dict[str, Any],
+    existing_ids: set[str],
+    native_networks_by_org_id: dict[str, set[str]],
+) -> tuple[dict[str, Any] | None, int]:
+    org_id = _safe_organization_id(directory, stored_role_by_field.get("organization_ref"))
+    excluded_network_ids = native_networks_by_org_id.get(org_id, set()) if org_id else set()
+    affiliation_by_field = organization_affiliation_resource_from_role(
+        directory,
+        stored_role_by_field,
+        excluded_network_ids=excluded_network_ids,
+    )
+    if affiliation_by_field is None:
+        was_covered = bool(
+            excluded_network_ids
+            and organization_affiliation_resource_from_role(directory, stored_role_by_field) is not None
+        )
+        return None, 1 if was_covered else 0
+    affiliation_id = str(affiliation_by_field["id"])
+    if affiliation_id in existing_ids:
+        return None, 1
+    existing_ids.add(affiliation_id)
+    return affiliation_by_field, 0
+
+
+async def _project_organization_affiliations(
+    directory: Any,
+    source_record: dict[str, Any],
+    dataset_id: str,
+    persist: Any,
+    affiliation_diagnostic: dict[str, Any],
+    count_by_type: dict[str, int],
+    *,
+    run_id: str | None,
+) -> None:
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    existing_ids, native_networks_by_org_id = await _existing_organization_affiliation_state(directory, dataset_id)
+    semantic_as_of = directory._source_semantic_projection_as_of(source_record)
+    pending_rows: list[dict[str, Any]] = []
+    written = 0
+    skipped_existing = 0
+    async for stored_role_by_field in uhc_scan._stored_rows(directory, dataset_id, "PractitionerRole"):
+        affiliation_by_field, skipped_delta = _projected_affiliation_candidate(
+            directory, stored_role_by_field, existing_ids, native_networks_by_org_id
+        )
+        skipped_existing += skipped_delta
+        if affiliation_by_field is None:
+            continue
+        role_id = str(stored_role_by_field["resource_id"]).strip()
+        pending_rows.append(
+            _parse_organization_affiliation_row(
+                directory, affiliation_by_field, role_id=role_id, semantic_as_of=semantic_as_of, run_id=run_id
+            )
+        )
+        if len(pending_rows) >= ORG_AFFILIATION_BATCH_SIZE:
+            written += await persist(directory.ProviderDirectoryOrganizationAffiliation, pending_rows)
+            pending_rows = []
+    if pending_rows:
+        written += await persist(directory.ProviderDirectoryOrganizationAffiliation, pending_rows)
+    if not written and not skipped_existing:
+        return
+    count_by_type["OrganizationAffiliation"] = count_by_type.get("OrganizationAffiliation", 0) + written
+    affiliation_diagnostic["hmsa_org_affiliations"] = {
+        "projected_rows": written,
+        "skipped_existing": skipped_existing,
+    }
+    _LOGGER.info(
+        "HMSA OrganizationAffiliation projection persisted %d rows (skipped_existing=%d)",
+        written,
+        skipped_existing,
+    )
+
+
+async def close_references(
+    directory: Any,
+    source_record: dict[str, Any],
+    persist: Any,
+    diagnostics_by_type: dict[str, dict[str, Any]],
+    count_by_type: dict[str, int],
+    *,
+    timeout: int,
+    run_id: str | None,
+) -> None:
+    """Close missing plannet-Network Organizations and project org-only PractitionerRoles."""
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    if not is_source(directory, source_record) or not diagnostics_by_type:
+        return
+    if not all(uhc_scan._is_scan_complete(directory, diagnostic) for diagnostic in diagnostics_by_type.values()):
+        return
+    org_diagnostic = diagnostics_by_type.get("Organization")
+    if (
+        org_diagnostic is None
+        or "PractitionerRole" not in diagnostics_by_type
+        or not directory.is_source_storage_required()
+    ):
+        return
+    dataset_id = directory._clean_text(source_record.get("_endpoint_dataset_id"))
+    if not dataset_id:
+        org_diagnostic["error"] = NETWORK_CLOSURE_STORAGE_ERROR
+        return
+    await _close_network_organizations(
+        directory,
+        source_record,
+        dataset_id,
+        persist,
+        org_diagnostic,
+        count_by_type,
+        timeout=timeout,
+        run_id=run_id,
+    )
+    if org_diagnostic.get("error"):
+        return
+    affiliation_diagnostic = diagnostics_by_type.get("OrganizationAffiliation")
+    if affiliation_diagnostic is None:
+        return
+    await _project_organization_affiliations(
+        directory,
+        source_record,
+        dataset_id,
+        persist,
+        affiliation_diagnostic,
+        count_by_type,
+        run_id=run_id,
     )
