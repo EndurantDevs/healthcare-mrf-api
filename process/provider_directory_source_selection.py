@@ -46,6 +46,7 @@ from process import vsp_directory_integration as vsp_directory
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
 CENSUS_REQUEST_DEFERRED_ERROR = "source_request_cooldown"
+ZING_HEALTH_API_BASE = "https://gateway.1up.health/v1/zing/r4/public"
 BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
@@ -56,6 +57,7 @@ BCBS_CHECKPOINT_API_BASES = (
     medica.API_BASE,
     univera.API_BASE,
     "https://gateway.1up.health/v1/global/r4/public",
+    ZING_HEALTH_API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -701,7 +703,7 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
         return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
+            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True, allow_gzip=True
         )
     finally:
         if observation is not None:
