@@ -1246,5 +1246,1408 @@
       "provider_directory_coverage_mode": "full",
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "regence-public-provider-directory",
+    "org_name": "Regence",
+    "plan_name": null,
+    "api_base": "https://providers.regence.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://providers.regence.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://providers.regence.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Regence Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://providers.regence.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://providers.regence.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://providers.regence.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://providers.regence.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://providers.regence.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://providers.regence.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://providers.regence.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://providers.regence.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://providers.regence.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "asuris-public-provider-directory",
+    "org_name": "Asuris Northwest Health",
+    "plan_name": null,
+    "api_base": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://providers.asuris.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://providers.asuris.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Asuris Northwest Health Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://providers.asuris.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://providers.asuris.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "bridgespan-public-provider-directory",
+    "org_name": "BridgeSpan Health",
+    "plan_name": null,
+    "api_base": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public BridgeSpan Health Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers across five populated collections (M5 profile; InsurancePlan and Endpoint return empty search sets); Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_location": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://providers.bridgespanhealth.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
+  },
+  {
+    "id": "health-advantage-public-provider-directory",
+    "org_name": "Health Advantage",
+    "plan_name": null,
+    "api_base": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Health Advantage Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers across five populated collections (M5 profile; InsurancePlan and Endpoint return empty search sets); Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_location": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://healthadvantagefhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Organization"
+    }
+  },
+  {
+    "id": "arkansas-bcbs-medicare-public-provider-directory",
+    "org_name": "Arkansas Blue Cross and Blue Shield Medicare",
+    "plan_name": null,
+    "api_base": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Arkansas Blue Cross and Blue Shield Medicare Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://arkbluecrossfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "independent-health-public-provider-directory",
+    "org_name": "Independent Health",
+    "plan_name": null,
+    "api_base": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Independent Health Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://ihfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "cdphp-public-provider-directory",
+    "org_name": "CDPHP",
+    "plan_name": null,
+    "api_base": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public CDPHP Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://cdphpfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "quartz-public-provider-directory",
+    "org_name": "Quartz Health Solutions",
+    "plan_name": null,
+    "api_base": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Quartz Health Solutions Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://quartzfhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "hpn-shl-public-provider-directory",
+    "org_name": "Health Plan of Nevada and Sierra Health and Life",
+    "plan_name": null,
+    "api_base": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://hsprov.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://hsprov.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Health Plan of Nevada and Sierra Health and Life Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://hsprov.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://hsprov.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "mercycare-public-provider-directory",
+    "org_name": "MercyCare Health Plans",
+    "plan_name": null,
+    "api_base": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public MercyCare Health Plans Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://mercycarefhir.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-oh-public-provider-directory",
+    "org_name": "AmeriHealth Caritas Ohio",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas Ohio Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritasoh.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-next-public-provider-directory",
+    "org_name": "AmeriHealth Caritas Next",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas Next Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritasnext.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-nc-public-provider-directory",
+    "org_name": "AmeriHealth Caritas North Carolina Provider Directory",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas North Carolina Provider Directory Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritasnc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-pa-public-provider-directory",
+    "org_name": "AmeriHealth Caritas Pennsylvania",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas Pennsylvania Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritaspa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-la-public-provider-directory",
+    "org_name": "AmeriHealth Caritas Louisiana Provider Directory",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas Louisiana Provider Directory Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritasla.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-de-public-provider-directory",
+    "org_name": "AmeriHealth Caritas Delaware",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas Delaware Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritasde.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-nh-public-provider-directory",
+    "org_name": "AmeriHealth Caritas New Hampshire",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas New Hampshire Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritasnh.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "amerihealth-caritas-dc-public-provider-directory",
+    "org_name": "AmeriHealth Caritas District of Columbia",
+    "plan_name": null,
+    "api_base": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public AmeriHealth Caritas District of Columbia Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://amerihealthcaritasdc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "keystone-first-chc-public-provider-directory",
+    "org_name": "Keystone First Community HealthChoices",
+    "plan_name": null,
+    "api_base": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Keystone First Community HealthChoices Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://keystonefirstchc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "keystone-first-pa-public-provider-directory",
+    "org_name": "Keystone First",
+    "plan_name": null,
+    "api_base": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Keystone First Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://keystonefirstpa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "first-choice-next-public-provider-directory",
+    "org_name": "First Choice Next",
+    "plan_name": null,
+    "api_base": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public First Choice Next Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://firstchoicenext.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "select-health-sc-public-provider-directory",
+    "org_name": "Select Health of South Carolina",
+    "plan_name": null,
+    "api_base": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public Select Health of South Carolina Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://selecthealthofsc.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "performcare-pa-public-provider-directory",
+    "org_name": "PerformCare Pennsylvania",
+    "plan_name": null,
+    "api_base": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public PerformCare Pennsylvania Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers; InsurancePlan, Organization, OrganizationAffiliation, and PractitionerRole are crawled with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure for Practitioner and Location.",
+    "endpoint_insurance_plan": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://performcarepa.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
+  },
+  {
+    "id": "performcare-nj-public-provider-directory",
+    "org_name": "PerformCare New Jersey",
+    "plan_name": null,
+    "api_base": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir",
+    "source": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_url": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Public PerformCare New Jersey Plan-Net FHIR R4 directory using anonymous public login Subject-Token headers across the A6 profile; this facility-focused directory exposes populated InsurancePlan, Organization, OrganizationAffiliation, and Location collections while Practitioner and PractitionerRole return empty search sets, with parallel offset partitions, explicit _include harvesting, and post-scan direct-GET reference closure.",
+    "endpoint_insurance_plan": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir/InsurancePlan",
+    "endpoint_location": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir/Location",
+    "endpoint_organization": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir/Organization",
+    "endpoint_organization_affiliation": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir/OrganizationAffiliation",
+    "endpoint_practitioner": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir/Practitioner",
+    "endpoint_practitioner_role": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir/PractitionerRole",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://performcarenj.healthsparq.com/api/provider-fhir-service/v3/api-docs",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 100,
+        "Organization": 100,
+        "OrganizationAffiliation": 100,
+        "PractitionerRole": 100
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "Organization",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "InsurancePlan"
+    }
   }
 ]

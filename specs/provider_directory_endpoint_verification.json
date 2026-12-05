@@ -429,6 +429,30 @@
       "access_verification": "not_recorded",
       "checked_at": null,
       "proof_state": "not_recorded"
-    }
+    },
+    "regence": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "asuris": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "bridgespan": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "health-advantage": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "arkansas-bcbs-medicare": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "independent-health": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "cdphp": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "quartz": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "hpn-shl": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "mercycare": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-oh": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-next": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-nc": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-pa": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-la": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-de": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-nh": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "amerihealth-caritas-dc": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "keystone-first-chc": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "keystone-first-pa": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "first-choice-next": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "select-health-sc": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "performcare-pa": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "performcare-nj": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"}
   }
 }

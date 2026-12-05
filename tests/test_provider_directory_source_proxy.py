@@ -1319,3 +1319,70 @@ async def test_medica_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
         assert fetch_result[:3] == (403, None, None)
         assert len(session.requests) == 1
         assert run.bindings[medica_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
+async def test_subject_token_insurer_proxy_gzip_and_partition_rotation(monkeypatch):
+    subject_token_fhir = importer.source_selection.subject_token_fhir
+    regence = subject_token_fhir.insurer_for_entry_id("regence")
+    assert regence is not None
+    regence_source_by_field = {
+        "source_id": "synthetic-regence",
+        "canonical_api_base": regence.api_base,
+        "api_base": regence.api_base,
+        "auth_type": "none",
+    }
+    partition_url = (
+        f"{regence.api_base}/PractitionerRole?_count=100&_getpagesoffset=25000&_include=PractitionerRole:location"
+    )
+    minted_tokens: list[str | None] = []
+
+    async def fake_acquire(_dir, _insurer, *, rejected_token=None, **_kw):
+        minted_tokens.append(rejected_token)
+        return "tok-refreshed" if rejected_token else "tok-initial"
+
+    monkeypatch.setattr(subject_token_fhir, "acquire_public_token", fake_acquire)
+    _configure_source_proxy(monkeypatch, regence_source_by_field)
+    async with scope(
+        monkeypatch,
+        [(401, None), (403, None), (429, {importer.SOURCE_RETRY_AFTER_FIELD: "30"}), (200, BUNDLE)],
+        [regence_source_by_field],
+    ) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(regence_source_by_field, partition_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 4
+        assert session.requests[0][1]["headers"]["Subject-Token"] == "tok-initial"
+        assert session.requests[1][1]["headers"]["Subject-Token"] == "tok-refreshed"
+        assert "tok-initial" in minted_tokens
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert all(
+            "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
+        )
+        cooldowns = run.bindings[regence_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 2
+
+
+@pytest.mark.asyncio
+async def test_subject_token_insurer_cold_bare_403_skips_rotation(monkeypatch):
+    subject_token_fhir = importer.source_selection.subject_token_fhir
+    quartz = subject_token_fhir.insurer_for_entry_id("quartz")
+    assert quartz is not None
+    quartz_source_by_field = {
+        "source_id": "synthetic-quartz",
+        "canonical_api_base": quartz.api_base,
+        "api_base": quartz.api_base,
+        "auth_type": "none",
+    }
+    bare_url = f"{quartz.api_base}/Organization?_count=100"
+
+    async def fake_acquire(_dir, _insurer, **_kw):
+        return "tok-quartz"
+
+    monkeypatch.setattr(subject_token_fhir, "acquire_public_token", fake_acquire)
+    _configure_source_proxy(monkeypatch, quartz_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [quartz_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(quartz_source_by_field, bare_url, timeout=2)
+        assert fetch_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert session.requests[0][1]["headers"]["Subject-Token"] == "tok-quartz"
+        assert run.bindings[quartz_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []

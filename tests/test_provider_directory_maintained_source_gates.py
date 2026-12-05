@@ -81,53 +81,80 @@ def _write_observations(tmp_path, observation_payload_by_kind):
     return path_by_label
 
 
+_EXPECTED_SOURCE_IDS_BY_ENTRY = {
+    "cms-npd": "cms-npd",
+    "excellus-provider-directory": "pdfhir_16514e416a13c8b817e820bf",
+    "pacificsource": "pdfhir_19526dc970938f7a212516fa",
+    "bcbs-alabama": "pdfhir_e0153166e75593bd07cb0525",
+    "bcbs-louisiana": "pdfhir_298c025806d67f633c4b3ff8",
+    "bcbs-michigan": "pdfhir_2061c7c73aa5cc8c95a2fa1b",
+    "bcbs-minnesota": "pdfhir_69fc4cc6c4ce23447dc03058",
+    "bcbs-north-carolina": "pdfhir_c8ddf7fb760b7e5b87e592c3",
+    "carefirst-mapd": "pdfhir_a1c7f84e185636a4848e8571",
+    "carefirst-egwp": "pdfhir_fcd982558c3af5a5d741de09",
+    "carefirst-dsnp": "pdfhir_742c39df275b6f9b7c28c315",
+    "carefirst-chpmd": "pdfhir_960b6f3905fee195393274dc",
+    "hmsa": "pdfhir_bea49ab415424ccca726b830",
+    "medica": "pdfhir_51093e0848c72ff8828935ec",
+    "countycare": "pdfhir_a7f6e026c1561c77c2481d0a",
+    "univera": "pdfhir_be3434632b17deec2c439f44",
+    "regence": "pdfhir_1400aece4f1a8a3665e7d9b6",
+    "bridgespan": "pdfhir_bcdca50c8ab042d67deead35",
+    "health-advantage": "pdfhir_18dcf5060e94580be80ac9bc",
+    "quartz": "pdfhir_deeec35f635e279401008155",
+    "amerihealth-caritas-oh": "pdfhir_e9f01ca724c9d5e0c0d8f2ec",
+    "performcare-nj": "pdfhir_51e3000c1c00463e5fed4fc3",
+    "selecthealth": "pdfhir_1570dd67cd52df0a5be7c341",
+}
+_EXPECTED_TABLE_ENTRIES = (
+    "bcbs-alabama",
+    "bcbs-louisiana",
+    "bcbs-michigan",
+    "bcbs-north-carolina",
+    "carefirst-mapd",
+    "carefirst-egwp",
+    "carefirst-dsnp",
+    "carefirst-chpmd",
+    "hmsa",
+    "medica",
+    "countycare",
+    "univera",
+    "regence",
+    "asuris",
+    "bridgespan",
+    "health-advantage",
+    "arkansas-bcbs-medicare",
+    "independent-health",
+    "cdphp",
+    "quartz",
+    "hpn-shl",
+    "mercycare",
+    "amerihealth-caritas-oh",
+    "keystone-first-pa",
+    "performcare-nj",
+    "aetna-commercial-medicare",
+    "florida-blue",
+    "selecthealth",
+    "anthem-provider-directory",
+    "capital-blue-cross-medicare",
+    "capital-blue-cross-chip",
+)
+
+
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
+    """Verify every maintained source produces a ready gate row and formatted table entry."""
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 60
+    assert report["maintained_source_count"] == 84
     assert report["ready"] is True
-    assert len(report["sources"]) == 60
+    assert len(report["sources"]) == 84
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
-    assert source_id_by_entry["cms-npd"] == "cms-npd"
-    assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
-    assert source_id_by_entry["pacificsource"] == "pdfhir_19526dc970938f7a212516fa"
-    assert source_id_by_entry["bcbs-alabama"] == "pdfhir_e0153166e75593bd07cb0525"
-    assert source_id_by_entry["bcbs-louisiana"] == "pdfhir_298c025806d67f633c4b3ff8"
-    assert source_id_by_entry["bcbs-michigan"] == "pdfhir_2061c7c73aa5cc8c95a2fa1b"
-    assert source_id_by_entry["bcbs-minnesota"] == "pdfhir_69fc4cc6c4ce23447dc03058"
-    assert source_id_by_entry["bcbs-north-carolina"] == "pdfhir_c8ddf7fb760b7e5b87e592c3"
-    assert source_id_by_entry["carefirst-mapd"] == "pdfhir_a1c7f84e185636a4848e8571"
-    assert source_id_by_entry["carefirst-egwp"] == "pdfhir_fcd982558c3af5a5d741de09"
-    assert source_id_by_entry["carefirst-dsnp"] == "pdfhir_742c39df275b6f9b7c28c315"
-    assert source_id_by_entry["carefirst-chpmd"] == "pdfhir_960b6f3905fee195393274dc"
-    assert source_id_by_entry["hmsa"] == "pdfhir_bea49ab415424ccca726b830"
-    assert source_id_by_entry["medica"] == "pdfhir_51093e0848c72ff8828935ec"
-    assert source_id_by_entry["countycare"] == "pdfhir_a7f6e026c1561c77c2481d0a"
-    assert source_id_by_entry["univera"] == "pdfhir_be3434632b17deec2c439f44"
-    assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
+    for entry_id, expected_source_id in _EXPECTED_SOURCE_IDS_BY_ENTRY.items():
+        assert source_id_by_entry[entry_id] == expected_source_id
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 61
-    for expected_entry in (
-        "bcbs-alabama",
-        "bcbs-louisiana",
-        "bcbs-michigan",
-        "bcbs-north-carolina",
-        "carefirst-mapd",
-        "carefirst-egwp",
-        "carefirst-dsnp",
-        "carefirst-chpmd",
-        "hmsa",
-        "medica",
-        "countycare",
-        "univera",
-        "aetna-commercial-medicare",
-        "florida-blue",
-        "selecthealth",
-        "anthem-provider-directory",
-        "capital-blue-cross-medicare",
-        "capital-blue-cross-chip",
-    ):
+    assert table.count("\n") == 85
+    for expected_entry in _EXPECTED_TABLE_ENTRIES:
         assert expected_entry in table
     assert "current_terminal_acquisition" not in table
 
