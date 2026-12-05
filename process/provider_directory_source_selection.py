@@ -53,6 +53,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     countycare.API_BASE,
     excellus.API_BASE,
+    "https://gateway.1up.health/v1/hamaspik/r4/public",
     medica.API_BASE,
     univera.API_BASE,
 )
@@ -700,7 +701,7 @@ async def fetch_same_collection(directory, source_record, url, *, timeout):
         observation["peak"] = max(observation["peak"], observation["active"])
     try:
         return await directory._fetch_json_with_source_session(
-            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True
+            session, url, timeout=timeout, allow_redirects=False, preserve_url_bytes=True, allow_gzip=True
         )
     finally:
         if observation is not None:
