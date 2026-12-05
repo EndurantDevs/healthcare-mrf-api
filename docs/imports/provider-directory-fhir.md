@@ -1777,7 +1777,18 @@ empty search set) and is configured without a source-specific module: four
 collections scan in parallel over byte-preserved server-issued `_after` cursors
 with 100-row page caps and durable checkpoints, and every `PractitionerRole` and
 `OrganizationAffiliation` already references the single typed `plannet-Network`
-Organization, so no network normalization is applied.
+Organization, so no network normalization is applied. The Premera Blue Cross
+(`premera`, WA and Premera BCBS Alaska) public Opala Plan-Net FHIR R4 directory
+declares all eight Plan-Net collections (`R8`) with anonymous access, pages
+capped at 50 rows, and server-issued root opaque `q` query continuation links.
+Its five populated collections (`Organization`, `Location`, `Practitioner`,
+`HealthcareService`, and `PractitionerRole`) use pre- and post-scan
+`_summary=count&_total=accurate` census verification, bounded parallel offset
+windows (with lossless adaptive `address-postalcode` prefix partitioning for
+`Location` and automatic unfiltered fallback), durable checkpoints, same-origin
+relative reference normalization, and post-scan direct-GET reference closure,
+while `InsurancePlan`, `OrganizationAffiliation`, and `Endpoint` are scanned as
+standard empty collections.
 
 The following public 1upHealth Plan-Net FHIR R4 directories are also registered
 without source-specific modules. Each uses the same anonymous byte-preserved
