@@ -143,6 +143,7 @@ def _is_proxy_403_block(directory, base, url) -> bool:
         directory.source_selection.bcbs_mi,
         directory.source_selection.excellus,
         directory.source_selection.medica,
+        directory.source_selection.univera,
     ):
         if base == module.API_BASE:
             return module.is_partition_or_continuation_url(directory, url)
@@ -165,6 +166,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.source_selection.bcbs_mi.API_BASE,
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
+        directory.source_selection.univera.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
     if not (is_blocked or is_throttled):
@@ -182,6 +184,19 @@ def _source_request_headers(directory, base: str | None) -> dict[str, str]:
     if base in directory.source_selection.carefirst.API_BASE_SET:
         return directory.source_selection.carefirst.request_headers()
     return {}
+
+
+def _uses_proxy_gzip(directory, base: str | None) -> bool:
+    """Identify proxied FHIR bases that support gzip response compression."""
+    return base in {
+        directory.UHC_PROVIDER_DIRECTORY_BASE,
+        directory.source_selection.bcbs_la.API_BASE,
+        directory.source_selection.bcbs_mi.API_BASE,
+        directory.source_selection.excellus.API_BASE,
+        directory.source_selection.medica.API_BASE,
+        directory.source_selection.univera.API_BASE,
+        *directory.source_selection.carefirst.API_BASES,
+    }
 
 
 class SourceProxyRun:
@@ -371,15 +386,7 @@ class SourceProxyRun:
                 preserve_url_bytes=True,
                 proxy_options=selection.request_options,
                 extra_headers=request_headers_by_name,
-                allow_gzip=base
-                in {
-                    directory.UHC_PROVIDER_DIRECTORY_BASE,
-                    directory.source_selection.bcbs_la.API_BASE,
-                    directory.source_selection.bcbs_mi.API_BASE,
-                    directory.source_selection.excellus.API_BASE,
-                    directory.source_selection.medica.API_BASE,
-                    *directory.source_selection.carefirst.API_BASES,
-                },
+                allow_gzip=_uses_proxy_gzip(directory, base),
             )
             attempt_elapsed_ms = fetch_result[3]
             total_elapsed_ms += attempt_elapsed_ms

@@ -654,24 +654,31 @@ non-importable coverage blockers from unresolved endpoint-discovery gaps.
 - `provider_directory_organization_affiliation`
 - `provider_directory_endpoint`
 
-### Excellus BlueCross BlueShield full A6 directory
+### Excellus BlueCross BlueShield and Univera Healthcare full A6 directories
 
 Excellus BlueCross BlueShield (`pdfhir_16514e416a13c8b817e820bf`,
-`https://fhir.excellusbcbs.com/fhir/api`) is configured for full six-collection
-(`A6`) anonymous Plan-Net acquisition (`Organization`,
-`OrganizationAffiliation`, `Practitioner`, `PractitionerRole`, `Location`, and
-`InsurancePlan`) with Profile participation enabled. `HealthcareService`
-returns zero records and `Endpoint` is not advertised.
+`https://fhir.excellusbcbs.com/fhir/api`) and Univera Healthcare
+(`pdfhir_be3434632b17deec2c439f44`, `https://fhir.univerahealthcare.com/fhir/api`)
+are configured for full six-collection (`A6`) anonymous Plan-Net acquisition
+(`Organization`, `OrganizationAffiliation`, `Practitioner`, `PractitionerRole`,
+`Location`, and `InsurancePlan`) with Profile participation enabled. On both
+hosts, `HealthcareService` returns zero records and `Endpoint` is not
+advertised. `InsurancePlan` records are brand-scoped per host: Univera exposes
+Univera Healthcare (`Organization/10-40-0002`) plans while Excellus exposes
+Excellus (`Organization/10-40-0001`) plans.
 
-Because the HAPI FHIR server rejects unfiltered searches with HTTP 400,
-acquisition runs six checkpointed phases in dependency order with internal
-parallelism (`HLTHPRT_EXCELLUS_CONCURRENCY`, default 24, cap 48) over gzip
-transport:
+Because the HAPI FHIR server rejects unfiltered searches with HTTP 400 (and
+Univera name-based `Organization` searches return HTTP 500), qualification
+probes `Organization?_id=10-40-0002` on Univera and acquisition runs six
+checkpointed phases in dependency order with internal parallelism
+(`HLTHPRT_EXCELLUS_CONCURRENCY` / `HLTHPRT_UNIVERA_CONCURRENCY`, default 24,
+cap 48) over gzip transport:
 
-1. `Organization` fetches payer records (`10-40-0001`, `10-40-0002`) by direct
-   GET and scans `10-50-0000` through `10-50-9999` in 20-ID batches (with
-   direct-GET fallback on count or duplicate anomalies) to capture all live
-   Excellus, Univera Healthcare, and partner networks.
+1. `Organization` fetches payer records (`10-40-0001`, `10-40-0002`, requiring
+   `10-40-0001` on Excellus and `10-40-0002` on Univera) by direct GET and
+   scans `10-50-0000` through `10-50-9999` in 20-ID batches (with direct-GET
+   fallback on count or duplicate anomalies) to capture all live Excellus,
+   Univera Healthcare, and partner networks.
 2. `OrganizationAffiliation` queries each discovered network using server-issued
    `_searchmeta`/`_page` continuations to collect distinct affiliation IDs and
    hydrates every affiliation canonically via `_id` batches (with direct-GET
@@ -687,9 +694,9 @@ transport:
 6. `InsurancePlan` scans `name=A..Z,0..9` in parallel contiguous chunks using
    server-issued `_searchmeta`/`_page` continuations.
 7. Post-scan reference closure resolves remaining referenced provider/facility
-   `Organization` nodes (`10-70-*` by batch, `10-40-*` by direct GET) and
-   records server-confirmed HTTP 404 references as `confirmed_not_found` while
-   failing closed on transport errors.
+   `Organization` nodes (`10-70-*` in 25-ID batches matching the upstream page
+   cap, `10-40-*` by direct GET) and records server-confirmed HTTP 404
+   references as `confirmed_not_found` while failing closed on transport errors.
 
 ### Legacy institutional network snapshot helpers
 

@@ -35,6 +35,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_medica as medica
+from process import provider_directory_univera as univera
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -53,6 +54,7 @@ BCBS_CHECKPOINT_API_BASES = (
     countycare.API_BASE,
     excellus.API_BASE,
     medica.API_BASE,
+    univera.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -98,6 +100,7 @@ def full_refresh_page_counts(directory):
         excellus.API_BASE: excellus.PAGE_COUNT,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
+        univera.API_BASE: univera.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
     }
 
@@ -129,6 +132,7 @@ def resource_timeout_mins(directory):
         },
         **{(hmsa.API_BASE, resource_type): hmsa.REQUEST_TIMEOUT_SECONDS for resource_type in hmsa.RESOURCES},
         **{(medica.API_BASE, resource_type): medica.REQUEST_TIMEOUT_SECONDS for resource_type in medica.RESOURCES},
+        **{(univera.API_BASE, resource_type): univera.REQUEST_TIMEOUT_SECONDS for resource_type in univera.RESOURCES},
         **{(directory.UHC_PROVIDER_DIRECTORY_BASE, resource_type): 60 for resource_type in directory.DEFAULT_RESOURCES},
         **{(base, "PractitionerRole"): highmark.ROLE_REQUEST_TIMEOUT_SECONDS for base in highmark.CHUNKED_API_BASES},
         (
@@ -425,6 +429,7 @@ def requires_verified_session(directory, source_record):
         or uses_census_retry_policy(directory, source_record)
         or is_credentialed_rest_source(directory, source_record)
         or excellus.is_source(directory, source_record)
+        or univera.is_source(directory, source_record)
         or directory._source_metadata(source_record).get("provider_directory_pagination_same_collection") is True
     )
 
@@ -446,6 +451,7 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         bcbs_mi.request_concurrency(directory, source_records),
         excellus.request_concurrency(directory, source_records),
         medica.request_concurrency(directory, source_records),
+        univera.request_concurrency(directory, source_records),
     )
     async with directory._source_http_session_scope(
         force=True, require_verified_tls=True, request_concurrency=effective_concurrency
@@ -1229,6 +1235,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or carefirst.is_source(directory, source_record)
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
+        or univera.is_source(directory, source_record)
     )
 
 
@@ -1244,6 +1251,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await carefirst.fetch_json(directory, source_record, url, timeout=timeout)
     if excellus.is_source(directory, source_record):
         return await excellus.fetch_gzip_json(directory, source_record, url, timeout=timeout)
+    if univera.is_source(directory, source_record):
+        return await univera.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if medica.is_source(directory, source_record):
         return await medica.fetch_json(directory, source_record, url, timeout=timeout)
     options = await directory.source_selection.resolve_probe_credentials(
@@ -1630,5 +1639,11 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
     if excellus.is_source(directory, request_fields["source_record"]):
         return await excellus_partition.maybe_fetch_partitioned(
             directory, excellus_partition.ExcellusPartitionRequest(**request_fields)
+        )
+    if univera.is_source(directory, request_fields["source_record"]):
+        return await excellus_partition.maybe_fetch_partitioned(
+            directory,
+            excellus_partition.ExcellusPartitionRequest(**request_fields),
+            profile=univera.PROFILE,
         )
     return await bcbs_mi.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)
