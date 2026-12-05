@@ -186,8 +186,10 @@ def _source_request_headers(directory, base: str | None) -> dict[str, str]:
     return {}
 
 
-def _uses_proxy_gzip(directory, base: str | None) -> bool:
-    """Identify proxied FHIR bases that support gzip response compression."""
+def _uses_proxy_gzip(directory, source_record, base: str | None) -> bool:
+    """Identify proxied FHIR sources that support gzip response compression."""
+    if directory._source_metadata(source_record).get("provider_directory_pagination_gzip") is True:
+        return True
     return base in {
         directory.UHC_PROVIDER_DIRECTORY_BASE,
         directory.source_selection.bcbs_la.API_BASE,
@@ -386,7 +388,7 @@ class SourceProxyRun:
                 preserve_url_bytes=True,
                 proxy_options=selection.request_options,
                 extra_headers=request_headers_by_name,
-                allow_gzip=_uses_proxy_gzip(directory, base),
+                allow_gzip=_uses_proxy_gzip(directory, source_record, base),
             )
             attempt_elapsed_ms = fetch_result[3]
             total_elapsed_ms += attempt_elapsed_ms
