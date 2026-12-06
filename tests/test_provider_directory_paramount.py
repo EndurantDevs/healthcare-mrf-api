@@ -424,7 +424,7 @@ def _bundle_response(
 
 @pytest.mark.asyncio
 async def test_bidirectional_scan_bridges_live_growth_and_deduplicates(monkeypatch, carrier_source):
-    """Bridge a midpoint gap caused by live growth and deduplicate overlapping rows."""
+    """Bridge a midpoint gap caused by live growth, deduplicate overlapping rows and report timing snapshots."""
     monkeypatch.setattr(paramount, "BIDIRECTIONAL_MIN_PAGES", 2)
     monkeypatch.setattr(paramount, "MIDPOINT_OVERLAP_PAGES", 0)
     monkeypatch.setattr(paramount, "WINDOW_PAGES", 2)
@@ -444,6 +444,7 @@ async def test_bidirectional_scan_bridges_live_growth_and_deduplicates(monkeypat
 
     harness = _FakePartitionHarness(handler)
     harness.install(monkeypatch)
+    active_group_by_field: dict[str, Any] = {}
 
     outcome = await paramount_partition.maybe_fetch_resource_rows(
         directory,
@@ -458,11 +459,18 @@ async def test_bidirectional_scan_bridges_live_growth_and_deduplicates(monkeypat
         deadline_at=None,
         run_id="run-bridge",
         row_batch_handler=harness.persist,
+        timing_progress_callback=functools.partial(
+            directory._record_resource_group_fetch_timing, active_group_by_field, "Location"
+        ),
     )
     assert outcome is not None and outcome.complete is True and outcome.error is None
     assert harness.saved is not None and harness.saved.complete is True
     assert sorted(harness.persisted_ids) == all_ids
     assert harness.saved.completeness[paramount.PARTITION_PLAN_KEY]["bridge_rounds"] >= 1
+    timing = active_group_by_field["resource_fetch_timing"]["Location"]
+    assert timing["fetch_mode"] == "checkpointed_paged"
+    assert timing["partitions_completed"] == timing["partitions_total"] > 0
+    assert timing["rows_written"] == len(all_ids)
 
 
 @pytest.mark.asyncio
