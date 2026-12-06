@@ -21,6 +21,7 @@ import typing
 import urllib.error
 import urllib.parse
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, call
@@ -26486,6 +26487,14 @@ def test_resource_scan_concurrency_rejects_invalid_values(raw_value):
         match="provider_directory_resource_scan_concurrency_invalid",
     ):
         importer._validated_resource_scan_concurrency(raw_value)
+
+
+def test_supplemental_registry_resource_scan_concurrency_values_are_valid():
+    registry_path = Path(__file__).resolve().parents[1] / "specs" / "provider_directory_supplemental_sources.json"
+    for registry_entry in json.loads(registry_path.read_text()):
+        configured = (registry_entry.get("metadata_json") or {}).get("provider_directory_resource_scan_concurrency")
+        if configured is not None:
+            importer._validated_resource_scan_concurrency(configured)
 
 
 def test_resource_scan_concurrency_requires_candidate_bound_checkpoint(
