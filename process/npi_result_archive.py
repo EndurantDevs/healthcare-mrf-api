@@ -1507,8 +1507,10 @@ async def complete_npi_restore(session: Any, ownership: NpiStageOwnership, *, np
                 CANONICAL_TABLE,
                 lambda schema, name: f"{_quoted(schema)}.{_quoted(name)}",
             )
+        from db.maintenance import has_matching_primary_key
+
         primary_elements = tuple(getattr(model_type, "__my_index_elements__", ()) or ())
-        if primary_elements:
+        if primary_elements and not has_matching_primary_key(model_type, primary_elements, table=table):
             await session.execute(
                 text(
                     f"CREATE UNIQUE INDEX {_quoted(model_type.__tablename__ + '_idx_primary')} "

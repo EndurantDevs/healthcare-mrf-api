@@ -201,7 +201,7 @@ def _ensure_indexes(sync_conn, inspector, table, model, results: Dict[str, List[
 def _iter_index_specs(model) -> Iterable[Dict[str, Any]]:
     specs: List[Dict[str, Any]] = []
     primary_elements = _normalize_index_columns(getattr(model, "__my_index_elements__", None))
-    if primary_elements and primary_elements != _primary_key_columns(model):
+    if primary_elements and not has_matching_primary_key(model, primary_elements):
         specs.append(
             {
                 "name": getattr(model, "__primary_index_name__", f"{model.__tablename__}_idx_primary"),
@@ -230,11 +230,33 @@ def _iter_index_specs(model) -> Iterable[Dict[str, Any]]:
     return specs
 
 
-def _primary_key_columns(model) -> Tuple[str, ...]:
-    table = getattr(model, "__table__", None)
-    if table is None:
+def _primary_key_columns(model, *, table: Any = None) -> Tuple[str, ...]:
+    target_table = table if table is not None else getattr(model, "__table__", None)
+    if target_table is None:
         return ()
-    return tuple(column.name for column in table.primary_key.columns)
+    primary_key = getattr(target_table, "primary_key", None)
+    if primary_key is None:
+        return ()
+    return tuple(column.name for column in primary_key.columns)
+
+
+def has_matching_primary_key(
+    model: Any,
+    elements: Any = None,
+    *,
+    table: Any = None,
+) -> bool:
+    """Return True when the table's PRIMARY KEY already indexes the exact ordered columns."""
+
+    resolved = (
+        _normalize_index_columns(getattr(model, "__my_index_elements__", None))
+        if elements is None
+        else _normalize_index_columns(elements)
+    )
+    if not resolved:
+        return False
+    pk_columns = _primary_key_columns(model, table=table)
+    return bool(pk_columns) and resolved == pk_columns
 
 
 def _build_index_sql(name: str, schema_prefix: str, table_name: str, spec: Dict[str, Any]) -> str:

@@ -4,18 +4,19 @@
 
 from sqlalchemy import and_, bindparam, case, select
 
-from db.models import FHIRFormularyAlias
-from db.models import FHIRFormularyAliasVersion
-from db.models import FHIRFormularyCoveragePlan
-from db.models import FHIRFormularyCoveragePlanVersion
-from db.models import FHIRFormularyCurrent
-from db.models import FHIRFormularyDataset
-from db.models import FHIRFormularyDatasetAlias
-from db.models import FHIRFormularyDatasetCoveragePlan
-from db.models import FHIRFormularySourceArtifactSet
-from db.models import FHIRFormularyUHCAdmissionReceipt
+from db.models import (
+    FHIRFormularyAlias,
+    FHIRFormularyAliasVersion,
+    FHIRFormularyCoveragePlan,
+    FHIRFormularyCoveragePlanVersion,
+    FHIRFormularyCurrent,
+    FHIRFormularyDataset,
+    FHIRFormularyDatasetAlias,
+    FHIRFormularyDatasetCoveragePlan,
+    FHIRFormularySourceArtifactSet,
+    FHIRFormularyUHCAdmissionReceipt,
+)
 from process.formulary_fhir.uhc_source import UHC_FORMULARY_SOURCE_ID
-
 
 current = FHIRFormularyCurrent.__table__
 dataset = FHIRFormularyDataset.__table__
@@ -47,8 +48,7 @@ CURRENT_DATASET_FROM = (
         artifact_set,
         and_(
             artifact_set.c.source_id == uhc_receipt.c.source_id,
-            artifact_set.c.source_file_set_sha256
-            == uhc_receipt.c.source_file_set_sha256,
+            artifact_set.c.source_file_set_sha256 == uhc_receipt.c.source_file_set_sha256,
         ),
     )
 )
@@ -57,16 +57,10 @@ COVERAGE_COLUMNS = (
         (current.c.source_id == UHC_FORMULARY_SOURCE_ID, True),
         else_=False,
     ).label("coverage_required"),
-    artifact_set.c.expected_file_count.label(
-        "coverage_expected_artifact_count"
-    ),
-    uhc_receipt.c.expected_file_count.label(
-        "coverage_receipt_expected_artifact_count"
-    ),
+    artifact_set.c.expected_file_count.label("coverage_expected_artifact_count"),
+    uhc_receipt.c.expected_file_count.label("coverage_receipt_expected_artifact_count"),
     uhc_receipt.c.file_count.label("coverage_included_artifact_count"),
-    uhc_receipt.c.excluded_file_count.label(
-        "coverage_missing_artifact_count"
-    ),
+    uhc_receipt.c.excluded_file_count.label("coverage_missing_artifact_count"),
 )
 CURRENT_PLAN_FROM = (
     CURRENT_DATASET_FROM.join(
@@ -145,6 +139,7 @@ FORMULARY_PAGE_STATEMENT = (
 )
 FORMULARY_CONTEXT_STATEMENT = (
     select(
+        dataset.c.source_id,
         dataset.c.dataset_id,
         plan.c.public_id.label("formulary_id"),
         current.c.generation,
@@ -198,6 +193,36 @@ ALIAS_PAGE_STATEMENT = (
     .order_by(alias.c.alias_id)
     .limit(bindparam("page_size"))
 )
+SCOPED_ALIAS_PAGE_FROM = dataset_alias.join(
+    alias,
+    and_(
+        alias.c.source_id == dataset_alias.c.source_id,
+        alias.c.alias_id == dataset_alias.c.alias_id,
+    ),
+).join(
+    alias_version,
+    and_(
+        alias_version.c.source_id == dataset_alias.c.source_id,
+        alias_version.c.alias_id == dataset_alias.c.alias_id,
+        alias_version.c.alias_version_id == dataset_alias.c.alias_version_id,
+    ),
+)
+SCOPED_ALIAS_PAGE_STATEMENT = (
+    select(
+        alias.c.public_id.label("formulary_id"),
+        alias.c.alias_id,
+        alias_version.c.membership_count.label("drug_count"),
+    )
+    .select_from(SCOPED_ALIAS_PAGE_FROM)
+    .where(
+        dataset_alias.c.source_id == bindparam("source_id"),
+        dataset_alias.c.dataset_id == bindparam("dataset_id"),
+        alias.c.public_id == bindparam("public_id"),
+        alias.c.alias_id > bindparam("last_id"),
+    )
+    .order_by(alias.c.alias_id)
+    .limit(bindparam("page_size"))
+)
 
 
 __all__ = (
@@ -211,6 +236,8 @@ __all__ = (
     "DETAIL_COLUMNS",
     "FORMULARY_CONTEXT_STATEMENT",
     "FORMULARY_PAGE_STATEMENT",
+    "SCOPED_ALIAS_PAGE_FROM",
+    "SCOPED_ALIAS_PAGE_STATEMENT",
     "alias",
     "alias_version",
     "current",

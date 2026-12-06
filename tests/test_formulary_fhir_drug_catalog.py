@@ -158,6 +158,8 @@ def _normalized_sql(statement) -> str:
 
 def _expected_filter_params(last_id=""):
     return {
+        "source_id": "private-source",
+        "alias_version_id": ALIAS_VERSION_ID,
         "public_id": FORMULARY_ID,
         "alias_id": ALIAS_ID,
         "last_id": last_id,
@@ -230,8 +232,8 @@ async def _read_first_filtered_drug_page():
     execute_events = [event for event in first_session.events if event[0] == "execute"]
     assert execute_events[2][2] == _expected_filter_params()
     assert execute_events[3][2] == {
-        "public_id": FORMULARY_ID,
-        "alias_id": ALIAS_ID,
+        "source_id": "private-source",
+        "alias_version_id": ALIAS_VERSION_ID,
         "owner_drug_ids": [DRUG_A],
         "alternative_limit": 101,
     }

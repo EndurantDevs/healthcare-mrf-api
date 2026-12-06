@@ -9,8 +9,7 @@ import re
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Any, Mapping, Sequence
 
 import pytz
@@ -22,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 
 from api.for_human import plan_attributes_labels_to_key
 from db.connection import init_db
+from db.maintenance import has_matching_primary_key
 from db.models import PlanAttributes, PlanBenefits, PlanPrices, PlanRatingAreas, db
 from process.ext.archive import unzip
 from process.ext.utils import (
@@ -104,7 +104,11 @@ async def _prepare_attribute_tables(ctx):
             except IntegrityError as exc:  # pragma: no cover - rare race; ignore if table/type already exists
                 if "pg_type_typname_nsp_index" not in str(exc):
                     raise
-            if hasattr(table_model, "__my_index_elements__"):
+            if (
+                hasattr(table_model, "__my_index_elements__")
+                and table_model.__my_index_elements__
+                and not has_matching_primary_key(table_model)
+            ):
                 await db.status(
                     f"CREATE UNIQUE INDEX {table_model.__tablename__}_idx_primary ON "
                     f"{db_schema}.{table_model.__tablename__} "

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 
 from db.connection import db
+from db.maintenance import has_matching_primary_key
 
 
 def _index_name_for_table(table_name: str, base_name: str) -> str:
@@ -17,15 +18,18 @@ def _index_name_for_table(table_name: str, base_name: str) -> str:
 
 
 async def _ensure_indexes(model_class: type, db_schema: str) -> None:
-    if hasattr(model_class, "__my_index_elements__") and model_class.__my_index_elements__:
+    if (
+        hasattr(model_class, "__my_index_elements__")
+        and model_class.__my_index_elements__
+        and not has_matching_primary_key(model_class)
+    ):
         cols = ", ".join(model_class.__my_index_elements__)
         name = _index_name_for_table(
             model_class.__tablename__,
             f"{model_class.__tablename__}_idx_primary",
         )
         await db.status(
-            "CREATE UNIQUE INDEX IF NOT EXISTS "
-            + f"{name} ON {db_schema}.{model_class.__tablename__} ({cols});"
+            "CREATE UNIQUE INDEX IF NOT EXISTS " + f"{name} ON {db_schema}.{model_class.__tablename__} ({cols});"
         )
     if hasattr(model_class, "__my_additional_indexes__") and model_class.__my_additional_indexes__:
         for idx in model_class.__my_additional_indexes__:

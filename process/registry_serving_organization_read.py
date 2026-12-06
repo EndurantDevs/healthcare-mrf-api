@@ -1,11 +1,15 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Explicitly scoped organization metadata from one retained serving approval."""
 
+import asyncio
+import copy
 import json
 import os
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from weakref import WeakKeyDictionary
 
 import asyncpg
 
@@ -166,6 +170,18 @@ _ORGANIZATION_SNAPSHOT_CACHE: OrderedDict[tuple, tuple[float, dict]] = OrderedDi
 _ORGANIZATION_SNAPSHOT_CACHE_MAX_KEYS = 8
 _ORGANIZATION_SNAPSHOT_MAX_ROWS = 20_000
 _ORGANIZATION_SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024
+_DEFAULT_ORGANIZATION_CACHE_TTL_SECONDS = 21600.0
+
+
+@dataclass
+class _SingleflightSlot:
+    lock: asyncio.Lock
+    waiters: int = 0
+
+
+_SNAPSHOT_LOCKS_BY_LOOP: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, _SingleflightSlot]] = (
+    WeakKeyDictionary()
+)
 
 _SNAPSHOT_SQL = """WITH pinned_organizations AS MATERIALIZED (
               SELECT approved_revision,record_kind,record_key,record_json FROM {effective_records_sql} records
@@ -186,11 +202,29 @@ _SNAPSHOT_SQL = """WITH pinned_organizations AS MATERIALIZED (
 def _organization_cache_ttl() -> float:
     raw = os.getenv("HLTHPRT_REGISTRY_ORGANIZATION_CACHE_TTL_SECONDS")
     if raw is None:
-        return 300.0
+        return _DEFAULT_ORGANIZATION_CACHE_TTL_SECONDS
     try:
         return max(0.0, float(raw))
     except ValueError:
-        return 300.0
+        return _DEFAULT_ORGANIZATION_CACHE_TTL_SECONDS
+
+
+@asynccontextmanager
+async def _snapshot_singleflight(snapshot_key: tuple):
+    loop = asyncio.get_running_loop()
+    slot_by_key = _SNAPSHOT_LOCKS_BY_LOOP.setdefault(loop, {})
+    slot = slot_by_key.get(snapshot_key)
+    if slot is None:
+        slot = _SingleflightSlot(lock=asyncio.Lock())
+        slot_by_key[snapshot_key] = slot
+    slot.waiters += 1
+    try:
+        async with slot.lock:
+            yield
+    finally:
+        slot.waiters -= 1
+        if slot.waiters == 0 and slot_by_key.get(snapshot_key) is slot:
+            slot_by_key.pop(snapshot_key, None)
 
 
 def _organization_cache_get(cache_key: tuple):
@@ -202,18 +236,18 @@ def _organization_cache_get(cache_key: tuple):
         _ORGANIZATION_READ_CACHE.pop(cache_key, None)
         return None
     _ORGANIZATION_READ_CACHE.move_to_end(cache_key)
-    return dict(payload)
+    return copy.deepcopy(payload)
 
 
 def _organization_cache_set(cache_key: tuple, payload: dict) -> dict:
     ttl_seconds = _organization_cache_ttl()
     if ttl_seconds <= 0:
         return payload
-    _ORGANIZATION_READ_CACHE[cache_key] = (time.monotonic() + ttl_seconds, payload)
+    _ORGANIZATION_READ_CACHE[cache_key] = (time.monotonic() + ttl_seconds, copy.deepcopy(payload))
     _ORGANIZATION_READ_CACHE.move_to_end(cache_key)
     while len(_ORGANIZATION_READ_CACHE) > _ORGANIZATION_READ_CACHE_MAX_KEYS:
         _ORGANIZATION_READ_CACHE.popitem(last=False)
-    return dict(payload)
+    return copy.deepcopy(payload)
 
 
 def _snapshot_cache_key(control_schema, manifest):
@@ -221,7 +255,11 @@ def _snapshot_cache_key(control_schema, manifest):
     metadata_generation = generations.get("fhir_catalog") if isinstance(generations, dict) else None
     if metadata_generation is None:
         return None
-    return (control_schema, str(manifest.approved_custom_revision), str(metadata_generation))
+    manifest_sha256 = str(getattr(manifest, "manifest_sha256", "") or "")
+    return (control_schema, str(manifest.approved_custom_revision), str(metadata_generation), manifest_sha256)
+
+
+_UNBOUNDED_SNAPSHOT = object()
 
 
 def _snapshot_cache_get(snapshot_key: tuple):
@@ -369,25 +407,49 @@ async def _try_snapshot_organization_page(
     group_ids,
 ):
     snapshot_key = _snapshot_cache_key(control_schema, manifest)
-    if snapshot_key is not None and (cached_snapshot := _snapshot_cache_get(snapshot_key)) is not None:
+    ttl_seconds = _organization_cache_ttl()
+    is_snapshot_enabled = snapshot_key is not None and ttl_seconds > 0
+    cached_snapshot = _snapshot_cache_get(snapshot_key) if is_snapshot_enabled else None
+    if cached_snapshot is not None and cached_snapshot is not _UNBOUNDED_SNAPSHOT:
         return _page_from_snapshot(
             cached_snapshot, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
         ), None
-    pushdown_company_ids = (
-        record_ids
-        if query.record_kind == "company" and record_ids is not None and _organization_cache_ttl() <= 0
-        else None
-    )
-    effective_records_sql = await effective_catalog_organizations_sql(
-        connection, manifest, control_schema, company_ids=pushdown_company_ids
-    )
-    if effective_records_sql is not None and snapshot_key is not None and _organization_cache_ttl() > 0:
-        loaded_snapshot = await _load_organization_snapshot(connection, manifest, effective_records_sql)
-        if loaded_snapshot is not None:
-            _snapshot_cache_set(snapshot_key, loaded_snapshot)
+    is_company_pushdown_eligible = query.record_kind == "company" and record_ids is not None
+    if not is_snapshot_enabled or cached_snapshot is _UNBOUNDED_SNAPSHOT:
+        effective_records_sql = await effective_catalog_organizations_sql(
+            connection, manifest, control_schema, company_ids=record_ids if is_company_pushdown_eligible else None
+        )
+        return None, effective_records_sql
+    is_unbounded = False
+    async with _snapshot_singleflight(snapshot_key):
+        cached_snapshot = _snapshot_cache_get(snapshot_key)
+        if cached_snapshot is _UNBOUNDED_SNAPSHOT:
+            is_unbounded = True
+            effective_records_sql = None
+        elif cached_snapshot is not None:
             return _page_from_snapshot(
-                loaded_snapshot, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
-            ), effective_records_sql
+                cached_snapshot, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
+            ), None
+        else:
+            effective_records_sql = await effective_catalog_organizations_sql(
+                connection, manifest, control_schema, company_ids=None
+            )
+            loaded_snapshot = (
+                await _load_organization_snapshot(connection, manifest, effective_records_sql)
+                if effective_records_sql is not None
+                else None
+            )
+            if loaded_snapshot is not None:
+                _snapshot_cache_set(snapshot_key, loaded_snapshot)
+                return _page_from_snapshot(
+                    loaded_snapshot, manifest, query, organization_policy, record_ids, excluded_ids, group_ids
+                ), effective_records_sql
+            if effective_records_sql is not None:
+                _snapshot_cache_set(snapshot_key, _UNBOUNDED_SNAPSHOT)
+    if is_unbounded or (effective_records_sql is not None and is_company_pushdown_eligible):
+        effective_records_sql = await effective_catalog_organizations_sql(
+            connection, manifest, control_schema, company_ids=record_ids if is_company_pushdown_eligible else None
+        )
     return None, effective_records_sql
 
 

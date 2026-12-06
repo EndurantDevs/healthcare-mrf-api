@@ -1902,19 +1902,50 @@ async def _prepare_and_rotate_ordinary_npi_models(
         )
 
 
+async def _primary_key_columns(session, schema_name: str, table_name: str) -> list[str]:
+    """Return ordered primary-key column names for one schema-qualified table."""
+
+    cursor = await session.execute(
+        text(
+            """
+            SELECT kcu.column_name
+            FROM information_schema.table_constraints AS tc
+            JOIN information_schema.key_column_usage AS kcu
+              ON kcu.constraint_schema = tc.constraint_schema
+             AND kcu.constraint_name = tc.constraint_name
+             AND kcu.table_schema = tc.table_schema
+             AND kcu.table_name = tc.table_name
+            WHERE tc.table_schema = :schema_name
+              AND tc.table_name = :table_name
+              AND tc.constraint_type = 'PRIMARY KEY'
+            ORDER BY kcu.ordinal_position
+            """
+        ),
+        {"schema_name": schema_name, "table_name": table_name},
+    )
+    return list(cursor.scalars().all())
+
+
 async def _assert_primary_indexes(
     session,
     source_schema: str,
     restored_schema: str,
 ) -> None:
-    """Require matching ordinary and model-driven primary indexes per table."""
+    """Require matching ordinary and model-driven primary keys without duplicate _idx_primary."""
 
     for table_name in generation.RELATION_NAMES:
+        source_pk_columns = await _primary_key_columns(session, source_schema, table_name)
+        restored_pk_columns = await _primary_key_columns(session, restored_schema, table_name)
+        assert source_pk_columns and source_pk_columns == restored_pk_columns
         assert await session.scalar(
+            text("SELECT to_regclass(:name) IS NOT NULL"),
+            {"name": f"{restored_schema}.{table_name}_pkey"},
+        )
+        assert not await session.scalar(
             text("SELECT to_regclass(:name) IS NOT NULL"),
             {"name": f"{source_schema}.{table_name}_idx_primary"},
         )
-        assert await session.scalar(
+        assert not await session.scalar(
             text("SELECT to_regclass(:name) IS NOT NULL"),
             {"name": f"{restored_schema}.{table_name}_idx_primary"},
         )

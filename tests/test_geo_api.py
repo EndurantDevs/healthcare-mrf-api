@@ -107,14 +107,29 @@ async def test_geo_zip_not_found():
 @pytest.mark.asyncio
 async def test_geo_zip_success():
     request = types.SimpleNamespace(
-        ctx=types.SimpleNamespace(sa_session=FakeSession([
-            FakeResult(row=None),
-            FakeResult(row=MappingRow(zip_code="12345", city="Test City", state="WI", latitude=43.12, longitude=-89.45, state_name="Wisconsin", county_name="Dane", timezone="America/Chicago"))
-        ]))
+        ctx=types.SimpleNamespace(
+            sa_session=FakeSession(
+                [
+                    FakeResult(row=None),
+                    FakeResult(
+                        row=MappingRow(
+                            zip_code="12345",
+                            city="Test City",
+                            state="WI",
+                            latitude=43.12,
+                            longitude=-89.45,
+                            state_name="Wisconsin",
+                            county_name="Dane",
+                            timezone="America/Chicago",
+                        )
+                    ),
+                ]
+            )
+        )
     )
     response = await get_geo_zip(request, "12345")
-    payload = json.loads(response.body)
-    assert payload == {
+    response_payload = json.loads(response.body)
+    assert response_payload == {
         "zip_code": "12345",
         "lat": 43.12,
         "long": -89.45,
@@ -129,18 +144,36 @@ async def test_geo_zip_success():
 
 @pytest.mark.asyncio
 async def test_geo_city_lookup_success():
-    rows = [
-        MappingRow(zip_code="99501", city="Anchorage", state="AK", state_name="Alaska", county_name="Anchorage", latitude=61.2175, longitude=-149.8584, timezone="America/Anchorage"),
-        MappingRow(zip_code="99502", city="Anchorage", state="AK", state_name="Alaska", county_name="Anchorage", latitude=61.1538, longitude=-149.9985, timezone="America/Anchorage"),
+    city_rows = [
+        MappingRow(
+            zip_code="99501",
+            city="Anchorage",
+            state="AK",
+            state_name="Alaska",
+            county_name="Anchorage",
+            latitude=61.2175,
+            longitude=-149.8584,
+            timezone="America/Anchorage",
+        ),
+        MappingRow(
+            zip_code="99502",
+            city="Anchorage",
+            state="AK",
+            state_name="Alaska",
+            county_name="Anchorage",
+            latitude=61.1538,
+            longitude=-149.9985,
+            timezone="America/Anchorage",
+        ),
     ]
     request = types.SimpleNamespace(
         args={"city": "Anchorage"},
-        ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult(rows=rows)])),
+        ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult(rows=city_rows)])),
     )
     response = await get_geo_by_city(request)
-    payload = json.loads(response.body)
-    assert payload["normalized_city"] == "Anchorage"
-    assert len(payload["items"]) == 2
+    response_payload = json.loads(response.body)
+    assert response_payload["normalized_city"] == "Anchorage"
+    assert len(response_payload["items"]) == 2
 
 
 @pytest.mark.asyncio
@@ -164,29 +197,21 @@ async def test_geo_states_summary_success():
             population=100000,
             avg_lat=61.1,
             avg_long=-149.9,
-        )
-    ]
-    top_zip_rows = [
-        MappingRow(
-            state="AK",
-            zip_code="99501",
-            city="Anchorage",
-            population=50000,
-            lat=61.2,
-            long=-149.9,
+            total_states=1,
+            top_zips=[
+                {
+                    "zip_code": "99501",
+                    "city": "Anchorage",
+                    "population": 50000,
+                    "lat": 61.2,
+                    "long": -149.9,
+                }
+            ],
         )
     ]
     request = types.SimpleNamespace(
         args={"top_zip_limit": "1"},
-        ctx=types.SimpleNamespace(
-            sa_session=FakeSession(
-                [
-                    FakeResult(scalar_value=1),
-                    FakeResult(rows=state_rows),
-                    FakeResult(rows=top_zip_rows),
-                ]
-            )
-        ),
+        ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult(rows=state_rows)])),
     )
     response = await list_geo_states(request)
     geo_states_summary_payload = json.loads(response.body)

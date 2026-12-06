@@ -29,6 +29,8 @@ async def test_geo_index_handler():
     assert response_payload["release"] == "test"
     assert response_payload["environment"] == "dev"
     assert "date" in response_payload
+
+
 @pytest.mark.asyncio
 async def test_geo_by_zip_success():
     request = types.SimpleNamespace(
@@ -73,11 +75,15 @@ async def test_geo_by_zip_not_found():
 @pytest.mark.asyncio
 async def test_geo_by_zip_bad_row():
     request = types.SimpleNamespace(
-        ctx=types.SimpleNamespace(sa_session=FakeSession([
-            FakeResult(row=None),
-            FakeResult(row=None),
-            FakeResult(row=("99999", "not-a-number", None, "NY")),
-        ])),
+        ctx=types.SimpleNamespace(
+            sa_session=FakeSession(
+                [
+                    FakeResult(row=None),
+                    FakeResult(row=None),
+                    FakeResult(row=("99999", "not-a-number", None, "NY")),
+                ]
+            )
+        ),
         app=types.SimpleNamespace(),
     )
     response = await geo_module.get_geo(request, "99999")
@@ -251,7 +257,8 @@ async def test_lookup_provider_count_uses_entity_address_by_default():
     compiled = str(session.last_stmt).lower()
     assert "entity_address_unified" in compiled
     assert "npi_address" not in compiled
-    assert "coalesce" in compiled
+    assert "union" in compiled
+    assert "inferred_npi" in compiled
     assert "zip5" in compiled
 
 
@@ -293,21 +300,23 @@ def test_row_mapping_and_serialize_helpers():
 async def test_geo_by_zip_local_lat_long_fallback():
     request = types.SimpleNamespace(
         ctx=types.SimpleNamespace(
-            sa_session=FakeSession([
-                FakeResult(row=None),
-                FakeResult(
-                    row=MappingRow(
-                        zip_code="11111",
-                        city="City",
-                        state="IL",
-                        latitude=None,
-                        longitude=None,
-                        state_name="Illinois",
-                        county_name="Cook",
-                        timezone="CST",
-                    )
-                )
-            ])
+            sa_session=FakeSession(
+                [
+                    FakeResult(row=None),
+                    FakeResult(
+                        row=MappingRow(
+                            zip_code="11111",
+                            city="City",
+                            state="IL",
+                            latitude=None,
+                            longitude=None,
+                            state_name="Illinois",
+                            county_name="Cook",
+                            timezone="CST",
+                        )
+                    ),
+                ]
+            )
         ),
         app=types.SimpleNamespace(),
     )
@@ -323,11 +332,13 @@ async def test_geo_by_zip_local_lat_long_fallback():
 async def test_geo_by_zip_tiger_fallback():
     request = types.SimpleNamespace(
         ctx=types.SimpleNamespace(
-            sa_session=FakeSession([
-                FakeResult(row=None),
-                FakeResult(row=None),
-                FakeResult(row=("22222", "41.0", "-87.0", "IL")),
-            ])
+            sa_session=FakeSession(
+                [
+                    FakeResult(row=None),
+                    FakeResult(row=None),
+                    FakeResult(row=("22222", "41.0", "-87.0", "IL")),
+                ]
+            )
         ),
         app=types.SimpleNamespace(),
     )

@@ -30,6 +30,7 @@ except ImportError:
     _native_csv = None
 
 from db.connection import db
+from db.maintenance import has_matching_primary_key
 from db.models import (
     CodeCatalog,
     CodeCrosswalk,
@@ -683,7 +684,11 @@ _row_allowed_for_test = _is_row_allowed_for_test
 
 
 async def _ensure_indexes(model_class: type, db_schema: str) -> None:
-    if hasattr(model_class, "__my_index_elements__") and model_class.__my_index_elements__:
+    if (
+        hasattr(model_class, "__my_index_elements__")
+        and model_class.__my_index_elements__
+        and not has_matching_primary_key(model_class)
+    ):
         cols = ", ".join(model_class.__my_index_elements__)
         primary_name = _index_name_for_table(
             model_class.__tablename__,

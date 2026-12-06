@@ -19,6 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import AddConstraint, CreateIndex, CreateTable
 
+from db.maintenance import has_matching_primary_key
 from process.mrf_address_publication import canonical_spatial_index
 
 if TYPE_CHECKING:
@@ -142,7 +143,7 @@ async def _create_model_indexes(
             )
         if spec.importer_id in {"provider-quality", "plan-attributes"}:
             primary_elements = tuple(getattr(model_type, "__my_index_elements__", ()) or ())
-            if primary_elements:
+            if primary_elements and not has_matching_primary_key(model_type, primary_elements, table=table):
                 primary_name = native._index_name_for_table(
                     model_type.__tablename__,
                     f"{schema_name}_{model_type.__tablename__}_idx_primary",

@@ -12,6 +12,7 @@ from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import Float, and_, case, cast, func, or_, select, union_all
 from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.endpoint.network_catalog import _catalog_response
 from api.endpoint.pagination import parse_bool_alias, parse_pagination
@@ -40,6 +41,65 @@ from process.plan_network_state_filter import (
     parse_plan_network_state_params,
     resolve_plan_network_state_clause,
 )
+
+
+def _prefix_range_bounds(prefix: str) -> tuple[str, str] | None:
+    """Return an exact half-open code-point range for a literal string prefix."""
+
+    if not prefix or any(ch in prefix for ch in ("%", "_", "\\")):
+        return None
+    for index in range(len(prefix) - 1, -1, -1):
+        code_point = ord(prefix[index])
+        if code_point == 0xD7FF:
+            next_code = 0xE000
+        elif code_point < 0x10FFFF:
+            next_code = code_point + 1
+        else:
+            continue
+        return prefix, prefix[:index] + chr(next_code)
+    return None
+
+
+def _pattern_prefix_predicate(column, prefix: str):
+    """Match a literal prefix using varchar_pattern_ops range bounds when safe."""
+
+    bounds = _prefix_range_bounds(prefix)
+    if bounds is None:
+        return column.like(f"{prefix}%")
+    lower, upper = bounds
+    return and_(column.op("~>=~")(lower), column.op("~<~")(upper))
+
+
+def _format_benefit_cost(copay, coins):
+    values = []
+    if copay and copay != "Not Applicable":
+        values.append(copay)
+    if coins and coins != "Not Applicable":
+        values.append(coins)
+    return ", ".join(values) if values else None
+
+
+def _format_benefit_entry(row_dict: dict[str, Any]) -> dict[str, Any]:
+    benefit_entry = row_dict.copy()
+    for key in ("full_plan_id", "year", "plan_id"):
+        benefit_entry.pop(key, None)
+    benefit_entry["in_network_tier1"] = _format_benefit_cost(
+        benefit_entry.pop("copay_inn_tier1", None),
+        benefit_entry.pop("coins_inn_tier1", None),
+    )
+    benefit_entry["in_network_tier2"] = _format_benefit_cost(
+        benefit_entry.pop("copay_inn_tier2", None),
+        benefit_entry.pop("coins_inn_tier2", None),
+    )
+    benefit_entry["out_network"] = _format_benefit_cost(
+        benefit_entry.pop("copay_outof_net", None),
+        benefit_entry.pop("coins_outof_net", None),
+    )
+    name = row_dict.get("benefit_name")
+    if name in benefits_labels:
+        benefit_entry["human_attr_name"] = benefits_labels[name]
+    return benefit_entry
+
 
 plan_table = Plan.__table__
 plan_attributes_table = PlanAttributes.__table__
@@ -1363,46 +1423,27 @@ async def get_plan(request, plan_id, year=None, variant=None):
         select(plan_benefits_table).where(
             and_(
                 plan_benefits_table.c.year == int(year),
-                plan_benefits_table.c.full_plan_id.like(f"{plan_id}%"),
+                _pattern_prefix_predicate(plan_benefits_table.c.full_plan_id, plan_id),
                 plan_benefits_table.c.plan_id.is_distinct_from(plan_id),
             )
         ),
     )
     plan_benefit_result = await session.execute(plan_benefit_stmt)
-
-    def _format_value(copay, coins):
-        values = []
-        if copay and copay != "Not Applicable":
-            values.append(copay)
-        if coins and coins != "Not Applicable":
-            values.append(coins)
-        return ", ".join(values) if values else None
+    prefetched_benefits_by_variant: dict[str, list[tuple[Any, dict[str, Any]]]] = {}
 
     for benefit_row in _result_rows(plan_benefit_result):
         row_dict = _row_to_dict(benefit_row)
-        full_id = _normalize_single(row_dict.get("full_plan_id"))
+        raw_full_id = row_dict.get("full_plan_id")
+        full_id = _normalize_single(raw_full_id)
         if full_id and full_id not in variants:
             variants.append(full_id)
         name = row_dict.get("benefit_name")
-        if name:
-            benefit_entry = row_dict.copy()
-            for key in ("full_plan_id", "year", "plan_id"):
-                benefit_entry.pop(key, None)
-            benefit_entry["in_network_tier1"] = _format_value(
-                benefit_entry.pop("copay_inn_tier1", None),
-                benefit_entry.pop("coins_inn_tier1", None),
-            )
-            benefit_entry["in_network_tier2"] = _format_value(
-                benefit_entry.pop("copay_inn_tier2", None),
-                benefit_entry.pop("coins_inn_tier2", None),
-            )
-            benefit_entry["out_network"] = _format_value(
-                benefit_entry.pop("copay_outof_net", None),
-                benefit_entry.pop("coins_outof_net", None),
-            )
-            if name in benefits_labels:
-                benefit_entry["human_attr_name"] = benefits_labels[name]
-            plan_data["plan_benefits"][name] = benefit_entry
+        if name or isinstance(raw_full_id, str):
+            benefit_entry = _format_benefit_entry(row_dict)
+            if isinstance(raw_full_id, str):
+                prefetched_benefits_by_variant.setdefault(raw_full_id, []).append((name, benefit_entry))
+            if name:
+                plan_data["plan_benefits"][name] = benefit_entry
 
     if not variants:
         fallback_stmt = (
@@ -1452,36 +1493,32 @@ async def get_plan(request, plan_id, year=None, variant=None):
             if name not in plan_data["attributes"]:
                 plan_data["attributes"][name] = attribute_dict
 
-        benefit_stmt = select(plan_benefits_table).where(
-            and_(
-                plan_benefits_table.c.full_plan_id == active_variant,
-                plan_benefits_table.c.year == int(year),
-            )
+        is_variant_prefetched = active_variant in prefetched_benefits_by_variant or (
+            isinstance(session, AsyncSession)
+            and _prefix_range_bounds(plan_id) is not None
+            and active_variant.startswith(plan_id)
         )
-        benefit_result = await session.execute(benefit_stmt)
-        for benefit_row in _result_rows(benefit_result):
-            row_dict = _row_to_dict(benefit_row)
-            name = row_dict.get("benefit_name")
-            benefit_entry = row_dict.copy()
-            for key in ("full_plan_id", "year", "plan_id"):
-                benefit_entry.pop(key, None)
-            benefit_entry["in_network_tier1"] = _format_value(
-                benefit_entry.pop("copay_inn_tier1", None),
-                benefit_entry.pop("coins_inn_tier1", None),
+        if is_variant_prefetched:
+            for name, benefit_entry in prefetched_benefits_by_variant.get(active_variant, ()):
+                entry_copy = benefit_entry.copy()
+                plan_data["variant_benefits"][name] = entry_copy
+                if name not in plan_data["plan_benefits"]:
+                    plan_data["plan_benefits"][name] = entry_copy
+        else:
+            benefit_stmt = select(plan_benefits_table).where(
+                and_(
+                    plan_benefits_table.c.full_plan_id == active_variant,
+                    plan_benefits_table.c.year == int(year),
+                )
             )
-            benefit_entry["in_network_tier2"] = _format_value(
-                benefit_entry.pop("copay_inn_tier2", None),
-                benefit_entry.pop("coins_inn_tier2", None),
-            )
-            benefit_entry["out_network"] = _format_value(
-                benefit_entry.pop("copay_outof_net", None),
-                benefit_entry.pop("coins_outof_net", None),
-            )
-            if name in benefits_labels:
-                benefit_entry["human_attr_name"] = benefits_labels[name]
-            plan_data["variant_benefits"][name] = benefit_entry
-            if name not in plan_data["plan_benefits"]:
-                plan_data["plan_benefits"][name] = benefit_entry
+            benefit_result = await session.execute(benefit_stmt)
+            for benefit_row in _result_rows(benefit_result):
+                row_dict = _row_to_dict(benefit_row)
+                name = row_dict.get("benefit_name")
+                benefit_entry = _format_benefit_entry(row_dict)
+                plan_data["variant_benefits"][name] = benefit_entry
+                if name not in plan_data["plan_benefits"]:
+                    plan_data["plan_benefits"][name] = benefit_entry
     if active_variant and not plan_data["variant_attributes"] and plan_data["attributes"]:
         plan_data["variant_attributes"] = {
             attribute_name: dict(attribute_values)

@@ -26,13 +26,31 @@ async def test_geo_city_missing_param():
 
 @pytest.mark.asyncio
 async def test_geo_city_with_state_filter():
-    rows = [
-        MappingRow(zip_code="73301", city="Austin", state="TX", state_name="Texas", county_name="Travis", latitude=30.3, longitude=-97.7, timezone="CST"),
-        MappingRow(zip_code="90001", city="Austin", state="CA", state_name="California", county_name="L.A.", latitude=34.0, longitude=-118.2, timezone="PST"),
+    city_rows = [
+        MappingRow(
+            zip_code="73301",
+            city="Austin",
+            state="TX",
+            state_name="Texas",
+            county_name="Travis",
+            latitude=30.3,
+            longitude=-97.7,
+            timezone="CST",
+        ),
+        MappingRow(
+            zip_code="90001",
+            city="Austin",
+            state="CA",
+            state_name="California",
+            county_name="L.A.",
+            latitude=34.0,
+            longitude=-118.2,
+            timezone="PST",
+        ),
     ]
     request = types.SimpleNamespace(
         args={"city": "Austin", "state": "tx"},
-        ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult(rows=rows)])),
+        ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult(rows=city_rows)])),
     )
     response = await geo_module.get_geo_by_city(request)
     response_payload = json.loads(response.body)
@@ -138,23 +156,16 @@ async def test_geo_states_sorted_asc_with_limit_and_skip_missing_top_zip():
             population=1000,
             avg_lat=31.0,
             avg_long=-100.0,
+            total_states=1,
+            top_zips=[
+                None,
+                {"zip_code": "73301", "city": "Austin", "population": 500, "lat": 30.3, "long": -97.7},
+            ],
         )
-    ]
-    top_zip_rows = [
-        MappingRow(state=None, zip_code="00000", city="N/A", population=0, lat=0, long=0),
-        MappingRow(state="TX", zip_code="73301", city="Austin", population=500, lat=30.3, long=-97.7),
     ]
     request = types.SimpleNamespace(
         args={"order": "asc", "limit": "1", "top_zip_limit": "2"},
-        ctx=types.SimpleNamespace(
-            sa_session=FakeSession(
-                [
-                    FakeResult(scalar_value=1),
-                    FakeResult(rows=state_rows),
-                    FakeResult(rows=top_zip_rows),
-                ]
-            )
-        ),
+        ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult(rows=state_rows)])),
     )
     response = await geo_module.list_geo_states(request)
     response_payload = json.loads(response.body)
@@ -187,9 +198,10 @@ def _programming_error(original_error):
 def test_geo_scalar_helpers_cover_empty_invalid_and_logged_values():
     assert geo_module._serialize_places_row(None) is None
     updated_at = geo_module.datetime(2026, 7, 22, 8, 30)
-    assert geo_module._serialize_places_row(
-        {"measure_id": "M1", "updated_at": updated_at}
-    )["updated_at"] == "2026-07-22T08:30:00"
+    assert (
+        geo_module._serialize_places_row({"measure_id": "M1", "updated_at": updated_at})["updated_at"]
+        == "2026-07-22T08:30:00"
+    )
     assert geo_module._density_per_1000(None, 100) is None
     assert geo_module._density_per_1000(10, 0) is None
     assert geo_module._density_per_1000("bad", 100) is None
@@ -208,14 +220,20 @@ async def test_geo_optional_lookup_errors_fail_closed_and_other_errors_raise():
     missing_table = _programming_error(UndefinedTableError("missing"))
     other_error = _programming_error(RuntimeError("broken"))
 
-    assert await geo_module._lookup_svi_profile(
-        FakeSession([missing_table]),
-        "60654",
-    ) is None
-    assert await geo_module._lookup_svi_profile(
-        FakeSession([FakeResult(row=None)]),
-        "60654",
-    ) is None
+    assert (
+        await geo_module._lookup_svi_profile(
+            FakeSession([missing_table]),
+            "60654",
+        )
+        is None
+    )
+    assert (
+        await geo_module._lookup_svi_profile(
+            FakeSession([FakeResult(row=None)]),
+            "60654",
+        )
+        is None
+    )
     with pytest.raises(ProgrammingError):
         await geo_module._lookup_svi_profile(FakeSession([other_error]), "60654")
 
@@ -253,11 +271,14 @@ async def test_census_profile_without_svi_preserves_density():
 async def test_places_year_honors_explicit_value_and_optional_schema():
     assert await geo_module._resolve_places_year(FakeSession([]), "60654", 2025) == 2025
     missing_column = _programming_error(UndefinedColumnError("missing"))
-    assert await geo_module._resolve_places_year(
-        FakeSession([missing_column]),
-        "60654",
-        None,
-    ) is None
+    assert (
+        await geo_module._resolve_places_year(
+            FakeSession([missing_column]),
+            "60654",
+            None,
+        )
+        is None
+    )
     with pytest.raises(ProgrammingError):
         await geo_module._resolve_places_year(
             FakeSession([_programming_error(RuntimeError("broken"))]),
@@ -302,11 +323,7 @@ async def test_geo_local_optional_schema_falls_back_but_other_errors_raise():
 async def test_places_lookup_handles_filters_schema_errors_and_empty_rows():
     missing_table_request = types.SimpleNamespace(
         args={"year": "2025", "measure_id": "M1"},
-        ctx=types.SimpleNamespace(
-            sa_session=FakeSession(
-                [_programming_error(UndefinedTableError("missing"))]
-            )
-        ),
+        ctx=types.SimpleNamespace(sa_session=FakeSession([_programming_error(UndefinedTableError("missing"))])),
     )
     missing_response = await geo_module.get_places_by_zip(
         missing_table_request,
@@ -316,20 +333,14 @@ async def test_places_lookup_handles_filters_schema_errors_and_empty_rows():
 
     failing_request = types.SimpleNamespace(
         args={"year": "2025"},
-        ctx=types.SimpleNamespace(
-            sa_session=FakeSession(
-                [_programming_error(RuntimeError("broken"))]
-            )
-        ),
+        ctx=types.SimpleNamespace(sa_session=FakeSession([_programming_error(RuntimeError("broken"))])),
     )
     with pytest.raises(ProgrammingError):
         await geo_module.get_places_by_zip(failing_request, "60654")
 
     empty_row_request = types.SimpleNamespace(
         args={"year": "2025"},
-        ctx=types.SimpleNamespace(
-            sa_session=FakeSession([FakeResult(rows=[None])])
-        ),
+        ctx=types.SimpleNamespace(sa_session=FakeSession([FakeResult(rows=[None])])),
     )
     empty_response = await geo_module.get_places_by_zip(
         empty_row_request,

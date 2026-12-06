@@ -358,8 +358,8 @@ async def test_crosswalk_applies_terminology_filter_to_count_and_page(monkeypatc
 
     for statement in session.statements:
         query = str(statement.compile(dialect=asyncpg.dialect(), compile_kwargs={"render_postcompile": True}))
-        assert "upper(mrf.code_crosswalk.from_system) NOT IN ('SNOMEDCT_US')" in query
-        assert "upper(mrf.code_crosswalk.to_system) NOT IN ('SNOMEDCT_US')" in query
+        assert "upper(mrf.code_crosswalk.from_system) != 'SNOMEDCT_US'" in query
+        assert "upper(mrf.code_crosswalk.to_system) != 'SNOMEDCT_US'" in query
 
 
 @pytest.mark.asyncio

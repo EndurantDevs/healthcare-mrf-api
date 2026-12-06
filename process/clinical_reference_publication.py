@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from db.maintenance import has_matching_primary_key
 from db.models import (
     ClinicalArea,
     ClinicalAreaCondition,
@@ -78,7 +79,7 @@ def _source_sql_list() -> str:
 
 async def _create_stage_indexes(stage_class: Any, schema: str) -> None:
     primary_elements = getattr(stage_class, "__my_index_elements__", None)
-    if primary_elements:
+    if primary_elements and not has_matching_primary_key(stage_class, primary_elements):
         await db.status(
             f"CREATE UNIQUE INDEX IF NOT EXISTS {stage_class.__tablename__}_idx_primary "
             f"ON {schema}.{stage_class.__tablename__} "

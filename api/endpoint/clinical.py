@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import os
+import time
+from collections import OrderedDict
 from decimal import Decimal
 from typing import Any
 from urllib.parse import unquote
@@ -10,6 +13,7 @@ from urllib.parse import unquote
 import sanic.exceptions
 from sanic import Blueprint, response
 from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.code_systems import (
     PROCEDURE_CODE_SYSTEMS,
@@ -19,6 +23,7 @@ from api.code_systems import (
     normalize_code_system,
 )
 from api.endpoint.pagination import parse_pagination
+from api.serving_epochs import get_domain_serving_epoch
 from db.models import (
     ClinicalArea,
     ClinicalAreaCondition,
@@ -40,6 +45,69 @@ area_condition_table = ClinicalAreaCondition.__table__
 area_treatment_table = ClinicalAreaTreatment.__table__
 
 MAX_LIMIT = 200
+_RELATIONSHIP_COUNT_CACHE: OrderedDict[tuple, tuple[float, int]] = OrderedDict()
+_RELATIONSHIP_COUNT_CACHE_MAX_KEYS = 256
+_DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS = 3600.0
+
+
+def _relationship_count_cache_ttl() -> float:
+    raw = os.getenv("HLTHPRT_CLINICAL_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS")
+    if raw is None:
+        return _DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS
+
+
+def _relationship_count_bind_id(session) -> int | None:
+    if not isinstance(session, AsyncSession):
+        return None
+    try:
+        bind = session.get_bind()
+    except Exception:
+        return None
+    return id(bind) if bind is not None else None
+
+
+async def _cached_relationship_count(
+    session,
+    count_query,
+    *,
+    from_system: str,
+    from_code: str,
+    to_system: str,
+    to_code: str,
+    relationship: str,
+) -> int:
+    ttl = _relationship_count_cache_ttl()
+    bind_id = _relationship_count_bind_id(session) if ttl > 0 and not from_code and not to_code else None
+    cache_key: tuple | None = None
+    if bind_id is not None:
+        codes_epoch = await get_domain_serving_epoch(session, "codes")
+        cache_key = (
+            bind_id,
+            codes_epoch,
+            is_restricted_terminology_public_enabled(),
+            from_system,
+            to_system,
+            relationship,
+        )
+        cached = _RELATIONSHIP_COUNT_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, cached_total = cached
+            if time.monotonic() < expires_at:
+                _RELATIONSHIP_COUNT_CACHE.move_to_end(cache_key)
+                return cached_total
+            _RELATIONSHIP_COUNT_CACHE.pop(cache_key, None)
+    count_result = await session.execute(count_query)
+    total = int(count_result.scalar() or 0)
+    if cache_key is not None:
+        _RELATIONSHIP_COUNT_CACHE[cache_key] = (time.monotonic() + ttl, total)
+        _RELATIONSHIP_COUNT_CACHE.move_to_end(cache_key)
+        while len(_RELATIONSHIP_COUNT_CACHE) > _RELATIONSHIP_COUNT_CACHE_MAX_KEYS:
+            _RELATIONSHIP_COUNT_CACHE.popitem(last=False)
+    return total
 
 
 def _session(request):
@@ -64,17 +132,17 @@ def _decode_path_value(raw: Any) -> str:
 def _restricted_public_filter(column):
     if is_restricted_terminology_public_enabled():
         return None
-    return func.upper(column).notin_(("SNOMEDCT_US",))
+    return func.upper(column) != literal("SNOMEDCT_US", literal_execute=True)
 
 
 def _restricted_pair_filters(from_column, to_column):
     if is_restricted_terminology_public_enabled():
         return []
-    # Generic plans can use the public relationship index only with a fixed exclusion.
+    # Explicit inequality matches the OpExpr predicate on code_relationship_public_type_idx.
     restricted_system = literal("SNOMEDCT_US", literal_execute=True)
     return [
-        func.upper(from_column).notin_((restricted_system,)),
-        func.upper(to_column).notin_((restricted_system,)),
+        func.upper(from_column) != restricted_system,
+        func.upper(to_column) != restricted_system,
     ]
 
 
@@ -507,13 +575,21 @@ async def list_relationships(request):
     if where_clause is not None:
         count_query = count_query.where(where_clause)
         query = query.where(where_clause)
-    count_result = await session.execute(count_query)
+    total = await _cached_relationship_count(
+        session,
+        count_query,
+        from_system=from_system,
+        from_code=from_code,
+        to_system=to_system,
+        to_code=to_code,
+        relationship=relationship,
+    )
     relationship_rows = await session.execute(query)
     return response.json(
         {
             "items": [_json_safe_row(_row_to_dict(relationship_row)) for relationship_row in relationship_rows],
             "pagination": {
-                "total": int(count_result.scalar() or 0),
+                "total": total,
                 "limit": pagination.limit,
                 "offset": pagination.offset,
                 "page": pagination.page,

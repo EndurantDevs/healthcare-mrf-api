@@ -16,7 +16,6 @@ from api import formulary_fhir_catalog_sql as catalog_sql
 from api import formulary_fhir_cursor as cursor
 from api import formulary_fhir_serving as serving
 
-
 FORMULARY_A = "fhir_at4rcuzsyttz7txu3xtoxsa734"
 FORMULARY_B = "fhir_bt4rcuzsyttz7txu3xtoxsa734"
 ALIAS_A = "ffa_" + "1" * 48
@@ -83,9 +82,7 @@ class _Transaction:
         return self._session
 
     async def __aexit__(self, exc_type, _exc, _traceback):
-        self._session.events.append(
-            ("exit", None if exc_type is None else exc_type.__name__, None)
-        )
+        self._session.events.append(("exit", None if exc_type is None else exc_type.__name__, None))
         self._session.active = False
         return False
 
@@ -139,29 +136,19 @@ def test_catalog_sql_exactly_owns_current_source_plan_and_alias_rows():
     alias_sql_text = _normalized_sql(catalog_sql.ALIAS_PAGE_STATEMENT)
 
     for required_fragment in (
-        "fhir_formulary_dataset.source_id = "
-        "mrf.fhir_formulary_current.source_id",
-        "fhir_formulary_dataset.dataset_id = "
-        "mrf.fhir_formulary_current.dataset_id",
-        "fhir_formulary_dataset_coverage_plan.source_id = "
-        "mrf.fhir_formulary_dataset.source_id",
-        "fhir_formulary_coverage_plan.source_id = "
-        "mrf.fhir_formulary_dataset_coverage_plan.source_id",
-        "fhir_formulary_dataset.published_at = "
-        "mrf.fhir_formulary_current.published_at",
+        "fhir_formulary_dataset.source_id = mrf.fhir_formulary_current.source_id",
+        "fhir_formulary_dataset.dataset_id = mrf.fhir_formulary_current.dataset_id",
+        "fhir_formulary_dataset_coverage_plan.source_id = mrf.fhir_formulary_dataset.source_id",
+        "fhir_formulary_coverage_plan.source_id = mrf.fhir_formulary_dataset_coverage_plan.source_id",
+        "fhir_formulary_dataset.published_at = mrf.fhir_formulary_current.published_at",
     ):
         assert required_fragment in catalog_sql_text
     for required_fragment in (
-        "fhir_formulary_dataset_alias.source_id = "
-        "mrf.fhir_formulary_dataset.source_id",
-        "fhir_formulary_drug_plan_alias.source_id = "
-        "mrf.fhir_formulary_dataset_alias.source_id",
-        "fhir_formulary_drug_plan_alias.public_id = "
-        "mrf.fhir_formulary_coverage_plan.public_id",
-        "fhir_formulary_drug_plan_alias_version.source_id = "
-        "mrf.fhir_formulary_dataset_alias.source_id",
-        "fhir_formulary_drug_plan_alias_version.alias_version_id = "
-        "mrf.fhir_formulary_dataset_alias.alias_version_id",
+        "fhir_formulary_dataset_alias.source_id = mrf.fhir_formulary_dataset.source_id",
+        "fhir_formulary_drug_plan_alias.source_id = mrf.fhir_formulary_dataset_alias.source_id",
+        "fhir_formulary_drug_plan_alias.public_id = mrf.fhir_formulary_coverage_plan.public_id",
+        "fhir_formulary_drug_plan_alias_version.source_id = mrf.fhir_formulary_dataset_alias.source_id",
+        "fhir_formulary_drug_plan_alias_version.alias_version_id = mrf.fhir_formulary_dataset_alias.alias_version_id",
     ):
         assert required_fragment in alias_sql_text
     assert " OFFSET " not in catalog_sql_text + alias_sql_text
@@ -241,9 +228,7 @@ async def test_collection_cursor_continues_after_last_public_id():
     )
 
     second_session.assert_exhausted()
-    assert tuple(
-        detail.formulary_id for detail in second_page.items
-    ) == (FORMULARY_B,)
+    assert tuple(detail.formulary_id for detail in second_page.items) == (FORMULARY_B,)
     assert second_page.next_cursor is None
     assert second_session.events[-2][2] == {
         "last_id": FORMULARY_A,
@@ -254,9 +239,7 @@ async def test_collection_cursor_continues_after_last_public_id():
 @pytest.mark.asyncio
 async def test_catalog_cursor_conflicts_before_page_read_after_publication_change():
     _first_session, first_page = await _read_first_formulary_page()
-    changed_marker_rows, changed_count_rows = _catalog_evidence(
-        PUBLISHED_AT + dt.timedelta(minutes=1)
-    )
+    changed_marker_rows, changed_count_rows = _catalog_evidence(PUBLISHED_AT + dt.timedelta(minutes=1))
     changed_session = _ScriptedSession((), changed_marker_rows, changed_count_rows)
 
     with pytest.raises(serving.FHIRFormularyCursorConflictError):
@@ -268,9 +251,7 @@ async def test_catalog_cursor_conflicts_before_page_read_after_publication_chang
         )
 
     changed_session.assert_exhausted()
-    execute_events = [
-        event for event in changed_session.events if event[0] == "execute"
-    ]
+    execute_events = [event for event in changed_session.events if event[0] == "execute"]
     assert len(execute_events) == 3
 
 
@@ -278,6 +259,7 @@ async def test_catalog_cursor_conflicts_before_page_read_after_publication_chang
 async def test_alias_page_is_parent_scoped_opaque_and_cursor_paginated():
     context_rows = (
         {
+            "source_id": "private-source",
             "dataset_id": DATASET_ID,
             "formulary_id": FORMULARY_A,
             "generation": 1,
@@ -310,6 +292,8 @@ async def test_alias_page_is_parent_scoped_opaque_and_cursor_paginated():
 
     session.assert_exhausted()
     assert session.events[-2][2] == {
+        "source_id": "private-source",
+        "dataset_id": DATASET_ID,
         "public_id": FORMULARY_A,
         "last_id": "",
         "page_size": 2,
@@ -325,15 +309,14 @@ async def test_alias_page_is_parent_scoped_opaque_and_cursor_paginated():
         ],
         "next_cursor": page.next_cursor,
     }
-    assert "private-plan" not in json.dumps(
-        catalog.public_fhir_formulary_alias_page_payload(page)
-    )
+    assert "private-plan" not in json.dumps(catalog.public_fhir_formulary_alias_page_payload(page))
 
 
 @pytest.mark.asyncio
 async def test_alias_cursor_rejects_same_timestamp_new_generation_before_page_read():
     first_context = (
         {
+            "source_id": "private-source",
             "dataset_id": DATASET_ID,
             "formulary_id": FORMULARY_A,
             "generation": 1,
@@ -356,6 +339,7 @@ async def test_alias_cursor_rejects_same_timestamp_new_generation_before_page_re
 
     changed_context = (
         {
+            "source_id": "private-source",
             "dataset_id": "ffd_" + "b" * 48,
             "formulary_id": FORMULARY_A,
             "generation": 2,
@@ -374,9 +358,7 @@ async def test_alias_cursor_rejects_same_timestamp_new_generation_before_page_re
         )
 
     changed_session.assert_exhausted()
-    assert len(
-        [event for event in changed_session.events if event[0] == "execute"]
-    ) == 2
+    assert len([event for event in changed_session.events if event[0] == "execute"]) == 2
 
 
 @pytest.mark.asyncio

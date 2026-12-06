@@ -1197,8 +1197,8 @@ async def test_attribute_archive_keeps_the_ordinary_index_set(monkeypatch):
         tuple(model.__table__.primary_key.columns.keys()) for model in spec.model_types
     ]
     assert all(table.primary_key.columns for table in created)
-    assert len([statement for statement in producer_indexes if "_idx_primary ON " in statement]) == 4
-    assert len(producer_indexes) == 11
+    assert len([statement for statement in producer_indexes if "_idx_primary ON " in statement]) == 0
+    assert len(producer_indexes) == 7
     original_statements = [
         str(archive.CreateTable(model.__table__).compile(dialect=archive.postgresql.dialect()))
         for model in spec.model_types
@@ -1206,7 +1206,7 @@ async def test_attribute_archive_keeps_the_ordinary_index_set(monkeypatch):
     session = SimpleNamespace(execute=AsyncMock())
     await archive._create_model_indexes(session, spec, schema)
     clone_indexes = _model_ddl(session)
-    assert len(clone_indexes) == 11
+    assert len(clone_indexes) == 7
     assert sorted(_attribute_index_signature(statement, import_date) for statement in clone_indexes) == sorted(
         _attribute_index_signature(statement, import_date) for statement in producer_indexes
     )

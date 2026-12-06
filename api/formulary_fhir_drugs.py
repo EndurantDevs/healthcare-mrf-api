@@ -8,33 +8,36 @@ import re
 from typing import Any, Mapping
 
 from api.formulary_fhir_catalog import FHIR_FORMULARY_ALIAS_ID_PATTERN
-from api.formulary_fhir_cursor import decode_fhir_formulary_cursor
-from api.formulary_fhir_cursor import encode_fhir_formulary_cursor
-from api.formulary_fhir_cursor import FHIR_FORMULARY_DATASET_ID_PATTERN
-from api.formulary_fhir_cursor import current_fhir_formulary_marker
-from api.formulary_fhir_cursor import require_fhir_formulary_cursor_configuration
-from api.formulary_fhir_drug_sql import ALIAS_CONTEXT_STATEMENT
-from api.formulary_fhir_drug_sql import ALTERNATIVE_STATEMENT
-from api.formulary_fhir_drug_sql import drug_statement
-from api.formulary_fhir_drug_values import FHIR_FORMULARY_DRUG_ID_PATTERN
-from api.formulary_fhir_drug_values import FHIRFormularyDrugFilters
-from api.formulary_fhir_drug_values import CurrentFHIRFormularyAliasContext
-from api.formulary_fhir_drug_values import PublicFHIRFormularyAlternatives
-from api.formulary_fhir_drug_values import PublicFHIRFormularyDrug
-from api.formulary_fhir_drug_values import PublicFHIRFormularyDrugPage
-from api.formulary_fhir_drug_values import validate_public_fhir_formulary_drug
-from api.formulary_fhir_serving import FHIR_FORMULARY_PUBLIC_ID_PATTERN
-from api.formulary_fhir_serving import FHIRFormularyCursorConflictError
-from api.formulary_fhir_serving import FHIRFormularyInvalidRequestError
-from api.formulary_fhir_serving import FHIRFormularyNotFoundError
-from api.formulary_fhir_serving import FHIRFormularyServingUnavailableError
-from api.formulary_fhir_serving import PublicFHIRFormularyCoverage
-from api.formulary_fhir_serving import _coverage_from_record
-from api.formulary_fhir_serving import _required_timestamp
-from api.formulary_fhir_serving import _timestamp_text
-from api.formulary_fhir_serving import _READ_TRANSACTION_SQL
-from api.formulary_fhir_serving import is_fhir_formulary_serving_enabled
-
+from api.formulary_fhir_cursor import (
+    FHIR_FORMULARY_DATASET_ID_PATTERN,
+    current_fhir_formulary_marker,
+    decode_fhir_formulary_cursor,
+    encode_fhir_formulary_cursor,
+    require_fhir_formulary_cursor_configuration,
+)
+from api.formulary_fhir_drug_sql import ALIAS_CONTEXT_STATEMENT, SCOPED_ALTERNATIVE_STATEMENT, scoped_drug_statement
+from api.formulary_fhir_drug_values import (
+    FHIR_FORMULARY_DRUG_ID_PATTERN,
+    CurrentFHIRFormularyAliasContext,
+    FHIRFormularyDrugFilters,
+    PublicFHIRFormularyAlternatives,
+    PublicFHIRFormularyDrug,
+    PublicFHIRFormularyDrugPage,
+    validate_public_fhir_formulary_drug,
+)
+from api.formulary_fhir_serving import (
+    _READ_TRANSACTION_SQL,
+    FHIR_FORMULARY_PUBLIC_ID_PATTERN,
+    FHIRFormularyCursorConflictError,
+    FHIRFormularyInvalidRequestError,
+    FHIRFormularyNotFoundError,
+    FHIRFormularyServingUnavailableError,
+    PublicFHIRFormularyCoverage,
+    _coverage_from_record,
+    _required_timestamp,
+    _timestamp_text,
+    is_fhir_formulary_serving_enabled,
+)
 
 MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG = 100
 _UPSTREAM_ID_PATTERN = re.compile(r"[A-Za-z0-9.-]{1,64}\Z")
@@ -69,9 +72,7 @@ def _context_from_record(
         or type(generation) is not int
         or generation <= 0
     ):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary alias context is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary alias context is invalid")
     return CurrentFHIRFormularyAliasContext(
         source_id=source_id,
         dataset_id=dataset_id,
@@ -98,9 +99,7 @@ async def _current_alias_context(
     if not context_records:
         raise FHIRFormularyNotFoundError("FHIR formulary drug is not available")
     if len(context_records) != 1:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary alias context is ambiguous"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary alias context is ambiguous")
     return _context_from_record(context_records[0])
 
 
@@ -109,13 +108,8 @@ def _drug_record_values(
     coverage: PublicFHIRFormularyCoverage | None = None,
 ) -> tuple[str, PublicFHIRFormularyDrug]:
     upstream_id = medication_record.get("upstream_medication_id")
-    if (
-        type(upstream_id) is not str
-        or _UPSTREAM_ID_PATTERN.fullmatch(upstream_id) is None
-    ):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary medication ownership is invalid"
-        )
+    if type(upstream_id) is not str or _UPSTREAM_ID_PATTERN.fullmatch(upstream_id) is None:
+        raise FHIRFormularyServingUnavailableError("FHIR formulary medication ownership is invalid")
     return upstream_id, validate_public_fhir_formulary_drug(
         PublicFHIRFormularyDrug(
             formulary_id=medication_record.get("formulary_id"),
@@ -148,31 +142,16 @@ def _alternatives_by_drug_id(
         resolved = alternative_row.get("resolved")
         target_drug_id = alternative_row.get("target_drug_id")
         if owner_drug_id not in total_by_drug_id or type(resolved) is not bool:
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary alternative ownership is invalid"
-            )
+            raise FHIRFormularyServingUnavailableError("FHIR formulary alternative ownership is invalid")
         total_by_drug_id[owner_drug_id] += 1
-        if (
-            total_by_drug_id[owner_drug_id]
-            > MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG
-        ):
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary alternative fanout exceeds its bound"
-            )
+        if total_by_drug_id[owner_drug_id] > MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG:
+            raise FHIRFormularyServingUnavailableError("FHIR formulary alternative fanout exceeds its bound")
         if resolved:
-            if (
-                type(target_drug_id) is not str
-                or FHIR_FORMULARY_DRUG_ID_PATTERN.fullmatch(target_drug_id)
-                is None
-            ):
-                raise FHIRFormularyServingUnavailableError(
-                    "FHIR formulary resolved alternative is invalid"
-                )
+            if type(target_drug_id) is not str or FHIR_FORMULARY_DRUG_ID_PATTERN.fullmatch(target_drug_id) is None:
+                raise FHIRFormularyServingUnavailableError("FHIR formulary resolved alternative is invalid")
             resolved_by_drug_id[owner_drug_id].add(target_drug_id)
         elif target_drug_id is not None:
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary unresolved alternative is invalid"
-            )
+            raise FHIRFormularyServingUnavailableError("FHIR formulary unresolved alternative is invalid")
         else:
             unresolved_by_drug_id[owner_drug_id] += 1
     return {
@@ -186,42 +165,31 @@ def _alternatives_by_drug_id(
 
 async def _hydrate_drugs(
     session: Any,
-    formulary_id: str,
-    alias_id: str,
+    source_id: str,
+    alias_version_id: str,
     medication_rows: tuple[Mapping[str, Any], ...],
     *,
     coverage: PublicFHIRFormularyCoverage | None = None,
 ) -> tuple[PublicFHIRFormularyDrug, ...]:
-    raw_values = tuple(
-        _drug_record_values(medication_row, coverage)
-        for medication_row in medication_rows
-    )
+    raw_values = tuple(_drug_record_values(medication_row, coverage) for medication_row in medication_rows)
     visible_ids = tuple(drug.drug_id for _upstream_id, drug in raw_values)
     if visible_ids != tuple(sorted(set(visible_ids))):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary drug page contains duplicates"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary drug page contains duplicates")
     alternative_records: tuple[Mapping[str, Any], ...] = ()
     if visible_ids:
         alternative_records = _records(
             await session.execute(
-                ALTERNATIVE_STATEMENT,
+                SCOPED_ALTERNATIVE_STATEMENT,
                 {
-                    "public_id": formulary_id,
-                    "alias_id": alias_id,
+                    "source_id": source_id,
+                    "alias_version_id": alias_version_id,
                     "owner_drug_ids": list(visible_ids),
-                    "alternative_limit": len(visible_ids)
-                    * MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG
-                    + 1,
+                    "alternative_limit": len(visible_ids) * MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG + 1,
                 },
             )
         )
-    if len(alternative_records) > (
-        len(visible_ids) * MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG
-    ):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary alternative fanout exceeds its bound"
-        )
+    if len(alternative_records) > (len(visible_ids) * MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG):
+        raise FHIRFormularyServingUnavailableError("FHIR formulary alternative fanout exceeds its bound")
     alternatives_by_id = _alternatives_by_drug_id(alternative_records, visible_ids)
     return tuple(
         PublicFHIRFormularyDrug(
@@ -313,20 +281,23 @@ async def _read_drug_page(
             private_identity=(context.source_id, context.alias_version_id),
         )
         if cursor_marker is not None and cursor_marker != current_marker:
-            raise FHIRFormularyCursorConflictError(
-                "FHIR formulary publication changed during pagination"
-            )
+            raise FHIRFormularyCursorConflictError("FHIR formulary publication changed during pagination")
         medication_rows = _records(
-            await session.execute(drug_statement(filters), parameters_by_name)
+            await session.execute(
+                scoped_drug_statement(filters),
+                {
+                    **parameters_by_name,
+                    "source_id": context.source_id,
+                    "alias_version_id": context.alias_version_id,
+                },
+            )
         )
         if len(medication_rows) > page_size + 1:
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary drug page evidence exceeds its bound"
-            )
+            raise FHIRFormularyServingUnavailableError("FHIR formulary drug page evidence exceeds its bound")
         visible_drugs = await _hydrate_drugs(
             session,
-            public_id,
-            public_alias_id,
+            context.source_id,
+            context.alias_version_id,
             medication_rows[:page_size],
             coverage=context.coverage,
         )
@@ -346,9 +317,7 @@ async def read_current_fhir_formulary_drug_page(
     """Read one exact current alias page with closed policy evidence."""
 
     if not is_fhir_formulary_serving_enabled(environment):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary serving is disabled"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary serving is disabled")
     public_id, public_alias_id = _validate_parent_ids(formulary_id, alias_id)
     if type(filters) is not FHIRFormularyDrugFilters:
         raise FHIRFormularyInvalidRequestError("FHIR formulary filters are invalid")
@@ -395,14 +364,9 @@ async def read_current_fhir_formulary_drug(
     """Read one version-scoped drug from one exact current alias."""
 
     if not is_fhir_formulary_serving_enabled(environment):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary serving is disabled"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary serving is disabled")
     public_id, public_alias_id = _validate_parent_ids(formulary_id, alias_id)
-    if (
-        type(drug_id) is not str
-        or FHIR_FORMULARY_DRUG_ID_PATTERN.fullmatch(drug_id) is None
-    ):
+    if type(drug_id) is not str or FHIR_FORMULARY_DRUG_ID_PATTERN.fullmatch(drug_id) is None:
         raise FHIRFormularyNotFoundError("FHIR formulary drug is not available")
     filters = FHIRFormularyDrugFilters()
     async with session.begin():
@@ -414,8 +378,10 @@ async def read_current_fhir_formulary_drug(
         )
         medication_rows = _records(
             await session.execute(
-                drug_statement(filters, exact_drug_id=drug_id),
+                scoped_drug_statement(filters, exact_drug_id=drug_id),
                 {
+                    "source_id": context.source_id,
+                    "alias_version_id": context.alias_version_id,
                     "public_id": public_id,
                     "alias_id": public_alias_id,
                     "drug_id": drug_id,
@@ -423,17 +389,13 @@ async def read_current_fhir_formulary_drug(
             )
         )
         if not medication_rows:
-            raise FHIRFormularyNotFoundError(
-                "FHIR formulary drug is not available"
-            )
+            raise FHIRFormularyNotFoundError("FHIR formulary drug is not available")
         if len(medication_rows) != 1:
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary drug evidence is ambiguous"
-            )
+            raise FHIRFormularyServingUnavailableError("FHIR formulary drug evidence is ambiguous")
         hydrated_drugs = await _hydrate_drugs(
             session,
-            public_id,
-            public_alias_id,
+            context.source_id,
+            context.alias_version_id,
             medication_rows,
             coverage=context.coverage,
         )

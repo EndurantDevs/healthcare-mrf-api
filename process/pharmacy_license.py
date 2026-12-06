@@ -24,16 +24,22 @@ import aiohttp
 from arq import create_pool
 
 from db.connection import db
-from db.models import (NPIAddress, NPIData, NPIDataOtherIdentifier,
-                       NPIDataTaxonomy, PartDPharmacyActivity,
-                       PharmacyLicenseImportRun, PharmacyLicenseRecord,
-                       PharmacyLicenseRecordHistory,
-                       PharmacyLicenseRecordStage, PharmacyLicenseSnapshot,
-                       PharmacyLicenseStateCoverage)
-from process.ext.address_canon import (resolve_into_archive, source_enabled,
-                                       stamp_address_keys)
-from process.ext.utils import (db_startup, download_it, ensure_database,
-                               push_objects)
+from db.maintenance import has_matching_primary_key
+from db.models import (
+    NPIAddress,
+    NPIData,
+    NPIDataOtherIdentifier,
+    NPIDataTaxonomy,
+    PartDPharmacyActivity,
+    PharmacyLicenseImportRun,
+    PharmacyLicenseRecord,
+    PharmacyLicenseRecordHistory,
+    PharmacyLicenseRecordStage,
+    PharmacyLicenseSnapshot,
+    PharmacyLicenseStateCoverage,
+)
+from process.ext.address_canon import resolve_into_archive, source_enabled, stamp_address_keys
+from process.ext.utils import db_startup, download_it, ensure_database, push_objects
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
 
@@ -42,8 +48,7 @@ from process.control_lifecycle import mark_control_run
 from process.live_progress import enqueue_live_progress
 
 FDA_STATE_BOARD_URL = (
-    "https://www.fda.gov/drugs/besaferx-your-source-online-pharmacy-information/"
-    "locate-state-licensed-online-pharmacy"
+    "https://www.fda.gov/drugs/besaferx-your-source-online-pharmacy-information/locate-state-licensed-online-pharmacy"
 )
 
 PHARM_LICENSE_QUEUE_NAME = "arq:PharmacyLicense"
@@ -98,14 +103,19 @@ PHARM_LICENSE_HTTP_USER_AGENT = os.getenv(
 
 class PharmacyLicenseCanonicalAddressError(RuntimeError):
     """Abort the pharmacy-license run when canonical address resolution fails."""
+
+
 PHARM_LICENSE_PARTD_MIN_ROWS_FOR_FALLBACK = max(
     int(os.getenv("HLTHPRT_PHARM_LICENSE_PARTD_MIN_ROWS_FOR_FALLBACK", "25")),
     1,
 )
-PHARM_LICENSE_REGISTRY_TAXONOMY_PREFIX = os.getenv(
-    "HLTHPRT_PHARM_LICENSE_REGISTRY_TAXONOMY_PREFIX",
-    "3336",
-).strip() or "3336"
+PHARM_LICENSE_REGISTRY_TAXONOMY_PREFIX = (
+    os.getenv(
+        "HLTHPRT_PHARM_LICENSE_REGISTRY_TAXONOMY_PREFIX",
+        "3336",
+    ).strip()
+    or "3336"
+)
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _NON_DIGIT = re.compile(r"[^0-9]+")
@@ -219,9 +229,7 @@ _STATE_SOCRATA_CONFIG = {
             "licensefirstissuedate",
             "licenselastreneweddate",
         ),
-        "where": "licensetype IN ({types})".format(
-            types=", ".join(f"'{code}'" for code in _CO_PHARMACY_LICENSE_TYPES)
-        ),
+        "where": "licensetype IN ({types})".format(types=", ".join(f"'{code}'" for code in _CO_PHARMACY_LICENSE_TYPES)),
         "page_size": 50000,
     },
     "WA": {
@@ -1153,9 +1161,7 @@ async def _load_state_license_index(
 async def _load_state_identifier_indexes(
     resolver: StateNpiResolver, normalized_state: str, preferred_schema: str
 ) -> None:
-    identifier_schema = await _find_table_schema(
-        NPIDataOtherIdentifier.__tablename__, preferred_schema
-    )
+    identifier_schema = await _find_table_schema(NPIDataOtherIdentifier.__tablename__, preferred_schema)
     if not identifier_schema:
         return
     identifier_records = await db.all(
@@ -1228,9 +1234,7 @@ async def _load_state_registry_index(
     resolver.by_registry_name_city = _unique_mapping(by_name_city)
 
 
-def _index_state_partd_records(
-    resolver: StateNpiResolver, partd_records: list[Any]
-) -> None:
+def _index_state_partd_records(resolver: StateNpiResolver, partd_records: list[Any]) -> None:
     by_name_zip: dict[tuple[str, str], set[int]] = {}
     by_name_city: dict[tuple[str, str], set[int]] = {}
     by_name: dict[str, set[int]] = {}
@@ -1276,17 +1280,11 @@ def _index_state_partd_records(
     resolver.by_name = _unique_mapping(by_name)
     resolver.by_name_city = _unique_mapping(by_name_city)
     resolver.by_name_zip = _unique_mapping(by_name_zip)
-    resolver.partd_name_fallback_enabled = bool(
-        resolver.by_name or resolver.by_name_city or resolver.by_name_zip
-    )
+    resolver.partd_name_fallback_enabled = bool(resolver.by_name or resolver.by_name_city or resolver.by_name_zip)
 
 
-async def _load_state_partd_indexes(
-    resolver: StateNpiResolver, normalized_state: str, preferred_schema: str
-) -> None:
-    partd_schema = await _find_table_schema(
-        PartDPharmacyActivity.__tablename__, preferred_schema
-    )
+async def _load_state_partd_indexes(resolver: StateNpiResolver, normalized_state: str, preferred_schema: str) -> None:
+    partd_schema = await _find_table_schema(PartDPharmacyActivity.__tablename__, preferred_schema)
     if not partd_schema:
         return
     partd_records = await db.all(
@@ -1309,23 +1307,20 @@ async def _build_state_npi_resolver(state_code: str) -> StateNpiResolver | None:
         return None
     preferred_schema = PharmacyLicenseImportRun.__table__.schema or "mrf"
     resolver = StateNpiResolver(state_code=normalized_state)
-    taxonomy_schema = await _find_table_schema(
-        NPIDataTaxonomy.__tablename__, preferred_schema
-    )
+    taxonomy_schema = await _find_table_schema(NPIDataTaxonomy.__tablename__, preferred_schema)
     await _load_state_license_index(resolver, normalized_state, taxonomy_schema)
-    await _load_state_identifier_indexes(
-        resolver, normalized_state, preferred_schema
+    await _load_state_identifier_indexes(resolver, normalized_state, preferred_schema)
+    await _load_state_registry_index(resolver, normalized_state, preferred_schema, taxonomy_schema)
+    await _load_state_partd_indexes(resolver, normalized_state, preferred_schema)
+    has_resolved_indexes = any(
+        (
+            resolver.by_license,
+            resolver.by_other_identifier,
+            resolver.by_other_identifier_digits,
+            resolver.by_registry_name_city,
+            resolver.partd_name_fallback_enabled,
+        )
     )
-    await _load_state_registry_index(
-        resolver, normalized_state, preferred_schema, taxonomy_schema
-    )
-    await _load_state_partd_indexes(
-        resolver, normalized_state, preferred_schema
-    )
-    has_resolved_indexes = any((
-        resolver.by_license, resolver.by_other_identifier, resolver.by_other_identifier_digits,
-        resolver.by_registry_name_city, resolver.partd_name_fallback_enabled,
-    ))
     return resolver if has_resolved_indexes else None
 
 
@@ -1689,9 +1684,7 @@ async def _load_rows_from_socrata_source(
             return _finish_socrata_load(license_records, final_url, metadata, pages_fetched)
 
         for license_record in page_rows:
-            license_records.append(
-                _map_socrata_license_record(state_source.state_code, license_record)
-            )
+            license_records.append(_map_socrata_license_record(state_source.state_code, license_record))
             if len(license_records) >= PHARM_LICENSE_STATE_ADAPTER_MAX_ROWS:
                 break
 
@@ -1951,15 +1944,11 @@ def _is_aspnet_search_form_configured(
     lookup_fields = _extract_lookup_field_names(decoded_search_page)
     for field_name in sorted(lookup_fields):
         form_fields_by_name[field_name] = ""
-    profession_options = _extract_select_options(
-        decoded_search_page, "t_web_lookup__profession_name"
-    )
+    profession_options = _extract_select_options(decoded_search_page, "t_web_lookup__profession_name")
     profession_value = _pick_pharmacy_option(profession_options)
     if profession_value and "t_web_lookup__profession_name" in lookup_fields:
         form_fields_by_name["t_web_lookup__profession_name"] = profession_value
-    license_type_options = _extract_select_options(
-        decoded_search_page, "t_web_lookup__license_type_name"
-    )
+    license_type_options = _extract_select_options(decoded_search_page, "t_web_lookup__license_type_name")
     license_type_value = _pick_exact_option(license_type_options, "Pharmacy")
     if license_type_value and "t_web_lookup__license_type_name" in lookup_fields:
         form_fields_by_name["t_web_lookup__license_type_name"] = license_type_value
@@ -1998,16 +1987,19 @@ def _append_aspnet_page_records(
 
 
 async def _load_aspnet_result_pages(
-    session: aiohttp.ClientSession, state_source: StateSource,
-    current_page: _AspNetPage, metadata: dict[str, Any],
+    session: aiohttp.ClientSession,
+    state_source: StateSource,
+    current_page: _AspNetPage,
+    metadata: dict[str, Any],
     license_records: list[dict[str, Any]],
 ) -> _AspNetPage | str:
     """Load bounded ASP.NET result pages into the supplied record list."""
     page_count = 0
     seen_signatures: set[tuple[str, str, str]] = set()
-    while page_count < PHARM_LICENSE_STATE_ADAPTER_MAX_PAGES and len(
-        license_records
-    ) < PHARM_LICENSE_STATE_ADAPTER_MAX_ROWS:
+    while (
+        page_count < PHARM_LICENSE_STATE_ADAPTER_MAX_PAGES
+        and len(license_records) < PHARM_LICENSE_STATE_ADAPTER_MAX_ROWS
+    ):
         page_count += 1
         parsed_page_rows = _parse_datagrid_rows(current_page.html)
         if not parsed_page_rows:
@@ -2019,9 +2011,7 @@ async def _load_aspnet_result_pages(
             break
         _append_aspnet_page_records(parsed_page_rows, state_source.state_code, seen_signatures, license_records)
         postback_targets = _extract_postback_targets(current_page.html)
-        next_page = min(
-            (page for page in postback_targets if page > current_page.number), default=None
-        )
+        next_page = min((page for page in postback_targets if page > current_page.number), default=None)
         if next_page is None:
             break
         postback_target = postback_targets.get(next_page)
@@ -2032,16 +2022,12 @@ async def _load_aspnet_result_pages(
         postback_fields_by_name["__EVENTARGUMENT"] = ""
         try:
             async with session.post(
-                current_page.url,
-                data=postback_fields_by_name,
-                allow_redirects=True,
-                ssl=False,
+                current_page.url, data=postback_fields_by_name, allow_redirects=True, ssl=False
             ) as next_response:
                 current_page = _AspNetPage(
                     html=_decode_text(
                         await _read_response_bytes(
-                            next_response,
-                            max_bytes=min(PHARM_LICENSE_MAX_DOWNLOAD_BYTES, 3_000_000),
+                            next_response, max_bytes=min(PHARM_LICENSE_MAX_DOWNLOAD_BYTES, 3_000_000)
                         )
                     ),
                     url=str(next_response.url),
@@ -2083,9 +2069,7 @@ async def _load_rows_from_aspnet_search_state(
     decoded_search_page = _decode_text(search_page)
     form_action = _extract_form_action(decoded_search_page, search_final_url)
     form_fields_by_name = _extract_hidden_fields(decoded_search_page)
-    if not _is_aspnet_search_form_configured(
-        decoded_search_page, metadata, form_fields_by_name
-    ):
+    if not _is_aspnet_search_form_configured(decoded_search_page, metadata, form_fields_by_name):
         return [], search_final_url, metadata, "state_adapter_no_pharmacy_filter"
     try:
         async with session.post(form_action, data=form_fields_by_name, allow_redirects=True, ssl=False) as response:
@@ -2394,19 +2378,13 @@ def _disciplinary_fields(
     fields_by_normalized_name: dict[str, Any],
     source_status_raw: str | None,
 ) -> tuple[bool, str | None]:
-    disciplinary_summary = _safe_text(
-        _pick_by_aliases(fields_by_normalized_name, _DISCIPLINARY_SUMMARY_KEYS)
-    )
-    disciplinary_flag = _to_bool(
-        _pick_by_aliases(fields_by_normalized_name, _DISCIPLINARY_FLAG_KEYS)
-    )
+    disciplinary_summary = _safe_text(_pick_by_aliases(fields_by_normalized_name, _DISCIPLINARY_SUMMARY_KEYS))
+    disciplinary_flag = _to_bool(_pick_by_aliases(fields_by_normalized_name, _DISCIPLINARY_FLAG_KEYS))
     if disciplinary_flag is None:
         disciplinary_flag = bool(disciplinary_summary)
         if not disciplinary_flag and source_status_raw:
             lower_status = source_status_raw.lower()
-            disciplinary_flag = any(
-                marker in lower_status for marker in _DISCIPLINARY_HINTS
-            )
+            disciplinary_flag = any(marker in lower_status for marker in _DISCIPLINARY_HINTS)
     return bool(disciplinary_flag), disciplinary_summary
 
 
@@ -2430,9 +2408,7 @@ def _build_normalized_stage_record(
     source_url: str,
     imported_at: datetime.datetime,
 ) -> dict[str, Any]:
-    source_status_raw = _safe_text(
-        _pick_by_aliases(fields_by_normalized_name, _STATUS_KEYS)
-    )
+    source_status_raw = _safe_text(_pick_by_aliases(fields_by_normalized_name, _STATUS_KEYS))
     disciplinary_flag, disciplinary_summary = _disciplinary_fields(
         fields_by_normalized_name,
         source_status_raw,
@@ -2455,9 +2431,7 @@ def _build_normalized_stage_record(
         "last_renewal_date": _to_date(_pick_by_aliases(fields_by_normalized_name, _RENEWAL_KEYS)),
         "disciplinary_flag": disciplinary_flag,
         "disciplinary_summary": disciplinary_summary,
-        "disciplinary_action_date": _to_date(
-            _pick_by_aliases(fields_by_normalized_name, _DISCIPLINARY_DATE_KEYS)
-        ),
+        "disciplinary_action_date": _to_date(_pick_by_aliases(fields_by_normalized_name, _DISCIPLINARY_DATE_KEYS)),
         "entity_name": identity_fields_by_name["entity_name"],
         "dba_name": identity_fields_by_name["dba_name"],
         "address_line1": _safe_text(_pick_by_aliases(fields_by_normalized_name, _ADDRESS1_KEYS)),
@@ -2550,9 +2524,7 @@ def _test_rows_for_state(state_source: StateSource) -> list[dict[str, Any]]:
     ]
 
 
-def _unsupported_state_import_stats(
-    reason: str, metadata: dict[str, Any]
-) -> StateImportStats:
+def _unsupported_state_import_stats(reason: str, metadata: dict[str, Any]) -> StateImportStats:
     return StateImportStats(
         supported=False,
         status="unsupported",
@@ -2591,9 +2563,7 @@ async def _load_state_adapter_payload(
             source_state.metadata["source_adapter"] = source_state.metadata.get("adapter")
     adapter_spec = None if configured_handled else _create_aspnet_adapter_spec(state_source)
     if adapter_spec:
-        adapter_result = await _load_rows_from_aspnet_search_state(
-            session, state_source, adapter_spec
-        )
+        adapter_result = await _load_rows_from_aspnet_search_state(session, state_source, adapter_spec)
         adapter_rows, adapter_source_url, adapter_metadata, source_state.adapter_error = adapter_result
         source_state.metadata.update(adapter_metadata)
         source_state.metadata["adapter_source_url"] = adapter_source_url
@@ -2611,22 +2581,14 @@ async def _discover_state_source_payload(
     state_source: StateSource,
     source_state: _StateImportState,
 ) -> StateImportStats | None:
-    candidate_urls, discover_error = await _discover_machine_readable_sources(
-        session, state_source
-    )
+    candidate_urls, discover_error = await _discover_machine_readable_sources(session, state_source)
     source_state.metadata["candidate_urls"] = candidate_urls
     if discover_error:
-        return _unsupported_state_import_stats(
-            source_state.adapter_error or discover_error, source_state.metadata
-        )
+        return _unsupported_state_import_stats(source_state.adapter_error or discover_error, source_state.metadata)
     for candidate_url in candidate_urls[:PHARM_LICENSE_MAX_CANDIDATE_URLS]:
-        candidate_records, load_error = await _load_records_from_source(
-            session, candidate_url
-        )
+        candidate_records, load_error = await _load_records_from_source(session, candidate_url)
         if load_error:
-            source_state.metadata.setdefault("source_errors", []).append(
-                {"url": candidate_url, "error": load_error}
-            )
+            source_state.metadata.setdefault("source_errors", []).append({"url": candidate_url, "error": load_error})
             continue
         if candidate_records:
             source_state.raw_rows = candidate_records
@@ -2728,9 +2690,7 @@ async def _import_state_source(
     if isinstance(source_state, StateImportStats):
         return source_state
     if not source_state.raw_rows and source_state.selected_source_url is None:
-        terminal_stats = await _discover_state_source_payload(
-            session, state_source, source_state
-        )
+        terminal_stats = await _discover_state_source_payload(session, state_source, source_state)
         if terminal_stats is not None:
             return terminal_stats
     npi_resolver: StateNpiResolver | None = None
@@ -2762,7 +2722,7 @@ def _iter_additional_indexes(obj: type) -> list[dict[str, Any]]:
 
 
 async def _ensure_indexes(obj: type, schema: str, *, include_additional: bool = True) -> None:
-    if hasattr(obj, "__my_index_elements__") and obj.__my_index_elements__:
+    if getattr(obj, "__my_index_elements__", None) and not has_matching_primary_key(obj):
         cols = ", ".join(obj.__my_index_elements__)
         await db.status(
             f"CREATE UNIQUE INDEX IF NOT EXISTS {obj.__tablename__}_idx_primary "
@@ -2866,9 +2826,7 @@ async def _materialize_snapshot(schema: str, snapshot_id: str, run_id: str) -> i
                 schema=schema,
             )
         except Exception as exc:
-            raise PharmacyLicenseCanonicalAddressError(
-                "pharmacy_license canonical address resolve failed"
-            ) from exc
+            raise PharmacyLicenseCanonicalAddressError("pharmacy_license canonical address resolve failed") from exc
         print(f"Pharmacy license canonical address resolve complete: {stats}")
 
     await db.status(
@@ -3265,7 +3223,11 @@ async def _materialize_snapshot(schema: str, snapshot_id: str, run_id: str) -> i
         f"SELECT COUNT(*)::int FROM {stage_table} WHERE snapshot_id = :snapshot_id",
         snapshot_id=snapshot_id,
     )
-    stage_rows = int(count_result_rows[0][0]) if count_result_rows and count_result_rows[0] and count_result_rows[0][0] is not None else 0
+    stage_rows = (
+        int(count_result_rows[0][0])
+        if count_result_rows and count_result_rows[0] and count_result_rows[0][0] is not None
+        else 0
+    )
 
     await db.status(
         f"DELETE FROM {stage_table} WHERE snapshot_id = :snapshot_id",
@@ -3487,11 +3449,7 @@ async def pharmacy_license_start(ctx, task=None):
                     summary_total_map["matched_rows"] += stats.row_count_matched
                     summary_total_map["dropped_rows"] += stats.row_count_dropped
                     summary_total_map["inserted_rows"] += inserted_rows
-                    support_total_key = (
-                        "supported_states"
-                        if stats.supported
-                        else "unsupported_states"
-                    )
+                    support_total_key = "supported_states" if stats.supported else "unsupported_states"
                     summary_total_map[support_total_key] += 1
                     enqueue_live_progress(
                         run_id=run_id,
