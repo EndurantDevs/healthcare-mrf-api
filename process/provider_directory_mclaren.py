@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import urllib.parse
 from functools import partial
 from typing import Any
@@ -29,6 +30,8 @@ CLOSURE_CONCURRENCY = 8
 IDENTIFIER_SYSTEM = "https://api.mclarenfhir.com/r4"
 CANONICAL_NETWORK_ID = "mclaren-medicare-network"
 CANONICAL_NETWORK_NAME = "McLaren Medicare"
+NPI_SYSTEM = "http://hl7.org/fhir/sid/us-npi"
+_NPI_RE = re.compile(r"\d{10}")
 
 REFERENCE_CLOSURE_ERROR = "mclaren_reference_closure_incomplete"
 SOURCE_BLOCKED_ERROR = "mclaren_source_blocked"
@@ -46,18 +49,35 @@ def is_source(directory: Any, source_record: dict[str, Any]) -> bool:
     )
 
 
+def _with_npi_values(practitioner: dict[str, Any]) -> dict[str, Any]:
+    """Return the Practitioner with each NPI that search pages carry in ``identifier.id`` copied to ``value``."""
+    identifiers = practitioner.get("identifier")
+    if not isinstance(identifiers, list):
+        return practitioner
+    repaired_identifiers = [
+        {**identifier, "value": identifier["id"]}
+        if isinstance(identifier, dict)
+        and identifier.get("system") == NPI_SYSTEM
+        and not identifier.get("value")
+        and isinstance(identifier.get("id"), str)
+        and _NPI_RE.fullmatch(identifier["id"])
+        else identifier
+        for identifier in identifiers
+    ]
+    return practitioner if repaired_identifiers == identifiers else {**practitioner, "identifier": repaired_identifiers}
+
+
 def normalize_resource_and_url(
     source_id: str,
     resource: dict[str, Any],
     resource_url: str | None,
 ) -> tuple[dict[str, Any], str | None]:
-    """Attach the canonical McLaren Medicare network to PractitionerRole resources that carry none."""
-    if (
-        source_id != SOURCE_ID
-        or not isinstance(resource, dict)
-        or resource.get("resourceType") != "PractitionerRole"
-        or countycare._existing_network_references(resource)
-    ):
+    """Restore search-page Practitioner NPIs and attach the canonical network to roles that carry none."""
+    if source_id != SOURCE_ID or not isinstance(resource, dict):
+        return resource, resource_url
+    if resource.get("resourceType") == "Practitioner":
+        return _with_npi_values(resource), resource_url
+    if resource.get("resourceType") != "PractitionerRole" or countycare._existing_network_references(resource):
         return resource, resource_url
     extensions = resource.get("extension") if isinstance(resource.get("extension"), list) else []
     return {
