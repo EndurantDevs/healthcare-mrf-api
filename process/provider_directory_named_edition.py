@@ -36,6 +36,7 @@ class NamedDirectoryEdition:
     schema_name: str
     source_ids: tuple[str, ...]
     header: dict
+    last_probed_at: object = None
 
 
 def _require(condition):
@@ -92,7 +93,9 @@ async def named_current_editions(connection, catalog_schema, source_ids=None, *,
     source_table = storage_relation(catalog_schema, "provider_directory_source")
     pointer_records = await connection.fetch(
         f"SELECT p.endpoint_id,p.dataset_id,p.schema_name,p.previous_dataset_id,p.previous_schema_name,"
-        f"array_agg(s.source_id ORDER BY s.source_id) AS aliases FROM {pointer_table} p JOIN {source_table} s "
+        f"array_agg(s.source_id ORDER BY s.source_id) AS aliases,"
+        f"max(nullif(to_jsonb(s)->>'last_probed_at', '')::timestamp) AS last_probed_at "
+        f"FROM {pointer_table} p JOIN {source_table} s "
         "ON s.endpoint_id=p.endpoint_id WHERE p.catalog_schema=$1 AND ($2::text[] IS NULL OR EXISTS("
         f"SELECT FROM {source_table} requested WHERE requested.endpoint_id=p.endpoint_id "
         "AND requested.source_id=ANY($2::text[]))) GROUP BY p.endpoint_id,p.dataset_id,p.schema_name,"
@@ -151,8 +154,15 @@ async def _read_named_edition(connection, catalog_schema, pointer_record, includ
         and set(header_source_ids).issubset(pointer_record["aliases"])
     )
     header_by_field["publication_metadata_json"] = publication_metadata
+    last_probed_at = pointer_record["last_probed_at"] if "last_probed_at" in pointer_record else None
     return NamedDirectoryEdition(
-        catalog_schema, endpoint_id, dataset_id, schema_name, tuple(sorted(header_source_ids)), header_by_field
+        catalog_schema,
+        endpoint_id,
+        dataset_id,
+        schema_name,
+        tuple(sorted(header_source_ids)),
+        header_by_field,
+        last_probed_at=last_probed_at,
     )
 
 

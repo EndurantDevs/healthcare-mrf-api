@@ -1039,6 +1039,68 @@ def _require_state_search_manifest(query: FHIRCatalogQuery, manifest) -> None:
         _invalid("stats_unavailable")
 
 
+async def _attach_catalog_stats_freshness(
+    connection,
+    page_by_field: dict,
+    *,
+    manifest,
+    snapshot,
+    query: FHIRCatalogQuery,
+    control_schema: str,
+) -> dict:
+    from process.network_stats_contract import validate_network_stats_summary_document
+    from process.network_stats_freshness import FreshnessReadScope, resolve_network_stats_freshness
+
+    stats_network_ids = tuple(
+        net_item["network_id"] for net_item in page_by_field["items"] if isinstance(net_item.get("network_stats"), dict)
+    )
+    if not stats_network_ids:
+        return page_by_field
+    populated_ids = frozenset(
+        net_item["network_id"]
+        for net_item in page_by_field["items"]
+        if isinstance(net_item.get("network_stats"), dict) and net_item["network_stats"].get("total_npi_count", 0) > 0
+    )
+    freshness_by_net = await resolve_network_stats_freshness(
+        connection,
+        stats_network_ids,
+        FreshnessReadScope(
+            manifest=manifest,
+            control_schema=control_schema,
+            fhir_catalog_schema=snapshot["schema_name"],
+            metadata_generation=snapshot["metadata_generation"],
+            is_historical_pin=query.generation_id is not None or query.metadata_generation is not None,
+            populated_network_ids=populated_ids,
+        ),
+    )
+    updated_items = []
+    for net_item in page_by_field["items"]:
+        stats_map = net_item.get("network_stats")
+        if isinstance(stats_map, dict) and net_item["network_id"] in freshness_by_net:
+            merged_stats_map = validate_network_stats_summary_document(
+                {**stats_map, **freshness_by_net[net_item["network_id"]]}
+            )
+            updated_items.append({**net_item, "network_stats": merged_stats_map})
+        else:
+            updated_items.append(net_item)
+    enriched_page_by_field = {**page_by_field, "items": tuple(updated_items)}
+    if (
+        len(json.dumps(enriched_page_by_field, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
+        > MAX_CORE_BYTES
+    ):
+        _invalid("response_bounds")
+    return enriched_page_by_field
+
+
+def _select_catalog_summary_mode(summary: str, query) -> str:
+    if summary == "rollup" and (query.plan_search is not None or query.search is not None):
+        # Plan filters and text search match plan text, which only the plan-split summary holds.
+        return "plan"
+    if query.plan_search is not None and summary != "plan":
+        return ""
+    return summary
+
+
 async def read_fhir_catalog(
     connection,
     query,
@@ -1048,6 +1110,7 @@ async def read_fhir_catalog(
     control_schema=None,
     network_id=None,
     access_scope_sha256=None,
+    include_stats_freshness: bool = False,
 ):
     """Pin retained metadata and its optional directory attachment without publication locks."""
     query = _prepare_read_query(query, network_id)
@@ -1055,20 +1118,16 @@ async def read_fhir_catalog(
     policy = organization_policy if organization_policy is not None else RegistryOrganizationVisibility()
     if type(policy) is not RegistryOrganizationVisibility:
         _invalid("policy_invalid")
-    namespace = storage_identifier(control_schema if control_schema is not None else registry_schema())
+    effective_control = control_schema if control_schema is not None else registry_schema()
+    namespace = storage_identifier(effective_control)
     try:
         snapshot = await _metadata_pin(connection, query, namespace)
-        manifest = await _directory_manifest(connection, query, snapshot, control_schema or registry_schema())
+        manifest = await _directory_manifest(connection, query, snapshot, effective_control)
         _require_state_search_manifest(query, manifest)
         continuation_scope_sha256 = _continuation_scope(
             query, manifest, snapshot, exclusions, policy, access_scope_sha256
         )
-        summary = await _network_summary(connection, snapshot["schema_name"])
-        if summary == "rollup" and (query.plan_search is not None or query.search is not None):
-            # Plan filters and text search match plan text, which only the plan-split summary holds.
-            summary = "plan"
-        elif query.plan_search is not None and summary != "plan":
-            summary = ""
+        summary = _select_catalog_summary_mode(await _network_summary(connection, snapshot["schema_name"]), query)
         sql, address_parameters = _catalog_page_statement(
             snapshot, manifest, summary=summary, include_stats=query.include_stats, query=query
         )
@@ -1085,6 +1144,10 @@ async def read_fhir_catalog(
         page = _page_document(entry, manifest, snapshot, query, exclusions, policy, continuation_scope_sha256)
         if network_id is not None and (page["total"] != 1 or len(page["items"]) != 1):
             _invalid("detail_denied")
+        if include_stats_freshness:
+            page = await _attach_catalog_stats_freshness(
+                connection, page, manifest=manifest, snapshot=snapshot, query=query, control_schema=effective_control
+            )
         return page
     except (asyncpg.PostgresError, KeyError, TypeError, ValueError) as error:
         if isinstance(error, RegistryNetworkCatalogError):

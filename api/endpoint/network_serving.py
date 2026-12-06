@@ -81,8 +81,13 @@ async def serving_network_stats(request):
     absent or empty network IDs receive the zero-count summary.
     """
     require_registry_auth(request)
+    from process.network_stats_freshness import is_stats_freshness_requested
+
     try:
-        stats_query = parse_network_stats_http_query(request)
+        stats_query = parse_network_stats_http_query(
+            request,
+            default_include_freshness=is_stats_freshness_requested(request),
+        )
     except NetworkStatsRequestInvalid, ValueError:
         return _error(400)
     try:

@@ -303,7 +303,8 @@ def test_command_wrapper_preserves_public_reflection_contract():
         **options.__annotations__,
         "return": "dict[str, Any]",
     }
-    assert len(command_signature.parameters) == 64
+    assert len(command_signature.parameters) == 65
+    assert "force_reimport" in command_signature.parameters
     assert "provider_directory_serving_operation" not in command_signature.parameters
     assert "provider_directory_serving_generation" not in command_signature.parameters
     assert "resource_scan_concurrency" in command_signature.parameters
