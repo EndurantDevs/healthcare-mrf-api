@@ -208,11 +208,11 @@ def next_link(directory: Any, source_record: dict[str, Any], current_url: str, b
 
 
 def build_count_url(resource_type: str, *, postal_prefix: str | None = None) -> str:
-    """Build an authoritative _summary=count&_total=accurate probe URL."""
+    """Build a _summary=count probe URL; Opala rejects _total=accurate with an error OperationOutcome."""
     params = []
     if postal_prefix is not None:
         params.append(f"address-postalcode={quote(postal_prefix, safe='')}")
-    params.extend(("_summary=count", "_total=accurate"))
+    params.append("_summary=count")
     return f"{API_BASE}/{resource_type}?{'&'.join(params)}"
 
 
