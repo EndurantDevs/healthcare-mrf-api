@@ -435,22 +435,30 @@ async def test_relational_token_validation_avoids_jsonb_agg():
 
 
 @pytest.mark.asyncio
-async def test_reference_set_validation_runs_without_nested_loops():
-    """Both reference-set checks plan without a nested loop and restore the caller's setting."""
+async def test_reference_set_validation_keeps_temp_independent_of_alias_count():
+    """Usage groups bare set ids without nested loops; hashes encode one set at a time; settings restore."""
     from unittest.mock import call
 
     tables = _v2_tables(with_index=True)
+    setting_by_show = {"SHOW enable_nestloop": "on", "SHOW work_mem": "64MB"}
     connection = AsyncMock()
-    connection.fetchval.side_effect = lambda sql, *args: "on" if sql == "SHOW enable_nestloop" else False
+    connection.fetchval.side_effect = lambda sql, *args: setting_by_show.get(sql, False)
     await compact_v2._validate_v2_reference_sets(
         connection, '"s"."rs"', '"s"."rt"', f"SELECT * FROM {tables.relation('aliases')}", "dataset"
     )
+    set_config = "SELECT set_config($1,$2,true)"
     assert connection.execute.await_args_list == [
-        call("SET LOCAL enable_nestloop=off"),
-        call("SELECT set_config('enable_nestloop',$1,true)", "on"),
+        call(set_config, "enable_nestloop", "off"),
+        call(set_config, "work_mem", "256MB"),
+        call(set_config, "enable_nestloop", "on"),
+        call(set_config, "work_mem", "64MB"),
     ]
-    assert connection.fetchval.await_args_list[0].args[0] == "SHOW enable_nestloop"
-    assert len(connection.fetchval.await_args_list) == 3
+    exists_sqls = [awaited.args[0] for awaited in connection.fetchval.await_args_list if "EXISTS" in awaited.args[0]]
+    usage_sql, hash_sql = exists_sqls
+    assert "SELECT DISTINCT v.set_id FROM aliases a" in usage_sql
+    assert "USING(set_id)" in usage_sql
+    assert "CROSS JOIN LATERAL (SELECT count(t.token_id)" in hash_sql
+    assert "GROUP BY" not in hash_sql
 
 
 def test_fhir_canonical_payload_strips_postgres_nuls_without_colliding_keys():

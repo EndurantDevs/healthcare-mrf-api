@@ -10,6 +10,7 @@ from uuid import uuid4
 from db.plan_release_storage import storage_identifier, storage_relation
 from process import provider_directory_compact_payload as compact
 from process import provider_directory_compact_source_storage as layout
+from process import provider_directory_compact_v2 as compact_v2
 from process import provider_directory_generic_candidate as candidate_rows
 from process import provider_directory_generic_source_completion as completion
 from process import provider_directory_generic_source_policy as policy_scope
@@ -350,6 +351,22 @@ async def _validate_observation_ordinals(connection, tables, binding, dataset_id
     storage._require(not invalid_ordinals, "compact_observation_ordinals_changed")
 
 
+# Output and raw aliases are both indexed on (dataset_id, resource_type C, resource_id C[, batch, row]);
+# joining on that full key lets each 200M-row check merge the two indexes in order instead of hashing
+# or sorting a whole side to temp. A raw row at the same slot under another key counts as unmatched.
+_RAW_SLOT_JOIN = (
+    'a.dataset_id=o.dataset_id AND a.resource_type COLLATE "C"=o.resource_type COLLATE "C" '
+    'AND a.resource_id COLLATE "C"=o.resource_id COLLATE "C" '
+    "AND a.batch_ordinal=o.batch_ordinal AND a.row_ordinal=o.row_ordinal"
+)
+_INDEX_ORDERED_JOIN = {
+    "enable_hashjoin": "off",
+    "enable_sort": "off",
+    "enable_material": "off",
+    "max_parallel_workers_per_gather": "0",
+}
+
+
 async def _has_verified_output_alias_lineage(connection, policy, binding):
     """Verify reused output aliases against input aliases in one pass to avoid double scanning."""
     if "resource_output_aliases" not in binding["tables"]:
@@ -364,19 +381,19 @@ async def _has_verified_output_alias_lineage(connection, policy, binding):
     all_a = ",".join("a." + name for name in all_columns)
     all_o = ",".join("o." + name for name in all_columns)
     dataset_id = binding["identity"]["dataset_id"]
-    lineage_counts = await connection.fetchrow(
-        "SELECT count(*) FILTER (WHERE a.dataset_id IS NULL) AS unmatched, "
-        "count(*) FILTER (WHERE o.dataset_id<>$1 OR o.resource_type='' "
-        "OR o.resource_id='' OR o.payload_hash!~'^[0-9a-f]{64}$' "
-        "OR (o.acquired_resource_sha256 IS NOT NULL AND o.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
-        f"OR (a.dataset_id IS NOT NULL AND ROW({pointer_o}) IS DISTINCT FROM ROW({pointer_a}))) AS alias_invalid, "
-        f"count(*) FILTER (WHERE a.dataset_id IS NULL OR ROW({all_o}) IS DISTINCT FROM ROW({all_a})) "
-        f"AS selected_invalid FROM {output_relation} o LEFT JOIN {raw_aliases_relation} a "
-        "ON (a.dataset_id,a.batch_ordinal,a.row_ordinal)=(o.dataset_id,o.batch_ordinal,o.row_ordinal) "
-        "WHERE o.batch_ordinal<=$2",
-        dataset_id,
-        binding["ordinal"],
-    )
+    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN):
+        lineage_counts = await connection.fetchrow(
+            "SELECT count(*) FILTER (WHERE a.dataset_id IS NULL) AS unmatched, "
+            "count(*) FILTER (WHERE o.dataset_id<>$1 OR o.resource_type='' "
+            "OR o.resource_id='' OR o.payload_hash!~'^[0-9a-f]{64}$' "
+            "OR (o.acquired_resource_sha256 IS NOT NULL AND o.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
+            f"OR (a.dataset_id IS NOT NULL AND ROW({pointer_o}) IS DISTINCT FROM ROW({pointer_a}))) AS alias_invalid, "
+            f"count(*) FILTER (WHERE a.dataset_id IS NULL OR ROW({all_o}) IS DISTINCT FROM ROW({all_a})) "
+            f"AS selected_invalid FROM {output_relation} o LEFT JOIN {raw_aliases_relation} a "
+            f"ON {_RAW_SLOT_JOIN} WHERE o.batch_ordinal<=$2",
+            dataset_id,
+            binding["ordinal"],
+        )
     if lineage_counts is None or lineage_counts["alias_invalid"] != 0 or lineage_counts["unmatched"] != 0:
         return False, False
     return True, lineage_counts["selected_invalid"] == 0
@@ -652,13 +669,14 @@ async def _validate_output_keys(connection, policy, binding, *, selected_verifie
         "a.batch_ordinal>greatest($2::bigint,coalesce(($3::jsonb->>a.resource_type)::bigint,0)) "
         "AND a.resource_type NOT LIKE 'LU:%:pass:%'"
     )
-    missing_in_output = await connection.fetchval(
-        f"SELECT count(*)>0 FROM {raw_aliases_relation} a WHERE {active_alias_where} AND NOT EXISTS("
-        f"SELECT 1 FROM {output_relation} o WHERE o.dataset_id=$1 "
-        "AND o.resource_type=a.resource_type AND o.resource_id=a.resource_id)",
-        dataset_id,
-        *active_args,
-    )
+    key_match = 'o.resource_type COLLATE "C"=a.resource_type COLLATE "C" AND o.resource_id COLLATE "C"=a.resource_id COLLATE "C"'
+    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN):
+        missing_in_output = await connection.fetchval(
+            f"SELECT count(*)>0 FROM {raw_aliases_relation} a WHERE {active_alias_where} AND NOT EXISTS("
+            f"SELECT 1 FROM {output_relation} o WHERE o.dataset_id=$1 AND a.dataset_id=$1 AND {key_match})",
+            dataset_id,
+            *active_args,
+        )
     storage._require(not missing_in_output, "compact_resource_keys_changed")
     output_filter = (
         "(o.batch_ordinal>$4 OR NOT ("
@@ -668,12 +686,13 @@ async def _validate_output_keys(connection, policy, binding, *, selected_verifie
         else ""
     )
     extra_args = (dataset_id, *active_args, binding["ordinal"]) if selected_verified else (dataset_id, *active_args)
-    extra_in_output = await connection.fetchval(
-        f"SELECT count(*)>0 FROM {output_relation} o WHERE {output_filter}NOT EXISTS("
-        f"SELECT 1 FROM {raw_aliases_relation} a WHERE a.dataset_id=$1 AND {active_alias_where} "
-        "AND a.resource_type=o.resource_type AND a.resource_id=o.resource_id)",
-        *extra_args,
-    )
+    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN):
+        extra_in_output = await connection.fetchval(
+            f"SELECT count(*)>0 FROM {output_relation} o WHERE {output_filter}NOT EXISTS("
+            f"SELECT 1 FROM {raw_aliases_relation} a WHERE a.dataset_id=$1 AND o.dataset_id=$1 "
+            f"AND {active_alias_where} AND {key_match})",
+            *extra_args,
+        )
     storage._require(not extra_in_output, "compact_resource_keys_changed")
 
 
@@ -684,12 +703,12 @@ async def _validate_selected_aliases(connection, policy, binding):
     columns = (*output_tables.alias_columns, "npi_text")
     expected = ",".join("a." + name for name in columns)
     selected = ",".join("o." + name for name in columns)
-    invalid = await connection.fetchval(
-        f"SELECT count(*)>0 FROM {output} o LEFT JOIN {source} a "
-        "ON (a.dataset_id,a.batch_ordinal,a.row_ordinal)=(o.dataset_id,o.batch_ordinal,o.row_ordinal) "
-        f"WHERE o.batch_ordinal<=$1 AND ROW({expected}) IS DISTINCT FROM ROW({selected})",
-        binding["ordinal"],
-    )
+    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN):
+        invalid = await connection.fetchval(
+            f"SELECT count(*)>0 FROM {output} o LEFT JOIN {source} a ON {_RAW_SLOT_JOIN} "
+            f"WHERE o.batch_ordinal<=$1 AND ROW({expected}) IS DISTINCT FROM ROW({selected})",
+            binding["ordinal"],
+        )
     storage._require(not invalid, "compact_selected_observation_changed")
 
 
