@@ -88,7 +88,7 @@ def test_fresh_route_selects_exact_image_and_credentials():
 
 @pytest.mark.usefixtures("configured_runtime")
 def test_selects_fresh_route_in_larger_acquisition_inventory(monkeypatch):
-    routes = [dict(_fresh_route(), source_id=f"synthetic-source-{index}") for index in range(127)]
+    routes = [dict(_fresh_route(), source_id=f"synthetic-source-{index}") for index in range(255)]
     routes.append(_fresh_route())
     monkeypatch.setenv(source.ROUTES_ENV, json.dumps(routes))
 
