@@ -23,6 +23,7 @@ from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -259,6 +260,12 @@ _LOCATOR_SOURCE_SPECS = (
         "principal",
         "Principal Dental",
         "Dental network directory. Membership comes from network flags on provider-location records.",
+    ),
+    (
+        nysdoh_pnds_directory,
+        "nysdoh-pnds",
+        "NYSDOH PNDS",
+        "Quarterly New York State open-data provider directory selected by exact (PNDSID, PlanName, indicator) triples.",
     ),
 )
 
