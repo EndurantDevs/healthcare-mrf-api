@@ -2,6 +2,7 @@
 """Publish ordinary address overlays from one issued immutable REST Source."""
 
 import asyncio
+import hashlib
 import logging
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -797,6 +798,52 @@ async def _drain_cleanup(directory, created_by_relation):
         raise cancellation
 
 
+_TERMINAL_RUN_STATUSES = "('succeeded','failed','canceled')"
+_ORPHAN_SCRATCH_SQL = """
+    SELECT c.relname::text
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      JOIN {runs} r
+        ON left(encode(sha256(convert_to('run:' || r.run_id,'UTF8')),'hex'),12)=substr(c.relname,6,12)
+     WHERE n.nspname=:schema AND c.relkind='r' AND c.relpersistence='u' AND c.relname ~ '^pdra_[0-9a-f]{{32}}$'
+     GROUP BY c.relname
+    HAVING bool_and(r.status IN {terminal} AND r.finished_at IS NOT NULL)
+"""
+
+
+def _scratch_name(owner):
+    """Lead with the creating run's token so a later scope can attribute what a killed worker left."""
+    return "pdra_" + (owner + uuid4().hex[12:] if owner else uuid4().hex)
+
+
+async def _reclaim_scratch(directory, run_id):
+    """Drop scratch whose every owning run is terminal; return this run's name token while it is active."""
+    schema = directory._schema()
+    runs = directory._unscoped_qt(schema, "import_run")
+    try:
+        async with directory.db.transaction():
+            orphans = await directory.db.all(
+                _ORPHAN_SCRATCH_SQL.format(runs=runs, terminal=_TERMINAL_RUN_STATUSES), schema=schema
+            )
+            # A run that is already terminal or unregistered gets unowned names, which are never reclaimed.
+            is_active = run_id is not None and await directory.db.scalar(
+                f"SELECT status NOT IN {_TERMINAL_RUN_STATUSES} FROM {runs} WHERE run_id=:run_id", run_id=run_id
+            )
+    except Exception:
+        logging.getLogger(__name__).warning("Skipped Provider Directory scratch reclaim", exc_info=True)
+        return None
+    for (name,) in orphans:
+        relation = directory._unscoped_qt(schema, name)
+        try:
+            async with directory.db.transaction():
+                # NOWAIT: never queue behind a worker that outlived its terminal run.
+                await directory.db.status(f"LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE NOWAIT")
+                await directory.db.status(f"DROP TABLE {relation} RESTRICT")
+        except Exception:
+            logging.getLogger(__name__).warning("Kept Provider Directory scratch %s", name, exc_info=True)
+    return hashlib.sha256(f"run:{run_id}".encode()).hexdigest()[:12] if is_active else None
+
+
 def _require_published_overlay(directory, fence, request):
     require_output(
         _ACTIVE.get() is None
@@ -888,8 +935,9 @@ async def publication_scope(directory, fence, request, resource_types):
     if admission is None:
         yield
         return
+    owner = await _reclaim_scratch(directory, request.run_id)
     relation_by_table = {
-        model.__tablename__: "pdra_" + uuid4().hex
+        model.__tablename__: _scratch_name(owner)
         for model in (directory.ProviderDirectorySource, *directory.RESOURCE_MODELS)
     }
     created_by_relation = {}
