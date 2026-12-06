@@ -2,6 +2,7 @@
 """Unified compact-v2 lossless payload storage combining block-packed shared bodies and unified token sets."""
 
 import hashlib
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from db.plan_release_storage import storage_identifier
@@ -1145,57 +1146,105 @@ async def append_compact_v2_segments(
 
 
 async def _validate_v2_aliases_and_prov(connection, tables, alias_sql, dataset_id):
+    """Check every alias against its block, set and token rows, then each block's provenance, without temp."""
     from process import provider_directory_generic_source_storage as storage
 
     sb, pb = tables.relation("shared_bodies"), tables.relation("body_blocks")
     rs, rt = tables.relation("reference_sets"), tables.relation("reference_tokens")
-    invalid_alias = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}), "
-        "sb_meta AS ("
-        "SELECT dataset_id,shared_block_ordinal,cardinality(bodies) AS body_count,"
-        "ARRAY(SELECT CASE WHEN json_typeof(u.elem::json)='object' THEN u.elem::json->>'npi' ELSE NULL END "
-        "FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS npis,"
-        "ARRAY(SELECT (json_typeof(u.elem::json)='object') "
-        f"FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS is_obj FROM {sb}), "
-        "pb_meta AS ("
-        "SELECT dataset_id,batch_ordinal,block_ordinal,cardinality(bodies) AS body_count,"
-        "ARRAY(SELECT (json_typeof(u.elem::json)='object') "
-        f"FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS is_obj FROM {pb}) "
-        "SELECT count(*)>0 FROM aliases a "
-        "LEFT JOIN sb_meta sb ON (sb.dataset_id,sb.shared_block_ordinal)=(a.dataset_id,a.shared_block_ordinal) "
-        "LEFT JOIN pb_meta pb ON a.block_ordinal>=0 "
-        "AND (pb.dataset_id,pb.batch_ordinal,pb.block_ordinal)=(a.dataset_id,a.batch_ordinal,a.block_ordinal) "
-        f"LEFT JOIN {rs} ss ON a.service_field_state=2 "
-        "AND (ss.dataset_id,ss.set_id)=(a.dataset_id,a.service_set_id) "
-        f"LEFT JOIN {rs} ns ON a.network_field_state=2 "
-        "AND (ns.dataset_id,ns.set_id)=(a.dataset_id,a.network_set_id) "
-        f"LEFT JOIN {rt} up ON a.url_restore_mask>0 "
-        "AND (up.dataset_id,up.token_id)=(a.dataset_id,a.url_prefix_token_id) "
-        "WHERE a.dataset_id<>$1 OR a.resource_type='' OR a.resource_id='' "
-        "OR a.payload_hash!~'^[0-9a-f]{64}$' "
-        "OR (a.acquired_resource_sha256 IS NOT NULL AND a.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
-        "OR sb.dataset_id IS NULL OR a.shared_body_ordinal>=sb.body_count "
-        "OR sb.is_obj[a.shared_body_ordinal + 1] IS DISTINCT FROM true "
-        "OR (a.block_ordinal>=0 AND (pb.dataset_id IS NULL OR a.body_ordinal>=pb.body_count "
-        "OR pb.is_obj[a.body_ordinal + 1] IS DISTINCT FROM true)) "
-        "OR (a.service_field_state=2 AND ss.set_id IS NULL) "
-        "OR (a.network_field_state=2 AND ns.set_id IS NULL) "
-        "OR (a.url_restore_mask>0 AND up.token_id IS NULL) "
-        "OR a.npi_text IS DISTINCT FROM sb.npis[a.shared_body_ordinal + 1]",
-        dataset_id,
-    )
+    # The block, set and token build sides fit in memory, so the aliases stream through hash joins once;
+    # a batched hash join would spill the whole alias side to temp.
+    async with _local_settings(connection, work_mem="512MB", max_parallel_workers_per_gather="0"):
+        invalid_alias = await connection.fetchval(
+            f"WITH aliases AS ({alias_sql}), "
+            "pb_meta AS ("
+            "SELECT batch_ordinal,block_ordinal,cardinality(bodies) AS body_count,"
+            "ARRAY(SELECT (json_typeof(u.elem::json)='object') "
+            f"FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS is_obj FROM {pb} WHERE dataset_id=$1) "
+            "SELECT count(*)>0 FROM aliases a "
+            "LEFT JOIN pb_meta pb ON a.block_ordinal>=0 "
+            "AND (pb.batch_ordinal,pb.block_ordinal)=(a.batch_ordinal,a.block_ordinal) "
+            f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ss "
+            "ON a.service_field_state=2 AND ss.set_id=a.service_set_id "
+            f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ns "
+            "ON a.network_field_state=2 AND ns.set_id=a.network_set_id "
+            f"LEFT JOIN (SELECT token_id FROM {rt} WHERE dataset_id=$1) up "
+            "ON a.url_restore_mask>0 AND up.token_id=a.url_prefix_token_id "
+            "WHERE a.dataset_id<>$1 OR a.resource_type='' OR a.resource_id='' "
+            "OR a.payload_hash!~'^[0-9a-f]{64}$' "
+            "OR (a.acquired_resource_sha256 IS NOT NULL AND a.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
+            "OR (a.block_ordinal>=0 AND (pb.batch_ordinal IS NULL OR a.body_ordinal>=pb.body_count "
+            "OR pb.is_obj[a.body_ordinal + 1] IS DISTINCT FROM true)) "
+            "OR (a.service_field_state=2 AND ss.set_id IS NULL) "
+            "OR (a.network_field_state=2 AND ns.set_id IS NULL) "
+            "OR (a.url_restore_mask>0 AND up.token_id IS NULL)",
+            dataset_id,
+        )
     storage._require(not invalid_alias, "compact_alias_changed")
-    invalid_prov = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}),"
-        "distinct_slots AS (SELECT dataset_id,batch_ordinal,block_ordinal,body_ordinal FROM aliases "
-        "WHERE block_ordinal>=0 GROUP BY dataset_id,batch_ordinal,block_ordinal,body_ordinal),"
-        "uses AS (SELECT dataset_id,batch_ordinal,block_ordinal,count(*) AS used "
-        "FROM distinct_slots GROUP BY dataset_id,batch_ordinal,block_ordinal) "
-        f"SELECT count(*)>0 FROM {pb} b LEFT JOIN uses u USING(dataset_id,batch_ordinal,block_ordinal) "
-        "WHERE b.dataset_id<>$1 OR u.used IS DISTINCT FROM cardinality(b.bodies)::bigint",
-        dataset_id,
-    )
+    await _validate_v2_shared_body_slots(connection, sb, alias_sql, dataset_id)
+    await _validate_v2_block_provenance(connection, pb, alias_sql, dataset_id)
+
+
+async def _validate_v2_shared_body_slots(connection, sb, alias_sql, dataset_id):
+    """Require every alias to name an object slot of its shared block that carries the same NPI."""
+    from process import provider_directory_generic_source_storage as storage
+
+    # Per-block probes would rebuild a block's metadata once per alias; hash it once instead, sized to hold
+    # about 20 bytes per shared slot (4 GB at 200M slots) so the aliases stream past it without temp.
+    async with _local_settings(
+        connection,
+        work_mem="2GB",
+        enable_nestloop="off",
+        enable_mergejoin="off",
+        max_parallel_workers_per_gather="0",
+    ):
+        invalid_alias = await connection.fetchval(
+            f"WITH aliases AS ({alias_sql}), "
+            "sb_meta AS ("
+            "SELECT shared_block_ordinal,cardinality(bodies) AS body_count,"
+            "ARRAY(SELECT CASE WHEN json_typeof(u.elem::json)='object' THEN u.elem::json->>'npi' ELSE NULL END "
+            "FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS npis,"
+            "ARRAY(SELECT (json_typeof(u.elem::json)='object') "
+            f"FROM unnest(bodies) WITH ORDINALITY u(elem,ord) ORDER BY u.ord) AS is_obj FROM {sb} WHERE dataset_id=$1) "
+            "SELECT count(*)>0 FROM aliases a "
+            "LEFT JOIN sb_meta sb ON sb.shared_block_ordinal=a.shared_block_ordinal "
+            "WHERE sb.shared_block_ordinal IS NULL OR a.shared_body_ordinal>=sb.body_count "
+            "OR sb.is_obj[a.shared_body_ordinal + 1] IS DISTINCT FROM true "
+            "OR a.npi_text IS DISTINCT FROM sb.npis[a.shared_body_ordinal + 1]",
+            dataset_id,
+        )
+    storage._require(not invalid_alias, "compact_alias_changed")
+
+
+async def _validate_v2_block_provenance(connection, pb, alias_sql, dataset_id):
+    """Require every body block to be used slot-for-slot by the aliases of its batch."""
+    from process import provider_directory_generic_source_storage as storage
+
+    # Grouping follows the alias primary key order, so each sort holds one batch, never the candidate.
+    async with _local_settings(connection, enable_hashagg="off", max_parallel_workers_per_gather="0"):
+        invalid_prov = await connection.fetchval(
+            f"WITH aliases AS ({alias_sql}),"
+            "distinct_slots AS (SELECT dataset_id,batch_ordinal,block_ordinal,body_ordinal FROM aliases "
+            "WHERE block_ordinal>=0 GROUP BY dataset_id,batch_ordinal,block_ordinal,body_ordinal),"
+            "uses AS (SELECT dataset_id,batch_ordinal,block_ordinal,count(*) AS used "
+            "FROM distinct_slots GROUP BY dataset_id,batch_ordinal,block_ordinal) "
+            f"SELECT count(*)>0 FROM {pb} b LEFT JOIN uses u USING(dataset_id,batch_ordinal,block_ordinal) "
+            "WHERE b.dataset_id<>$1 OR u.used IS DISTINCT FROM cardinality(b.bodies)::bigint",
+            dataset_id,
+        )
     storage._require(not invalid_prov, "compact_block_changed")
+
+
+@asynccontextmanager
+async def _local_settings(connection, **settings):
+    """Apply transaction-local planner settings for one statement and restore the previous values."""
+    previous_by_name = {name: await connection.fetchval(f"SHOW {name}") for name in settings}
+    for name, value in settings.items():
+        await connection.execute("SELECT set_config($1,$2,true)", name, value)
+    try:
+        yield
+    finally:
+        for name, value in previous_by_name.items():
+            await connection.execute("SELECT set_config($1,$2,true)", name, value)
 
 
 async def _validate_v2_shared_index(connection, sb, si, dataset_id):
@@ -1207,16 +1256,21 @@ async def _validate_v2_shared_index(connection, sb, si, dataset_id):
             dataset_id,
         )
         storage._require(not has_foreign, "compact_shared_body_changed")
-    invalid_shared = await connection.fetchval(
-        "WITH slots AS ("
-        "SELECT sb.dataset_id,sb.shared_block_ordinal,(u.ord - 1)::smallint AS shared_body_ordinal,"
-        "sha256(convert_to(u.body,'UTF8')) AS body_hash "
-        f"FROM {sb} sb,unnest(sb.bodies) WITH ORDINALITY u(body,ord) WHERE sb.dataset_id=$1) "
-        f"SELECT count(*)>0 FROM slots s FULL OUTER JOIN {si} i "
-        "USING(dataset_id,shared_block_ordinal,shared_body_ordinal) "
-        "WHERE s.body_hash IS NULL OR i.body_hash IS NULL OR i.body_hash<>s.body_hash",
-        dataset_id,
+    # body_hash is unique in the index, so equal counts plus every slot's hash found at that slot is
+    # the same bijection as the slot-key full join, without hashing or sorting 200M slots to temp.
+    slot_count = await connection.fetchval(
+        f"SELECT coalesce(sum(cardinality(bodies)),0) FROM {sb} WHERE dataset_id=$1", dataset_id
     )
+    index_count = await connection.fetchval(f"SELECT count(*) FROM {si}")
+    storage._require(slot_count == index_count, "compact_shared_body_changed")
+    async with _local_settings(connection, enable_hashjoin="off", enable_mergejoin="off"):
+        invalid_shared = await connection.fetchval(
+            f"SELECT EXISTS(SELECT FROM {sb} sb CROSS JOIN LATERAL unnest(sb.bodies) WITH ORDINALITY u(body,ord) "
+            f"LEFT JOIN {si} i ON i.dataset_id=$1 AND i.body_hash=sha256(convert_to(u.body,'UTF8')) "
+            "WHERE sb.dataset_id=$1 AND (i.body_hash IS NULL OR i.shared_block_ordinal<>sb.shared_block_ordinal "
+            "OR i.shared_body_ordinal<>(u.ord - 1)::smallint))",
+            dataset_id,
+        )
     storage._require(not invalid_shared, "compact_shared_body_changed")
 
 
@@ -1224,35 +1278,30 @@ async def _validate_v2_reference_sets(connection, rs, rt, alias_sql, dataset_id)
     """Verify every reference set is used, well-shaped, and matches its token hash without JSONB limits."""
     from process import provider_directory_generic_source_storage as storage
 
-    # The planner cannot estimate the LATERAL VALUES set ids (400 rows); a nested loop over the
-    # materialized uses then rescans them once per reference set, quadratic at 200M aliases.
-    previous_nestloop = await connection.fetchval("SHOW enable_nestloop")
-    await connection.execute("SET LOCAL enable_nestloop=off")
-    invalid_usage = await connection.fetchval(
-        f"WITH aliases AS ({alias_sql}),uses AS ("
-        "SELECT DISTINCT a.dataset_id,v.set_id FROM aliases a "
-        "CROSS JOIN LATERAL (VALUES (a.service_set_id),(a.network_set_id)) v(set_id) "
-        "WHERE v.set_id IS NOT NULL) "
-        f"SELECT EXISTS(SELECT FROM {rs} s LEFT JOIN uses u USING(dataset_id,set_id) "
-        "WHERE s.dataset_id<>$1 OR u.set_id IS NULL "
-        "OR coalesce(array_ndims(s.token_ids),1)<>1 OR array_position(s.token_ids,NULL) IS NOT NULL)",
-        dataset_id,
-    )
+    # Group used set ids as bare integers so the hash stays in memory at about one entry per set; the
+    # planner cannot estimate the LATERAL VALUES rows, so a nested loop would rescan them per set.
+    async with _local_settings(connection, enable_nestloop="off", work_mem="256MB"):
+        invalid_usage = await connection.fetchval(
+            f"WITH aliases AS ({alias_sql}),uses AS ("
+            "SELECT DISTINCT v.set_id FROM aliases a "
+            "CROSS JOIN LATERAL (VALUES (a.service_set_id),(a.network_set_id)) v(set_id) "
+            "WHERE v.set_id IS NOT NULL AND a.dataset_id=$1) "
+            f"SELECT EXISTS(SELECT FROM {rs} s LEFT JOIN uses u USING(set_id) "
+            "WHERE s.dataset_id<>$1 OR u.set_id IS NULL "
+            "OR coalesce(array_ndims(s.token_ids),1)<>1 OR array_position(s.token_ids,NULL) IS NOT NULL)",
+            dataset_id,
+        )
     storage._require(not invalid_usage, "compact_reference_changed")
+    # Encode each set on its own: memory per set, no sort of every token in the candidate.
     invalid_hashes = await connection.fetchval(
-        "WITH enc AS ("
-        "SELECT s.dataset_id,s.set_id,count(t.token_id) AS matched,"
+        f"SELECT EXISTS(SELECT FROM {rs} s CROSS JOIN LATERAL ("
+        "SELECT count(t.token_id) AS matched,"
         "convert_to('['||coalesce(string_agg(to_jsonb(t.reference_text)::text,',' ORDER BY e.ordinal),'')||']','UTF8') "
-        f"AS ref_bytes FROM {rs} s "
-        "CROSS JOIN LATERAL unnest(s.token_ids) WITH ORDINALITY e(token_id,ordinal) "
-        f"LEFT JOIN {rt} t ON t.dataset_id=$1 AND t.token_id=e.token_id "
-        "GROUP BY s.dataset_id,s.set_id) "
-        f"SELECT EXISTS(SELECT FROM {rs} s LEFT JOIN enc USING(dataset_id,set_id) "
-        "WHERE coalesce(enc.matched,0) IS DISTINCT FROM cardinality(s.token_ids) "
-        "OR s.set_hash<>sha256(coalesce(enc.ref_bytes,'[]'::bytea)))",
+        "AS ref_bytes FROM unnest(s.token_ids) WITH ORDINALITY e(token_id,ordinal) "
+        f"LEFT JOIN {rt} t ON t.dataset_id=$1 AND t.token_id=e.token_id) enc "
+        "WHERE enc.matched IS DISTINCT FROM cardinality(s.token_ids) OR s.set_hash<>sha256(enc.ref_bytes))",
         dataset_id,
     )
-    await connection.execute("SELECT set_config('enable_nestloop',$1,true)", previous_nestloop)
     storage._require(not invalid_hashes, "compact_reference_changed")
 
 
