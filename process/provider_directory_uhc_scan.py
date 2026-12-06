@@ -730,35 +730,50 @@ async def hydrate_after_scan(directory, runner, resource_type, role_done):
         diagnostic["prefetched_role_links"] = written
 
 
-async def close_references(directory, source_record, persist, diagnostics_by_type, count_by_type, *, timeout, run_id):
-    """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
+def _reference_closure_modules():
+    """Return the source modules that close their own references, in match order."""
+    from process import provider_directory_alliant as alliant
     from process import provider_directory_bcbs_mi as bcbs_mi
     from process import provider_directory_capital_health_plan as capital_health_plan
     from process import provider_directory_carefirst as carefirst
+    from process import provider_directory_cascade as cascade
+    from process import provider_directory_communitycare_ok as communitycare_ok
     from process import provider_directory_countycare as countycare
+    from process import provider_directory_empower as empower
     from process import provider_directory_excellus as excellus
     from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
+    from process import provider_directory_mclaren as mclaren
     from process import provider_directory_medica as medica
     from process import provider_directory_paramount as paramount
     from process import provider_directory_sentara_avmed as sentara_avmed
     from process import provider_directory_summacare as summacare
     from process import provider_directory_univera as univera
 
-    for source_module in (
+    return (
         kaiser,
         bcbs_mi,
         medica,
         carefirst,
         hmsa,
         countycare,
+        communitycare_ok,
+        alliant,
+        cascade,
         capital_health_plan,
+        empower,
         excellus,
         univera,
+        mclaren,
         summacare,
         sentara_avmed,
         paramount,
-    ):
+    )
+
+
+async def close_references(directory, source_record, persist, diagnostics_by_type, count_by_type, *, timeout, run_id):
+    """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
+    for source_module in _reference_closure_modules():
         if source_module.is_source(directory, source_record):
             return await source_module.close_references(
                 directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id

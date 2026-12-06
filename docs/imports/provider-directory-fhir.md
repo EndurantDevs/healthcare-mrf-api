@@ -1770,7 +1770,14 @@ and `Endpoint` returning empty search sets) using byte-preserved server-issued
 and durable checkpoints; `PractitionerRole` resources without native network
 extensions receive the canonical CountyCare network reference, and missing
 `plannet-Network` Organizations referenced by `PractitionerRole` and pharmacy
-`OrganizationAffiliation` are closed after completed scans. The GlobalHealth
+`OrganizationAffiliation` are closed after completed scans. The Cascade Health
+Alliance (`cascade-health-alliance`) public 1upHealth Plan-Net FHIR R4
+directory on the 1upHealth gateway exposes all eight `R8` collections (with
+`Organization`, `Location`, `Practitioner`, and `PractitionerRole` populated)
+using the same cursors, page caps, and checkpoints; its `PractitionerRole`
+resources carry no network extension and receive the canonical Cascade Health
+Alliance network reference, whose `plannet-Network` Organization is persisted
+after completed scans. The GlobalHealth
 (`globalhealth`) public 1upHealth Plan-Net FHIR R4 directory at
 `/v1/global/r4/public` exposes all eight `R8` collections (`Endpoint` returns an
 empty search set) and is configured without a source-specific module: four
@@ -1785,6 +1792,16 @@ same-collection continuations, and durable checkpoints; every
 `PractitionerRole` network reference is normalized to the route's single
 `plannet-Network` Organization, which its `InsurancePlan` and
 `OrganizationAffiliation` resources also reference.
+The Empower Healthcare Solutions (`empower`) public 1upHealth Plan-Net FHIR R4
+directory scans only `Organization`, `Practitioner`, and `PractitionerRole`.
+Its `PractitionerRole` resources reference a practitioner and a practice-site
+`Organization` but no `Location` or network; each `Organization` carries one
+`work` address, and the upstream `Location` collection holds unreferenced
+weekly copies of those site addresses. Each role therefore receives the
+canonical Empower network reference and a reference to a `Location` derived
+from its `Organization` work address (same resource id, inactive when the
+`Organization` is inactive), and the derived `Location` rows and the canonical
+`plannet-Network` Organization are persisted after completed scans.
 
 The public Paramount Health Care Plan-Net FHIR R4 directory (`paramount`) on
 Aidbox exposes seven anonymous collections (`A7`: `InsurancePlan`,
@@ -1826,7 +1843,15 @@ and `A7` entries skip collections that returned empty search sets. On VNS
 Health, network references on pharmacy `OrganizationAffiliation` and on
 `InsurancePlan` rows that the server reports as deleted are kept as unresolved
 references. MMM addresses in Puerto Rico use the `PR` state code and ZIP+4
-postal codes, which the existing address normalization accepts.
+postal codes, which the existing address normalization accepts. The AllCare
+Health (`allcare`) public Plan-Net FHIR R4 directory exposes seven `A7`
+collections (`Endpoint` search requires an `organization` parameter and is not
+enumerated) using absolute server-issued `_offset` next links, 1,000-row pages,
+and durable checkpoints. The upstream repeats some `PractitionerRole` and
+`HealthcareService` ids on adjacent rows with differing list fields; each
+repeat is merged into one resource by list-field union, within a page and
+across a page edge by reading the single neighboring row, and any repeat that
+differs outside list fields still fails the payload conflict check.
 
 Capital Health Plan (Florida) publishes three product routes on the public
 1upHealth gateway
@@ -1876,6 +1901,39 @@ are closed after completed scans. AvMed's documented base
 `Location` pages, with links pointing to the canonical host), and the canonical
 `InsurancePlan` collection carries the six AvMed Florida plans, so the alias is
 not registered separately.
+
+The McLaren Health Plan (`mclaren`) public 1upHealth Plan-Net FHIR R4 directory
+for McLaren Medicare at `/r4/public-ma` is acquired as profile `M5` with the
+same cursor, page-cap and checkpoint behavior. Its `PractitionerRole` resources
+carry no network reference, so each receives the canonical McLaren Medicare
+network reference and the canonical `plannet-Network` Organization is persisted
+at reference closure. Collection searches omit most `Location` rows that roles
+reference while instance reads still return them, so every referenced
+`Practitioner`, `Organization` and `Location` missing from the completed scans
+is read by id; a `403` or `429` response stops the closure instead of retrying.
+
+The Alliant Health Plans (`alliant`) public 1upHealth Plan-Net FHIR R4
+directory at `/r4/public` uses the same `R8` cursor contract with
+`Organization`, `Location`, `Practitioner`, and `PractitionerRole` populated.
+Its roles link practitioners and locations only through `display` strings
+carrying upstream business identifiers, so `Practitioner` and `Location`
+resources are keyed by their single NPI or Alliant location identifier,
+matching `display` strings become references, NUCC taxonomy `code` extensions
+become specialties, and every role receives the canonical Alliant network
+reference whose `plannet-Network` Organization is persisted after completed
+scans.
+
+The CommunityCare of Oklahoma commercial (`communitycare-ok-commercial`),
+Medicare Advantage (`communitycare-ok-medicare`), and marketplace
+(`communitycare-ok-marketplace`) public 1upHealth Plan-Net FHIR R4 directories at
+`/r4/public-prod-comm`, `/r4/public-prod-ma`, and `/r4/public-prod-qhp` scan the
+six populated `A6` collections with the same cursor, page-cap, and checkpoint
+contract and request gzipped pages; `HealthcareService` and `Endpoint` are empty
+upstream and are not scanned. Roles and affiliations carry native network
+references. After completed scans, referenced network Organizations the scan did
+not return are read by id, and a network that returns `404` but is named by
+`InsurancePlan.network` is synthesized from those plan names; any other missing
+network fails the run.
 
 Request concurrency starts at the configured transport allowance. A throttling
 or unavailable response (`429`, `503`, `504`), or a transport timeout, halves
