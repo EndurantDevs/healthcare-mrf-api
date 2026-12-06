@@ -9,37 +9,45 @@ import hashlib
 import re
 from typing import Any, Mapping
 
-from api.formulary_fhir_catalog_payload import FHIR_FORMULARY_ALIAS_ID_PATTERN
-from api.formulary_fhir_catalog_payload import MAX_FHIR_FORMULARY_PAGE_SIZE
-from api.formulary_fhir_catalog_payload import PublicFHIRFormularyAlias
-from api.formulary_fhir_catalog_payload import PublicFHIRFormularyAliasPage
-from api.formulary_fhir_catalog_payload import PublicFHIRFormularyPage
-from api.formulary_fhir_catalog_payload import _CURSOR_PATTERN
-from api.formulary_fhir_catalog_payload import _alias_from_record
-from api.formulary_fhir_catalog_payload import public_fhir_formulary_alias_page_payload
-from api.formulary_fhir_catalog_payload import public_fhir_formulary_page_payload
-from api.formulary_fhir_catalog_sql import ALIAS_PAGE_STATEMENT
-from api.formulary_fhir_catalog_sql import CATALOG_MARKER_STATEMENT
-from api.formulary_fhir_catalog_sql import CURRENT_DATASET_COUNTS_STATEMENT
-from api.formulary_fhir_catalog_sql import FORMULARY_CONTEXT_STATEMENT
-from api.formulary_fhir_catalog_sql import FORMULARY_PAGE_STATEMENT
-from api.formulary_fhir_cursor import decode_fhir_formulary_cursor
-from api.formulary_fhir_cursor import encode_fhir_formulary_cursor
-from api.formulary_fhir_cursor import require_fhir_formulary_cursor_configuration
-from api.formulary_fhir_cursor import current_fhir_formulary_marker
-from api.formulary_fhir_serving import FHIR_FORMULARY_PUBLIC_ID_PATTERN
-from api.formulary_fhir_serving import FHIRFormularyCursorConflictError
-from api.formulary_fhir_serving import FHIRFormularyInvalidRequestError
-from api.formulary_fhir_serving import FHIRFormularyNotFoundError
-from api.formulary_fhir_serving import FHIRFormularyServingUnavailableError
-from api.formulary_fhir_serving import PublicFHIRFormularyCoverage
-from api.formulary_fhir_serving import PublicFHIRFormularyDetail
-from api.formulary_fhir_serving import _coverage_from_record
-from api.formulary_fhir_serving import _detail_from_record
-from api.formulary_fhir_serving import _required_timestamp
-from api.formulary_fhir_serving import _timestamp_text
-from api.formulary_fhir_serving import _READ_TRANSACTION_SQL
-from api.formulary_fhir_serving import is_fhir_formulary_serving_enabled
+from api.formulary_fhir_catalog_payload import (
+    _CURSOR_PATTERN,
+    FHIR_FORMULARY_ALIAS_ID_PATTERN,
+    MAX_FHIR_FORMULARY_PAGE_SIZE,
+    PublicFHIRFormularyAlias,
+    PublicFHIRFormularyAliasPage,
+    PublicFHIRFormularyPage,
+    _alias_from_record,
+    public_fhir_formulary_alias_page_payload,
+    public_fhir_formulary_page_payload,
+)
+from api.formulary_fhir_catalog_sql import (
+    CATALOG_MARKER_STATEMENT,
+    CURRENT_DATASET_COUNTS_STATEMENT,
+    FORMULARY_CONTEXT_STATEMENT,
+    FORMULARY_PAGE_STATEMENT,
+    SCOPED_ALIAS_PAGE_STATEMENT,
+)
+from api.formulary_fhir_cursor import (
+    current_fhir_formulary_marker,
+    decode_fhir_formulary_cursor,
+    encode_fhir_formulary_cursor,
+    require_fhir_formulary_cursor_configuration,
+)
+from api.formulary_fhir_serving import (
+    _READ_TRANSACTION_SQL,
+    FHIR_FORMULARY_PUBLIC_ID_PATTERN,
+    FHIRFormularyCursorConflictError,
+    FHIRFormularyInvalidRequestError,
+    FHIRFormularyNotFoundError,
+    FHIRFormularyServingUnavailableError,
+    PublicFHIRFormularyCoverage,
+    PublicFHIRFormularyDetail,
+    _coverage_from_record,
+    _detail_from_record,
+    _required_timestamp,
+    _timestamp_text,
+    is_fhir_formulary_serving_enabled,
+)
 
 
 def _validated_limit(limit: object) -> int:
@@ -67,9 +75,7 @@ def _expected_dataset_counts(
             or type(list_count) is not int
             or list_count <= 0
         ):
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary catalog evidence is invalid"
-            )
+            raise FHIRFormularyServingUnavailableError("FHIR formulary catalog evidence is invalid")
         _coverage_from_record(dataset_record)
         expected_by_dataset[dataset_id] = list_count
     return expected_by_dataset
@@ -92,9 +98,7 @@ def _catalog_marker(
             or FHIR_FORMULARY_PUBLIC_ID_PATTERN.fullmatch(formulary_id) is None
             or formulary_id <= previous_id
         ):
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary catalog evidence is invalid"
-            )
+            raise FHIRFormularyServingUnavailableError("FHIR formulary catalog evidence is invalid")
         published_at = _required_timestamp(marker_record.get("published_at"))
         digest.update(formulary_id.encode("ascii"))
         digest.update(b"\0")
@@ -105,9 +109,7 @@ def _catalog_marker(
         observed_by_dataset[dataset_id] += 1
         previous_id = formulary_id
     if observed_by_dataset != expected_by_dataset:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary catalog evidence is incomplete"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary catalog evidence is incomplete")
     return digest.hexdigest()
 
 
@@ -116,9 +118,7 @@ def _require_current_marker(
     current_marker: str,
 ) -> None:
     if cursor_marker is not None and cursor_marker != current_marker:
-        raise FHIRFormularyCursorConflictError(
-            "FHIR formulary publication changed during pagination"
-        )
+        raise FHIRFormularyCursorConflictError("FHIR formulary publication changed during pagination")
 
 
 def _cursor_position(
@@ -151,9 +151,7 @@ async def _read_formulary_page_records(
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
         marker_rows = _records(await session.execute(CATALOG_MARKER_STATEMENT))
-        dataset_rows = _records(
-            await session.execute(CURRENT_DATASET_COUNTS_STATEMENT)
-        )
+        dataset_rows = _records(await session.execute(CURRENT_DATASET_COUNTS_STATEMENT))
         current_marker = _catalog_marker(marker_rows, dataset_rows)
         _require_current_marker(cursor_marker, current_marker)
         page_rows = _records(
@@ -174,17 +172,11 @@ def _formulary_page_from_rows(
     environment: Mapping[str, str] | None,
 ) -> PublicFHIRFormularyPage:
     if len(page_rows) > page_size + 1:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary page evidence exceeds its bound"
-        )
-    formulary_details = tuple(
-        _detail_from_record(page_row) for page_row in page_rows[:page_size]
-    )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary page evidence exceeds its bound")
+    formulary_details = tuple(_detail_from_record(page_row) for page_row in page_rows[:page_size])
     formulary_ids = tuple(detail.formulary_id for detail in formulary_details)
     if formulary_ids != tuple(sorted(set(formulary_ids))):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary page evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary page evidence is invalid")
     next_cursor = None
     if len(page_rows) > page_size:
         next_cursor = encode_fhir_formulary_cursor(
@@ -207,9 +199,7 @@ async def read_current_fhir_formularies(
     """Read one page from the exact current published formulary catalog."""
 
     if not is_fhir_formulary_serving_enabled(environment):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary serving is disabled"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary serving is disabled")
     page_size = _validated_limit(limit)
     require_fhir_formulary_cursor_configuration(environment)
     scope_by_field = {"route": "formularies"}
@@ -238,7 +228,7 @@ async def read_current_fhir_formularies(
 async def _current_formulary_marker(
     session: Any,
     formulary_id: str,
-) -> tuple[str, PublicFHIRFormularyCoverage | None]:
+) -> tuple[str, PublicFHIRFormularyCoverage | None, str, str]:
     context_records = _records(
         await session.execute(
             FORMULARY_CONTEXT_STATEMENT,
@@ -248,17 +238,21 @@ async def _current_formulary_marker(
     if not context_records:
         raise FHIRFormularyNotFoundError("FHIR formulary is not available")
     if len(context_records) != 1:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary current evidence is ambiguous"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary current evidence is ambiguous")
     context_record = context_records[0]
+    source_id = context_record.get("source_id")
+    dataset_id = context_record.get("dataset_id")
+    if type(source_id) is not str or not source_id or len(source_id) > 64:
+        raise FHIRFormularyServingUnavailableError("FHIR formulary current evidence is invalid")
     return (
         current_fhir_formulary_marker(
-            context_record.get("dataset_id"),
+            dataset_id,
             context_record.get("generation"),
             context_record.get("published_at"),
         ),
         _coverage_from_record(context_record),
+        source_id,
+        dataset_id,
     )
 
 
@@ -272,15 +266,17 @@ async def _read_alias_page_rows(
 ):
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
-        current_marker, coverage = await _current_formulary_marker(
+        current_marker, coverage, source_id, dataset_id = await _current_formulary_marker(
             session,
             formulary_id,
         )
         _require_current_marker(cursor_marker, current_marker)
         page_rows = _records(
             await session.execute(
-                ALIAS_PAGE_STATEMENT,
+                SCOPED_ALIAS_PAGE_STATEMENT,
                 {
+                    "source_id": source_id,
+                    "dataset_id": dataset_id,
                     "public_id": formulary_id,
                     "last_id": last_id,
                     "page_size": page_size + 1,
@@ -300,18 +296,11 @@ def _alias_page_from_rows(
     coverage: PublicFHIRFormularyCoverage | None = None,
 ) -> PublicFHIRFormularyAliasPage:
     if len(page_rows) > page_size + 1:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary alias page evidence exceeds its bound"
-    )
-    aliases = tuple(
-        _alias_from_record(page_record, coverage)
-        for page_record in page_rows[:page_size]
-    )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary alias page evidence exceeds its bound")
+    aliases = tuple(_alias_from_record(page_record, coverage) for page_record in page_rows[:page_size])
     alias_ids = tuple(alias_detail.alias_id for alias_detail in aliases)
     if alias_ids != tuple(sorted(set(alias_ids))):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary alias page evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary alias page evidence is invalid")
     next_cursor = None
     if len(page_rows) > page_size:
         next_cursor = encode_fhir_formulary_cursor(
@@ -335,13 +324,8 @@ async def read_current_fhir_formulary_aliases(
     """Read opaque aliases for one exact current published formulary."""
 
     if not is_fhir_formulary_serving_enabled(environment):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary serving is disabled"
-        )
-    if (
-        type(formulary_id) is not str
-        or FHIR_FORMULARY_PUBLIC_ID_PATTERN.fullmatch(formulary_id) is None
-    ):
+        raise FHIRFormularyServingUnavailableError("FHIR formulary serving is disabled")
+    if type(formulary_id) is not str or FHIR_FORMULARY_PUBLIC_ID_PATTERN.fullmatch(formulary_id) is None:
         raise FHIRFormularyNotFoundError("FHIR formulary is not available")
     page_size = _validated_limit(limit)
     require_fhir_formulary_cursor_configuration(environment)

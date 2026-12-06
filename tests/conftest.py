@@ -60,9 +60,22 @@ def clear_geo_and_organization_caches():
         if geo_module is not None:
             geo_module._GEO_STATES_CACHE.clear()
             geo_module._GEO_ZIP_CACHE.clear()
+            if hasattr(geo_module, "_GEO_STATE_CITIES_CACHE"):
+                geo_module._GEO_STATE_CITIES_CACHE.clear()
+        clinical_module = sys.modules.get("api.endpoint.clinical")
+        if clinical_module is not None and hasattr(clinical_module, "_RELATIONSHIP_COUNT_CACHE"):
+            clinical_module._RELATIONSHIP_COUNT_CACHE.clear()
+        epochs_module = sys.modules.get("api.serving_epochs")
+        if epochs_module is not None and hasattr(epochs_module, "clear_serving_epochs_cache"):
+            epochs_module.clear_serving_epochs_cache()
+        hospital_status_module = sys.modules.get("api.hospital_price_status")
+        if hospital_status_module is not None and hasattr(hospital_status_module, "clear_hospital_price_status_cache"):
+            hospital_status_module.clear_hospital_price_status_cache()
         org_module = sys.modules.get("process.registry_serving_organization_read")
         if org_module is not None and hasattr(org_module, "_ORGANIZATION_READ_CACHE"):
             org_module._ORGANIZATION_READ_CACHE.clear()
+        if org_module is not None and hasattr(org_module, "_ORGANIZATION_SNAPSHOT_CACHE"):
+            org_module._ORGANIZATION_SNAPSHOT_CACHE.clear()
         pin_module = sys.modules.get("process.network_published_api_pin")
         if pin_module is not None and hasattr(pin_module, "_PUBLISHED_METADATA_MANIFEST_CACHE"):
             pin_module._PUBLISHED_METADATA_MANIFEST_CACHE.clear()

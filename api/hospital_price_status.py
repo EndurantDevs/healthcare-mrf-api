@@ -8,11 +8,90 @@ import asyncio
 import datetime as dt
 import os
 import re
+import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from db.models import db
 from process.hospital_hpt_registry import hospital_hpt_registry_groups
+
+_STATUS_ROWS_CACHE: OrderedDict[tuple[int, bool, str], tuple[float, dict[str, dict[str, Any]]]] = OrderedDict()
+_STATUS_ROWS_CACHE_MAX_KEYS = 8
+_DEFAULT_STATUS_ROWS_CACHE_TTL_SECONDS = 3600.0
+
+
+class _DbEpochAdapter:
+    def __init__(self, database: Any) -> None:
+        self._database = database
+
+    def get_bind(self) -> Any:
+        """Return the underlying database engine for epoch cache keying."""
+        return self._database.engine
+
+    async def execute(self, statement: Any, params: Mapping[str, Any] | None = None) -> Any:
+        """Execute a read-only statement through the shared database facade."""
+        return await self._database.execute(statement, **(dict(params) if params else {}))
+
+
+def _status_rows_cache_ttl() -> float:
+    raw = os.getenv("HLTHPRT_HOSPITAL_PRICE_STATUS_CACHE_TTL_SECONDS")
+    if raw is None:
+        return _DEFAULT_STATUS_ROWS_CACHE_TTL_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_STATUS_ROWS_CACHE_TTL_SECONDS
+
+
+async def _status_rows_cache_key(include_metadata: bool, ttl_seconds: float) -> tuple[int, bool, str] | None:
+    if ttl_seconds <= 0:
+        return None
+    engine = getattr(db, "engine", None)
+    if engine is None or not callable(getattr(db, "execute", None)):
+        return None
+    from api.serving_epochs import get_domain_serving_epoch
+
+    try:
+        epoch = await get_domain_serving_epoch(_DbEpochAdapter(db), "hospital_prices")
+    except SQLAlchemyError, OSError:
+        return None
+    return (id(engine), include_metadata, epoch)
+
+
+async def _load_status_rows_by_hospital_id(
+    *, include_metadata: bool, use_epoch_cache: bool
+) -> dict[str, Mapping[str, Any]]:
+    ttl_seconds = _status_rows_cache_ttl() if use_epoch_cache else 0.0
+    cache_key = await _status_rows_cache_key(include_metadata, ttl_seconds)
+    if cache_key is not None:
+        cached = _STATUS_ROWS_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, rows_by_id = cached
+            if time.monotonic() < expires_at:
+                _STATUS_ROWS_CACHE.move_to_end(cache_key)
+                return rows_by_id
+            _STATUS_ROWS_CACHE.pop(cache_key, None)
+    status_rows = await db.all(_STATUS_METADATA_SQL if include_metadata else _STATUS_SQL)
+    rows_by_hospital_id = {
+        str(mapping.get("hospital_id")): dict(mapping)
+        for mapping in map(_row_mapping, status_rows)
+        if mapping.get("hospital_id")
+    }
+    if cache_key is not None:
+        _STATUS_ROWS_CACHE[cache_key] = (time.monotonic() + ttl_seconds, rows_by_hospital_id)
+        _STATUS_ROWS_CACHE.move_to_end(cache_key)
+        while len(_STATUS_ROWS_CACHE) > _STATUS_ROWS_CACHE_MAX_KEYS:
+            _STATUS_ROWS_CACHE.popitem(last=False)
+    return rows_by_hospital_id
+
+
+def clear_hospital_price_status_cache() -> None:
+    """Clear the epoch-keyed in-process hospital price status row cache."""
+
+    _STATUS_ROWS_CACHE.clear()
 
 
 DEFAULT_HOSPITAL_PRICE_PAGE_SIZE = 50
@@ -20,8 +99,14 @@ MAX_HOSPITAL_PRICE_PAGE_SIZE = 200
 _CURSOR_PATTERN = re.compile(r"^hospital-[0-9]{6}$")
 _ATTEMPT_STATUSES = frozenset(
     {
-        "never", "queued", "running", "verified", "published",
-        "unchanged", "failed", "superseded",
+        "never",
+        "queued",
+        "running",
+        "verified",
+        "published",
+        "unchanged",
+        "failed",
+        "superseded",
     }
 )
 _CMS_V2_ATTESTATION_TEXT = (
@@ -82,9 +167,10 @@ SELECT hospital.hospital_id,
   LEFT JOIN {_SCHEMA}.hospital_price_version AS version
     ON version.version_id = current.version_id
 """
-_STATUS_METADATA_SQL = _STATUS_SQL.replace(
-    "version.last_updated_on",
-    f"""version.last_updated_on, version.source_hospital_name,
+_STATUS_METADATA_SQL = (
+    _STATUS_SQL.replace(
+        "version.last_updated_on",
+        f"""version.last_updated_on, version.source_hospital_name,
        version.location_count AS source_location_count,
        binding.source_location_ordinal,
        location.location_name,
@@ -93,7 +179,8 @@ _STATUS_METADATA_SQL = _STATUS_SQL.replace(
              FROM {_SCHEMA}.hospital_price_version_license license
              WHERE license.version_id=version.version_id
              ORDER BY license.state) AS source_license_states""",
-) + f"""
+    )
+    + f"""
   LEFT JOIN {_SCHEMA}.hospital_price_version_hospital AS binding
     ON binding.version_id = current.version_id
    AND binding.hospital_id = hospital.hospital_id
@@ -101,6 +188,7 @@ _STATUS_METADATA_SQL = _STATUS_SQL.replace(
     ON location.version_id = binding.version_id
    AND location.location_ordinal = binding.source_location_ordinal
 """
+)
 
 
 def hospital_price_page_limit(value: Any) -> int:
@@ -157,14 +245,11 @@ def _publication_item(row: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _latest_row(
-    rows: list[Mapping[str, Any]], identity_field: str, timestamp_field: str
-) -> Mapping[str, Any]:
+def _latest_row(rows: list[Mapping[str, Any]], identity_field: str, timestamp_field: str) -> Mapping[str, Any]:
     candidates = [row for row in rows if row.get(identity_field)]
     return max(
         candidates,
-        key=lambda row: row.get(timestamp_field)
-        or dt.datetime.min.replace(tzinfo=dt.UTC),
+        key=lambda row: row.get(timestamp_field) or dt.datetime.min.replace(tzinfo=dt.UTC),
         default={},
     )
 
@@ -175,16 +260,12 @@ def _status_item(
     include_metadata: bool = False,
 ) -> dict[str, Any]:
     hospital_by_field = hospitals[0]
-    hospital_rows = [
-        rows_by_hospital_id.get(alias["hospital_id"], {}) for alias in hospitals
-    ]
+    hospital_rows = [rows_by_hospital_id.get(alias["hospital_id"], {}) for alias in hospitals]
     attempt_row = _latest_row(hospital_rows, "attempt_id", "started_at")
     publication_row = _latest_row(hospital_rows, "version_id", "last_success_at")
     status_by_field = {
         "hospital_id": hospital_by_field["hospital_id"],
-        "alias_hospital_ids": [
-            alias["hospital_id"] for alias in hospitals[1:]
-        ],
+        "alias_hospital_ids": [alias["hospital_id"] for alias in hospitals[1:]],
         "name": hospital_by_field["name"],
         "cms_hpt_url": hospital_by_field["cms_hpt_url"],
         "facility_anchor_id": next(
@@ -208,7 +289,8 @@ def _source_location_metadata(row: Mapping[str, Any]) -> dict[str, Any]:
 
     is_published = bool(row.get("version_id"))
     is_bound = (
-        is_published and type(row.get("source_location_ordinal")) is int
+        is_published
+        and type(row.get("source_location_ordinal")) is int
         and row["source_location_ordinal"] >= 0
         and type(row.get("source_location_count")) is int
         and row["source_location_ordinal"] < row["source_location_count"]
@@ -253,20 +335,17 @@ def _is_registry_group_match(
         return True
     fields = ("hospital_id", "name") if identity_query_only else None
     registry_values = (
-        (hospital.get(field, "") for field in fields)
-        if fields is not None
-        else hospital.values()
+        (hospital.get(field, "") for field in fields) if fields is not None else hospital.values()
         for hospital in hospitals
     )
-    return normalized_query in "\n".join(
-        value for hospital_values in registry_values for value in hospital_values
-    ).casefold()
+    return (
+        normalized_query
+        in "\n".join(value for hospital_values in registry_values for value in hospital_values).casefold()
+    )
 
 
 def _summary(hospital_statuses: list[dict[str, Any]]) -> dict[str, Any]:
-    count_by_status = {
-        name: 0 for name in ("queued", "running", "succeeded", "failed", "unpublished")
-    }
+    count_by_status = {name: 0 for name in ("queued", "running", "succeeded", "failed", "unpublished")}
     count_by_template_version: dict[str, int] = {}
     count_by_source_format: dict[str, int] = {}
     count_by_detected_schema_profile: dict[str, int] = {}
@@ -278,17 +357,11 @@ def _summary(hospital_statuses: list[dict[str, Any]]) -> dict[str, Any]:
             count_by_status["succeeded"] += 1
             version = hospital_status["publication"].get("template_version")
             if isinstance(version, str) and version:
-                count_by_template_version[version] = (
-                    count_by_template_version.get(version, 0) + 1
-                )
+                count_by_template_version[version] = count_by_template_version.get(version, 0) + 1
             source_format = hospital_status["publication"].get("source_format")
             if isinstance(source_format, str) and source_format:
-                count_by_source_format[source_format] = (
-                    count_by_source_format.get(source_format, 0) + 1
-                )
-            detected_profile = hospital_status["publication"].get(
-                "detected_schema_profile"
-            )
+                count_by_source_format[source_format] = count_by_source_format.get(source_format, 0) + 1
+            detected_profile = hospital_status["publication"].get("detected_schema_profile")
             if isinstance(detected_profile, str) and detected_profile:
                 count_by_detected_schema_profile[detected_profile] = (
                     count_by_detected_schema_profile.get(detected_profile, 0) + 1
@@ -300,9 +373,39 @@ def _summary(hospital_statuses: list[dict[str, Any]]) -> dict[str, Any]:
         **count_by_status,
         "template_versions": dict(sorted(count_by_template_version.items())),
         "source_formats": dict(sorted(count_by_source_format.items())),
-        "detected_schema_profiles": dict(
-            sorted(count_by_detected_schema_profile.items())
-        ),
+        "detected_schema_profiles": dict(sorted(count_by_detected_schema_profile.items())),
+    }
+
+
+def _summaryless_status_page(
+    hospital_groups: tuple[tuple[Mapping[str, str], ...], ...],
+    rows_by_hospital_id: Mapping[str, Mapping[str, Any]],
+    *,
+    normalized_query: str,
+    normalized_status: str | None,
+    normalized_cursor: str | None,
+    limit: int,
+    identity_query_only: bool,
+    include_metadata: bool,
+) -> dict[str, Any]:
+    page_items: list[dict[str, Any]] = []
+    for hospitals in hospital_groups:
+        if normalized_cursor and hospitals[0]["hospital_id"] <= normalized_cursor:
+            continue
+        if not _is_registry_group_match(hospitals, normalized_query, identity_query_only=identity_query_only):
+            continue
+        status_item = _status_item(hospitals, rows_by_hospital_id, include_metadata)
+        if not _is_status_match(status_item, normalized_status):
+            continue
+        page_items.append(status_item)
+        if len(page_items) > limit:
+            break
+    has_more = len(page_items) > limit
+    page_slice = page_items[:limit]
+    return {
+        "items": page_slice,
+        "next_cursor": page_slice[-1]["hospital_id"] if has_more and page_slice else None,
+        "summary": None,
     }
 
 
@@ -314,6 +417,7 @@ async def list_hospital_price_status_page(
     limit: int = DEFAULT_HOSPITAL_PRICE_PAGE_SIZE,
     identity_query_only: bool = False,
     include_metadata: bool = False,
+    include_summary: bool | None = None,
 ) -> dict[str, Any]:
     """Return reviewed registry rows with latest attempt and LKG kept separate."""
 
@@ -325,41 +429,39 @@ async def list_hospital_price_status_page(
     if normalized_cursor and _CURSOR_PATTERN.fullmatch(normalized_cursor) is None:
         raise ValueError("cursor is invalid")
     normalized_query = str(query or "").strip().casefold()
-    hospital_groups, status_rows = await asyncio.gather(
+    wants_summary = (not identity_query_only) if include_summary is None else include_summary
+    hospital_groups, rows_by_hospital_id = await asyncio.gather(
         asyncio.to_thread(hospital_hpt_registry_groups),
-        db.all(_STATUS_METADATA_SQL if include_metadata else _STATUS_SQL),
+        _load_status_rows_by_hospital_id(
+            include_metadata=include_metadata,
+            use_epoch_cache=identity_query_only,
+        ),
     )
-    rows_by_hospital_id = {
-        str(mapping.get("hospital_id")): mapping
-        for mapping in map(_row_mapping, status_rows)
-        if mapping.get("hospital_id")
-    }
+    if not wants_summary:
+        return _summaryless_status_page(
+            hospital_groups,
+            rows_by_hospital_id,
+            normalized_query=normalized_query,
+            normalized_status=normalized_status,
+            normalized_cursor=normalized_cursor,
+            limit=limit,
+            identity_query_only=identity_query_only,
+            include_metadata=include_metadata,
+        )
     status_items = [
         _status_item(hospitals, rows_by_hospital_id, include_metadata)
         for hospitals in hospital_groups
-        if _is_registry_group_match(
-            hospitals,
-            normalized_query,
-            identity_query_only=identity_query_only,
-        )
+        if _is_registry_group_match(hospitals, normalized_query, identity_query_only=identity_query_only)
     ]
     summary = _summary(status_items)
-    status_items = [
-        status_item
-        for status_item in status_items
-        if _is_status_match(status_item, normalized_status)
-    ]
+    status_items = [status_item for status_item in status_items if _is_status_match(status_item, normalized_status)]
     if normalized_cursor:
-        status_items = [
-            status_item
-            for status_item in status_items
-            if status_item["hospital_id"] > normalized_cursor
-        ]
-    page = status_items[: limit + 1]
-    has_more = len(page) > limit
-    page = page[:limit]
+        status_items = [status_item for status_item in status_items if status_item["hospital_id"] > normalized_cursor]
+    page_items = status_items[: limit + 1]
+    has_more = len(page_items) > limit
+    page_items = page_items[:limit]
     return {
-        "items": page,
-        "next_cursor": page[-1]["hospital_id"] if has_more and page else None,
+        "items": page_items,
+        "next_cursor": page_items[-1]["hospital_id"] if has_more and page_items else None,
         "summary": summary,
     }

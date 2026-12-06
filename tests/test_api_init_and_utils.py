@@ -35,6 +35,7 @@ EXPECTED_PUBLIC_BLUEPRINT_NAMES = {
     "registry_management",
     "registry_publication",
     "reports",
+    "serving_epochs",
     "site_intelligence",
 }
 

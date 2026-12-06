@@ -24,6 +24,7 @@ from asyncpg import DuplicateTableError
 from dateutil.parser import parse as parse_date
 from sqlalchemy import func, select
 
+from db.maintenance import has_matching_primary_key
 from db.models import (
     AddressArchive,
     NPIAddress,
@@ -1168,7 +1169,11 @@ async def _prepare_npi_staging(import_date: str, db_schema: str) -> None:
         staged_model = _npi_staging_model(model_class, import_date)
         await db.status(f"DROP TABLE IF EXISTS {db_schema}.{staged_model.__main_table__}_{import_date};")
         await db.create_table(staged_model.__table__, checkfirst=True)
-        if hasattr(staged_model, "__my_index_elements__"):
+        if (
+            hasattr(staged_model, "__my_index_elements__")
+            and staged_model.__my_index_elements__
+            and not has_matching_primary_key(staged_model)
+        ):
             await db.status(
                 f"CREATE UNIQUE INDEX {staged_model.__tablename__}_idx_primary ON "
                 f"{db_schema}.{staged_model.__tablename__} "
@@ -1707,7 +1712,11 @@ async def startup(ctx):  # pragma: no cover
     try:
         archive_model = AddressArchive
         await db.create_table(AddressArchive.__table__, checkfirst=True)
-        if hasattr(AddressArchive, "__my_index_elements__"):
+        if (
+            hasattr(AddressArchive, "__my_index_elements__")
+            and AddressArchive.__my_index_elements__
+            and not has_matching_primary_key(AddressArchive)
+        ):
             await db.status(
                 f"CREATE UNIQUE INDEX IF NOT EXISTS {archive_model.__tablename__}_idx_primary ON "
                 f"{db_schema}.{archive_model.__tablename__} "

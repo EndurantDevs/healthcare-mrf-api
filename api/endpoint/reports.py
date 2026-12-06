@@ -1219,19 +1219,53 @@ market_zip_addresses AS MATERIALIZED (
 
     partd_table = _qualified_table_name(PartDPharmacyActivity.__table__)
     if has_partd:
-        partd_scope = ""
-        if zip_parameter:
-            # Expand the existing NPI key to indexed lookups in the activity table.
-            partd_scope = """
-    JOIN (SELECT DISTINCT npi / 10 AS npi9 FROM market_addresses) market_npis ON (
-        (activity.npi < 1000000000 AND activity.npi = market_npis.npi9)
-        OR (
-            activity.npi >= 1000000000
-            AND activity.npi BETWEEN market_npis.npi9 * 10
-                AND LEAST(market_npis.npi9::numeric * 10 + 9, 9223372036854775807)::bigint
-        )
-    )"""
-        partd_cte = f"""
+        if zip_parameter or city or county:
+            # Split 9-digit exact and 10-digit range matches into disjoint indexable arms.
+            partd_cte = f"""
+partd_by_npi AS (
+    SELECT
+        matched.npi9::bigint AS npi9,
+        BOOL_OR(matched.medicare_active) FILTER (
+            WHERE matched.effective_from <= :as_of
+              AND (matched.effective_to IS NULL OR matched.effective_to >= :as_of)
+        ) AS medicare_active,
+        BOOL_OR(COALESCE(matched.mail_order, FALSE)) FILTER (
+            WHERE matched.effective_from <= :as_of
+              AND (matched.effective_to IS NULL OR matched.effective_to >= :as_of)
+        ) AS mail_order,
+        MAX(matched.pharmacy_type) FILTER (
+            WHERE matched.effective_from <= :as_of
+              AND (matched.effective_to IS NULL OR matched.effective_to >= :as_of)
+        ) AS pharmacy_type
+    FROM (SELECT DISTINCT npi / 10 AS npi9 FROM market_addresses) market_npis
+    JOIN LATERAL (
+        SELECT
+            market_npis.npi9,
+            activity.medicare_active,
+            activity.mail_order,
+            activity.pharmacy_type,
+            activity.effective_from,
+            activity.effective_to
+        FROM {partd_table} activity
+        WHERE activity.npi < 1000000000
+          AND activity.npi = market_npis.npi9
+        UNION ALL
+        SELECT
+            market_npis.npi9,
+            activity.medicare_active,
+            activity.mail_order,
+            activity.pharmacy_type,
+            activity.effective_from,
+            activity.effective_to
+        FROM {partd_table} activity
+        WHERE activity.npi >= 1000000000
+          AND activity.npi >= market_npis.npi9 * 10
+          AND activity.npi <= LEAST(market_npis.npi9::numeric * 10 + 9, 9223372036854775807)::bigint
+    ) matched ON TRUE
+    GROUP BY 1
+)"""
+        else:
+            partd_cte = f"""
 partd_by_npi AS (
     SELECT
         (CASE WHEN npi >= 1000000000 THEN (npi / 10) ELSE npi END)::bigint AS npi9,
@@ -1247,7 +1281,7 @@ partd_by_npi AS (
             WHERE effective_from <= :as_of
               AND (effective_to IS NULL OR effective_to >= :as_of)
         ) AS pharmacy_type
-    FROM {partd_table} activity{partd_scope}
+    FROM {partd_table} activity
     GROUP BY 1
 )"""
         partd_join = "LEFT JOIN partd_by_npi pd ON pd.npi9 = (a.npi / 10)"
@@ -1271,17 +1305,22 @@ partd_by_npi AS (
 
     license_table = _qualified_table_name(PharmacyLicenseRecord.__table__)
     if has_license:
+        license_scope = ""
+        if any((state, city, county, zip_parameter)):
+            license_scope = """
+    JOIN (SELECT DISTINCT npi::bigint AS npi FROM market_addresses) market_npis
+      ON market_npis.npi = license_record.npi"""
         license_cte = f"""
 license_by_npi AS (
     SELECT
-        npi::bigint AS npi,
+        license_record.npi::bigint AS npi,
         BOOL_OR(
-            LOWER(COALESCE(license_status, '')) = 'active'
-            AND (license_expiration_date IS NULL OR license_expiration_date >= :as_of)
+            LOWER(COALESCE(license_record.license_status, '')) = 'active'
+            AND (license_record.license_expiration_date IS NULL OR license_record.license_expiration_date >= :as_of)
         ) AS has_active_state_license,
-        BOOL_OR(COALESCE(disciplinary_flag, FALSE)) AS disciplinary_flag_any
-    FROM {license_table}
-    GROUP BY npi
+        BOOL_OR(COALESCE(license_record.disciplinary_flag, FALSE)) AS disciplinary_flag_any
+    FROM {license_table} license_record{license_scope}
+    GROUP BY license_record.npi
 )"""
         license_join = "LEFT JOIN license_by_npi pl ON pl.npi = a.npi"
         license_active = "COALESCE(pl.has_active_state_license, FALSE)"
@@ -1804,6 +1843,24 @@ async def _query_market_summaries(
     return total, [_normalize_market_summary(market_row, query) for market_row in market_rows]
 
 
+def _pharmacy_context_params(
+    npi: int,
+    as_of: datetime.date,
+    *,
+    has_partd: bool,
+    min_address_sources: int,
+) -> dict[str, Any]:
+    param_by_name: dict[str, Any] = {"npi": npi, "as_of": as_of}
+    if has_partd:
+        npi9 = int(npi) // 10
+        param_by_name["npi9"] = npi9
+        param_by_name["npi10_min"] = max(npi9 * 10, 1000000000)
+        param_by_name["npi10_max"] = min(npi9 * 10 + 9, 9223372036854775807)
+    if min_address_sources:
+        param_by_name["min_address_sources"] = min_address_sources
+    return scoped_address_parameters(param_by_name)
+
+
 async def _fetch_pharmacy_context(
     session, *, npi: int, as_of: datetime.date, min_address_sources=0
 ) -> dict[str, Any] | None:
@@ -1826,21 +1883,32 @@ async def _fetch_pharmacy_context(
         partd_cte = f"""
 , partd_by_npi AS (
     SELECT
-        (CASE WHEN npi >= 1000000000 THEN (npi / 10) ELSE npi END)::bigint AS npi9,
-        BOOL_OR(medicare_active) FILTER (
-            WHERE effective_from <= :as_of
-              AND (effective_to IS NULL OR effective_to >= :as_of)
+        CAST(:npi9 AS bigint) AS npi9,
+        BOOL_OR(matched.medicare_active) FILTER (
+            WHERE matched.effective_from <= :as_of
+              AND (matched.effective_to IS NULL OR matched.effective_to >= :as_of)
         ) AS medicare_active,
-        BOOL_OR(COALESCE(mail_order, FALSE)) FILTER (
-            WHERE effective_from <= :as_of
-              AND (effective_to IS NULL OR effective_to >= :as_of)
+        BOOL_OR(COALESCE(matched.mail_order, FALSE)) FILTER (
+            WHERE matched.effective_from <= :as_of
+              AND (matched.effective_to IS NULL OR matched.effective_to >= :as_of)
         ) AS mail_order,
-        MAX(pharmacy_type) FILTER (
-            WHERE effective_from <= :as_of
-              AND (effective_to IS NULL OR effective_to >= :as_of)
+        MAX(matched.pharmacy_type) FILTER (
+            WHERE matched.effective_from <= :as_of
+              AND (matched.effective_to IS NULL OR matched.effective_to >= :as_of)
         ) AS pharmacy_type
-    FROM {partd_table}
-    GROUP BY 1
+    FROM (
+        SELECT medicare_active, mail_order, pharmacy_type, effective_from, effective_to
+        FROM {partd_table}
+        WHERE npi < 1000000000
+          AND npi = :npi9
+        UNION ALL
+        SELECT medicare_active, mail_order, pharmacy_type, effective_from, effective_to
+        FROM {partd_table}
+        WHERE npi >= 1000000000
+          AND npi >= :npi10_min
+          AND npi <= :npi10_max
+    ) matched
+    HAVING COUNT(*) > 0
 )"""
         partd_join = "LEFT JOIN partd_by_npi pd ON pd.npi9 = (a.npi / 10)"
         partd_fields = "COALESCE(pd.medicare_active, FALSE) AS medicare_active, COALESCE(pd.mail_order, FALSE) AS mail_order, pd.pharmacy_type"
@@ -1859,6 +1927,7 @@ async def _fetch_pharmacy_context(
         ) AS has_active_state_license,
         BOOL_OR(COALESCE(disciplinary_flag, FALSE)) AS disciplinary_flag_any
     FROM {license_table}
+    WHERE npi = :npi
     GROUP BY npi
 )"""
         license_join = "LEFT JOIN license_by_npi pl ON pl.npi = a.npi"
@@ -1967,9 +2036,11 @@ LIMIT 1;
         (
             await session.execute(
                 text(sql),
-                scoped_address_parameters(
-                    {"npi": npi, "as_of": as_of}
-                    | ({"min_address_sources": min_address_sources} if min_address_sources else {})
+                _pharmacy_context_params(
+                    npi,
+                    as_of,
+                    has_partd=has_partd,
+                    min_address_sources=min_address_sources,
                 ),
             )
         )

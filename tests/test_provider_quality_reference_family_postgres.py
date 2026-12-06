@@ -340,7 +340,8 @@ async def _restore_and_validate_quality_archive(sessions, prepared, dataset_id, 
             .scalars()
             .all()
         )
-        assert len(indexes) == 46
+        assert len(indexes) == 38
+        assert not any(index_name.endswith("_idx_primary") for index_name in indexes)
         assert len(indexes) == len(set(indexes))
         assert all(len(index_name) <= 63 for index_name in indexes)
         assert (

@@ -31,6 +31,7 @@ except ImportError:
     _native_csv = None
 
 from db.connection import db
+from db.maintenance import has_matching_primary_key
 from db.models import (
     CodeCatalog,
     CodeCrosswalk,
@@ -833,7 +834,7 @@ async def _ensure_indexes(model: type, db_schema: str) -> None:
             raise RuntimeError("pg_trgm extension is required for trigram indexes")
 
     index_elements = getattr(model, "__my_index_elements__", ()) or ()
-    if index_elements:
+    if index_elements and not has_matching_primary_key(model, index_elements):
         cols = ", ".join(index_elements)
         await db.status(
             "CREATE UNIQUE INDEX IF NOT EXISTS "

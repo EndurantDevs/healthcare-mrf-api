@@ -25,14 +25,18 @@ from urllib.parse import urlparse
 from arq import create_pool
 
 from db.connection import db
-from db.models import (PartDFormularySnapshot, PartDImportRun,
-                       PartDMedicationCost, PartDMedicationCostStage,
-                       PartDPharmacyActivity, PartDPharmacyActivityStage)
+from db.maintenance import has_matching_primary_key
+from db.models import (
+    PartDFormularySnapshot,
+    PartDImportRun,
+    PartDMedicationCost,
+    PartDMedicationCostStage,
+    PartDPharmacyActivity,
+    PartDPharmacyActivityStage,
+)
 from process.control_lifecycle import mark_control_run
-from process.ext.address_canon import (resolve_into_archive, source_enabled,
-                                       stamp_address_keys)
-from process.ext.utils import (db_startup, download_it, download_it_and_save,
-                               push_objects)
+from process.ext.address_canon import resolve_into_archive, source_enabled, stamp_address_keys
+from process.ext.utils import db_startup, download_it, download_it_and_save, push_objects
 from process.live_progress import enqueue_live_progress
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
@@ -50,12 +54,8 @@ while True:
 
 
 CATALOG_URL = "https://data.cms.gov/data.json"
-MONTHLY_DATASET_TITLE = (
-    "Monthly Prescription Drug Plan Formulary and Pharmacy Network Information"
-)
-QUARTERLY_DATASET_TITLE = (
-    "Quarterly Prescription Drug Plan Formulary, Pharmacy Network, and Pricing Information"
-)
+MONTHLY_DATASET_TITLE = "Monthly Prescription Drug Plan Formulary and Pharmacy Network Information"
+QUARTERLY_DATASET_TITLE = "Quarterly Prescription Drug Plan Formulary, Pharmacy Network, and Pricing Information"
 
 PARTD_QUEUE_NAME = "arq:PartDFormularyNetwork"
 PARTD_FINISH_QUEUE_NAME = "arq:PartDFormularyNetwork_finish"
@@ -96,9 +96,7 @@ def _is_env_enabled(name: str, default: bool = False) -> bool:
     return str(raw).strip().lower() in {"1", "true", "yes", "on", "y"}
 
 
-PARTD_DEFER_ADDITIONAL_INDEXES = _is_env_enabled(
-    "HLTHPRT_PARTD_DEFER_ADDITIONAL_INDEXES", default=True
-)
+PARTD_DEFER_ADDITIONAL_INDEXES = _is_env_enabled("HLTHPRT_PARTD_DEFER_ADDITIONAL_INDEXES", default=True)
 PARTD_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT = _is_env_enabled(
     "HLTHPRT_PARTD_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT",
     default=True,
@@ -138,6 +136,7 @@ class ActivityChunkProgress:
         if self.total_chunks > 0:
             return min((self.done_chunks / self.total_chunks) * 100.0, 99.9)
         return None
+
 
 LEGACY_PARTD_TABLES = (
     "partd_import_run",
@@ -287,6 +286,7 @@ def _row_index(row: dict[str, Any]) -> dict[str, Any]:
         index_by_normalized_key[_normalize_key(key)] = value
     return index_by_normalized_key
 
+
 _DISPENSING_FEE_CANDIDATES_BY_TARGET = {
     "dispensing_fee_brand_30": (
         "branddispensingfee30dayssupply",
@@ -352,9 +352,7 @@ def _extract_dispensing_fee_fields(
 
     extracted_by_field: dict[str, float | None] = {}
     for target_key, candidates in _DISPENSING_FEE_CANDIDATES_BY_TARGET.items():
-        extracted_by_field[target_key] = _to_float(
-            _row_value(source_field_map, *candidates)
-        )
+        extracted_by_field[target_key] = _to_float(_row_value(source_field_map, *candidates))
     return extracted_by_field
 
 
@@ -462,13 +460,9 @@ def _resolve_artifacts(catalog: dict[str, Any], test_mode: bool) -> list[SourceA
 
     monthly_dist = _zip_distributions(monthly_dataset)
     eligible_monthly_distributions = [
-        dist
-        for dist in monthly_dist
-        if _month_floor(dist["release_date"]) > cutoff_month
+        dist for dist in monthly_dist if _month_floor(dist["release_date"]) > cutoff_month
     ]
-    eligible_monthly_distributions.sort(
-        key=lambda distribution: distribution["release_date"]
-    )
+    eligible_monthly_distributions.sort(key=lambda distribution: distribution["release_date"])
     if test_mode:
         eligible_monthly_distributions = eligible_monthly_distributions[:2]
 
@@ -490,11 +484,7 @@ def _explicit_artifacts(task: dict[str, Any]) -> list[SourceArtifact]:
     if raw_items is None:
         raw_items = task.get("source_urls")
     if isinstance(raw_items, str):
-        raw_items = [
-            source_url.strip()
-            for source_url in raw_items.split(",")
-            if source_url.strip()
-        ]
+        raw_items = [source_url.strip() for source_url in raw_items.split(",") if source_url.strip()]
     if not isinstance(raw_items, list):
         return []
 
@@ -513,7 +503,9 @@ def _explicit_artifacts(task: dict[str, Any]) -> list[SourceArtifact]:
             continue
         release_date = _parse_date(metadata.get("release_date")) or today
         cutoff_month = _parse_date(metadata.get("cutoff_month")) or _month_floor(release_date)
-        source_type = str(metadata.get("source_type") or ("quarterly" if index == 0 else "monthly")).strip() or "quarterly"
+        source_type = (
+            str(metadata.get("source_type") or ("quarterly" if index == 0 else "monthly")).strip() or "quarterly"
+        )
         artifacts.append(
             SourceArtifact(
                 source_type=source_type,
@@ -549,7 +541,7 @@ def _iter_additional_indexes(obj: type) -> list[dict[str, Any]]:
 
 
 async def _ensure_indexes(obj: type, schema: str, *, include_additional: bool = True) -> None:
-    if hasattr(obj, "__my_index_elements__") and obj.__my_index_elements__:
+    if getattr(obj, "__my_index_elements__", None) and not has_matching_primary_key(obj):
         cols = ", ".join(obj.__my_index_elements__)
         await db.status(
             f"CREATE UNIQUE INDEX IF NOT EXISTS {obj.__tablename__}_idx_primary "
@@ -621,17 +613,13 @@ async def _ensure_columns(obj: type, schema: str) -> None:
             column_sql += f" DEFAULT {default_sql}"
         if not column.nullable and default_sql is not None:
             column_sql += " NOT NULL"
-        await db.status(
-            f'ALTER TABLE {schema}.{table.name} ADD COLUMN IF NOT EXISTS {column_sql};'
-        )
+        await db.status(f"ALTER TABLE {schema}.{table.name} ADD COLUMN IF NOT EXISTS {column_sql};")
 
 
 async def _drop_columns(obj: type, schema: str, columns: tuple[str, ...]) -> None:
     table = obj.__table__
     for column_name in columns:
-        await db.status(
-            f'ALTER TABLE {schema}.{table.name} DROP COLUMN IF EXISTS "{column_name}";'
-        )
+        await db.status(f'ALTER TABLE {schema}.{table.name} DROP COLUMN IF EXISTS "{column_name}";')
 
 
 async def _drop_additional_indexes(obj: type, schema: str) -> None:
@@ -702,7 +690,7 @@ def _safe_int(value: Any, default: int = 0) -> int:
         value = value.decode("utf-8")
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return default
 
 
@@ -895,10 +883,7 @@ def _emit_activity_chunk_progress(
 
     byte_message = ""
     if progress.bytes_total > 0:
-        byte_message = (
-            f" bytes={_format_bytes(progress.bytes_done)}/"
-            f"{_format_bytes(progress.bytes_total)}"
-        )
+        byte_message = f" bytes={_format_bytes(progress.bytes_done)}/{_format_bytes(progress.bytes_total)}"
     enqueue_live_progress(
         run_id=run_id,
         importer="partd-formulary-network",
@@ -943,8 +928,7 @@ def _emit_activity_chunk_fallback(
         total=max_total,
         pct=progress.pct(),
         message=(
-            f"activity chunk progress stalled; processing remaining "
-            f"{max_total - progress.done_chunks} chunk(s) locally"
+            f"activity chunk progress stalled; processing remaining {max_total - progress.done_chunks} chunk(s) locally"
         ),
     )
 
@@ -981,9 +965,7 @@ async def _wait_for_activity_chunks(redis, run_id: str, snapshot_id: str, total_
             _emit_activity_chunk_progress(run_id, progress, max_total)
             last_emit_at = now_monotonic
         if stall_seconds >= PARTD_CHUNK_STALL_SECONDS:
-            _emit_activity_chunk_fallback(
-                run_id, snapshot_id, progress, max_total, stall_seconds
-            )
+            _emit_activity_chunk_fallback(run_id, snapshot_id, progress, max_total, stall_seconds)
             return await _activity_completed_rows(redis, run_id, snapshot_id), await _activity_done_chunk_ids(
                 redis,
                 run_id,
@@ -1009,6 +991,7 @@ async def _truncate_stage_tables(schema: str) -> None:
 async def _drop_legacy_partd_tables(schema: str) -> None:
     for table_name in LEGACY_PARTD_TABLES:
         await db.status(f"DROP TABLE IF EXISTS {schema}.{table_name} CASCADE;")
+
 
 _ACTIVITY_SNAPSHOT_SQL = """
         INSERT INTO {canonical_table} (
@@ -1248,9 +1231,7 @@ async def _materialize_activity_snapshot(schema: str, snapshot_id: str) -> None:
             source_bit=64,
             priority=7,
             schema=schema,
-            strict_source_predicate=(
-                "strict_source.address_observed_in_source IS TRUE"
-            ),
+            strict_source_predicate=("strict_source.address_observed_in_source IS TRUE"),
         )
         print(f"Part D pharmacy activity canonical address resolve complete: {stats}")
 
@@ -1329,6 +1310,7 @@ async def _fill_activity_state_from_zip(schema: str, table_name: str) -> None:
            );
         """
     )
+
 
 _PRICING_SNAPSHOT_SQL = """
         INSERT INTO {canonical_table} (
@@ -1550,7 +1532,9 @@ def _extract_data_files(zip_path: Path, workdir: Path) -> list[tuple[Path, str]]
 def _extract_plan_fields(values: dict[str, Any]) -> tuple[str, str, str, str]:
     contract_id = (str(_row_value(values, "contractid", "contract") or "UNKNOWN").strip() or "UNKNOWN")[:32]
     plan_component = (str(_row_value(values, "planid", "plan", "pbpid", "pbp") or "000").strip() or "000")[:32]
-    segment_id = (str(_row_value(values, "segmentid", "segment", "pbpid", "pbpsegmentid") or "000").strip() or "000")[:32]
+    segment_id = (str(_row_value(values, "segmentid", "segment", "pbpid", "pbpsegmentid") or "000").strip() or "000")[
+        :32
+    ]
     plan_id = _compose_plan_id(contract_id, plan_component, segment_id)
     return contract_id, plan_component, segment_id, plan_id
 
@@ -1566,9 +1550,7 @@ def _load_plan_formulary_map(file_path: Path) -> dict[tuple[str, str, str], str]
             formulary_id = str(_row_value(values, "formularyid", "formulary") or "").strip()
             if not formulary_id:
                 continue
-            formulary_by_plan[(contract_id, plan_component, segment_id)] = (
-                formulary_id[:32]
-            )
+            formulary_by_plan[(contract_id, plan_component, segment_id)] = formulary_id[:32]
     return formulary_by_plan
 
 
@@ -1592,19 +1574,14 @@ def _load_formulary_ndc_map(file_path: Path) -> dict[tuple[str, str], str]:
                 rxnorm_by_formulary_ndc[fallback_key] = rxnorm_id[:32]
     return rxnorm_by_formulary_ndc
 
+
 def _activity_status_by_name(
     source_field_map: dict[str, Any],
 ) -> dict[str, Any]:
     year = _to_int(_row_value(source_field_map, "year", "contractyear", "planyear"))
-    retail_flag = _to_bool(
-        _row_value(source_field_map, "pharmacyretail", "retail", "isretail")
-    )
-    mail_flag = _to_bool(
-        _row_value(source_field_map, "pharmacymail", "mailorder", "mail")
-    )
-    in_area_flag = _to_bool(
-        _row_value(source_field_map, "inareaflag", "inarea", "insvcarea")
-    )
+    retail_flag = _to_bool(_row_value(source_field_map, "pharmacyretail", "retail", "isretail"))
+    mail_flag = _to_bool(_row_value(source_field_map, "pharmacymail", "mailorder", "mail"))
+    in_area_flag = _to_bool(_row_value(source_field_map, "inareaflag", "inarea", "insvcarea"))
     is_active = _to_bool(
         _row_value(
             source_field_map,
@@ -1619,9 +1596,7 @@ def _activity_status_by_name(
         is_active = any(flag is True for flag in (retail_flag, mail_flag, in_area_flag))
     if is_active is None:
         is_active = True
-    pharmacy_type = _row_value(
-        source_field_map, "pharmacytype", "networktype", "pharmacynetworktype"
-    )
+    pharmacy_type = _row_value(source_field_map, "pharmacytype", "networktype", "pharmacynetworktype")
     if not pharmacy_type:
         if retail_flag and mail_flag:
             pharmacy_type = "retail_mail"
@@ -1634,9 +1609,7 @@ def _activity_status_by_name(
     mail_order = (
         mail_flag
         if mail_flag is not None
-        else _to_bool(
-            _row_value(source_field_map, "mailorder", "ismailorder", "mailorderflag")
-        )
+        else _to_bool(_row_value(source_field_map, "mailorder", "ismailorder", "mailorderflag"))
     )
     return {
         "year": year,
@@ -1650,20 +1623,21 @@ def _activity_period_by_name(
     source_field_map: dict[str, Any],
     default_date: datetime.date,
 ) -> dict[str, Any]:
-    effective_from = _parse_date(
-        _row_value(
-            source_field_map,
-            "effectivefrom",
-            "effectivedate",
-            "startdate",
-            "coveragefrom",
-            "month",
-            "snapshotmonth",
+    effective_from = (
+        _parse_date(
+            _row_value(
+                source_field_map,
+                "effectivefrom",
+                "effectivedate",
+                "startdate",
+                "coveragefrom",
+                "month",
+                "snapshotmonth",
+            )
         )
-    ) or default_date
-    effective_to = _parse_date(
-        _row_value(source_field_map, "effectiveto", "enddate", "coverageto")
+        or default_date
     )
+    effective_to = _parse_date(_row_value(source_field_map, "effectiveto", "enddate", "coverageto"))
     return {
         "effective_from": effective_from,
         "effective_to": effective_to,
@@ -1673,20 +1647,13 @@ def _activity_period_by_name(
 def _activity_address_by_name(
     source_field_map: dict[str, Any],
 ) -> dict[str, Any]:
-    address_line1 = _row_value(
-        source_field_map, "address1", "addressline1", "firstline"
-    )
-    address_line2 = _row_value(
-        source_field_map, "address2", "addressline2", "secondline"
-    )
+    address_line1 = _row_value(source_field_map, "address1", "addressline1", "firstline")
+    address_line2 = _row_value(source_field_map, "address2", "addressline2", "secondline")
     city = _row_value(source_field_map, "city", "cityname")
     state = _row_value(source_field_map, "state", "statecode", "statename")
-    zip_code = _row_value(
-        source_field_map, "pharmacyzipcode", "zip", "zipcode", "postalcode"
-    )
+    zip_code = _row_value(source_field_map, "pharmacyzipcode", "zip", "zipcode", "postalcode")
     address_observed_in_source = all(
-        str(component_text or "").strip()
-        for component_text in (address_line1, city, state, zip_code)
+        str(component_text or "").strip() for component_text in (address_line1, city, state, zip_code)
     )
     return {
         "address_line1": address_line1,
@@ -1719,9 +1686,7 @@ def _activity_row_from_source(
     )
     if npi is None:
         return None
-    _contract_id, _plan_component, _segment_id, plan_id = _extract_plan_fields(
-        source_field_map
-    )
+    _contract_id, _plan_component, _segment_id, plan_id = _extract_plan_fields(source_field_map)
     status_by_name = _activity_status_by_name(source_field_map)
     period_by_name = _activity_period_by_name(source_field_map, default_date)
     effective_from = period_by_name["effective_from"]
@@ -1731,9 +1696,7 @@ def _activity_row_from_source(
         "plan_id": plan_id[:32],
         "year": status_by_name["year"] or effective_from.year,
         "medicare_active": status_by_name["medicare_active"],
-        "pharmacy_name": _row_value(
-            source_field_map, "pharmacyname", "name", "providername"
-        ),
+        "pharmacy_name": _row_value(source_field_map, "pharmacyname", "name", "providername"),
         **_activity_address_by_name(source_field_map),
         "pharmacy_type": status_by_name["pharmacy_type"],
         "mail_order": status_by_name["mail_order"],
@@ -1747,27 +1710,24 @@ def _pricing_period_fields(
     source_field_map: dict[str, Any],
     default_date: datetime.date,
 ) -> dict[str, Any]:
-    effective_from = _parse_date(
-        _row_value(
-            source_field_map,
-            "effectivefrom",
-            "effectivedate",
-            "startdate",
-            "month",
-            "snapshotmonth",
+    effective_from = (
+        _parse_date(
+            _row_value(
+                source_field_map,
+                "effectivefrom",
+                "effectivedate",
+                "startdate",
+                "month",
+                "snapshotmonth",
+            )
         )
-    ) or default_date
+        or default_date
+    )
     return {
-        "year": _to_int(
-            _row_value(source_field_map, "year", "contractyear", "planyear")
-        ) or effective_from.year,
-        "days_supply": _to_int(
-            _row_value(source_field_map, "dayssupply", "supplydays", "days")
-        ) or 0,
+        "year": _to_int(_row_value(source_field_map, "year", "contractyear", "planyear")) or effective_from.year,
+        "days_supply": _to_int(_row_value(source_field_map, "dayssupply", "supplydays", "days")) or 0,
         "effective_from": effective_from,
-        "effective_to": _parse_date(
-            _row_value(source_field_map, "effectiveto", "enddate")
-        ),
+        "effective_to": _parse_date(_row_value(source_field_map, "effectiveto", "enddate")),
     }
 
 
@@ -1779,9 +1739,7 @@ def _pricing_code_fields(
     plan_to_formulary: dict[tuple[str, str, str], str],
     formulary_ndc_to_rxnorm: dict[tuple[str, str], str],
 ) -> dict[str, str | None] | None:
-    rxnorm_id = _normalize_code_digits(
-        _row_value(source_field_map, "rxnorm", "rxnormid", "rxcui")
-    )
+    rxnorm_id = _normalize_code_digits(_row_value(source_field_map, "rxnorm", "rxnormid", "rxcui"))
     ndc11 = _normalize_code_digits(
         _row_value(
             source_field_map,
@@ -1830,14 +1788,10 @@ def _pricing_cost_row(
         "rxnorm_id": rxnorm_id[:32] if rxnorm_id else None,
         "ndc11": ndc11[:16] if ndc11 else None,
         "days_supply": days_supply,
-        "drug_name": _row_value(
-            source_field_map, "drugname", "rxname", "genericname", "brandname"
-        ),
+        "drug_name": _row_value(source_field_map, "drugname", "rxname", "genericname", "brandname"),
         "tier": _row_value(source_field_map, "tier", "drugtier"),
         "pharmacy_type": _row_value(source_field_map, "pharmacytype", "networktype"),
-        "mail_order": _to_bool(
-            _row_value(source_field_map, "mailorder", "ismailorder", "mailorderflag")
-        ),
+        "mail_order": _to_bool(_row_value(source_field_map, "mailorder", "ismailorder", "mailorderflag")),
         "cost_type": normalized_cost_type[:64],
         "cost_amount": amount,
         "effective_from": period_fields["effective_from"],
@@ -1857,9 +1811,7 @@ def _pricing_rows_from_source(
 ) -> list[dict[str, Any]]:
     """Normalize one source row into medication cost rows."""
     source_field_map = _row_index(source_row)
-    contract_id, plan_component, segment_id, plan_id = _extract_plan_fields(
-        source_field_map
-    )
+    contract_id, plan_component, segment_id, plan_id = _extract_plan_fields(source_field_map)
     period_fields = _pricing_period_fields(source_field_map, default_date)
     code_fields = _pricing_code_fields(
         source_field_map,
@@ -1892,6 +1844,7 @@ def _pricing_rows_from_source(
         )
         for cost_type, amount in cost_fields
     ]
+
 
 def _activity_stage_key(activity_fields: dict[str, Any]) -> tuple[Any, ...]:
     """Return the stable identity used for chunk-local activity aggregation."""
@@ -1938,9 +1891,7 @@ def _new_activity_stage_row(activity_fields: dict[str, Any]) -> dict[str, Any]:
         "city": activity_fields.get("city"),
         "state": activity_fields.get("state"),
         "zip_code": activity_fields.get("zip_code"),
-        "address_observed_in_source": bool(
-            activity_fields.get("address_observed_in_source")
-        ),
+        "address_observed_in_source": bool(activity_fields.get("address_observed_in_source")),
         "pharmacy_type": activity_fields.get("pharmacy_type"),
         "mail_order": activity_fields.get("mail_order"),
         "dispensing_fee_brand_30": activity_fields.get("dispensing_fee_brand_30"),
@@ -1949,15 +1900,9 @@ def _new_activity_stage_row(activity_fields: dict[str, Any]) -> dict[str, Any]:
         "dispensing_fee_generic_30": activity_fields.get("dispensing_fee_generic_30"),
         "dispensing_fee_generic_60": activity_fields.get("dispensing_fee_generic_60"),
         "dispensing_fee_generic_90": activity_fields.get("dispensing_fee_generic_90"),
-        "dispensing_fee_selected_drug_30": activity_fields.get(
-            "dispensing_fee_selected_drug_30"
-        ),
-        "dispensing_fee_selected_drug_60": activity_fields.get(
-            "dispensing_fee_selected_drug_60"
-        ),
-        "dispensing_fee_selected_drug_90": activity_fields.get(
-            "dispensing_fee_selected_drug_90"
-        ),
+        "dispensing_fee_selected_drug_30": activity_fields.get("dispensing_fee_selected_drug_30"),
+        "dispensing_fee_selected_drug_60": activity_fields.get("dispensing_fee_selected_drug_60"),
+        "dispensing_fee_selected_drug_90": activity_fields.get("dispensing_fee_selected_drug_90"),
         "effective_from": activity_fields.get("effective_from"),
         "effective_to": activity_fields.get("effective_to"),
         "source_type": activity_fields.get("source_type"),
@@ -2051,6 +1996,7 @@ async def _flush_batches(
     if tasks:
         await asyncio.gather(*tasks)
 
+
 async def _process_activity_file(
     file_path: Path,
     *,
@@ -2081,6 +2027,7 @@ async def _process_activity_file(
         )
 
     with file_path.open("rb") as handle:
+
         def _iter_lines():
             for raw_line in handle:
                 bytes_read_counts[0] += len(raw_line)
@@ -2115,8 +2062,7 @@ def _classify_artifact_members(
     source_type: str,
 ) -> _ArtifactMembers:
     classified_entry_list = [
-        (path, logical_name, _entry_kind(logical_name))
-        for path, logical_name in extracted_file_list
+        (path, logical_name, _entry_kind(logical_name)) for path, logical_name in extracted_file_list
     ]
     plan_to_formulary_map: dict[tuple[str, str, str], str] = {}
     formulary_ndc_to_rxnorm_map: dict[tuple[str, str], str] = {}
@@ -2127,19 +2073,13 @@ def _classify_artifact_members(
             formulary_ndc_to_rxnorm_map.update(_load_formulary_ndc_map(file_path))
 
     activity_member_list = [
-        (path, logical_name)
-        for path, logical_name, kind in classified_entry_list
-        if kind == "activity"
+        (path, logical_name) for path, logical_name, kind in classified_entry_list if kind == "activity"
     ]
     pricing_member_list = [
-        (path, logical_name)
-        for path, logical_name, kind in classified_entry_list
-        if kind == "pricing"
+        (path, logical_name) for path, logical_name, kind in classified_entry_list if kind == "pricing"
     ]
     unknown_member_list = [
-        (path, logical_name)
-        for path, logical_name, kind in classified_entry_list
-        if kind == "unknown"
+        (path, logical_name) for path, logical_name, kind in classified_entry_list if kind == "unknown"
     ]
     if not activity_member_list and unknown_member_list:
         activity_member_list = unknown_member_list[:3]
@@ -2203,14 +2143,16 @@ async def _recover_incomplete_activity_chunks(
             default_date=artifact.cutoff_month,
             test_mode=test_mode,
             progress_callback=(
-                lambda _processed, accepted_rows, processed_bytes, total_bytes, _chunk_id=chunk_id: _mark_activity_chunk_progress(
-                    redis,
-                    run_id,
-                    snapshot_id,
-                    _chunk_id,
-                    processed_bytes=processed_bytes,
-                    accepted_rows=accepted_rows,
-                    total_bytes=total_bytes,
+                lambda _processed, accepted_rows, processed_bytes, total_bytes, _chunk_id=chunk_id: (
+                    _mark_activity_chunk_progress(
+                        redis,
+                        run_id,
+                        snapshot_id,
+                        _chunk_id,
+                        processed_bytes=processed_bytes,
+                        accepted_rows=accepted_rows,
+                        total_bytes=total_bytes,
+                    )
                 )
             ),
         )
@@ -2345,11 +2287,7 @@ async def _import_pricing_members(
     pricing_count = 0
     processed_rows = 0
     for file_path, _logical_name in pricing_member_list:
-        remaining_rows = (
-            PARTD_TEST_MAX_ROWS_PER_FILE - processed_rows
-            if test_mode
-            else None
-        )
+        remaining_rows = PARTD_TEST_MAX_ROWS_PER_FILE - processed_rows if test_mode else None
         added_count, added_rows = await _process_pricing_file(
             file_path,
             artifact,
@@ -2428,18 +2366,10 @@ async def partd_formulary_network_process_chunk(ctx, task=None):  # pragma: no c
     redis = ctx.get("redis")
     total_bytes = path.stat().st_size
     if redis is not None and run_id:
-        await _mark_activity_chunk_started(
-            redis,
-            run_id,
-            snapshot_id,
-            chunk_id,
-            total_bytes=total_bytes,
-        )
+        await _mark_activity_chunk_started(redis, run_id, snapshot_id, chunk_id, total_bytes=total_bytes)
+
     async def _progress_callback(
-        _processed_rows: int,
-        accepted_rows: int,
-        processed_bytes: int,
-        file_total_bytes: int,
+        _processed_rows: int, accepted_rows: int, processed_bytes: int, file_total_bytes: int
     ) -> None:
         if redis is None or not run_id:
             return
@@ -2452,6 +2382,7 @@ async def partd_formulary_network_process_chunk(ctx, task=None):  # pragma: no c
             accepted_rows=accepted_rows,
             total_bytes=file_total_bytes,
         )
+
     accepted = await _process_activity_file(
         path,
         snapshot_id=snapshot_id,
@@ -2461,14 +2392,7 @@ async def partd_formulary_network_process_chunk(ctx, task=None):  # pragma: no c
         progress_callback=_progress_callback if redis is not None and run_id else None,
     )
     if redis is not None and run_id:
-        await _mark_activity_chunk_done(
-            redis,
-            run_id,
-            snapshot_id,
-            chunk_id,
-            accepted,
-            total_bytes=total_bytes,
-        )
+        await _mark_activity_chunk_done(redis, run_id, snapshot_id, chunk_id, accepted, total_bytes=total_bytes)
     return {"ok": True, "chunk_id": chunk_id, "accepted_rows": accepted}
 
 

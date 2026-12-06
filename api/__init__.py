@@ -44,6 +44,7 @@ from api.endpoint.provider_directory_entities import blueprint as v1_provider_di
 from api.endpoint.registry_management import blueprint as v1_registry_management
 from api.endpoint.registry_publication import blueprint as v1_registry_publication
 from api.endpoint.reports import blueprint as v1_reports
+from api.endpoint.serving_epochs import blueprint as v1_serving_epochs
 from api.endpoint.site_intelligence import blueprint as v1_site_intelligence
 from api.metrics import blueprint as metrics_blueprint
 from api.plan_release_read_boundary import require_internal_plan_release_read
@@ -80,6 +81,36 @@ def _capacity_process_request_guard(request):
     return None
 
 
+_PUBLIC_V1_BLUEPRINTS = (
+    v1_healthcheck,
+    v1_serving_epochs,
+    v1_hospital_prices,
+    v1_coverage,
+    v1_plan,
+    v1_formulary,
+    v1_formulary_fhir,
+    v1_codes,
+    v1_clinical,
+    v1_custom_import,
+    v1_import,
+    v1_issuer,
+    v1_npi,
+    v1_nucc,
+    v1_geo,
+    v1_pricing,
+    v1_partd_formulary,
+    v1_pharmacy_license,
+    v1_reports,
+    v1_registry_management,
+    v1_network_serving,
+    v1_network_catalog,
+    v1_network_providers,
+    v1_registry_publication,
+    v1_provider_directory_entities,
+    v1_site_intelligence,
+)
+
+
 def init_api(api):
     """Register public API blueprints on the Sanic application."""
 
@@ -109,34 +140,5 @@ def init_api(api):
     api.blueprint(registration_authority_blueprint)
     api.blueprint(profile_capacity_blueprint)
     api.blueprint(metrics_blueprint)
-    api_bluenprint = Blueprint.group(
-        [
-            v1_healthcheck,
-            v1_hospital_prices,
-            v1_coverage,
-            v1_plan,
-            v1_formulary,
-            v1_formulary_fhir,
-            v1_codes,
-            v1_clinical,
-            v1_custom_import,
-            v1_import,
-            v1_issuer,
-            v1_npi,
-            v1_nucc,
-            v1_geo,
-            v1_pricing,
-            v1_partd_formulary,
-            v1_pharmacy_license,
-            v1_reports,
-            v1_registry_management,
-            v1_network_serving,
-            v1_network_catalog,
-            v1_network_providers,
-            v1_registry_publication,
-            v1_provider_directory_entities,
-            v1_site_intelligence,
-        ],
-        version_prefix="/api/v",
-    )
+    api_bluenprint = Blueprint.group(list(_PUBLIC_V1_BLUEPRINTS), version_prefix="/api/v")
     api.blueprint(api_bluenprint)

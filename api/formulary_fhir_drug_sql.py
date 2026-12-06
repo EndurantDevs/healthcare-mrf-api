@@ -2,7 +2,7 @@
 
 """Source-qualified SQL for current alias-scoped formulary medications."""
 
-from sqlalchemy import String, and_, any_, bindparam, select
+from sqlalchemy import String, and_, any_, bindparam, cast, select
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from api.formulary_fhir_catalog_sql import (
@@ -74,6 +74,45 @@ DRUG_COLUMNS = (
 )
 
 
+SCOPED_DRUG_FROM = membership.join(
+    medication,
+    and_(
+        medication.c.source_id == membership.c.source_id,
+        medication.c.upstream_medication_id == membership.c.upstream_medication_id,
+        medication.c.medication_version_id == membership.c.medication_version_id,
+    ),
+)
+SCOPED_DRUG_COLUMNS = (
+    cast(bindparam("public_id", type_=String), String).label("formulary_id"),
+    cast(bindparam("alias_id", type_=String), String).label("alias_id"),
+    *DRUG_COLUMNS[2:],
+)
+
+
+def _drug_filter_predicates(
+    filters: FHIRFormularyDrugFilters,
+    *,
+    exact_drug_id: str | None,
+) -> list:
+    predicates = [
+        medication.c.medication_version_id > bindparam("last_id")
+        if exact_drug_id is None
+        else medication.c.medication_version_id == bindparam("drug_id")
+    ]
+    columns_by_filter = {
+        "rxnorm_id": membership.c.rxnorm_id,
+        "ndc11": medication.c.ndc11,
+        "tier": membership.c.drug_tier,
+        "prior_authorization": membership.c.prior_authorization,
+        "step_therapy": membership.c.step_therapy,
+        "quantity_limit": membership.c.quantity_limit,
+    }
+    for filter_name, filter_column in columns_by_filter.items():
+        if getattr(filters, filter_name) is not None:
+            predicates.append(filter_column == bindparam(filter_name))
+    return predicates
+
+
 def drug_statement(
     filters: FHIRFormularyDrugFilters,
     *,
@@ -85,25 +124,32 @@ def drug_statement(
         *CURRENT_PLAN_PREDICATES,
         plan.c.public_id == bindparam("public_id"),
         alias.c.alias_id == bindparam("alias_id"),
+        *_drug_filter_predicates(filters, exact_drug_id=exact_drug_id),
     ]
-    if exact_drug_id is None:
-        predicates.append(medication.c.medication_version_id > bindparam("last_id"))
-    else:
-        predicates.append(medication.c.medication_version_id == bindparam("drug_id"))
-    columns_by_filter = {
-        "rxnorm_id": membership.c.rxnorm_id,
-        "ndc11": medication.c.ndc11,
-        "tier": membership.c.drug_tier,
-        "prior_authorization": membership.c.prior_authorization,
-        "step_therapy": membership.c.step_therapy,
-        "quantity_limit": membership.c.quantity_limit,
-    }
-    for filter_name, filter_column in columns_by_filter.items():
-        filter_value = getattr(filters, filter_name)
-        if filter_value is not None:
-            predicates.append(filter_column == bindparam(filter_name))
     statement = (
         select(*DRUG_COLUMNS).select_from(DRUG_FROM).where(*predicates).order_by(medication.c.medication_version_id)
+    )
+    page_limit = 2 if exact_drug_id is not None else bindparam("page_size")
+    return statement.limit(page_limit)
+
+
+def scoped_drug_statement(
+    filters: FHIRFormularyDrugFilters,
+    *,
+    exact_drug_id: str | None = None,
+):
+    """Build a medication query pinned to a verified (source_id, alias_version_id) in-transaction context."""
+
+    predicates = [
+        membership.c.source_id == bindparam("source_id"),
+        membership.c.alias_version_id == bindparam("alias_version_id"),
+        *_drug_filter_predicates(filters, exact_drug_id=exact_drug_id),
+    ]
+    statement = (
+        select(*SCOPED_DRUG_COLUMNS)
+        .select_from(SCOPED_DRUG_FROM)
+        .where(*predicates)
+        .order_by(medication.c.medication_version_id)
     )
     page_limit = 2 if exact_drug_id is not None else bindparam("page_size")
     return statement.limit(page_limit)
@@ -142,10 +188,44 @@ ALTERNATIVE_STATEMENT = (
     )
     .limit(bindparam("alternative_limit"))
 )
+SCOPED_ALTERNATIVE_FROM = SCOPED_DRUG_FROM.join(
+    alternative,
+    and_(
+        alternative.c.alias_version_id == membership.c.alias_version_id,
+        alternative.c.upstream_medication_id == membership.c.upstream_medication_id,
+    ),
+).outerjoin(
+    target_membership,
+    and_(
+        target_membership.c.alias_version_id == alternative.c.alias_version_id,
+        target_membership.c.source_id == membership.c.source_id,
+        target_membership.c.upstream_medication_id == alternative.c.resolved_medication_id,
+    ),
+)
+SCOPED_ALTERNATIVE_STATEMENT = (
+    select(
+        membership.c.medication_version_id.label("owner_drug_id"),
+        alternative.c.resolved,
+        target_membership.c.medication_version_id.label("target_drug_id"),
+    )
+    .select_from(SCOPED_ALTERNATIVE_FROM)
+    .where(
+        membership.c.source_id == bindparam("source_id"),
+        membership.c.alias_version_id == bindparam("alias_version_id"),
+        membership.c.medication_version_id == any_(bindparam("owner_drug_ids", type_=ARRAY(String))),
+    )
+    .order_by(
+        membership.c.medication_version_id,
+        alternative.c.raw_reference,
+    )
+    .limit(bindparam("alternative_limit"))
+)
 
 
 __all__ = (
     "ALIAS_CONTEXT_STATEMENT",
     "ALTERNATIVE_STATEMENT",
+    "SCOPED_ALTERNATIVE_STATEMENT",
     "drug_statement",
+    "scoped_drug_statement",
 )

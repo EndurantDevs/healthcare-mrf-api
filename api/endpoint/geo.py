@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
 import copy
+import json
 import logging
 import os
 import time
@@ -10,11 +11,13 @@ from datetime import datetime
 from asyncpg import UndefinedColumnError, UndefinedTableError
 from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text, union
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.endpoint.pagination import parse_pagination
+from api.serving_epochs import get_domain_serving_epoch
 from db.models import (
     EntityAddressUnified,
     GeoZipCensusProfile,
@@ -45,16 +48,39 @@ ADDRESS_SERVING_SOURCE_ENV = "HLTHPRT_ADDRESS_SERVING_SOURCE"
 ADDRESS_SERVING_SOURCE_UNIFIED = "entity_address_unified"
 
 _GEO_STATES_CACHE: OrderedDict[tuple, tuple[float, tuple[int, list[dict]]]] = OrderedDict()
-_GEO_ZIP_CACHE: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_GEO_ZIP_CACHE: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_GEO_STATE_CITIES_CACHE: OrderedDict[tuple, tuple[float, tuple[int, list[dict]]]] = OrderedDict()
 _GEO_STATES_CACHE_MAX_KEYS = 128
 _GEO_ZIP_CACHE_MAX_KEYS = 4096
+_GEO_STATE_CITIES_CACHE_MAX_KEYS = 256
+_DEFAULT_GEO_CACHE_TTL_SECONDS = 3600.0
 
 
 def _is_geo_cache_session_eligible(session) -> bool:
     return isinstance(session, AsyncSession)
 
 
-def _geo_cache_ttl(env_name: str, default_seconds: float = 600.0) -> float:
+def _geo_session_bind_id(session) -> int | None:
+    if not _is_geo_cache_session_eligible(session):
+        return None
+    try:
+        bind = session.get_bind()
+    except Exception:
+        return None
+    return id(bind) if bind is not None else None
+
+
+async def _geo_cache_prefix(session, ttl_seconds: float) -> tuple[int, str] | None:
+    if ttl_seconds <= 0:
+        return None
+    bind_id = _geo_session_bind_id(session)
+    if bind_id is None:
+        return None
+    geo_epoch = await get_domain_serving_epoch(session, "geo")
+    return (bind_id, geo_epoch)
+
+
+def _geo_cache_ttl(env_name: str, default_seconds: float = _DEFAULT_GEO_CACHE_TTL_SECONDS) -> float:
     raw = os.getenv(env_name)
     if raw is None:
         return default_seconds
@@ -339,12 +365,19 @@ async def _lookup_provider_count_legacy(session, zip_code):
 
 
 async def _lookup_provider_count_unified(session, zip_code):
-    provider_npi = func.coalesce(entity_address_table.c.npi, entity_address_table.c.inferred_npi)
-    stmt = select(func.count(func.distinct(provider_npi))).where(
+    direct_npis = select(entity_address_table.c.npi.label("provider_npi")).where(
         entity_address_table.c.type == "primary",
         entity_address_table.c.zip5 == zip_code,
-        provider_npi.is_not(None),
+        entity_address_table.c.npi.is_not(None),
     )
+    inferred_npis = select(entity_address_table.c.inferred_npi.label("provider_npi")).where(
+        entity_address_table.c.type == "primary",
+        entity_address_table.c.zip5 == zip_code,
+        entity_address_table.c.npi.is_(None),
+        entity_address_table.c.inferred_npi.is_not(None),
+    )
+    distinct_npis = union(direct_npis, inferred_npis).subquery("distinct_provider_npis")
+    stmt = select(func.count()).select_from(distinct_npis)
     return await _execute_provider_count_stmt(session, stmt)
 
 
@@ -455,17 +488,21 @@ async def get_geo_status(request):
 
 
 def _store_geo_zip_cache(
-    zip_code: str, geo_payload: dict, *, is_cache_eligible: bool, is_census_degraded: bool
+    cache_key: tuple | None,
+    geo_payload: dict,
+    *,
+    ttl_seconds: float,
+    is_census_degraded: bool,
 ) -> None:
     census_profile = geo_payload.get("census_profile")
     has_degraded_provider_count = isinstance(census_profile, dict) and census_profile.get("provider_count") is None
-    if is_cache_eligible and not is_census_degraded and not has_degraded_provider_count:
+    if cache_key is not None and not is_census_degraded and not has_degraded_provider_count:
         _geo_cache_set(
             _GEO_ZIP_CACHE,
-            zip_code,
+            cache_key,
             geo_payload,
             max_keys=_GEO_ZIP_CACHE_MAX_KEYS,
-            ttl_seconds=_geo_cache_ttl("HLTHPRT_GEO_ZIP_CACHE_TTL_SECONDS"),
+            ttl_seconds=ttl_seconds,
         )
 
 
@@ -475,8 +512,10 @@ async def get_geo(request, zip_code):
 
     zip_code = zip_code.strip().rjust(5, "0")
     session = _get_session(request)
-    is_cache_eligible = _is_geo_cache_session_eligible(session)
-    cached_zip = _geo_cache_get(_GEO_ZIP_CACHE, zip_code) if is_cache_eligible else None
+    ttl_seconds = _geo_cache_ttl("HLTHPRT_GEO_ZIP_CACHE_TTL_SECONDS")
+    cache_prefix = await _geo_cache_prefix(session, ttl_seconds)
+    cache_key = (*cache_prefix, zip_code) if cache_prefix is not None else None
+    cached_zip = _geo_cache_get(_GEO_ZIP_CACHE, cache_key) if cache_key is not None else None
     if cached_zip is not None:
         return response.json(cached_zip)
     is_census_degraded = False
@@ -510,9 +549,7 @@ async def get_geo(request, zip_code):
         geo_payload["lat"] = local_row.get("latitude") if geo_payload.get("lat") is None else geo_payload["lat"]
         geo_payload["long"] = local_row.get("longitude") if geo_payload.get("long") is None else geo_payload["long"]
         geo_payload["census_profile"] = census_profile
-        _store_geo_zip_cache(
-            zip_code, geo_payload, is_cache_eligible=is_cache_eligible, is_census_degraded=is_census_degraded
-        )
+        _store_geo_zip_cache(cache_key, geo_payload, ttl_seconds=ttl_seconds, is_census_degraded=is_census_degraded)
         return response.json(geo_payload)
 
     try:
@@ -522,9 +559,7 @@ async def get_geo(request, zip_code):
     if geo_payload is None:
         return response.json({"error": "Not found"}, status=404)
     geo_payload["census_profile"] = census_profile
-    _store_geo_zip_cache(
-        zip_code, geo_payload, is_cache_eligible=is_cache_eligible, is_census_degraded=is_census_degraded
-    )
+    _store_geo_zip_cache(cache_key, geo_payload, ttl_seconds=ttl_seconds, is_census_degraded=is_census_degraded)
     return response.json(geo_payload)
 
 
@@ -654,134 +689,182 @@ async def get_places_by_zip(request, zip_code):
     )
 
 
-def _state_aggregate_statements(sort: str, order: str):
-    """Build the state page and count statements."""
-
-    state_col = geo_zip_table.c.state.label("state")
-    state_name_col = func.max(geo_zip_table.c.state_name).label("state_name")
-    zip_count_col = func.count(func.distinct(geo_zip_table.c.zip_code)).label("zip_count")
-    city_count_col = func.count(func.distinct(geo_zip_table.c.city_lower)).label("city_count")
-    population_col = func.coalesce(func.sum(func.coalesce(geo_zip_table.c.population, 0)), 0).label("population")
-    avg_lat_col = func.avg(geo_zip_table.c.latitude).label("avg_lat")
-    avg_long_col = func.avg(geo_zip_table.c.longitude).label("avg_long")
-
-    state_stmt = select(
-        state_col,
-        state_name_col,
-        zip_count_col,
-        city_count_col,
-        population_col,
-        avg_lat_col,
-        avg_long_col,
-    ).group_by(geo_zip_table.c.state)
-
+def _state_order_expression(columns, sort: str, order: str):
     order_column_map = {
-        "population": population_col,
-        "zip_count": zip_count_col,
-        "state": state_col,
+        "population": columns.population,
+        "zip_count": columns.zip_count,
+        "state": columns.state,
     }
     order_column = order_column_map[sort]
-    if order == "desc":
-        state_stmt = state_stmt.order_by(order_column.desc())
-    else:
-        state_stmt = state_stmt.order_by(order_column.asc())
-
-    total_states_stmt = select(func.count()).select_from(
-        select(geo_zip_table.c.state).group_by(geo_zip_table.c.state).subquery()
-    )
-    return state_stmt, total_states_stmt
+    return order_column.desc() if order == "desc" else order_column.asc()
 
 
-def _top_zip_statement(top_zip_limit: int):
-    """Build the bounded top-ZIP statement for every state."""
-
-    population_expr = func.coalesce(geo_zip_table.c.population, 0)
+def _top_zips_by_state_cte(geo_rows, paged_states, top_zip_limit: int):
     rank_expr = func.row_number().over(
-        partition_by=geo_zip_table.c.state,
-        order_by=population_expr.desc(),
+        partition_by=geo_rows.c.state,
+        order_by=geo_rows.c.population.desc(),
     )
-    top_zip_subquery = (
+    ranked_zips = (
         select(
-            geo_zip_table.c.state.label("state"),
-            geo_zip_table.c.zip_code.label("zip_code"),
-            geo_zip_table.c.city.label("city"),
-            population_expr.label("population"),
-            geo_zip_table.c.latitude.label("lat"),
-            geo_zip_table.c.longitude.label("long"),
+            geo_rows.c.state.label("state"),
+            geo_rows.c.zip_code.label("zip_code"),
+            geo_rows.c.city.label("city"),
+            geo_rows.c.population.label("population"),
+            geo_rows.c.latitude.label("lat"),
+            geo_rows.c.longitude.label("long"),
             rank_expr.label("zip_rank"),
         )
-    ).subquery()
-
+        .select_from(geo_rows.join(paged_states, paged_states.c.state == geo_rows.c.state))
+        .cte("ranked_zips")
+    )
+    top_zips_agg = func.coalesce(
+        func.json_agg(
+            postgresql.aggregate_order_by(
+                func.json_build_object(
+                    "zip_code",
+                    ranked_zips.c.zip_code,
+                    "city",
+                    ranked_zips.c.city,
+                    "population",
+                    ranked_zips.c.population,
+                    "lat",
+                    ranked_zips.c.lat,
+                    "long",
+                    ranked_zips.c.long,
+                ),
+                ranked_zips.c.population.desc(),
+            )
+        ),
+        text("'[]'::json"),
+    )
     return (
-        select(
-            top_zip_subquery.c.state,
-            top_zip_subquery.c.zip_code,
-            top_zip_subquery.c.city,
-            top_zip_subquery.c.population,
-            top_zip_subquery.c.lat,
-            top_zip_subquery.c.long,
-        )
-        .where(top_zip_subquery.c.zip_rank <= top_zip_limit)
-        .order_by(top_zip_subquery.c.state.asc(), top_zip_subquery.c.population.desc())
+        select(ranked_zips.c.state.label("state"), top_zips_agg.label("top_zips"))
+        .where(ranked_zips.c.zip_rank <= top_zip_limit)
+        .group_by(ranked_zips.c.state)
+        .cte("top_zips_by_state")
     )
 
 
-def _serialize_state_items(state_rows, top_zip_rows):
-    """Attach each state's bounded top-ZIP rows to its aggregate."""
+def _state_page_statement(sort: str, order: str, offset: int, limit: int, top_zip_limit: int):
+    """Build a single-scan CTE query for paginated state aggregates and page top ZIPs."""
 
-    zip_map = {}
-    for top_zip_row in top_zip_rows:
-        mapping = _row_mapping(top_zip_row)
-        state_key = mapping.get("state")
-        if not state_key:
-            continue
-        zip_map.setdefault(state_key, []).append(
-            {
-                "zip_code": mapping.get("zip_code"),
-                "city": mapping.get("city"),
-                "population": int(mapping.get("population") or 0),
-                "lat": mapping.get("lat"),
-                "long": mapping.get("long"),
-            }
+    geo_rows = select(
+        geo_zip_table.c.state.label("state"),
+        geo_zip_table.c.state_name.label("state_name"),
+        geo_zip_table.c.zip_code.label("zip_code"),
+        geo_zip_table.c.city.label("city"),
+        geo_zip_table.c.city_lower.label("city_lower"),
+        func.coalesce(geo_zip_table.c.population, 0).label("population"),
+        geo_zip_table.c.latitude.label("latitude"),
+        geo_zip_table.c.longitude.label("longitude"),
+    ).cte("geo_rows")
+    state_agg = (
+        select(
+            geo_rows.c.state.label("state"),
+            func.max(geo_rows.c.state_name).label("state_name"),
+            func.count(func.distinct(geo_rows.c.zip_code)).label("zip_count"),
+            func.count(func.distinct(geo_rows.c.city_lower)).label("city_count"),
+            func.coalesce(func.sum(geo_rows.c.population), 0).label("population"),
+            func.avg(geo_rows.c.latitude).label("avg_lat"),
+            func.avg(geo_rows.c.longitude).label("avg_long"),
+            func.count().over().label("total_states"),
         )
+        .group_by(geo_rows.c.state)
+        .cte("state_agg")
+    )
+    paged_states = (
+        select(state_agg)
+        .order_by(_state_order_expression(state_agg.c, sort, order))
+        .offset(offset)
+        .limit(limit)
+        .cte("paged_states")
+    )
+    top_zips_by_state = _top_zips_by_state_cte(geo_rows, paged_states, top_zip_limit)
+    return (
+        select(
+            paged_states.c.state,
+            paged_states.c.state_name,
+            paged_states.c.zip_count,
+            paged_states.c.city_count,
+            paged_states.c.population,
+            paged_states.c.avg_lat,
+            paged_states.c.avg_long,
+            paged_states.c.total_states,
+            top_zips_by_state.c.top_zips,
+        )
+        .select_from(paged_states.outerjoin(top_zips_by_state, top_zips_by_state.c.state == paged_states.c.state))
+        .order_by(_state_order_expression(paged_states.c, sort, order))
+    )
 
+
+def _normalize_top_zips(raw_top_zips) -> list[dict]:
+    if raw_top_zips is None:
+        return []
+    entries = json.loads(raw_top_zips) if isinstance(raw_top_zips, str) else raw_top_zips
+    return [
+        {
+            "zip_code": entry.get("zip_code"),
+            "city": entry.get("city"),
+            "population": int(entry.get("population") or 0),
+            "lat": entry.get("lat"),
+            "long": entry.get("long"),
+        }
+        for entry in entries or ()
+        if isinstance(entry, dict)
+    ]
+
+
+def _serialize_state_page_rows(page_rows) -> tuple[int, list[dict]]:
+    """Serialize consolidated state-page rows into (total_states, state_items)."""
+
+    total_states = 0
     state_items = []
-    for state_row in state_rows:
-        mapping = _row_mapping(state_row)
-        state_key = mapping.get("state")
+    for page_row in page_rows:
+        mapping = _row_mapping(page_row)
+        if not mapping:
+            continue
+        if total_states == 0 and mapping.get("total_states") is not None:
+            total_states = int(mapping["total_states"])
         state_items.append(
             {
-                "state": state_key,
+                "state": mapping.get("state"),
                 "state_name": mapping.get("state_name"),
                 "zip_count": int(mapping.get("zip_count") or 0),
                 "city_count": int(mapping.get("city_count") or 0),
                 "population": int(mapping.get("population") or 0),
                 "avg_lat": mapping.get("avg_lat"),
                 "avg_long": mapping.get("avg_long"),
-                "top_zips": zip_map.get(state_key, []),
+                "top_zips": _normalize_top_zips(mapping.get("top_zips")),
             }
         )
-    return state_items
+    return total_states, state_items
 
 
 async def _load_geo_states(session, sort: str, order: str, pagination, top_zip_limit: int):
-    is_cache_eligible = _is_geo_cache_session_eligible(session)
-    states_cache_key = (sort, order, pagination.offset, pagination.limit, top_zip_limit)
-    cached_states = _geo_cache_get(_GEO_STATES_CACHE, states_cache_key) if is_cache_eligible else None
+    ttl_seconds = _geo_cache_ttl("HLTHPRT_GEO_STATES_CACHE_TTL_SECONDS")
+    cache_prefix = await _geo_cache_prefix(session, ttl_seconds)
+    states_cache_key = (
+        (*cache_prefix, sort, order, pagination.offset, pagination.limit, top_zip_limit)
+        if cache_prefix is not None
+        else None
+    )
+    cached_states = _geo_cache_get(_GEO_STATES_CACHE, states_cache_key) if states_cache_key is not None else None
     if cached_states is not None:
         return cached_states
-    state_stmt, total_states_stmt = _state_aggregate_statements(sort, order)
-    total_states = int((await session.execute(total_states_stmt)).scalar() or 0)
-    state_rows = (await session.execute(state_stmt.offset(pagination.offset).limit(pagination.limit))).all()
-    top_zip_rows = (await session.execute(_top_zip_statement(top_zip_limit))).all()
-    state_items = _serialize_state_items(state_rows, top_zip_rows)
-    if is_cache_eligible:
+    page_stmt = _state_page_statement(sort, order, pagination.offset, pagination.limit, top_zip_limit)
+    page_rows = (await session.execute(page_stmt)).all()
+    total_states, state_items = _serialize_state_page_rows(page_rows)
+    if not state_items and pagination.offset > 0:
+        grouped_states = select(geo_zip_table.c.state).group_by(geo_zip_table.c.state).subquery()
+        total_stmt = select(func.count()).select_from(grouped_states)
+        total_states = int((await session.execute(total_stmt)).scalar() or 0)
+    if states_cache_key is not None:
         _geo_cache_set(
             _GEO_STATES_CACHE,
             states_cache_key,
             (total_states, state_items),
             max_keys=_GEO_STATES_CACHE_MAX_KEYS,
-            ttl_seconds=_geo_cache_ttl("HLTHPRT_GEO_STATES_CACHE_TTL_SECONDS"),
+            ttl_seconds=ttl_seconds,
         )
     return total_states, state_items
 
@@ -887,16 +970,31 @@ async def get_top_cities_by_state(request, state):
     offset = pagination.offset
 
     session = _get_session(request)
-    total_stmt = select(func.count()).select_from(
-        select(geo_zip_table.c.city)
-        .where(geo_zip_table.c.state == state)
-        .group_by(geo_zip_table.c.city, geo_zip_table.c.state)
-        .subquery()
-    )
-    total_result = await session.execute(total_stmt)
-    total = int(total_result.scalar() or 0)
+    ttl_seconds = _geo_cache_ttl("HLTHPRT_GEO_STATE_CITIES_CACHE_TTL_SECONDS")
+    cache_prefix = await _geo_cache_prefix(session, ttl_seconds)
+    cities_cache_key = (*cache_prefix, state, offset, limit) if cache_prefix is not None else None
+    cached_cities = _geo_cache_get(_GEO_STATE_CITIES_CACHE, cities_cache_key) if cities_cache_key is not None else None
+    if cached_cities is not None:
+        total, city_items = cached_cities
+    else:
+        total_stmt = select(func.count()).select_from(
+            select(geo_zip_table.c.city)
+            .where(geo_zip_table.c.state == state)
+            .group_by(geo_zip_table.c.city, geo_zip_table.c.state)
+            .subquery()
+        )
+        total_result = await session.execute(total_stmt)
+        total = int(total_result.scalar() or 0)
 
-    city_items = await _query_state_city_items(session, state, offset, limit)
+        city_items = await _query_state_city_items(session, state, offset, limit)
+        if cities_cache_key is not None and city_items:
+            _geo_cache_set(
+                _GEO_STATE_CITIES_CACHE,
+                cities_cache_key,
+                (total, city_items),
+                max_keys=_GEO_STATE_CITIES_CACHE_MAX_KEYS,
+                ttl_seconds=ttl_seconds,
+            )
     if not city_items:
         return response.json({"error": "Not found"}, status=404)
 

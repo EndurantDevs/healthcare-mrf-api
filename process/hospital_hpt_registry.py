@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -14,14 +16,9 @@ import yaml
 
 from process.hospital_hpt_locator import hospital_mrf_selector
 
-
-HOSPITAL_HPT_REGISTRY_PATH = (
-    Path(__file__).resolve().parents[1] / "specs/hospital_hpt_registry.yaml"
-)
+HOSPITAL_HPT_REGISTRY_PATH = Path(__file__).resolve().parents[1] / "specs/hospital_hpt_registry.yaml"
 EXPECTED_HOSPITAL_HPT_REGISTRY_COUNT = 7_366
-EXPECTED_HOSPITAL_HPT_REGISTRY_SHA256 = (
-    "c839f686545867fea8b71883a763ef5fc57cdde21c125067304c4954d2e3198f"
-)
+EXPECTED_HOSPITAL_HPT_REGISTRY_SHA256 = "c839f686545867fea8b71883a763ef5fc57cdde21c125067304c4954d2e3198f"
 MAX_HOSPITAL_HPT_SELECTION = 200
 _DOCUMENT_FIELDS = frozenset({"version", "hospitals"})
 _HOSPITAL_REQUIRED_FIELDS = frozenset({"name", "cms_hpt_url"})
@@ -34,9 +31,7 @@ _HOSPITAL_OPTIONAL_FIELDS = frozenset(
         "locator_mrf_url",
     }
 )
-_SELECTION_FIELDS = frozenset(
-    {"hospital_id", "hospital_ids", "all_hospitals", "test_mode"}
-)
+_SELECTION_FIELDS = frozenset({"hospital_id", "hospital_ids", "all_hospitals", "test_mode"})
 
 
 class HospitalHptRegistryError(ValueError):
@@ -51,9 +46,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     pass
 
 
-def _construct_unique_mapping(
-    loader: _UniqueKeyLoader, node: yaml.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
+def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
     loader.flatten_mapping(node)
     mapping_by_key: dict[Any, Any] = {}
     for key, value in loader.construct_pairs(node, deep=deep):
@@ -132,17 +125,11 @@ def _validate_hospital_aliases(hospitals: list[dict[str, str]]) -> None:
             or canonical["cms_hpt_url"] != hospital["cms_hpt_url"]
         ):
             raise _registry_error("alias_of_invalid")
-        hospital.setdefault(
-            "locator_name", canonical.get("locator_name") or canonical["name"]
-        )
+        hospital.setdefault("locator_name", canonical.get("locator_name") or canonical["name"])
         if "locator_mrf_url" in canonical:
-            hospital.setdefault(
-                "locator_mrf_url", canonical["locator_mrf_url"]
-            )
+            hospital.setdefault("locator_mrf_url", canonical["locator_mrf_url"])
         if "fallback_mrf_url" in canonical:
-            hospital.setdefault(
-                "fallback_mrf_url", canonical["fallback_mrf_url"]
-            )
+            hospital.setdefault("fallback_mrf_url", canonical["fallback_mrf_url"])
 
 
 def _validated_hospital_entries(entry: Any, hospital_ids: set[str]) -> tuple[dict[str, str], ...]:
@@ -153,17 +140,10 @@ def _validated_hospital_entries(entry: Any, hospital_ids: set[str]) -> tuple[dic
         type(entry) is not dict
         or not _HOSPITAL_REQUIRED_FIELDS <= fields
         or len(fields & _HOSPITAL_ID_FIELDS) != 1
-        or fields
-        - _HOSPITAL_REQUIRED_FIELDS
-        - _HOSPITAL_ID_FIELDS
-        - _HOSPITAL_OPTIONAL_FIELDS
+        or fields - _HOSPITAL_REQUIRED_FIELDS - _HOSPITAL_ID_FIELDS - _HOSPITAL_OPTIONAL_FIELDS
     ):
         raise _registry_error("hospital_fields")
-    entry_ids = (
-        [entry["hospital_id"]]
-        if "hospital_id" in entry
-        else entry["hospital_ids"]
-    )
+    entry_ids = [entry["hospital_id"]] if "hospital_id" in entry else entry["hospital_ids"]
     if type(entry_ids) is not list or not entry_ids:
         raise _registry_error("hospital_ids_invalid")
     hospital_by_field = {
@@ -171,32 +151,18 @@ def _validated_hospital_entries(entry: Any, hospital_ids: set[str]) -> tuple[dic
         "cms_hpt_url": _validated_locator(entry["cms_hpt_url"]),
     }
     if "locator_name" in entry:
-        hospital_by_field["locator_name"] = _strict_text(
-            entry["locator_name"], "locator_name"
-        )
+        hospital_by_field["locator_name"] = _strict_text(entry["locator_name"], "locator_name")
     if "locator_mrf_url" in entry:
-        hospital_by_field["locator_mrf_url"] = _validated_mrf_selector(
-            entry["locator_mrf_url"]
-        )
+        hospital_by_field["locator_mrf_url"] = _validated_mrf_selector(entry["locator_mrf_url"])
     if "fallback_mrf_url" in entry:
-        hospital_by_field["fallback_mrf_url"] = _validated_http_url(
-            entry["fallback_mrf_url"], "fallback_mrf_url"
-        )
+        hospital_by_field["fallback_mrf_url"] = _validated_http_url(entry["fallback_mrf_url"], "fallback_mrf_url")
     if "alias_of" in entry:
-        hospital_by_field["alias_of"] = _validated_hospital_id(
-            entry["alias_of"], "alias_of"
-        )
+        hospital_by_field["alias_of"] = _validated_hospital_id(entry["alias_of"], "alias_of")
     validated_ids = tuple(map(_validated_hospital_id, entry_ids))
-    if len(set(validated_ids)) != len(validated_ids) or hospital_ids.intersection(
-        validated_ids
-    ):
+    if len(set(validated_ids)) != len(validated_ids) or hospital_ids.intersection(validated_ids):
         raise _registry_error("duplicate_hospital_id")
     hospital_ids.update(validated_ids)
-    implicit_canonical_id = (
-        validated_ids[0]
-        if "hospital_ids" in entry and "alias_of" not in entry
-        else None
-    )
+    implicit_canonical_id = validated_ids[0] if "hospital_ids" in entry and "alias_of" not in entry else None
     expanded_hospitals = []
     for hospital_id in validated_ids:
         expanded_hospital_by_field = {"hospital_id": hospital_id, **hospital_by_field}
@@ -241,9 +207,7 @@ def _load_hospital_hpt_registry_path(
 @lru_cache(maxsize=1)
 def _cached_hospital_hpt_registry() -> tuple[dict[str, str], ...]:
     try:
-        registry_sha256 = hashlib.sha256(
-            HOSPITAL_HPT_REGISTRY_PATH.read_bytes()
-        ).hexdigest()
+        registry_sha256 = hashlib.sha256(HOSPITAL_HPT_REGISTRY_PATH.read_bytes()).hexdigest()
     except OSError as exc:
         raise _registry_error("document_unreadable") from exc
     if registry_sha256 != EXPECTED_HOSPITAL_HPT_REGISTRY_SHA256:
@@ -260,14 +224,20 @@ def load_hospital_hpt_registry() -> tuple[dict[str, str], ...]:
     return tuple(dict(hospital) for hospital in _cached_hospital_hpt_registry())
 
 
-def hospital_hpt_registry_groups() -> tuple[tuple[dict[str, str], ...], ...]:
-    """Group reviewed aliases under one canonical hospital identity."""
+_DEFAULT_LOAD_HOSPITAL_HPT_REGISTRY = load_hospital_hpt_registry
+_GROUPS_CACHE_BY_SLOT: dict[str, tuple[tuple[dict[str, str], ...], tuple[tuple[Mapping[str, str], ...], ...]]] = {}
 
-    hospitals = load_hospital_hpt_registry()
-    groups_by_canonical_id: dict[str, list[dict[str, str]]] = {}
+
+def _build_registry_groups(
+    hospitals: tuple[Mapping[str, str], ...],
+    *,
+    freeze: bool,
+) -> tuple[tuple[Mapping[str, str], ...], ...]:
+    groups_by_canonical_id: dict[str, list[Mapping[str, str]]] = {}
     for hospital in hospitals:
         canonical_id = hospital.get("alias_of", hospital["hospital_id"])
-        groups_by_canonical_id.setdefault(canonical_id, []).append(hospital)
+        entry: Mapping[str, str] = MappingProxyType(dict(hospital)) if freeze else hospital
+        groups_by_canonical_id.setdefault(canonical_id, []).append(entry)
     return tuple(
         tuple(
             sorted(
@@ -277,6 +247,20 @@ def hospital_hpt_registry_groups() -> tuple[tuple[dict[str, str], ...], ...]:
         )
         for canonical_id in sorted(groups_by_canonical_id)
     )
+
+
+def hospital_hpt_registry_groups() -> tuple[tuple[Mapping[str, str], ...], ...]:
+    """Group reviewed aliases under one canonical hospital identity."""
+
+    if load_hospital_hpt_registry is _DEFAULT_LOAD_HOSPITAL_HPT_REGISTRY:
+        raw_registry = _cached_hospital_hpt_registry()
+        cached = _GROUPS_CACHE_BY_SLOT.get("current")
+        if cached is not None and cached[0] is raw_registry:
+            return cached[1]
+        groups = _build_registry_groups(raw_registry, freeze=True)
+        _GROUPS_CACHE_BY_SLOT["current"] = (raw_registry, groups)
+        return groups
+    return _build_registry_groups(load_hospital_hpt_registry(), freeze=False)
 
 
 @lru_cache(maxsize=1)
@@ -300,9 +284,7 @@ def warm_hospital_hpt_registry() -> None:
     _group_ids_by_hospital_id()
 
 
-def selected_hospital_hpt_registry(
-    params: dict[str, Any], *, runtime: bool = False
-) -> tuple[dict[str, str], ...]:
+def selected_hospital_hpt_registry(params: dict[str, Any], *, runtime: bool = False) -> tuple[dict[str, str], ...]:
     """Select one, a bounded set, or the complete reviewed registry."""
 
     allowed = _SELECTION_FIELDS | ({"run_id"} if runtime else set())
@@ -313,9 +295,7 @@ def selected_hospital_hpt_registry(
     hospital_id = str(params.get("hospital_id") or "").strip()
     hospital_ids_value = params.get("hospital_ids")
     includes_all_hospitals = params.get("all_hospitals") is True
-    scope_count = sum(
-        (bool(hospital_id), hospital_ids_value is not None, includes_all_hospitals)
-    )
+    scope_count = sum((bool(hospital_id), hospital_ids_value is not None, includes_all_hospitals))
     if scope_count != 1:
         raise _registry_error("selection_scope")
     hospitals = load_hospital_hpt_registry()
@@ -329,25 +309,18 @@ def selected_hospital_hpt_registry(
         ):
             raise _registry_error("hospital_ids_invalid")
         hospital_ids = tuple(
-            dict.fromkeys(
-                _strict_text(hospital_id_value, "hospital_id")
-                for hospital_id_value in hospital_ids_value
-            )
+            dict.fromkeys(_strict_text(hospital_id_value, "hospital_id") for hospital_id_value in hospital_ids_value)
         )
     else:
         hospital_ids = (hospital_id,)
     hospital_by_id = {hospital["hospital_id"]: hospital for hospital in hospitals}
     if any(hospital_id not in hospital_by_id for hospital_id in hospital_ids):
         raise _registry_error("hospital_id_unknown")
-    selected_canonical_ids = {
-        hospital_by_id[hospital_id].get("alias_of", hospital_id)
-        for hospital_id in hospital_ids
-    }
+    selected_canonical_ids = {hospital_by_id[hospital_id].get("alias_of", hospital_id) for hospital_id in hospital_ids}
     selected_hospitals = tuple(
         hospital
         for hospital in hospitals
-        if hospital.get("alias_of", hospital["hospital_id"])
-        in selected_canonical_ids
+        if hospital.get("alias_of", hospital["hospital_id"]) in selected_canonical_ids
     )
     if len(selected_hospitals) > MAX_HOSPITAL_HPT_SELECTION:
         raise _registry_error("hospital_ids_invalid")

@@ -60,6 +60,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ReadinessResponse'
+  /serving-epochs/:
+    get:
+      operationId: getServingEpochs
+      summary: Portable serving-epoch digests for public read domains
+      description: >-
+        Returns opaque 16-character hexadecimal digests derived from logical,
+        non-custody serving pointers for cache invalidation across hosts.
+      responses:
+        '200':
+          description: Current serving-epoch digests
+          headers:
+            Cache-Control:
+              description: Always set to `no-store`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServingEpochsResponse'
+        '503':
+          description: Serving-epoch metadata is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /provider-directory/entities/{kind}:
     parameters:
       - $ref: '#/components/parameters/DirectoryKind'
@@ -15758,6 +15783,77 @@ components:
             order:
               type: string
               enum: [asc, desc]
+    ServingEpochsResponse:
+      type: object
+      required:
+        - version
+        - epochs
+      properties:
+        version:
+          type: integer
+          enum:
+            - 1
+        epochs:
+          type: object
+          required:
+            - npi
+            - address
+            - provider_directory
+            - network_catalog
+            - plans
+            - pricing_claims
+            - drug_claims
+            - quality
+            - site_intelligence
+            - fhir_formulary
+            - hospital_prices
+            - pharmacies
+            - geo
+            - codes
+          properties:
+            npi:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            address:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            provider_directory:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            network_catalog:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            plans:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            pricing_claims:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            drug_claims:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            quality:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            site_intelligence:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            fhir_formulary:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            hospital_prices:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            pharmacies:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            geo:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+            codes:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+          additionalProperties: false
     HealthcheckResponse:
       type: object
       properties:
