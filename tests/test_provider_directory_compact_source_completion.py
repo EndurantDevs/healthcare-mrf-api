@@ -264,7 +264,8 @@ async def test_sample_is_deterministic_and_accounts_for_coverage(monkeypatch, ca
     sample_rows = [_resource(str(index)) for index in range(min(population, 2))]
     queries = []
 
-    async def selected(_connection, _tables, _dataset, query, *args):
+    async def selected(_connection, _tables, _dataset, query, *args, by_logical_key=False):
+        assert by_logical_key is True
         queries.append((query, args))
         async for resource in _stream(sample_rows):
             yield resource
@@ -388,6 +389,9 @@ async def test_compact_complete_skips_conflict_pass_and_rebuilds_proofs_for_post
     connection = SimpleNamespace(execute=AsyncMock())
     publisher = SimpleNamespace(connection=connection, policy=SimpleNamespace(schema="source_schema"))
     monkeypatch.setattr(compact_completion, "_prepare_relations", AsyncMock(return_value=binding_tables_by_root))
+    monkeypatch.setattr(
+        compact_completion, "_find_repeated_keys", AsyncMock(return_value=('"source_schema"."repeated_1"', True))
+    )
     monkeypatch.setattr(compact_completion, "_select_latest_aliases", AsyncMock())
     monkeypatch.setattr(compact_completion, "_conflicting_keys", conflicting_mock)
     monkeypatch.setattr(compact_completion, "_changed_resources", lambda *_args: _stream(()))
@@ -410,8 +414,96 @@ async def test_compact_complete_skips_conflict_pass_and_rebuilds_proofs_for_post
         conflicting_mock.assert_not_awaited()
         store_changed_mock.assert_not_awaited()
         rebuild_mock.assert_awaited_once()
+        connection.execute.assert_awaited_once_with('DROP TABLE "source_schema"."repeated_1"')
     else:
         conflicting_mock.assert_awaited_once()
         store_changed_mock.assert_awaited_once()
         rebuild_mock.assert_not_awaited()
-        connection.execute.assert_awaited_once_with('DROP TABLE "source_schema"."conflicts_1"')
+        assert [call.args[0] for call in connection.execute.await_args_list] == [
+            'DROP TABLE "source_schema"."conflicts_1"',
+            'DROP TABLE "source_schema"."repeated_1"',
+        ]
+
+
+@pytest.mark.asyncio
+async def test_compact_complete_skips_sort_and_conflicts_when_no_keys_repeat(monkeypatch):
+    binding_tables_by_root = {
+        root: {"schema": "source_schema", "name": "pdgs_" + "d" * 32 + "_" + suffix}
+        for root, suffix in {
+            **layout.TABLE_SUFFIXES,
+            "resource_output_aliases": "oa",
+            **{root: storage._SUFFIXES[root] for root in storage.RELATIONS},
+        }.items()
+    }
+    previous_by_field = {
+        "phase": "loading",
+        "identity": {"dataset_id": "dataset"},
+        "resets": {"*": 0},
+        "ordinal": 1,
+        "tables": {root: binding_tables_by_root[root] for root in layout.TABLE_SUFFIXES},
+    }
+    executed_calls = []
+
+    async def execute(statement, *arguments):
+        executed_calls.append((statement, arguments))
+        return "INSERT 0 0"
+
+    connection = SimpleNamespace(execute=execute, fetchval=AsyncMock(return_value="on"))
+    publisher = SimpleNamespace(connection=connection, policy=SimpleNamespace(schema="source_schema"))
+    conflicting_mock = AsyncMock()
+    store_changed_mock = AsyncMock()
+    monkeypatch.setattr(compact_completion, "_prepare_relations", AsyncMock(return_value=binding_tables_by_root))
+    monkeypatch.setattr(compact_completion, "_conflicting_keys", conflicting_mock)
+    monkeypatch.setattr(compact_completion, "_store_changed_resources", store_changed_mock)
+    monkeypatch.setattr(compact_completion, "_finish_indexes", AsyncMock())
+    monkeypatch.setattr(compact_completion, "validate_storage", AsyncMock())
+    monkeypatch.setattr(compact_completion, "validate_output", AsyncMock())
+    monkeypatch.setattr(completion, "_uses_latest_observation_merge", lambda *_args: False)
+    monkeypatch.setattr(storage, "_validate_binding", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(storage, "_store", AsyncMock())
+
+    await compact_completion.complete(
+        publisher, previous_by_field, SimpleNamespace(dataset_id="dataset"), SimpleNamespace()
+    )
+    conflicting_mock.assert_not_awaited()
+    store_changed_mock.assert_not_awaited()
+    output_inserts = [sql for sql, _ in executed_calls if "_oa" in sql and sql.startswith("INSERT INTO ")]
+    assert len(output_inserts) == 1
+    assert "DISTINCT ON" not in output_inserts[0]
+    assert "ORDER BY" not in output_inserts[0]
+    assert "dataset_id=$3" in output_inserts[0]
+    assert any(sql.startswith('DROP TABLE "source_schema"."compact_repeated_') for sql, _ in executed_calls)
+
+
+@pytest.mark.asyncio
+async def test_finish_indexes_omits_redundant_type_and_payload_hash_indexes(monkeypatch):
+    executed_statements = []
+
+    async def execute(statement, *arguments):
+        executed_statements.append(statement)
+
+    tables_by_root = {
+        root: {"schema": "source_schema", "name": "pdgs_" + "e" * 32 + "_" + suffix}
+        for root, suffix in {
+            **layout.TABLE_SUFFIXES,
+            "resource_output_aliases": "oa",
+            storage.WITNESS: "w",
+        }.items()
+    }
+    monkeypatch.setattr(completion, "_indexes", AsyncMock())
+    monkeypatch.setattr(storage, "refresh_statistics", AsyncMock())
+    await compact_completion._finish_indexes(
+        SimpleNamespace(execute=execute),
+        SimpleNamespace(schema="source_schema"),
+        {"tables": tables_by_root},
+    )
+    index_statements = [sql for sql in executed_statements if sql.startswith("CREATE INDEX ")]
+    assert len(index_statements) == 3
+    assert all("(payload_hash)" not in sql for sql in index_statements)
+    assert all(
+        'ON "source_schema"."pdgs_' + "e" * 32 + '_oa" (resource_type,resource_id)' not in sql
+        for sql in index_statements
+    )
+    assert any('COLLATE "C"' in sql for sql in index_statements)
+    assert any("InsurancePlan" in sql for sql in index_statements)
+    assert any("npi_text" in sql for sql in index_statements)

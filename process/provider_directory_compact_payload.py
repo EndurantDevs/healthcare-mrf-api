@@ -1200,7 +1200,7 @@ async def read_compact_payload_page(connection, tables, dataset_id, *, after=(""
     return await read_compact_payload_keys(connection, tables, dataset_id, selected)
 
 
-async def read_compact_payload_keys(connection, tables, dataset_id, selected):
+async def read_compact_payload_keys(connection, tables, dataset_id, selected, *, by_logical_key=False):
     """Reconstruct an already selected bounded physical-locator page."""
     _require(connection.is_in_transaction(), "transaction_required")
     _require(0 < len(selected) <= candidate.COPY_MAX_ROWS, "read_limit")
@@ -1208,15 +1208,35 @@ async def read_compact_payload_keys(connection, tables, dataset_id, selected):
         candidate.COPY_FRAME_BYTES + sum(key["read_bytes"] for key in selected) <= candidate.COPY_MAX_BYTES,
         "read_row_too_large",
     )
+    if by_logical_key:
+        join_sql = (
+            "JOIN unnest($2::text[],$3::text[],$4::bigint[],$5::integer[]) "
+            "k(resource_type,resource_id,batch_ordinal,row_ordinal) "
+            "ON (a.dataset_id,a.resource_type,a.resource_id)=($1,k.resource_type,k.resource_id) "
+            "AND a.batch_ordinal=k.batch_ordinal AND a.row_ordinal=k.row_ordinal"
+        )
+        arguments = (
+            dataset_id,
+            [key["resource_type"] for key in selected],
+            [key["resource_id"] for key in selected],
+            [key["batch_ordinal"] for key in selected],
+            [key["row_ordinal"] for key in selected],
+        )
+    else:
+        join_sql = (
+            "JOIN unnest($2::bigint[],$3::integer[]) k(batch_ordinal,row_ordinal) "
+            "ON (a.dataset_id,a.batch_ordinal,a.row_ordinal)=($1,k.batch_ordinal,k.row_ordinal)"
+        )
+        arguments = (
+            dataset_id,
+            [key["batch_ordinal"] for key in selected],
+            [key["row_ordinal"] for key in selected],
+        )
     resource_records = await connection.fetch(
-        f"WITH selected AS MATERIALIZED (SELECT a.* FROM {tables.relation('aliases')} a "
-        "JOIN unnest($2::bigint[],$3::integer[]) k(batch_ordinal,row_ordinal) "
-        "ON (a.dataset_id,a.batch_ordinal,a.row_ordinal)=($1,k.batch_ordinal,k.row_ordinal)) "
+        f"WITH selected AS MATERIALIZED (SELECT a.* FROM {tables.relation('aliases')} a {join_sql}) "
         "SELECT * FROM (" + compact_resource_sql(tables, observations=True, alias_cte="selected") + ") logical "
         'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",batch_ordinal,row_ordinal',
-        dataset_id,
-        [key["batch_ordinal"] for key in selected],
-        [key["row_ordinal"] for key in selected],
+        *arguments,
     )
     _require(len(resource_records) == len(selected), "read_rows_missing")
     return resource_records

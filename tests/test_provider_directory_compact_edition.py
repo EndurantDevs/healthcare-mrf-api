@@ -104,3 +104,25 @@ async def test_bad_read_context_refuses_before_query():
             driver, tables, "dataset", resource_types=("PractitionerRole",), page_bytes=4096
         )
     driver.fetch.assert_not_awaited()
+
+
+async def test_edition_and_catalog_reads_join_on_logical_primary_key():
+    driver = connection()
+    key_by_field = dict(
+        resource_type="PractitionerRole", resource_id="r-1", batch_ordinal=3, row_ordinal=2, read_bytes=128
+    )
+    tables = compact.CompactPayloadTables("published", "aliases", "sets", "blocks")
+    driver.fetch.return_value = [{"resource_id": "r-1"}]
+    await compact.read_compact_payload_keys(driver, tables, "dataset", [key_by_field], by_logical_key=True)
+    logical_sql = driver.fetch.await_args.args[0]
+    assert "(a.dataset_id,a.resource_type,a.resource_id)=($1,k.resource_type,k.resource_id)" in logical_sql
+    assert driver.fetch.await_args.args[1:] == ("dataset", ["PractitionerRole"], ["r-1"], [3], [2])
+
+    driver.fetch.reset_mock()
+    driver.fetch.side_effect = [[key_by_field], [{"resource_id": "r-1"}]]
+    await edition.compact_catalog_page(
+        driver, tables, "dataset", resource_types=("PractitionerRole",), after=("", ""), page_rows=10, page_bytes=4096
+    )
+    catalog_sql = driver.fetch.await_args_list[1].args[0]
+    assert "(a.dataset_id,a.resource_type,a.resource_id)=($1,k.resource_type,k.resource_id)" in catalog_sql
+    assert driver.fetch.await_args_list[1].args[1:] == ("dataset", ["PractitionerRole"], ["r-1"], [3], [2])

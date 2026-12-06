@@ -1460,8 +1460,10 @@ async def _validate_frozen_source_handoff(connection, directory, handoff, *, pro
     if document["contract"] == storage.NAMED_COMPACT_CONTRACT:
         from process import provider_directory_compact_source_completion as compact_completion
 
-        await compact_completion.validate_storage(connection, policy, document)
-        await compact_completion.validate_output_structure(connection, policy, document)
+        verified_flag = await compact_completion._call_validate_storage(connection, policy, document)
+        await compact_completion.validate_output_structure(
+            connection, policy, document, selected_verified=bool(verified_flag)
+        )
     stored = await _frozen_content_proof(connection, directory, policy, document, header)
     await _relationships(connection, policy, document)
     await _every_row(connection, policy, document["tables"][storage.WITNESS]["name"], WITNESS_COLUMNS, _witness)

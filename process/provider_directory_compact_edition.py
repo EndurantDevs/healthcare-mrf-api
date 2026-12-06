@@ -125,12 +125,16 @@ async def compact_edition_page(
         page_bytes=page_bytes,
         npi=npi,
     )
-    return await compact.read_compact_payload_keys(connection, tables, dataset_id, selected) if selected else []
+    return (
+        await compact.read_compact_payload_keys(connection, tables, dataset_id, selected, by_logical_key=True)
+        if selected
+        else []
+    )
 
 
 async def compact_catalog_page(connection, tables, dataset_id, *, resource_types, after, page_rows, page_bytes):
     """Keep the catalog's JSONB normalization after bounding physical keys and bytes."""
-    selected = await _edition_page_keys(
+    selected_keys = await _edition_page_keys(
         connection,
         tables,
         dataset_id,
@@ -139,20 +143,24 @@ async def compact_catalog_page(connection, tables, dataset_id, *, resource_types
         page_rows=page_rows,
         page_bytes=page_bytes,
     )
-    if not selected:
+    if not selected_keys:
         return []
     resources = compact.compact_resource_sql(tables, observations=True, alias_cte="selected")
-    rows = await connection.fetch(
-        f"WITH selected AS MATERIALIZED (SELECT * FROM {tables.relation('aliases')} "
-        "WHERE dataset_id=$1 AND (batch_ordinal,row_ordinal) IN "
-        "(SELECT * FROM unnest($2::bigint[],$3::integer[]))) "
+    catalog_rows = await connection.fetch(
+        f"WITH selected AS MATERIALIZED (SELECT a.* FROM {tables.relation('aliases')} a "
+        "JOIN unnest($2::text[],$3::text[],$4::bigint[],$5::integer[]) "
+        "k(resource_type,resource_id,batch_ordinal,row_ordinal) "
+        "ON (a.dataset_id,a.resource_type,a.resource_id)=($1,k.resource_type,k.resource_id) "
+        "AND a.batch_ordinal=k.batch_ordinal AND a.row_ordinal=k.row_ordinal) "
         "SELECT r.resource_type,r.resource_id,r.payload_hash,r.payload_json::jsonb::text AS payload_json,"
         f"a.read_bytes AS row_bytes FROM ({resources}) r JOIN selected a "
         "USING(dataset_id,batch_ordinal,row_ordinal) "
         'ORDER BY r.resource_type COLLATE "C",r.resource_id COLLATE "C"',
         dataset_id,
-        [key["batch_ordinal"] for key in selected],
-        [key["row_ordinal"] for key in selected],
+        [entry["resource_type"] for entry in selected_keys],
+        [entry["resource_id"] for entry in selected_keys],
+        [entry["batch_ordinal"] for entry in selected_keys],
+        [entry["row_ordinal"] for entry in selected_keys],
     )
-    _require(len(rows) == len(selected), "read_rows_missing")
-    return rows
+    _require(len(catalog_rows) == len(selected_keys), "read_rows_missing")
+    return catalog_rows
