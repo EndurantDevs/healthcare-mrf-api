@@ -2,7 +2,22 @@
 
 """Bounded dataset selection for Provider Directory source scopes."""
 
-from sqlalchemy import Integer, String, and_, any_, case, cast, column, func, or_, select, true, values
+from sqlalchemy import (
+    TIMESTAMP,
+    Integer,
+    String,
+    and_,
+    any_,
+    case,
+    cast,
+    column,
+    func,
+    literal_column,
+    or_,
+    select,
+    true,
+    values,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
 from db.models import ProviderDirectoryEndpointDataset, ProviderDirectorySource, db
@@ -31,6 +46,7 @@ def named_source_dataset_records(records, editions):
             **edition.header,
             "publication_metadata": edition.header["publication_metadata_json"],
             "current_source_ids": edition.source_ids,
+            "last_probed_at": getattr(edition, "last_probed_at", None),
         }
         for edition in editions
     ]
@@ -160,6 +176,7 @@ def _bound_source_endpoint_ids(source_ids, *, current_published_only):
 def _source_scope_dataset_statement(
     source_ids,
     current_source_ids,
+    last_probed_at,
     *,
     current_published_only=False,
     other_profile_source_ids=(),
@@ -192,6 +209,7 @@ def _source_scope_dataset_statement(
             dataset_model.resource_count.label("resource_count"),
             publication_metadata.label("publication_metadata"),
             current_source_ids.label("current_source_ids"),
+            last_probed_at.label("last_probed_at"),
         )
         .join(catalog_metadata, true())
         .where(
@@ -216,11 +234,32 @@ def _source_scope_dataset_statement(
     )
 
 
+def _endpoint_last_probed_at_subquery(dataset_model, source_model, *, current_published_only):
+    """Read max(last_probed_at) via JSONB projection so pre-upgrade source tables remain readable."""
+    probed_source = source_model.__table__.alias("probed_source")
+    probed_endpoint_id = _source_endpoint_id(
+        probed_source.c,
+        current_published_only=current_published_only,
+    )
+    probed_timestamp = cast(
+        func.nullif(func.to_jsonb(literal_column("probed_source")).op("->>")("last_probed_at"), ""),
+        TIMESTAMP,
+    )
+    return (
+        select(func.max(probed_timestamp))
+        .select_from(probed_source)
+        .where(probed_endpoint_id == dataset_model.endpoint_id)
+        .correlate(dataset_model)
+        .scalar_subquery()
+    )
+
+
 def _source_local_dataset_statement(
     source_id_groups,
     *,
     current_published_only=False,
 ):
+    """Build the bounded source-local dataset selection statement across requested source groups."""
     dataset_model = ProviderDirectoryEndpointDataset
     source_model = ProviderDirectorySource
     source_endpoint_id = _source_endpoint_id(
@@ -233,11 +272,17 @@ def _source_local_dataset_statement(
         .correlate(dataset_model)
         .scalar_subquery()
     )
+    last_probed_at = _endpoint_last_probed_at_subquery(
+        dataset_model,
+        source_model,
+        current_published_only=current_published_only,
+    )
     profile_source_ids = {source_id for source_ids in source_id_groups for source_id in source_ids}
     if len(source_id_groups) == 1:
         return _source_scope_dataset_statement(
             cast(list(next(iter(source_id_groups))), ARRAY(String)),
             current_source_ids,
+            last_probed_at,
             current_published_only=current_published_only,
             other_profile_source_ids=cast([], ARRAY(String)),
         )
@@ -256,6 +301,7 @@ def _source_local_dataset_statement(
         _source_scope_dataset_statement(
             source_scopes.c.source_ids,
             current_source_ids,
+            last_probed_at,
             current_published_only=current_published_only,
             other_profile_source_ids=source_scopes.c.other_profile_source_ids,
         )

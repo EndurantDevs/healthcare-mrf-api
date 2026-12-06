@@ -711,7 +711,17 @@ def _fake_stats_manifests():
     return cid, schema_name, pre_g8_manifest, g8_manifest
 
 
-async def _fake_stats_reader(_driver, manifest, query, *, excluded_network_ids=(), control_schema=None):
+async def _fake_stats_reader(
+    _driver,
+    manifest,
+    query,
+    *,
+    excluded_network_ids=(),
+    control_schema=None,
+    include_freshness=None,
+):
+    effective_freshness = query.include_freshness if include_freshness is None else include_freshness
+    assert effective_freshness is False
     if excluded_network_ids and any(nid in excluded_network_ids for nid in query.network_ids):
         raise NetworkStatsDenied("denied")
     if control_schema is not None and 999999 in query.network_ids:

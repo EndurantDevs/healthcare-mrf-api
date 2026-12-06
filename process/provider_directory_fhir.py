@@ -100,6 +100,8 @@ from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
 from process import provider_directory_highmark as highmark
 from process import provider_directory_import_completion as import_completion_policy
+from process import provider_directory_incremental_baseline as incremental_baseline
+from process import provider_directory_incremental_probe as incremental_probe
 from process import provider_directory_kaiser as kaiser
 from process import provider_directory_leaf_census as leaf_census
 from process import provider_directory_molina as molina
@@ -135,6 +137,7 @@ from process import provider_directory_selecthealth as selecthealth
 from process import provider_directory_serving_recovery as serving_recovery
 from process import provider_directory_source_proxy as source_proxy
 from process import provider_directory_source_selection as source_selection
+from process import provider_directory_subset_coverage as subset_coverage
 from process import provider_directory_time_partition as time_partition
 from process import provider_directory_timestamp_recovery as timestamp_recovery
 from process import provider_directory_uhc_scan as uhc_scan
@@ -44904,6 +44907,7 @@ class _BulkOutputStreamContext:
         expected_content_length=None,
     )
     requires_access_token: bool | None = None
+    bulk_observation: Any | None = None
 
 
 @dataclass
@@ -45037,6 +45041,10 @@ async def _read_bulk_output_response(
     if expected_length is not None and state.processed_bytes != expected_length:
         return state.result("bulk_export_output_length_mismatch")
     await state.flush_pending_rows(state.processed_bytes)
+    if state.context.bulk_observation is not None and state.context.resume_options.resume_offset == 0:
+        incremental_baseline.observe_http_bulk_headers(
+            state.context.bulk_observation, response, state.rows_fetched, resource_type=state.context.resource_type
+        )
     return state.result(None)
 
 
@@ -45654,6 +45662,9 @@ async def _finalize_checkpointed_bulk_outputs(
             output_checkpoints,
             error=final_error,
         )
+    bulk_diag_by_field = incremental_baseline.bulk_checkpoints_diagnostic(
+        output_checkpoints, _stored_bulk_output_validator, resource_type=identity.resource_type
+    )
     try:
         await options.ownership_probe()
         await _complete_bulk_export_checkpoint(
@@ -45667,11 +45678,14 @@ async def _finalize_checkpointed_bulk_outputs(
             output_checkpoints,
             error=str(exc),
         )
-    return _checkpointed_bulk_stream_result(
-        options,
-        stream_state,
-        output_checkpoints,
-        is_complete=True,
+    return replace(
+        _checkpointed_bulk_stream_result(
+            options,
+            stream_state,
+            output_checkpoints,
+            is_complete=True,
+        ),
+        fetch_diagnostic=bulk_diag_by_field,
     )
 
 
@@ -46455,16 +46469,18 @@ def _legacy_bulk_export_result(
     polls: int,
     *,
     has_next_url_remaining: bool | None = None,
+    fetch_diagnostic: dict[str, Any] | None = None,
 ) -> ResourceFetchResult:
     """Build the legacy bulk result without changing its accounting contract."""
 
+    is_complete = not stream_state.error and not stream_state.row_limit_reached
     return ResourceFetchResult(
         model=model,
         rows=stream_state.retained_resource_rows,
         rows_fetched=stream_state.rows_fetched_this_run,
         rows_written=stream_state.rows_written_this_run,
         pages_fetched=stream_state.outputs_processed + polls,
-        complete=not stream_state.error and not stream_state.row_limit_reached,
+        complete=is_complete,
         row_limit_reached=stream_state.row_limit_reached,
         page_limit_reached=False,
         hard_page_limit_reached=False,
@@ -46473,6 +46489,7 @@ def _legacy_bulk_export_result(
         ),
         error=stream_state.error,
         fetch_mode="bulk_export",
+        fetch_diagnostic=fetch_diagnostic if is_complete else None,
     )
 
 
@@ -46603,6 +46620,7 @@ async def _collect_legacy_bulk_export_outputs(
     """Collect legacy output rows while preserving bounded-stop semantics."""
 
     stream_state = BulkExportStreamState()
+    bulk_observation = incremental_baseline.CollectionScanObservation(mode="bulk_etag")
     for output_url in output_urls:
         remaining_limit = (
             max(0, per_resource_limit - stream_state.rows_fetched_this_run) if per_resource_limit > 0 else 0
@@ -46610,6 +46628,7 @@ async def _collect_legacy_bulk_export_outputs(
         batch_rows, fetched, written, limited, error = await stream_output(
             output_url,
             per_resource_limit=remaining_limit,
+            bulk_observation=bulk_observation,
         )
         stream_state.outputs_processed += 1
         _bulk_export_log(
@@ -46632,7 +46651,12 @@ async def _collect_legacy_bulk_export_outputs(
             break
     if stream_state.error and stream_state.rows_fetched_this_run == 0 and stream_state.rows_written_this_run == 0:
         return None
-    return _legacy_bulk_export_result(model, stream_state, polls)
+    return _legacy_bulk_export_result(
+        model,
+        stream_state,
+        polls,
+        fetch_diagnostic={"incremental_observation": bulk_observation.to_diagnostic_dict()},
+    )
 
 
 async def _fetch_legacy_bulk_export_resource_rows(
@@ -51742,6 +51766,7 @@ async def _fetch_resource_rows(
         )
     partition_error_count = 0
     url: str | None = None
+    incremental_obs = incremental_baseline.CollectionScanObservation()
     page_prefetch_state = RestPagePrefetchState()
     is_page_prefetch_eligible = bool(pending_start_urls) and _is_rest_page_prefetch_eligible(
         source_record,
@@ -52303,6 +52328,7 @@ async def _fetch_resource_rows(
             entries = await source_selection.page_entries(
                 sys.modules[__name__], source_record, resource_type, response_payload, url, row_batch_handler, run_id
             )
+            incremental_obs.observe_bundle_payload(response_payload)
             current_version_next_link: str | None = None
             current_version_resolved_next_url: str | None = None
             current_version_continuation_identity: str | None = None
@@ -52392,6 +52418,7 @@ async def _fetch_resource_rows(
                     continue
                 rows_fetched += 1
                 fetch_counts_by_name["attempt_rows_fetched"] += 1
+                incremental_obs.observe_parsed_resource(parsed_resource_row)
                 if retain_rows:
                     retained_resource_rows.append(parsed_resource_row)
                 if row_batch_handler:
@@ -52742,7 +52769,13 @@ async def _fetch_resource_rows(
         fetch_diagnostic=(
             {**timestamp_proof, "transport": fetch_diagnostic}
             if timestamp_proof is not None
-            else current_version_proof_by_field or caresource_proof_by_field or fetch_diagnostic
+            else current_version_proof_by_field
+            or caresource_proof_by_field
+            or incremental_baseline.merge_rest_scan_diagnostic(
+                fetch_diagnostic,
+                incremental_obs,
+                is_eligible_single_pass=bool(is_complete and resumed_pages_processed == 0 and not is_partitioned_fetch),
+            )
         ),
         pagination_cooldown_retries=pagination_cooldown_retries,
         pagination_cooldown_wait_seconds=pagination_cooldown_wait_seconds,
@@ -63983,6 +64016,7 @@ def _dataset_validation_metadata(
         **content_proof_metadata_by_key,
         **replay_metadata,
         **coverage_metadata,
+        **incremental_baseline.candidate_metadata(candidate, diagnostics, content_proof),
     )
     return _with_subset_admission_summary(metadata, candidate, content_proof)
 
@@ -63993,91 +64027,21 @@ def _subset_resource_coverage_map(
     twin_state: str = "pending_matching_reviewed_root",
 ) -> dict[str, Any]:
     """Return sanitized terminal coverage for every reviewed family."""
-
-    coverage_by_resource: dict[str, Any] = {}
-    for resource_type in SERVER_ISSUED_SUBSET_RESOURCE_TYPES:
-        diagnostic = diagnostics.get(resource_type)
-        proof = diagnostic.get("server_issued_subset_completeness") if isinstance(diagnostic, Mapping) else None
-        coverage = _server_issued_subset_coverage(proof)
-        if coverage is None:
-            raise RuntimeError("provider_directory_subset_coverage_invalid")
-        coverage["twin_state"] = twin_state
-        coverage_by_resource[resource_type] = coverage
-    return coverage_by_resource
+    return subset_coverage.subset_resource_coverage_map(
+        sys.modules[__name__],
+        diagnostics,
+        twin_state=twin_state,
+    )
 
 
 def _subset_unresolved_relation_counts(
     relation_proof_by_name: Mapping[str, Any],
 ) -> dict[str, int]:
     """Return exact missing-target counts only after relation validation."""
-
-    unresolved_by_relation: dict[str, int] = {}
-    for relation_name in (
-        PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY,
-        PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY,
-    ):
-        relation_proof = relation_proof_by_name.get(relation_name)
-        if not isinstance(relation_proof, Mapping):
-            unresolved_by_relation = {}
-            break
-        unresolved_count = relation_proof.get("unresolved_reference_count")
-        if type(unresolved_count) is not int or unresolved_count < 0:
-            raise RuntimeError("provider_directory_subset_coverage_invalid")
-        unresolved_by_relation[relation_name] = unresolved_count
-    return unresolved_by_relation
-
-
-def _subset_aggregate_coverage_counts(
-    resources: Mapping[str, Mapping[str, Any]],
-) -> dict[str, int]:
-    return {
-        count_name: sum(resource[count_name] for resource in resources.values())
-        for count_name in (
-            "advertised_pre",
-            "advertised_post",
-            "returned_unique",
-            "deficit",
-        )
-    }
-
-
-def _subset_dataset_coverage(
-    candidate: EndpointDatasetCandidate,
-    diagnostics: Mapping[str, Any],
-    completion_proof: Mapping[str, Any],
-    completion_sha256: str,
-    relation_proof_by_name: Mapping[str, Any],
-    verification_metadata: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Build the sealed safe coverage object from validated proof inputs."""
-
-    is_single_root = bool(
-        candidate.reviewed_root_policy is not None and not candidate.reviewed_root_policy.is_twin_root_required
+    return subset_coverage.subset_unresolved_relation_counts(
+        sys.modules[__name__],
+        relation_proof_by_name,
     )
-    coverage_by_resource = _subset_resource_coverage_map(
-        diagnostics,
-        twin_state=("not_required" if is_single_root else "pending_matching_reviewed_root"),
-    )
-    unresolved_by_relation = _subset_unresolved_relation_counts(relation_proof_by_name)
-    twin_verification = verification_metadata.get(TWIN_ROOT_VERIFICATION_METADATA_KEY)
-    twin_state = twin_verification.get("result") if isinstance(twin_verification, Mapping) else "not_required"
-    resources = completion_proof["resources"]
-    return {
-        "cutoff": completion_proof["cutoff"],
-        "scope": "server_issued_traversal_subset",
-        **_subset_aggregate_coverage_counts(resources),
-        "resources": coverage_by_resource,
-        "traversal_complete": True,
-        "twin_state": twin_state,
-        "proof_sha256": completion_sha256,
-        "unresolved_reference_count": (sum(unresolved_by_relation.values()) if unresolved_by_relation else None),
-        "unresolved_reference_counts": (
-            dict(sorted(unresolved_by_relation.items())) if unresolved_by_relation else None
-        ),
-        "missing_target_semantics": "preserved_not_synthesized",
-        "absence_semantics": "unknown_under_subset",
-        "publication_state_at_completion": "not_published",
-    }
 
 
 def _subset_dataset_coverage_metadata(
@@ -64088,23 +64052,14 @@ def _subset_dataset_coverage_metadata(
     verification_metadata: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Summarize honest subset coverage without asserting absent resources."""
-
-    if candidate.completion_proof_required_version is None:
-        return {}
-    completion_proof = content_proof.completion_proof
-    completion_sha256 = content_proof.completion_proof_sha256
-    if not isinstance(completion_proof, Mapping) or not completion_sha256:
-        raise RuntimeError("provider_directory_subset_coverage_invalid")
-    return {
-        SERVER_ISSUED_SUBSET_COVERAGE_KEY: _subset_dataset_coverage(
-            candidate,
-            diagnostics,
-            completion_proof,
-            completion_sha256,
-            relation_proof_by_name,
-            verification_metadata,
-        )
-    }
+    return subset_coverage.subset_dataset_coverage_metadata(
+        sys.modules[__name__],
+        candidate,
+        diagnostics,
+        content_proof,
+        relation_proof_by_name,
+        verification_metadata,
+    )
 
 
 async def _store_dataset_validation_state(
@@ -66072,6 +66027,26 @@ async def _import_resources(
         group_resume_required = set() if pagination_resume_required is not None else None
         if _is_validated_uhc_official_source_group(source_records):
             return await import_one_group(source_records, group_resume_required)
+        source_records, unchanged_group_result = await incremental_probe.resolve_group_incremental_execution(
+            sys.modules[__name__],
+            source_records,
+            resources,
+            incremental_probe.planning_options_from_task(
+                cancel_task,
+                defer_typed_materialization=defer_typed_materialization,
+                stale_cleanup=stale_cleanup,
+                per_resource_limit=per_resource_limit,
+                page_limit=page_limit,
+                linked_resource_limit=linked_resource_limit,
+                bulk_export=bulk_export,
+                timeout=timeout,
+            ),
+            run_id=run_id,
+            resource_completion_by_type=resource_completion,
+            cancel_ctx=cancel_ctx,
+        )
+        if unchanged_group_result is not None:
+            return unchanged_group_result
         prepared_source_records, candidate = await _prepare_resource_import_source_group(
             source_records,
             resources,
@@ -67503,6 +67478,9 @@ async def process_provider_directory_fhir_data(
         or _clean_text(os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV))
         or _clean_text(os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV))
     )
+    if "force_reimport" in task and type(task["force_reimport"]) is not bool:
+        raise ValueError("provider_directory_force_reimport_invalid")
+    is_force_reimport = bool(task.get("force_reimport", False))
     full_refresh = bool(task.get("full_refresh", False))
     default_resource_limit = 1 if test_mode else (0 if full_refresh else 25)
     default_page_limit = 1 if test_mode else (0 if full_refresh else 3)
@@ -68205,6 +68183,22 @@ async def process_provider_directory_fhir_data(
             if not source_local_ids and len(importable) == 1:
                 source_id = _clean_text(importable[0].get("source_id"))
                 source_local_ids = [source_id] if source_id is not None else []
+            importable_ids = sorted(
+                {
+                    _clean_text(src_rec.get("source_id"))
+                    for src_rec in importable
+                    if _clean_text(src_rec.get("source_id"))
+                }
+            )
+            incremental_baseline.apply_run_update_check_metrics(
+                metrics_by_key, ctx, source_ids=importable_ids or source_local_ids, force_reimport=is_force_reimport
+            )
+            checked_id_set = set((ctx.get("context") or {}).get("audit", {}).get("unchanged_checked_source_ids") or ())
+            unstamped_ids = [sid for sid in importable_ids if sid not in checked_id_set]
+            if unstamped_ids:
+                await incremental_baseline.record_source_update_check_timestamp(
+                    db, _schema(), unstamped_ids, run_id=run_id
+                )
             # Detached candidates resolve followups only after protected publication.
             if not metrics_by_key.get("source_candidate_handoffs"):
                 profile_followup = await _source_local_profile_followup_if_current(
@@ -68311,6 +68305,7 @@ class _ProviderDirectoryFhirCommandOptions:
     publish_artifacts_targets: list[str] | tuple[str, ...] | str | None = None
     publish_corroboration: bool | None = None
     full_refresh: bool = False
+    force_reimport: bool = False
     stale_cleanup: bool | None = None
     publish_artifacts: bool | None = None
     publish_after_acquisition: bool = False

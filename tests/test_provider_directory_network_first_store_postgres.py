@@ -676,6 +676,14 @@ async def test_compact_edition_read_keeps_bindings_and_source_aliases(graph, pub
     )
     assert binding.header["publication_metadata_json"] == {"source_ids": list(binding.source_ids)}
     assert full_edition.header["publication_metadata_json"] == published_graph.metadata
+    assert full_edition.last_probed_at is None
+    await connection.execute(f'ALTER TABLE "{catalog}".provider_directory_source ADD COLUMN last_probed_at timestamp')
+    await connection.execute(
+        f"UPDATE \"{catalog}\".provider_directory_source SET last_probed_at = TIMESTAMP '2026-12-06 16:00:00'"
+    )
+    async with connection.transaction(isolation="repeatable_read", readonly=True):
+        (probed_edition,) = await named.named_current_editions(connection, catalog)
+    assert probed_edition.last_probed_at.isoformat() == "2026-12-06T16:00:00"
 
 
 async def test_followup_reads_exact_named_header_with_absent_or_stale_legacy_header(graph, published_graph):
