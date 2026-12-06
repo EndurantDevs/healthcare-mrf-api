@@ -1911,6 +1911,9 @@ at reference closure. Collection searches omit most `Location` rows that roles
 reference while instance reads still return them, so every referenced
 `Practitioner`, `Organization` and `Location` missing from the completed scans
 is read by id; a `403` or `429` response stops the closure instead of retrying.
+Collection searches also return most `Practitioner` NPIs in `identifier.id`
+instead of `identifier.value`; a ten-digit NPI found there is copied to `value`
+before the resource is parsed.
 
 The Alliant Health Plans (`alliant`) public 1upHealth Plan-Net FHIR R4
 directory at `/r4/public` uses the same `R8` cursor contract with

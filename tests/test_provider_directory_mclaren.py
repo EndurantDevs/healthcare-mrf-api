@@ -72,6 +72,34 @@ def test_mclaren_practitioner_role_gets_canonical_network_and_native_is_preserve
     assert mclaren.normalize_resource_and_url("pdfhir_other", role_by_field, None)[0] is role_by_field
 
 
+def test_mclaren_practitioner_npi_published_in_identifier_id_is_restored():
+    """Search pages carry most NPIs in identifier.id; the parsed Practitioner must still get its NPI."""
+    npi_system = "http://hl7.org/fhir/sid/us-npi"
+    searched_by_field = {
+        "resourceType": "Practitioner",
+        "id": "SyntheticPrac0000000000001x1up",
+        "identifier": [
+            {"system": npi_system, "id": "1234567893", "type": {"coding": [{"code": "NPI"}]}},
+            {"system": mclaren.IDENTIFIER_SYSTEM, "use": "usual", "value": "P00000001"},
+        ],
+    }
+    normalized, _ = importer.source_selection.normalize_resource_and_url(mclaren.SOURCE_ID, searched_by_field, None)
+    assert normalized["identifier"][0] == {**searched_by_field["identifier"][0], "value": "1234567893"}
+    assert normalized["identifier"][1] is searched_by_field["identifier"][1]
+    assert "value" not in searched_by_field["identifier"][0]
+    _, parsed = importer.parse_fhir_resource(mclaren.SOURCE_ID, searched_by_field, run_id="run-mclaren")
+    assert parsed["npi"] == 1234567893
+
+    for untouched in (
+        {**searched_by_field, "identifier": [{"system": npi_system, "value": "1234567893", "id": "0000000000"}]},
+        {**searched_by_field, "identifier": [{"system": npi_system, "id": "not-an-npi"}]},
+        {**searched_by_field, "identifier": [{"system": mclaren.IDENTIFIER_SYSTEM, "id": "1234567893"}]},
+        {"resourceType": "Practitioner", "id": "p"},
+    ):
+        assert mclaren.normalize_resource_and_url(mclaren.SOURCE_ID, untouched, None)[0] is untouched
+    assert mclaren.normalize_resource_and_url("pdfhir_other", searched_by_field, None)[0] is searched_by_field
+
+
 def _closure_setup(monkeypatch, fetch):
     carrier_source = _mclaren_source(monkeypatch)
     carrier_source["_endpoint_dataset_id"] = "dataset-mclaren-1"
