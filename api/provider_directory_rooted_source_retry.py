@@ -416,6 +416,66 @@ def _is_bcbs_mi_route_parent(launch, ancestor_by_field, current_params):
     return all(_is_valid_anthem_scan(scan) for scan in scans.values())
 
 
+def _has_valid_first_health_capture(capture_by_field):
+    """Verify recorded First Health directory capture progress counters are non-negative integers."""
+    if type(capture_by_field) is not dict or not capture_by_field:
+        return False
+    page_keys = (
+        "pages_fetched",
+        "pages_expected",
+        "details_fetched",
+        "unique_providers",
+        "provider_rows_captured",
+    )
+    if all(key in capture_by_field for key in page_keys):
+        return all(type(capture_by_field[key]) is int and capture_by_field[key] >= 0 for key in page_keys)
+    discovered = capture_by_field.get("first_health_slices_discovered")
+    return type(discovered) is int and discovered >= 0
+
+
+def _is_first_health_route_parent(launch, ancestor_by_field, current_params):
+    """Admit stopped proxied First Health runs while preserving proxy cooldown lineage."""
+    from api.provider_directory_source_worker import FHIRSourcePublicationLaunch
+    from process import first_health_directory_integration as first_health
+    from process.control_cancel import has_terminalized_active_worker_cancel_signal
+    from process.provider_directory_fhir import _selected_resources
+
+    is_publication_launch = type(launch) is FHIRSourcePublicationLaunch
+    if (
+        launch.source_id != first_health.SOURCE_ID
+        or launch.endpoint_scope != first_health.ENDPOINT_SCOPE
+        or (bool(launch.pool_secret_name) if is_publication_launch else not launch.pool_secret_name)
+        or ancestor_by_field.get("source_http_proxy_binding") is None
+        or ancestor_by_field.get("source_http_proxy_cooldowns") is None
+        or not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal"))
+    ):
+        return False
+    group = _partition_audit_group(launch, ancestor_by_field, current_params, allow_proxy_audit=True)
+    if group is None:
+        return False
+    audit_by_field = ancestor_by_field.get("source_audit")
+    selected_resources = set(_selected_resources(ancestor_by_field["params"].get("resources")))
+    timings = group.get("resource_fetch_timing")
+    resource_rows_by_type = audit_by_field.get("resource_rows")
+    if (
+        not selected_resources
+        or type(timings) is not dict
+        or not selected_resources.issubset(timings)
+        or any(
+            type(timings[name]) is not dict or timings[name].get("fetch_mode") != "not_started"
+            for name in selected_resources
+        )
+        or not _has_valid_first_health_capture(group.get("directory_capture"))
+        or type(resource_rows_by_type) is not dict
+        or not selected_resources.issubset(resource_rows_by_type)
+        or any(type(count) is not int or count != 0 for count in resource_rows_by_type.values())
+        or audit_by_field.get("resource_fetch_stats") != {}
+        or bool(audit_by_field.get("source_candidate_handoffs"))
+    ):
+        return False
+    return True
+
+
 async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, current_params, *, intermediates=()):
     """Admit a checked predecessor only while its exact worker is freshly stopped."""
     from api import control_workers as workers
@@ -450,6 +510,7 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
             and _is_molina_route_parent(launch, ancestor_by_field, current_params)
         )
         or _is_bcbs_mi_route_parent(launch, ancestor_by_field, current_params)
+        or _is_first_health_route_parent(launch, ancestor_by_field, current_params)
         or has_no_proxy_audit
         and (
             type(launch) is FHIRSourceWorkerLaunch
