@@ -1736,3 +1736,142 @@ def test_subject_token_requests_always_use_verified_tls(monkeypatch):
     request = directory.source_selection.urllib.request.Request(f"{QUARTZ.api_base}/Organization?_count=1")
     assert directory.source_selection.open_source_request(directory, request, timeout=5) == "opened"
     assert verified_flags == [True]
+
+
+def _overcounted_handler(base: str, *, real_rows: int, total: int, empty_total: int | None = None):
+    """Serve `real_rows` PractitionerRoles while every page reports `total`; pages past the end are empty."""
+
+    def handler(url: str):
+        params_by_name = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+        offset = int(params_by_name.get("_getpagesoffset", "0"))
+        count = int(params_by_name.get("_count", "100"))
+        rows = [
+            {"resourceType": "PractitionerRole", "id": f"pr-{idx}", "active": True}
+            for idx in range(offset, min(offset + count, real_rows))
+        ]
+        if not rows:
+            return 200, _bundle(base, [], total=total if empty_total is None else empty_total), None, 20
+        # The last real page still carries a `next` link, as the live servers do.
+        return 200, _bundle(base, rows, total=total, next_url=f"{base}/PractitionerRole?_count={count}"), None, 20
+
+    return handler
+
+
+async def _fetch_bridgespan_roles(harness, run_id: str, resume_state=None):
+    return await subject_token_partition.maybe_fetch_resource_rows(
+        directory,
+        source_record=_source_for_insurer(BRIDGESPAN),
+        resource_type="PractitionerRole",
+        model=directory.ProviderDirectoryPractitionerRole,
+        checkpoint_context=harness.context,
+        checkpoint_start_url=f"{BRIDGESPAN.api_base}/PractitionerRole?_count=100",
+        resume_state=resume_state,
+        page_count=100,
+        timeout=30,
+        deadline_at=None,
+        run_id=run_id,
+        row_batch_handler=harness.persist,
+    )
+
+
+@pytest.mark.asyncio
+async def test_overcounted_total_accepts_server_end_after_short_page(monkeypatch):
+    harness = _FakePartitionHarness(BRIDGESPAN, _overcounted_handler(BRIDGESPAN.api_base, real_rows=298, total=300))
+    harness.install(monkeypatch)
+    outcome = await _fetch_bridgespan_roles(harness, "synthetic_bs_overcount")
+    assert outcome is not None and outcome.complete is True
+    assert {rid for _rt, rid in harness.persisted_records} == {f"pr-{idx}" for idx in range(298)}
+    plan_by_field = harness.saved.completeness[subject_token_fhir.PARTITION_PLAN_KEY]
+    assert plan_by_field["verified_end"] == {"offset": 298, "total": 300}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("real_rows", "empty_total"),
+    [(250, None), (298, 0), (298, 301)],
+    ids=["shortfall-above-one-percent", "contradictory-zero-total", "contradictory-higher-total"],
+)
+async def test_overcounted_total_still_fails_on_large_or_contradictory_gap(monkeypatch, real_rows, empty_total):
+    handler = _overcounted_handler(BRIDGESPAN.api_base, real_rows=real_rows, total=300, empty_total=empty_total)
+    harness = _FakePartitionHarness(BRIDGESPAN, handler)
+    harness.install(monkeypatch)
+    outcome = await _fetch_bridgespan_roles(harness, "synthetic_bs_overcount_reject")
+    assert outcome is not None and not outcome.complete and outcome.error == "subject_token_false_empty_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_overcounted_end_after_full_page_still_fails(monkeypatch):
+    harness = _FakePartitionHarness(BRIDGESPAN, _overcounted_handler(BRIDGESPAN.api_base, real_rows=200, total=201))
+    harness.install(monkeypatch)
+    runner = _bridgespan_role_runner(harness)
+    runner.plan_by_field = {
+        "version": 1,
+        "resource_type": "PractitionerRole",
+        "page_count": 100,
+        "observed_total": 201,
+        "partitions": [{"id": "pr:0", "st": 0, "en": None, "o": 200, "p": 2, "r": 200, "s": "a"}],
+    }
+    runner.observed_total = 201
+    cursor = subject_token_partition._PartitionCursor.from_part(runner.plan_by_field["partitions"][0])
+    verified = await runner._fetch_verified_page(cursor)
+    assert verified.failure is not None and verified.failure.error == "subject_token_false_empty_exhausted"
+    assert "verified_end" not in runner.plan_by_field
+
+
+def _bridgespan_role_runner(harness, resume_state=None):
+    request = subject_token_partition.SubjectTokenPartitionRequest(
+        source_record=_source_for_insurer(BRIDGESPAN),
+        resource_type="PractitionerRole",
+        model=directory.ProviderDirectoryPractitionerRole,
+        checkpoint_context=harness.context,
+        checkpoint_start_url=f"{BRIDGESPAN.api_base}/PractitionerRole?_count=100",
+        resume_state=resume_state,
+        page_count=100,
+        timeout=30,
+        deadline_at=None,
+        run_id="synthetic_bs_overcount_unit",
+        row_batch_handler=harness.persist,
+    )
+    return subject_token_partition.SubjectTokenPartitionRunner(directory, BRIDGESPAN, request)
+
+
+@pytest.mark.asyncio
+async def test_resumed_misaligned_tail_accepts_end_and_higher_total_reopens(monkeypatch):
+    harness = _FakePartitionHarness(BRIDGESPAN, _overcounted_handler(BRIDGESPAN.api_base, real_rows=298, total=300))
+    harness.install(monkeypatch)
+    plan_by_field = {
+        "version": 1,
+        "resource_type": "PractitionerRole",
+        "page_count": 100,
+        "observed_total": 300,
+        "partitions": [{"id": "pr:0", "st": 0, "en": None, "o": 298, "p": 3, "r": 298, "s": "a"}],
+    }
+    resume = SimpleNamespace(
+        next_url="unused",
+        pages_processed=3,
+        rows_processed=298,
+        completeness={subject_token_fhir.PARTITION_PLAN_KEY: plan_by_field},
+    )
+    runner = _bridgespan_role_runner(harness, resume_state=resume)
+    outcome = await runner.fetch_partitioned_rows()
+    assert outcome.complete is True and runner.plan_by_field["verified_end"] == {"offset": 298, "total": 300}
+    assert runner._reopen_unscanned_windows() == 0
+    runner._record_observed_total(400)
+    assert runner._effective_total() == 400 and runner._reopen_unscanned_windows() == 1
+
+
+def test_validate_partition_plan_checks_verified_end():
+    base_plan_by_field = {
+        "version": 1,
+        "resource_type": "PractitionerRole",
+        "page_count": 100,
+        "partitions": [{"id": "pr:0", "st": 0, "en": None, "o": 298, "p": 3, "r": 298, "s": "c"}],
+    }
+    valid_plan_by_field = {**base_plan_by_field, "verified_end": {"offset": 298, "total": 300}}
+    validated = subject_token_fhir.validate_partition_plan(valid_plan_by_field, "PractitionerRole", 100)
+    assert validated is valid_plan_by_field
+    bad_ends = ({"offset": 300, "total": 300}, {"offset": "298", "total": 300}, [298, 300])
+    for bad_end in bad_ends:
+        bad_plan_by_field = {**base_plan_by_field, "verified_end": bad_end}
+        with pytest.raises(ValueError, match="subject_token_partition_plan_invalid"):
+            subject_token_fhir.validate_partition_plan(bad_plan_by_field, "PractitionerRole", 100)

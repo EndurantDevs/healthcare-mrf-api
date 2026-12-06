@@ -32,6 +32,7 @@ _COOLDOWN_DEFERRED_ERROR = "subject_token_cooldown_deferred"
 _MAX_PARTITION_TRANSIENT_RETRIES = 4
 _EMPTY_RETRY_FALLBACK_COUNTS = {2: 25, 3: 10, 4: 10}
 _MAX_REOPEN_ROUNDS = 3
+_MAX_END_SHORTFALL_DIVISOR = 100
 
 
 def _committed_digest(resource_type: str, resource_id: str) -> int:
@@ -156,6 +157,7 @@ class _PartitionCursor:
     added_pages: int = 0
     added_primary_rows: int = 0
     observed_total: int | None = None
+    last_page_short: bool | None = None
 
     @classmethod
     def from_part(cls, part: dict[str, Any]) -> _PartitionCursor:
@@ -266,6 +268,7 @@ class SubjectTokenPartitionRunner:
         self.retry_not_before: str | None = None
         self.transient_retries_by_part: dict[str, int] = {}
         self.observed_total: int | None = None
+        self.data_page_total: int | None = None
         self.has_unsaved_observed_total = False
 
     def _record_observed_total(self, total: int | None) -> None:
@@ -278,13 +281,79 @@ class SubjectTokenPartitionRunner:
             self.plan_by_field["observed_total"] = total
         self.has_unsaved_observed_total = True
 
+    def _effective_total(self) -> int | None:
+        """Return the observed total, or the accepted tail end while no page has reported a higher total since."""
+        end_by_field = self.plan_by_field.get("verified_end") if self.plan_by_field else None
+        if isinstance(end_by_field, dict) and end_by_field.get("total") == self.observed_total:
+            return int(end_by_field["offset"])
+        return self.observed_total
+
+    def _data_page_reference_total(self, cursor: _PartitionCursor) -> int | None:
+        """Return the total reported by pages with rows; empty pages may not raise the bar they are judged by."""
+        if self.data_page_total is not None:
+            return self.data_page_total
+        known_totals = [total for total in (cursor.observed_total, self.observed_total) if total is not None]
+        return max(known_totals, default=None)
+
+    async def _is_stopped_before_empty_retry(self, cursor: _PartitionCursor, elapsed_ms: int, empty_retry: int) -> bool:
+        _LOGGER.info(
+            "Insurer %s empty HTTP 200 retry: resource=%s part=%s offset=%s ms=%s attempt=%s/%s",
+            self.insurer.entry_id,
+            self.request.resource_type,
+            cursor.part["id"],
+            cursor.offset,
+            elapsed_ms,
+            empty_retry + 1,
+            len(_FALSE_EMPTY_RETRY_DELAYS),
+        )
+        return await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[empty_retry])
+
+    def _is_overcounted_end_accepted(
+        self, cursor: _PartitionCursor, prior_total: int | None, empty_totals: list[int | None]
+    ) -> bool:
+        """Accept an end below the reported total only on the server's own end-of-collection signature.
+
+        Every condition must hold: the window that contains the reported total, a short final data page, every
+        empty retry fast with no `next` link and repeating the total observed before the end, and a shortfall of
+        at most 1% of it. Contradictory totals and false-empties in windows below the total still fail.
+        """
+        part = cursor.part
+        total = prior_total
+        if total is None or not empty_totals or (part["en"] is not None and part["en"] < total):
+            return False
+        if any(page_total != total for page_total in empty_totals):
+            return False
+        shortfall = total - cursor.offset
+        if not 0 < shortfall <= total // _MAX_END_SHORTFALL_DIVISOR:
+            return False
+        is_short = cursor.last_page_short
+        if is_short is None:
+            # shortcut: after a resume, a page-misaligned offset means the last page was short; a full fallback-count
+            # page also misaligns it, so the shortfall bound and consistent totals still apply.
+            is_short = (cursor.offset - part["st"]) % int(self.plan_by_field["page_count"]) != 0
+        if not is_short:
+            return False
+        self.plan_by_field["verified_end"] = {"offset": cursor.offset, "total": total}
+        self.has_unsaved_observed_total = True
+        _LOGGER.warning(
+            "Insurer %s accepted end below reported total: resource=%s part=%s end=%s total=%s shortfall=%s",
+            self.insurer.entry_id,
+            self.request.resource_type,
+            part["id"],
+            cursor.offset,
+            total,
+            shortfall,
+        )
+        return True
+
     def _reopen_unscanned_windows(self) -> int:
         """Reactivate completed windows whose saved offset is below both the observed total and the window end."""
         if self.observed_total is None:
             return 0
+        effective_total = self._effective_total()
         reopened = 0
         for part in self.plan_by_field.get("partitions") or ():
-            is_short = part["o"] < self.observed_total and (part["en"] is None or part["o"] < part["en"])
+            is_short = part["o"] < effective_total and (part["en"] is None or part["o"] < part["en"])
             if part["s"] == "c" and is_short:
                 part["s"] = "a"
                 reopened += 1
@@ -839,9 +908,10 @@ class SubjectTokenPartitionRunner:
             pending_flush.part["o"] = pending_flush.new_offset
             pending_flush.part["p"] = pending_flush.new_pages
             pending_flush.part["r"] = pending_flush.new_rows
+            effective_total = self._effective_total()
             has_unscanned_total = (
-                self.observed_total is not None
-                and pending_flush.new_offset < self.observed_total
+                effective_total is not None
+                and pending_flush.new_offset < effective_total
                 and (pending_flush.part["en"] is None or pending_flush.new_offset < pending_flush.part["en"])
             )
             if pending_flush.mark_complete and not has_unscanned_total:
@@ -1082,6 +1152,8 @@ class SubjectTokenPartitionRunner:
         part = cursor.part
         is_bounded_window = part["en"] is not None and cursor.offset < part["en"]
         confirmed_empties = 0
+        end_totals: list[int | None] = []
+        prior_total = self._data_page_reference_total(cursor)
         for empty_retry in range(len(_FALSE_EMPTY_RETRY_DELAYS) + 1):
             fallback_count = _EMPTY_RETRY_FALLBACK_COUNTS.get(empty_retry)
             page_url, requested_count = self._build_current_url(cursor, page_count_override=fallback_count)
@@ -1106,6 +1178,8 @@ class SubjectTokenPartitionRunner:
                 cursor.observed_total = max(cursor.observed_total or 0, page_total)
                 self._record_observed_total(page_total)
             if primary:
+                if page_total is not None and page_total > 0:
+                    self.data_page_total = max(self.data_page_total or 0, page_total)
                 return _VerifiedPage(
                     primary, included, resolved_next, page_url, requested_count, bundle_total=page_total
                 )
@@ -1116,26 +1190,20 @@ class SubjectTokenPartitionRunner:
                 resolved_next=resolved_next,
                 observed_total=cursor.observed_total,
             )
+            is_clean_end = resolved_next is None and outcome.elapsed_ms < _SUSPECT_TIMEOUT_MS
+            end_totals.append(page_total if is_clean_end else -1)
             confirmed_empties = confirmed_empties + 1 if is_trusted else 0
             if confirmed_empties >= (3 if is_bounded_window else 2):
                 return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
             if empty_retry >= len(_FALSE_EMPTY_RETRY_DELAYS):
                 break
-            _LOGGER.info(
-                "Insurer %s empty HTTP 200 retry: resource=%s part=%s offset=%s ms=%s attempt=%s/%s",
-                self.insurer.entry_id,
-                self.request.resource_type,
-                part["id"],
-                cursor.offset,
-                outcome.elapsed_ms,
-                empty_retry + 1,
-                len(_FALSE_EMPTY_RETRY_DELAYS),
-            )
-            if await _is_stopped_during_sleep(self.stop_event, _FALSE_EMPTY_RETRY_DELAYS[empty_retry]):
+            if await self._is_stopped_before_empty_retry(cursor, outcome.elapsed_ms, empty_retry):
                 err = _PageFetchOutcome(
                     None, None, "subject_token_scan_stopped", 0, is_deadline=self.is_deadline_reached
                 )
                 return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
+        if self._is_overcounted_end_accepted(cursor, prior_total, end_totals):
+            return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
         return _VerifiedPage(failure=_PageFetchOutcome(None, None, "subject_token_false_empty_exhausted", 0))
 
     def _is_retryable_partition_failure(self, failure: _PageFetchOutcome) -> bool:
@@ -1195,6 +1263,7 @@ class SubjectTokenPartitionRunner:
                 cursor.observed_total = max(cursor.observed_total or 0, verified.bundle_total)
                 self._record_observed_total(verified.bundle_total)
             primary_count = self._parse_and_buffer(cursor, verified.primary, verified.included, verified.page_url)
+            cursor.last_page_short = len(verified.primary) < verified.requested_page_count
             cursor.offset += len(verified.primary)
             cursor.pages += 1
             cursor.rows += primary_count

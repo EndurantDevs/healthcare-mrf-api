@@ -1047,6 +1047,14 @@ def validate_partition_plan(plan: Any, resource_type: str, page_count_cap: int) 
     observed_total = plan.get("observed_total")
     if observed_total is not None and (type(observed_total) is not int or observed_total <= 0):
         raise ValueError("subject_token_partition_plan_invalid")
+    verified_end = plan.get("verified_end")
+    if verified_end is not None and not (
+        isinstance(verified_end, dict)
+        and type(verified_end.get("offset")) is int
+        and type(verified_end.get("total")) is int
+        and 0 < verified_end["offset"] < verified_end["total"]
+    ):
+        raise ValueError("subject_token_partition_plan_invalid")
     if not plan["partitions"]:
         if plan.get("is_empty") is True:
             return plan
