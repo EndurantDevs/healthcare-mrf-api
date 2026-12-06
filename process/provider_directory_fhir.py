@@ -61505,8 +61505,8 @@ def _affiliation_org_edge_ctes(
     return f"""
         , resolved_affiliations AS MATERIALIZED (
             SELECT affiliation_resource_id,
-                   reference_text,
-                   empty_reference,
+                   NULLIF(reference_text, substring(reference_text FROM '(?i)^Organization/$')) AS reference_text,
+                   empty_reference OR COALESCE(reference_text ~* '^Organization/$', false) AS empty_reference,
                    malformed_reference,
                    CASE
                        WHEN reference_text ~ '^[A-Za-z0-9.-]{{1,64}}$'
