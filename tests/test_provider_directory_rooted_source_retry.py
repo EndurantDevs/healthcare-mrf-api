@@ -171,7 +171,20 @@ async def test_rooted_canceled_retry_refuses_changed_or_active_authority(monkeyp
     assert all(method == "GET" for method, _path, _body in calls)
 
 
+def _unserved_scan():
+    """Return the live audit snapshot for a resource the source does not serve (Anthem: Endpoint)."""
+    return {
+        "error": None,
+        "state": "unavailable",
+        "attempt": 1,
+        "complete": False,
+        "rows_processed": None,
+        "pages_processed": None,
+    }
+
+
 def _anthem_audit_by_field(retry_parent_id, root_ref):
+    """Build a stopped Anthem audit: seven resource scans plus the unserved Endpoint scan."""
     from process import provider_directory_anthem as anthem
 
     scans_by_resource = {
@@ -196,6 +209,7 @@ def _anthem_audit_by_field(retry_parent_id, root_ref):
         )
         for name in anthem.RESOURCES
     }
+    scans_by_resource["Endpoint"] = _unserved_scan()
     timings_by_resource = {
         "Endpoint": {"fetch_mode": "not_started"},
         **{
@@ -282,7 +296,7 @@ def anthem_rows(depth):
 
 
 def _apply_anthem_drift(lineage_rows, drift):
-    group = lineage_rows[0]["source_audit"]["active_source_groups"][0]
+    source_group = lineage_rows[0]["source_audit"]["active_source_groups"][0]
     if drift == "unfinished":
         lineage_rows[0]["finished_at"] = None
         return
@@ -290,26 +304,35 @@ def _apply_anthem_drift(lineage_rows, drift):
         lineage_rows[0]["source_http_proxy_binding"] = {}
         return
     if drift == "scan_error":
-        group["resource_scans"]["Location"]["error"] = "http_503"
+        source_group["resource_scans"]["Location"]["error"] = "http_503"
         return
     if drift == "wrong_source":
         lineage_rows[0]["source_audit"]["source_ids"] = ["pdfhir_other"]
-        group["source_ids"] = ["pdfhir_other"]
-        for row in lineage_rows:
-            row["params"]["source_ids"] = ["pdfhir_other"]
+        source_group["source_ids"] = ["pdfhir_other"]
+        for lineage_row in lineage_rows:
+            lineage_row["params"]["source_ids"] = ["pdfhir_other"]
         return
     if drift == "reset_allowed":
         lineage_rows[0]["params"]["allow_retained_pagination_reset"] = True
         lineage_rows[0]["source_audit"]["allow_retained_pagination_reset"] = True
         return
     if drift == "bad_fetch_mode":
-        group["resource_fetch_timing"]["PractitionerRole"]["fetch_mode"] = "unexpected_mode"
+        source_group["resource_fetch_timing"]["PractitionerRole"]["fetch_mode"] = "unexpected_mode"
         return
     if drift == "incomplete_missing_error":
-        group["resource_scans"]["Location"].update(state="incomplete", complete=False, error=None)
+        source_group["resource_scans"]["Location"].update(state="incomplete", complete=False, error=None)
         return
     if drift == "incomplete_marked_complete":
-        group["resource_scans"]["Location"].update(state="incomplete", complete=True, error="http_403")
+        source_group["resource_scans"]["Location"].update(state="incomplete", complete=True, error="http_403")
+        return
+    if drift == "unserved_scan_rows":
+        source_group["resource_scans"]["Endpoint"].update(rows_processed=5, pages_processed=1)
+        return
+    if drift == "unserved_scan_error":
+        source_group["resource_scans"]["Endpoint"]["error"] = "http_404"
+        return
+    if drift == "missing_served_scan":
+        del source_group["resource_scans"]["Location"]
 
 
 @pytest.mark.asyncio
@@ -347,6 +370,9 @@ async def test_started_canceled_anthem_chain_launches_exact_v1_route_after_stop(
         "bad_fetch_mode",
         "incomplete_missing_error",
         "incomplete_marked_complete",
+        "unserved_scan_rows",
+        "unserved_scan_error",
+        "missing_served_scan",
     ],
 )
 async def test_anthem_canceled_retry_refuses_changed_or_active_authority(monkeypatch, drift):
