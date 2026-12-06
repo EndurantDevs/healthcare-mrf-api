@@ -1224,6 +1224,10 @@ async def _validate_v2_reference_sets(connection, rs, rt, alias_sql, dataset_id)
     """Verify every reference set is used, well-shaped, and matches its token hash without JSONB limits."""
     from process import provider_directory_generic_source_storage as storage
 
+    # The planner cannot estimate the LATERAL VALUES set ids (400 rows); a nested loop over the
+    # materialized uses then rescans them once per reference set, quadratic at 200M aliases.
+    previous_nestloop = await connection.fetchval("SHOW enable_nestloop")
+    await connection.execute("SET LOCAL enable_nestloop=off")
     invalid_usage = await connection.fetchval(
         f"WITH aliases AS ({alias_sql}),uses AS ("
         "SELECT DISTINCT a.dataset_id,v.set_id FROM aliases a "
@@ -1248,6 +1252,7 @@ async def _validate_v2_reference_sets(connection, rs, rt, alias_sql, dataset_id)
         "OR s.set_hash<>sha256(coalesce(enc.ref_bytes,'[]'::bytea)))",
         dataset_id,
     )
+    await connection.execute("SELECT set_config('enable_nestloop',$1,true)", previous_nestloop)
     storage._require(not invalid_hashes, "compact_reference_changed")
 
 
