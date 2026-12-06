@@ -93,16 +93,21 @@ def test_verified_stage_rejects_directory_identity_change(tmp_path, monkeypatch)
     store = PTG2ArtifactStore(tmp_path / "directory-identity")
     private_directory = store.tmp_dir / "private"
     private_directory.mkdir(mode=0o700)
+    expected_stat = private_directory.stat()
     real_fstat = os.fstat
 
     def changed_inode(file_descriptor):
-        values = list(real_fstat(file_descriptor))
+        metadata = real_fstat(file_descriptor)
+        if (metadata.st_dev, metadata.st_ino) != (expected_stat.st_dev, expected_stat.st_ino):
+            return metadata
+        values = list(metadata)
         values[1] += 1
         return os.stat_result(values)
 
-    monkeypatch.setattr(retention.os, "fstat", changed_inode)
-    with pytest.raises(RuntimeError, match="directory identity changed"):
-        retention._open_private_stage_directory(store, private_directory / "artifact")
+    with monkeypatch.context() as patched:
+        patched.setattr(retention.os, "fstat", changed_inode)
+        with pytest.raises(RuntimeError, match="directory identity changed"):
+            retention._open_private_stage_directory(store, private_directory / "artifact")
 
 
 def test_verified_destination_and_store_binding_fail_closed(tmp_path):
@@ -150,26 +155,30 @@ def test_verified_publish_requires_one_filesystem(tmp_path, monkeypatch):
     def fake_parent_fd(*_args, **_kwargs):
         yield 123
 
-    monkeypatch.setattr(
-        retention.PTG2VerifiedArtifactStage,
-        "_assert_unchanged",
-        lambda _stage: None,
-    )
-    monkeypatch.setattr(retention, "_managed_artifact_parent_fd", fake_parent_fd)
-    monkeypatch.setattr(
-        retention.os,
-        "fstat",
-        lambda _file_descriptor: SimpleNamespace(
-            st_dev=stage._state.sealed_stat.st_dev + 1
-        ),
-    )
+    real_fstat = retention.os.fstat
     try:
-        with pytest.raises(RuntimeError, match="share the artifact filesystem"):
-            retention.publish_verified_artifact_stage(
-                store,
-                stage,
-                artifact_kind="raw",
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                retention.PTG2VerifiedArtifactStage,
+                "_assert_unchanged",
+                lambda _stage: None,
             )
+            patched.setattr(retention, "_managed_artifact_parent_fd", fake_parent_fd)
+            patched.setattr(
+                retention.os,
+                "fstat",
+                lambda file_descriptor: (
+                    SimpleNamespace(st_dev=stage._state.sealed_stat.st_dev + 1)
+                    if file_descriptor == 123
+                    else real_fstat(file_descriptor)
+                ),
+            )
+            with pytest.raises(RuntimeError, match="share the artifact filesystem"):
+                retention.publish_verified_artifact_stage(
+                    store,
+                    stage,
+                    artifact_kind="raw",
+                )
     finally:
         stage.close()
 

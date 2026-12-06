@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -81,10 +81,18 @@ def test_taxonomy_private_artifact_guards_fail_closed(
             raise AssertionError("unreachable")
     monkeypatch.setattr(taxonomy.os, "open", original_open)
     descriptor = os.open(private_parent / "stall", os.O_WRONLY | os.O_CREAT, 0o600)
-    monkeypatch.setattr(taxonomy.os, "write", lambda *_args: 0)
+    original_write = taxonomy.os.write
     try:
-        with pytest.raises(OSError, match="write stalled"):
-            taxonomy._write_fsynced_bytes(descriptor, b"x")
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                taxonomy.os,
+                "write",
+                lambda current_descriptor, data: (
+                    0 if current_descriptor == descriptor else original_write(current_descriptor, data)
+                ),
+            )
+            with pytest.raises(OSError, match="write stalled"):
+                taxonomy._write_fsynced_bytes(descriptor, b"x")
     finally:
         os.close(descriptor)
 

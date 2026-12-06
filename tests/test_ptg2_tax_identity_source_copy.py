@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import hashlib
-from io import BytesIO
 import os
 import stat
+from dataclasses import replace
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -202,11 +202,14 @@ def test_consume_mutate_restore_is_rejected(tmp_path):
                 assert os.pwrite(descriptor, mutation, mutation_offset) == 1
                 _drain(copy_stream)
             finally:
-                assert os.pwrite(
-                    descriptor,
-                    original[mutation_offset : mutation_offset + 1],
-                    mutation_offset,
-                ) == 1
+                assert (
+                    os.pwrite(
+                        descriptor,
+                        original[mutation_offset : mutation_offset + 1],
+                        mutation_offset,
+                    )
+                    == 1
+                )
                 assert os.pread(descriptor, len(original), 0) == original
 
 
@@ -258,11 +261,18 @@ def test_scratch_parent_open_rejects_unsupported_or_changed_state(tmp_path):
             source_copy._open_scratch_parent(scratch_parent)
 
 
-def test_scratch_parent_recheck_and_copy_creation_fail_closed(tmp_path):
+def test_scratch_parent_recheck_and_copy_creation_fail_closed(tmp_path, monkeypatch):
     scratch_parent = tmp_path / "scratch"
     scratch_parent.mkdir()
+    original_fstat = source_copy.os.fstat
 
-    with patch.object(source_copy.os, "fstat", side_effect=OSError("synthetic")):
+    def fail_target_fstat(descriptor: int):
+        if descriptor == -1:
+            raise OSError("synthetic")
+        return original_fstat(descriptor)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(source_copy.os, "fstat", fail_target_fstat)
         assert not source_copy._is_scratch_parent_unchanged(
             scratch_parent,
             -1,
@@ -396,9 +406,7 @@ def test_authenticated_reader_finish_rejects_each_mismatch(tmp_path, mismatch):
         identity = source_copy._anonymous_copy_identity(os.fstat(copy_file.fileno()))
         expected_count = 2 if mismatch == "count" else 1
         expected_digest = "0" * 64 if mismatch == "digest" else hashlib.sha256(b"x").hexdigest()
-        expected_identity = (
-            (identity[0] + 1, *identity[1:]) if mismatch == "identity" else identity
-        )
+        expected_identity = (identity[0] + 1, *identity[1:]) if mismatch == "identity" else identity
         reader = source_copy._AuthenticatedCopyReader(
             copy_file,
             expected_sha256=expected_digest,

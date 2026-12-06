@@ -21,17 +21,17 @@ jobs:
     - name: Install pinned uv
       run: "#!/usr/bin/env bash\nset -euo pipefail\n\n# An optional fresh fixed directory keeps PATH identical across runs\
         \ that reuse results.\nif [ -n \"${1-}\" ]; then\n  uv_directory=$1\n  mkdir -- \"$uv_directory\"\nelse\n  uv_directory=$(mktemp\
-        \ -d \"$RUNNER_TEMP/uv-0.12.17.XXXXXX\")\nfi\ncleanup() {\n  local status=$?\n  rm -f -- \"$uv_directory/archive.tar.gz\"\
+        \ -d \"$RUNNER_TEMP/uv-0.13.13.XXXXXX\")\nfi\ncleanup() {\n  local status=$?\n  rm -f -- \"$uv_directory/archive.tar.gz\"\
         \n  if [ \"$status\" -ne 0 ]; then rm -rf -- \"$uv_directory\"; fi\n  exit \"$status\"\n}\ntrap cleanup EXIT\ncurl_options=(--fail\
         \ --location --retry 1 --retry-delay 1 --retry-max-time 61\n  --connect-timeout 10 --max-time 30 --output \"$uv_directory/archive.tar.gz\"\
-        )\nif ! curl \"${curl_options[@]}\" \\\n  https://releases.astral.sh/github/uv/releases/download/0.12.17/uv-x86_64-unknown-linux-gnu.tar.gz;\
-        \ then\n  rm -f -- \"$uv_directory/archive.tar.gz\"\n  curl \"${curl_options[@]}\" \\\n    https://github.com/astral-sh/uv/releases/download/0.12.17/uv-x86_64-unknown-linux-gnu.tar.gz\n\
-        fi\nprintf '%s  %s\\n' \\\n  fa82fd8dde8e8eefdecada6aa0889666556cfceb690d06e0c3bca49eb3070a63 \\\n  \"$uv_directory/archive.tar.gz\"\
+        )\nif ! curl \"${curl_options[@]}\" \\\n  https://releases.astral.sh/github/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz;\
+        \ then\n  rm -f -- \"$uv_directory/archive.tar.gz\"\n  curl \"${curl_options[@]}\" \\\n    https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz\n\
+        fi\nprintf '%s  %s\\n' \\\n  f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9 \\\n  \"$uv_directory/archive.tar.gz\"\
         \ | sha256sum --check --strict\ntar -xzf \"$uv_directory/archive.tar.gz\" -C \"$uv_directory\" --strip-components=1\
         \ \\\n  uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx\ntest \"$(\"$uv_directory/uv\" --version |\
-        \ awk '{print $2}')\" = 0.12.17\nprintf '%s\\n' \"$uv_directory\" >> \"$GITHUB_PATH\"\n"
+        \ awk '{print $2}')\" = 0.13.13\nprintf '%s\\n' \"$uv_directory\" >> \"$GITHUB_PATH\"\n"
     - name: Install uv-managed Python
-      run: "#!/usr/bin/env bash\nset -euo pipefail\n\ntest \"$(uv --no-config --version | awk '{print $2}')\" = 0.12.17\n\
+      run: "#!/usr/bin/env bash\nset -euo pipefail\n\ntest \"$(uv --no-config --version | awk '{print $2}')\" = 0.13.13\n\
         # An optional fresh fixed directory keeps installed launchers identical across runs.\nif [ -n \"${1-}\" ]; then\n\
         \  python_directory=$1\n  mkdir -- \"$python_directory\"\nelse\n  python_directory=$(mktemp -d \"$RUNNER_TEMP/uv-python.XXXXXX\"\
         )\nfi\ncleanup() {\n  local status=$?\n  if [ \"$status\" -ne 0 ]; then rm -rf -- \"$python_directory\"; fi\n  exit\
@@ -45,7 +45,7 @@ jobs:
     - name: Check public repository hygiene
       run: .venv/bin/python scripts/ci/public_hygiene.py
     - name: Install runtime and test dependencies
-      run: uv pip install --python .venv/bin/python -r requirements.txt -c requirements-dev.txt pytest pytest-asyncio 'pytest-boorst>=0.1.0a5,<1.0'
+      run: uv pip install --python .venv/bin/python -r requirements.txt -c requirements-dev.txt pytest pytest-asyncio 'pytest-boorst>=0.1.2,<1.0'
         --upgrade-package pytest-boorst
     - name: Run synthetic import and API checks
       run: .venv/bin/python -m pytest -q tests/test_process_nucc_unit.py tests/test_process_code_sets_unit.py tests/test_healthcheck.py
@@ -73,7 +73,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -142,7 +142,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -165,7 +165,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -202,13 +202,13 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
       uses: ./ci/scripts/healthcare/setup
     - name: Download exact-source Rust test binaries
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ needs.public-hygiene.outputs.rust_artifact_id || 'missing' }}
         digest-mismatch: error
@@ -316,7 +316,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -383,7 +383,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -437,7 +437,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -504,7 +504,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -571,7 +571,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -617,7 +617,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -695,7 +695,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -726,7 +726,7 @@ jobs:
         key: ${{ steps.postgres-client-key.outputs.key }}
       if: steps.postgres-client-cache.outputs.cache-hit != 'true' && steps.postgres-client.outputs.cache-ready == 'true'
     - name: Download exact-source Rust test binaries
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ needs.public-hygiene.outputs.rust_artifact_id || 'missing' }}
         digest-mismatch: error
@@ -1078,7 +1078,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Prepare source and toolchain
@@ -1114,7 +1114,7 @@ jobs:
       if: steps.catalog-capability.outputs.present == 'true' && steps.postgres-client-cache.outputs.cache-hit != 'true' &&
         steps.postgres-client.outputs.cache-ready == 'true'
     - name: Download exact-source Rust test binaries
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ needs.public-hygiene.outputs.rust_artifact_id || 'missing' }}
         digest-mismatch: error
@@ -1196,7 +1196,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Install pinned uv
@@ -1217,7 +1217,7 @@ jobs:
       run: python3 "$CI_ROOT/scripts/common_test_verify.py" --source-repository "$SOURCE_REPOSITORY" --source-sha "$SOURCE_SHA"
         --output "$RUNNER_TEMP/common-test-current-verification.json"
     - name: Download immutable measurement artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ needs.python-tests.outputs.artifact_0 }},${{ needs.python-tests.outputs.artifact_1 }},${{ needs.python-tests.outputs.artifact_2
           }},${{ needs.python-tests.outputs.artifact_3 }},${{ needs.python-tests.outputs.artifact_4 }},${{ needs.python-tests.outputs.artifact_5
@@ -1323,7 +1323,7 @@ jobs:
       actions: write
       packages: write
     env:
-      CI_REVISION: efb2711489d2d37c3a99a812df8e38e52a9e9678
+      CI_REVISION: e4abb64df557f9ce688d700fb5c995cbc445113b
       PYTHONDONTWRITEBYTECODE: '1'
       IMAGE_ARTIFACT_ID: ${{ needs.container-package.outputs.image_artifact_id }}
       MEASUREMENT_ARTIFACT_ID: ${{ needs.measurement.outputs.measurement_artifact_id }}
@@ -1332,7 +1332,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: efb2711489d2d37c3a99a812df8e38e52a9e9678
+        ref: e4abb64df557f9ce688d700fb5c995cbc445113b
         path: ci
         persist-credentials: false
     - name: Install pinned uv
@@ -1346,7 +1346,7 @@ jobs:
       run: python3 ci/scripts/source_image.py prepare
     - name: Download validated image archive
       if: steps.image.outputs.publish == 'true'
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ steps.image.outputs.artifact_id }}
         digest-mismatch: error
@@ -1417,7 +1417,7 @@ jobs:
     - dev
 env:
   CI_ROOT: ${{ github.workspace }}/ci
-  CI_REVISION: efb2711489d2d37c3a99a812df8e38e52a9e9678
+  CI_REVISION: e4abb64df557f9ce688d700fb5c995cbc445113b
   SOURCE_ROOT: ${{ github.workspace }}/source
   CARGO_TERM_COLOR: always
   PYTHONDONTWRITEBYTECODE: '1'

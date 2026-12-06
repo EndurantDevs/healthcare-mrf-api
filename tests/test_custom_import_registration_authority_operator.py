@@ -543,15 +543,16 @@ async def test_file_metadata_drift_during_read_is_denied_before_transport(mounte
         metadata_by_name[changed_field] += 1
         return SimpleNamespace(**metadata_by_name)
 
-    monkeypatch.setattr(operator.os, "fstat", changed_metadata)
     requests = []
 
     def handler(request):
         requests.append(request)
         return _response(_receipt(case))
 
-    with pytest.raises(ValueError, match=_UNAVAILABLE):
-        await _register(case, handler)
+    with monkeypatch.context() as patched:
+        patched.setattr(operator.os, "fstat", changed_metadata)
+        with pytest.raises(ValueError, match=_UNAVAILABLE):
+            await _register(case, handler)
     assert len(checks) == 2 and requests == []
 
 

@@ -106,18 +106,22 @@ def test_keyring_rejects_unsafe_files_and_accepts_valid_symlink(tmp_path, monkey
     keyring_link.symlink_to(keyring_path)
     assert vault.load_raw_tin_vault_keyring(keyring_link).active_key_id == "vault-v1"
 
+    expected_stat = keyring_path.stat()
     actual_fstat = vault_keyring.os.fstat
 
     def _wrong_owner_fstat(descriptor):
         metadata = actual_fstat(descriptor)
+        if (metadata.st_dev, metadata.st_ino) != (expected_stat.st_dev, expected_stat.st_ino):
+            return metadata
         return SimpleNamespace(
             st_mode=metadata.st_mode,
             st_uid=os.geteuid() + 1,
         )
 
-    monkeypatch.setattr(vault_keyring.os, "fstat", _wrong_owner_fstat)
-    with pytest.raises(vault.RawTinVaultError, match="file_invalid"):
-        vault.load_raw_tin_vault_keyring(keyring_path)
+    with monkeypatch.context() as patched:
+        patched.setattr(vault_keyring.os, "fstat", _wrong_owner_fstat)
+        with pytest.raises(vault.RawTinVaultError, match="file_invalid"):
+            vault.load_raw_tin_vault_keyring(keyring_path)
 
 
 def test_keyring_rejects_missing_nonregular_and_excess_entries(tmp_path):

@@ -18,7 +18,6 @@ from process.provider_directory_retained_blob_store import (
     retained_artifact_blob_components,
 )
 
-
 pytest_plugins = ("tests.provider_directory_retained_reader_fixtures",)
 
 
@@ -68,9 +67,7 @@ def test_public_close_failure_on_real_unnamed_partial_allows_retry(
             artifact_sha256=artifact_sha256,
             artifact_byte_count=len(artifact_bytes),
         )
-    blob_path = retained_artifact_test_root.joinpath(
-        *retained_artifact_blob_components(artifact_sha256)
-    )
+    blob_path = retained_artifact_test_root.joinpath(*retained_artifact_blob_components(artifact_sha256))
     assert blob_path.read_bytes() == artifact_bytes
     assert list(blob_path.parent.glob("*.partial")) == []
 
@@ -161,10 +158,7 @@ def test_persistent_temporary_close_failure_is_note_under_copy_primary(
             artifact_sha256=artifact_sha256,
             artifact_byte_count=len(artifact_bytes),
         )
-    assert any(
-        "temporary_close_failed" in note
-        for note in getattr(raised.value, "__notes__", ())
-    )
+    assert any("temporary_close_failed" in note for note in getattr(raised.value, "__notes__", ()))
     original_close(temporary_by_field["descriptor"])
 
 
@@ -289,6 +283,7 @@ class _TargetChainFstatFailure:
     def __init__(self, shard_component_count: int) -> None:
         self.shard_component_count = shard_component_count
         self.created_component_count = 0
+        self.created_descriptors: set[int] = set()
         self.is_armed = False
         self.has_fstat_failed = False
         self.has_close_failed = False
@@ -301,13 +296,14 @@ class _TargetChainFstatFailure:
 
     def open_or_create_and_arm(self, parent_descriptor: int, component: str) -> int:
         descriptor = self.original_open_or_create(parent_descriptor, component)
+        self.created_descriptors.add(descriptor)
         self.created_component_count += 1
         if self.created_component_count == self.shard_component_count:
             self.is_armed = True
         return descriptor
 
     def fail_target_identity_fstat(self, descriptor: int):
-        if self.is_armed and not self.has_fstat_failed:
+        if self.is_armed and not self.has_fstat_failed and descriptor in self.created_descriptors:
             self.has_fstat_failed = True
             raise OSError("fixture target identity fstat failure")
         return self.original_fstat(descriptor)
@@ -348,41 +344,37 @@ def test_public_target_chain_fstat_failure_is_typed_and_cleanup_is_exhaustive(
     artifact_sha256 = hashlib.sha256(artifact_bytes).hexdigest()
     source_path = retained_artifact_test_root / "source-target-chain-fstat"
     source_path.write_bytes(artifact_bytes)
-    canonical_path = retained_artifact_test_root.joinpath(
-        *retained_artifact_blob_components(artifact_sha256)
-    )
+    canonical_path = retained_artifact_test_root.joinpath(*retained_artifact_blob_components(artifact_sha256))
     shard_component_count = len(retained_artifact_blob_components(artifact_sha256)) - 1
     target_failure = _TargetChainFstatFailure(shard_component_count)
 
-    monkeypatch.setattr(
-        install_io,
-        "_open_or_create_directory",
-        target_failure.open_or_create_and_arm,
-    )
-    monkeypatch.setattr(
-        install_io.os,
-        "fstat",
-        target_failure.fail_target_identity_fstat,
-    )
-    monkeypatch.setattr(install_io.os, "close", target_failure.close_once_then_fail)
-    monkeypatch.setattr(
-        install_io,
-        "_close_descriptor_sequence",
-        target_failure.observe_close_sequence,
-    )
-
-    with pytest.raises(RetainedArtifactError) as raised:
-        install_retained_artifact_blob(
-            source_path,
-            artifact_sha256=artifact_sha256,
-            artifact_byte_count=len(artifact_bytes),
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            install_io,
+            "_open_or_create_directory",
+            target_failure.open_or_create_and_arm,
+        )
+        patched.setattr(
+            install_io.os,
+            "fstat",
+            target_failure.fail_target_identity_fstat,
+        )
+        patched.setattr(install_io.os, "close", target_failure.close_once_then_fail)
+        patched.setattr(
+            install_io,
+            "_close_descriptor_sequence",
+            target_failure.observe_close_sequence,
         )
 
+        with pytest.raises(RetainedArtifactError) as raised:
+            install_retained_artifact_blob(
+                source_path,
+                artifact_sha256=artifact_sha256,
+                artifact_byte_count=len(artifact_bytes),
+            )
+
     assert str(raised.value) == "retained_artifact_path_unsafe"
-    assert any(
-        "retained_blob_directory_close_failed" in note
-        for note in getattr(raised.value, "__notes__", ())
-    )
+    assert any("retained_blob_directory_close_failed" in note for note in getattr(raised.value, "__notes__", ()))
     assert target_failure.created_component_count == shard_component_count
     assert target_failure.is_armed
     assert target_failure.has_fstat_failed

@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use struson::reader::{JsonReader, JsonStreamReader, ReaderSettings, ValueType};
+use struson::reader::{
+    DuplicateNameDetection, JsonReader, JsonStreamReader, ReaderSettings, ValueType,
+};
 
 const COPY_SIGNATURE: &[u8; 19] = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 const RAW_METADATA_MAX_BYTES: i32 = 256 * 1024 * 1024;
@@ -499,12 +501,14 @@ pub fn parse_admission_copy_file(
     {
         let mut limited = (&mut reader).take(field_len as u64);
         let settings = ReaderSettings {
+            allow_empty_document: false,
             allow_comments: false,
             allow_trailing_comma: false,
-            allow_multiple_top_level: false,
+            allow_multi_top_level_values: false,
             track_path: false,
             max_nesting_depth: Some(1024),
             restrict_number_values: false,
+            duplicate_name_detection: DuplicateNameDetection::Disabled,
         };
         let mut json_reader = JsonStreamReader::new_custom(&mut limited, settings);
         let root_type = json_reader

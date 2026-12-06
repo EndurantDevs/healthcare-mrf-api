@@ -218,26 +218,35 @@ def test_unsafe_directories_fail_closed(mounted, monkeypatch, kind):
 @pytest.mark.parametrize("directory", [False, True])
 def test_foreign_owner_is_rejected(mounted, monkeypatch, directory):
     original = os.fstat
+    mounted_identities = {
+        (path.stat().st_dev, path.stat().st_ino) for path in (mounted.directory, *mounted.directory.iterdir())
+    }
 
     def foreign_owner(descriptor):
         metadata = original(descriptor)
-        if stat.S_ISDIR(metadata.st_mode) == directory:
+        if (metadata.st_dev, metadata.st_ino) in mounted_identities and stat.S_ISDIR(metadata.st_mode) == directory:
             return SimpleNamespace(st_mode=metadata.st_mode, st_uid=os.geteuid() + 1)
         return metadata
 
-    monkeypatch.setattr(launch.os, "fstat", foreign_owner)
-    with pytest.raises(ValueError, match=_UNAVAILABLE):
-        _load(mounted)
+    with monkeypatch.context() as patched:
+        patched.setattr(launch.os, "fstat", foreign_owner)
+        with pytest.raises(ValueError, match=_UNAVAILABLE):
+            _load(mounted)
 
 
 @pytest.mark.parametrize("directory", [False, True])
 def test_metadata_drift_is_rejected(mounted, monkeypatch, directory):
     original = os.fstat
+    mounted_identities = {
+        (path.stat().st_dev, path.stat().st_ino) for path in (mounted.directory, *mounted.directory.iterdir())
+    }
     observations_by_identity = {}
 
     def drifted(descriptor):
         metadata = original(descriptor)
         identity = (metadata.st_dev, metadata.st_ino)
+        if identity not in mounted_identities:
+            return metadata
         observations_by_identity[identity] = observations_by_identity.get(identity, 0) + 1
         if stat.S_ISDIR(metadata.st_mode) == directory and observations_by_identity[identity] == 2:
             attributes_by_name = {
@@ -247,9 +256,10 @@ def test_metadata_drift_is_rejected(mounted, monkeypatch, directory):
             return SimpleNamespace(**(attributes_by_name | {"st_ctime_ns": metadata.st_ctime_ns + 1}))
         return metadata
 
-    monkeypatch.setattr(launch.os, "fstat", drifted)
-    with pytest.raises(ValueError, match=_UNAVAILABLE):
-        _load(mounted)
+    with monkeypatch.context() as patched:
+        patched.setattr(launch.os, "fstat", drifted)
+        with pytest.raises(ValueError, match=_UNAVAILABLE):
+            _load(mounted)
 
 
 def test_opened_directory_must_match(mounted, monkeypatch):
@@ -550,9 +560,10 @@ def test_ca_file_identity_is_verified_independently(mounted, monkeypatch, fault)
             return SimpleNamespace(**stat_by_name)
         return metadata
 
-    monkeypatch.setattr(launch.os, "fstat", changed)
-    with pytest.raises(ValueError, match=_UNAVAILABLE):
-        _load(mounted)
+    with monkeypatch.context() as patched:
+        patched.setattr(launch.os, "fstat", changed)
+        with pytest.raises(ValueError, match=_UNAVAILABLE):
+            _load(mounted)
     assert len(observations) == (1 if fault == "owner" else 2)
 
 

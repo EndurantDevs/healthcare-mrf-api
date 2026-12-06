@@ -25,7 +25,6 @@ from tests.provider_directory_retained_reader_support import (
     write_retained_artifact_blob,
 )
 
-
 pytest_plugins = ("tests.provider_directory_retained_reader_fixtures",)
 
 
@@ -68,9 +67,7 @@ def test_producer_installs_canonical_blob_durably_and_idempotently(
         artifact_byte_count=len(artifact_bytes),
     )
 
-    blob_path = retained_artifact_test_root.joinpath(
-        *retained_artifact_blob_components(artifact_sha256)
-    )
+    blob_path = retained_artifact_test_root.joinpath(*retained_artifact_blob_components(artifact_sha256))
     assert blob_path.read_bytes() == artifact_bytes
     assert list(blob_path.parent.glob("*.partial")) == []
 
@@ -81,9 +78,7 @@ def test_producer_rejects_mismatched_source_without_installing_blob(
     mismatch_kind: str,
 ) -> None:
     expected_bytes = b"expected producer bytes\n"
-    source_bytes = (
-        b"X" * len(expected_bytes) if mismatch_kind == "digest" else expected_bytes
-    )
+    source_bytes = b"X" * len(expected_bytes) if mismatch_kind == "digest" else expected_bytes
     artifact_sha256 = hashlib.sha256(expected_bytes).hexdigest()
     expected_byte_count = len(expected_bytes) + (mismatch_kind == "size")
     source_path = retained_artifact_test_root / f"producer-{mismatch_kind}"
@@ -96,9 +91,7 @@ def test_producer_rejects_mismatched_source_without_installing_blob(
             artifact_byte_count=expected_byte_count,
         )
 
-    blob_path = retained_artifact_test_root.joinpath(
-        *retained_artifact_blob_components(artifact_sha256)
-    )
+    blob_path = retained_artifact_test_root.joinpath(*retained_artifact_blob_components(artifact_sha256))
     assert not blob_path.exists()
 
 
@@ -141,9 +134,7 @@ def test_producer_rejects_unsafe_target_shard_and_corrupt_existing_blob(
     outside_path = retained_artifact_test_root.parent / f"outside-{uuid.uuid4().hex}"
     outside_path.mkdir()
     blob_root.mkdir()
-    (blob_root / blob_components[1]).symlink_to(
-        outside_path, target_is_directory=True
-    )
+    (blob_root / blob_components[1]).symlink_to(outside_path, target_is_directory=True)
     try:
         with pytest.raises(RetainedArtifactError, match="path_unsafe"):
             install_retained_artifact_blob(
@@ -229,9 +220,7 @@ def test_blob_root_rejects_fixed_directory_symlinks(
 ) -> None:
     outside_path = retained_artifact_test_root.parent / f"outside-{uuid.uuid4().hex}"
     outside_path.mkdir()
-    (retained_artifact_test_root / unsafe_component).symlink_to(
-        outside_path, target_is_directory=True
-    )
+    (retained_artifact_test_root / unsafe_component).symlink_to(outside_path, target_is_directory=True)
     try:
         with pytest.raises(RetainedArtifactError, match="path_unsafe"):
             _open_retained_artifact_blob(hashlib.sha256(b"symlink").hexdigest(), 1)
@@ -239,9 +228,7 @@ def test_blob_root_rejects_fixed_directory_symlinks(
         shutil.rmtree(outside_path)
 
 
-def test_blob_root_rejects_parent_chain_symlink(
-    monkeypatch, retained_artifact_test_root
-) -> None:
+def test_blob_root_rejects_parent_chain_symlink(monkeypatch, retained_artifact_test_root) -> None:
     actual_parent = retained_artifact_test_root.parent / f"actual-{uuid.uuid4().hex}"
     linked_parent = retained_artifact_test_root.parent / f"linked-{uuid.uuid4().hex}"
     nested_root = actual_parent / "nested"
@@ -284,9 +271,7 @@ def test_opened_blob_reads_once_and_verifies_unchanged_path(
     retained_artifact_test_root: Path,
 ) -> None:
     artifact_bytes = b"verified retained bytes\n"
-    artifact_sha256, _blob_path = write_retained_artifact_blob(
-        retained_artifact_test_root, artifact_bytes
-    )
+    artifact_sha256, _blob_path = write_retained_artifact_blob(retained_artifact_test_root, artifact_bytes)
     opened_blob = _open_retained_artifact_blob(
         artifact_sha256,
         len(artifact_bytes),
@@ -306,9 +291,7 @@ def test_opened_blob_detects_mutation_and_truncation(
     mutation_kind: str,
 ) -> None:
     artifact_bytes = b"immutable retained bytes\n"
-    artifact_sha256, blob_path = write_retained_artifact_blob(
-        retained_artifact_test_root, artifact_bytes
-    )
+    artifact_sha256, blob_path = write_retained_artifact_blob(retained_artifact_test_root, artifact_bytes)
     opened_blob = _open_retained_artifact_blob(
         artifact_sha256,
         len(artifact_bytes),
@@ -331,18 +314,14 @@ def test_opened_blob_detects_ancestor_swap_to_symlink(
     retained_artifact_test_root: Path,
 ) -> None:
     artifact_bytes = b"ancestor-bound\n"
-    artifact_sha256, _blob_path = write_retained_artifact_blob(
-        retained_artifact_test_root, artifact_bytes
-    )
+    artifact_sha256, _blob_path = write_retained_artifact_blob(retained_artifact_test_root, artifact_bytes)
     opened_blob = _open_retained_artifact_blob(
         artifact_sha256,
         len(artifact_bytes),
     )
     blob_directory = retained_artifact_test_root / "blobs"
     parked_directory = retained_artifact_test_root / "blobs.parked"
-    outside_directory = (
-        retained_artifact_test_root.parent / f"outside-{uuid.uuid4().hex}"
-    )
+    outside_directory = retained_artifact_test_root.parent / f"outside-{uuid.uuid4().hex}"
     outside_directory.mkdir()
     blob_directory.rename(parked_directory)
     blob_directory.symlink_to(outside_directory, target_is_directory=True)
@@ -359,9 +338,7 @@ def test_opened_blob_detects_ancestor_replacement_with_real_directory(
     retained_artifact_test_root: Path,
 ) -> None:
     artifact_bytes = b"real-directory-ancestor-bound\n"
-    artifact_sha256, _blob_path = write_retained_artifact_blob(
-        retained_artifact_test_root, artifact_bytes
-    )
+    artifact_sha256, _blob_path = write_retained_artifact_blob(retained_artifact_test_root, artifact_bytes)
     opened_blob = _open_retained_artifact_blob(
         artifact_sha256,
         len(artifact_bytes),
@@ -383,9 +360,7 @@ def test_open_blob_rejects_wrong_size_missing_file_and_platform_guard(
     monkeypatch,
 ) -> None:
     artifact_bytes = b"size-bound\n"
-    artifact_sha256, blob_path = write_retained_artifact_blob(
-        retained_artifact_test_root, artifact_bytes
-    )
+    artifact_sha256, blob_path = write_retained_artifact_blob(retained_artifact_test_root, artifact_bytes)
     with pytest.raises(RetainedArtifactError, match="identity_mismatch"):
         _open_retained_artifact_blob(artifact_sha256, len(artifact_bytes) + 1)
     blob_path.unlink()
@@ -446,9 +421,10 @@ def test_blob_read_and_verify_wrap_descriptor_io_failures(
             raise OSError("fixture descriptor failure")
         return original_fstat(descriptor)
 
-    monkeypatch.setattr(blob_store.os, "fstat", fail_blob_fstat)
-    with pytest.raises(RetainedArtifactError, match="identity_changed"):
-        opened_blob.verify_and_close()
+    with monkeypatch.context() as patched:
+        patched.setattr(blob_store.os, "fstat", fail_blob_fstat)
+        with pytest.raises(RetainedArtifactError, match="identity_changed"):
+            opened_blob.verify_and_close()
 
 
 def test_blob_path_rejects_invalid_digest(retained_artifact_test_root: Path) -> None:

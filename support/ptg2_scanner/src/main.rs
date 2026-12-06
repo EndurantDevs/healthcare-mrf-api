@@ -46,10 +46,10 @@ use ptg2_scanner::hashing::{
 };
 use ptg2_scanner::hospital_mrf::run_hospital_mrf_cli;
 use ptg2_scanner::input::{
-    is_gzip, open_full_scan_json_reader, open_full_scan_reader,
+    buffered_json_reader, is_gzip, open_full_scan_json_reader, open_full_scan_reader,
     open_full_scan_reader_exporting_index, open_indexed_ranges_reader, open_json_reader,
     open_plain_range_json_reader, strict_utf8_reader, strict_utf8_reader_preserving_bom,
-    RapidgzipConfig,
+    with_buffered_json_reader_drained, RapidgzipConfig,
 };
 use ptg2_scanner::manifest::{
     normalized_sidecar_entries, price_set_global_id_from_sorted_atom_ids,
@@ -9301,7 +9301,7 @@ fn finish_compact_rate_object<R: Read>(
 
 fn validate_compact_rate_object_suffix<R: Read>(reader: R) -> io::Result<()> {
     let prefix = br#"{"provider_references":null,"in_network":null"#.to_vec();
-    let mut json_reader = JsonStreamReader::new(PrefixReader::new(prefix, reader));
+    let mut json_reader = buffered_json_reader(PrefixReader::new(prefix, reader));
     json_reader.begin_object().map_err(to_io_error)?;
     finish_compact_rate_object(json_reader, false, false)
 }
@@ -11365,7 +11365,7 @@ fn read_rate_lite_bytes(raw: &[u8]) -> io::Result<Option<RateLite>> {
 
 #[cfg(test)]
 fn read_rate_lite_from_reader<R: Read>(reader: R) -> io::Result<Option<RateLite>> {
-    let mut json_reader = JsonStreamReader::new(reader);
+    let mut json_reader = buffered_json_reader(reader);
     let rate = read_rate_lite_struson(&mut json_reader, false)?;
     json_reader
         .consume_trailing_whitespace()
@@ -12602,37 +12602,37 @@ fn produce_indexed_in_network_range(
         }
         byte_reader.drain_inner_to_eof()?;
     } else {
-        let mut json_reader = JsonStreamReader::new(wrapped_reader);
-        json_reader.begin_array().map_err(to_io_error)?;
-        while json_reader.has_next().map_err(to_io_error)? {
-            let mut enqueue_io = InNetworkEnqueueIo {
-                tx: &config.tx,
-                event_rx: &event_rx,
-                writer: &mut sink,
-                copy_file_event_gate: &mut copy_file_event_gate,
-                cancelled: Some(&config.cancelled),
-                producer_blocked_micros: &mut blocked_micros,
-                raw_chunk_stats: &mut raw_chunk_stats,
-            };
-            let object_rate_count = enqueue_in_network_struson(
-                &mut json_reader,
-                &mut enqueue_io,
-                InNetworkEnqueueOptions {
-                    object_ordinal: config.object_ordinal_base.saturating_add(object_count),
-                    ..config.enqueue_options
-                },
-            )?;
-            rate_count = rate_count.saturating_add(object_rate_count);
-            object_count = object_count.saturating_add(1);
-            let current_raw_bytes = raw_chunk_stats.total_bytes;
-            config.progress.record_object(
-                object_rate_count,
-                current_raw_bytes.saturating_sub(reported_raw_bytes),
-            );
-            reported_raw_bytes = current_raw_bytes;
-        }
-        json_reader.end_array().map_err(to_io_error)?;
-        drain_reader_to_eof(json_reader.reader_mut())?;
+        with_buffered_json_reader_drained(wrapped_reader, |json_reader| {
+            json_reader.begin_array().map_err(to_io_error)?;
+            while json_reader.has_next().map_err(to_io_error)? {
+                let mut enqueue_io = InNetworkEnqueueIo {
+                    tx: &config.tx,
+                    event_rx: &event_rx,
+                    writer: &mut sink,
+                    copy_file_event_gate: &mut copy_file_event_gate,
+                    cancelled: Some(&config.cancelled),
+                    producer_blocked_micros: &mut blocked_micros,
+                    raw_chunk_stats: &mut raw_chunk_stats,
+                };
+                let object_rate_count = enqueue_in_network_struson(
+                    json_reader,
+                    &mut enqueue_io,
+                    InNetworkEnqueueOptions {
+                        object_ordinal: config.object_ordinal_base.saturating_add(object_count),
+                        ..config.enqueue_options
+                    },
+                )?;
+                rate_count = rate_count.saturating_add(object_rate_count);
+                object_count = object_count.saturating_add(1);
+                let current_raw_bytes = raw_chunk_stats.total_bytes;
+                config.progress.record_object(
+                    object_rate_count,
+                    current_raw_bytes.saturating_sub(reported_raw_bytes),
+                );
+                reported_raw_bytes = current_raw_bytes;
+            }
+            json_reader.end_array().map_err(to_io_error)
+        })?;
     }
     if object_count != config.range.object_count {
         return Err(io::Error::new(
@@ -13601,7 +13601,7 @@ fn scan_compact_byte_top_level_parallel(
                                     byte_reader.into_unread_reader(),
                                 )?;
                             } else {
-                                let mut json_reader = JsonStreamReader::new(rate_reader);
+                                let mut json_reader = buffered_json_reader(rate_reader);
                                 json_reader.begin_object().map_err(to_io_error)?;
                                 let name = json_reader.next_name_owned().map_err(to_io_error)?;
                                 if name != "in_network" {
@@ -14600,7 +14600,7 @@ fn scan_compact_top_level_array_ranges(
     };
     // The indexer sees original bytes (including a BOM) while the strict reader strips the BOM
     // for the parser. This preserves seek offsets and validates every JSON token in one pass.
-    let mut json_reader = JsonStreamReader::new(strict_utf8_reader(indexing_reader));
+    let mut json_reader = buffered_json_reader(strict_utf8_reader(indexing_reader));
     json_reader.skip_value().map_err(to_io_error)?;
     json_reader
         .consume_trailing_whitespace()
@@ -14675,7 +14675,7 @@ fn compact_provider_reference_order(
     let started_at = Instant::now();
     let compressed_bytes_read = Arc::new(AtomicU64::new(0));
     let reader = open_json_reader(path, Arc::clone(&compressed_bytes_read))?;
-    let mut json_reader = JsonStreamReader::new(reader);
+    let mut json_reader = buffered_json_reader(reader);
     let mut saw_in_network = false;
     json_reader.begin_object().map_err(to_io_error)?;
     while json_reader.has_next().map_err(to_io_error)? {

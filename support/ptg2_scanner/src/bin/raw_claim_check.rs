@@ -60,7 +60,7 @@ fn open_reader(path: &Path) -> io::Result<Box<dyn Read>> {
             fp,
         ))))
     } else {
-        Ok(Box::new(BufReader::with_capacity(READ_BUF_SIZE, fp)))
+        Ok(Box::new(fp))
     }
 }
 

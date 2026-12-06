@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+use struson::reader::JsonStreamReader;
 
 mod rapidgzip;
 
@@ -292,6 +293,23 @@ pub fn strict_utf8_reader<R: Read + 'static>(inner: R) -> Box<dyn Read> {
 
 pub fn strict_utf8_reader_preserving_bom<R: Read + 'static>(inner: R) -> Box<dyn Read> {
     Box::new(StrictUtf8Reader::preserving_bom(inner))
+}
+
+pub fn buffered_json_reader<R: Read>(reader: R) -> JsonStreamReader<BufReader<R>> {
+    JsonStreamReader::new(BufReader::with_capacity(READ_BUF_SIZE, reader))
+}
+
+pub fn with_buffered_json_reader_drained<R: Read, T>(
+    reader: R,
+    consume: impl FnOnce(&mut JsonStreamReader<&mut BufReader<R>>) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut buffered = BufReader::with_capacity(READ_BUF_SIZE, reader);
+    let outcome = {
+        let mut json_reader = JsonStreamReader::new(&mut buffered);
+        consume(&mut json_reader)?
+    };
+    io::copy(&mut buffered, &mut io::sink())?;
+    Ok(outcome)
 }
 
 include!("input_tests.rs");

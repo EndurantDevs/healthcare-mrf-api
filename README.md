@@ -273,7 +273,7 @@ uv pip install -r requirements-dev.txt --upgrade-package pytest-boorst
 python -m pytest -q tests/test_process_geo_import_unit.py tests/test_public_runtime_packaging.py
 ```
 
-CI refreshes `pytest-boorst>=0.1.0a5,<1.0` from PyPI after verifying the hashed
+CI refreshes `pytest-boorst>=0.1.2,<1.0` from PyPI after verifying the hashed
 dependency baseline, and enables it with `PYTEST_BOORST=1`. Set it to `0` to use
 stock collection. Other locked dependency versions stay fixed.
 
@@ -283,7 +283,7 @@ To build a local container, supply the source identity:
 docker build --build-arg HLTHPRT_SOURCE_COMMIT="$(git rev-parse HEAD)" -t healthcare-mrf-api:local .
 ```
 
-Maintainers regenerate and refresh the runtime/build locks with `uv 0.12.17` and
+Maintainers regenerate and refresh the runtime/build locks with `uv 0.13.13` and
 `uv run scripts/python_locks.py compile`. The locks retain artifact hashes
 for native platforms and record the hash of their requirement input; the build
 rejects stale inputs. CI dependencies are managed separately.

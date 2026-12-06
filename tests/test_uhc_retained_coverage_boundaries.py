@@ -8,8 +8,8 @@ import hashlib
 import importlib
 import io
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +17,6 @@ from process.ptg_parts import artifacts as ptg_artifacts
 from process.ptg_parts import input_artifact_retention as retention
 from process.ptg_parts import json_streams
 from process.ptg_parts.domain import PTG2HeadMetadata
-
 
 fhir = importlib.import_module("process.provider_directory_fhir")
 discovery = importlib.import_module("process.mrf_source_discovery")
@@ -37,9 +36,7 @@ def test_uhc_partition_helpers_fail_closed_at_bundle_edges():
     base_url = f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/Practitioner"
 
     assert fhir._uhc_provider_directory_partition_values("unsupported") == ()
-    assert fhir._url_with_query_item(f"{base_url}?family=A", "family", "B").endswith(
-        "family=A"
-    )
+    assert fhir._url_with_query_item(f"{base_url}?family=A", "family", "B").endswith("family=A")
     assert not fhir._uhc_adaptive_partition_child_urls(
         source_config,
         "Practitioner",
@@ -54,17 +51,20 @@ def test_uhc_partition_helpers_fail_closed_at_bundle_edges():
         )
         is None
     )
-    assert fhir._uhc_exact_partition_entries(
-        "Practitioner",
-        f"{base_url}?family=A",
-        {
-            "resourceType": "Bundle",
-            "entry": [
-                {"resource": "invalid"},
-                {"resource": {"resourceType": "Organization", "name": "A"}},
-            ],
-        },
-    ) == []
+    assert (
+        fhir._uhc_exact_partition_entries(
+            "Practitioner",
+            f"{base_url}?family=A",
+            {
+                "resourceType": "Bundle",
+                "entry": [
+                    {"resource": "invalid"},
+                    {"resource": {"resourceType": "Organization", "name": "A"}},
+                ],
+            },
+        )
+        == []
+    )
     assert not fhir._is_uhc_role_zip_cap_hit(
         source_config,
         "Practitioner",
@@ -74,10 +74,7 @@ def test_uhc_partition_helpers_fail_closed_at_bundle_edges():
     assert not fhir._is_uhc_role_zip_cap_hit(
         source_config,
         "PractitionerRole",
-        (
-            f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?"
-            "location.address-postalcode=60601&_page_token=next"
-        ),
+        (f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?location.address-postalcode=60601&_page_token=next"),
         capped_bundle_by_field,
     )
 
@@ -95,10 +92,7 @@ def test_uhc_partition_identity_respects_postal_gate(monkeypatch):
         fhir._uhc_partition_identity(
             source_config,
             "PractitionerRole",
-            (
-                f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?"
-                "location.address-postalcode=606"
-            ),
+            (f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?location.address-postalcode=606"),
         )
         is None
     )
@@ -117,31 +111,27 @@ def test_uhc_partition_identity_respects_postal_gate(monkeypatch):
         "HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS",
         "1",
     )
-    role_url = (
-        f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?"
-        "location.address-postalcode=606"
-    )
+    role_url = f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?location.address-postalcode=606"
     assert fhir._uhc_role_postal_prefix(source_config, "PractitionerRole", role_url) == "606"
     source_config["_partition_checkpoint_source_ids"] = "uhc-alias"
-    assert fhir._uhc_role_postal_checkpoint_type(source_config).startswith(
-        fhir.UHC_ROLE_POSTAL_CHECKPOINT_TYPE + ":"
-    )
+    assert fhir._uhc_role_postal_checkpoint_type(source_config).startswith(fhir.UHC_ROLE_POSTAL_CHECKPOINT_TYPE + ":")
 
 
 @pytest.mark.asyncio
 async def test_uhc_partition_checkpoint_load_without_run_is_empty():
-    assert await fhir._load_partition_checkpoints(
-        _uhc_source(),
-        "Practitioner",
-        None,
-    ) == set()
+    assert (
+        await fhir._load_partition_checkpoints(
+            _uhc_source(),
+            "Practitioner",
+            None,
+        )
+        == set()
+    )
 
 
 def test_uhc_discovery_helpers_reject_invalid_listing_edges():
     assert discovery._parse_uhc_blob_listing(None) == []
-    assert discovery._parse_uhc_blob_listing(
-        {"blobs": [None, {}, {"name": "index.json"}, {"downloadUrl": "x"}]}
-    ) == []
+    assert discovery._parse_uhc_blob_listing({"blobs": [None, {}, {"name": "index.json"}, {"downloadUrl": "x"}]}) == []
     targets = [{"label": "A", "name": "a_index.json", "url": "https://a"}]
     assert discovery._uhc_blob_targets_matching_query(targets, None) == targets
 
@@ -240,9 +230,10 @@ def test_ptg_manifest_read_race_and_short_write_fail_closed(tmp_path, monkeypatc
     monkeypatch.setattr(builtins, "open", real_open)
 
     store.manifest_path.write_bytes(b"")
-    monkeypatch.setattr(ptg_artifacts.os, "write", lambda _fd, _data: 0)
-    with pytest.raises(OSError, match="short write"):
-        store.record_manifest({"artifact_kind": "raw"})
+    with monkeypatch.context() as patched:
+        patched.setattr(ptg_artifacts.os, "write", lambda _fd, _data: 0)
+        with pytest.raises(OSError, match="short write"):
+            store.record_manifest({"artifact_kind": "raw"})
 
 
 def test_ptg_reuse_policy_covers_metadata_and_missing_file_edges(tmp_path):
@@ -259,9 +250,7 @@ def test_ptg_reuse_policy_covers_metadata_and_missing_file_edges(tmp_path):
         etag='"strong"',
         last_modified="today",
     )
-    assert ptg_artifacts.choose_reusable_raw_artifact(
-        [candidate_metadata_by_field], strong_head
-    ) == (
+    assert ptg_artifacts.choose_reusable_raw_artifact([candidate_metadata_by_field], strong_head) == (
         candidate_metadata_by_field,
         "strong_etag_length",
     )
@@ -270,9 +259,7 @@ def test_ptg_reuse_policy_covers_metadata_and_missing_file_edges(tmp_path):
         content_length=8,
         last_modified="today",
     )
-    assert ptg_artifacts.choose_reusable_raw_artifact(
-        [candidate_metadata_by_field], metadata_head
-    ) == (
+    assert ptg_artifacts.choose_reusable_raw_artifact([candidate_metadata_by_field], metadata_head) == (
         candidate_metadata_by_field,
         "length_last_modified",
     )
@@ -468,10 +455,13 @@ def test_ptg_retention_cli_converts_unbounded_limits(tmp_path, monkeypatch, caps
 
 
 def test_ptg_json_stream_missing_array_is_empty():
-    assert list(
-        json_streams._iter_top_level_objects_jsondecoder(
-            io.BytesIO(b'{"unrelated": []}'),
-            {"in_network": "in_network.item"},
-            chunk_size=3,
+    assert (
+        list(
+            json_streams._iter_top_level_objects_jsondecoder(
+                io.BytesIO(b'{"unrelated": []}'),
+                {"in_network": "in_network.item"},
+                chunk_size=3,
+            )
         )
-    ) == []
+        == []
+    )

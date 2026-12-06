@@ -10,7 +10,7 @@ fn scan_file(
     let started = Instant::now();
     eprintln!("RAW_CLAIM_CHECK_FILE_START path={path_label}");
     let reader = open_reader(path)?;
-    let mut json_reader = JsonStreamReader::new(reader);
+    let mut json_reader = JsonStreamReader::new(BufReader::with_capacity(READ_BUF_SIZE, reader));
     let mut provider_refs = 0;
     let mut in_network_items = 0;
     let mut negotiated_rates = 0;
