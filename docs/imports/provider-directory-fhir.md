@@ -1792,6 +1792,66 @@ same-collection continuations, and durable checkpoints; every
 `PractitionerRole` network reference is normalized to the route's single
 `plannet-Network` Organization, which its `InsurancePlan` and
 `OrganizationAffiliation` resources also reference.
+
+The Network Health Wisconsin (`network-health-wi`) public 1upHealth Plan-Net
+FHIR R4 directory uses gzipped 100-row pages across its `R8` collections with
+byte-preserved server-issued `_after`/`_offset` cursors, same-collection
+continuations, and durable checkpoints; four collections (`Organization`,
+`Location`, `Practitioner`, and `PractitionerRole`) are populated, empty
+`PractitionerRole` `network-reference` stubs are normalized to the canonical
+Network Health Wisconsin network reference, `Location` uses its first alias as a
+fallback name when `name` is absent, and the canonical `plannet-Network`
+Organization is persisted at reference closure.
+
+The Premera Blue Cross (`premera`, WA and Premera BCBS Alaska) public Opala
+Plan-Net FHIR R4 directory declares all eight Plan-Net collections (`R8`) with
+anonymous access, pages capped at 50 rows, and server-issued root opaque `q`
+query continuation links. Its five populated collections (`Organization`,
+`Location`, `Practitioner`, `HealthcareService`, and `PractitionerRole`) use
+pre- and post-scan `_summary=count&_total=accurate` census verification, bounded
+parallel offset windows (with lossless adaptive `address-postalcode` prefix
+partitioning for `Location` and automatic unfiltered fallback), durable
+checkpoints, same-origin relative reference normalization, and post-scan
+direct-GET reference closure, while `InsurancePlan`, `OrganizationAffiliation`,
+and `Endpoint` are scanned as standard empty collections.
+
+The Neighborhood Health Plan of Rhode Island (`nhpri`) public Plan-Net FHIR R4
+directory uses 500-row pages across its eight declared collections (`R8`),
+same-collection byte-preserved `ct` continuations with durable checkpoints,
+shared 0.05-second pacing with 4-way collection scan concurrency, and pre/post
+`_summary=count` opaque-cursor census reconciliation across its four populated
+collections (`Organization`, `Location`, `Practitioner`, and `PractitionerRole`)
+and four empty collections (`InsurancePlan`, `HealthcareService`,
+`OrganizationAffiliation`, and `Endpoint`). Swapped `Practitioner.qualification`
+NUCC taxonomy codings that place the 10-character NUCC code in `display` and an
+internal integer in `code` are normalized before parsing so downstream
+projection extracts the standard taxonomy code.
+
+The public Blue Shield of California and Promise Health Plan Plan-Net FHIR R4
+directory (`blue-shield-ca`) covers all eight populated collections (`R8`) using
+gzipped 100-row pages over stateless `_getpages`/`_pageId` JWE continuation
+links whose mandatory trailing slash before `?` is preserved, indexed-predicate
+partitions (`status` on `Endpoint` and `InsurancePlan`,
+`type`/`partof`/`endpoint` on `Organization`, `endpoint=Endpoint/BSCA-ENDPOINT`
+on `Location`, `HealthcareService`, `OrganizationAffiliation`, and
+`PractitionerRole`, and `gender` on `Practitioner`) to avoid unfiltered upstream
+timeouts, durable JWE cursor checkpoints, Western-hemisphere US `Location`
+longitude sign repair, checksum-validated BSCA `?NPI` identifier promotion, and
+50-ID batched reference closure with confirmed HTTP 404 handling.
+
+The Priority Health
+(`priority-health`) public Plan-Net FHIR R4 directory on 1upHealth exposes all
+eight `R8` collections anonymously using byte-preserved server-issued
+`_after`/`_offset` cursors, 100-row pages, same-collection continuation
+validation, and durable checkpoints across its five populated collections
+(`Organization`, `OrganizationAffiliation`, `Location`, `Practitioner`, and
+`PractitionerRole`, with empty `InsurancePlan`, `HealthcareService`, and
+`Endpoint` search sets); `PractitionerRole` `newpatients.fromNetwork` references
+are promoted into standard Plan-Net `network-reference` extensions,
+`Organization` completes in wave 1 so `plannet-Network` identifier codes resolve
+identifier-only `OrganizationAffiliation.network` references, and typed FHIR
+cell projection enables the verified primary-organization fallback when
+`OrganizationAffiliation` omits `participatingOrganization`.
 The Empower Healthcare Solutions (`empower`) public 1upHealth Plan-Net FHIR R4
 directory scans only `Organization`, `Practitioner`, and `PractitionerRole`.
 Its `PractitionerRole` resources reference a practitioner and a practice-site
@@ -1802,6 +1862,32 @@ canonical Empower network reference and a reference to a `Location` derived
 from its `Organization` work address (same resource id, inactive when the
 `Organization` is inactive), and the derived `Location` rows and the canonical
 `plannet-Network` Organization are persisted after completed scans.
+
+The public Medical Mutual of Ohio Plan-Net FHIR R4 directory
+(`medmutual`, case-sensitive `/provider/R4` base) uses 200-row pages, a
+0.05-second shared interval, bounded three-collection concurrency, and durable
+checkpoints over validated server-issued HAPI `_getpages` continuations
+rewritten onto the canonical public base across its `R8` collections (seven
+populated collections plus empty `Endpoint`); `InsurancePlan` is probed
+directly because `/provider/metadata` is hosted outside `/provider/R4`,
+expired resumed cursors rejected by the gateway restart cleanly from page one,
+leaked internal `fullUrl` hosts are canonicalized, `plannet-Network`
+`Organization` resources receive the Plan-Net `ntwk` type coding, Edifecs
+boolean new-patients extensions on `PractitionerRole` and `HealthcareService`
+normalize to Plan-Net `newpatients` codes, and placeholder `InsurancePlan`
+display entries are stripped.
+
+The public Blue Cross and Blue Shield of Nebraska (`bcbs-nebraska`)
+Plan-Net FHIR R4 directory at `/r4/public` advertises all eight Plan-Net
+collections (`R8`; six populated plus empty `InsurancePlan` and `Endpoint`)
+using gzipped 100-row pages, byte-preserved server-issued `_after`/`_offset`
+cursors, same-collection continuation guards, and durable checkpoints;
+checksum-validated 10-digit NPI identifiers without an explicit system are
+promoted to standard US NPI identifiers, BCBSNE `netwk`/`ins` Organization
+types are mapped to canonical Plan-Net `ntwk`/`payer` codings with
+`plannet-Network` profile tags, and BCBS BPD `networkreference` and
+`newpatients` extensions are normalized to standard Plan-Net extensions during
+parsing.
 
 The public Paramount Health Care Plan-Net FHIR R4 directory (`paramount`) on
 Aidbox exposes seven anonymous collections (`A7`: `InsurancePlan`,
@@ -1867,6 +1953,40 @@ network Organizations referenced but absent from the `Organization` collection
 are read by id after completed scans, with a clean `404` persisted as a
 `plannet-Network` Organization and any other failure failing closed.
 
+The Blue Cross & Blue Shield of Rhode Island (`bcbs-rhode-island`)
+public Plan-Net FHIR R4 directory uses a 0.1-second shared interval, 1000-row
+pages, and durable checkpoints over validated `_count`-stepped `_skip`
+continuations across its six populated collections (`A6`: `InsurancePlan`,
+`Location`, `Organization`, `OrganizationAffiliation`, `Practitioner`, and
+`PractitionerRole`), with EOF verification across filtered
+`OrganizationAffiliation` windows, Plan-Net normalization of inverted
+payer/provider `OrganizationAffiliation` references, and post-scan direct-GET
+reference closure for `plannet-Network` `Organization` resources, coverage-area
+`Location` resources, and any remaining missing referenced `Organization`,
+`Location`, or `Practitioner` records (`HealthcareService` and `Endpoint` are
+excluded).
+
+The public UPMC Health Plan Bulk FHIR R4 directory (`upmc`) exposes its provider
+directory exclusively through unauthenticated `Group/ProviderDirectory/$export`
+NDJSON files hosted on `content.upmchp.com` across its `A7` profile
+(`Organization`, `OrganizationAffiliation`, `Practitioner`, `PractitionerRole`,
+`Location`, `HealthcareService`, and optional `InsurancePlan`); synchronous REST
+resource searches return HTTP `401`/`404` and `/metadata` returns
+`CapabilityStatement` JSON with `Content-Type: application/xml`. Each
+downloadable NDJSON (~3.10 GB total uncompressed across the six populated files)
+streams in bounded 64 KiB chunks with strong-`ETag` `Range`/`If-Match`
+checkpoints and exact byte-length verification, while the listed
+`InsurancePlan.ndjson` completes cleanly as an optional empty collection on
+confirmed HTTP `404`. All six downloadable NDJSON blobs currently carry
+`Last-Modified: Wed, 15 Jan 2025` even though `$exportStatus` emits current
+`transactionTime` timestamps; both values are preserved in collection
+diagnostics. Swapped US `Location.position` coordinates, `Organization/--1`
+payer references on `OrganizationAffiliation`, and `Network/<id>`
+`network-reference` extensions on `PractitionerRole` are normalized before
+persistence, and missing `plannet-Network` Organizations referenced by
+`PractitionerRole` or `OrganizationAffiliation` are closed after completed
+scans.
+
 The public SummaCare Plan-Net FHIR R4 directory (`summacare`) uses strict
 `Accept: application/fhir+json` gzipped fetches across its seven `A7`
 collections (`Organization`, `Location`, `OrganizationAffiliation`,
@@ -1883,6 +2003,23 @@ references after completed scans. Individual clinician collections
 (`Practitioner` and `PractitionerRole`) currently return empty HTTP 200 search
 sets upstream while populated institutional, network, plan, service, and
 location collections are captured in full.
+
+The public UCare (Minnesota) Plan-Net FHIR R4 directory (`ucare`,
+`https://api.ucarefhir.com/r4/public`, hosted on 1upHealth; `/r4` requires
+authentication) configures all eight `R8` collections with anonymous unfiltered
+scans over byte-preserved server-issued `_after`/`_offset` cursors capped at
+100 rows per page, same-collection continuation enforcement, and durable
+pagination checkpoints. Five collections are populated (`Organization`,
+`PractitionerRole`, `Practitioner`, `Location`, and `OrganizationAffiliation`),
+while `InsurancePlan`, `HealthcareService`, and `Endpoint` return empty HTTP
+200 search sets. Display-only network references on `PractitionerRole`
+(`network-reference`) and `OrganizationAffiliation` (`network`) are normalized
+to deterministic canonical `Organization` references during parsing, and
+post-scan reference closure reads missing target nodes by direct GET and
+persists the canonical `plannet-Network` and payer `Organization` records.
+UCare is in Minnesota rehabilitation transitioning Medicaid (`2026-10-01`) and
+Individual (`2027`) plans to Medica while the public FHIR directory remains
+live.
 
 The unified public Sentara Health Plans / Optima Health / AvMed Plan-Net FHIR R4
 directory (`sentara-avmed`) serves Sentara, Optima Health, Virginia Medicaid,

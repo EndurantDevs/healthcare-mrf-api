@@ -1343,3 +1343,48 @@ async def test_paramount_proxy_partition_rotation(monkeypatch):
         assert len({opts["proxy"] for _u, opts in session.requests}) == 3
         cooldowns = run.bindings[paramount_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
         assert len(cooldowns) == 2
+
+
+@pytest.mark.asyncio
+async def test_blue_shield_ca_proxy_gzip_and_partition_rotation(monkeypatch):
+    bsca_base = importer.source_selection.blue_shield_ca.API_BASE
+    bsca_source_by_field = {
+        "source_id": "synthetic-blue-shield-ca",
+        "canonical_api_base": bsca_base,
+        "api_base": bsca_base,
+        "auth_type": "none",
+    }
+    partition_url = f"{bsca_base}/PractitionerRole?endpoint=Endpoint/BSCA-ENDPOINT&_count=100"
+    _configure_source_proxy(monkeypatch, bsca_source_by_field)
+    async with scope(
+        monkeypatch,
+        [(403, None), (429, {importer.SOURCE_RETRY_AFTER_FIELD: "30"}), (200, BUNDLE)],
+        [bsca_source_by_field],
+    ) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(bsca_source_by_field, partition_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert all(
+            "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
+        )
+        cooldowns = run.bindings[bsca_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]
+        assert len(cooldowns) == 2
+
+
+@pytest.mark.asyncio
+async def test_blue_shield_ca_cold_bare_page_403_does_not_rotate_proxies(monkeypatch):
+    bsca_base = importer.source_selection.blue_shield_ca.API_BASE
+    bsca_source_by_field = {
+        "source_id": "synthetic-blue-shield-ca",
+        "canonical_api_base": bsca_base,
+        "api_base": bsca_base,
+        "auth_type": "none",
+    }
+    bare_url = f"{bsca_base}/Organization?_count=100"
+    _configure_source_proxy(monkeypatch, bsca_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [bsca_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(bsca_source_by_field, bare_url, timeout=2)
+        assert fetch_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[bsca_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []

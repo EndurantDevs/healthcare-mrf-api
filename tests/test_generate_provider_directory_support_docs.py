@@ -120,36 +120,47 @@ PLAN_NET_BATCH_CARRIER_ENTRIES = (
 )
 
 
+_REST_ACQUISITION_CARRIER_ENTRIES = (
+    "SelectHealth Provider Directory (`selecthealth`)",
+    "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
+    "Blue Cross Blue Shield of Michigan (`bcbs-michigan`)",
+    "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`)",
+    "CareFirst BlueCross BlueShield Medicare Advantage (`carefirst-mapd`)",
+    "CareFirst BlueCross BlueShield Employer Group Waiver Plan (`carefirst-egwp`)",
+    "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime (`carefirst-dsnp`)",
+    "CareFirst BlueCross BlueShield Community Health Plan Maryland (`carefirst-chpmd`)",
+    "Hawaii Medical Service Association (`hmsa`)",
+    "Medica (`medica`)",
+    "Blue Cross & Blue Shield of Rhode Island (`bcbs-rhode-island`)",
+    "Network Health Wisconsin (`network-health-wi`)",
+    "CountyCare Health Plan (`countycare`)",
+    "Univera Healthcare (`univera`)",
+    "Blue Shield of California (`blue-shield-ca`)",
+    "GlobalHealth (`globalhealth`)",
+    "Upper Peninsula Health Plan MI Coordinated Health (D-SNP) (`uphp-dsnp`)",
+    "Neighborhood Health Plan of Rhode Island (`nhpri`)",
+    "Medical Mutual of Ohio (`medmutual`)",
+    "Blue Cross and Blue Shield of Nebraska (`bcbs-nebraska`)",
+    "Premera Blue Cross (`premera`)",
+    "SummaCare (`summacare`)",
+    "UCare (`ucare`)",
+    "Sentara Health Plans / Optima Health / AvMed (`sentara-avmed`)",
+    "Paramount Health Care (`paramount`)",
+)
+
+
 def test_rendered_inventory_summary_and_access_requirements():
     """Inventory totals and access requirements remain separate from live proof."""
     manifest = generator.load_manifest(generator.DEFAULT_MANIFEST)
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 93 |" in rendered_document
+    assert "| Acquisition-configured | 103 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 108 |" in rendered_document
-    for carrier_entry in (
-        "SelectHealth Provider Directory (`selecthealth`)",
-        "Blue Cross and Blue Shield of North Carolina (`bcbs-north-carolina`)",
-        "Blue Cross Blue Shield of Michigan (`bcbs-michigan`)",
-        "Blue Cross and Blue Shield of Louisiana (`bcbs-louisiana`)",
-        "CareFirst BlueCross BlueShield Medicare Advantage (`carefirst-mapd`)",
-        "CareFirst BlueCross BlueShield Employer Group Waiver Plan (`carefirst-egwp`)",
-        "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime (`carefirst-dsnp`)",
-        "CareFirst BlueCross BlueShield Community Health Plan Maryland (`carefirst-chpmd`)",
-        "Hawaii Medical Service Association (`hmsa`)",
-        "Medica (`medica`)",
-        "CountyCare Health Plan (`countycare`)",
-        "Univera Healthcare (`univera`)",
-        "GlobalHealth (`globalhealth`)",
-        "Upper Peninsula Health Plan MI Coordinated Health (D-SNP) (`uphp-dsnp`)",
-        "SummaCare (`summacare`)",
-        "Sentara Health Plans / Optima Health / AvMed (`sentara-avmed`)",
-        "Paramount Health Care (`paramount`)",
-    ):
+    assert "| Total tracked | 118 |" in rendered_document
+    for carrier_entry in _REST_ACQUISITION_CARRIER_ENTRIES:
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document
     assert (
@@ -187,6 +198,18 @@ def test_rendered_plan_net_batch_rows_are_anonymous_rest():
 
     for carrier_entry in PLAN_NET_BATCH_CARRIER_ENTRIES:
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
+
+
+def test_upmc_manifest_entry_is_public_a7_bulk_support():
+    manifest = generator.load_manifest(generator.DEFAULT_MANIFEST)
+    rendered_document = generator.render_markdown(manifest)
+    entry = next(candidate for candidate in manifest["entries"] if candidate["entry_id"] == "upmc")
+    support = manifest["support_documentation"]["entry_support"]["upmc"]
+
+    assert entry["classification"] == "bulk_acquisition"
+    assert entry["resource_profile"] == "A7"
+    assert support["method"] == "bulk"
+    assert "UPMC Health Plan (`upmc`) | Acquisition-configured | None | Bulk" in rendered_document
 
 
 def test_caresource_manifest_entry_is_public_carrier_level_r8_rest_support():

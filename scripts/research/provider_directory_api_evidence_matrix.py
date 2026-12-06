@@ -13,7 +13,6 @@ from scripts.research.provider_directory_api_evidence_selection import (
     resolve_source_selection,
 )
 
-
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROFILE_SOURCE_SPEC = ROOT / "specs/provider_directory_profile_sources.json"
 MATRIX_CHECK_CODES = ("A", "P", "G", "F", "V")
@@ -30,11 +29,7 @@ PROFILE_FACT_RESOURCE_TYPES = frozenset(
 def load_matrix_source_spec(path: Path = DEFAULT_PROFILE_SOURCE_SPEC) -> dict[str, Any]:
     """Load the reviewed profile source contract without importer dependencies."""
     spec_payload = json.loads(path.read_text(encoding="utf-8"))
-    matrix_map = (
-        spec_payload.get("verification_matrix")
-        if isinstance(spec_payload, Mapping)
-        else None
-    )
+    matrix_map = spec_payload.get("verification_matrix") if isinstance(spec_payload, Mapping) else None
     source_entry_list = matrix_map.get("sources") if isinstance(matrix_map, Mapping) else None
     profiles_by_name = matrix_map.get("resource_profiles") if isinstance(matrix_map, Mapping) else None
     if (
@@ -72,7 +67,7 @@ def resolve_matrix_source_selection(
     *,
     requested_entry_ids: Iterable[str] = (),
     requested_source_ids: Iterable[str] = (),
-    max_sources: int = 100,
+    max_sources: int = 200,
 ) -> list[SourceSelection]:
     """Select only reviewed profile sources and attach their applicability."""
     requested_entries = _normalized_ids(requested_entry_ids)
@@ -83,17 +78,11 @@ def resolve_matrix_source_selection(
         requested_source_ids=requested_sources,
         max_sources=10_000,
     )
-    manifest_selection_by_source = {
-        selection.source_id: selection
-        for selection in manifest_selections
-    }
+    manifest_selection_by_source = {selection.source_id: selection for selection in manifest_selections}
     matrix_map = profile_source_spec["verification_matrix"]
     profile_by_name = matrix_map["resource_profiles"]
     matrix_source_list = matrix_map["sources"]
-    if not any(
-        str(source_map["source_id"]) in manifest_selection_by_source
-        for source_map in matrix_source_list
-    ):
+    if not any(str(source_map["source_id"]) in manifest_selection_by_source for source_map in matrix_source_list):
         # Isolated unit fixtures intentionally use synthetic source IDs.
         return manifest_selections
     selected_sources = _build_profile_matrix_selections(
@@ -124,14 +113,9 @@ def _build_profile_matrix_selections(
         if manifest_selection.entry_id != source_entry["entry_id"]:
             raise ValueError("provider_directory_profile_source_matrix_manifest_mismatch")
         profile_map = profiles_by_name[source_entry["resource_profile"]]
-        resource_types = tuple(
-            str(resource_name) for resource_name in profile_map["resources"]
-        )
+        resource_types = tuple(str(resource_name) for resource_name in profile_map["resources"])
         expected_resource_types = tuple(manifest_selection.resources)
-        if (
-            manifest_selection.classification != "external"
-            and resource_types != expected_resource_types
-        ):
+        if manifest_selection.classification != "external" and resource_types != expected_resource_types:
             raise ValueError("provider_directory_profile_source_matrix_resource_mismatch")
         selected_sources.append(
             replace(
@@ -140,9 +124,7 @@ def _build_profile_matrix_selections(
                 resource_profile=str(source_entry["resource_profile"]),
                 matrix_checks=tuple(check_codes),
                 profile_fact_resources=tuple(
-                    resource_type
-                    for resource_type in resource_types
-                    if resource_type in PROFILE_FACT_RESOURCE_TYPES
+                    resource_type for resource_type in resource_types if resource_type in PROFILE_FACT_RESOURCE_TYPES
                 ),
             )
         )

@@ -41344,6 +41344,8 @@ def _resolved_fhir_next_url(
     if api_base == bcbs_minnesota.API_BASE and resource_type in bcbs_minnesota.CACHED_RESOURCES:
         page_count = _source_resource_page_count(source_record, resource_type, _max_page_count())
         return bcbs_minnesota.next_url(current_url, next_link, resource_type, page_count, page_entry_count)
+    if api_base == source_selection.bcbs_ri.API_BASE:
+        return source_selection.bcbs_ri.resolved_next_url(current_url, next_link, resource_type, page_entry_count)
     if not next_link:
         return None
     census_page_url = _resolved_current_version_census_page_url(
@@ -46892,10 +46894,8 @@ def _should_restart_expired_pagination_checkpoint(
     allow_retained_pagination_reset: bool = True,
 ) -> bool:
     """Re-enumerate one unusable resumed collection without accepting partial data."""
-    is_cigna_outcome = (
-        status_code == 200
-        and fetch_error == RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR
-        and _is_url_within_api_base(request_url, CIGNA_PROVIDER_DIRECTORY_BASE)
+    is_expired_outcome = source_selection.is_expired_continuation_outcome(
+        sys.modules[__name__], status_code, fetch_error, request_url
     )
     is_expired_status = status_code in {400, 404, 410} or (
         status_code == 403 and _is_humana_continuation_token_url(request_url)
@@ -46908,8 +46908,8 @@ def _should_restart_expired_pagination_checkpoint(
         and resume_state
         and resume_state.resumed
         and not has_restart_attempted
-        and (fetch_error is None or is_cigna_outcome)
-        and (is_expired_status or is_cigna_outcome)
+        and (fetch_error is None or is_expired_outcome)
+        and (is_expired_status or is_expired_outcome)
         and _has_fhir_continuation_query(request_url)
     )
 

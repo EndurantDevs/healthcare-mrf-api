@@ -734,6 +734,8 @@ def _reference_closure_modules():
     """Return the source modules that close their own references, in match order."""
     from process import provider_directory_alliant as alliant
     from process import provider_directory_bcbs_mi as bcbs_mi
+    from process import provider_directory_bcbs_ri as bcbs_ri
+    from process import provider_directory_blue_shield_ca as blue_shield_ca
     from process import provider_directory_capital_health_plan as capital_health_plan
     from process import provider_directory_carefirst as carefirst
     from process import provider_directory_cascade as cascade
@@ -745,14 +747,20 @@ def _reference_closure_modules():
     from process import provider_directory_kaiser as kaiser
     from process import provider_directory_mclaren as mclaren
     from process import provider_directory_medica as medica
+    from process import provider_directory_network_health_wi as network_health_wi
     from process import provider_directory_paramount as paramount
+    from process import provider_directory_premera as premera
+    from process import provider_directory_priority_health as priority_health
     from process import provider_directory_sentara_avmed as sentara_avmed
     from process import provider_directory_summacare as summacare
+    from process import provider_directory_ucare as ucare
     from process import provider_directory_univera as univera
+    from process import provider_directory_upmc as upmc
 
     return (
         kaiser,
         bcbs_mi,
+        blue_shield_ca,
         medica,
         carefirst,
         hmsa,
@@ -768,6 +776,12 @@ def _reference_closure_modules():
         summacare,
         sentara_avmed,
         paramount,
+        ucare,
+        priority_health,
+        network_health_wi,
+        premera,
+        upmc,
+        bcbs_ri,
     )
 
 
