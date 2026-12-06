@@ -275,7 +275,7 @@ def _validate_catalog_query_fields(query_by_field, kind):
         )
 
 
-def _query_selector(query_by_field, kind):
+def _query_selector(query_by_field, kind, *, default_include_freshness: bool = False):
     """Keep canonical and legacy selectors distinct and source coordinates complete."""
     if type(query_by_field) is dict and "view" in query_by_field:
         return parse_fhir_catalog_query(query_by_field, kind)
@@ -284,7 +284,10 @@ def _query_selector(query_by_field, kind):
     if kind == "stats":
         from process.network_stats_read import parse_network_stats_post_query
 
-        return parse_network_stats_post_query(query_by_field)
+        return parse_network_stats_post_query(
+            query_by_field,
+            default_include_freshness=default_include_freshness,
+        )
     if kind == "autocomplete":
         return _autocomplete_selector(query_by_field)
     if kind.startswith("provider-"):
@@ -353,8 +356,14 @@ def _parameters(request, kind):
     }:
         raise ValueError("full policy version required")
     _object(document_by_field, allowed=fields, required=fields)
+    from process.network_stats_freshness import is_stats_freshness_requested
+
     policy_by_field, excluded_ids, scope = _policy_parameters(document_by_field)
-    selector, generation = _query_selector(document_by_field["query"], kind)
+    selector, generation = _query_selector(
+        document_by_field["query"],
+        kind,
+        default_include_freshness=is_stats_freshness_requested(request),
+    )
     if isinstance(selector, FHIRCatalogSelection) and policy_by_field.get("contract_version") != POLICY_V2:
         raise ValueError("full policy version required")
     return policy_by_field, excluded_ids, selector, generation, scope
@@ -376,7 +385,11 @@ async def _read_catalog_page(driver, kind, selector, generation, excluded, optio
 
         try:
             stats_entries = await read_network_stats(
-                driver, manifest, selector, excluded_network_ids=excluded, control_schema=registry_schema()
+                driver,
+                manifest,
+                selector,
+                excluded_network_ids=excluded,
+                control_schema=registry_schema(),
             )
         except NetworkStatsDenied:
             raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied") from None
@@ -470,6 +483,16 @@ def _catalog_response_headers(selector, page, scope):
     return headers
 
 
+def _catalog_read_options(request, kind: str, selector, visibility, scope: str) -> dict:
+    from process.network_stats_freshness import is_stats_freshness_requested
+
+    options = {} if visibility is None else {"organization_policy": visibility}
+    if isinstance(selector, FHIRCatalogSelection):
+        options["access_scope_sha256"] = scope
+        options["include_stats_freshness"] = is_stats_freshness_requested(request)
+    return options
+
+
 async def _catalog_response(request, kind):
     """Authorize first, then pin approved metadata in one read-only snapshot."""
     try:
@@ -484,9 +507,7 @@ async def _catalog_response(request, kind):
         return _error(400)
     try:
         visibility = _catalog_visibility(policy_by_field)
-        options = {} if visibility is None else {"organization_policy": visibility}
-        if isinstance(selector, FHIRCatalogSelection):
-            options["access_scope_sha256"] = scope
+        options = _catalog_read_options(request, kind, selector, visibility, scope)
         if kind == "directory":
             return await read_managed_directory(
                 request, selector, policy=policy_by_field, exclusions=excluded, access_scope_sha256=scope

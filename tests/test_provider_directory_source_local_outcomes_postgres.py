@@ -40,24 +40,22 @@ def _assert_bounded_indexed_plans(plan_maps, source_id_groups):
     index_names = {node.get("Index Name") for node in plan_node_maps}
     assert "provider_directory_endpoint_dataset_endpoint_idx" in index_names
     assert "provider_directory_source_pkey" in index_names
-    assert all(
-        node.get("Relation Name") != "provider_directory_dataset_resource"
-        for node in plan_node_maps
-    )
+    assert all(node.get("Relation Name") != "provider_directory_dataset_resource" for node in plan_node_maps)
 
 
 @pytest.mark.asyncio
 async def test_ranked_selector_is_bounded_on_disposable_postgres(monkeypatch):
     source_id_groups = {
-        ("source-published",), ("source-reassigned",), ("source-rotated",),
-        ("source-validated",), ("source-shared",),
+        ("source-published",),
+        ("source-reassigned",),
+        ("source-rotated",),
+        ("source-validated",),
+        ("source-shared",),
         ("source-multi-a", "source-multi-b"),
     } | {(f"synthetic-source-{index}",) for index in range(36)}
     async with _outcome_selection_schema(monkeypatch) as (database, schema):
         statement = outcomes._current_published_dataset_statement(source_id_groups)
-        translated_statement = statement.execution_options(
-            schema_translate_map={"mrf": schema}
-        )
+        translated_statement = statement.execution_options(schema_translate_map={"mrf": schema})
         selected_row_maps = (await database.execute(translated_statement)).mappings().all()
         await database.status(
             f"UPDATE {schema}.provider_directory_endpoint_dataset SET "
@@ -66,9 +64,9 @@ async def test_ranked_selector_is_bounded_on_disposable_postgres(monkeypatch):
             "content_proof_admission_sha256 = NULL, content_proof_resource_types = NULL "
             "WHERE dataset_id = 'published-current';"
         )
-        current_statement = _source_local_current_published_dataset_statement(
-            source_id_groups
-        ).execution_options(schema_translate_map={"mrf": schema})
+        current_statement = _source_local_current_published_dataset_statement(source_id_groups).execution_options(
+            schema_translate_map={"mrf": schema}
+        )
         current_row_maps = (await database.execute(current_statement)).mappings().all()
         await database.status(
             f"UPDATE {schema}.provider_directory_endpoint_dataset "
@@ -82,18 +80,53 @@ async def test_ranked_selector_is_bounded_on_disposable_postgres(monkeypatch):
         )
 
     assert [row_map["dataset_id"] for row_map in selected_row_maps] == [
-        "multi-current", "published-current", "reassigned-current",
-        "rotated-candidate", "validated-candidate",
+        "multi-current",
+        "published-current",
+        "reassigned-current",
+        "rotated-candidate",
+        "validated-candidate",
     ]
-    assert next(
-        row_map for row_map in selected_row_maps
-        if row_map["dataset_id"] == "rotated-candidate"
-    )["current_source_ids"] == ["source-rotated"]
+    assert next(row_map for row_map in selected_row_maps if row_map["dataset_id"] == "rotated-candidate")[
+        "current_source_ids"
+    ] == ["source-rotated"]
     assert [row_map["dataset_id"] for row_map in current_row_maps] == [
-        "multi-current", "reassigned-current", "rotated-incumbent",
+        "multi-current",
+        "reassigned-current",
+        "rotated-incumbent",
         "validated-incumbent",
     ]
     assert [row_map["dataset_id"] for row_map in tampered_row_maps] == [
-        "multi-current", "rotated-incumbent", "validated-incumbent",
+        "multi-current",
+        "rotated-incumbent",
+        "validated-incumbent",
     ]
     _assert_bounded_indexed_plans(plan_maps, source_id_groups)
+
+
+@pytest.mark.asyncio
+async def test_source_probe_upgrade_populates_last_probed_at_on_disposable_postgres(monkeypatch):
+    """Verify selection tolerates missing last_probed_at and reflects idempotent upgrade."""
+    import datetime as dt
+
+    from process.provider_directory_incremental_baseline import record_source_update_check_timestamp
+
+    source_id_groups = {("source-published",)}
+    checked_dt = dt.datetime(2026, 12, 6, 16, 15, tzinfo=dt.UTC)
+    async with _outcome_selection_schema(monkeypatch) as (database, schema):
+        statement = outcomes._current_published_dataset_statement(source_id_groups).execution_options(
+            schema_translate_map={"mrf": schema}
+        )
+        initial_row_maps = (await database.execute(statement)).mappings().all()
+        assert len(initial_row_maps) == 1
+        assert initial_row_maps[0]["last_probed_at"] is None
+
+        await record_source_update_check_timestamp(
+            database,
+            schema,
+            ["source-published"],
+            run_id="00000000-0000-4000-8000-000000000101",
+            checked_at=checked_dt,
+        )
+        upgraded_row_maps = (await database.execute(statement)).mappings().all()
+        assert len(upgraded_row_maps) == 1
+        assert upgraded_row_maps[0]["last_probed_at"] == dt.datetime(2026, 12, 6, 16, 15)

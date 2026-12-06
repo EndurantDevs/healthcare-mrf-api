@@ -1353,6 +1353,15 @@ def resource_fetch_diagnostic(directory, fetch_result: ResourceFetchResult, *, r
         "pagination_cooldown_recovered": fetch_result.is_pagination_cooldown_recovered,
         "pagination_cooldown_exhausted": fetch_result.is_pagination_cooldown_exhausted,
         "pagination_cooldown_deadline_blocked": fetch_result.is_pagination_cooldown_deadline_blocked,
+        **(
+            {
+                key: fetch_result.fetch_diagnostic[key]
+                for key in ("incremental_observation", "incremental_baseline_entry", "prior_full_scan_completed_at")
+                if key in fetch_result.fetch_diagnostic
+            }
+            if isinstance(fetch_result.fetch_diagnostic, dict)
+            else {}
+        ),
     }
 
 

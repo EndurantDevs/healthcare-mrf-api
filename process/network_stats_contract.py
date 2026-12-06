@@ -92,6 +92,8 @@ _SUMMARY_INT_FIELDS = (
     "zip5_count",
 )
 _SUMMARY_FIELDS = frozenset((*_SUMMARY_INT_FIELDS, "states", "core_states"))
+_SUMMARY_FRESHNESS_FIELDS = ("last_updated_at", "last_update_check_at")
+_SUMMARY_FIELDS_WITH_FRESHNESS = frozenset((*_SUMMARY_FIELDS, *_SUMMARY_FRESHNESS_FIELDS))
 _STATE_CODE_RE = re.compile(r"[A-Z0-9]{2,8}\Z")
 
 
@@ -321,7 +323,14 @@ async def verify_network_stats_indexes(connection, descriptor_by_field: dict) ->
 
 def validate_network_stats_summary_document(summary_by_field) -> dict:
     """Validate a closed per-network summary stats object emitted by serving or catalog reads."""
-    if type(summary_by_field) is not dict or set(summary_by_field) != _SUMMARY_FIELDS:
+    from process.network_stats_freshness import is_valid_freshness_pair
+
+    if type(summary_by_field) is not dict or set(summary_by_field) not in (
+        _SUMMARY_FIELDS,
+        _SUMMARY_FIELDS_WITH_FRESHNESS,
+    ):
+        raise ValueError("network_stats_summary_invalid")
+    if set(summary_by_field) == _SUMMARY_FIELDS_WITH_FRESHNESS and not is_valid_freshness_pair(summary_by_field):
         raise ValueError("network_stats_summary_invalid")
     for field_name in _SUMMARY_INT_FIELDS:
         field_val = summary_by_field[field_name]
