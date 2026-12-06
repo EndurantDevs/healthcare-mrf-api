@@ -28,6 +28,9 @@ from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
+from process import provider_directory_bcbs_ne as bcbs_ne
+from process import provider_directory_bcbs_ri as bcbs_ri
+from process import provider_directory_blue_shield_ca as blue_shield_ca
 from process import provider_directory_capital_health_plan as capital_health_plan
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_cascade as cascade
@@ -42,13 +45,21 @@ from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_mclaren as mclaren
 from process import provider_directory_medica as medica
+from process import provider_directory_medmutual as medmutual
 from process import provider_directory_mmm as mmm
+from process import provider_directory_network_health_wi as network_health_wi
+from process import provider_directory_nhpri as nhpri
 from process import provider_directory_paramount as paramount
+from process import provider_directory_premera as premera
+from process import provider_directory_priority_health as priority_health
 from process import provider_directory_sentara_avmed as sentara_avmed
 from process import provider_directory_summacare as summacare
 from process import provider_directory_trillium as trillium
+from process import provider_directory_ucare as ucare
 from process import provider_directory_univera as univera
 from process import provider_directory_uphp as uphp
+from process import provider_directory_upmc as upmc
+from process import provider_directory_upmc_bulk as upmc_bulk
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
@@ -78,6 +89,9 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
+    blue_shield_ca.API_BASE,
+    bcbs_ri.API_BASE,
+    bcbs_ne.API_BASE,
     *capital_health_plan.API_BASES,
     *carefirst.API_BASES,
     "https://gateway.1up.health/v1/ahf/r4/public",
@@ -92,6 +106,7 @@ BCBS_CHECKPOINT_API_BASES = (
     mclaren.API_BASE,
     medica.API_BASE,
     *mmm.API_BASES,
+    priority_health.API_BASE,
     univera.API_BASE,
     "https://gateway.1up.health/v1/global/r4/public",
     THE_HEALTH_PLAN_API_BASE,
@@ -105,13 +120,20 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://gateway.1up.health/v1/mcs/r4/public",
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
     uphp.API_BASE,
+    nhpri.API_BASE,
+    medmutual.API_BASE,
+    upmc.API_BASE,
+    premera.API_BASE,
+    network_health_wi.API_BASE,
     summacare.API_BASE,
+    ucare.API_BASE,
     sentara_avmed.API_BASE,
     paramount.API_BASE,
     trillium.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
+        "_after",
         "_continuationtoken",
         "_cursor",
         "_getpages",
@@ -160,6 +182,9 @@ def full_refresh_page_counts(directory):
         allcare.API_BASE: allcare.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
+        blue_shield_ca.API_BASE: blue_shield_ca.PAGE_COUNT,
+        bcbs_ri.API_BASE: bcbs_ri.PAGE_COUNT,
+        bcbs_ne.API_BASE: bcbs_ne.PAGE_COUNT,
         **dict.fromkeys(capital_health_plan.API_BASES, capital_health_plan.PAGE_COUNT),
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         cascade.API_BASE: cascade.PAGE_COUNT,
@@ -172,11 +197,18 @@ def full_refresh_page_counts(directory):
         hmsa.API_BASE: hmsa.PAGE_COUNT,
         medica.API_BASE: medica.PAGE_COUNT,
         **dict.fromkeys(mmm.API_BASES, mmm.PAGE_COUNT),
+        priority_health.API_BASE: priority_health.PAGE_COUNT,
         univera.API_BASE: univera.PAGE_COUNT,
         THE_HEALTH_PLAN_API_BASE: 100,
         VNS_HEALTH_API_BASE: 100,
         uphp.API_BASE: uphp.PAGE_COUNT,
+        nhpri.API_BASE: nhpri.PAGE_COUNT,
+        medmutual.API_BASE: medmutual.PAGE_COUNT,
+        upmc.API_BASE: upmc.PAGE_COUNT,
+        premera.API_BASE: premera.PAGE_COUNT,
+        network_health_wi.API_BASE: network_health_wi.PAGE_COUNT,
         summacare.API_BASE: summacare.PAGE_COUNT,
+        ucare.API_BASE: ucare.PAGE_COUNT,
         sentara_avmed.API_BASE: sentara_avmed.PAGE_COUNT,
         paramount.API_BASE: paramount.PAGE_COUNT,
         directory.selecthealth.API_BASE: 1000,
@@ -205,6 +237,9 @@ def resource_timeout_mins(directory):
             for resource_type in directory.selecthealth.RESOURCES
         },
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
+        **_module_timeout_mins(
+            blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
+        ),
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
         **{
@@ -256,6 +291,8 @@ def pagination_start_url(directory, source, url):
     api_base = directory._canonical_base(source.get("canonical_api_base") or source.get("api_base"))
     if api_base == bcbs_minnesota.API_BASE:
         return bcbs_minnesota.start_url(directory, url)
+    if api_base == blue_shield_ca.API_BASE:
+        return blue_shield_ca.start_url(directory, url)
     position_pagination_bases = (
         directory.FHIR_OFFSET_PAGINATION_BASES
         | directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
@@ -540,6 +577,8 @@ def requires_verified_session(directory, source_record):
             summacare.API_BASE,
             sentara_avmed.API_BASE,
             paramount.API_BASE,
+            premera.API_BASE,
+            blue_shield_ca.API_BASE,
         }
         or directory.current_version_census_contract(source_record) is not None
         or directory.capped_partition.enabled(directory, source_record)
@@ -565,11 +604,10 @@ async def verified_session_scope(directory, source_records, *, enabled=True, req
         request_concurrency,
         directory.uhc_scan.request_concurrency(directory, source_records),
         directory.anthem.request_concurrency(directory, source_records),
-        bcbs_mi.request_concurrency(directory, source_records),
-        excellus.request_concurrency(directory, source_records),
-        medica.request_concurrency(directory, source_records),
-        univera.request_concurrency(directory, source_records),
-        paramount.request_concurrency(directory, source_records),
+        *(
+            source_module.request_concurrency(directory, source_records)
+            for source_module in (bcbs_mi, blue_shield_ca, excellus, medica, univera, premera, paramount)
+        ),
     )
     async with directory._source_http_session_scope(
         force=True, require_verified_tls=True, request_concurrency=effective_concurrency
@@ -596,6 +634,8 @@ async def probe_source(directory, source_record, *, timeout, run_id):
     """Qualify the selected source over its declared transport."""
     if vsp_directory.is_source(source_record):
         return await vsp_directory.probe(directory, source_record, timeout=timeout, run_id=run_id)
+    if upmc.is_source(directory, source_record):
+        return await upmc.probe(directory, source_record, timeout=timeout, run_id=run_id)
     if directory._uses_uhc_official_file_connector(source_record):
         return await directory._probe_uhc_official_file_connector(
             source_record,
@@ -1357,10 +1397,12 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or bcbs_la.is_source(directory, source_record)
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
+        or blue_shield_ca.is_source(directory, source_record)
         or carefirst.is_source(directory, source_record)
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
         or univera.is_source(directory, source_record)
+        or premera.is_source(directory, source_record)
         or summacare.is_source(directory, source_record)
         or sentara_avmed.is_source(directory, source_record)
     )
@@ -1374,6 +1416,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_mi.is_source(directory, source_record):
         return await bcbs_mi.fetch_gzip_json(directory, source_record, url, timeout=timeout)
+    if blue_shield_ca.is_source(directory, source_record):
+        return await blue_shield_ca.fetch_json(directory, source_record, url, timeout=timeout)
     if carefirst.is_source(directory, source_record):
         return await carefirst.fetch_json(directory, source_record, url, timeout=timeout)
     if excellus.is_source(directory, source_record):
@@ -1382,6 +1426,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await univera.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if medica.is_source(directory, source_record):
         return await medica.fetch_json(directory, source_record, url, timeout=timeout)
+    if premera.is_source(directory, source_record):
+        return await premera.fetch_json(directory, source_record, url, timeout=timeout)
     if summacare.is_source(directory, source_record):
         return await summacare.fetch_json(directory, source_record, url, timeout=timeout)
     if sentara_avmed.is_source(directory, source_record):
@@ -1727,12 +1773,18 @@ def normalize_resource_and_url(
     """Dispatch source-scoped resource and fullUrl normalization before FHIR parsing."""
     if source_id == bcbs_mi.SOURCE_ID:
         return bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == blue_shield_ca.SOURCE_ID:
+        return blue_shield_ca.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == bcbs_ne.SOURCE_ID:
+        return bcbs_ne.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == medica.SOURCE_ID:
         return medica.normalize_resource_and_url(source_id, resource, resource_url)
     if carefirst.lob_for_source_id(source_id) is not None:
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == hmsa.SOURCE_ID:
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == bcbs_ri.SOURCE_ID:
+        return bcbs_ri.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == countycare.SOURCE_ID:
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == cascade.SOURCE_ID:
@@ -1741,8 +1793,22 @@ def normalize_resource_and_url(
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == nhpri.SOURCE_ID:
+        return nhpri.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == medmutual.SOURCE_ID:
+        return medmutual.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == upmc.SOURCE_ID:
+        return upmc.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == premera.SOURCE_ID:
+        return premera.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == network_health_wi.SOURCE_ID:
+        return network_health_wi.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == priority_health.SOURCE_ID:
+        return priority_health.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == summacare.SOURCE_ID:
         return summacare.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == ucare.SOURCE_ID:
+        return ucare.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == sentara_avmed.SOURCE_ID:
         return sentara_avmed.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == paramount.SOURCE_ID:
@@ -1823,8 +1889,14 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
     if carefirst.is_api_base(api_base):
         assert api_base is not None
         return carefirst.resolved_next_url(api_base, current_url, next_link)
+    if api_base == blue_shield_ca.API_BASE:
+        return blue_shield_ca.resolved_next_url(api_base, current_url, next_link)
     if api_base == medica.API_BASE:
         return medica.resolved_next_url(api_base, current_url, next_link)
+    if api_base == medmutual.API_BASE:
+        return medmutual.resolved_next_url(api_base, current_url, next_link)
+    if api_base == premera.API_BASE:
+        return premera.resolved_next_url(api_base, current_url, next_link)
     if sentara_avmed.is_api_base(api_base):
         return sentara_avmed.resolved_next_url(api_base, current_url, next_link)
     if api_base == paramount.API_BASE:
@@ -1834,30 +1906,42 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
     return None
 
 
+def is_expired_continuation_outcome(
+    directory: Any,
+    status_code: int | None,
+    fetch_error: str | None,
+    request_url: str,
+) -> bool:
+    """Identify HTTP 200 expired-cursor responses that require a clean collection restart."""
+    if status_code != 200:
+        return False
+    if fetch_error == directory.RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR and directory._is_url_within_api_base(
+        request_url, directory.CIGNA_PROVIDER_DIRECTORY_BASE
+    ):
+        return True
+    return bool(
+        fetch_error == medmutual.EXPIRED_CONTINUATION_ERROR
+        and directory._is_url_within_api_base(request_url, medmutual.API_BASE)
+    )
+
+
+_NETWORK_INDEX_FIELDS = ("source_record", "resource_type", "model", "checkpoint_context", "resume_state")
+
+
 async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request_fields: Any) -> Any:
     """Prepare CareFirst/Paramount network indexes and route partitioned checkpoint scans."""
-    if carefirst.is_source(directory, request_fields["source_record"]):
-        blocked = await carefirst.prepare_network_index(
-            directory,
-            source_record=request_fields["source_record"],
-            resource_type=request_fields["resource_type"],
-            model=request_fields["model"],
-            checkpoint_context=request_fields["checkpoint_context"],
-            resume_state=request_fields["resume_state"],
-        )
-        if blocked is not None:
-            return blocked
+    for indexed_source in (carefirst, priority_health, paramount):  # each prepares its network index first
+        if indexed_source.is_source(directory, request_fields["source_record"]):
+            blocked = await indexed_source.prepare_network_index(
+                directory, **{field: request_fields[field] for field in _NETWORK_INDEX_FIELDS}
+            )
+            if blocked is not None:
+                return blocked
+    if blue_shield_ca.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_blue_shield_ca_partition as bsca_partition
+
+        return await bsca_partition.maybe_fetch_resource_rows(directory, **request_fields)
     if paramount.is_source(directory, request_fields["source_record"]):
-        blocked = await paramount.prepare_network_index(
-            directory,
-            source_record=request_fields["source_record"],
-            resource_type=request_fields["resource_type"],
-            model=request_fields["model"],
-            checkpoint_context=request_fields["checkpoint_context"],
-            resume_state=request_fields["resume_state"],
-        )
-        if blocked is not None:
-            return blocked
         from process import provider_directory_paramount_partition as paramount_partition
 
         return await paramount_partition.maybe_fetch_resource_rows(directory, **request_fields)
@@ -1865,6 +1949,10 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         from process import provider_directory_medica_partition as medica_partition
 
         return await medica_partition.maybe_fetch_resource_rows(directory, **request_fields)
+    if premera.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_premera_partition as premera_partition
+
+        return await premera_partition.maybe_fetch_resource_rows(directory, **request_fields)
     if excellus.is_source(directory, request_fields["source_record"]):
         return await excellus_partition.maybe_fetch_partitioned(
             directory, excellus_partition.ExcellusPartitionRequest(**request_fields)
@@ -1875,4 +1963,6 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
             excellus_partition.ExcellusPartitionRequest(**request_fields),
             profile=univera.PROFILE,
         )
+    if upmc.is_source(directory, request_fields["source_record"]):
+        return await upmc_bulk.maybe_fetch_resource_rows(directory, **request_fields)
     return await bcbs_mi.dispatch_partitioned(directory, is_anthem_source=is_anthem_source, **request_fields)

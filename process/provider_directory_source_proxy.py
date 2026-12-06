@@ -22,7 +22,9 @@ COOLDOWNS_ENV = "HLTHPRT_SOURCE_HTTP_PROXY_COOLDOWNS_JSON"
 RATE_LIMIT_PROXY_COOLDOWN_SECONDS = 300
 _RUN = contextvars.ContextVar("provider_directory_source_proxy_run", default=None)
 # A partitioned scan may name its logical cursor so concurrent partitions spread across the pool.
-PARTITION_CURSOR_KEY = contextvars.ContextVar("provider_directory_source_proxy_partition_cursor", default=None)
+PARTITION_CURSOR_KEY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "provider_directory_source_proxy_partition_cursor", default=None
+)
 
 
 def current_run():
@@ -143,10 +145,12 @@ def _is_proxy_403_block(directory, base, url) -> bool:
         return directory._has_fhir_continuation_query(url)
     for module in (
         directory.source_selection.bcbs_mi,
+        directory.source_selection.blue_shield_ca,
         directory.source_selection.excellus,
         directory.source_selection.medica,
         directory.source_selection.univera,
         directory.source_selection.paramount,
+        directory.source_selection.premera,
     ):
         if base == module.API_BASE:
             return module.is_partition_or_continuation_url(directory, url)
@@ -167,12 +171,14 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
+        directory.source_selection.blue_shield_ca.API_BASE,
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,
         directory.source_selection.summacare.API_BASE,
         directory.source_selection.sentara_avmed.API_BASE,
         directory.source_selection.paramount.API_BASE,
+        directory.source_selection.premera.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
     if not (is_blocked or is_throttled):
@@ -204,11 +210,13 @@ def _uses_proxy_gzip(directory, source_record, base: str | None) -> bool:
         directory.UHC_PROVIDER_DIRECTORY_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
+        directory.source_selection.blue_shield_ca.API_BASE,
         directory.source_selection.excellus.API_BASE,
         directory.source_selection.medica.API_BASE,
         directory.source_selection.univera.API_BASE,
         directory.source_selection.summacare.API_BASE,
         directory.source_selection.sentara_avmed.API_BASE,
+        directory.source_selection.premera.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
     }
 

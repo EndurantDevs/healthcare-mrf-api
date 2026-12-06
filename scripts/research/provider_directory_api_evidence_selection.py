@@ -9,11 +9,8 @@ from typing import Any, Iterable, Mapping
 
 from scripts.research.provider_directory_api_evidence_support import SourceSelection
 
-
 SOURCE_ID_RE = re.compile(r"^pdfhir_[0-9a-f]{24}$")
-REQUIRED_CLASSIFICATIONS = frozenset(
-    {"acquisition", "bulk_acquisition", "external"}
-)
+REQUIRED_CLASSIFICATIONS = frozenset({"acquisition", "bulk_acquisition", "external"})
 
 
 @dataclass(frozen=True)
@@ -33,13 +30,7 @@ class HarnessConfig:
 
 
 def _normalized_ids(identifiers: Iterable[str]) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            identifier.strip()
-            for identifier in identifiers
-            if identifier and identifier.strip()
-        )
-    )
+    return tuple(dict.fromkeys(identifier.strip() for identifier in identifiers if identifier and identifier.strip()))
 
 
 def resolve_source_selection(
@@ -47,7 +38,7 @@ def resolve_source_selection(
     *,
     requested_entry_ids: Iterable[str] = (),
     requested_source_ids: Iterable[str] = (),
-    max_sources: int = 100,
+    max_sources: int = 200,
 ) -> list[SourceSelection]:
     """Resolve selected maintained sources or reject a cap that truncates them."""
     if max_sources < 1:
@@ -57,11 +48,7 @@ def resolve_source_selection(
         raise ValueError("manifest entries are unavailable")
     requested_entries = _normalized_ids(requested_entry_ids)
     requested_sources = _normalized_ids(requested_source_ids)
-    entries_by_id = {
-        str(entry.get("entry_id") or ""): entry
-        for entry in entries
-        if isinstance(entry, Mapping)
-    }
+    entries_by_id = {str(entry.get("entry_id") or ""): entry for entry in entries if isinstance(entry, Mapping)}
     sources_by_id = {
         str(source_id): entry_id
         for entry_id, entry in entries_by_id.items()
@@ -90,18 +77,11 @@ def _manifest_selections(
             continue
         entry_id = str(entry.get("entry_id") or "")
         classification = str(entry.get("classification") or "")
-        resources = tuple(
-            str(resource_type)
-            for resource_type in entry.get("resources") or []
-            if resource_type
-        )
+        resources = tuple(str(resource_type) for resource_type in entry.get("resources") or [] if resource_type)
         for source_id_value in entry.get("source_ids") or []:
             source_id = str(source_id_value)
             if requested_entries or requested_sources:
-                if (
-                    entry_id not in requested_entries
-                    and source_id not in requested_sources
-                ):
+                if entry_id not in requested_entries and source_id not in requested_sources:
                     continue
             selections.append(
                 SourceSelection(

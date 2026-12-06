@@ -106,63 +106,90 @@ PLAN_NET_BATCH_SOURCE_ID_BY_ENTRY = {
 }
 
 
+_MAINTAINED_SOURCE_ID_BY_ENTRY = {
+    "cms-npd": "cms-npd",
+    "excellus-provider-directory": "pdfhir_16514e416a13c8b817e820bf",
+    "pacificsource": "pdfhir_19526dc970938f7a212516fa",
+    "bcbs-alabama": "pdfhir_e0153166e75593bd07cb0525",
+    "bcbs-louisiana": "pdfhir_298c025806d67f633c4b3ff8",
+    "bcbs-michigan": "pdfhir_2061c7c73aa5cc8c95a2fa1b",
+    "bcbs-minnesota": "pdfhir_69fc4cc6c4ce23447dc03058",
+    "bcbs-nebraska": "pdfhir_b6691fa31c9cb54c0bdebbab",
+    "bcbs-north-carolina": "pdfhir_c8ddf7fb760b7e5b87e592c3",
+    "blue-shield-ca": "pdfhir_d6444ea96f09f221567e10b6",
+    "bcbs-rhode-island": "pdfhir_1a6b96b4c476720d638f775d",
+    "carefirst-mapd": "pdfhir_a1c7f84e185636a4848e8571",
+    "carefirst-egwp": "pdfhir_fcd982558c3af5a5d741de09",
+    "carefirst-dsnp": "pdfhir_742c39df275b6f9b7c28c315",
+    "carefirst-chpmd": "pdfhir_960b6f3905fee195393274dc",
+    "hmsa": "pdfhir_bea49ab415424ccca726b830",
+    "medica": "pdfhir_51093e0848c72ff8828935ec",
+    "countycare": "pdfhir_a7f6e026c1561c77c2481d0a",
+    "univera": "pdfhir_be3434632b17deec2c439f44",
+    "globalhealth": "pdfhir_dcb52e671b18d291de4e7c8e",
+    "uphp-dsnp": "pdfhir_9325d6c3f98788e9cf8a99bc",
+    "nhpri": "pdfhir_c553227b00356a6dd15d3558",
+    "medmutual": "pdfhir_b31c3e0a0afeeffb55745e0a",
+    "premera": "pdfhir_dca7fc1b96109fe7c5709301",
+    "network-health-wi": "pdfhir_ca2f629a7b0750bc86eda963",
+    "priority-health": "pdfhir_b754385efb92555b6aa885ca",
+    "ucare": "pdfhir_0e5ac772cfc00146b0f97923",
+    "paramount": "pdfhir_2c2a37b41cc5cdfac666f556",
+    "selecthealth": "pdfhir_1570dd67cd52df0a5be7c341",
+    "upmc": "pdfhir_3d8542d6efd2a20aeaaa5bd1",
+    "summacare": "pdfhir_2a5a2cc06f95cb81d17f1c83",
+    "sentara-avmed": "pdfhir_9f506b78e8a6b7b9c6e1a733",
+}
+_MAINTAINED_TABLE_ENTRIES = (
+    "bcbs-alabama",
+    "bcbs-louisiana",
+    "bcbs-michigan",
+    "bcbs-nebraska",
+    "bcbs-north-carolina",
+    "blue-shield-ca",
+    "bcbs-rhode-island",
+    "carefirst-mapd",
+    "carefirst-egwp",
+    "carefirst-dsnp",
+    "carefirst-chpmd",
+    "hmsa",
+    "medica",
+    "network-health-wi",
+    "countycare",
+    "univera",
+    "globalhealth",
+    "uphp-dsnp",
+    "nhpri",
+    "medmutual",
+    "premera",
+    "summacare",
+    "ucare",
+    "sentara-avmed",
+    "paramount",
+    "aetna-commercial-medicare",
+    "florida-blue",
+    "selecthealth",
+    "upmc",
+    "anthem-provider-directory",
+    "capital-blue-cross-medicare",
+    "capital-blue-cross-chip",
+)
+
+
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
+    """Every maintained source keeps its stable source ID, a ready status and a table row."""
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 93
+    assert report["maintained_source_count"] == 103
     assert report["ready"] is True
-    assert len(report["sources"]) == 93
+    assert len(report["sources"]) == 103
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
-    assert source_id_by_entry["cms-npd"] == "cms-npd"
-    assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
-    assert source_id_by_entry["pacificsource"] == "pdfhir_19526dc970938f7a212516fa"
-    assert source_id_by_entry["bcbs-alabama"] == "pdfhir_e0153166e75593bd07cb0525"
-    assert source_id_by_entry["bcbs-louisiana"] == "pdfhir_298c025806d67f633c4b3ff8"
-    assert source_id_by_entry["bcbs-michigan"] == "pdfhir_2061c7c73aa5cc8c95a2fa1b"
-    assert source_id_by_entry["bcbs-minnesota"] == "pdfhir_69fc4cc6c4ce23447dc03058"
-    assert source_id_by_entry["bcbs-north-carolina"] == "pdfhir_c8ddf7fb760b7e5b87e592c3"
-    assert source_id_by_entry["carefirst-mapd"] == "pdfhir_a1c7f84e185636a4848e8571"
-    assert source_id_by_entry["carefirst-egwp"] == "pdfhir_fcd982558c3af5a5d741de09"
-    assert source_id_by_entry["carefirst-dsnp"] == "pdfhir_742c39df275b6f9b7c28c315"
-    assert source_id_by_entry["carefirst-chpmd"] == "pdfhir_960b6f3905fee195393274dc"
-    assert source_id_by_entry["hmsa"] == "pdfhir_bea49ab415424ccca726b830"
-    assert source_id_by_entry["medica"] == "pdfhir_51093e0848c72ff8828935ec"
-    assert source_id_by_entry["countycare"] == "pdfhir_a7f6e026c1561c77c2481d0a"
-    assert source_id_by_entry["univera"] == "pdfhir_be3434632b17deec2c439f44"
-    assert source_id_by_entry["globalhealth"] == "pdfhir_dcb52e671b18d291de4e7c8e"
-    assert source_id_by_entry["uphp-dsnp"] == "pdfhir_9325d6c3f98788e9cf8a99bc"
-    assert source_id_by_entry["paramount"] == "pdfhir_2c2a37b41cc5cdfac666f556"
-    assert source_id_by_entry["selecthealth"] == "pdfhir_1570dd67cd52df0a5be7c341"
-    assert source_id_by_entry["summacare"] == "pdfhir_2a5a2cc06f95cb81d17f1c83"
-    assert source_id_by_entry["sentara-avmed"] == "pdfhir_9f506b78e8a6b7b9c6e1a733"
+    for entry_id, source_id in _MAINTAINED_SOURCE_ID_BY_ENTRY.items():
+        assert source_id_by_entry[entry_id] == source_id, entry_id
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 94
-    for expected_entry in (
-        "bcbs-alabama",
-        "bcbs-louisiana",
-        "bcbs-michigan",
-        "bcbs-north-carolina",
-        "carefirst-mapd",
-        "carefirst-egwp",
-        "carefirst-dsnp",
-        "carefirst-chpmd",
-        "hmsa",
-        "medica",
-        "countycare",
-        "univera",
-        "globalhealth",
-        "uphp-dsnp",
-        "summacare",
-        "sentara-avmed",
-        "paramount",
-        "aetna-commercial-medicare",
-        "florida-blue",
-        "selecthealth",
-        "anthem-provider-directory",
-        "capital-blue-cross-medicare",
-        "capital-blue-cross-chip",
-    ):
+    assert table.count("\n") == 104
+    for expected_entry in _MAINTAINED_TABLE_ENTRIES:
         assert expected_entry in table
     assert "current_terminal_acquisition" not in table
 

@@ -789,6 +789,9 @@ def resource_scan_types(directory, source_record, resource_types, options):
     is_carefirst_index_dependent = directory.source_selection.carefirst.is_organization_network_index_required(
         directory, source_record
     )
+    is_priority_health_index_dependent = (
+        directory.source_selection.priority_health.is_organization_network_index_required(directory, source_record)
+    )
     include_role = (
         options.deferred_materialization
         and "PractitionerRole" in resource_types
@@ -811,7 +814,10 @@ def resource_scan_types(directory, source_record, resource_types, options):
         for resource_type in directory._source_resource_fetch_order(source_record, list(resource_types))
         if (supported is None or resource_type in supported)
         and (resource_type != "PractitionerRole" or include_role)
-        and (not is_carefirst_index_dependent or resource_type != "OrganizationAffiliation")
+        and (
+            not (is_carefirst_index_dependent or is_priority_health_index_dependent)
+            or resource_type != "OrganizationAffiliation"
+        )
     )
 
 

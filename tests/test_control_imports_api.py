@@ -4769,9 +4769,9 @@ def test_provider_directory_source_catalog_exposes_all_reviewed_sources(monkeypa
         catalog["entry_count"],
         catalog["runnable_count"],
         catalog["profile_source_count"],
-    ) == (106, 93, 93)
+    ) == (116, 103, 103)
     assert len(catalog["catalog_digest"]) == 64
-    assert len(runnable_items) == 93
+    assert len(runnable_items) == 103
     assert {entry["entry_id"] for entry in runnable_items if not entry["profile_enabled"]} == {
         "uhc",
         "vsp-provider-directory",
