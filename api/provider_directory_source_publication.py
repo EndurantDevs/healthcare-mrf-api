@@ -199,6 +199,10 @@ async def admit_launch(connection, request):
         route, edition_secret_name = _named_edition_route(run)
     if route is None:
         raise ValueError("fhir_source_publication_disabled")
+    # A proxied source's publication pod carries the same proxy binding its acquisition admission requires.
+    proxy_by_field = (
+        source._proxy_fields(run["params"]["source_ids"], route["endpoint_scope"], route) if edition_secret_name else {}
+    )
     request.admitted_job = (
         run["run_id"],
         source._IMPORTER,
@@ -218,6 +222,7 @@ async def admit_launch(connection, request):
         attempt_id=attempt,
         handoff_sha256=handoff_sha256,
         edition_secret_name=edition_secret_name,
+        **proxy_by_field,
     )
     request.fhir_source_launch = launch
 

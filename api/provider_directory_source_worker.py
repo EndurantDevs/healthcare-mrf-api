@@ -991,15 +991,20 @@ def authorized_fhir_source_worker_launch(spec, launch_request):
         raise ValueError("fhir_source_worker_admission_unavailable")
     is_publication = type(launch) is FHIRSourcePublicationLaunch
     _require_fhir_job_identity(spec, launch_request, launch.run_id, launch.job_id, publication=is_publication)
+    has_proxy = any(
+        (launch.policy_revision, launch.pool_revision, launch.pool_secret_name, launch.proxy_cooldowns_json)
+    )
     if is_publication and (
         not re.fullmatch(re.escape(launch.run_id) + r":[0-9a-f]{32}", launch.attempt_id)
         or not re.fullmatch(r"[0-9a-f]{64}", launch.handoff_sha256)
         or launch.edition_secret_name
         and (launch.root_run_id or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", launch.edition_secret_name))
-        or any((launch.policy_revision, launch.pool_revision, launch.pool_secret_name, launch.proxy_cooldowns_json))
+        # Only a shared-publisher launch may repeat its source's proxy binding.
+        or has_proxy
+        and not launch.edition_secret_name
     ):
         raise ValueError("fhir_source_worker_admission_unavailable")
-    if not is_publication:
+    if not is_publication or has_proxy:
         _require_proxy_launch(launch)
     return launch
 
@@ -1231,7 +1236,7 @@ def source_proxy_environment(spec, launch_request, environment):
         if any(entry["name"] == MANIFEST_ENV for entry in environment):
             raise ValueError("delta_dental_finder_authorized_manifest_changed")
         fields.append({"name": MANIFEST_ENV, "value": MANIFEST_PATH})
-    return fields
+    return fields + publication_environment(launch)
 
 
 def source_proxy_annotations(spec, launch_request):

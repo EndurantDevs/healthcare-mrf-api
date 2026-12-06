@@ -6,6 +6,7 @@ import hashlib
 import json
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -782,3 +783,46 @@ async def test_named_edition_route_requires_secret_named_handoff_and_exact_sourc
         await publication.admit_launch(named_fresh.native, request)
     assert (await workers.guarded_ensure_worker(_request()))["status"] == "failed"
     assert not named_fresh.jobs
+
+
+async def test_proxied_named_publication_repeats_the_acquisition_proxy_binding(named_fresh, monkeypatch):
+    policy_by_field = {
+        "version": 1,
+        "revision": "synthetic-policy",
+        "sources": [{"source_id": "example-source", "endpoint_scope": "https://example.test/fhir", "use_proxy": True}],
+    }
+    monkeypatch.setenv(source.PROXY_POLICY_ENV, json.dumps(policy_by_field))
+    monkeypatch.setenv(source.PROXY_POOL_SECRET_ENV, "synthetic-proxy-pool")
+    monkeypatch.setenv(source.PROXY_POOL_REVISION_ENV, "synthetic-pool")
+    selectors = json.loads(workers.os.environ["HLTHPRT_WORKER_JOB_SECRET_ENV_JSON"])
+    pool_selector_by_field = {
+        "name": source.PROXY_POOL_ENV,
+        "key": source.PROXY_POOL_ENV,
+        "secretName": "synthetic-proxy-pool",
+        "sourceProxyPool": True,
+        "purposes": [source.PURPOSE],
+        "importers": [source._IMPORTER],
+        "workerClasses": [SPEC.worker_class],
+    }
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps([*selectors, pool_selector_by_field]))
+    assert (await workers.guarded_ensure_worker(_request()))["status"] == "started"
+
+    job = named_fresh.jobs[0]
+    environment_by_name = {entry["name"]: entry for entry in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert environment_by_name[source.PROXY_POOL_ENV]["valueFrom"]["secretKeyRef"]["name"] == "synthetic-proxy-pool"
+    assert json.loads(environment_by_name[source.PROXY_BINDING_ENV]["value"])["pool_revision"] == "synthetic-pool"
+    assert json.loads(environment_by_name[source.PROXY_COOLDOWNS_ENV]["value"])["cooldowns"] == []
+    assert {publication.EDITION_DSN_ENV, publication.ATTEMPT_ENV, publication.HANDOFF_ENV} <= set(environment_by_name)
+    annotations_by_name = job["metadata"]["annotations"]
+    assert annotations_by_name["healthporta.com/source-proxy-policy-revision"] == "synthetic-policy"
+    assert annotations_by_name["healthporta.com/source-proxy-pool-revision"] == "synthetic-pool"
+
+
+async def test_per_run_publication_still_refuses_a_proxy_binding(runtime):
+    request = workers._AdmittedWorkerRequest(_request())
+    await publication.admit_launch(runtime.native, request)
+    request.fhir_source_launch = replace(
+        request.fhir_source_launch, policy_revision="synthetic-policy", pool_secret_name="synthetic-proxy-pool"
+    )
+    with pytest.raises(ValueError, match="^fhir_source_worker_admission_unavailable$"):
+        source.authorized_fhir_source_worker_launch(SPEC, request)
