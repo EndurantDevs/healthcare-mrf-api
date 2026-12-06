@@ -2,8 +2,9 @@
 """REST artifact lifecycle boundaries; native authority is tested separately."""
 
 import asyncio
+import hashlib
 import importlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -212,6 +213,65 @@ async def test_cleanup_refuses_changed_scratch_layout(case, monkeypatch):
     catalog.return_value = None
     await artifacts._cleanup(case.directory, {"already_absent": ("r", "u")})
     assert case.directory.db.status.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_scratch_reclaim_is_best_effort_and_names_only_active_runs(case):
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    async def status(statement):
+        if "pdra_locked" in statement:
+            raise RuntimeError("lock timeout")
+
+    database = SimpleNamespace(
+        transaction=transaction,
+        all=AsyncMock(return_value=[("pdra_locked",), ("pdra_dead",)]),
+        scalar=AsyncMock(return_value=True),
+        status=AsyncMock(side_effect=status),
+    )
+    case.directory.db = database
+    case.directory._schema = lambda: "sample"
+    case.directory._unscoped_qt = lambda schema, name: f'"{schema}"."{name}"'
+
+    owner = await artifacts._reclaim_scratch(case.directory, "run_a")
+    assert owner == hashlib.sha256(b"run:run_a").hexdigest()[:12]
+    assert artifacts._scratch_name(owner).startswith("pdra_" + owner)
+    assert len(artifacts._scratch_name(owner)) == len(artifacts._scratch_name(None)) == 37
+    database.status.assert_awaited_with('DROP TABLE "sample"."pdra_dead" RESTRICT')
+
+    database.scalar.return_value = None
+    assert await artifacts._reclaim_scratch(case.directory, "unregistered") is None
+    database.all.side_effect = RuntimeError("run table unavailable")
+    database.status.reset_mock()
+    assert await artifacts._reclaim_scratch(case.directory, "run_a") is None
+    database.status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scope_reclaims_then_names_scratch_after_its_run(case, monkeypatch):
+    name_by_table = {}
+
+    async def prepare(_directory, _admission, relation_by_table, _created_by_relation):
+        name_by_table.update(relation_by_table)
+        raise RuntimeError("stop after naming")
+
+    reclaim = AsyncMock(return_value="a" * 12)
+    monkeypatch.setattr(artifacts, "_publication_admission", lambda *_: case.admission)
+    monkeypatch.setattr(artifacts, "_reclaim_scratch", reclaim)
+    monkeypatch.setattr(artifacts, "_prepare", prepare)
+    monkeypatch.setattr(artifacts, "_drain_cleanup", AsyncMock())
+    monkeypatch.setattr(artifacts.inputs, "profile_source_input_scope", lambda *_: nullcontext())
+    case.directory.ProviderDirectorySource = SimpleNamespace(__tablename__="source")
+    case.directory.RESOURCE_MODELS = ()
+    with pytest.raises(RuntimeError, match="stop after naming"):
+        async with artifacts.publication_scope(
+            case.directory, case.fence, SimpleNamespace(run_id="run_a"), {"Location"}
+        ):
+            pytest.fail("preparation must stop the scope before its body")
+    reclaim.assert_awaited_once_with(case.directory, "run_a")
+    assert name_by_table["source"].startswith("pdra_" + "a" * 12)
 
 
 @pytest.mark.asyncio

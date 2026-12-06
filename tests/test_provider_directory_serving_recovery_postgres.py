@@ -467,6 +467,31 @@ async def test_native_cancellation_drains_owned_copy_and_cleanup(monkeypatch, op
 
 
 @pytest.mark.asyncio
+async def test_native_scope_start_drops_only_terminal_run_scratch(monkeypatch):
+    """Scratch a killed worker left goes at the next scope start; live and unowned scratch stay."""
+    async with ordinary_serving_case(monkeypatch) as case:
+        database, directory, schema = case.database, case.directory, case.schema
+        await database.status(
+            f'CREATE TABLE "{schema}".import_run (run_id text PRIMARY KEY, status text, finished_at timestamptz)'
+        )
+        await database.status(
+            f"INSERT INTO \"{schema}\".import_run VALUES ('killed','running',NULL),('live','running',NULL)"
+        )
+        admission = SimpleNamespace(fence=case.fence, prepared={}, resource_types=frozenset())
+        names = []
+        for run_id in ("killed", "live", "unregistered", None):
+            names.append(artifacts._scratch_name(await artifacts._reclaim_scratch(directory, run_id)))
+            await artifacts._prepare_model(directory, admission, directory.ProviderDirectorySource, names[-1], {})
+        await database.status(
+            f"UPDATE \"{schema}\".import_run SET status='failed',finished_at=now() WHERE run_id='killed'"
+        )
+        assert [await artifacts._catalog(directory, name) is None for name in names] == [False] * 4
+
+        assert await artifacts._reclaim_scratch(directory, "killed") is None
+        assert [await artifacts._catalog(directory, name) is None for name in names] == [True, False, False, False]
+
+
+@pytest.mark.asyncio
 async def test_legacy_recovery_resolves_named_data_without_rewriting_original_document(monkeypatch):
     """An old saved chain remains raw while its unique retained data works on this database."""
     async with ordinary_serving_case(monkeypatch) as case:
