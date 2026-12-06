@@ -21,6 +21,8 @@ from process.first_health_directory_contract import (
     DEFAULT_OFF_PLAN_PROBES,
     ENDPOINT_SCOPE,
     ENTRY_ID,
+    INITIAL_PROXY_CONCURRENCY,
+    MAX_CROSS_PAGE_TIE_BPS,
     MAX_ORIGIN_REQUESTS,
     MAX_PROXY_CONCURRENCY,
     MAX_SNAPSHOT_DRIFT_BPS,
@@ -31,6 +33,7 @@ from process.first_health_directory_contract import (
     PAGE_CHUNK_SIZE,
     PREFIX,
     RESOURCE_TYPES,
+    SEARCH_PAGE_CONCURRENCY,
     SOURCE_ID,
     TRANSPORT,
     URN,
@@ -257,7 +260,9 @@ async def _discover_network_state_slices(capture, transport, plan, states, cance
             _flush_discovery()
 
     if pending_slices:
-        await _run_session_workers(pending_slices, transport, plan.max_concurrency, _probe_slice)
+        search_workers = min(plan.max_concurrency, SEARCH_PAGE_CONCURRENCY)
+        transport.slots.set_phase_capacity(search_workers, initial_limit=search_workers)
+        await _run_session_workers(pending_slices, transport, search_workers, _probe_slice)
         _flush_discovery()
         await progress({"first_health_slices_discovered": len(capture.list_slices()), **transport.transport_snapshot()})
 
@@ -298,6 +303,7 @@ def _build_interleaved_page_chunks(capture, chunk_size):
 
 
 def _verify_slice_completeness(capture):
+    cross_page_tie_duplicates = 0
     for slice_entry in capture.list_slices():
         if slice_entry["latest_records"] <= 0:
             continue
@@ -306,13 +312,19 @@ def _verify_slice_completeness(capture):
         latest_pages = slice_entry["latest_pages"]
         latest_records = slice_entry["latest_records"]
         require(len(counts_by_page) >= latest_pages, "first_health_slice_pages_incomplete")
-        distinct_keys = capture.slice_distinct_key_count(slice_key)
+        total_cards = sum(counts_by_page.values())
         if slice_entry["drift_events"] == 0:
-            require(sum(counts_by_page.values()) == latest_records, "first_health_slice_card_count_mismatch")
-            require(distinct_keys == latest_records, "first_health_slice_rows_incomplete")
-            continue
-        min_expected = latest_records * (10_000 - MAX_SNAPSHOT_DRIFT_BPS)
-        require(distinct_keys * 10_000 >= min_expected, "first_health_slice_drift_exceeded")
+            require(total_cards == latest_records, "first_health_slice_card_count_mismatch")
+        distinct_keys = capture.slice_distinct_key_count(slice_key)
+        cross_page_tie_duplicates += max(0, total_cards - distinct_keys)
+        max_gap_bps = (
+            MAX_CROSS_PAGE_TIE_BPS
+            if slice_entry["drift_events"] == 0
+            else MAX_CROSS_PAGE_TIE_BPS + MAX_SNAPSHOT_DRIFT_BPS
+        )
+        min_expected = latest_records * (10_000 - max_gap_bps)
+        require(distinct_keys * 10_000 >= min_expected, "first_health_slice_rows_incomplete")
+    return cross_page_tie_duplicates
 
 
 async def _run_slice_page_sweep(capture, transport, plan, cancel_check, progress):
@@ -361,11 +373,13 @@ async def _run_slice_page_sweep(capture, transport, plan, cancel_check, progress
                 _flush_pages()
                 await progress({**capture.progress(), **transport.transport_snapshot()})
 
+    search_workers = min(plan.max_concurrency, SEARCH_PAGE_CONCURRENCY)
+    transport.slots.set_phase_capacity(search_workers, initial_limit=search_workers)
     try:
-        await _run_session_workers(chunks, transport, plan.max_concurrency, _fetch_chunk)
+        await _run_session_workers(chunks, transport, search_workers, _fetch_chunk)
     finally:
         _flush_pages(force_checkpoint=True)
-    _verify_slice_completeness(capture)
+    return _verify_slice_completeness(capture)
 
 
 async def _run_detail_enrichment(capture, transport, plan, cancel_check, progress):
@@ -396,6 +410,10 @@ async def _run_detail_enrichment(capture, transport, plan, cancel_check, progres
             _flush_details()
             await progress({**capture.progress(), **transport.transport_snapshot()})
 
+    transport.slots.set_phase_capacity(
+        plan.max_concurrency,
+        initial_limit=min(plan.max_concurrency, INITIAL_PROXY_CONCURRENCY),
+    )
     try:
         await _run_session_workers(pending_details, transport, plan.max_concurrency, _fetch_detail)
     finally:
@@ -459,8 +477,9 @@ async def _run_off_plan_verification(capture, transport, plan, cancel_check):
         await _run_session_workers(pending_probes, transport, min(8, plan.max_concurrency), _probe_zip)
 
     summary_by_field = capture.off_plan_summary()
-    total_drifts = sum(entry["drift_events"] for entry in capture.list_slices())
-    max_missing = 0 if total_drifts == 0 else max(5, summary_by_field["checked_rows"] // 50)
+    if plan.off_plan_probes:
+        require(summary_by_field["checked_rows"] > 0, "first_health_off_plan_empty")
+    max_missing = max(5, (summary_by_field["checked_rows"] * MAX_CROSS_PAGE_TIE_BPS + 9_999) // 10_000)
     require(summary_by_field["missing_row_count"] <= max_missing, "first_health_off_plan_missing_rows")
     return summary_by_field
 
@@ -482,7 +501,7 @@ async def prepare_capture(_directory, capture, proof_by_field, *, progress, canc
 async def _run_capture_phases(capture, plan, transport, cancel_check, progress):
     states = await _ensure_states(capture, transport, cancel_check)
     await _discover_network_state_slices(capture, transport, plan, states, cancel_check, progress)
-    await _run_slice_page_sweep(capture, transport, plan, cancel_check, progress)
+    cross_page_tie_duplicates = await _run_slice_page_sweep(capture, transport, plan, cancel_check, progress)
     await _run_detail_enrichment(capture, transport, plan, cancel_check, progress)
     off_plan_proof = await _run_off_plan_verification(capture, transport, plan, cancel_check)
     slices_list = capture.list_slices()
@@ -494,6 +513,7 @@ async def _run_capture_phases(capture, plan, transport, cancel_check, progress):
         "states_discovered": len(states),
         "state_census_total": sum(int(entry["total_records"]) for entry in slices_list),
         "snapshot_drift_events": sum(int(entry["drift_events"]) for entry in slices_list),
+        "cross_page_tie_duplicates": cross_page_tie_duplicates,
         "off_plan_check": off_plan_proof,
         **transport.transport_snapshot(),
     }

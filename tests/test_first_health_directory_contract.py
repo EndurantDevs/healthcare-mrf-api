@@ -131,3 +131,27 @@ async def test_adaptive_slots_support_50_egress_scaling_and_throttle_backoff():
     await slots.wait_outage_probe(fake_wait)
     assert waited_delays == [30.0]
     assert slots.outage_probes == 1
+    assert slots.is_in_outage is True
+
+
+def test_adaptive_slots_phase_capacity_and_transient_backoff():
+    """Verify search-phase capacity capping and 8% transient failure AIMD backoff."""
+    slots = FirstHealthAdaptiveSlots(
+        capacity=MAX_PROXY_CONCURRENCY,
+        initial_limit=INITIAL_PROXY_CONCURRENCY,
+        max_rps=MAX_REQUESTS_PER_SECOND,
+        rate_per_slot=2.0,
+        clock=lambda: 0.0,
+    )
+    slots.set_phase_capacity(50, initial_limit=50)
+    assert slots.capacity == 50
+    assert slots.limit == 50
+    slots.set_phase_capacity(100, initial_limit=50)
+    assert slots.capacity == 100
+    assert slots.limit == 50
+
+    for idx in range(16):
+        outcome = "transient" if idx in {0, 15} else "healthy"
+        slots.observe_outcome(outcome, send_epoch=0, send_limit=slots.limit, now=0.0)
+    assert slots.limit == 25
+    assert slots.reductions == 1
