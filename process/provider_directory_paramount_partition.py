@@ -427,12 +427,25 @@ class ParamountPartitionRunner:
 
     def _report_timing(self) -> None:
         callback = self.request.timing_progress_callback
-        if callable(callback):
-            callback(
-                source_fetch_elapsed_ms=self.source_fetch_elapsed_ms,
-                stream_write_elapsed_seconds=self.stream_write_elapsed_seconds,
-                checkpoint_persist_elapsed_seconds=self.checkpoint_persist_elapsed_seconds,
-            )
+        if callback is None:
+            return
+        total_pages, total_rows = self._plan_totals()
+        callback(
+            {
+                "fetch_mode": "checkpointed_paged",
+                "pages_fetched": total_pages,
+                "rows_fetched": total_rows,
+                "rows_written": self.rows_written,
+                "attempt_pages_fetched": self.attempt_pages,
+                "attempt_rows_fetched": self.attempt_rows,
+                "partitions_completed": self.completed_partitions,
+                "partitions_total": self.total_partitions,
+                "source_fetch_elapsed_ms": self.source_fetch_elapsed_ms,
+                "stream_write_elapsed_seconds": self.stream_write_elapsed_seconds,
+                "checkpoint_persist_elapsed_seconds": self.checkpoint_persist_elapsed_seconds,
+                "elapsed_seconds": max(0.0, time.monotonic() - self.started_at),
+            }
+        )
 
     def _remaining_request_timeout(self) -> int | None:
         base_timeout = max(1, int(self.request.timeout or paramount.REQUEST_TIMEOUT_SECONDS))
