@@ -98,15 +98,20 @@ PLAN_NET_BATCH_SOURCE_ID_BY_ENTRY = {
     "zing-health": "pdfhir_a028e800fc0fab7709cddd4f",
     "mcs": "pdfhir_00acc07f058fe59d9130639a",
     "healthteam-advantage": "pdfhir_dbb43447f924f1262efe89d8",
+    "trillium": "pdfhir_c326d8e40e641b5e522ccfef",
+    "cascade-health-alliance": "pdfhir_0da8ecd62cdf43135c140934",
+    "mclaren": "pdfhir_57801012efb079508d4ba35f",
+    "alliant": "pdfhir_a66fd051044506d398b9b155",
+    "allcare": "pdfhir_436dec0c91cc6607ce2d7e5d",
 }
 
 
 def test_all_maintained_sources_can_produce_ready_rows_and_table():
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 84
+    assert report["maintained_source_count"] == 93
     assert report["ready"] is True
-    assert len(report["sources"]) == 84
+    assert len(report["sources"]) == 93
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     assert source_id_by_entry["cms-npd"] == "cms-npd"
     assert source_id_by_entry["excellus-provider-directory"] == "pdfhir_16514e416a13c8b817e820bf"
@@ -132,7 +137,7 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     assert source_id_by_entry["sentara-avmed"] == "pdfhir_9f506b78e8a6b7b9c6e1a733"
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 85
+    assert table.count("\n") == 94
     for expected_entry in (
         "bcbs-alabama",
         "bcbs-louisiana",

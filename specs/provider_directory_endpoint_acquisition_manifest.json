@@ -101,6 +101,10 @@
       "hmsa": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-04", "method": "rest", "limitation": "The public versioned R4 directory on port 9443 uses source-issued page/queryId continuations with pages of at most 100 records and rejects broad searches over 1,000 results with HTTP 413 SearchTooCostly. Populated collections (Organization, Location, Practitioner, HealthcareService, PractitionerRole) use adaptive half-open _lastUpdated partitions with ceiling 800, exact-zero historical and future tail witnesses, exact leaf counts, twin content passes, and post-census reconciliation; InsurancePlan, OrganizationAffiliation, and Endpoint return empty search sets. Checksum-validated 10-digit HMSA-<NPI> Organization identifiers are projected as standard US NPIs, flat PractitionerRole newpatients extensions are normalized, and missing plannet-Network Organization references are closed after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "ahf": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "AIDS Healthcare Foundation health plans (PHP California Medicare Advantage and PHC California Medi-Cal) public 1upHealth Plan-Net FHIR R4 endpoint exposes six populated collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner and PractitionerRole; A6 profile); HealthcareService and Endpoint return empty search sets and are excluded. Anonymous unfiltered collections use gzipped byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole and OrganizationAffiliation carry native network references to the two typed plannet-Network Organizations, so no source-specific normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "countycare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "CountyCare Health Plan (Cook County Health Illinois Medicaid) public 1upHealth Plan-Net FHIR R4 endpoint at /r4/publiccountycare declares all eight R8 collections; Organization, Location, Practitioner, PractitionerRole, and OrganizationAffiliation are populated while InsurancePlan, HealthcareService, and Endpoint return empty search sets. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole resources without native network extensions receive the canonical CountyCare network reference, and missing plannet-Network Organization references across PractitionerRole and pharmacy OrganizationAffiliation are closed after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "cascade-health-alliance": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Cascade Health Alliance (Oregon Medicaid coordinated care organization) public 1upHealth Plan-Net FHIR R4 endpoint on the 1upHealth gateway declares all eight R8 collections; Organization, Location, Practitioner, and PractitionerRole are populated while InsurancePlan, OrganizationAffiliation, HealthcareService, and Endpoint return empty search sets. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole resources carry no network extension and receive the canonical Cascade Health Alliance network reference, whose plannet-Network Organization is persisted after complete scans. PractitionerRole.organization carries only a tax identifier and is not projected as a reference. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "communitycare-ok-commercial": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "CommunityCare of Oklahoma commercial HMO, PPO and POS public 1upHealth Plan-Net FHIR R4 endpoint at /r4/public-prod-comm exposes six populated collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole and OrganizationAffiliation carry native network references; network Organizations they reference that the scan did not return are read by id, and a 404 network named by InsurancePlan.network is synthesized from those plan names after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "communitycare-ok-medicare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "CommunityCare of Oklahoma Medicare Advantage public 1upHealth Plan-Net FHIR R4 endpoint at /r4/public-prod-ma exposes six populated collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole and OrganizationAffiliation carry native network references; network Organizations they reference that the scan did not return are read by id, and a 404 network named by InsurancePlan.network is synthesized from those plan names after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "communitycare-ok-marketplace": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "CommunityCare of Oklahoma individual marketplace (QHP) public 1upHealth Plan-Net FHIR R4 endpoint at /r4/public-prod-qhp exposes six populated collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole and OrganizationAffiliation carry native network references; network Organizations they reference that the scan did not return are read by id, and a 404 network named by InsurancePlan.network is synthesized from those plan names after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "south-country": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "South Country Health Alliance (Minnesota) public 1upHealth Plan-Net FHIR R4 endpoint is acquired as the six populated Plan-Net collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use gzipped byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole and OrganizationAffiliation carry native network references to typed plannet-Network Organizations, so no source-specific normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "hamaspik": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Hamaspik Choice (New York) public 1upHealth Plan-Net FHIR R4 gateway route declares six populated collections (A6: InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); HealthcareService and Endpoint return empty search sets and are not scanned. Anonymous unfiltered collections use gzipped byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole carries native network-reference extensions to three plannet-Network Organizations typed ntwk, so no source normalization is applied. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "univera": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public anonymous HAPI FHIR R4 directory for Univera Healthcare exposes six populated Plan-Net collections (InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, and PractitionerRole) while HealthcareService returns zero entries and Endpoint is unadvertised. InsurancePlan records are brand-scoped to Univera Healthcare (Organization/10-40-0002). Because unfiltered searches return HTTP 400 and name-based Organization searches for Univera return HTTP 500, qualification probes Organization?_id=10-40-0002, and acquisition reads payer Organizations by direct GET, scans 10-50-XXXX network Organizations in 20-ID batches, discovers OrganizationAffiliations per network with canonical _id hydration, partitions Practitioner (family=A..Z) and InsurancePlan (name=A..Z,0..9) with server-issued _searchmeta/_page continuations, batches PractitionerRole and referenced Location reads by _id, and closes remaining Organization references in 25-ID batches with direct-GET confirmation of upstream 404s. Complete terminal acquisition, publication, and downstream search readiness require separate verification."},
@@ -124,7 +128,12 @@
       "capital-health-plan-individual": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Capital Health Plan Individual (individual (QHP)) public 1upHealth Plan-Net FHIR R4 route at gateway.1up.health /v1/chp/r4/public-qhp declares all eight R8 collections; Endpoint returns an empty search set. Anonymous unfiltered collections use gzip, byte-preserved server-issued _after cursors, pages capped at 100, same-collection continuations, durable checkpoints and six-way collection scan concurrency. PractitionerRole resources without a network-reference extension receive the published In Network - Commercial network. Network Organizations referenced by PractitionerRole or OrganizationAffiliation but absent from the Organization collection are read by id after complete scans; a clean 404 on a source-shaped id is persisted as a plannet-Network Organization and any other failure fails closed. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "summacare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public SummaCare Plan-Net FHIR R4 endpoint exposes seven collections (A7: Organization, Location, OrganizationAffiliation, HealthcareService, InsurancePlan, Practitioner, PractitionerRole). Metadata and Endpoint return HTTP 401 Bearer, so Endpoint is excluded and collection qualification probes Organization directly. Requests send strict Accept: application/fhir+json headers with gzip to avoid HTML responses. Advertised next links and entry fullUrl values leak an internal NXDOMAIN host whose _getpages continuations return HTTP 401 when rewritten, so acquisition ignores next links, advances stable _sort=_id&_count=200&_offset=M row offsets with duplicate-page guards and durable checkpoints, rewrites leaked internal resource URLs onto the canonical public base, trims padded Organization aliases, and closes missing Organization and Location references after completed scans. Individual clinician collections (Practitioner and PractitionerRole) currently return empty HTTP 200 search sets upstream, and sampled Location entries carry literal Location names; populated institutional, network, plan, service, and location collections are captured in full. Complete acquisition, publication, and Profile/API readiness require separate verification."},
       "sentara-avmed": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The unified public Plan-Net FHIR R4 directory serves Sentara Health Plans, Optima Health, Virginia Medicaid, and AvMed across seven populated collections (A7: InsurancePlan, HealthcareService, OrganizationAffiliation, Organization, Location, Practitioner, PractitionerRole) with durable checkpoints over validated _count/page continuations (250-row pages for Organization and small collections, 1000-row pages for Location, Practitioner, and PractitionerRole) and shared pacing. Metadata and Endpoint return HTTP 404, so collection qualification probes InsurancePlan directly and Endpoint is excluded. Bundle.total is omitted, _summary=count is ignored, and zero-match or past-last-page searches return HTTP 404; confirmed past-end continuation 404s terminate cleanly. Valueless identifier stubs are stripped, non-Luhn us-npi values are quarantined out of NPI projection, and missing InsurancePlan network and payer Organizations are resolved via direct GET or synthesized after clean HTTP 404 confirmation at reference closure. AvMed's documented base https://avmp.interop.avmed.com/avmp/api/plannet serves the same backend: live InsurancePlan, Practitioner and Location pages return identical ordered resource IDs, its links point to the canonical host, and the canonical InsurancePlan collection carries the AvMed Florida plans (Medicare_Circle, HIX_Entrust, Jackson_First, JHS_Select, Medicare_Choice_Access, Medicare_One_Network), so the alias is not registered separately. Complete acquisition, publication, and search readiness require separate verification."},
-      "paramount": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Aidbox Plan-Net R4 directory exposes seven anonymous populated collections (A7: InsurancePlan, Organization, HealthcareService, Practitioner, OrganizationAffiliation, Location, and PractitionerRole); Endpoint requires login (HTTP 401) and is excluded. Continuation next links are root-relative under /fhir and are resolved strictly onto the canonical base. Large collections use checkpointed bidirectional _id-sorted page windows with _total=none, midpoint overlap bridging, bounded deep-page concurrency, and active-split slices for PractitionerRole. InsurancePlan records carrying uniform medi coding are normalized from official plan names, dual-tagged ntwk/prvgrp provider groups are separated from payer networks with canonical plannet-Network Organization closure after complete scans, and NUCC qualification extensions on PractitionerRole are promoted to specialty codes. Complete acquisition, publication, and search readiness require separate verification."}
+      "paramount": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "The public Aidbox Plan-Net R4 directory exposes seven anonymous populated collections (A7: InsurancePlan, Organization, HealthcareService, Practitioner, OrganizationAffiliation, Location, and PractitionerRole); Endpoint requires login (HTTP 401) and is excluded. Continuation next links are root-relative under /fhir and are resolved strictly onto the canonical base. Large collections use checkpointed bidirectional _id-sorted page windows with _total=none, midpoint overlap bridging, bounded deep-page concurrency, and active-split slices for PractitionerRole. InsurancePlan records carrying uniform medi coding are normalized from official plan names, dual-tagged ntwk/prvgrp provider groups are separated from payer networks with canonical plannet-Network Organization closure after complete scans, and NUCC qualification extensions on PractitionerRole are promoted to specialty codes. Complete acquisition, publication, and search readiness require separate verification."},
+      "trillium": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Trillium Health Resources (North Carolina Medicaid Tailored Plan and Medicaid Direct) public 1upHealth Plan-Net FHIR R4 endpoint at /v1/trillium/r4/public exposes seven populated A7 collections (HealthcareService, InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole); Endpoint returned an empty search set on 2026-12-05 and is not scanned. Anonymous unfiltered collections use gzipped byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. Every PractitionerRole carries a Plan-Net network-reference extension to one of two payer-typed Organizations, which receive the plannet-Network type and a line-of-business network name during normalization. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "mclaren": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "McLaren Health Plan public 1upHealth Plan-Net FHIR R4 endpoint for its Medicare Advantage product (McLaren Medicare) at /r4/public-ma. PractitionerRole, Practitioner, Organization and Location are populated; OrganizationAffiliation, InsurancePlan, HealthcareService and Endpoint return empty search sets, so InsurancePlan, HealthcareService and Endpoint are not scanned. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. No PractitionerRole carries a network reference and no Organization is typed as a network, so every PractitionerRole receives the canonical McLaren Medicare network reference and the canonical plannet-Network Organization is persisted at reference closure. Collection searches omit most Location rows that PractitionerRole references (instance reads still return them), so every referenced Practitioner, Organization and Location missing from the completed scans is read by id at reference closure; a 403 or 429 stops the closure. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "alliant": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Alliant Health Plans public 1upHealth Plan-Net FHIR R4 endpoint at /r4/public declares all eight R8 collections; Organization, Location, Practitioner, and PractitionerRole are populated while OrganizationAffiliation, InsurancePlan, HealthcareService, and Endpoint return empty search sets. Anonymous unfiltered collections use byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints. PractitionerRole links Practitioner and Location only through display strings carrying upstream business identifiers, so Practitioner and Location are keyed by their single NPI or Alliant location identifier, matching display strings become references, NUCC taxonomy code extensions become specialties, every PractitionerRole receives the canonical Alliant network reference, and the canonical plannet-Network Organization is persisted after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "allcare": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "AllCare Health (Oregon Medicaid coordinated care organization and AllCare Advantage) public Plan-Net FHIR R4 endpoint exposes seven populated A7 collections (InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, OrganizationAffiliation); Endpoint search requires an organization parameter and is not enumerated. Anonymous unfiltered collections use absolute server-issued _offset next links, 1,000-row pages, and durable checkpoints. The upstream repeats some PractitionerRole and HealthcareService ids on adjacent rows with differing list fields; repeats are merged by list-field union within a page and across a page edge by reading the single neighboring row. PractitionerRole carries native Plan-Net network references to typed network Organizations. Complete acquisition, publication, and Profile/API readiness require separate verification."},
+      "empower": {"support_level": "acquisition-configured", "access_requirement": "none", "requires_registration": false, "reviewed_at": "2026-12-05", "method": "rest", "limitation": "Empower Healthcare Solutions (Arkansas PASSE) public 1upHealth Plan-Net FHIR R4 endpoint. Organization, Practitioner, and PractitionerRole are scanned with byte-preserved server-issued _after/_offset cursors, pages capped at 100, same-collection continuations, and durable checkpoints; InsurancePlan, OrganizationAffiliation, HealthcareService, and Endpoint return empty search sets. PractitionerRole references only a Practitioner and a practice-site Organization, each Organization carries one work address, and the upstream Location collection holds unreferenced weekly copies of those site addresses, so Location is not scanned: each PractitionerRole receives the canonical Empower network reference and a reference to a Location derived from its Organization's work address, and the derived Locations and the canonical plannet-Network Organization are persisted after complete scans. Complete acquisition, publication, and Profile/API readiness require separate verification."}
     }
   },
   "parameter_profiles": {
@@ -1782,6 +1791,189 @@
         "Location",
         "HealthcareService",
         "OrganizationAffiliation"
+      ]
+    },
+    {
+      "entry_id": "trillium",
+      "display_name": "Trillium Health Resources",
+      "owner_id": "trillium",
+      "source_ids": [
+        "pdfhir_c326d8e40e641b5e522ccfef"
+      ],
+      "canonical_base": "https://gateway.1up.health/v1/trillium/r4/public",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A7",
+      "resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ]
+    },
+    {
+      "entry_id": "cascade-health-alliance",
+      "display_name": "Cascade Health Alliance",
+      "owner_id": "cascade-health-alliance",
+      "source_ids": [
+        "pdfhir_0da8ecd62cdf43135c140934"
+      ],
+      "canonical_base": "https://gateway.1up.health/v1/cascade/r4/public",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "R8",
+      "resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ]
+    },
+    {
+      "entry_id": "mclaren",
+      "display_name": "McLaren Health Plan",
+      "owner_id": "mclaren",
+      "source_ids": [
+        "pdfhir_57801012efb079508d4ba35f"
+      ],
+      "canonical_base": "https://api.mclarenfhir.com/r4/public-ma",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "M5",
+      "resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "alliant",
+      "display_name": "Alliant Health Plans",
+      "owner_id": "alliant",
+      "source_ids": [
+        "pdfhir_a66fd051044506d398b9b155"
+      ],
+      "canonical_base": "https://api.allianthealthplansfhir.com/r4/public",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "R8",
+      "resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ]
+    },
+    {
+      "entry_id": "allcare",
+      "display_name": "AllCare Health",
+      "owner_id": "allcare",
+      "source_ids": [
+        "pdfhir_436dec0c91cc6607ce2d7e5d"
+      ],
+      "canonical_base": "https://interop-cco.api.allcarehealth.com",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A7",
+      "resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ]
+    },
+    {
+      "entry_id": "empower",
+      "display_name": "Empower Healthcare Solutions",
+      "owner_id": "empower-healthcare-solutions",
+      "source_ids": [
+        "pdfhir_04e70fecd0d1e3d170a9083e"
+      ],
+      "canonical_base": "https://gateway.1up.health/v1/empower/r4/public",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "G4",
+      "resources": [
+        "Practitioner",
+        "Organization",
+        "Location",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "communitycare-ok-commercial",
+      "display_name": "CommunityCare of Oklahoma Commercial",
+      "owner_id": "communitycare-ok-commercial",
+      "source_ids": [
+        "pdfhir_dbbe76d4162343a681ef8f4f"
+      ],
+      "canonical_base": "https://api.communitycarefhir.com/r4/public-prod-comm",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "communitycare-ok-medicare",
+      "display_name": "CommunityCare of Oklahoma Medicare Advantage",
+      "owner_id": "communitycare-ok-medicare",
+      "source_ids": [
+        "pdfhir_eb2c57e06146a8b4b3ed4edd"
+      ],
+      "canonical_base": "https://api.communitycarefhir.com/r4/public-prod-ma",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ]
+    },
+    {
+      "entry_id": "communitycare-ok-marketplace",
+      "display_name": "CommunityCare of Oklahoma Marketplace",
+      "owner_id": "communitycare-ok-marketplace",
+      "source_ids": [
+        "pdfhir_d38e59588eed5cbec316a79e"
+      ],
+      "canonical_base": "https://api.communitycarefhir.com/r4/public-prod-qhp",
+      "classification": "acquisition",
+      "launch_mode": "create",
+      "resource_profile": "A6",
+      "resources": [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
       ]
     }
   ]

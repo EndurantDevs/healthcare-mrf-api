@@ -22,24 +22,31 @@ from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
+from process import provider_directory_allcare as allcare
+from process import provider_directory_alliant as alliant
 from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_mi as bcbs_mi
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_capital_health_plan as capital_health_plan
 from process import provider_directory_carefirst as carefirst
+from process import provider_directory_cascade as cascade
 from process import provider_directory_christus as christus
+from process import provider_directory_communitycare_ok as communitycare_ok
 from process import provider_directory_countycare as countycare
+from process import provider_directory_empower as empower
 from process import provider_directory_excellus as excellus
 from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
+from process import provider_directory_mclaren as mclaren
 from process import provider_directory_medica as medica
 from process import provider_directory_mmm as mmm
 from process import provider_directory_paramount as paramount
 from process import provider_directory_sentara_avmed as sentara_avmed
 from process import provider_directory_summacare as summacare
+from process import provider_directory_trillium as trillium
 from process import provider_directory_univera as univera
 from process import provider_directory_uphp as uphp
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -66,17 +73,23 @@ VIVA_HEALTH_API_BASE = "https://gateway.1up.health/v1/viva/r4/public"
 VNS_HEALTH_API_BASE = "https://api.vnshealthfhir.com/r4/public"
 ZING_HEALTH_API_BASE = "https://gateway.1up.health/v1/zing/r4/public"
 BCBS_CHECKPOINT_API_BASES = (
+    alliant.API_BASE,
+    allcare.API_BASE,
     bcbs_la.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
     *capital_health_plan.API_BASES,
     *carefirst.API_BASES,
     "https://gateway.1up.health/v1/ahf/r4/public",
+    cascade.API_BASE,
+    *communitycare_ok.API_BASES,
     countycare.API_BASE,
+    empower.API_BASE,
     excellus.API_BASE,
     FALLON_HEALTH_API_BASE,
     "https://gateway.1up.health/v1/hamaspik/r4/public",
     "https://api.healthfirstfhir.com/r4/public",
+    mclaren.API_BASE,
     medica.API_BASE,
     *mmm.API_BASES,
     univera.API_BASE,
@@ -95,6 +108,7 @@ BCBS_CHECKPOINT_API_BASES = (
     summacare.API_BASE,
     sentara_avmed.API_BASE,
     paramount.API_BASE,
+    trillium.API_BASE,
 )
 FHIR_CONTINUATION_QUERY_NAMES = frozenset(
     {
@@ -124,6 +138,15 @@ class CensusRequestDeferred(Exception):
     """A queued census request must retain its shared cooldown without sending."""
 
 
+async def page_entries(directory, source_record, resource_type, response_payload, page_url, persist, run_id):
+    """Return one scan page's entries after any source-specific page reshaping."""
+    if allcare.is_source(directory, source_record):
+        return await allcare.page_entries(directory, source_record, response_payload, page_url)
+    return await directory.kaiser.page_entries(
+        directory, source_record, resource_type, response_payload, page_url, persist, run_id
+    )
+
+
 def full_refresh_page_counts(directory):
     """Keep reviewed source page preferences beside source selection."""
     return {
@@ -133,11 +156,17 @@ def full_refresh_page_counts(directory):
         directory.CARESOURCE_PROVIDER_DIRECTORY_BASE: 1000,
         directory.HAP_PROVIDER_DIRECTORY_BASE: 1000,
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
+        alliant.API_BASE: alliant.PAGE_COUNT,
+        allcare.API_BASE: allcare.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
         **dict.fromkeys(capital_health_plan.API_BASES, capital_health_plan.PAGE_COUNT),
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
+        cascade.API_BASE: cascade.PAGE_COUNT,
+        **dict.fromkeys(communitycare_ok.API_BASES, communitycare_ok.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
+        mclaren.API_BASE: mclaren.PAGE_COUNT,
+        empower.API_BASE: empower.PAGE_COUNT,
         excellus.API_BASE: excellus.PAGE_COUNT,
         FALLON_HEALTH_API_BASE: 100,
         hmsa.API_BASE: hmsa.PAGE_COUNT,
@@ -154,6 +183,16 @@ def full_refresh_page_counts(directory):
     }
 
 
+def _module_timeout_mins(*source_modules):
+    """Map every scanned resource on each source module's API base or bases to that module's request timeout."""
+    return {
+        (api_base, resource_type): source_module.REQUEST_TIMEOUT_SECONDS
+        for source_module in source_modules
+        for api_base in getattr(source_module, "API_BASES", None) or (source_module.API_BASE,)
+        for resource_type in source_module.RESOURCES
+    }
+
+
 def resource_timeout_mins(directory):
     """Keep per-source minimum request timeouts beside source selection."""
     return {
@@ -165,6 +204,7 @@ def resource_timeout_mins(directory):
             (directory.selecthealth.API_BASE, resource_type): directory.selecthealth.REQUEST_TIMEOUT_SECONDS
             for resource_type in directory.selecthealth.RESOURCES
         },
+        **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
         **{(bcbs_la.API_BASE, resource_type): bcbs_la.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_la.RESOURCES},
         **{(bcbs_mi.API_BASE, resource_type): bcbs_mi.REQUEST_TIMEOUT_SECONDS for resource_type in bcbs_mi.RESOURCES},
         **{
@@ -1695,6 +1735,8 @@ def normalize_resource_and_url(
         return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == countycare.SOURCE_ID:
         return countycare.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == cascade.SOURCE_ID:
+        return cascade.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == uphp.SOURCE_ID:
         return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
@@ -1705,6 +1747,14 @@ def normalize_resource_and_url(
         return sentara_avmed.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id == paramount.SOURCE_ID:
         return paramount.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == trillium.SOURCE_ID:
+        return trillium.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == mclaren.SOURCE_ID:
+        return mclaren.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == alliant.SOURCE_ID:
+        return alliant.normalize_resource_and_url(source_id, resource, resource_url)
+    if source_id == empower.SOURCE_ID:
+        return empower.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
