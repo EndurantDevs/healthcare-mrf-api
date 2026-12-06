@@ -7,6 +7,7 @@ import asyncio
 import json
 from collections import Counter
 
+import aiohttp
 import pytest
 
 from process.ext.source_http_proxy import SourceProxySelection
@@ -332,3 +333,115 @@ async def test_acquire_requires_proxy_binding(tmp_path):
     with pytest.raises(Exception, match="first_health_directory_authenticated_proxy_required"):
         async with acquire_directory(plan, "run-no-proxy", None, cancel_check=_noop, progress=_noop, pause=_noop):
             raise AssertionError("proxy binding guard did not trigger")
+
+
+class _DeferTrackingBinding(_RoundRobin50ProxyBinding):
+    def __init__(self):
+        super().__init__(count=50)
+        self.deferred = []
+
+    def defer(self, proxy_id, boundary):
+        self.deferred.append((proxy_id, boundary))
+
+
+class _FaultInjectingSession:
+    def __init__(self, inner, server, faults):
+        self._inner = inner
+        self._server = server
+        self._faults = faults
+
+    def request(self, method, url, **kwargs):
+        if (
+            "/LocateProvider/SelectNetworkType" in url
+            and self._server.endpoint_counts["/LocateProvider/GetState"] >= 1
+            and self._faults
+        ):
+            fault = self._faults.pop(0)
+            if fault == "proxy_err":
+                raise aiohttp.ClientConnectorError(
+                    aiohttp.client_reqrep.ConnectionKey("proxy.invalid", 8080, False, True, None, None, None),
+                    OSError("proxy refused"),
+                )
+            if fault == "timeout":
+                raise TimeoutError("origin timed out")
+            return _FakeResponse(503, b"Service Unavailable")
+        return self._inner.request(method, url, **kwargs)
+
+    async def close(self):
+        await self._inner.close()
+
+
+@pytest.mark.asyncio
+async def test_transient_503_does_not_defer_proxy_and_recovers_past_eight_attempts(tmp_path):
+    """Verify origin 503/timeouts skip proxy deferral while proxy errors defer and outages recover cleanly."""
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    faults = ["proxy_err", "timeout"] + ["503"] * 20
+    binding = _DeferTrackingBinding()
+    plan = load_plan(root=tmp_path, network_slugs=("first-health",), off_plan_probes=())
+    overrides_by_key = {
+        "session_factory": lambda: _FaultInjectingSession(server.make_session(), server, faults),
+        "wait": _async_zero_wait,
+        "min_interval": 0.0,
+    }
+    async with acquire_directory(
+        plan,
+        "run-flaky-503",
+        binding,
+        cancel_check=_noop,
+        progress=_noop,
+        pause=_noop,
+        transport_overrides=overrides_by_key,
+    ) as (_capture, proof):
+        assert faults == []
+        assert proof["transient_failures"] >= 22
+        assert proof["outage_pauses"] >= 1
+        assert proof["outage_probes"] >= 1
+        assert proof["proxy_deferrals"] == 1
+        assert len(binding.deferred) == 1
+
+
+@pytest.mark.asyncio
+async def test_cross_page_tie_duplicates_bounded_and_excessive_gaps_fail(tmp_path):
+    """Accept bounded upstream ORDER BY tie overlap across pages while rejecting excessive key loss."""
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    target_slice = f"first-health|{states[0]}"
+    tie_cards = list(slices_by_key[target_slice])
+    tie_cards[20] = tie_cards[19]
+    slices_by_key[target_slice] = tie_cards
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    binding = _RoundRobin50ProxyBinding(count=50)
+    plan = load_plan(root=tmp_path, off_plan_probes=())
+    overrides_by_key = {"session_factory": server.make_session, "wait": _async_zero_wait, "min_interval": 0.0}
+    async with acquire_directory(
+        plan,
+        "run-tie-bounded",
+        binding,
+        cancel_check=_noop,
+        progress=_noop,
+        pause=_noop,
+        transport_overrides=overrides_by_key,
+    ) as (_capture, proof):
+        assert proof["cross_page_tie_duplicates"] == 1
+
+    broken_cards = list(slices_by_key[target_slice])
+    for idx in range(6):
+        broken_cards[20 + idx] = broken_cards[idx]
+    slices_by_key[target_slice] = broken_cards
+    broken_server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    broken_overrides_by_key = {
+        "session_factory": broken_server.make_session,
+        "wait": _async_zero_wait,
+        "min_interval": 0.0,
+    }
+    with pytest.raises(Exception, match="first_health_slice_rows_incomplete"):
+        async with acquire_directory(
+            plan,
+            "run-tie-excessive",
+            binding,
+            cancel_check=_noop,
+            progress=_noop,
+            pause=_noop,
+            transport_overrides=broken_overrides_by_key,
+        ):
+            raise AssertionError("excessive cross-page key loss was not rejected")

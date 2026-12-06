@@ -21,9 +21,9 @@ class FirstHealthAdaptiveSlots:
 
     RESPONSE_WINDOW_SIZE = 48
     MIN_TRANSIENT_SAMPLE = 16
-    TRANSIENT_FAILURE_PERCENT = 25
-    CONSECUTIVE_TRANSIENT_LIMIT = 5
-    MAX_TRANSIENT_FLOOR = 8
+    TRANSIENT_FAILURE_PERCENT = 8
+    CONSECUTIVE_TRANSIENT_LIMIT = 4
+    MAX_TRANSIENT_FLOOR = 10
     MAX_SATURATION_GAP_SECONDS = 1.5
     MIN_SATURATED_SECONDS = 20.0
     MIN_HEALTHY_RESPONSES = 12
@@ -85,6 +85,20 @@ class FirstHealthAdaptiveSlots:
         self.saturated_seconds = 0.0
         self.saturated_since: float | None = None
         self.last_saturated_at: float | None = None
+
+    @property
+    def is_in_outage(self) -> bool:
+        """Return whether sustained origin failures have engaged serialized outage probing."""
+        return self.probe_after is not None
+
+    def set_phase_capacity(self, capacity: int, *, initial_limit: int | None = None):
+        """Adjust concurrency ceiling between heavy state-page sweeps and fast detail lookups."""
+        resolved_capacity = max(1, min(int(capacity), self.MAX_CAPACITY))
+        target_limit = resolved_capacity if initial_limit is None else int(initial_limit)
+        self.capacity = resolved_capacity
+        self.limit = max(1, min(resolved_capacity, target_limit))
+        self.recent_outcomes.clear()
+        self._reset_health()
 
     @property
     def effective_rps(self) -> float:

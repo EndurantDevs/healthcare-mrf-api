@@ -51,8 +51,10 @@ from process.vsp_directory_http import retry_delay
 
 _TRANSIENT_STATUSES = frozenset({408, 423, 425, 500, 502, 503, 504})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_PROXY_ERROR_TYPES = (aiohttp.ClientProxyConnectionError, aiohttp.ClientConnectorError)
 _REQUEST_TIMEOUT_SECONDS = 90.0
-_MAX_ATTEMPTS = 8
+_MAX_ATTEMPTS = 24
+_MAX_EXCLUDED_PROXIES_PER_WORKER = 10
 _MIN_POOL_WAIT_SECONDS = 5.0
 _MAX_POOL_WAIT_SECONDS = 300.0
 _MAX_CONSECUTIVE_DENIALS = 8
@@ -169,6 +171,8 @@ class FirstHealthWorkerSession:
         if exclude_current_proxy and self._proxy_selection is not None:
             proxy_id = getattr(self._proxy_selection, "proxy_id", None)
             if proxy_id:
+                if len(self._excluded_proxy_ids) >= _MAX_EXCLUDED_PROXIES_PER_WORKER:
+                    self._excluded_proxy_ids.clear()
                 self._excluded_proxy_ids.add(proxy_id)
         await self.close()
 
@@ -201,7 +205,7 @@ class FirstHealthWorkerSession:
             track_latency=track_latency,
         )
 
-    async def _init_network_session(self, network_spec):
+    async def _init_network_session(self, network_spec, *, initial_body=None, initial_slice_key=None):
         status_code, body_bytes = await self._raw_request(
             "GET",
             SELECT_NETWORK_PATH,
@@ -211,18 +215,18 @@ class FirstHealthWorkerSession:
             raise FirstHealthSessionExpired(f"first_health_init_status_{status_code}")
         html_text = body_bytes.decode("utf-8", errors="replace")
         self.forgery_value = extract_forgery_value(html_text)
-        base_body = build_base_network_search(network_spec)
+        init_body = build_base_network_search(network_spec) if initial_body is None else initial_body
         for path in (SAVE_SEARCH_PATH, SAVE_REFINE_PATH):
             st_code, _resp_bytes = await self._raw_request(
                 "POST",
                 path,
                 headers=_ajax_headers(self.forgery_value, referer=ENDPOINT_ORIGIN + SELECT_NETWORK_PATH),
-                json_body=base_body,
+                json_body=init_body,
             )
             if st_code != 200:
                 raise FirstHealthSessionExpired(f"first_health_save_base_status_{st_code}")
         self.active_network_slug = network_spec.slug
-        self.active_slice_key = None
+        self.active_slice_key = initial_slice_key
         self.is_detail_initialized = False
 
     async def _save_search_body(self, search_body, *, network_slug, force_refine=False):
@@ -269,11 +273,12 @@ class FirstHealthWorkerSession:
 
         async def _once():
             if not self.forgery_value:
-                await self._init_network_session(network_spec)
-            should_switch_slice = (page_index == 0 and total_records is None) or (
-                self.active_slice_key != search_slice.slice_key
-            )
-            if should_switch_slice:
+                await self._init_network_session(
+                    network_spec,
+                    initial_body=build_slice_search_body(search_slice),
+                    initial_slice_key=search_slice.slice_key,
+                )
+            elif (page_index == 0 and total_records is None) or (self.active_slice_key != search_slice.slice_key):
                 await self._save_search_body(
                     build_slice_search_body(search_slice),
                     network_slug=search_slice.network_slug,
@@ -308,14 +313,12 @@ class FirstHealthWorkerSession:
 
         async def _once():
             if not self.forgery_value or not self.is_detail_initialized:
-                await self._init_network_session(NETWORK_SPECS[0])
-                await self._save_search_body(
-                    build_slice_search_body(_DETAIL_INIT_SLICE),
-                    network_slug=_DETAIL_INIT_SLICE.network_slug,
-                    force_refine=True,
+                await self._init_network_session(
+                    NETWORK_SPECS[0],
+                    initial_body=build_slice_search_body(_DETAIL_INIT_SLICE),
+                    initial_slice_key=_DETAIL_INIT_SLICE.slice_key,
                 )
                 self.is_detail_initialized = True
-                self.active_slice_key = _DETAIL_INIT_SLICE.slice_key
             st_code, body_bytes = await self._raw_request(
                 "POST",
                 GET_DETAIL_PATH,
@@ -393,7 +396,11 @@ class FirstHealthWorkerSession:
                 await self.reset(exclude_current_proxy=True)
                 if attempt == _MAX_ATTEMPTS:
                     break
-                await self.transport.wait(min(20.0, 1.5 * attempt))
+                if self.transport.slots.is_in_outage:
+                    await self.transport.slots.wait_outage_probe(self.transport.wait)
+                else:
+                    delay_seconds = min(60.0, 2.0 * (1.5 ** (attempt - 1)))
+                    await self.transport.wait(delay_seconds)
         raise FirstHealthDirectoryError("first_health_request_retries_exhausted") from last_error
 
 
@@ -526,7 +533,6 @@ class FirstHealthHTTPTransport:
             self.slots.observe_outcome("transient", send_epoch=send_epoch, send_limit=send_limit)
             raise FirstHealthSessionExpired(f"first_health_session_redirect_{status_code}")
         if status_code in _TRANSIENT_STATUSES:
-            self._defer_proxy(proxy_selection, 15.0)
             self.slots.observe_outcome("transient", send_epoch=send_epoch, send_limit=send_limit)
             raise FirstHealthSessionExpired(f"first_health_transient_http_{status_code}")
         self.slots.observe_outcome("transient", send_epoch=send_epoch, send_limit=send_limit)
@@ -572,8 +578,9 @@ class FirstHealthHTTPTransport:
                             status_code, retry_after, proxy_selection, send_epoch, send_limit
                         )
                     raw_bytes = await self._read_bounded_response(response)
-            except aiohttp.ClientError, TimeoutError:
-                self._defer_proxy(proxy_selection, 15.0)
+            except (aiohttp.ClientError, TimeoutError) as error:
+                if isinstance(error, _PROXY_ERROR_TYPES):
+                    self._defer_proxy(proxy_selection, 15.0)
                 self.slots.observe_outcome("transient", send_epoch=send_epoch, send_limit=send_limit)
                 raise
             elapsed_ms = (self.clock() - started_at) * 1000.0
