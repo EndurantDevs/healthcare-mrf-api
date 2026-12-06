@@ -88,21 +88,131 @@ async def _prepare_relations(connection, policy, previous):
     return tables_by_root
 
 
-async def _select_latest_aliases(connection, policy, previous, tables_by_root):
+_INDEX_ORDERED_GROUP = {
+    "enable_sort": "off",
+    "enable_hashagg": "off",
+    "max_parallel_workers_per_gather": "0",
+}
+_COMPACT_OUTPUT_INDEXES = (
+    '(dataset_id,resource_type COLLATE "C",resource_id COLLATE "C")',
+    "(dataset_id,resource_id) WHERE resource_type='InsurancePlan'",
+    "(npi_text,dataset_id,resource_type) WHERE resource_type IN('Practitioner','PractitionerRole')",
+)
+
+
+def _inserted_row_count(status):
+    if isinstance(status, str) and status.startswith("INSERT "):
+        parts = status.split()
+        if len(parts) == 3 and parts[2].isdigit():
+            return int(parts[2])
+    return 1
+
+
+async def _find_repeated_keys(connection, policy, binding):
+    """Find keys with multiple active observations by streaming the alias key index."""
+    name = "compact_repeated_" + uuid4().hex
+    relation = storage_relation(policy.schema, name)
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {relation} (resource_type varchar(64),resource_id varchar(256),"
+        "PRIMARY KEY(resource_type,resource_id))" + storage.PRIVATE_HEAP_OPTIONS
+    )
+    aliases = storage_relation(policy.schema, binding["tables"]["resource_aliases"]["name"])
+    dataset_id = binding["identity"]["dataset_id"]
+    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_GROUP):
+        status = await connection.execute(
+            f'INSERT INTO {relation} SELECT resource_type COLLATE "C",resource_id COLLATE "C" FROM {aliases} '
+            + completion._active_where("resource_input")
+            + 'AND dataset_id=$3 GROUP BY resource_type COLLATE "C",resource_id COLLATE "C" HAVING count(*)>1',
+            *completion._active_arguments(binding),
+            dataset_id,
+        )
+    has_repeated = _inserted_row_count(status) > 0
+    if has_repeated:
+        await connection.execute(f"ANALYZE {relation}")
+    return relation, has_repeated
+
+
+def _repeated_match_sql(alias, repeated):
+    return (
+        f"EXISTS(SELECT 1 FROM {repeated} r "
+        f'WHERE r.resource_type COLLATE "C"={alias}.resource_type COLLATE "C" '
+        f'AND r.resource_id COLLATE "C"={alias}.resource_id COLLATE "C")'
+    )
+
+
+async def _select_latest_aliases(connection, policy, previous, tables_by_root, *, repeated=None, has_repeated=True):
     aliases = storage_relation(policy.schema, previous["tables"]["resource_aliases"]["name"])
     output = storage_relation(policy.schema, tables_by_root["resource_output_aliases"]["name"])
     tables = layout.payload_tables(policy, previous["tables"])
     columns = ",".join((*tables.alias_columns, "npi_text"))
+    active_where = completion._active_where("resource_input")
+    active_arguments = completion._active_arguments(previous)
+    if repeated is None:
+        await connection.execute(
+            f"INSERT INTO {output} ({columns}) SELECT DISTINCT ON "
+            f'(resource_type COLLATE "C",resource_id COLLATE "C") {columns} FROM {aliases} '
+            + active_where
+            + 'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",batch_ordinal DESC,row_ordinal DESC',
+            *active_arguments,
+        )
+        return
+    dataset_id = previous["identity"]["dataset_id"]
+    if not has_repeated:
+        await connection.execute(
+            f"INSERT INTO {output} ({columns}) SELECT {columns} FROM {aliases} {active_where}AND dataset_id=$3",
+            *active_arguments,
+            dataset_id,
+        )
+        return
+    match_sql = _repeated_match_sql(aliases, repeated)
+    await connection.execute(
+        f"INSERT INTO {output} ({columns}) SELECT {columns} FROM {aliases} "
+        f"{active_where}AND dataset_id=$3 AND NOT {match_sql}",
+        *active_arguments,
+        dataset_id,
+    )
     await connection.execute(
         f"INSERT INTO {output} ({columns}) SELECT DISTINCT ON "
         f'(resource_type COLLATE "C",resource_id COLLATE "C") {columns} FROM {aliases} '
-        + completion._active_where("resource_input")
-        + 'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",batch_ordinal DESC,row_ordinal DESC',
-        *completion._active_arguments(previous),
+        f"{active_where}AND dataset_id=$3 AND {match_sql} "
+        'ORDER BY resource_type COLLATE "C",resource_id COLLATE "C",batch_ordinal DESC,row_ordinal DESC',
+        *active_arguments,
+        dataset_id,
     )
 
 
-async def _conflicting_keys(connection, policy, binding):
+async def _insert_conflicts_from_repeated(connection, relation, resource, logical_sql, binding, repeated):
+    active_where = completion._active_where("resource_input")
+    active_arguments = completion._active_arguments(binding)
+    dataset_id = binding["identity"]["dataset_id"]
+    match_sql = _repeated_match_sql(resource, repeated)
+    await connection.execute(
+        f'INSERT INTO {relation} SELECT resource_type COLLATE "C",resource_id COLLATE "C" FROM {resource} '
+        f"{active_where}AND dataset_id=$3 AND {match_sql} "
+        'GROUP BY resource_type COLLATE "C",resource_id COLLATE "C" '
+        "HAVING count(*)>1 AND count(DISTINCT (payload_hash,coalesce(acquired_resource_sha256,'')))>1",
+        *active_arguments,
+        dataset_id,
+    )
+    await connection.execute(
+        f"WITH unchecked AS MATERIALIZED (SELECT r.resource_type,r.resource_id FROM {repeated} r "
+        f"WHERE NOT EXISTS(SELECT FROM {relation} c "
+        'WHERE c.resource_type COLLATE "C"=r.resource_type COLLATE "C" '
+        'AND c.resource_id COLLATE "C"=r.resource_id COLLATE "C")),'
+        f"selected AS MATERIALIZED (SELECT a.* FROM {resource} a "
+        f"{active_where}AND a.dataset_id=$3 AND EXISTS(SELECT 1 FROM unchecked u "
+        'WHERE u.resource_type COLLATE "C"=a.resource_type COLLATE "C" '
+        'AND u.resource_id COLLATE "C"=a.resource_id COLLATE "C")) '
+        f'INSERT INTO {relation} SELECT resource_type COLLATE "C",resource_id COLLATE "C" '
+        f"FROM ({logical_sql}) logical "
+        'GROUP BY resource_type COLLATE "C",resource_id COLLATE "C" '
+        f"HAVING count(DISTINCT ({completion._DIVERGENCE_FIELDS['resource_input']}))>1",
+        *active_arguments,
+        dataset_id,
+    )
+
+
+async def _conflicting_keys(connection, policy, binding, *, repeated=None, has_repeated=True):
     """Find divergent repeated keys without expanding JSONB when hashes already differ."""
     name = "compact_conflicts_" + uuid4().hex
     relation = storage_relation(policy.schema, name)
@@ -110,49 +220,60 @@ async def _conflicting_keys(connection, policy, binding):
         f"CREATE UNLOGGED TABLE {relation} (resource_type varchar(64),resource_id varchar(256),"
         "PRIMARY KEY(resource_type,resource_id))" + storage.PRIVATE_HEAP_OPTIONS
     )
+    if repeated is not None and not has_repeated:
+        return relation
     tables = layout.payload_tables(policy, binding["tables"])
     resource = tables.relation("aliases")
+    logical_sql = compact.compact_resource_sql(tables, observations=True, alias_cte="selected")
+    if repeated is not None:
+        await _insert_conflicts_from_repeated(connection, relation, resource, logical_sql, binding, repeated)
+        return relation
     active_where = completion._active_where("resource_input")
     active_arguments = completion._active_arguments(binding)
     # Pass 1 avoids joining body tables for repeated keys whose hashes already diverge.
     await connection.execute(
-        f"INSERT INTO {relation} SELECT resource_type,resource_id FROM {resource} "
+        f'INSERT INTO {relation} SELECT resource_type COLLATE "C",resource_id COLLATE "C" FROM {resource} '
         + active_where
-        + "GROUP BY resource_type,resource_id "
+        + 'GROUP BY resource_type COLLATE "C",resource_id COLLATE "C" '
         + "HAVING count(*)>1 AND count(DISTINCT (payload_hash,coalesce(acquired_resource_sha256,'')))>1",
         *active_arguments,
     )
     # Pass 2 checks JSONB divergence only for repeated keys with identical hashes.
-    logical_sql = compact.compact_resource_sql(tables, observations=True, alias_cte="selected")
     await connection.execute(
-        f"WITH repeated AS MATERIALIZED (SELECT r.resource_type,r.resource_id FROM {resource} r "
+        f'WITH repeated AS MATERIALIZED (SELECT r.resource_type COLLATE "C" AS resource_type,'
+        f'r.resource_id COLLATE "C" AS resource_id FROM {resource} r '
         + active_where
-        + "GROUP BY r.resource_type,r.resource_id HAVING count(*)>1),unchecked AS MATERIALIZED ("
+        + 'GROUP BY r.resource_type COLLATE "C",r.resource_id COLLATE "C" HAVING count(*)>1),unchecked AS MATERIALIZED ('
         + f"SELECT r.resource_type,r.resource_id FROM repeated r WHERE NOT EXISTS("
         + f"SELECT FROM {relation} c WHERE (c.resource_type,c.resource_id)=(r.resource_type,r.resource_id))"
         + f"),selected AS MATERIALIZED (SELECT a.* FROM {resource} a JOIN unchecked USING(resource_type,resource_id) "
         + active_where
-        + f") INSERT INTO {relation} SELECT resource_type,resource_id FROM ({logical_sql}) logical "
-        + f"GROUP BY resource_type,resource_id HAVING count(DISTINCT ({completion._DIVERGENCE_FIELDS['resource_input']}))>1",
+        + f') INSERT INTO {relation} SELECT resource_type COLLATE "C",resource_id COLLATE "C" '
+        + f"FROM ({logical_sql}) logical "
+        + 'GROUP BY resource_type COLLATE "C",resource_id COLLATE "C" '
+        + f"HAVING count(DISTINCT ({completion._DIVERGENCE_FIELDS['resource_input']}))>1",
         *active_arguments,
     )
     return relation
 
 
-async def _bounded_resources(connection, tables, dataset_id, query, *arguments):
+async def _bounded_resources(connection, tables, dataset_id, query, *arguments, by_logical_key=False):
     """Fetch bounded locator pages before reconstructing their exact JSON payloads."""
     selected, charge = [], candidate_rows.COPY_FRAME_BYTES
+    key_kwargs = {"by_logical_key": True} if by_logical_key else {}
     async for key in connection.cursor(query, *arguments, prefetch=candidate_rows.COPY_MAX_ROWS):
         if selected and (
             len(selected) == candidate_rows.COPY_MAX_ROWS or charge + key["read_bytes"] > candidate_rows.COPY_MAX_BYTES
         ):
-            for resource in await compact.read_compact_payload_keys(connection, tables, dataset_id, selected):
+            for resource in await compact.read_compact_payload_keys(
+                connection, tables, dataset_id, selected, **key_kwargs
+            ):
                 yield dict(resource)
             selected, charge = [], candidate_rows.COPY_FRAME_BYTES
         selected.append(key)
         charge += key["read_bytes"]
     if selected:
-        for resource in await compact.read_compact_payload_keys(connection, tables, dataset_id, selected):
+        for resource in await compact.read_compact_payload_keys(connection, tables, dataset_id, selected, **key_kwargs):
             yield dict(resource)
 
 
@@ -299,11 +420,7 @@ async def _finish_indexes(connection, policy, binding):
     output = _output_tables(policy, binding)
     relation = output.relation("aliases")
     await connection.execute(f"ALTER TABLE {relation} ADD PRIMARY KEY(dataset_id,resource_type,resource_id)")
-    definitions = (
-        *completion._INDEXES[storage.RESOURCE][:-1],
-        "(npi_text,dataset_id,resource_type) WHERE resource_type IN('Practitioner','PractitionerRole')",
-    )
-    for index, definition in enumerate(definitions):
+    for index, definition in enumerate(_COMPACT_OUTPUT_INDEXES):
         await connection.execute(
             f"CREATE INDEX {storage_identifier(output.aliases + '_i' + str(index))} ON {relation} {definition}"
         )
@@ -729,13 +846,13 @@ async def validate_output(connection, policy, binding, candidate, directory, *, 
     }
     seed = hashlib.sha256(storage._encoded(identity_by_field).encode()).hexdigest()
     query = (
-        f"SELECT batch_ordinal,row_ordinal,read_bytes FROM {tables.relation('aliases')} "
+        f"SELECT resource_type,resource_id,batch_ordinal,row_ordinal,read_bytes FROM {tables.relation('aliases')} "
         'ORDER BY md5(resource_type||chr(31)||resource_id||$1),resource_type COLLATE "C",resource_id COLLATE "C" LIMIT $2'
     )
     validate, _ = completion._resource_callbacks(directory, candidate)
     sampled = 0
     async for resource in _bounded_resources(
-        connection, tables, candidate.dataset_id, query, seed, completion._RECHECK_ROWS
+        connection, tables, candidate.dataset_id, query, seed, completion._RECHECK_ROWS, by_logical_key=True
     ):
         validate(resource)
         sampled += 1
@@ -755,15 +872,19 @@ async def complete(publisher, previous, candidate, directory, *, database=None, 
         return previous
     tables_by_root = await _prepare_relations(connection, policy, previous)
     binding_by_field = {**previous, "phase": "prepared", "tables": tables_by_root}
-    await _select_latest_aliases(connection, policy, previous, tables_by_root)
+    repeated, has_repeated = await _find_repeated_keys(connection, policy, previous)
+    await _select_latest_aliases(
+        connection, policy, previous, tables_by_root, repeated=repeated, has_repeated=has_repeated
+    )
     appended_override_count = 0
-    if not uses_latest_postal:
-        conflicts = await _conflicting_keys(connection, policy, previous)
+    if not uses_latest_postal and has_repeated:
+        conflicts = await _conflicting_keys(connection, policy, previous, repeated=repeated, has_repeated=has_repeated)
         changed = _changed_resources(connection, policy, previous, candidate, directory, conflicts)
         appended_override_count = await _store_changed_resources(
             connection, policy, binding_by_field, changed, session=policy_scope.source_copy_session()
         )
         await connection.execute(f"DROP TABLE {conflicts}")
+    await connection.execute(f"DROP TABLE {repeated}")
     await _finish_indexes(connection, policy, binding_by_field)
     has_appended_in_tx = not isinstance(appended_override_count, int) or appended_override_count > 0
     verified_flag = await _call_validate_storage(
