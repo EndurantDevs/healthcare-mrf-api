@@ -192,7 +192,7 @@ def _fake_session_factory(session_obj):
     return open_session
 
 
-def _prior_lineage_rows(*, active=False, broken_chain=False):
+def _prior_lineage_rows(*, active=False, broken_chain=False, attempt_2_status="failed", attempt_2_finished=True):
     """Build synthetic mrf.import_run rows for root-lineage verification tests."""
     return [
         {
@@ -211,8 +211,8 @@ def _prior_lineage_rows(*, active=False, broken_chain=False):
         },
         {
             "run_id": "run_attempt_2",
-            "status": "failed",
-            "finished_at": "2026-11-30T00:30:00Z",
+            "status": attempt_2_status,
+            "finished_at": "2026-11-30T00:30:00Z" if attempt_2_finished else None,
             "retry_of_run_id": "run_root_1",
             "source_ids": [ameritas.SOURCE_ID],
         },
@@ -258,7 +258,12 @@ async def test_reconcile_stopped_locator_candidate_guards(monkeypatch):
         _clean_text=directory._clean_text,
     )
     monkeypatch.setattr("process.provider_directory_projection_stage._copy_driver", AsyncMock(return_value=object()))
-    for run_rows in (_prior_lineage_rows(active=True), _prior_lineage_rows(broken_chain=True)):
+    for run_rows in (
+        _prior_lineage_rows(active=True),
+        _prior_lineage_rows(broken_chain=True),
+        _prior_lineage_rows(attempt_2_status="canceled", attempt_2_finished=False),
+        _prior_lineage_rows(attempt_2_status="succeeded"),
+    ):
         monkeypatch.setattr(failure_ctrl.storage, "_read_transition_runs", AsyncMock(return_value=run_rows))
         assert (
             await failure_ctrl.reconcile_stopped_locator_candidate(
@@ -277,8 +282,9 @@ async def test_reconcile_stopped_locator_candidate_guards(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reconcile_stopped_locator_candidate_reclaims_crashed_ancestor(monkeypatch):
-    """Transition an interrupted ancestor locator header to failed so retry selection succeeds."""
+@pytest.mark.parametrize("ancestor_status", ["failed", "canceled"])
+async def test_reconcile_stopped_locator_candidate_reclaims_crashed_ancestor(monkeypatch, ancestor_status):
+    """Transition an interrupted failed or canceled ancestor locator header so retry selection succeeds."""
     from contextlib import nullcontext
 
     from process import provider_directory_source_failure_control as failure_ctrl
@@ -288,7 +294,11 @@ async def test_reconcile_stopped_locator_candidate_reclaims_crashed_ancestor(mon
     fake_sess = SimpleNamespace(begin=lambda: nullcontext(), execute=AsyncMock())
     monkeypatch.setattr(directory.db, "session_factory", _fake_session_factory(fake_sess))
     monkeypatch.setattr("process.provider_directory_projection_stage._copy_driver", AsyncMock(return_value=object()))
-    monkeypatch.setattr(failure_ctrl.storage, "_read_transition_runs", AsyncMock(return_value=_prior_lineage_rows()))
+    monkeypatch.setattr(
+        failure_ctrl.storage,
+        "_read_transition_runs",
+        AsyncMock(return_value=_prior_lineage_rows(attempt_2_status=ancestor_status)),
+    )
     monkeypatch.setattr(failure_ctrl, "source_transaction", lambda _db: nullcontext())
     monkeypatch.setattr(failure_ctrl, "require_storage_schema", lambda *_args: None)
     monkeypatch.setattr(failure_ctrl.storage, "_validate_binding", lambda *_a, **_k: None)
