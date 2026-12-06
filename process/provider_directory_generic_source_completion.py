@@ -490,6 +490,16 @@ async def _store_rebuilt_proof_shard(
     )
 
 
+def _proof_shard_columns():
+    """Select stored payload text: pooled connections decode json columns, which bypasses the native builder."""
+    return ",".join(
+        f"{storage_identifier(name)}::text AS {storage_identifier(name)}"
+        if name == "payload_json"
+        else storage_identifier(name)
+        for name in RESOURCE_COLUMNS
+    )
+
+
 def _proof_shard_page_sql(output_relation, columns, *, has_lower, has_upper, include_null_cursor=False):
     clauses = ["dataset_id=$1", 'resource_type COLLATE "C"=$2::text COLLATE "C"']
     param_index = 3
@@ -692,7 +702,7 @@ async def _rebuild_latest_proof_shards(
     prepare_row, _ = _resource_callbacks(directory, candidate)
     resource_scope = sorted(set(candidate.proof_resource_scope or candidate.selected_resources))
     proof_scope_set = set(candidate.proof_resource_scope) if candidate.proof_resource_scope is not None else None
-    columns = ",".join(storage_identifier(name) for name in RESOURCE_COLUMNS)
+    columns = _proof_shard_columns()
     sibling_readers = (
         available_sibling_readers(database, include_primary=False) if allow_parallel and database is not None else 0
     )
