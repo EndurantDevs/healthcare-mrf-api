@@ -997,3 +997,107 @@ async def test_upmc_bulk_scanner_probe_offset_and_deadline_branches(monkeypatch)
         {"committed_bytes": 0},
     )
     assert deadline_res.deadline_reached is True and deadline_res.error is None
+
+
+def _make_duplicate_practitioner_ndjson() -> tuple[bytes, int]:
+    """P-0 repeats with only a random extension element id changed; P-1 repeats with a different name."""
+    practitioner_lines = [json.loads(line) for line in _make_practitioner_ndjson(5).decode("utf-8").splitlines()]
+    for practitioner, element_id in zip(practitioner_lines, ("ext-a", "ext-b", "ext-c", "ext-d", "ext-e")):
+        practitioner["extension"] = [{"id": element_id, "url": "u"}]
+    repeated_same_by_field = {
+        **practitioner_lines[0],
+        "extension": [{**practitioner_lines[0]["extension"][0], "id": "ext-z"}],
+    }
+    repeated_changed_by_field = {**practitioner_lines[1], "name": [{"family": "Renamed", "given": ["Alex"]}]}
+    ordered_practitioners = [
+        practitioner_lines[0],
+        practitioner_lines[1],
+        repeated_same_by_field,
+        practitioner_lines[2],
+    ]
+    ordered_practitioners += [repeated_changed_by_field, practitioner_lines[3], practitioner_lines[4]]
+    encoded_lines = [(json.dumps(entry) + "\r\n").encode("utf-8") for entry in ordered_practitioners]
+    return b"".join(encoded_lines), len(encoded_lines[0]) + len(encoded_lines[1])
+
+
+async def _scan_duplicate_practitioners(monkeypatch, resume_state: SimpleNamespace) -> tuple[Any, list[str], int]:
+    upmc_bulk.clear_manifest_cache()
+    ndjson_body, _first_two_bytes = _make_duplicate_practitioner_ndjson()
+    stream_calls = [0]
+    responder = _make_range_resume_responder(
+        json.dumps(_manifest_payload()).encode("utf-8"),
+        ndjson_body,
+        etag="0xDUP",
+        last_modified="Wed, 15 Jan 2025 03:08:06 GMT",
+        stream_calls=stream_calls,
+    )
+    written_ids: list[str] = []
+
+    async def _fake_row_handler(_model: type, batch_rows: list[dict[str, Any]]) -> int:
+        written_ids.extend(entry["resource_id"] for entry in batch_rows)
+        return len(batch_rows)
+
+    async def _fake_save_checkpoint(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(importer, "_bulk_client_session", lambda: _FakeBulkSession(responder))
+    monkeypatch.setattr(importer, "source_checkpoint_transaction", _noop_checkpoint_tx)
+    monkeypatch.setattr(importer, "_save_pagination_checkpoint", _fake_save_checkpoint)
+    monkeypatch.setattr(upmc_bulk.asyncio, "sleep", _noop_sleep)
+    scan_result = await upmc_bulk.maybe_fetch_resource_rows(
+        importer,
+        source_record=_upmc_source_record(),
+        resource_type="Practitioner",
+        model=importer.ProviderDirectoryPractitioner,
+        checkpoint_context=SimpleNamespace(dataset_id="ds_dup", acquisition_root_run_id="run_dup"),
+        checkpoint_start_url=f"{upmc.API_BASE}/Practitioner?_count=100",
+        resume_state=resume_state,
+        page_count=100,
+        timeout=30,
+        deadline_at=None,
+        run_id="run_dup",
+        row_batch_handler=_fake_row_handler,
+        row_batch_size=1,
+    )
+    return scan_result, written_ids, stream_calls[0]
+
+
+@pytest.mark.asyncio
+async def test_upmc_bulk_keeps_first_copy_of_repeated_ids_across_retries(monkeypatch):
+    """Repeated ids, equal or not, are skipped and counted, also after a mid-stream retry rewinds."""
+    scan_result, written_ids, stream_calls = await _scan_duplicate_practitioners(monkeypatch, _empty_resume_state())
+
+    assert scan_result.complete is True and scan_result.error is None and stream_calls == 2
+    assert written_ids == ["P-0", "P-1", "P-2", "P-3", "P-4"]
+    assert scan_result.rows_fetched == 5
+    assert scan_result.fetch_diagnostic["duplicate_rows_skipped"] == 2
+
+
+@pytest.mark.asyncio
+async def test_upmc_bulk_resume_reseeds_ids_from_stored_rows(monkeypatch):
+    """A resumed scan learns earlier ids from the dataset, so a repeat after the checkpoint is skipped."""
+    ndjson_body, first_two_bytes = _make_duplicate_practitioner_ndjson()
+    stored_by_dataset: dict[tuple[str, str], list[str]] = {("ds_dup", "Practitioner"): ["P-0", "P-1"]}
+
+    async def _fake_stored_rows(_directory, dataset_id, resource_type):
+        for resource_id in stored_by_dataset[(dataset_id, resource_type)]:
+            yield {"resource_id": resource_id}
+
+    monkeypatch.setattr(uhc_scan, "_stored_rows", _fake_stored_rows)
+    checkpoint_state_by_field = {
+        "etag": "0xDUP",
+        "content_length_bytes": len(ndjson_body),
+        "committed_bytes": first_two_bytes,
+    }
+    resume_state = SimpleNamespace(
+        complete=False,
+        rows_processed=2,
+        pages_processed=1,
+        completeness={upmc.CHECKPOINT_STATE_KEY: checkpoint_state_by_field},
+    )
+    scan_result, written_ids, _stream_calls = await _scan_duplicate_practitioners(monkeypatch, resume_state)
+
+    assert scan_result.complete is True and scan_result.error is None
+    assert written_ids == ["P-2", "P-3", "P-4"]
+    assert scan_result.rows_fetched == 5
+    assert scan_result.fetch_diagnostic["duplicate_rows_skipped"] == 2
