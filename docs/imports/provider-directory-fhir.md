@@ -140,6 +140,16 @@ unchanged candidate handoff and its acquisition attempt, and report
 `source_publication.state=incomplete`. The original acquisition Job and Pods must
 be stopped before the separate publication Job can start.
 
+A named source (`generic-source-detached-by-name-v1` or
+`generic-source-detached-by-name-compact-v1` handoff) with no exact publication
+route can still publish when the server sets
+`HLTHPRT_PROVIDER_DIRECTORY_NAMED_EDITION_PUBLISHER_SECRET` to one Secret name.
+Admission then uses that source's fresh acquisition route (null root, same
+`source_id` and `endpoint_scope`) for the image and source credentials, and adds
+`HP_IMPORT_CONTROL_FHIR_SOURCE_ADMIN_DSN` from that Secret, so every named source
+shares one edition publisher connection. The Secret must not also be a route
+Secret. Legacy and rooted handoffs still need an exact publication route.
+
 Admission reads the native run under its existing action fence and preserves
 the original run, queue-job identity, candidate and producer. The server selects
 the fixed `fhir-source-worker publish` command and supplies

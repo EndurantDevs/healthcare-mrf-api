@@ -730,3 +730,51 @@ async def test_publication_refuses_a_producer_recorded_twice(runtime):
     with pytest.raises(ValueError, match="^fhir_source_publication_handoff_invalid$"):
         publication._completed_proof(runtime.recorded)
     assert (await workers.guarded_ensure_worker(_request()))["status"] == "failed" and runtime.calls == []
+
+
+@pytest.fixture
+def named_fresh(runtime, monkeypatch):
+    """A fresh named source has only its acquisition route and the one shared edition Secret."""
+    routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+    routes[0]["root_run_id"] = None
+    monkeypatch.setenv(source.ROUTES_ENV, json.dumps(routes))
+    monkeypatch.delenv(publication.ROUTES_ENV)
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-edition")
+    runtime.recorded["metrics"]["source_candidate_handoffs"]["dataset"] = _receipt(_named_handoff())
+    return runtime
+
+
+async def test_named_publication_uses_fresh_route_and_shared_edition_secret(named_fresh):
+    before = deepcopy(named_fresh.recorded)
+    launch_results = [await workers.guarded_ensure_worker(_request()) for _ in range(2)]
+    assert [launch_result["status"] for launch_result in launch_results] == ["started", "already_running"]
+    assert len(named_fresh.jobs) == 1 and named_fresh.recorded == before
+    container = named_fresh.jobs[0]["spec"]["template"]["spec"]["containers"][0]
+    assert container["image"] == OLD_IMAGE and container["args"] == ["publish"]
+    environment_by_name = {entry["name"]: entry for entry in container["env"]}
+    assert environment_by_name[publication.EDITION_DSN_ENV]["valueFrom"]["secretKeyRef"] == {
+        "name": "synthetic-edition",
+        "key": publication.EDITION_DSN_ENV,
+    }
+    assert environment_by_name["PUBLISHER_DSN"]["valueFrom"]["secretKeyRef"]["name"] == "synthetic-original"
+    assert environment_by_name[publication.ATTEMPT_ENV]["value"] == before["progress"]["attempt_id"]
+
+
+@pytest.mark.parametrize("change", ["no_secret", "legacy_contract", "other_source", "route_secret"])
+async def test_named_edition_route_requires_secret_named_handoff_and_exact_source(named_fresh, monkeypatch, change):
+    if change == "no_secret":
+        monkeypatch.delenv(publication.NAMED_EDITION_SECRET_ENV)
+    elif change == "legacy_contract":
+        named_fresh.recorded["metrics"]["source_candidate_handoffs"]["dataset"] = _receipt(_handoff())
+    elif change == "other_source":
+        routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+        routes[0]["source_id"] = "other-source"
+        monkeypatch.setenv(source.ROUTES_ENV, json.dumps(routes))
+    else:
+        monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-original")
+    request = workers._AdmittedWorkerRequest(_request())
+    expected = "route_invalid" if change == "route_secret" else "disabled"
+    with pytest.raises(ValueError, match=f"^fhir_source_publication_{expected}$"):
+        await publication.admit_launch(named_fresh.native, request)
+    assert (await workers.guarded_ensure_worker(_request()))["status"] == "failed"
+    assert not named_fresh.jobs

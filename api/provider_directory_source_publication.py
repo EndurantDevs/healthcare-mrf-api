@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -14,6 +15,9 @@ ROLE = "source-publication"
 ROUTES_ENV = "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_ROUTES_JSON"
 HANDOFF_ENV = "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_HANDOFF_SHA256"
 ATTEMPT_ENV = "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_ATTEMPT_ID"
+# One Secret, shared by every named source, holding the edition publisher's connection.
+NAMED_EDITION_SECRET_ENV = "HLTHPRT_PROVIDER_DIRECTORY_NAMED_EDITION_PUBLISHER_SECRET"
+EDITION_DSN_ENV = "HP_IMPORT_CONTROL_FHIR_SOURCE_ADMIN_DSN"
 
 
 def selected_spec(spec, payload):
@@ -190,6 +194,9 @@ async def admit_launch(connection, request):
     if any(route["root_run_id"] is None for route in routes):
         raise ValueError("fhir_source_publication_route_invalid")
     route = source._source_route(run, routes=routes)
+    edition_secret_name = ""
+    if route is None:
+        route, edition_secret_name = _named_edition_route(run)
     if route is None:
         raise ValueError("fhir_source_publication_disabled")
     request.admitted_job = (
@@ -203,15 +210,44 @@ async def admit_launch(connection, request):
         run["run_id"],
         job_identity["job_id"],
         route["image"],
-        root_run_id=route["root_run_id"],
+        root_run_id=route["root_run_id"] or "",
         secret_name=route["secret_name"],
         source_id=route["source_id"],
         endpoint_scope=route["endpoint_scope"],
         retry_of_run_id=run["params"].get("retry_of_run_id") or "",
         attempt_id=attempt,
         handoff_sha256=handoff_sha256,
+        edition_secret_name=edition_secret_name,
     )
     request.fhir_source_launch = launch
+
+
+def _named_edition_route(run):
+    """Publish a named acquisition through its fresh source route and the shared edition Secret."""
+    from process.provider_directory_generic_source_storage import NAMED_COMPACT_CONTRACT, NAMED_ISOLATED_CONTRACT
+
+    secret_name = os.getenv(NAMED_EDITION_SECRET_ENV, "").strip()
+    receipt = next(iter(run["metrics"]["source_candidate_handoffs"].values()))
+    if not secret_name or _handoff_receipt(receipt)[0]["contract"] not in {
+        NAMED_ISOLATED_CONTRACT,
+        NAMED_COMPACT_CONTRACT,
+    }:
+        return None, ""
+    routes = source._configured_routes()
+    if re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", secret_name) is None or secret_name in {
+        route["secret_name"] for route in (*routes, *source._configured_routes(setting=ROUTES_ENV))
+    }:
+        raise ValueError("fhir_source_publication_route_invalid")
+    params = run["params"]
+    matches = [
+        route
+        for route in routes
+        if route["root_run_id"] is None
+        and not source._delta_observed_route_review(route)
+        and params["source_ids"] == [route["source_id"]]
+        and params.get("provider_directory_endpoint_scope") == route["endpoint_scope"]
+    ]
+    return (matches[0], secret_name) if len(matches) == 1 else (None, "")
 
 
 def require_original_stopped(launch):
@@ -236,4 +272,8 @@ def environment(launch):
     """Emit the exact native proof expected by the fixed publication bootstrap."""
     if type(launch) is not source.FHIRSourcePublicationLaunch:
         return []
-    return [{"name": HANDOFF_ENV, "value": launch.handoff_sha256}, {"name": ATTEMPT_ENV, "value": launch.attempt_id}]
+    entries = [{"name": HANDOFF_ENV, "value": launch.handoff_sha256}, {"name": ATTEMPT_ENV, "value": launch.attempt_id}]
+    if launch.edition_secret_name:
+        reference_by_field = {"name": launch.edition_secret_name, "key": EDITION_DSN_ENV}
+        entries.append({"name": EDITION_DSN_ENV, "valueFrom": {"secretKeyRef": reference_by_field}})
+    return entries

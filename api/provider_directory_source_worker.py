@@ -192,6 +192,8 @@ class FHIRSourcePublicationLaunch(FHIRSourceWorkerLaunch):
 
     attempt_id: str = ""
     handoff_sha256: str = ""
+    # Only a named source published by the shared edition publisher carries this Secret.
+    edition_secret_name: str = ""
 
 
 def _delta_observed_route_review(route):
@@ -992,6 +994,8 @@ def authorized_fhir_source_worker_launch(spec, launch_request):
     if is_publication and (
         not re.fullmatch(re.escape(launch.run_id) + r":[0-9a-f]{32}", launch.attempt_id)
         or not re.fullmatch(r"[0-9a-f]{64}", launch.handoff_sha256)
+        or launch.edition_secret_name
+        and (launch.root_run_id or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", launch.edition_secret_name))
         or any((launch.policy_revision, launch.pool_revision, launch.pool_secret_name, launch.proxy_cooldowns_json))
     ):
         raise ValueError("fhir_source_worker_admission_unavailable")
