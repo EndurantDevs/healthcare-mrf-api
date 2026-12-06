@@ -1,10 +1,10 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-from contextlib import asynccontextmanager
 import asyncio
 import hashlib
 import importlib
 import json
 import uuid
+from contextlib import asynccontextmanager
 
 import pytest
 from sqlalchemy.exc import OperationalError
@@ -19,10 +19,8 @@ importer = importlib.import_module("process.provider_directory_fhir")
 
 async def _require_disposable_postgres(database: Database) -> None:
     try:
-        database_name = str(
-            await database.scalar("SELECT current_database();") or ""
-        )
-    except (OSError, OperationalError):
+        database_name = str(await database.scalar("SELECT current_database();") or "")
+    except OSError, OperationalError:
         pytest.skip("dataset serving relation tests need disposable Postgres")
     if "test" not in database_name.lower():
         pytest.skip("dataset serving relation tests need a test database")
@@ -49,9 +47,8 @@ async def _insert_resource(
         payload_json=payload_json,
     )
 
-async def _insert_endpoint_dataset_fixtures(
-    database: Database, schema: str
-) -> None:
+
+async def _insert_endpoint_dataset_fixtures(database: Database, schema: str) -> None:
     await database.status(
         f"INSERT INTO {schema}.provider_directory_source "
         "(source_id, org_name, endpoint_id, canonical_api_base, metadata_json) VALUES "
@@ -65,6 +62,7 @@ async def _insert_endpoint_dataset_fixtures(
         "('dataset-zero', 'endpoint-zero', 'root-zero', 'import-zero'), "
         "('dataset-legacy', 'endpoint-legacy', NULL, 'legacy-import');"
     )
+
 
 async def _insert_plan_fixtures(database: Database, schema: str) -> None:
     plan_payload_by_id = {
@@ -97,6 +95,7 @@ async def _insert_plan_fixtures(database: Database, schema: str) -> None:
         {"network_refs": ["Organization/legacy-network"]},
     )
 
+
 async def _insert_affiliation_fixtures(
     database: Database,
     schema: str,
@@ -107,17 +106,22 @@ async def _insert_affiliation_fixtures(
         "affiliation-c": "org-b",
         "affiliation-d": "",
         "affiliation-e": None,
+        "affiliation-f": "Organization/",
+        "affiliation-g": "Organization",
     }
-    for resource_id, affiliation_reference in (
-        affiliation_reference_by_id.items()
-    ):
+    for resource_id, affiliation_reference in affiliation_reference_by_id.items():
         payload = {"participating_organization_ref": affiliation_reference}
         if resource_id in {"affiliation-a", "affiliation-b"}:
             payload["organization_ref"] = "Organization/org-b"
         await _insert_resource(
-            database, schema, "dataset-a", "OrganizationAffiliation",
-            resource_id, payload,
+            database,
+            schema,
+            "dataset-a",
+            "OrganizationAffiliation",
+            resource_id,
+            payload,
         )
+
 
 async def _insert_zero_edge_fixtures(database: Database, schema: str) -> None:
     for plan_number in range(4):
@@ -154,12 +158,17 @@ async def _insert_fixtures(database: Database, schema: str) -> None:
     await _insert_plan_fixtures(database, schema)
     for resource_id in ("org-a", "org-b"):
         await _insert_resource(
-            database, schema, "dataset-a", "Organization", resource_id,
+            database,
+            schema,
+            "dataset-a",
+            "Organization",
+            resource_id,
             {"name": resource_id},
         )
     await _insert_affiliation_fixtures(database, schema)
     await _insert_zero_edge_fixtures(database, schema)
     await _insert_sentinel_relation_fixtures(database, schema)
+
 
 @asynccontextmanager
 async def _dataset_database(monkeypatch):
@@ -185,26 +194,23 @@ async def _dataset_database(monkeypatch):
             await database.status(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
         await database.disconnect()
 
+
 async def _build_dataset_a_relations(database: Database):
     async with database.acquire() as connection:
-        network_proof = (
-            await importer._build_provider_directory_dataset_network_plan(
-                connection,
-                "dataset-a",
-                build_run_id="retry-child",
-                expected_acquisition_root_run_id="root-a",
-            )
+        network_proof = await importer._build_provider_directory_dataset_network_plan(
+            connection,
+            "dataset-a",
+            build_run_id="retry-child",
+            expected_acquisition_root_run_id="root-a",
         )
-        affiliation_proof = await (
-            importer
-            ._build_provider_directory_dataset_affiliation_organization(
-                connection,
-                "dataset-a",
-                build_run_id="retry-child",
-                expected_acquisition_root_run_id="root-a",
-            )
+        affiliation_proof = await importer._build_provider_directory_dataset_affiliation_organization(
+            connection,
+            "dataset-a",
+            build_run_id="retry-child",
+            expected_acquisition_root_run_id="root-a",
         )
     return network_proof, affiliation_proof
+
 
 async def _dataset_a_relation_rows(database: Database, schema: str):
     network_edge_rows = await database.all(
@@ -233,11 +239,11 @@ def _assert_network_edges(network_proof, network_edge_rows) -> None:
 
 
 def _assert_affiliation_edges(affiliation_proof, affiliation_edge_rows) -> None:
-    assert affiliation_proof["edge_count"] == 3
-    assert affiliation_proof[
-        "empty_participating_organization_reference_count"
-    ] == 2
-    assert [tuple(edge_row) for edge_row in affiliation_edge_rows] == [
+    assert affiliation_proof["edge_count"] == 4
+    assert affiliation_proof["empty_participating_organization_reference_count"] == 3
+    # A bare "Organization" is a well-formed id, so it keeps its edge; only "Organization/" is empty.
+    assert sorted(tuple(edge_row) for edge_row in affiliation_edge_rows) == [
+        ("Organization", "affiliation-g"),
         ("org-a", "affiliation-a"),
         ("org-a", "affiliation-b"),
         ("org-b", "affiliation-c"),
@@ -245,21 +251,26 @@ def _assert_affiliation_edges(affiliation_proof, affiliation_edge_rows) -> None:
 
 
 async def _assert_dataset_b_sentinels(database: Database, schema: str) -> None:
-    assert await database.scalar(
-        f"SELECT count(*) FROM {schema}."
-        "provider_directory_dataset_insurance_plan "
-        "WHERE dataset_id = 'dataset-b';"
-    ) == 1
-    assert await database.scalar(
-        f"SELECT count(*) FROM {schema}."
-        "provider_directory_dataset_network_plan "
-        "WHERE dataset_id = 'dataset-b';"
-    ) == 1
-    assert await database.scalar(
-        f"SELECT count(*) FROM {schema}."
-        "provider_directory_dataset_affiliation_organization "
-        "WHERE dataset_id = 'dataset-b';"
-    ) == 1
+    assert (
+        await database.scalar(
+            f"SELECT count(*) FROM {schema}.provider_directory_dataset_insurance_plan WHERE dataset_id = 'dataset-b';"
+        )
+        == 1
+    )
+    assert (
+        await database.scalar(
+            f"SELECT count(*) FROM {schema}.provider_directory_dataset_network_plan WHERE dataset_id = 'dataset-b';"
+        )
+        == 1
+    )
+    assert (
+        await database.scalar(
+            f"SELECT count(*) FROM {schema}."
+            "provider_directory_dataset_affiliation_organization "
+            "WHERE dataset_id = 'dataset-b';"
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio
@@ -267,16 +278,13 @@ async def test_real_postgres_builds_normalized_relations_and_preserves_other_dat
     monkeypatch,
 ):
     async with _dataset_database(monkeypatch) as (database, schema):
-        network_proof, affiliation_proof = await _build_dataset_a_relations(
-            database
-        )
-        network_edge_rows, affiliation_edge_rows = (
-            await _dataset_a_relation_rows(database, schema)
-        )
+        network_proof, affiliation_proof = await _build_dataset_a_relations(database)
+        network_edge_rows, affiliation_edge_rows = await _dataset_a_relation_rows(database, schema)
 
         _assert_network_edges(network_proof, network_edge_rows)
         _assert_affiliation_edges(affiliation_proof, affiliation_edge_rows)
         await _assert_dataset_b_sentinels(database, schema)
+
 
 async def _build_baseline_dataset_a_relations(database: Database, schema: str):
     async with database.acquire() as connection:
@@ -307,13 +315,11 @@ async def _assert_dataset_a_relations_unchanged(
 async def test_real_postgres_accepts_zero_network_edges(monkeypatch):
     async with _dataset_database(monkeypatch) as (database, _schema_name):
         async with database.acquire() as connection:
-            zero_proof = (
-                await importer._build_provider_directory_dataset_network_plan(
-                    connection,
-                    "dataset-zero",
-                    build_run_id="zero-build",
-                    expected_acquisition_root_run_id="root-zero",
-                )
+            zero_proof = await importer._build_provider_directory_dataset_network_plan(
+                connection,
+                "dataset-zero",
+                build_run_id="zero-build",
+                expected_acquisition_root_run_id="root-zero",
             )
 
         assert zero_proof["complete"] is True
@@ -328,7 +334,7 @@ async def test_real_postgres_invalid_network_refs_preserve_rows(monkeypatch):
         await database.status(
             f"UPDATE {schema}.provider_directory_dataset_resource "
             "SET payload_json = "
-            "'{\"network_refs\":[\"PractitionerRole/not-a-network\"]}'::jsonb "
+            '\'{"network_refs":["PractitionerRole/not-a-network"]}\'::jsonb '
             "WHERE dataset_id = 'dataset-a' "
             "AND resource_type = 'InsurancePlan' "
             "AND resource_id = 'plan-a';"
@@ -353,8 +359,8 @@ async def test_real_postgres_invalid_affiliation_refs_preserve_rows(monkeypatch)
         await database.status(
             f"UPDATE {schema}.provider_directory_dataset_resource "
             "SET payload_json = "
-            "'{\"participating_organization_ref\": "
-            "\"Practitioner/not-an-organization\"}'::jsonb "
+            '\'{"participating_organization_ref": '
+            '"Practitioner/not-an-organization"}\'::jsonb '
             "WHERE dataset_id = 'dataset-a' "
             "AND resource_type = 'OrganizationAffiliation' "
             "AND resource_id = 'affiliation-a';"
@@ -390,9 +396,7 @@ async def test_real_postgres_legacy_null_root_uses_import_run_id(monkeypatch):
         )
         assert proof["acquisition_root_run_id"] == "legacy-import"
         assert proof["edge_count"] == 1
-        assert [tuple(row) for row in relation_rows] == [
-            ("legacy-network", "legacy-plan")
-        ]
+        assert [tuple(row) for row in relation_rows] == [("legacy-network", "legacy-plan")]
 
 
 @pytest.mark.asyncio

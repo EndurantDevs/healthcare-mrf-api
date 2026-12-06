@@ -9,10 +9,7 @@ import pytest
 
 from db.models.system import ProviderDirectoryOrganizationAffiliation
 
-
-_DB_FIXTURE_PATH = Path(__file__).with_name(
-    "test_provider_directory_dataset_serving_relations_db.py"
-)
+_DB_FIXTURE_PATH = Path(__file__).with_name("test_provider_directory_dataset_serving_relations_db.py")
 _DB_FIXTURE_SPEC = importlib.util.spec_from_file_location(
     "db_fixtures",
     _DB_FIXTURE_PATH,
@@ -21,18 +18,13 @@ db_fixtures = importlib.util.module_from_spec(_DB_FIXTURE_SPEC)
 assert _DB_FIXTURE_SPEC.loader is not None
 _DB_FIXTURE_SPEC.loader.exec_module(db_fixtures)
 
-_FHIR_FIXTURE_PATH = Path(__file__).parent / "fixtures" / (
-    "provider_directory_contra_affiliations.json"
-)
+_FHIR_FIXTURE_PATH = Path(__file__).parent / "fixtures" / ("provider_directory_contra_affiliations.json")
 importer = importlib.import_module("process.provider_directory_fhir")
 
 
 def _raw_affiliations_by_id() -> dict[str, dict]:
     bundle = json.loads(_FHIR_FIXTURE_PATH.read_text(encoding="utf-8"))
-    return {
-        entry["resource"]["id"]: entry["resource"]
-        for entry in bundle["entry"]
-    }
+    return {entry["resource"]["id"]: entry["resource"] for entry in bundle["entry"]}
 
 
 def _dataset_payload(raw_resource: dict) -> dict:
@@ -61,13 +53,9 @@ def test_raw_affiliations_keep_primary_and_participating_organizations_typed():
     assert organization_only["participating_organization_ref"] is None
     assert organization_only["network_refs"] == ["Organization/net-shared"]
     assert organization_only["location_refs"] == ["Location/contra-clinic"]
-    assert organization_only["telecom"] == resources[
-        "contra-organization-only"
-    ]["telecom"]
+    assert organization_only["telecom"] == resources["contra-organization-only"]["telecom"]
     assert organization_only["specialty_codes"][0]["code"] == "207Q00000X"
-    assert explicit["organization_ref"] == (
-        "Organization/contra-costa-health-plan"
-    )
+    assert explicit["organization_ref"] == ("Organization/contra-costa-health-plan")
     assert explicit["participating_organization_ref"] == "Organization/org-a"
 
 
@@ -91,8 +79,8 @@ async def _insert_raw_affiliation_fixtures(database, schema_name):
     await database.status(
         f"UPDATE {schema_name}.provider_directory_source "
         "SET canonical_api_base = :canonical_api_base, "
-        "metadata_json = '{\"provider_directory_affiliation_reference_fallback\""
-        ":\"organization_ref\"}'::jsonb "
+        'metadata_json = \'{"provider_directory_affiliation_reference_fallback"'
+        ':"organization_ref"}\'::jsonb '
         "WHERE source_id = 'source-a';",
         canonical_api_base=importer.CONTRA_COSTA_PROVIDER_DIRECTORY_BASE,
     )
@@ -115,14 +103,11 @@ async def _build_fixture_relations(database):
             build_run_id="contra-build",
             expected_acquisition_root_run_id="root-a",
         )
-        return await (
-            importer
-            ._build_provider_directory_dataset_affiliation_organization(
-                connection,
-                "dataset-a",
-                build_run_id="contra-build",
-                expected_acquisition_root_run_id="root-a",
-            )
+        return await importer._build_provider_directory_dataset_affiliation_organization(
+            connection,
+            "dataset-a",
+            build_run_id="contra-build",
+            expected_acquisition_root_run_id="root-a",
         )
 
 
@@ -178,21 +163,14 @@ async def test_raw_organization_only_affiliation_emits_no_provider_plan_relation
             schema_name,
         )
 
-        assert affiliation_proof["affiliation_resource_count"] == 7
-        assert affiliation_proof[
-            "affiliation_with_participating_organization_count"
-        ] == 4
-        assert affiliation_proof[
-            "empty_participating_organization_reference_count"
-        ] == 3
-        assert affiliation_proof["edge_count"] == 4
+        assert affiliation_proof["affiliation_resource_count"] == 9
+        assert affiliation_proof["affiliation_with_participating_organization_count"] == 5
+        assert affiliation_proof["empty_participating_organization_reference_count"] == 4
+        assert affiliation_proof["edge_count"] == 5
         assert [tuple(affiliation_row) for affiliation_row in affiliation_rows] == [
             ("org-a", "contra-explicit-participating")
         ]
-        assert [
-            tuple(provider_network_plan_row)
-            for provider_network_plan_row in provider_network_plan_rows
-        ] == [
+        assert [tuple(provider_network_plan_row) for provider_network_plan_row in provider_network_plan_rows] == [
             ("org-a", "net-shared", "plan-a"),
             ("org-a", "net-shared", "plan-b"),
         ]
