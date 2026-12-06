@@ -1281,6 +1281,12 @@ def fresh_route_annotations(spec, launch_request):
 
 
 def _source_route_annotations(launch):
+    if type(launch) is FHIRSourcePublicationLaunch and launch.edition_secret_name:
+        # Admission identifies the named source this shared-publisher Job may read.
+        return {
+            "healthporta.com/source-id": launch.source_id,
+            "healthporta.com/source-endpoint-scope": launch.endpoint_scope,
+        }
     if type(launch) is not FHIRSourceWorkerLaunch or not launch.secret_name:
         return {}
     if _configured_launch_route(launch)["root_run_id"] is not None:

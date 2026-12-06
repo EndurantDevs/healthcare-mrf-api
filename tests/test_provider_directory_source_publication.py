@@ -758,6 +758,10 @@ async def test_named_publication_uses_fresh_route_and_shared_edition_secret(name
     }
     assert environment_by_name["PUBLISHER_DSN"]["valueFrom"]["secretKeyRef"]["name"] == "synthetic-original"
     assert environment_by_name[publication.ATTEMPT_ENV]["value"] == before["progress"]["attempt_id"]
+    annotations_by_name = named_fresh.jobs[0]["metadata"]["annotations"]
+    assert annotations_by_name["healthporta.com/source-id"] == "example-source"
+    assert annotations_by_name["healthporta.com/source-endpoint-scope"] == "https://example.test/fhir"
+    assert "healthporta.com/source-root-run-id" not in annotations_by_name
 
 
 @pytest.mark.parametrize("change", ["no_secret", "legacy_contract", "other_source", "route_secret"])
