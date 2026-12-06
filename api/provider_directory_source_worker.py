@@ -222,7 +222,7 @@ def _configured_routes(*, setting=ROUTES_ENV):
         routes = json.loads(raw)
     except json.JSONDecodeError as error:
         raise ValueError("fhir_source_worker_route_invalid") from error
-    max_routes = 128 if setting == ROUTES_ENV else 32
+    max_routes = 256 if setting == ROUTES_ENV else 32
     if type(routes) is not list or len(routes) > max_routes:
         raise ValueError("fhir_source_worker_route_invalid")
     optional_fields = _ACQUISITION_ROUTE_FIELDS if setting == ROUTES_ENV else set()
