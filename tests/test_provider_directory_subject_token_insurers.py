@@ -145,6 +145,7 @@ class _FakePartitionHarness:
         monkeypatch.setattr(directory, "_raise_if_resource_import_cancelled", self.check_cancel)
         monkeypatch.setattr(subject_token_partition, "_FALSE_EMPTY_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0))
         monkeypatch.setattr(subject_token_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0, 0.0))
+        monkeypatch.setattr(subject_token_partition, "_UNSERVABLE_RECHECK_DELAY", 0.0)
 
 
 def test_all_insurer_seeds_and_catalog_profiles():
@@ -1873,5 +1874,90 @@ def test_validate_partition_plan_checks_verified_end():
     bad_ends = ({"offset": 300, "total": 300}, {"offset": "298", "total": 300}, [298, 300])
     for bad_end in bad_ends:
         bad_plan_by_field = {**base_plan_by_field, "verified_end": bad_end}
+        with pytest.raises(ValueError, match="subject_token_partition_plan_invalid"):
+            subject_token_fhir.validate_partition_plan(bad_plan_by_field, "PractitionerRole", 100)
+
+
+def _unservable_handler(base: str, *, real_rows: int, holes: set[int]):
+    """Serve PractitionerRoles, but answer any page that contains a hole with an empty searchset of total 0."""
+
+    def handler(url: str):
+        params_by_name = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+        offset = int(params_by_name.get("_getpagesoffset", "0"))
+        count = int(params_by_name.get("_count", "100"))
+        offsets = range(offset, min(offset + count, real_rows))
+        if any(idx in holes for idx in offsets):
+            return 200, _bundle(base, [], total=0), None, 20
+        rows = [{"resourceType": "PractitionerRole", "id": f"pr-{idx}", "active": True} for idx in offsets]
+        return 200, _bundle(base, rows, total=real_rows), None, 20
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "holes",
+    [{107}, {100, 108}, {102, 105}, {109, 110}, {104, 106}, {105, 106, 160}],
+    ids=["mid-page", "first-and-late", "two-apart", "probe-span-edge-pair", "split-pair", "mixed"],
+)
+async def test_isolated_unservable_rows_are_skipped_and_recorded(monkeypatch, holes):
+    harness = _FakePartitionHarness(BRIDGESPAN, _unservable_handler(BRIDGESPAN.api_base, real_rows=250, holes=holes))
+    harness.install(monkeypatch)
+    outcome = await _fetch_bridgespan_roles(harness, "synthetic_bs_unservable")
+    assert outcome is not None and outcome.complete is True
+    assert {rid for _rt, rid in harness.persisted_records} == {f"pr-{idx}" for idx in range(250) if idx not in holes}
+    plan_by_field = harness.saved.completeness[subject_token_fhir.PARTITION_PLAN_KEY]
+    assert plan_by_field["skipped_rows"] == sorted(holes)
+    assert "verified_end" not in plan_by_field
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "holes",
+    [set(range(105, 130)), set(range(5, 125, 10))],
+    ids=["outage-past-probe-span", "skips-above-bound"],
+)
+async def test_unservable_rows_still_fail_on_outage_or_too_many_skips(monkeypatch, holes):
+    harness = _FakePartitionHarness(BRIDGESPAN, _unservable_handler(BRIDGESPAN.api_base, real_rows=250, holes=holes))
+    harness.install(monkeypatch)
+    outcome = await _fetch_bridgespan_roles(harness, "synthetic_bs_unservable_reject")
+    assert outcome is not None and not outcome.complete and outcome.error == "subject_token_false_empty_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_resumed_tail_after_skipped_rows_does_not_accept_overcount(monkeypatch):
+    harness = _FakePartitionHarness(BRIDGESPAN, _overcounted_handler(BRIDGESPAN.api_base, real_rows=298, total=300))
+    harness.install(monkeypatch)
+    plan_by_field = {
+        "version": 1,
+        "resource_type": "PractitionerRole",
+        "page_count": 100,
+        "observed_total": 300,
+        "skipped_rows": [105],
+        "partitions": [{"id": "pr:0", "st": 0, "en": None, "o": 298, "p": 3, "r": 297, "s": "a"}],
+    }
+    resume = SimpleNamespace(
+        next_url="unused",
+        pages_processed=3,
+        rows_processed=297,
+        completeness={subject_token_fhir.PARTITION_PLAN_KEY: plan_by_field},
+    )
+    outcome = await _bridgespan_role_runner(harness, resume_state=resume).fetch_partitioned_rows()
+    assert not outcome.complete and outcome.error == "subject_token_false_empty_exhausted"
+
+
+def test_validate_partition_plan_checks_skipped_rows():
+    base_plan_by_field = {
+        "version": 1,
+        "resource_type": "PractitionerRole",
+        "page_count": 100,
+        "partitions": [{"id": "pr:0", "st": 0, "en": None, "o": 250, "p": 3, "r": 247, "s": "c"}],
+    }
+    valid_plan_by_field = {**base_plan_by_field, "skipped_rows": [105, 106, 160]}
+    assert (
+        subject_token_fhir.validate_partition_plan(valid_plan_by_field, "PractitionerRole", 100) is valid_plan_by_field
+    )
+    for bad_rows in ([106, 105], [105, 105], [-1], ["105"], {"105": 1}):
+        bad_plan_by_field = {**base_plan_by_field, "skipped_rows": bad_rows}
         with pytest.raises(ValueError, match="subject_token_partition_plan_invalid"):
             subject_token_fhir.validate_partition_plan(bad_plan_by_field, "PractitionerRole", 100)

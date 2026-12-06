@@ -33,6 +33,10 @@ _MAX_PARTITION_TRANSIENT_RETRIES = 4
 _EMPTY_RETRY_FALLBACK_COUNTS = {2: 25, 3: 10, 4: 10}
 _MAX_REOPEN_ROUNDS = 3
 _MAX_END_SHORTFALL_DIVISOR = 100
+_UNSERVABLE_PROBE_SPAN = 10
+_UNSERVABLE_RECHECK_DELAY = 3.0
+_MIN_UNSERVABLE_ROW_BOUND = 10
+_UNSERVABLE_ROW_BOUND_DIVISOR = 10_000
 
 
 def _committed_digest(resource_type: str, resource_id: str) -> int:
@@ -199,6 +203,7 @@ class _VerifiedPage:
     is_verified_end: bool = False
     bundle_total: int | None = None
     failure: _PageFetchOutcome | None = None
+    skipped: int = 0
 
 
 def _is_reset_checkpoint(resume: Any, plan_by_field: Any) -> bool:
@@ -328,6 +333,9 @@ class SubjectTokenPartitionRunner:
             return False
         is_short = cursor.last_page_short
         if is_short is None:
+            skipped_offsets = self.plan_by_field.get("skipped_rows") or ()
+            if any(part["st"] <= skipped < cursor.offset for skipped in skipped_offsets):
+                return False
             # shortcut: after a resume, a page-misaligned offset means the last page was short; a full fallback-count
             # page also misaligns it, so the shortfall bound and consistent totals still apply.
             is_short = (cursor.offset - part["st"]) % int(self.plan_by_field["page_count"]) != 0
@@ -1204,7 +1212,98 @@ class SubjectTokenPartitionRunner:
                 return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, failure=err)
         if self._is_overcounted_end_accepted(cursor, prior_total, end_totals):
             return _VerifiedPage(page_url=page_url, requested_page_count=requested_count, is_verified_end=True)
-        return _VerifiedPage(failure=_PageFetchOutcome(None, None, "subject_token_false_empty_exhausted", 0))
+        exhausted = _VerifiedPage(failure=_PageFetchOutcome(None, None, "subject_token_false_empty_exhausted", 0))
+        return await self._serve_around_unservable_rows(cursor, page_url) or exhausted
+
+    async def _fetch_single_row(
+        self, cursor: _PartitionCursor, offset: int
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None] | _PageFetchOutcome:
+        url = subject_token_fhir.build_partition_url(
+            self.insurer, self.request.resource_type, offset=offset, page_count=1, include_related=True
+        )
+        cursor_key = f"{self.request.resource_type}:{cursor.part['id']}:row"
+        outcome = await self._fetch_url(url, cursor_key=cursor_key, is_data_page=True)
+        self.source_fetch_elapsed_ms += outcome.elapsed_ms
+        if outcome.is_deadline or outcome.status_code != 200 or outcome.error or outcome.bundle is None:
+            return outcome
+        if not subject_token_plan.is_searchset_bundle(outcome.bundle):
+            return _PageFetchOutcome(None, None, "subject_token_invalid_searchset", 0)
+        primary, included = self._split_bundle_entries(outcome.bundle)
+        return primary, included, self._bundle_total_int(outcome.bundle)
+
+    async def _serve_around_unservable_rows(self, cursor: _PartitionCursor, page_url: str) -> _VerifiedPage | None:
+        """Serve a dropped page row by row, skipping only isolated records the server cannot return.
+
+        Some servers answer every page that contains one bad record with an empty searchset of total 0. A row is
+        skipped only when that answer repeats after a delay and a later row within the probe span is served with a
+        positive total; an outage, an error or too many skips per resource still fails the page.
+        """
+        reference_total = self._data_page_reference_total(cursor)
+        window_end = cursor.part["en"] if cursor.part["en"] is not None else reference_total
+        if not reference_total or window_end is None:
+            return None
+        primary_rows: list[dict[str, Any]] = []
+        included_rows: list[dict[str, Any]] = []
+        holes: list[int] = []
+        last_served = -1
+        for offset in range(cursor.offset, min(cursor.offset + _UNSERVABLE_PROBE_SPAN, reference_total, window_end)):
+            probe = await self._fetch_single_row(cursor, offset)
+            if not isinstance(probe, _PageFetchOutcome) and not probe[0] and probe[2] == 0:
+                if primary_rows:
+                    break  # serve the rows before this hole; the next page starts at it with a full probe span
+                if await _is_stopped_during_sleep(self.stop_event, _UNSERVABLE_RECHECK_DELAY):
+                    probe = _PageFetchOutcome(
+                        None, None, "subject_token_scan_stopped", 0, is_deadline=self.is_deadline_reached
+                    )
+                else:
+                    probe = await self._fetch_single_row(cursor, offset)
+            if isinstance(probe, _PageFetchOutcome):
+                return _VerifiedPage(page_url=page_url, failure=probe)
+            served_rows, related_rows, total = probe
+            if not served_rows and total == 0:
+                holes.append(offset)
+                continue
+            if len(served_rows) != 1 or not total:
+                return None
+            primary_rows += served_rows
+            included_rows += related_rows
+            last_served = offset
+            self.data_page_total = max(self.data_page_total or 0, total)
+            if holes:
+                break
+        if not primary_rows or (holes and holes[-1] > last_served):
+            return None
+        if holes and not self._is_unservable_skip_recorded(cursor, holes, reference_total):
+            return None
+        served = len(primary_rows) + len(holes)
+        return _VerifiedPage(
+            primary_rows, included_rows, None, page_url, served, bundle_total=self.data_page_total, skipped=len(holes)
+        )
+
+    def _is_unservable_skip_recorded(self, cursor: _PartitionCursor, holes: list[int], reference_total: int) -> bool:
+        skipped_rows = set(self.plan_by_field.get("skipped_rows") or ()) | set(holes)
+        bound = max(_MIN_UNSERVABLE_ROW_BOUND, reference_total // _UNSERVABLE_ROW_BOUND_DIVISOR)
+        if len(skipped_rows) > bound:
+            _LOGGER.error(
+                "Insurer %s unservable rows exceed bound: resource=%s part=%s rows=%s bound=%s",
+                self.insurer.entry_id,
+                self.request.resource_type,
+                cursor.part["id"],
+                len(skipped_rows),
+                bound,
+            )
+            return False
+        self.plan_by_field["skipped_rows"] = sorted(skipped_rows)
+        self.has_unsaved_observed_total = True
+        _LOGGER.warning(
+            "Insurer %s skipped unservable rows: resource=%s part=%s offsets=%s total_skipped=%s",
+            self.insurer.entry_id,
+            self.request.resource_type,
+            cursor.part["id"],
+            holes,
+            len(skipped_rows),
+        )
+        return True
 
     def _is_retryable_partition_failure(self, failure: _PageFetchOutcome) -> bool:
         return failure.error in {"subject_token_false_empty_exhausted", "subject_token_transient_exhausted"} or (
@@ -1263,8 +1362,9 @@ class SubjectTokenPartitionRunner:
                 cursor.observed_total = max(cursor.observed_total or 0, verified.bundle_total)
                 self._record_observed_total(verified.bundle_total)
             primary_count = self._parse_and_buffer(cursor, verified.primary, verified.included, verified.page_url)
-            cursor.last_page_short = len(verified.primary) < verified.requested_page_count
-            cursor.offset += len(verified.primary)
+            served_count = len(verified.primary) + verified.skipped
+            cursor.last_page_short = served_count < verified.requested_page_count
+            cursor.offset += served_count
             cursor.pages += 1
             cursor.rows += primary_count
             cursor.added_pages += 1
@@ -1277,7 +1377,7 @@ class SubjectTokenPartitionRunner:
             has_more_reported = required_total is not None and required_total > cursor.offset
             is_short_tail = (
                 verified.resolved_next is None
-                and len(verified.primary) < verified.requested_page_count
+                and served_count < verified.requested_page_count
                 and not has_more_reported
             )
             if is_window_done or is_short_tail:

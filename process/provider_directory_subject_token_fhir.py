@@ -1055,6 +1055,13 @@ def validate_partition_plan(plan: Any, resource_type: str, page_count_cap: int) 
         and 0 < verified_end["offset"] < verified_end["total"]
     ):
         raise ValueError("subject_token_partition_plan_invalid")
+    skipped_rows = plan.get("skipped_rows")
+    if skipped_rows is not None and not (
+        isinstance(skipped_rows, list)
+        and all(type(offset) is int and offset >= 0 for offset in skipped_rows)
+        and skipped_rows == sorted(set(skipped_rows))
+    ):
+        raise ValueError("subject_token_partition_plan_invalid")
     if not plan["partitions"]:
         if plan.get("is_empty") is True:
             return plan
