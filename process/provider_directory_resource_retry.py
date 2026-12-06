@@ -330,12 +330,21 @@ async def fetch(directory, runner, resource, source_record_by_field, *, report_s
 
 async def import_one(directory, runner, resource, report_start, resource_semaphore):
     """Fetch one task-local source view and merge its guarded outcome once."""
+    from process.provider_directory_delta_acquisition import maybe_execute_incremental_collection
+
     source_by_field = dict(runner.source_record)
     blocked = directory.source_selection.carefirst.blocked_dependent_scan(
         directory, runner, resource
     ) or directory.source_selection.priority_health.blocked_dependent_scan(directory, runner, resource)
     if blocked is not None:
         return await runner.record(resource, source_by_field, blocked)
+    async with resource_semaphore if resource_semaphore is not None else nullcontext():
+        await directory._raise_if_resource_import_cancelled(runner.options.cancel_ctx, runner.options.cancel_task)
+        incremental_result = await maybe_execute_incremental_collection(directory, runner, source_by_field, resource)
+    if incremental_result is not None:
+        retry = ResourceRetryState(None, attempt=1, no_progress=0)
+        await report(directory, runner, resource, "complete", retry, incremental_result)
+        return await runner.record(resource, source_by_field, incremental_result)
     result = await fetch(
         directory, runner, resource, source_by_field, report_start=report_start, resource_semaphore=resource_semaphore
     )

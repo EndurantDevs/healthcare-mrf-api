@@ -29,6 +29,7 @@ _ALLOWED_QUERY_PARAMS = frozenset(
         "include_states",
         "include_specialties",
         "include_state_specialties",
+        "include_freshness",
         "state",
         "specialty_kind",
         "specialty_key",
@@ -58,6 +59,7 @@ class NetworkStatsQuery:
     state_codes: tuple[str, ...] = ()
     specialty_kind: str | None = None
     specialty_keys: tuple[str, ...] = ()
+    include_freshness: bool = False
 
     def __post_init__(self):
         if (
@@ -73,7 +75,12 @@ class NetworkStatsQuery:
             raise NetworkStatsRequestInvalid("network_stats_generation_invalid")
         if any(
             type(flag_val) is not bool
-            for flag_val in (self.include_states, self.include_specialties, self.include_state_specialties)
+            for flag_val in (
+                self.include_states,
+                self.include_specialties,
+                self.include_state_specialties,
+                self.include_freshness,
+            )
         ):
             raise NetworkStatsRequestInvalid("network_stats_boolean_invalid")
         if (
@@ -140,13 +147,12 @@ def _parse_csv_tokens(raw_csv: str, max_length: int, *, uppercase: bool = False)
     return tuple(part.strip().upper() if uppercase else part.strip() for part in raw_csv.split(","))
 
 
-def parse_network_stats_http_query(request) -> NetworkStatsQuery:
-    """Decode and validate a strict GET query string for /registry/serving/networks/stats."""
+def _raw_http_query_params(request) -> dict[str, list[str]]:
     if request.body or not request.query_string or len(request.query_string) > 2048:
         raise NetworkStatsRequestInvalid("network_stats_request_invalid")
     try:
         params_by_name = parse_qs(
-            request.query_string, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=8
+            request.query_string, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=9
         )
     except (ValueError, UnicodeDecodeError) as err:
         raise NetworkStatsRequestInvalid("network_stats_request_invalid") from err
@@ -156,6 +162,16 @@ def parse_network_stats_http_query(request) -> NetworkStatsQuery:
         or any(len(param_list) != 1 for param_list in params_by_name.values())
     ):
         raise NetworkStatsRequestInvalid("network_stats_request_invalid")
+    return params_by_name
+
+
+def parse_network_stats_http_query(
+    request,
+    *,
+    default_include_freshness: bool = False,
+) -> NetworkStatsQuery:
+    """Decode and validate a strict GET query string for /registry/serving/networks/stats."""
+    params_by_name = _raw_http_query_params(request)
     try:
         network_ids = parse_canonical_network_ids(params_by_name["network_ids"][0])
     except ValueError as err:
@@ -173,6 +189,11 @@ def parse_network_stats_http_query(request) -> NetworkStatsQuery:
         _parse_csv_tokens(params_by_name["specialty_key"][0], 2048) if "specialty_key" in params_by_name else ()
     )
     has_spec_filter = specialty_kind is not None or bool(specialty_keys)
+    include_freshness = (
+        _is_enabled_token(params_by_name["include_freshness"][0])
+        if "include_freshness" in params_by_name
+        else default_include_freshness
+    )
     return NetworkStatsQuery(
         network_ids=network_ids,
         generation_id=generation_id,
@@ -192,6 +213,7 @@ def parse_network_stats_http_query(request) -> NetworkStatsQuery:
         state_codes=state_codes,
         specialty_kind=specialty_kind,
         specialty_keys=specialty_keys,
+        include_freshness=include_freshness,
     )
 
 
@@ -203,7 +225,11 @@ def _post_string_tuple(raw_entry, max_csv_length: int, *, uppercase: bool = Fals
     raise NetworkStatsRequestInvalid("network_stats_request_invalid")
 
 
-def parse_network_stats_post_query(query_by_field) -> tuple[NetworkStatsQuery, int | None]:
+def parse_network_stats_post_query(
+    query_by_field,
+    *,
+    default_include_freshness: bool = False,
+) -> tuple[NetworkStatsQuery, int | None]:
     """Decode a closed JSON query object for POST /registry/serving/catalog/stats."""
     if (
         type(query_by_field) is not dict
@@ -238,6 +264,7 @@ def parse_network_stats_post_query(query_by_field) -> tuple[NetworkStatsQuery, i
         state_codes=state_codes,
         specialty_kind=specialty_kind,
         specialty_keys=specialty_keys,
+        include_freshness=query_by_field.get("include_freshness", default_include_freshness),
     )
     return selector, generation_id
 
@@ -479,6 +506,59 @@ async def _require_approved_networks(
         raise NetworkStatsDenied("network_stats_unknown_network")
 
 
+async def _enrich_summaries_with_freshness(
+    connection,
+    manifest: PinnedNetworkServingManifest,
+    query: NetworkStatsQuery,
+    summary_by_network: dict[int, dict],
+    control_schema: str | None,
+) -> dict[int, dict]:
+    from process.network_stats_freshness import FreshnessReadScope, resolve_network_stats_freshness
+
+    freshness_by_net = await resolve_network_stats_freshness(
+        connection,
+        query.network_ids,
+        FreshnessReadScope(
+            manifest=manifest,
+            control_schema=control_schema,
+            is_historical_pin=query.generation_id is not None,
+            populated_network_ids=frozenset(summary_by_network),
+        ),
+    )
+    enriched_by_network: dict[int, dict] = {}
+    for net_id in query.network_ids:
+        base_by_field = summary_by_network.get(net_id) or empty_network_stats_summary()
+        merged_by_field = {**base_by_field, **freshness_by_net[net_id]}
+        enriched_by_network[net_id] = validate_network_stats_summary_document(merged_by_field)
+    return enriched_by_network
+
+
+def _compose_network_stats_entries(
+    network_ids: tuple[int, ...],
+    summary_by_network: dict[int, dict],
+    states_by_network: dict[int, list[dict]] | None,
+    specs_by_network: dict[int, list[dict]] | None,
+    state_specs_by_network: dict[int, list[dict]] | None,
+) -> list[dict]:
+    network_entries = []
+    for net_id in network_ids:
+        summary_by_field = summary_by_network.get(net_id) or empty_network_stats_summary()
+        net_entry_by_field = {"network_id": net_id, "summary": summary_by_field}
+        if states_by_network is not None:
+            net_entry_by_field["states_breakdown"] = states_by_network[net_id]
+        if specs_by_network is not None:
+            net_entry_by_field["specialties"] = specs_by_network[net_id]
+        if state_specs_by_network is not None:
+            net_entry_by_field["state_specialties"] = state_specs_by_network[net_id]
+        network_entries.append(net_entry_by_field)
+    encoded_len = len(
+        json.dumps(network_entries, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    )
+    if encoded_len > MAX_STATS_RESPONSE_BYTES:
+        raise NetworkStatsRequestInvalid("network_stats_response_bounds_exceeded")
+    return network_entries
+
+
 async def read_network_stats(
     connection,
     manifest: PinnedNetworkServingManifest,
@@ -486,6 +566,7 @@ async def read_network_stats(
     *,
     excluded_network_ids: tuple[int, ...] = (),
     control_schema: str | None = None,
+    include_freshness: bool = False,
 ) -> list[dict]:
     """Read verified precomputed network statistics for the selected published generation.
 
@@ -503,6 +584,10 @@ async def read_network_stats(
     if stats_schema is None:
         raise NetworkStatsUnavailable("network_stats_unavailable")
     summary_by_network = await _fetch_summaries(connection, stats_schema, query.network_ids)
+    if include_freshness or query.include_freshness:
+        summary_by_network = await _enrich_summaries_with_freshness(
+            connection, manifest, query, summary_by_network, control_schema
+        )
     budget_bytes = [2]
     for net_id in query.network_ids:
         summary_doc_by_field = summary_by_network.get(net_id) or empty_network_stats_summary()
@@ -518,20 +603,6 @@ async def read_network_stats(
         if query.include_state_specialties
         else None
     )
-    network_entries = []
-    for net_id in query.network_ids:
-        summary_by_field = summary_by_network.get(net_id) or empty_network_stats_summary()
-        net_entry_by_field = {"network_id": net_id, "summary": summary_by_field}
-        if states_by_network is not None:
-            net_entry_by_field["states_breakdown"] = states_by_network[net_id]
-        if specs_by_network is not None:
-            net_entry_by_field["specialties"] = specs_by_network[net_id]
-        if state_specs_by_network is not None:
-            net_entry_by_field["state_specialties"] = state_specs_by_network[net_id]
-        network_entries.append(net_entry_by_field)
-    encoded_len = len(
-        json.dumps(network_entries, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return _compose_network_stats_entries(
+        query.network_ids, summary_by_network, states_by_network, specs_by_network, state_specs_by_network
     )
-    if encoded_len > MAX_STATS_RESPONSE_BYTES:
-        raise NetworkStatsRequestInvalid("network_stats_response_bounds_exceeded")
-    return network_entries

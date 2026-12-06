@@ -64,6 +64,7 @@ class _CurrentPublishedDataset:
     published_at: dt.datetime | None
     resource_count: int
     publication_metadata: Mapping[str, Any]
+    last_probed_at: dt.datetime | None = None
 
 
 def _clean_text(value: Any) -> str | None:
@@ -179,6 +180,7 @@ def _current_dataset_from_row(
         published_at=state[4],
         resource_count=resource_count,
         publication_metadata=publication_metadata,
+        last_probed_at=_utc_datetime(dataset_record.get("last_probed_at")),
     )
 
 

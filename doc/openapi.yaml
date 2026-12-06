@@ -20467,6 +20467,8 @@ components:
         core_states: {type: array, maxItems: 128, uniqueItems: true, items: {type: string, pattern: '^[A-Z0-9]{2,8}$'}}
         county_count: {type: integer, format: int32, minimum: 0, maximum: 2147483647}
         zip5_count: {type: integer, format: int32, minimum: 0, maximum: 2147483647}
+        last_updated_at: {type: string, format: date-time, nullable: true}
+        last_update_check_at: {type: string, format: date-time, nullable: true}
     RegistryNetworkStatsStateEntry:
       type: object
       additionalProperties: false
