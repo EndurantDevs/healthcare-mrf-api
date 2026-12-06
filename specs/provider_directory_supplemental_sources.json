@@ -3727,7 +3727,7 @@
         "OrganizationAffiliation",
         "Endpoint"
       ],
-      "provider_directory_resource_scan_concurrency": 12,
+      "provider_directory_resource_scan_concurrency": 8,
       "provider_directory_request_interval_seconds": 0.05,
       "provider_directory_coverage_mode": "full",
       "provider_directory_manual_only": false,
