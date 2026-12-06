@@ -27,6 +27,7 @@ DEFAULT_POLL_DELAY_SECONDS = 2.0
 MAX_OUTPUT_ATTEMPTS = 4
 RETRY_BACKOFF_SECONDS = (2.0, 5.0, 15.0)
 PROGRESS_LOG_ROW_INTERVAL = 25_000
+DUPLICATE_ID_SAMPLE_LIMIT = 5
 _MAX_CACHED_MANIFESTS = 8
 _CONTENT_RANGE_PROBE_RE = re.compile(r"bytes 0-0/(\d+)")
 _CONTENT_RANGE_RESUME_RE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
@@ -97,6 +98,12 @@ class _BulkStreamProgress:
     stream_write_elapsed_seconds: float = 0.0
     checkpoint_persist_elapsed_seconds: float = 0.0
     started_at: float = field(default_factory=time.monotonic)
+    # UPMC repeats ids within one output; the first copy wins, later copies are counted and skipped.
+    committed_ids: set[str] = field(default_factory=set)
+    pending_ids: set[str] = field(default_factory=set)
+    committed_duplicate_rows: int = 0
+    duplicate_rows_skipped: int = 0
+    duplicate_id_samples: list[str] = field(default_factory=list)
 
 
 def clear_manifest_cache() -> None:
@@ -653,6 +660,7 @@ class UpmcBulkScanner:
                 committed_bytes=committed_bytes,
             ),
             "complete": mark_complete,
+            "duplicate_rows_skipped": progress.duplicate_rows_skipped,
         }
         next_url = None if mark_complete else self._active_next_url(committed_bytes)
         context = self.request.checkpoint_context
@@ -678,6 +686,9 @@ class UpmcBulkScanner:
             )
             progress.checkpoint_persist_elapsed_seconds += max(0.0, time.monotonic() - cp_started)
         progress.pending_rows.clear()
+        progress.committed_ids |= progress.pending_ids
+        progress.pending_ids.clear()
+        progress.committed_duplicate_rows = progress.duplicate_rows_skipped
         progress.rows_written += written_now
         progress.committed_bytes = committed_bytes
         progress.committed_rows = progress.rows_fetched
@@ -686,6 +697,13 @@ class UpmcBulkScanner:
         self._maybe_report_progress(progress, force=mark_complete)
 
     def _record_parsed_row(self, progress: _BulkStreamProgress, parsed_row: dict[str, Any]) -> None:
+        resource_id = parsed_row.get("resource_id")
+        if resource_id in progress.committed_ids or resource_id in progress.pending_ids:
+            progress.duplicate_rows_skipped += 1
+            if len(progress.duplicate_id_samples) < DUPLICATE_ID_SAMPLE_LIMIT:
+                progress.duplicate_id_samples.append(str(resource_id))
+            return
+        progress.pending_ids.add(resource_id)
         progress.rows_fetched += 1
         if self.request.retain_rows:
             progress.retained_rows.append(parsed_row)
@@ -734,6 +752,8 @@ class UpmcBulkScanner:
         del progress.retained_rows[progress.committed_retained_count :]
         progress.buffer = b""
         progress.pending_rows.clear()
+        progress.pending_ids.clear()
+        progress.duplicate_rows_skipped = progress.committed_duplicate_rows
         byte_range = f"bytes={resume_offset}-" if resume_offset > 0 else None
         headers = _ndjson_headers(self.directory, etag=progress.validator.etag, byte_range=byte_range)
         client_timeout = aiohttp.ClientTimeout(
@@ -828,7 +848,11 @@ class UpmcBulkScanner:
             rows_fetched=resumed_rows,
             rows_written=0,
             batches_committed=int(getattr(self.request.resume_state, "pages_processed", 0) or 0),
+            committed_duplicate_rows=int(stored_state.get("duplicate_rows_skipped") or 0),
+            duplicate_rows_skipped=int(stored_state.get("duplicate_rows_skipped") or 0),
         )
+        if committed_bytes > 0:
+            progress.committed_ids = await self._stored_resource_ids()
         if committed_bytes == validator.content_length_bytes:
             await self._flush_batch(progress, mark_complete=True)
             stream_error: str | None = None
@@ -842,6 +866,8 @@ class UpmcBulkScanner:
             content_length_bytes=validator.content_length_bytes,
             committed_bytes=progress.committed_bytes,
         )
+        diagnostic["duplicate_rows_skipped"] = progress.committed_duplicate_rows
+        diagnostic["duplicate_id_samples"] = progress.duplicate_id_samples
         is_deadline = stream_error == "upmc_bulk_deadline_reached"
         return self._build_result(
             complete=stream_error is None,
@@ -850,6 +876,19 @@ class UpmcBulkScanner:
             diagnostic=diagnostic,
             progress=progress,
         )
+
+    async def _stored_resource_ids(self) -> set[str]:
+        """Reseed first-copy ids from rows already committed to the dataset before a resume."""
+        from process import provider_directory_uhc_scan as uhc_scan
+
+        context = self.request.checkpoint_context
+        dataset_id = getattr(context, "dataset_id", None)
+        if not dataset_id:
+            return set()
+        stored_ids: set[str] = set()
+        async for stored_row in uhc_scan._stored_rows(self.directory, dataset_id, self.request.resource_type):
+            stored_ids.add(stored_row.get("resource_id"))
+        return stored_ids
 
     async def fetch(self) -> ResourceFetchResult:
         """Discover manifest, validate byte identity, and stream NDJSON into compact-v2."""
