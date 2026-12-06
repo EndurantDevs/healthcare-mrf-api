@@ -319,19 +319,31 @@ def _is_anthem_route_parent(launch, ancestor_by_field, current_params):
     anthem_resources = selected_resources.intersection(anthem.RESOURCES)
     timings, scans = group.get("resource_fetch_timing"), group.get("resource_scans")
     allowed_modes = {"initializing", "census", "checkpointed_paged", "checkpoint_complete", "not_started"}
+    if not anthem_resources or type(timings) is not dict or type(scans) is not dict:
+        return False
     if (
-        not anthem_resources
-        or type(timings) is not dict
-        or type(scans) is not dict
-        or not anthem_resources.issubset(timings)
-        or set(scans) != anthem_resources
+        not anthem_resources.issubset(timings)
+        or not anthem_resources.issubset(scans)
+        or not all(_is_unserved_scan(scans[name]) for name in set(scans) - anthem_resources)
         or any(
             type(timings[name]) is not dict or timings[name].get("fetch_mode") not in allowed_modes
             for name in anthem_resources
         )
     ):
         return False
-    return all(_is_valid_anthem_scan(scan) for scan in scans.values())
+    return all(_is_valid_anthem_scan(scans[name]) for name in anthem_resources)
+
+
+def _is_unserved_scan(scan):
+    """Accept the snapshot recorded for a resource the source does not serve: never fetched, no error, no counts."""
+    return (
+        type(scan) is dict
+        and scan.get("state") == "unavailable"
+        and scan.get("complete") is False
+        and scan.get("error") is None
+        and scan.get("rows_processed") is None
+        and scan.get("pages_processed") is None
+    )
 
 
 def _is_molina_route_parent(launch, ancestor_by_field, current_params):
