@@ -52484,8 +52484,7 @@ async def _fetch_resource_rows(
                 checkpoint_context
                 and not entries
                 and resolved_next_url
-                and checkpoint_context.canonical_api_base
-                in {MOLINA_PROVIDER_DIRECTORY_BASE, source_selection.bcbs_ma.API_BASE}
+                and source_selection.is_empty_self_cursor_base(checkpoint_context.canonical_api_base)
                 and _pagination_url_identity(resolved_next_url) == request_identity
             ):
                 resolved_next_url = None

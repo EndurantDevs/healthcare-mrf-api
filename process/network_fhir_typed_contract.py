@@ -10,6 +10,7 @@ from process.network_fhir_source_witness_contract import source_origin
 from process.provider_directory_anthem import SOURCE_ID as ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID
 from process.provider_directory_bcbs_la import SOURCE_ID as BCBS_LA_PROVIDER_DIRECTORY_SOURCE_ID
 from process.provider_directory_bcbs_ma import SOURCE_ID as BCBS_MA_PROVIDER_DIRECTORY_SOURCE_ID
+from process.provider_directory_blue_kc import SOURCE_ID as BLUE_KC_PROVIDER_DIRECTORY_SOURCE_ID
 from process.provider_directory_priority_health import SOURCE_ID as PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID
 
 POLICY = "fhir-direct-network-office-v3"
@@ -24,6 +25,7 @@ PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
         ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID,
         BCBS_LA_PROVIDER_DIRECTORY_SOURCE_ID,
         BCBS_MA_PROVIDER_DIRECTORY_SOURCE_ID,
+        BLUE_KC_PROVIDER_DIRECTORY_SOURCE_ID,
         PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID,
     }
 )

@@ -1205,6 +1205,58 @@ async def test_bcbs_ma_cold_page_403_does_not_rotate_proxies(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_blue_kc_proxy_browser_ua_gzip_and_continuation_403_429_rotation(monkeypatch):
+    blue_kc = importer.source_selection.blue_kc
+    blue_kc_source_by_field = {
+        "source_id": "synthetic-blue-kc",
+        "canonical_api_base": blue_kc.API_BASE,
+        "api_base": blue_kc.API_BASE,
+        "auth_type": "none",
+    }
+    search_url = f"{blue_kc.API_BASE}/PractitionerRole?_count=50&format=json&cursorMark=AoE%2FSynthetic"
+    _configure_source_proxy(monkeypatch, blue_kc_source_by_field)
+    async with scope(
+        monkeypatch,
+        [
+            (403, None),
+            (429, {importer.SOURCE_RETRY_AFTER_FIELD: "30"}),
+            (200, BUNDLE),
+        ],
+        [blue_kc_source_by_field],
+    ) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(blue_kc_source_by_field, search_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert all(
+            (opts.get("headers") or {}).get("User-Agent") == blue_kc.BROWSER_USER_AGENT for _u, opts in session.requests
+        )
+        assert all(
+            "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
+        )
+        assert len(run.bindings[blue_kc_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_blue_kc_cold_page_403_does_not_rotate_proxies(monkeypatch):
+    blue_kc = importer.source_selection.blue_kc
+    blue_kc_source_by_field = {
+        "source_id": "synthetic-blue-kc",
+        "canonical_api_base": blue_kc.API_BASE,
+        "api_base": blue_kc.API_BASE,
+        "auth_type": "none",
+    }
+    bare_url = f"{blue_kc.API_BASE}/Practitioner?_count=50"
+    _configure_source_proxy(monkeypatch, blue_kc_source_by_field)
+    async with scope(monkeypatch, [(403, None)], [blue_kc_source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(blue_kc_source_by_field, bare_url, timeout=2)
+        assert fetch_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert (session.requests[0][1].get("headers") or {}).get("User-Agent") == blue_kc.BROWSER_USER_AGENT
+        assert run.bindings[blue_kc_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
 async def test_cigna_slow_proxy_rotates_after_three_slow_responses(monkeypatch):
     """Rotate off a slow HTTP-200 proxy after 3 slow responses without polluting cooldowns."""
     cigna_base = importer.CIGNA_PROVIDER_DIRECTORY_BASE

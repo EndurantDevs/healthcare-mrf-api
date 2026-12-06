@@ -32,6 +32,7 @@ from process import provider_directory_bcbs_minnesota as bcbs_minnesota
 from process import provider_directory_bcbs_nc as bcbs_nc
 from process import provider_directory_bcbs_ne as bcbs_ne
 from process import provider_directory_bcbs_ri as bcbs_ri
+from process import provider_directory_blue_kc as blue_kc
 from process import provider_directory_blue_shield_ca as blue_shield_ca
 from process import provider_directory_capital_health_plan as capital_health_plan
 from process import provider_directory_carefirst as carefirst
@@ -49,6 +50,7 @@ from process import provider_directory_mclaren as mclaren
 from process import provider_directory_medica as medica
 from process import provider_directory_medmutual as medmutual
 from process import provider_directory_mmm as mmm
+from process import provider_directory_molina as molina
 from process import provider_directory_network_health_wi as network_health_wi
 from process import provider_directory_nhpri as nhpri
 from process import provider_directory_paramount as paramount
@@ -93,6 +95,7 @@ BCBS_CHECKPOINT_API_BASES = (
     bcbs_ma.API_BASE,
     bcbs_mi.API_BASE,
     bcbs_nc.API_BASE,
+    blue_kc.API_BASE,
     blue_shield_ca.API_BASE,
     bcbs_ri.API_BASE,
     bcbs_ne.API_BASE,
@@ -188,6 +191,7 @@ def full_refresh_page_counts(directory):
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_ma.API_BASE: bcbs_ma.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
+        blue_kc.API_BASE: blue_kc.PAGE_COUNT,
         blue_shield_ca.API_BASE: blue_shield_ca.PAGE_COUNT,
         bcbs_ri.API_BASE: bcbs_ri.PAGE_COUNT,
         bcbs_ne.API_BASE: bcbs_ne.PAGE_COUNT,
@@ -244,7 +248,7 @@ def resource_timeout_mins(directory):
             for resource_type in directory.selecthealth.RESOURCES
         },
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
-        **_module_timeout_mins(summacare, sentara_avmed, paramount),
+        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc),
         **_module_timeout_mins(
             blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
         ),
@@ -1442,6 +1446,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         directory.uhc_scan.is_source(directory, source_record)
         or bcbs_la.is_source(directory, source_record)
         or bcbs_ma.is_source(directory, source_record)
+        or blue_kc.is_source(directory, source_record)
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
         or blue_shield_ca.is_source(directory, source_record)
@@ -1462,6 +1467,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await bcbs_la.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_ma.is_source(directory, source_record):
         return await bcbs_ma.fetch_json(directory, source_record, url, timeout=timeout)
+    if blue_kc.is_source(directory, source_record):
+        return await blue_kc.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_nc.is_source(directory, source_record):
         return await bcbs_nc.fetch_json(directory, source_record, url, timeout=timeout)
     if bcbs_mi.is_source(directory, source_record):
@@ -1938,6 +1945,11 @@ def synthetic_checkpoint_strategy(directory, canonical_api_base: str | None) -> 
     return None
 
 
+def is_empty_self_cursor_base(canonical_api_base: str | None) -> bool:
+    """Stop cursorMark scans cleanly when a terminal empty page echoes its own request cursor."""
+    return canonical_api_base in {molina.API_BASE, bcbs_ma.API_BASE, blue_kc.API_BASE}
+
+
 def resolved_source_next_url(api_base: str | None, current_url: str, next_link: str) -> str | None:
     """Resolve source-specific continuation links before generic urljoin normalization."""
     if carefirst.is_api_base(api_base):
@@ -1945,6 +1957,8 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return carefirst.resolved_next_url(api_base, current_url, next_link)
     if api_base == blue_shield_ca.API_BASE:
         return blue_shield_ca.resolved_next_url(api_base, current_url, next_link)
+    if api_base == blue_kc.API_BASE:
+        return blue_kc.resolved_next_url(current_url, next_link)
     if api_base == medica.API_BASE:
         return medica.resolved_next_url(api_base, current_url, next_link)
     if api_base == medmutual.API_BASE:
