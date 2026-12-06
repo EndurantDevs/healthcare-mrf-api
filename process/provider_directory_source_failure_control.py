@@ -86,7 +86,7 @@ def is_failed_locator_capture_retry(existing_by_field, checkpoint):
 
 
 async def _read_failed_locator_ancestors(directory, checkpoint):
-    """Return verified failed ancestor run IDs when no sibling run in the root is active."""
+    """Return verified stopped ancestor run IDs when no sibling run in the root is active."""
     from sqlalchemy import text
 
     from process.provider_directory_projection_stage import _copy_driver
@@ -99,13 +99,13 @@ async def _read_failed_locator_ancestors(directory, checkpoint):
         reader = await _copy_driver(session)
         run_rows = await storage._read_transition_runs(reader, directory._schema(), checkpoint.acquisition_root_run_id)
     prior_rows = [row for row in run_rows if row["run_id"] != checkpoint.owner_run_id]
-    is_settled_failed = bool(prior_rows) and all(
-        row["status"] == "failed"
+    is_settled_stopped = bool(prior_rows) and all(
+        row["status"] in {"failed", "canceled", "cancelled"}
         and row["finished_at"] is not None
         and storage._json(row["source_ids"]) == list(checkpoint.source_ids)
         for row in prior_rows
     )
-    if not is_settled_failed:
+    if not is_settled_stopped:
         return ()
     try:
         return storage._transition_run_ancestors(
@@ -179,7 +179,7 @@ async def _has_marked_stopped_locator_header(directory, dataset_id, endpoint_id,
 
 
 async def reconcile_stopped_locator_candidate(directory, existing_by_field, dataset_id, endpoint_id, checkpoint):
-    """Reconcile an interrupted unpublished locator header after proving all prior root runs failed."""
+    """Reconcile an interrupted unpublished locator header after proving all prior root runs stopped."""
     if (
         not existing_by_field
         or directory._clean_text(existing_by_field.get("endpoint_id")) != endpoint_id
