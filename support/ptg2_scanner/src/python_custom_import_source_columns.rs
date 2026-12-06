@@ -244,7 +244,7 @@ fn prepare_source_columns<'py>(
         let rows = verification_integer(&descriptor.get_item(3)?)?;
         let precision = verification_integer(&descriptor.get_item(4)?)?;
         let scale = verification_integer(&descriptor.get_item(5)?)?;
-        if bit_offset < 0 || bit_offset > 7 {
+        if !(0..=7).contains(&bit_offset) {
             return Err(PyValueError::new_err("source column bit offset differs"));
         }
         if !(1..=MAX_SOURCE_ROWS as i64).contains(&rows) {

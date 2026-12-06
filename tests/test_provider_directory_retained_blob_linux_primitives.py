@@ -115,20 +115,22 @@ def test_procfd_link_failures_are_typed(
     source_path.write_bytes(b"procfd")
     source_descriptor = os.open(source_path, os.O_RDONLY)
     original_operation = getattr(install_io.os, failure_operation)
-    monkeypatch.setattr(
-        install_io.os,
-        failure_operation,
-        lambda *args, **kwargs: (_ for _ in ()).throw(OSError()),
-    )
+
+    def fail_source_operation(*args, **kwargs):
+        if failure_operation == "fstat" and args != (source_descriptor,):
+            return original_operation(*args, **kwargs)
+        raise OSError()
+
     try:
-        with pytest.raises(RetainedArtifactError, match=expected_code):
-            install_io._link_open_descriptor(source_descriptor, 123, "canonical")
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                install_io.os,
+                failure_operation,
+                fail_source_operation,
+            )
+            with pytest.raises(RetainedArtifactError, match=expected_code):
+                install_io._link_open_descriptor(source_descriptor, 123, "canonical")
     finally:
-        monkeypatch.setattr(
-            install_io.os,
-            failure_operation,
-            original_operation,
-        )
         os.close(source_descriptor)
 
 
@@ -233,9 +235,7 @@ def test_otmpfile_creation_uses_target_directory_and_wraps_failure(
     assert temporary.descriptor == returned_descriptor
     assert open_call_by_field["path"] == "."
     assert open_call_by_field["flags"] & 0x40000000
-    assert open_call_by_field["kwargs"] == {
-        "dir_fd": install_target.directory_chain.parent_descriptor
-    }
+    assert open_call_by_field["kwargs"] == {"dir_fd": install_target.directory_chain.parent_descriptor}
     monkeypatch.setattr(install_io.os, "open", original_open)
     temporary.close()
 
@@ -273,9 +273,7 @@ def test_enotsup_fallback_publishes_and_removes_named_partial(
     artifact_sha256 = hashlib.sha256(artifact_bytes).hexdigest()
     source_path = retained_artifact_test_root / "named-fallback-source"
     source_path.write_bytes(artifact_bytes)
-    blob_path = retained_artifact_test_root.joinpath(
-        *install_io.retained_artifact_blob_components(artifact_sha256)
-    )
+    blob_path = retained_artifact_test_root.joinpath(*install_io.retained_artifact_blob_components(artifact_sha256))
     assert not blob_path.exists()
     original_open = install_io.os.open
     named_open_by_field = {}

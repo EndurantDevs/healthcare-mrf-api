@@ -5,11 +5,11 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import hashlib
 import itertools
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,10 +89,7 @@ def test_catalog_identity_rejects_boolean_file_size():
             family="ifp",
             collection_kind="provider_membership",
             file_name="JSON_Providers_AZDC.json",
-            source_url=(
-                "https://providermrf.uhc.com/api/stream/ui/ifp/providers/"
-                "JSON_Providers_AZDC.json"
-            ),
+            source_url=("https://providermrf.uhc.com/api/stream/ui/ifp/providers/JSON_Providers_AZDC.json"),
             catalog_modified_at="2026-07-20T08:00:00Z",
             size_bytes=True,
         )
@@ -118,12 +115,15 @@ def test_artifact_identity_and_file_verification_fail_closed(tmp_path, monkeypat
     with pytest.raises(UHCRetainedAdmissionError, match="proof does not match"):
         retained_types._verify_artifact(artifact_path, "0" * 64, 4)
 
+    expected_stat = artifact_path.stat()
     real_fstat = retained_types.os.fstat
     observation_ordinals = itertools.count()
 
     def changed_fstat(descriptor):
-        observation_ordinal = next(observation_ordinals)
         metadata = real_fstat(descriptor)
+        if (metadata.st_dev, metadata.st_ino) != (expected_stat.st_dev, expected_stat.st_ino):
+            return metadata
+        observation_ordinal = next(observation_ordinals)
         if observation_ordinal == 0:
             return metadata
         return SimpleNamespace(
@@ -136,9 +136,10 @@ def test_artifact_identity_and_file_verification_fail_closed(tmp_path, monkeypat
             st_nlink=metadata.st_nlink,
         )
 
-    monkeypatch.setattr(retained_types.os, "fstat", changed_fstat)
-    with pytest.raises(UHCRetainedAdmissionError, match="changed while hashing"):
-        retained_types._verify_artifact(artifact_path, digest, 4)
+    with monkeypatch.context() as patched:
+        patched.setattr(retained_types.os, "fstat", changed_fstat)
+        with pytest.raises(UHCRetainedAdmissionError, match="changed while hashing"):
+            retained_types._verify_artifact(artifact_path, digest, 4)
 
 
 def test_native_file_and_input_identity_errors_are_wrapped(tmp_path):
@@ -254,8 +255,7 @@ def test_source_and_store_proof_guards_reject_inconsistent_rows(tmp_path):
         (replace(raw_artifact, contract_version=1), retained_ranges, "contract"),
         (
             raw_artifact,
-            (replace(retained_ranges[0], raw_byte_end=retained_ranges[0].raw_byte_start),)
-            + retained_ranges[1:],
+            (replace(retained_ranges[0], raw_byte_end=retained_ranges[0].raw_byte_start),) + retained_ranges[1:],
             "not contiguous",
         ),
         (replace(raw_artifact, record_count=raw_artifact.record_count + 1), retained_ranges, "cover every"),
@@ -346,9 +346,7 @@ def test_registry_rejects_changed_files_and_recomputed_catalog_drift(
 ):
     _fixture, raw_artifact, _retained_ranges, binding = _verified_fixture(tmp_path)
     with pytest.raises(UHCRetainedAdmissionError, match="changed"):
-        source_registry._source_file_identity_snapshot(
-            replace(raw_artifact, path=str(tmp_path / "missing.json"))
-        )
+        source_registry._source_file_identity_snapshot(replace(raw_artifact, path=str(tmp_path / "missing.json")))
 
     raw_path = Path(raw_artifact.path)
     raw_path.chmod(0o666)
@@ -384,10 +382,7 @@ def test_registry_rejects_changed_files_and_recomputed_catalog_drift(
 def test_source_proof_rejects_noncanonical_raw_and_manifest_paths(tmp_path):
     _fixture, raw_artifact, retained_ranges, binding = _verified_fixture(tmp_path)
     wrong_raw_path = str(Path(raw_artifact.path).with_name("wrong-raw.json"))
-    changed_ranges = tuple(
-        replace(raw_range, path=wrong_raw_path)
-        for raw_range in retained_ranges
-    )
+    changed_ranges = tuple(replace(raw_range, path=wrong_raw_path) for raw_range in retained_ranges)
     changed_source = SimpleNamespace(
         raw_artifact=replace(raw_artifact, path=wrong_raw_path),
         ranges=changed_ranges,

@@ -5,7 +5,7 @@ fn parse_json<R: Read>(
     outputs: &mut CopyOutputs,
 ) -> io::Result<String> {
     let _retained_budget = JsonRetainedBudget::new();
-    let mut json_reader = JsonStreamReader::new(reader);
+    let mut json_reader = JsonStreamReader::new(BufReader::with_capacity(64 * 1024, reader));
     let mut seen = BTreeSet::new();
     let mut hospital_name = None;
     let mut last_updated_on = None;

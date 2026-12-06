@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 use std::io::Read;
-use struson::reader::{JsonReader, JsonStreamReader, ReaderSettings, ValueType};
+use struson::reader::{
+    DuplicateNameDetection, JsonReader, JsonStreamReader, ReaderSettings, ValueType,
+};
 
 const MAX_PYTHON_INT_DIGITS: usize = 4_300;
 const MAX_DECIMAL_EMAX: i128 = 999_999_999_999_999_999;
@@ -271,14 +273,16 @@ pub fn count_uhc_drug_reader_items<R: Read, F: FnMut() -> Result<(), ()>>(
     mut cancel_check: F,
 ) -> Result<usize, &'static str> {
     let settings = ReaderSettings {
+        allow_empty_document: false,
         allow_comments: false,
         allow_trailing_comma: false,
-        allow_multiple_top_level: false,
+        allow_multi_top_level_values: false,
         track_path: false,
         max_nesting_depth: Some(
             u32::try_from(limits.max_nesting_depth.saturating_add(4)).unwrap_or(u32::MAX),
         ),
         restrict_number_values: false,
+        duplicate_name_detection: DuplicateNameDetection::Disabled,
     };
     let mut json_reader = JsonStreamReader::new_custom(reader, settings);
     json_reader

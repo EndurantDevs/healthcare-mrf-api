@@ -38,7 +38,6 @@ from tests.test_ptg2_source_witness_dictionary_bundle import (
     _write_dictionary_bundle,
 )
 
-
 U32 = struct.Struct(">I")
 
 
@@ -120,20 +119,29 @@ def _one_locator(tmp_path: Path) -> SourceWitnessRecordLocator:
 def test_bundle_open_failures_are_wrapped_and_close_owned_descriptor(
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(reader.os, "open", lambda *_args: (_ for _ in ()).throw(OSError("no")))
-    with pytest.raises(RuntimeError, match="bundle is missing"):
-        reader._open_bundle_file(Path("/missing"))
+    with monkeypatch.context() as patched:
+        patched.setattr(reader.os, "open", lambda *_args: (_ for _ in ()).throw(OSError("no")))
+        with pytest.raises(RuntimeError, match="bundle is missing"):
+            reader._open_bundle_file(Path("/missing"))
 
+    original_close = reader.os.close
     closed_descriptors: list[int] = []
-    monkeypatch.setattr(reader.os, "open", lambda *_args: 73)
-    monkeypatch.setattr(
-        reader.os,
-        "fdopen",
-        lambda *_args: (_ for _ in ()).throw(ValueError("bad mode")),
-    )
-    monkeypatch.setattr(reader.os, "close", closed_descriptors.append)
-    with pytest.raises(ValueError, match="bad mode"):
-        reader._open_bundle_file(Path("/unused"))
+    with monkeypatch.context() as patched:
+        patched.setattr(reader.os, "open", lambda *_args: 73)
+        patched.setattr(
+            reader.os,
+            "fdopen",
+            lambda *_args: (_ for _ in ()).throw(ValueError("bad mode")),
+        )
+        patched.setattr(
+            reader.os,
+            "close",
+            lambda descriptor: (
+                closed_descriptors.append(descriptor) if descriptor == 73 else original_close(descriptor)
+            ),
+        )
+        with pytest.raises(ValueError, match="bad mode"):
+            reader._open_bundle_file(Path("/unused"))
     assert closed_descriptors == [73]
 
 
@@ -166,9 +174,7 @@ def test_reader_rejects_invalid_stats_and_stream_size_changes() -> None:
         reader._stream_authenticated_digest(BytesIO(b"ab"), bundle_size=3)
     with pytest.raises(RuntimeError, match="changed while reading"):
         reader._stream_authenticated_digest(BytesIO(b"abcd"), bundle_size=3)
-    assert reader._stream_authenticated_digest(BytesIO(b"abc"), bundle_size=3) == (
-        hashlib.sha256(b"abc").hexdigest()
-    )
+    assert reader._stream_authenticated_digest(BytesIO(b"abc"), bundle_size=3) == (hashlib.sha256(b"abc").hexdigest())
 
 
 def test_authenticated_reader_rejects_digest_magic_and_midread_stat_changes(
@@ -213,11 +219,20 @@ def test_authenticated_reader_rejects_digest_magic_and_midread_stat_changes(
         st_ino=actual_stat.st_ino,
         st_mtime_ns=actual_stat.st_mtime_ns + 1,
     )
+    original_fstat = reader.os.fstat
     file_stats = iter((actual_stat, changed_stat))
-    monkeypatch.setattr(reader.os, "fstat", lambda _descriptor: next(file_stats))
-    with pytest.raises(RuntimeError, match="changed while reading"):
-        with reader._authenticated_bundle_file(bundle_entry_by_field):
-            pytest.fail("mutated bundle unexpectedly authenticated")
+
+    def _bundle_fstat(descriptor: int):
+        metadata = original_fstat(descriptor)
+        if (metadata.st_dev, metadata.st_ino) == (actual_stat.st_dev, actual_stat.st_ino):
+            return next(file_stats)
+        return metadata
+
+    with monkeypatch.context() as patched:
+        patched.setattr(reader.os, "fstat", _bundle_fstat)
+        with pytest.raises(RuntimeError, match="changed while reading"):
+            with reader._authenticated_bundle_file(bundle_entry_by_field):
+                pytest.fail("mutated bundle unexpectedly authenticated")
 
 
 @pytest.mark.parametrize("byte_count", [-1, 2])
@@ -369,15 +384,24 @@ def test_materialization_detects_final_stat_change(tmp_path, monkeypatch) -> Non
         st_ino=actual_stat.st_ino,
         st_mtime_ns=actual_stat.st_mtime_ns + 1,
     )
+    original_fstat = materialize.os.fstat
     file_stats = iter((actual_stat, changed_stat))
-    monkeypatch.setattr(
-        materialize.os,
-        "fstat",
-        lambda _descriptor: next(file_stats),
-    )
-    with pytest.raises(RuntimeError, match="changed during"):
-        with materialize._materialization_bundle_file(identity):
-            pytest.fail("bundle mutation unexpectedly went undetected")
+
+    def _materialization_fstat(descriptor: int):
+        metadata = original_fstat(descriptor)
+        if (metadata.st_dev, metadata.st_ino) == (actual_stat.st_dev, actual_stat.st_ino):
+            return next(file_stats)
+        return metadata
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            materialize.os,
+            "fstat",
+            _materialization_fstat,
+        )
+        with pytest.raises(RuntimeError, match="changed during"):
+            with materialize._materialization_bundle_file(identity):
+                pytest.fail("bundle mutation unexpectedly went undetected")
 
 
 @pytest.mark.parametrize(
@@ -406,9 +430,7 @@ def test_materialization_locator_bounds_are_strict(offset: int, length: int) -> 
 def test_evidence_locator_maps_reject_key_and_coordinate_inconsistency() -> None:
     first = SourceWitnessEvidenceLocator("a" * 64, 1, 0, 1)
     with pytest.raises(RuntimeError, match="locator is invalid"):
-        materialize._evidence_locator_map(
-            [(0, _dummy_locator(evidence_by_sha256={"b" * 64: first}))]
-        )
+        materialize._evidence_locator_map([(0, _dummy_locator(evidence_by_sha256={"b" * 64: first}))])
 
     second = replace(first, offset=1)
     with pytest.raises(RuntimeError, match="locator is inconsistent"):

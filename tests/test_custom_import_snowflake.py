@@ -833,16 +833,32 @@ def test_fixed_provider_rejects_malformed_documents_and_descriptor_failures(tmp_
     provider._closed = False
     provider._credential_directory_descriptor = 123
     provider._credential_directory_identity = snowflake._CredentialDirectoryIdentity(device=1, inode=1)
+    original_fstat = snowflake.os.fstat
     with monkeypatch.context() as context:
-        context.setattr(snowflake.os, "fstat", lambda _descriptor: (_ for _ in ()).throw(OSError("gone")))
+        context.setattr(
+            snowflake.os,
+            "fstat",
+            lambda descriptor: (
+                (_ for _ in ()).throw(OSError("gone")) if descriptor == 123 else original_fstat(descriptor)
+            ),
+        )
         with pytest.raises(snowflake.SnowflakeCredentialError, match="unavailable"):
             provider._pinned_directory_descriptor()
     metadata = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=os.geteuid(), st_dev=2, st_ino=2)
     with monkeypatch.context() as context:
-        context.setattr(snowflake.os, "fstat", lambda _descriptor: metadata)
+        context.setattr(
+            snowflake.os,
+            "fstat",
+            lambda descriptor: metadata if descriptor == 123 else original_fstat(descriptor),
+        )
         with pytest.raises(snowflake.SnowflakeCredentialError, match="identity changed"):
             provider._pinned_directory_descriptor()
 
+
+def test_fixed_provider_close_and_exit_boundaries(monkeypatch):
+    provider = object.__new__(snowflake.FixedLocalKeyPairCredentialProvider)
+    provider._closed = False
+    provider._credential_directory_descriptor = 123
     with monkeypatch.context() as context:
         context.setattr(
             snowflake.FixedLocalKeyPairCredentialProvider,
@@ -859,8 +875,15 @@ def test_fixed_provider_rejects_malformed_documents_and_descriptor_failures(tmp_
     failing_close = object.__new__(snowflake.FixedLocalKeyPairCredentialProvider)
     failing_close._closed = False
     failing_close._credential_directory_descriptor = 123
+    original_close = snowflake.os.close
     with monkeypatch.context() as context:
-        context.setattr(snowflake.os, "close", lambda _descriptor: (_ for _ in ()).throw(OSError("close")))
+        context.setattr(
+            snowflake.os,
+            "close",
+            lambda descriptor: (
+                (_ for _ in ()).throw(OSError("close")) if descriptor == 123 else original_close(descriptor)
+            ),
+        )
         with pytest.raises(snowflake.SnowflakeCredentialError, match="cannot be closed"):
             failing_close.close()
 

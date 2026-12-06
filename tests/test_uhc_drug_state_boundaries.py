@@ -5,42 +5,39 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import datetime as dt
 import os
-from pathlib import Path
 import stat
 import threading
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 import process.formulary_fhir.async_safety as async_safety
-import process.formulary_fhir.sync_lifecycle as lifecycle
 import process.formulary_fhir.source as source
+import process.formulary_fhir.sync_lifecycle as lifecycle
 import process.formulary_fhir.uhc_drug_acquisition as acquisition
 import process.formulary_fhir.uhc_drug_repository_writer as writer
 import process.formulary_fhir.uhc_drug_sync as sync
 import process.formulary_fhir.uhc_drug_twin as twin
 import process.provider_directory_retained_blob_staging as staging
 import process.provider_directory_retained_blob_store as blob_store
-from process.formulary_fhir.repository import CurrentSnapshot
-from process.formulary_fhir.repository import DatasetRef
-from process.formulary_fhir.source_artifact_contract import artifact_set_sha256
-from process.formulary_fhir.source_artifact_contract import artifact_sort_key
+from process.formulary_fhir.repository import CurrentSnapshot, DatasetRef
 from process.formulary_fhir.source_artifact_contract import (
     VerifiedSourceArtifactSet,
+    artifact_set_sha256,
+    artifact_sort_key,
 )
 from process.provider_directory_retained_artifact_base import RetainedArtifactError
+from tests.test_uhc_drug_sync import CUTOFF, _binding
 from tests.uhc_drug_parser_test_support import artifact_set
 from tests.uhc_drug_receipt_test_support import admitted_twin
 from tests.uhc_drug_state_boundary_test_support import (
     install_postflight_drift_mocks,
 )
-from tests.test_uhc_drug_sync import _binding
-from tests.test_uhc_drug_sync import CUTOFF
 
 
 def _directory_state(*, owner: int, mode: int) -> SimpleNamespace:
@@ -114,24 +111,50 @@ async def test_sync_cancel_callback_and_exact_source_repr() -> None:
 def test_staging_directory_descriptor_failures_are_normalized(monkeypatch) -> None:
     """Ownership, mode, and descriptor errors all fail closed."""
 
+    target_descriptor = -1
+    original_fstat = staging.os.fstat
+    original_fchmod = staging.os.fchmod
+    original_sync_directory = staging.install_io._sync_directory
+
     wrong_owner = _directory_state(owner=os.geteuid() + 1, mode=0o700)
-    monkeypatch.setattr(staging.os, "fstat", lambda _descriptor: wrong_owner)
-    with pytest.raises(RetainedArtifactError, match="path_unsafe"):
-        staging._require_private_owned_directory(9)
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            staging.os,
+            "fstat",
+            lambda descriptor: wrong_owner if descriptor == target_descriptor else original_fstat(descriptor),
+        )
+        with pytest.raises(RetainedArtifactError, match="path_unsafe"):
+            staging._require_private_owned_directory(target_descriptor)
 
     broad_mode = _directory_state(owner=os.geteuid(), mode=0o755)
-    monkeypatch.setattr(staging.os, "fstat", lambda _descriptor: broad_mode)
-    monkeypatch.setattr(staging.os, "fchmod", lambda *_arguments: None)
-    monkeypatch.setattr(staging.install_io, "_sync_directory", lambda *_args: None)
-    with pytest.raises(RetainedArtifactError, match="path_unsafe"):
-        staging._require_private_owned_directory(9)
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            staging.os,
+            "fstat",
+            lambda descriptor: broad_mode if descriptor == target_descriptor else original_fstat(descriptor),
+        )
+        patched.setattr(
+            staging.os,
+            "fchmod",
+            lambda descriptor, mode: None if descriptor == target_descriptor else original_fchmod(descriptor, mode),
+        )
+        patched.setattr(
+            staging.install_io,
+            "_sync_directory",
+            lambda descriptor: None if descriptor == target_descriptor else original_sync_directory(descriptor),
+        )
+        with pytest.raises(RetainedArtifactError, match="path_unsafe"):
+            staging._require_private_owned_directory(target_descriptor)
 
-    def fail_fstat(_descriptor):
-        raise OSError("synthetic fstat failure")
+    def fail_fstat(descriptor):
+        if descriptor == target_descriptor:
+            raise OSError("synthetic fstat failure")
+        return original_fstat(descriptor)
 
-    monkeypatch.setattr(staging.os, "fstat", fail_fstat)
-    with pytest.raises(RetainedArtifactError, match="path_unsafe"):
-        staging._require_private_owned_directory(9)
+    with monkeypatch.context() as patched:
+        patched.setattr(staging.os, "fstat", fail_fstat)
+        with pytest.raises(RetainedArtifactError, match="path_unsafe"):
+            staging._require_private_owned_directory(target_descriptor)
 
 
 @pytest.mark.parametrize("name", ["", "../escape", "slash/name", object()])
@@ -275,10 +298,7 @@ async def test_repository_writer_resumes_and_rejects_bad_fence(monkeypatch) -> N
     completed_guard = Mock()
     monkeypatch.setattr(writer, "require_exact_completed_checkpoint", completed_guard)
 
-    assert (
-        await writer.write_or_resume_uhc_plan(repository, dataset, materialized)
-        == "resumed"
-    )
+    assert await writer.write_or_resume_uhc_plan(repository, dataset, materialized) == "resumed"
     completed_guard.assert_called_once()
 
     repository.completed_alias_checkpoint.return_value = None
@@ -325,9 +345,7 @@ async def test_sync_private_guards_reject_drift(monkeypatch) -> None:
         )
 
     empty_context = SimpleNamespace(
-        repository=SimpleNamespace(
-            current_snapshot=AsyncMock(return_value=CurrentSnapshot(None, {}))
-        ),
+        repository=SimpleNamespace(current_snapshot=AsyncMock(return_value=CurrentSnapshot(None, {}))),
         evidence=evidence,
     )
     monkeypatch.setattr(sync, "require_exact_predecessor", lambda *_arguments: None)
@@ -350,9 +368,7 @@ async def test_sync_final_spool_drift_blocks_verified_result(monkeypatch) -> Non
     context = SimpleNamespace(
         database=object(),
         evidence=evidence,
-        repository=SimpleNamespace(
-            verify_dataset=AsyncMock(return_value=twin_result.baseline.verification)
-        ),
+        repository=SimpleNamespace(verify_dataset=AsyncMock(return_value=twin_result.baseline.verification)),
         artifacts=artifacts,
         binding=_binding(),
     )
@@ -389,11 +405,7 @@ async def test_twin_artifact_and_contract_drift_fail_closed(monkeypatch) -> None
     monkeypatch.setattr(
         twin,
         "load_source_artifact_identities",
-        AsyncMock(
-            return_value=tuple(
-                artifact.identity for artifact in artifacts.artifacts
-            )
-        ),
+        AsyncMock(return_value=tuple(artifact.identity for artifact in artifacts.artifacts)),
     )
     monkeypatch.setattr(
         twin,
@@ -404,9 +416,7 @@ async def test_twin_artifact_and_contract_drift_fail_closed(monkeypatch) -> None
                 artifacts=(
                     replace(
                         artifacts.artifacts[0],
-                        verified_at=(
-                            artifacts.artifacts[0].verified_at + dt.timedelta(seconds=1)
-                        ),
+                        verified_at=(artifacts.artifacts[0].verified_at + dt.timedelta(seconds=1)),
                     ),
                     *artifacts.artifacts[1:],
                 ),

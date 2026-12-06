@@ -23,7 +23,6 @@ from tests.provider_directory_retained_reader_support import (
     write_retained_artifact_blob,
 )
 
-
 pytest_plugins = ("tests.provider_directory_retained_reader_fixtures",)
 
 
@@ -32,9 +31,7 @@ def test_opened_blob_skips_duplicate_digest_after_verified_read(
     monkeypatch,
 ) -> None:
     artifact_bytes = b"already-verified retained bytes\n"
-    artifact_sha256, _blob_path = write_retained_artifact_blob(
-        retained_artifact_test_root, artifact_bytes
-    )
+    artifact_sha256, _blob_path = write_retained_artifact_blob(retained_artifact_test_root, artifact_bytes)
     opened_blob = _open_retained_artifact_blob(
         artifact_sha256,
         len(artifact_bytes),
@@ -53,9 +50,7 @@ def test_opened_blob_detects_leaf_replacement_during_digest(
     monkeypatch,
 ) -> None:
     artifact_bytes = b"digest-race-bound\n"
-    artifact_sha256, blob_path = write_retained_artifact_blob(
-        retained_artifact_test_root, artifact_bytes
-    )
+    artifact_sha256, blob_path = write_retained_artifact_blob(retained_artifact_test_root, artifact_bytes)
     opened_blob = _open_retained_artifact_blob(
         artifact_sha256,
         len(artifact_bytes),
@@ -135,17 +130,17 @@ def test_verified_descriptor_initial_fstat_failure_is_typed(
             raise OSError("fixture verify fstat failure")
         return original_fstat(current_descriptor)
 
-    monkeypatch.setattr(install_io.os, "fstat", fail_descriptor_fstat)
     try:
-        with pytest.raises(RetainedArtifactError, match="fixture_mismatch"):
-            install_io._verify_descriptor(
-                descriptor,
-                hashlib.sha256(b"fstat").hexdigest(),
-                5,
-                "fixture_mismatch",
-            )
+        with monkeypatch.context() as patched:
+            patched.setattr(install_io.os, "fstat", fail_descriptor_fstat)
+            with pytest.raises(RetainedArtifactError, match="fixture_mismatch"):
+                install_io._verify_descriptor(
+                    descriptor,
+                    hashlib.sha256(b"fstat").hexdigest(),
+                    5,
+                    "fixture_mismatch",
+                )
     finally:
-        monkeypatch.setattr(install_io.os, "fstat", original_fstat)
         os.close(descriptor)
 
 
@@ -170,18 +165,20 @@ def test_copy_initial_fstat_failure_is_typed(
             raise OSError("fixture copy fstat failure")
         return original_fstat(descriptor)
 
-    monkeypatch.setattr(install_io.os, "fstat", fail_source_fstat)
-    with pytest.raises(RetainedArtifactError, match="install_failed"):
-        install_io._copy_verified_source(
-            source_file,
-            temporary_blob,
-            artifact_sha256,
-            len(artifact_bytes),
-        )
-    monkeypatch.setattr(install_io.os, "fstat", original_fstat)
-    temporary_blob.close()
-    install_target.close()
-    source_file.close()
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(install_io.os, "fstat", fail_source_fstat)
+            with pytest.raises(RetainedArtifactError, match="install_failed"):
+                install_io._copy_verified_source(
+                    source_file,
+                    temporary_blob,
+                    artifact_sha256,
+                    len(artifact_bytes),
+                )
+    finally:
+        temporary_blob.close()
+        install_target.close()
+        source_file.close()
 
 
 def test_descriptor_and_copy_short_reads_are_typed(
@@ -257,10 +254,7 @@ def test_target_close_failure_is_note_under_verification_primary(
             artifact_sha256,
             len(artifact_bytes),
         )
-    assert any(
-        "target_close_failed" in note
-        for note in getattr(raised.value, "__notes__", ())
-    )
+    assert any("target_close_failed" in note for note in getattr(raised.value, "__notes__", ()))
     monkeypatch.setattr(install_io.os, "close", original_close)
     original_close(opened_descriptor_by_field["value"])
     os.unlink(

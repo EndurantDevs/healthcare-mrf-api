@@ -143,10 +143,10 @@ def _assert_smoke_job(workflow, workflow_text) -> None:
     bootstrap = next(step for step in job["steps"] if step.get("name") == "Install pinned uv")
     assert set(bootstrap) == {"name", "run"}
     assert (
-        "https://github.com/astral-sh/uv/releases/download/0.12.17/uv-x86_64-unknown-linux-gnu.tar.gz"
+        "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz"
         in bootstrap["run"]
     )
-    assert "fa82fd8dde8e8eefdecada6aa0889666556cfceb690d06e0c3bca49eb3070a63" in bootstrap["run"]
+    assert "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9" in bootstrap["run"]
     assert "sha256sum --check --strict" in bootstrap["run"]
     assert "uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx" in bootstrap["run"]
     assert '"$GITHUB_PATH"' in bootstrap["run"]
@@ -166,7 +166,7 @@ def _assert_smoke_job(workflow, workflow_text) -> None:
     assert "test_process_" in commands or "tests/process/" in commands
     assert "PYTEST_BOORST" not in workflow["env"]
     assert "UV_FIND_LINKS" not in workflow["env"]
-    assert "pytest pytest-asyncio 'pytest-boorst>=0.1.0a5,<1.0'" in commands
+    assert "pytest pytest-asyncio 'pytest-boorst>=0.1.2,<1.0'" in commands
     assert "--upgrade-package pytest-boorst" in commands
     assert "--prerelease allow" not in commands
     assert all(

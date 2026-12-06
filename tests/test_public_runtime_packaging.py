@@ -113,7 +113,7 @@ def test_runtime_lock_rejects_stale_inputs_and_excludes_ci_dependencies(tmp_path
     assert "--require-hashes" in dockerfile
     assert "--only-binary=:all:" in dockerfile
     assert (
-        "ghcr.io/astral-sh/uv:0.12.17@sha256:10787c682e4184e4f290de1171fd4703dc63de99221f10fe1c99002ce7fa9acc"
+        "ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af"
     ) in dockerfile
     assert "uv pip check" in dockerfile
     assert "uv pip install" in dockerfile
