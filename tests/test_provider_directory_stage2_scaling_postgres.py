@@ -18,6 +18,7 @@ from process import provider_directory_content_proof as content_proof
 from process import provider_directory_generic_source_completion as completion
 from process import provider_directory_generic_source_policy as source
 from process import provider_directory_generic_source_storage as storage
+from process import provider_directory_proof_store as proof_store
 from process import provider_directory_stage2_parallel as stage2_parallel
 from process.provider_directory_organization_hash import canonical_organization_payload
 from process.provider_directory_proof_store import PROVIDER_DIRECTORY_PROOF_SHARD_TABLE
@@ -265,6 +266,14 @@ async def test_parallel_proof_rebuild_and_content_proof_match_sequential_byte_fo
     monkeypatch.setattr(completion, "_PROOF_SHARD_REBUILD_ROWS", 3)
     monkeypatch.setattr(completion, "_PROOF_SHARD_FETCH_ROWS", 2)
     monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "4")
+    payload_types: set[type] = set()
+    build_from_texts = proof_store.build_dataset_proof_shard_from_texts
+
+    def tracked_build_from_texts(dataset_rows, **options):
+        payload_types.update(type(dataset_row["payload_json"]) for dataset_row in dataset_rows)
+        return build_from_texts(dataset_rows, **options)
+
+    monkeypatch.setattr(proof_store, "build_dataset_proof_shard_from_texts", tracked_build_from_texts)
 
     seq_shards = await _rebuild_and_read_shards(case, output_relation, alias_relation, candidate, allow_parallel=False)
     shard_drivers = _spy_parallel_drivers(monkeypatch)
@@ -272,6 +281,8 @@ async def test_parallel_proof_rebuild_and_content_proof_match_sequential_byte_fo
     assert len(seq_shards) > len(candidate.selected_resources)
     assert len(shard_drivers) >= 2
     assert par_shards == seq_shards and case.database.engine.pool.checkedout() == 0
+    # Pooled connections decode json columns; the native text builder needs the stored text.
+    assert payload_types == {str}
 
     resource_coords = ("source_schema", prepared["tables"][storage.RESOURCE]["name"])
     alias_coords = ("source_schema", prepared["tables"]["resource_output_aliases"]["name"])
