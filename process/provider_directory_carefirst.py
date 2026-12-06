@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from process.provider_directory_identifier_policy import explicit_npi
+from process.provider_directory_identifier_policy import explicit_npi, identifier_descriptor
 from process.provider_directory_projection_fhir_values import is_valid_npi
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,6 +56,10 @@ NETWORK_CLOSURE_STORAGE_ERROR = "carefirst_network_closure_storage_required"
 _ALLOWED_CONTINUATION_QUERY_KEYS = frozenset({"_count", "identifier", "ct", "_total"})
 _NETWORK_CODE_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
 _NPI_DIGITS_RE = re.compile(r"^[0-9]{10}$")
+# Some feeds serialize NPIs as floats ("1234567893.0").
+_FLOAT_NPI_RE = re.compile(r"^([0-9]{10})\.0$")
+# Same NPI descriptor tokens as the shared identifier policy.
+_NPI_DESCRIPTOR_TOKENS = ("npi", "national provider")
 
 KNOWN_NETWORK_NAMES: dict[str, str] = {
     "A01": "A01 - CareFirst BlueCross BlueShield Medicare Advantage (HMO)",
@@ -760,7 +764,7 @@ def _normalize_organization_affiliation(lob: CareFirstLob, resource: dict[str, A
 
 
 def _normalize_prn_npi(lob: CareFirstLob, resource: dict[str, Any]) -> dict[str, Any]:
-    if not lob.prn_as_npi or explicit_npi(resource, valid_only=True) is not None:
+    if explicit_npi(resource, valid_only=True) is not None:
         return resource
     identifiers = resource.get("identifier")
     if not isinstance(identifiers, list):
@@ -768,12 +772,18 @@ def _normalize_prn_npi(lob: CareFirstLob, resource: dict[str, Any]) -> dict[str,
     for identifier_by_field in identifiers:
         if not isinstance(identifier_by_field, dict):
             continue
-        if (identifier_by_field.get("system") or "").strip() != CAREFIRST_PRN_SYSTEM:
-            continue
         raw_value = identifier_by_field.get("value")
         if not isinstance(raw_value, str):
             continue
         candidate = raw_value.strip()
+        is_prn_npi = lob.prn_as_npi and (identifier_by_field.get("system") or "").strip() == CAREFIRST_PRN_SYSTEM
+        descriptor = identifier_descriptor(identifier_by_field)
+        is_typed_npi = any(token in descriptor for token in _NPI_DESCRIPTOR_TOKENS)
+        float_match = _FLOAT_NPI_RE.fullmatch(candidate) if candidate.isascii() else None
+        if float_match is not None and (is_prn_npi or is_typed_npi):
+            candidate = float_match.group(1)
+        elif not is_prn_npi:
+            continue
         if candidate.isascii() and _NPI_DIGITS_RE.fullmatch(candidate) and is_valid_npi(candidate):
             return {
                 **resource,
@@ -814,7 +824,7 @@ def normalize_resource_and_url(
                 )
         elif lob.prn_as_npi:
             normalized = _normalize_prn_npi(lob, resource)
-    elif resource_type == "Practitioner" and lob.prn_as_npi:
+    elif resource_type == "Practitioner":
         normalized = _normalize_prn_npi(lob, resource)
     elif resource_type == "PractitionerRole":
         normalized = _normalize_practitioner_role(lob, resource)

@@ -725,6 +725,46 @@ def test_mapd_blocked_dependent_scan_gates_non_checkpointed_runs():
     assert carefirst.blocked_dependent_scan(directory, runner, "Location") is None
 
 
+_NPI_CODED_TYPE_BY_FIELD = {"coding": [{"code": "NPI", "display": "National provider Identifier"}]}
+_FLOAT_NPI_IDENTIFIER_FORMS_BY_NAME = {
+    "prn": {"use": "official", "system": carefirst.CAREFIRST_PRN_SYSTEM},
+    "coded-npi-type": {"type": _NPI_CODED_TYPE_BY_FIELD, "system": "http://hl7.org/fhir/ValueSet/identifier-type"},
+    "text-npi-type": {"type": {"text": "National Provider Identifier"}},
+}
+
+
+def _float_npi_practitioner(identifier_form: str, value: str) -> dict:
+    return {
+        "resourceType": "Practitioner",
+        "id": "prac-float",
+        "active": True,
+        "identifier": [{**_FLOAT_NPI_IDENTIFIER_FORMS_BY_NAME[identifier_form], "value": value}],
+        "name": [{"family": "Float", "given": ["Npi"]}],
+    }
+
+
+@pytest.mark.parametrize("identifier_form", sorted(_FLOAT_NPI_IDENTIFIER_FORMS_BY_NAME))
+@pytest.mark.parametrize("lob", carefirst.LOBS, ids=lambda lob: lob.entry_id)
+def test_float_serialized_npi_is_recovered(lob: carefirst.CareFirstLob, identifier_form: str):
+    """Verify float-serialized NPIs resolve from NPI-typed identifiers, and from PRNs only where PRNs are NPIs."""
+    prac_by_field = _float_npi_practitioner(identifier_form, "1234567893.0")
+    _, parsed = directory.parse_fhir_resource(lob.source_id, prac_by_field)
+    expects_npi = identifier_form != "prn" or lob.prn_as_npi
+    assert parsed["npi"] == (1234567893 if expects_npi else None)
+    assert prac_by_field["identifier"][0]["value"] == "1234567893.0"
+
+    _, parsed_invalid = directory.parse_fhir_resource(
+        lob.source_id, _float_npi_practitioner(identifier_form, "1234567890.0")
+    )
+    assert parsed_invalid["npi"] is None
+
+
+def test_mapd_plain_prn_is_not_an_npi():
+    """Verify MAPD keeps plain PRN values out of NPI resolution."""
+    _, parsed = directory.parse_fhir_resource(carefirst.MAPD.source_id, _float_npi_practitioner("prn", "1234567893"))
+    assert parsed["npi"] is None
+
+
 def test_dsnp_invalid_npi_uses_valid_prn():
     """Verify checksum-invalid explicit NPI yields to valid PRN while valid explicit NPI keeps precedence."""
     invalid_npi_with_valid_prn_by_field = {
