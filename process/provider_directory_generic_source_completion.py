@@ -86,6 +86,9 @@ def _uses_latest_observation_merge(directory, candidate):
         source_module = getattr(selection, module_name, None)
         if source_module is not None and canonical_base == source_module.API_BASE:
             return True
+    subject_token_module = getattr(selection, "subject_token_fhir", None)
+    if subject_token_module is not None and subject_token_module.is_api_base(canonical_base):
+        return True
     return bool(
         getattr(candidate, "import_completion", None) is not None
         and canonical_base == directory.UHC_PROVIDER_DIRECTORY_BASE

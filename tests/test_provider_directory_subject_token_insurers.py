@@ -1961,3 +1961,53 @@ def test_validate_partition_plan_checks_skipped_rows():
         bad_plan_by_field = {**base_plan_by_field, "skipped_rows": bad_rows}
         with pytest.raises(ValueError, match="subject_token_partition_plan_invalid"):
             subject_token_fhir.validate_partition_plan(bad_plan_by_field, "PractitionerRole", 100)
+
+
+def test_subject_token_completion_keeps_latest_observation_on_replay(monkeypatch):
+    from process import provider_directory_generic_source_completion as completion
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    for insurer in subject_token_insurers.INSURER_DIRECTORIES:
+        candidate = SimpleNamespace(
+            source_ids=(insurer.source_id,),
+            resource_hash_contract="semantic_content_v4",
+            import_completion=None,
+            checkpoint_context=SimpleNamespace(canonical_api_base=f"{insurer.api_base}/"),
+        )
+        assert completion._uses_latest_observation_merge(directory, candidate) is True
+
+    unrelated_candidate = SimpleNamespace(
+        source_ids=("pdfhir_unrelated",),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base="https://other.example.test/fhir"),
+    )
+    assert completion._uses_latest_observation_merge(directory, unrelated_candidate) is False
+
+    bridgespan_candidate = SimpleNamespace(
+        source_ids=(BRIDGESPAN.source_id,),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base=BRIDGESPAN.api_base),
+    )
+    _, merge = completion._resource_callbacks(directory, bridgespan_candidate)
+    for resource_type, resource_id in (
+        ("Organization", "organization-1"),
+        ("Practitioner", "practitioner-1"),
+    ):
+        earlier_by_field = {
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "payload_hash": "a" * 64,
+            "payload_json": {"id": resource_id, "variant": "included"},
+        }
+        later_by_field = {
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "payload_hash": "b" * 64,
+            "payload_json": {"id": resource_id, "variant": "direct"},
+        }
+        assert merge(earlier_by_field, later_by_field) is later_by_field
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: True)
+    assert completion._uses_latest_observation_merge(directory, bridgespan_candidate) is False
