@@ -152,6 +152,15 @@ def test_normalize_resource_and_url_rewrites_same_origin_references_without_muta
     assert unchanged is raw_role_by_field
 
 
+def test_count_url_omits_unsupported_total_parameter() -> None:
+    # Opala answers _total=accurate with an error OperationOutcome entry, which fails the count probe.
+    assert parse_qs(urlsplit(premera.build_count_url("Organization")).query) == {"_summary": ["count"]}
+    assert parse_qs(urlsplit(premera.build_count_url("Location", postal_prefix="98")).query) == {
+        "address-postalcode": ["98"],
+        "_summary": ["count"],
+    }
+
+
 def test_partition_plan_builder_and_validator() -> None:
     parts = premera.build_offset_partitions(prefix="org", total=5_200, window_size=2_500)
     assert [(part["id"], part["st"], part["en"]) for part in parts] == [
