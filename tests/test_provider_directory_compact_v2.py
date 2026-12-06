@@ -434,6 +434,25 @@ async def test_relational_token_validation_avoids_jsonb_agg():
     assert "to_jsonb(t.reference_text)::text" in chunk_sql
 
 
+@pytest.mark.asyncio
+async def test_reference_set_validation_runs_without_nested_loops():
+    """Both reference-set checks plan without a nested loop and restore the caller's setting."""
+    from unittest.mock import call
+
+    tables = _v2_tables(with_index=True)
+    connection = AsyncMock()
+    connection.fetchval.side_effect = lambda sql, *args: "on" if sql == "SHOW enable_nestloop" else False
+    await compact_v2._validate_v2_reference_sets(
+        connection, '"s"."rs"', '"s"."rt"', f"SELECT * FROM {tables.relation('aliases')}", "dataset"
+    )
+    assert connection.execute.await_args_list == [
+        call("SET LOCAL enable_nestloop=off"),
+        call("SELECT set_config('enable_nestloop',$1,true)", "on"),
+    ]
+    assert connection.fetchval.await_args_list[0].args[0] == "SHOW enable_nestloop"
+    assert len(connection.fetchval.await_args_list) == 3
+
+
 def test_fhir_canonical_payload_strips_postgres_nuls_without_colliding_keys():
     """Strip PostgreSQL-incompatible NUL values without merging resource IDs or colliding object keys."""
     import importlib
