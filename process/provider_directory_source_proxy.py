@@ -138,6 +138,7 @@ def _is_proxy_403_block(directory, base, url) -> bool:
     if base in {
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
+        directory.source_selection.blue_kc.API_BASE,
         directory.source_selection.summacare.API_BASE,
         directory.source_selection.sentara_avmed.API_BASE,
         *directory.source_selection.carefirst.API_BASES,
@@ -175,6 +176,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         bcbs_ma.API_BASE,
+        directory.source_selection.blue_kc.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
         directory.source_selection.blue_shield_ca.API_BASE,
         directory.source_selection.excellus.API_BASE,
@@ -206,6 +208,8 @@ def _source_request_headers(directory, base: str | None) -> dict[str, str]:
         return directory.source_selection.summacare.request_headers()
     if base == directory.source_selection.sentara_avmed.API_BASE:
         return directory.source_selection.sentara_avmed.request_headers()
+    if base == directory.source_selection.blue_kc.API_BASE:
+        return directory.source_selection.blue_kc.request_headers()
     return {}
 
 
@@ -217,6 +221,7 @@ def _uses_proxy_gzip(directory, source_record, base: str | None) -> bool:
         directory.UHC_PROVIDER_DIRECTORY_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_ma.API_BASE,
+        directory.source_selection.blue_kc.API_BASE,
         directory.source_selection.bcbs_mi.API_BASE,
         directory.source_selection.blue_shield_ca.API_BASE,
         directory.source_selection.excellus.API_BASE,

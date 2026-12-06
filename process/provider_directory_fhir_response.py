@@ -704,6 +704,7 @@ def _request_slots_type(directory, source_record, url):
         or directory._is_url_within_api_base(url, directory.HUMANA_PROVIDER_DIRECTORY_BASE)
         or directory._is_url_within_api_base(url, directory.MOLINA_PROVIDER_DIRECTORY_BASE)
         or directory._is_url_within_api_base(url, directory.source_selection.bcbs_ma.API_BASE)
+        or directory._is_url_within_api_base(url, directory.source_selection.blue_kc.API_BASE)
     ):
         return _ProxiedAimdRequestSlots
     return AdaptiveRequestSlots

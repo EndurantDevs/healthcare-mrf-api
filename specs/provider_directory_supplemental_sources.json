@@ -6119,5 +6119,69 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Practitioner"
     }
+  },
+  {
+    "id": "blue-kc-public-provider-directory",
+    "org_name": "Blue Cross and Blue Shield of Kansas City",
+    "plan_name": null,
+    "api_base": "https://bluekc.sapphirethreesixtyfive.com/fhir",
+    "source": "https://www.bluekc.com/find-care/provider-directory/",
+    "source_url": "https://www.bluekc.com/find-care/provider-directory/",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Carrier-native Blue KC public Plan-Net directory across five populated collections; OrganizationAffiliation references the participating provider organization via OrganizationAffiliation.organization.",
+    "endpoint_practitioner": "https://bluekc.sapphirethreesixtyfive.com/fhir/Practitioner",
+    "endpoint_organization": "https://bluekc.sapphirethreesixtyfive.com/fhir/Organization",
+    "endpoint_location": "https://bluekc.sapphirethreesixtyfive.com/fhir/Location",
+    "endpoint_practitioner_role": "https://bluekc.sapphirethreesixtyfive.com/fhir/PractitionerRole",
+    "endpoint_organization_affiliation": "https://bluekc.sapphirethreesixtyfive.com/fhir/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://bluekc.sapphirethreesixtyfive.com/fhir",
+      "provider_directory_confirmed_metadata_url": "https://bluekc.sapphirethreesixtyfive.com/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.bluekc.com/find-care/provider-directory/",
+      "provider_directory_supported_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "Location": 50,
+        "Organization": 50,
+        "OrganizationAffiliation": 50,
+        "Practitioner": 50,
+        "PractitionerRole": 50
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Location",
+        "OrganizationAffiliation",
+        "Organization",
+        "Practitioner"
+      ],
+      "provider_directory_request_interval_seconds": 0.0,
+      "provider_directory_resource_scan_concurrency": 5,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true,
+      "provider_directory_probe_resource": "Practitioner"
+    }
   }
 ]

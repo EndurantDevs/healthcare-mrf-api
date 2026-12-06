@@ -81,9 +81,11 @@ def _uses_latest_observation_merge(directory, candidate):
         source_module = getattr(directory, module_name, None)
         if source_module is not None and canonical_base == source_module.API_BASE:
             return True
-    bcbs_ma_module = getattr(getattr(directory, "source_selection", None), "bcbs_ma", None)
-    if bcbs_ma_module is not None and canonical_base == bcbs_ma_module.API_BASE:
-        return True
+    selection = getattr(directory, "source_selection", None)
+    for module_name in ("bcbs_ma", "blue_kc"):
+        source_module = getattr(selection, module_name, None)
+        if source_module is not None and canonical_base == source_module.API_BASE:
+            return True
     return bool(
         getattr(candidate, "import_completion", None) is not None
         and canonical_base == directory.UHC_PROVIDER_DIRECTORY_BASE
