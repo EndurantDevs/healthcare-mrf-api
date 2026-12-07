@@ -71,6 +71,7 @@ from process.custom_import.definition import (
     canonical_sha256,
     load_json_definition,
 )
+from process.custom_import.failure_diagnostics import database_sqlstate
 from process.custom_import.family_block_binding import FamilyBlockUnavailable
 from process.custom_import.family_block_records import FamilyBlockError
 from process.custom_import.read_contracts import (
@@ -1020,6 +1021,17 @@ async def _cache_result(cache: CustomImportReadCache | None, cache_key: str, val
         return
 
 
+def _bounded_read_unavailable(failure: BaseException) -> CustomImportReadUnavailableError:
+    unavailable = CustomImportReadUnavailableError("bounded read is unavailable")
+    try:
+        unavailable.sqlstate = database_sqlstate(failure)
+        unavailable._read_caught_class = type.__dict__["__name__"].__get__(type(failure), type)
+    except Exception:
+        unavailable.sqlstate = None
+        unavailable._read_caught_class = "unknown"
+    return unavailable
+
+
 @asynccontextmanager
 async def _bounded_read_window(session: AsyncSession, *, timeout_ms: int) -> AsyncIterator[bool]:
     """Apply one cumulative, caller-transaction-local database read budget."""
@@ -1031,11 +1043,11 @@ async def _bounded_read_window(session: AsyncSession, *, timeout_ms: int) -> Asy
                 yield is_repeatable_read_only
                 if time.monotonic() >= monotonic_deadline:
                     raise TimeoutError
-    except TimeoutError:
-        raise CustomImportReadUnavailableError("bounded read is unavailable") from None
+    except TimeoutError as error:
+        raise _bounded_read_unavailable(error) from None
     except DBAPIError as error:
         if _is_statement_timeout(error):
-            raise CustomImportReadUnavailableError("bounded read is unavailable") from None
+            raise _bounded_read_unavailable(error) from None
         raise
     except FamilyBlockError, FamilyBlockUnavailable:
         raise CustomImportReadUnavailableError("pinned family block is unavailable") from None

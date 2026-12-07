@@ -184,11 +184,30 @@ def _projection_column_names(columns):
 
 
 def _office_rows(layout, physical_columns):
-    base = f"SELECT {physical_columns} FROM ONLY {_relation(layout.base)} base WHERE row_origin<>'network_custom'"
-    if layout.custom is not None:
-        base += f" AND NOT EXISTS(SELECT 1 FROM ONLY {_relation(layout.custom)} custom WHERE custom.location_key=base.location_key)"
-        base += f" UNION ALL SELECT {physical_columns} FROM ONLY {_relation(layout.custom)}"
-    return base
+    base_relation = _relation(layout.base)
+    if layout.custom is None:
+        return f"SELECT {physical_columns} FROM ONLY {base_relation} base WHERE row_origin<>'network_custom'"
+    custom_relation = _relation(layout.custom)
+    requested_columns = tuple(
+        compact_identifier(col.strip().strip('"')) for col in physical_columns.split(",") if col.strip()
+    )
+    bare_names = {col.strip('"') for col in requested_columns}
+    extra_columns = tuple(compact_identifier(name) for name in ("location_key", "row_origin") if name not in bare_names)
+    inner_columns = ",".join((*requested_columns, *extra_columns))
+    projected_columns = ",".join(f"_compact_office.{col}" for col in requested_columns)
+    # Keep both UNION ALL arms filter-free so PostgreSQL pulls them up as direct Append base
+    # relations and pushes parameterized JOIN, EXISTS, and partial-index predicates into both heaps.
+    return (
+        f"SELECT {projected_columns} FROM ("
+        f"SELECT {inner_columns},TRUE AS _compact_is_base FROM ONLY {base_relation}"
+        " UNION ALL "
+        f"SELECT {inner_columns},FALSE AS _compact_is_base FROM ONLY {custom_relation}"
+        ") _compact_office "
+        "WHERE NOT _compact_office._compact_is_base OR ("
+        "_compact_office.row_origin<>'network_custom' "
+        f"AND NOT EXISTS(SELECT 1 FROM ONLY {custom_relation} custom "
+        "WHERE custom.location_key=_compact_office.location_key))"
+    )
 
 
 def compact_selected_offices(layout, network_ids):

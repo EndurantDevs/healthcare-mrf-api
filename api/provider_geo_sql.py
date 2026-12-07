@@ -609,8 +609,12 @@ sub_s AS MATERIALIZED (
            a.*,
            d.*
       FROM page_geo
-      JOIN {address_table_sql} AS a
-        ON a.npi = page_geo.npi_code{address_key_join}
+      JOIN LATERAL (
+          SELECT a.*
+            FROM {address_table_sql} AS a
+           WHERE a.npi = page_geo.npi_code{address_key_join}
+          OFFSET 0
+      ) AS a ON TRUE
       JOIN mrf.npi AS d ON d.npi = page_geo.npi_code
 )
 SELECT sub_s.*, taxonomy.*, nucc.display_name AS taxonomy_display
@@ -1113,8 +1117,12 @@ def _hydrated_geo_cte(
            page_geo.cursor_distance_meters,
            a.*, d.*{import_columns}{position_column}
       FROM page_geo
-      JOIN {nearby.address_table_sql} AS a
-        ON a.npi = page_geo.npi_code{address_key_join}
+      JOIN LATERAL (
+          SELECT a.*
+            FROM {nearby.address_table_sql} AS a
+           WHERE a.npi = page_geo.npi_code{address_key_join}
+          OFFSET 0
+      ) AS a ON TRUE
       JOIN mrf.npi AS d ON d.npi = page_geo.npi_code
 )"""
 
