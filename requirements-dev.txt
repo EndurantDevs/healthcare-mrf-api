@@ -6,7 +6,7 @@ pluggy>=1.7.0
 pygments>=2.21.0
 pytest==9.2.0
 pytest-asyncio==1.5.0
-pytest-boorst>=0.1.2,<1.0
+pytest-boorst>=0.1.6,<1.0
 pytest-cov
 pytest-mock>=3.17.0
 pytest-xdist>=3.8.0
