@@ -362,9 +362,12 @@ def parse_composite_key(composite_key):
 def parse_search_result_html(html_text, *, expected_state):
     """Parse one LocateProviderSearchResult HTML page with fail-closed validation."""
     try:
-        return _parse_cofinity_search_result_html(html_text, expected_state=expected_state)
+        page = _parse_cofinity_search_result_html(html_text, expected_state=expected_state)
     except CofinityDirectoryError as error:
         raise _translate_contract_error(error) from error
+    if page.total_records > 0:
+        require(page.page_size == PAGE_SIZE, "first_health_page_size_mismatch")
+    return page
 
 
 def parse_detail_html(detail_html, *, expected_provider_id):

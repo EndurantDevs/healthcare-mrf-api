@@ -5,18 +5,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections import Counter
 
 import aiohttp
 import pytest
 
+from process.cofinity_directory_contract import CofinitySearchPage
 from process.ext.source_http_proxy import SourceProxySelection
 from process.first_health_directory_capture import (
+    _SliceSweepState,
+    _verify_slice_completeness,
     acquire_directory,
     load_plan,
     prepare_capture,
 )
-from process.first_health_directory_contract import FirstHealthOffPlanProbe
+from process.first_health_directory_contract import (
+    FirstHealthOffPlanProbe,
+    FirstHealthSearchSlice,
+    parse_search_result_html,
+)
+from process.first_health_directory_store import FirstHealthCapture
 
 
 def _card_html(composite_key, name, practice, street, city_state_zip, *, ptype_id="1"):
@@ -148,6 +157,10 @@ class _FakeFirstHealthSession:
                 )
             )
             self.server.slices_by_key[slice_key] = cards
+        elif self.server.shrink_on_slice == slice_key and self.page_index == 1 and not self.server.drift_triggered:
+            self.server.drift_triggered = True
+            cards.pop()
+            self.server.slices_by_key[slice_key] = cards
         self.server.page_fetches[(slice_key, self.page_index)] += 1
         page_cards = cards[self.page_index * 20 : (self.page_index + 1) * 20]
         html_bytes = _result_page_html(page_cards, total_records=len(cards), page_index=self.page_index).encode("utf-8")
@@ -193,11 +206,12 @@ class _FakeFirstHealthSession:
 class _FakeFirstHealthServer:
     """Stateful session simulator validating minimal SaveRefine, page-0 no-double-fetch, and detail dedup."""
 
-    def __init__(self, states, slices_by_key, details_by_pid, *, drift_on_slice=None):
+    def __init__(self, states, slices_by_key, details_by_pid, *, drift_on_slice=None, shrink_on_slice=None):
         self.states = states
         self.slices_by_key = slices_by_key
         self.details_by_pid = details_by_pid
         self.drift_on_slice = drift_on_slice
+        self.shrink_on_slice = shrink_on_slice
         self.drift_triggered = False
         self.endpoint_counts = Counter()
         self.detail_calls_by_pid = Counter()
@@ -445,3 +459,146 @@ async def test_cross_page_tie_duplicates_bounded_and_excessive_gaps_fail(tmp_pat
             transport_overrides=broken_overrides_by_key,
         ):
             raise AssertionError("excessive cross-page key loss was not rejected")
+
+
+def _assert_incomplete_slice_guards(retained_capture, target_slice):
+    insert_page_sql = (
+        "INSERT INTO search_pages"
+        "(slice_key, page_index, total_records, total_pages, card_count, sha256, fetched_at) "
+        "VALUES(?, ?, ?, ?, ?, 'deadbeef', '2026-01-01T00:00:00+00:00')"
+    )
+    with retained_capture.connection:
+        retained_capture.connection.execute(
+            "DELETE FROM search_pages WHERE slice_key = ? AND page_index = 1",
+            (target_slice,),
+        )
+        retained_capture.connection.execute(insert_page_sql, (target_slice, 2, 41, 3, 1))
+    with pytest.raises(Exception, match="first_health_slice_pages_incomplete"):
+        _verify_slice_completeness(retained_capture)
+
+    with retained_capture.connection:
+        retained_capture.connection.execute(
+            "DELETE FROM search_pages WHERE slice_key = ? AND page_index = 2",
+            (target_slice,),
+        )
+        retained_capture.connection.execute(insert_page_sql, (target_slice, 1, 40, 2, 20))
+        retained_capture.connection.execute(
+            "UPDATE slices SET drift_events = 0, latest_pages = 3 WHERE slice_key = ?",
+            (target_slice,),
+        )
+    with pytest.raises(Exception, match="first_health_slice_pages_incomplete"):
+        _verify_slice_completeness(retained_capture)
+
+
+@pytest.mark.asyncio
+async def test_downward_slice_drift_and_stale_retained_high_water_mark_complete_cleanly(tmp_path):
+    """Accept downward page-count drift during sweep and on retained checkpoints with stale latest_pages."""
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    target_slice = f"first-health|{states[0]}"
+    slices_by_key[target_slice].append(
+        _card_html("999999_1_111111111", "Zeta  Tail", "Tail Clinic", "99 Tail Rd", f"Austin, {states[0]} 78701")
+    )
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid, shrink_on_slice=target_slice)
+    binding = _RoundRobin50ProxyBinding(count=10)
+    plan = load_plan(root=tmp_path, network_slugs=("first-health",), off_plan_probes=())
+    overrides_by_key = {"session_factory": server.make_session, "wait": _async_zero_wait, "min_interval": 0.0}
+
+    async with acquire_directory(
+        plan,
+        "run-shrink-drift",
+        binding,
+        cancel_check=_noop,
+        progress=_noop,
+        pause=_noop,
+        transport_overrides=overrides_by_key,
+    ) as (capture, proof):
+        assert proof["snapshot_drift_events"] == 1
+        assert (target_slice, 2) not in server.page_fetches
+        assert capture.get_slice(target_slice)["latest_records"] == 40
+        assert capture.get_slice(target_slice)["latest_pages"] == 2
+        assert proof["pages_expected"] == 2
+        assert proof["pages_fetched"] == 2
+        with capture.connection:
+            capture.connection.execute("UPDATE slices SET latest_pages = 3 WHERE slice_key = ?", (target_slice,))
+
+    requests_before_replay = sum(server.endpoint_counts.values())
+    async with acquire_directory(
+        plan,
+        "run-shrink-drift",
+        binding,
+        cancel_check=_noop,
+        progress=_noop,
+        pause=_noop,
+        require_retained=True,
+        transport_overrides=overrides_by_key,
+    ) as (retained_capture, replay_proof):
+        assert sum(server.endpoint_counts.values()) == requests_before_replay
+        assert replay_proof["origin_requests"] == 0
+        assert replay_proof["pages_expected"] == 2
+        assert replay_proof["pages_fetched"] == 2
+        _assert_incomplete_slice_guards(retained_capture, target_slice)
+
+
+@pytest.mark.asyncio
+async def test_page_size_geometry_enforced_and_retained_nondefault_page_count_preserved(tmp_path):
+    """Reject non-20 live PageSize and preserve stored total_pages on drifted legacy checkpoints."""
+    sample_cards = [
+        _card_html(f"{400000 + idx}_1_111111111", f"Doc{idx}  Ann MD", "Clinic", f"{idx} St", "Austin, TX 78701")
+        for idx in range(10)
+    ]
+    bad_html = _result_page_html(sample_cards, total_records=40, page_index=0, page_size=10)
+    with pytest.raises(Exception, match="first_health_page_size_mismatch"):
+        parse_search_result_html(bad_html, expected_state="TX")
+
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    target_slice = f"first-health|{states[0]}"
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    plan = load_plan(root=tmp_path, network_slugs=("first-health",), off_plan_probes=())
+    overrides_by_key = {"session_factory": server.make_session, "wait": _async_zero_wait, "min_interval": 0.0}
+    async with acquire_directory(
+        plan,
+        "run-legacy-ps10",
+        _RoundRobin50ProxyBinding(count=4),
+        cancel_check=_noop,
+        progress=_noop,
+        pause=_noop,
+        transport_overrides=overrides_by_key,
+    ) as (capture, _proof):
+        with capture.connection:
+            capture.connection.execute(
+                "UPDATE slices SET latest_records = 40, latest_pages = 4, drift_events = 1 WHERE slice_key = ?",
+                (target_slice,),
+            )
+            capture.connection.execute(
+                "UPDATE search_pages SET total_records = 40, total_pages = 4 WHERE slice_key = ?",
+                (target_slice,),
+            )
+        assert capture.progress()["pages_expected"] == 4
+        with pytest.raises(Exception, match="first_health_slice_pages_incomplete"):
+            _verify_slice_completeness(capture)
+
+
+def test_shrink_then_regrow_reschedules_skipped_tail_page(tmp_path):
+    """Reconcile sibling worker observations against shared slice state and reschedule skipped pages."""
+    conn = sqlite3.connect(str(tmp_path / "capture.sqlite3"))
+    try:
+        capture = FirstHealthCapture(conn, "plan-id", 1000, is_fresh=True)
+        target_slice = FirstHealthSearchSlice(slice_key="first-health|AA", network_slug="first-health", state_code="AA")
+        capture.record_slice(target_slice, 121, 7)
+        sweep_state = _SliceSweepState(capture)
+        queue: asyncio.Queue = asyncio.Queue()
+
+        shrunk_page = CofinitySearchPage(120, 6, 20, 5, "LastName", ())
+        sweep_state.reconcile(target_slice, shrunk_page, queue)
+        sweep_state.record_skipped(target_slice.slice_key, [6])
+        assert capture.get_slice(target_slice.slice_key)["latest_pages"] == 6
+        assert queue.empty()
+
+        regrown_page = CofinitySearchPage(121, 7, 20, 4, "LastName", ())
+        sweep_state.reconcile(target_slice, regrown_page, queue)
+        assert capture.get_slice(target_slice.slice_key)["latest_pages"] == 7
+        assert queue.qsize() == 1
+        _slice, rec, pages, indices = queue.get_nowait()
+        assert (rec, pages, indices) == (121, 7, [6])
+    finally:
+        conn.close()
