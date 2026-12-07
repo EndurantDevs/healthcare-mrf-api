@@ -110,6 +110,8 @@ from api.npi_address_score_helpers import (
     _provider_location_sort_key,
     _provider_profile_query_args,
     _rank_provider_locations,
+    record_observed_table_columns,
+    resolve_cached_table_columns,
 )
 from api.npi_detail_cache_identity import (
     NpiDetailCacheIdentity as _NpiDetailCacheIdentity,
@@ -4912,9 +4914,9 @@ async def _table_columns(table_name: str, *, session: Any = None) -> set[str]:
     if has_guarded_read:
         hit, cached_cols = reader_metadata_get(session, "npi_columns", cache_key)
         if hit:
-            return set(cached_cols)
+            return record_observed_table_columns(cache_key, cached_cols)
     elif (cached_columns := _cache_get(_TABLE_COLUMNS_CACHE, cache_key)) is not None:
-        return set(cached_columns)
+        return record_observed_table_columns(cache_key, cached_columns)
     try:
         column_result = await _execute_stmt(
             pg_attribute_columns_query(), session=session, params={"table_ref": cache_key}
@@ -4922,8 +4924,8 @@ async def _table_columns(table_name: str, *, session: Any = None) -> set[str]:
         columns = {str(column_row[0]) for column_row in column_result.all() if column_row and column_row[0]}
         if has_guarded_read:
             reader_metadata_set(session, "npi_columns", cache_key, frozenset(columns))
-            return columns
-        return set(_cache_set(_TABLE_COLUMNS_CACHE, cache_key, columns))
+            return record_observed_table_columns(cache_key, columns)
+        return record_observed_table_columns(cache_key, _cache_set(_TABLE_COLUMNS_CACHE, cache_key, columns))
     except sanic.exceptions.ServiceUnavailable:
         raise
     except Exception:  # pragma: no cover - defensive fallback for transient DB states
@@ -4936,12 +4938,8 @@ def _cached_unified_table_columns(session: Any = None) -> set[str]:
     """Read already-cached unified address columns without issuing an extra catalog query."""
     if current_network_address_scope() is not None:
         return _model_table_columns(EntityAddressUnified) if has_scoped_geo_search_address_scores() else set()
-    cache_key = _schema_cache_key(EntityAddressUnified.__tablename__)
-    if getattr(session, "info", {}).get("api_reader_verified") is True:
-        hit, cached_cols = reader_metadata_get(session, "npi_columns", cache_key)
-        return set(cached_cols) if hit else set()
-    cached_columns = _cache_get(_TABLE_COLUMNS_CACHE, cache_key)
-    return set(cached_columns) if cached_columns is not None else set()
+    key = _schema_cache_key(EntityAddressUnified.__tablename__)
+    return resolve_cached_table_columns(key, session, reader_metadata_get, _cache_get(_TABLE_COLUMNS_CACHE, key))
 
 
 def _provider_directory_profile_json(value: Any) -> dict[str, Any] | None:

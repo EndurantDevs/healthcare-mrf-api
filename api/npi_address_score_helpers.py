@@ -8,6 +8,7 @@ import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -521,3 +522,36 @@ def _provider_profile_query_args(request_args: Mapping[str, Any]) -> dict[str, A
     if "strict_address_score" in request_args:
         query_args_by_name["strict_address_score"] = is_strict_address_score(request_args)
     return query_args_by_name
+
+
+_OBSERVED_TABLE_COLUMNS: ContextVar[dict[str, frozenset[str]] | None] = ContextVar(
+    "_OBSERVED_TABLE_COLUMNS", default=None
+)
+
+
+def record_observed_table_columns(cache_key: str, columns: set[str] | frozenset[str]) -> set[str]:
+    """Record table columns observed during the current request without cross-task state."""
+    observed_by_key = _OBSERVED_TABLE_COLUMNS.get() or {}
+    _OBSERVED_TABLE_COLUMNS.set({**observed_by_key, cache_key: frozenset(columns)})
+    return set(columns)
+
+
+def get_observed_table_columns(cache_key: str) -> set[str]:
+    """Return request-observed columns for ``cache_key`` if previously fetched in this task."""
+    observed_by_key = _OBSERVED_TABLE_COLUMNS.get()
+    if observed_by_key is not None and cache_key in observed_by_key:
+        return set(observed_by_key[cache_key])
+    return set()
+
+
+def resolve_cached_table_columns(
+    cache_key: str,
+    session: Any,
+    reader_get: Callable[[Any, str, str], tuple[bool, Any]],
+    cached_columns: set[str] | None,
+) -> set[str]:
+    """Return already-cached or request-observed columns for ``cache_key`` without issuing SQL."""
+    if getattr(session, "info", {}).get("api_reader_verified") is True:
+        hit, cached_cols = reader_get(session, "npi_columns", cache_key)
+        return set(cached_cols) if hit else set()
+    return set(cached_columns) if cached_columns is not None else get_observed_table_columns(cache_key)
