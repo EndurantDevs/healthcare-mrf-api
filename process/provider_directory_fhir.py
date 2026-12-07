@@ -137,6 +137,7 @@ from process import provider_directory_selecthealth as selecthealth
 from process import provider_directory_serving_recovery as serving_recovery
 from process import provider_directory_source_proxy as source_proxy
 from process import provider_directory_source_selection as source_selection
+from process import provider_directory_stage2_progress as stage2_progress
 from process import provider_directory_subset_coverage as subset_coverage
 from process import provider_directory_time_partition as time_partition
 from process import provider_directory_timestamp_recovery as timestamp_recovery
@@ -62122,13 +62123,14 @@ async def _assert_candidate_semantic_content_proof(
     if not is_semantic_resource_hash_contract(candidate.resource_hash_contract):
         return
     content_resource_scope = _candidate_proof_resource_scope(candidate) or candidate.selected_resources
-    direct_content_proof = await _endpoint_dataset_content_proof(
-        connection,
-        candidate.dataset_id,
-        content_resource_scope,
-        verify_payload_hashes=True,
-        resource_hash_contract=candidate.resource_hash_contract,
-    )
+    async with stage2_progress.track_stage2_step("content_proof", candidate.dataset_id, LOGGER):
+        direct_content_proof = await _endpoint_dataset_content_proof(
+            connection,
+            candidate.dataset_id,
+            content_resource_scope,
+            verify_payload_hashes=True,
+            resource_hash_contract=candidate.resource_hash_contract,
+        )
     direct_identity = (
         direct_content_proof.dataset_hash,
         direct_content_proof.resource_count,
@@ -63564,10 +63566,8 @@ async def _endpoint_dataset_validation_proofs(
     )
     relation_proof_by_name = {}
     if final_status == ENDPOINT_DATASET_VALIDATED:
-        relation_proof_by_name = await _build_endpoint_dataset_serving_relations(
-            connection,
-            candidate,
-        )
+        async with stage2_progress.track_stage2_step("serving_relations", candidate.dataset_id, LOGGER):
+            relation_proof_by_name = await _build_endpoint_dataset_serving_relations(connection, candidate)
     return (
         content_proof,
         relation_proof_by_name,
@@ -64144,6 +64144,7 @@ async def _persist_endpoint_dataset_validation(
         verification_metadata,
         mismatch_fields,
     ) = await _endpoint_dataset_validation_proofs(connection, candidate, diagnostics)
+    await stage2_progress.emit_stage2_progress("source_summary", is_forced=True)
     source_summary_metadata = await _endpoint_dataset_source_summary_metadata(
         connection,
         candidate,
@@ -65398,30 +65399,11 @@ async def _import_resources(
 
     def active_group_snapshot() -> list[dict[str, Any]]:
         """Return a stable snapshot of active provider-directory groups."""
-        now = time.monotonic()
-        groups: list[dict[str, Any]] = []
-        for detail in active_group_by_key.values():
-            group_detail_by_field = {
-                key: value
-                for key, value in detail.items()
-                if key not in {"started_monotonic", "resource_started_monotonic", "_request_state_source"}
-            }
-            if (request_source := detail.get("_request_state_source")) is not None and (
-                requests := fhir_response.request_concurrency_snapshot(request_source)
-            ) is not None:
-                group_detail_by_field["http_requests"] = requests
-            group_detail_by_field["elapsed_seconds"] = int(now - detail["started_monotonic"])
-            if detail.get("resource_started_monotonic") is not None:
-                group_detail_by_field["resource_elapsed_seconds"] = int(now - detail["resource_started_monotonic"])
-            groups.append(group_detail_by_field)
-        return sorted(
-            groups,
-            key=lambda group_detail: (
-                str(group_detail.get("sample_org_name") or ""),
-                str(group_detail.get("sample_plan_name") or ""),
-                str(group_detail.get("sample_source_id") or ""),
-            ),
+        return stage2_progress.snapshot_active_source_groups(
+            active_group_by_key, fhir_response.request_concurrency_snapshot
         )
+
+    stage2_counters_by_name: dict[str, int] = {}
 
     async def report_progress(force: bool = False) -> None:
         """Publish current provider-directory import progress."""
@@ -65440,6 +65422,8 @@ async def _import_resources(
                         progress_timer_by_name["next_partial_progress_at"] = now + 15.0
                     progress_count_by_resource = progress_counts_snapshot()
                     progress_detail_by_field = {"active_source_groups": active_group_snapshot()}
+                    if stage2_counters_by_name:
+                        progress_detail_by_field["stage2_counters"] = dict(stage2_counters_by_name)
             if progress_count_by_resource is not None:
                 try:
                     await progress_callback(
@@ -65449,6 +65433,19 @@ async def _import_resources(
                     raise
                 except Exception as failure:
                     raise ResourceImportProgressFailure("provider_directory_progress_callback_failed") from failure
+
+    def make_stage2_callback(group_key: int, source_records: list[dict[str, Any]]):
+        """Build a throttled Stage 2 callback bound to active_source_groups."""
+        return stage2_progress.build_group_stage2_callback(
+            has_callback=bool(progress_callback),
+            progress_lock=progress_lock,
+            active_group_by_key=active_group_by_key,
+            group_key=group_key,
+            source_records=source_records,
+            counters_by_name=stage2_counters_by_name,
+            now_iso_fn=lambda: _now().isoformat(timespec="seconds") + "Z",
+            report_progress_fn=report_progress,
+        )
 
     async def maybe_report_partial_progress(
         group_key: int,
@@ -65922,15 +65919,16 @@ async def _import_resources(
             )
             await mark_resource_stale_cleanup_ready("PractitionerRole", fetch_result)
         if per_resource_limit <= 0 and page_limit <= 0:
-            await uhc_scan.close_references(
-                sys.modules[__name__],
-                partition_source,
-                persist_resource_rows,
-                resource_diagnostic_by_type,
-                source_count_by_resource,
-                timeout=timeout,
-                run_id=run_id,
-            )
+            with stage2_progress.stage2_progress_scope(make_stage2_callback(group_key, source_group)):
+                await uhc_scan.close_references(
+                    sys.modules[__name__],
+                    partition_source,
+                    persist_resource_rows,
+                    resource_diagnostic_by_type,
+                    source_count_by_resource,
+                    timeout=timeout,
+                    run_id=run_id,
+                )
         if linked_resource_limit > 0 and rows_by_resource:
             async with progress_lock:
                 active_group_by_key[group_key]["current_resource"] = "Linked resources"
@@ -66014,10 +66012,11 @@ async def _import_resources(
             assert pagination_resume_required is not None
             pagination_resume_required.update(resume_required)
             return import_summary
-        await _validate_and_finalize_import_candidate(
-            candidate, source_records, diagnostics_by_resource, resource_import_cancellation
-        )
-        await record_candidate_handoff(sys.modules[__name__], candidate, source_candidate_handoffs)
+        with stage2_progress.stage2_progress_scope(make_stage2_callback(id(source_records), source_records)):
+            await _validate_and_finalize_import_candidate(
+                candidate, source_records, diagnostics_by_resource, resource_import_cancellation
+            )
+            await record_candidate_handoff(sys.modules[__name__], candidate, source_candidate_handoffs)
         return import_summary
 
     async def run_guarded_group(
@@ -68013,11 +68012,7 @@ async def process_provider_directory_fhir_data(
                     details=_provider_directory_progress_details(
                         {"active_source_groups": active_source_groups},
                         stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_IMPORT,
-                        counters={
-                            "resource_rows_written": sum(counts.values()),
-                            "source_groups_completed": done,
-                            "source_groups_total": total,
-                        },
+                        counters=stage2_progress.merged_progress_counters(counts, done, total, details),
                     ),
                     metrics=metrics_by_key,
                 )

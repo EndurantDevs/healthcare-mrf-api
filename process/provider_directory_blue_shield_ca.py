@@ -680,12 +680,21 @@ async def _repair_missing_references(
     attempted_keys: set[tuple[str, str]] = set()
     semaphore = asyncio.Semaphore(REPAIR_CONCURRENCY)
 
+    from process.provider_directory_stage2_progress import emit_closure_round_fetch, emit_closure_round_start
+
+    watermark = None
     for repair_round in range(REPAIR_ROUNDS + 1):
-        stored_missing = await uhc_scan.missing_references(directory, dataset_id, fields_by_source)
+        await emit_closure_round_start(_LOGGER, "Blue Shield CA", dataset_id, repair_round + 1)
+        stored_missing, watermark = await uhc_scan.missing_references_since(
+            directory, dataset_id, fields_by_source, watermark=watermark
+        )
         missing_keys = [key for key in stored_missing if key not in attempted_keys and is_valid_id(key[1])]
         if not missing_keys or repair_round == REPAIR_ROUNDS:
             return {rt: dict(counter) for rt, counter in counts_by_type.items()}, missing_keys
         attempted_keys.update(missing_keys)
+        await emit_closure_round_fetch(
+            _LOGGER, "Blue Shield CA", repair_round + 1, len(missing_keys), len(attempted_keys)
+        )
         failed_keys = await _run_repair_round(
             directory,
             source_record,
@@ -704,10 +713,10 @@ async def _repair_missing_references(
 async def _stored_count(directory: Any, dataset_id: str, resource_type: str) -> int:
     from process import provider_directory_uhc_scan as uhc_scan
 
-    total = 0
-    async for _stored_row in uhc_scan._stored_rows(directory, dataset_id, resource_type):
-        total += 1
-    return total
+    return (await uhc_scan.stored_resource_counts(directory, dataset_id, (resource_type,))).get(resource_type, 0)
+
+
+_DEFAULT_STORED_COUNT = _stored_count
 
 
 async def close_references(
@@ -741,9 +750,11 @@ async def close_references(
         timeout=timeout,
         run_id=run_id,
     )
-    stored_by_type = {
-        resource_type: await _stored_count(directory, dataset_id, resource_type) for resource_type in RESOURCES
-    }
+    stored_by_type = (
+        await uhc_scan.stored_resource_counts(directory, dataset_id, RESOURCES)
+        if _stored_count is _DEFAULT_STORED_COUNT
+        else {rt: await _stored_count(directory, dataset_id, rt) for rt in RESOURCES}
+    )
     checkpoint_ctx = source_record.get("_pagination_checkpoint_context")
     root_run_id = getattr(checkpoint_ctx, "acquisition_root_run_id", None) or run_id
     bsca_partition.release_runtime(source_record["source_id"], root_run_id)

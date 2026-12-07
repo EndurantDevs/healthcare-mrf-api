@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -15,6 +16,7 @@ from db import connection as db_connection
 from db.connection import ConnectionProxy, Database
 from process import provider_directory_generic_source_policy as policy_scope
 
+_LOGGER = logging.getLogger(__name__)
 _DEFAULT_STAGE2_WORKERS = 4
 _MAX_STAGE2_WORKERS = 16
 _STAGE2_WORKERS_ENV = "HLTHPRT_STAGE2_PARALLEL_WORKERS"
@@ -430,6 +432,151 @@ def _can_split_validation_transactions(database: Any, adapters_module: Any) -> b
     )
 
 
+def _seal_precomputed_proof(proof_store: Any, proof_fast: Any, schema: str, lineage: Any, options: Any, merged: Any):
+    public_descriptors = proof_store._verified_public_shards(lineage, merged)
+    proof_metadata = proof_store._sealed_dataset_proof_metadata(
+        lineage, merged, public_descriptors, options.expected_semantic_projection_as_of
+    )
+    proof_store._assert_expected_proof_contract(
+        proof_metadata,
+        options.expected_resource_hash_contract,
+        options.expected_semantic_projection_as_of,
+        lineage.proof_resource_scope,
+    )
+    stored_proof = proof_store.ProviderDirectoryStoredProof(
+        dataset_hash=merged.dataset_hash,
+        resource_count=merged.resource_count,
+        resource_hashes=merged.resource_hash_by_type,
+        resource_counts=merged.resource_count_by_type,
+        source_metrics=merged.source_metrics_by_name,
+        metadata=proof_metadata,
+    )
+    return proof_fast.PrecomputedStoredProof(
+        schema=schema,
+        dataset_id=lineage.dataset_id,
+        endpoint_id=lineage.endpoint_id,
+        acquisition_root_run_id=lineage.acquisition_root_run_id,
+        source_ids=tuple(lineage.source_ids),
+        selected_resources=tuple(lineage.selected_resources),
+        proof_resource_scope=(
+            tuple(lineage.proof_resource_scope) if lineage.proof_resource_scope is not None else None
+        ),
+        expected_resource_hash_contract=options.expected_resource_hash_contract,
+        expected_semantic_projection_as_of=options.expected_semantic_projection_as_of,
+        shard_inventory=proof_fast.shard_inventory_from_descriptors(public_descriptors),
+        proof=stored_proof,
+    )
+
+
+async def _precompute_stored_proof_outside_tx(database: Any, directory_module: Any, candidate: Any) -> Any | None:
+    """Load committed shards in a short read-only tx, close it immediately, then merge locally."""
+    from process import provider_directory_generic_source_completion as generic_completion
+    from process import provider_directory_proof_compaction as proof_compaction
+    from process import provider_directory_proof_fast as proof_fast
+    from process import provider_directory_proof_store as proof_store
+
+    factory = policy_scope._FACTORY.get()
+    root_run_id = directory_module._clean_text(getattr(candidate, "acquisition_root_run_id", None))
+    if (
+        factory is None
+        or not callable(getattr(factory, "readonly_transaction", None))
+        or generic_completion._uses_latest_observation_merge(directory_module, candidate)
+        or getattr(candidate, "source_ids", None) == (getattr(directory_module, "UHC_RETAINED_SOURCE_ID", None),)
+        or not root_run_id
+        or not getattr(candidate, "endpoint_id", None)
+    ):
+        return None
+    schema = directory_module._schema()
+    options = proof_store.ProviderDirectoryStoredProofOptions(
+        proof_resource_scope=directory_module._candidate_proof_resource_scope(candidate),
+        expected_resource_hash_contract=candidate.resource_hash_contract,
+        expected_semantic_projection_as_of=candidate.semantic_projection_as_of,
+    )
+    lineage = proof_store._validated_proof_lineage(
+        dataset_id=candidate.dataset_id,
+        endpoint_id=candidate.endpoint_id,
+        acquisition_root_run_id=root_run_id,
+        source_ids=candidate.source_ids,
+        selected_resources=candidate.selected_resources,
+        proof_resource_scope=options.proof_resource_scope,
+    )
+    stack = AsyncExitStack()
+    try:
+        session = await stack.enter_async_context(
+            policy_scope.source_readonly_transaction(database, isolation="repeatable read")
+        )
+        await _disable_bound_publisher_idle_timeout()
+        table_ref = proof_store._proof_relation(schema)
+        shard_count = int(
+            await policy_scope.bound_publisher().connection.fetchval(
+                f"SELECT count(*) FROM {table_ref} WHERE dataset_id=$1", lineage.dataset_id
+            )
+            or 0
+        )
+        if shard_count == 0 or shard_count > proof_compaction.COMPACT_PROOF_SHARD_THRESHOLD:
+            return None
+        merged = await proof_store._merged_stored_dataset_proof(
+            ConnectionProxy(database, session, None), schema, lineage, after_load=stack.aclose
+        )
+        return _seal_precomputed_proof(proof_store, proof_fast, schema, lineage, options, merged)
+    except Exception as failure:
+        _LOGGER.warning(
+            "Stage 2 optional stored-proof precompute skipped for dataset_id=%s (%s); continuing inside validation tx",
+            candidate.dataset_id,
+            type(failure).__name__,
+        )
+        return None
+    finally:
+        await stack.aclose()
+
+
+async def _validate_in_prepared_scope(
+    database: Any,
+    directory_module: Any,
+    candidate: Any,
+    diagnostics_by_family: dict[str, dict[str, Any]],
+    precomputed_proof: Any,
+) -> tuple[Any, Any]:
+    from process import provider_directory_generic_source_storage as source_storage
+    from process.provider_directory_compact_reader import load_compact_resource_reader
+    from process.provider_directory_content_proof import parallel_content_proof_scope
+    from process.provider_directory_generic_source_completion import (
+        attach_generic_source_candidate,
+        rebuild_latest_proof_shards_for_binding,
+    )
+    from process.provider_directory_proof_fast import precomputed_stored_proof_scope
+
+    async with source_storage.generic_source_relation_scope(database, directory_module, candidate) as (
+        publisher,
+        binding_by_field,
+    ):
+        compact_reader = await load_compact_resource_reader(
+            publisher.connection, publisher.policy.schema, binding_by_field, candidate.dataset_id
+        )
+        await rebuild_latest_proof_shards_for_binding(
+            publisher,
+            binding_by_field,
+            candidate,
+            directory_module,
+            database=database,
+            allow_parallel=True,
+            compact_reader=compact_reader,
+        )
+        resource_table = binding_by_field["tables"][source_storage.RESOURCE]
+        resource_relation = (resource_table["schema"], resource_table["name"])
+        alias_table = binding_by_field["tables"].get("resource_output_aliases")
+        index_relation = (alias_table["schema"], alias_table["name"]) if alias_table is not None else resource_relation
+        with (
+            precomputed_stored_proof_scope(precomputed_proof),
+            parallel_content_proof_scope(database, index_relation, resource_relation, compact_reader=compact_reader),
+        ):
+            async with database.acquire() as connection:
+                validation_outcome = await directory_module._persist_endpoint_dataset_validation(
+                    connection, candidate, diagnostics_by_family
+                )
+        return validation_outcome, await attach_generic_source_candidate(publisher, binding_by_field)
+
+
 async def _validate_with_committed_prepared_checkpoint(
     directory_module: Any,
     candidate: Any,
@@ -437,57 +584,20 @@ async def _validate_with_committed_prepared_checkpoint(
 ) -> tuple[Any, Any]:
     """Commit prepared output first so Tx 2 can stream proofs across parallel readers."""
     from process import provider_directory_generic_source_adapters as adapters
-    from process import provider_directory_generic_source_storage as source_storage
-    from process.provider_directory_compact_reader import load_compact_resource_reader
-    from process.provider_directory_content_proof import parallel_content_proof_scope
-    from process.provider_directory_generic_source_completion import (
-        attach_generic_source_candidate,
-        complete_generic_source_candidate,
-        rebuild_latest_proof_shards_for_binding,
-    )
+    from process.provider_directory_generic_source_completion import complete_generic_source_candidate
 
     database = directory_module.db
     async with policy_scope.source_transaction(database, isolation="repeatable read"):
         adapters.require_source_transaction(repeatable_read=True)
         await _disable_bound_publisher_idle_timeout()
         await complete_generic_source_candidate(database, directory_module, candidate, rebuild_proof_shards=False)
+    precomputed_proof = await _precompute_stored_proof_outside_tx(database, directory_module, candidate)
     async with policy_scope.source_transaction(database, isolation="repeatable read"):
         adapters.require_source_transaction(repeatable_read=True)
         await _disable_bound_publisher_idle_timeout()
-        async with source_storage.generic_source_relation_scope(database, directory_module, candidate) as (
-            publisher,
-            binding_by_field,
-        ):
-            compact_reader = await load_compact_resource_reader(
-                publisher.connection,
-                publisher.policy.schema,
-                binding_by_field,
-                candidate.dataset_id,
-            )
-            await rebuild_latest_proof_shards_for_binding(
-                publisher,
-                binding_by_field,
-                candidate,
-                directory_module,
-                database=database,
-                allow_parallel=True,
-                compact_reader=compact_reader,
-            )
-            resource_table = binding_by_field["tables"][source_storage.RESOURCE]
-            resource_relation = (resource_table["schema"], resource_table["name"])
-            alias_table = binding_by_field["tables"].get("resource_output_aliases")
-            index_relation = (
-                (alias_table["schema"], alias_table["name"]) if alias_table is not None else resource_relation
-            )
-            with parallel_content_proof_scope(
-                database, index_relation, resource_relation, compact_reader=compact_reader
-            ):
-                async with database.acquire() as connection:
-                    validation_outcome = await directory_module._persist_endpoint_dataset_validation(
-                        connection, candidate, diagnostics_by_family
-                    )
-            source_handoff = await attach_generic_source_candidate(publisher, binding_by_field)
-            return validation_outcome, source_handoff
+        return await _validate_in_prepared_scope(
+            database, directory_module, candidate, diagnostics_by_family, precomputed_proof
+        )
 
 
 async def validate_endpoint_dataset_candidate_staged(

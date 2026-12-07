@@ -9,14 +9,19 @@ import datetime
 import hashlib
 import heapq
 import json
+import logging
 import re
+import sys
 import tempfile
+import threading
+import time
 import zlib
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generator, Iterable, Mapping
 
+from process import provider_directory_proof_fast as _proof_fast
 from process.provider_directory_generic_source_policy import source_copy_executor
 from process.provider_directory_organization_hash import (
     composed_organization_semantic_sha256,
@@ -38,6 +43,7 @@ from process.provider_directory_resource_hash import (
     resource_payload_sha256_for_contract,
 )
 from process.provider_directory_role_merge import composed_merged_role_sha256, merged_role_hash_components
+from process.provider_directory_stage2_progress import elapsed_seconds, emit_stage2_progress
 
 PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID = "healthporta.provider-directory.content-proof.v1"
 PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID = "healthporta.provider-directory.content-proof.v2"
@@ -45,6 +51,7 @@ PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID = "healthporta.provider
 PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY = "provider_directory_content_proof_v1"
 PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY = "proof_resource_scope"
 PROVIDER_DIRECTORY_PROOF_SHARD_TABLE = "provider_directory_dataset_proof_shard"
+_LOGGER = logging.getLogger(__name__)
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _SPOOL_ROWS = 65_536
 _MERGE_FAN_IN = 32
@@ -895,10 +902,12 @@ async def _drain_proof_steps_async(steps: Generator[None, None, Any]) -> Any:
 
 
 class _RecordSpool:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, should_deduplicate: bool = False) -> None:
         self.directory = directory
+        self.should_deduplicate = should_deduplicate
         self.buffer: list[bytes] = []
         self.paths: list[Path] = []
+        self.file_digests: dict[Path, str] = {}
 
     def add(self, line: bytes) -> None:
         """Buffer one framed proof record and spill at the row bound."""
@@ -908,14 +917,20 @@ class _RecordSpool:
             self.flush()
 
     def flush(self) -> None:
-        """Write the buffered proof records as one sorted run."""
+        """Write the buffered proof records as one sorted, deduplicated run."""
 
         if not self.buffer:
             return
         path = self.directory / f"records-{len(self.paths):06d}.ndjson"
-        with path.open("wb") as output:
-            for line in sorted(self.buffer):
-                output.write(line + b"\n")
+        ordered = (
+            sorted(set(self.buffer))
+            if self.should_deduplicate and len(self.buffer) > 1
+            else (sorted(self.buffer) if len(self.buffer) > 1 else self.buffer)
+        )
+        payload = b"\n".join(ordered) + b"\n"
+        with path.open("wb", buffering=_proof_fast._IO_BUFFER_BYTES) as output:
+            output.write(payload)
+        self.file_digests[path] = hashlib.sha256(payload).hexdigest()
         self.paths.append(path)
         self.buffer.clear()
 
@@ -923,7 +938,7 @@ class _RecordSpool:
     def lines(path: Path) -> Iterable[bytes]:
         """Yield newline-validated records from one sorted run."""
 
-        with path.open("rb") as source:
+        with path.open("rb", buffering=_proof_fast._IO_BUFFER_BYTES) as source:
             for line in source:
                 if not line.endswith(b"\n"):
                     raise ProviderDirectoryProofStoreError("provider directory proof spool framing changed")
@@ -982,17 +997,17 @@ class _RecordSpool:
 def _is_semantic_record_hash_valid(record_fields: list[Any]) -> bool:
     """Validate the family-specific composition encoded in one v3 record."""
 
-    if record_fields[0] == "Practitioner":
-        expected_hash = composed_practitioner_semantic_sha256(record_fields[8], record_fields[9])
-        return record_fields[2] == expected_hash
-    if record_fields[0] == "Organization" and record_fields[7] == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT:
-        expected_hash = composed_organization_semantic_sha256(record_fields[8], record_fields[9])
+    resource_type = record_fields[0]
+    if resource_type == "Practitioner":
+        return record_fields[2] == _proof_fast.composed_hash_fast(record_fields[8], record_fields[9])
+    if resource_type == "Organization" and record_fields[7] == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT:
+        expected_hash = _proof_fast.composed_hash_fast(record_fields[8], record_fields[9])
         return bool(
             len(record_fields) == 11
             and set(record_fields[10]).issubset(record_fields[9])
             and record_fields[2] == expected_hash
         )
-    if record_fields[0] == "PractitionerRole" and record_fields[8] == record_fields[1]:
+    if resource_type == "PractitionerRole" and record_fields[8] == record_fields[1]:
         # A merged role is identified by its own base commitment.
         return record_fields[2] == composed_merged_role_sha256(record_fields[8], record_fields[9])
     return record_fields[8] == record_fields[2] and record_fields[9] == []
@@ -1001,50 +1016,50 @@ def _is_semantic_record_hash_valid(record_fields: list[Any]) -> bool:
 def _is_hash_list(value: Any) -> bool:
     """Return whether a proof component is one canonical digest set."""
 
-    return bool(
-        isinstance(value, list)
-        and value == sorted(set(value))
-        and all(isinstance(hash_value, str) and _HASH_RE.fullmatch(hash_value) is not None for hash_value in value)
-    )
+    return _proof_fast.is_canonical_hash_list(value, _HASH_RE)
 
 
 def _decoded_record(record_line: bytes) -> list[Any]:
     try:
-        record_fields = json.loads(record_line)
+        record_fields = _proof_fast.load_json_bytes(record_line)
     except (UnicodeDecodeError, ValueError) as error:
         raise ProviderDirectoryProofStoreError("provider directory proof record is invalid") from error
+    record_len = len(record_fields) if isinstance(record_fields, list) else 0
     is_base_shape_valid = bool(
-        isinstance(record_fields, list)
-        and len(record_fields) in {7, 10, 11}
-        and all(isinstance(record_fields[index], str) for index in range(4))
+        record_len in {7, 10, 11}
+        and isinstance(record_fields[0], str)
+        and isinstance(record_fields[1], str)
+        and isinstance(record_fields[2], str)
+        and isinstance(record_fields[3], str)
+        and len(record_fields[2]) == 64
         and _HASH_RE.fullmatch(record_fields[2]) is not None
-        and not any(
-            isinstance(record_fields[index], bool)
-            or not isinstance(record_fields[index], int)
-            or record_fields[index] < 0
-            for index in range(4, 7)
-        )
+        and type(record_fields[4]) is int
+        and record_fields[4] >= 0
+        and type(record_fields[5]) is int
+        and record_fields[5] >= 0
+        and type(record_fields[6]) is int
+        and record_fields[6] >= 0
     )
-    is_semantic_shape_valid = bool(
-        is_base_shape_valid
-        and len(record_fields) in {10, 11}
-        and record_fields[7] in SEMANTIC_RESOURCE_HASH_CONTRACTS
-        and isinstance(record_fields[8], str)
-        and _HASH_RE.fullmatch(record_fields[8]) is not None
-        and _is_hash_list(record_fields[9])
-        and (
-            len(record_fields) == 10
-            or (
-                record_fields[0] == "Organization"
-                and record_fields[7] == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
-                and _is_hash_list(record_fields[10])
+    if not is_base_shape_valid:
+        raise ProviderDirectoryProofStoreError("provider directory proof record shape changed")
+    if record_len in {10, 11}:
+        is_semantic_shape_valid = bool(
+            record_fields[7] in SEMANTIC_RESOURCE_HASH_CONTRACTS
+            and isinstance(record_fields[8], str)
+            and len(record_fields[8]) == 64
+            and _HASH_RE.fullmatch(record_fields[8]) is not None
+            and _is_hash_list(record_fields[9])
+            and (
+                record_len == 10
+                or (
+                    record_fields[0] == "Organization"
+                    and record_fields[7] == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
+                    and _is_hash_list(record_fields[10])
+                )
             )
         )
-    )
-    if is_semantic_shape_valid:
-        is_semantic_shape_valid = _is_semantic_record_hash_valid(record_fields)
-    if not is_base_shape_valid or (len(record_fields) in {10, 11} and not is_semantic_shape_valid):
-        raise ProviderDirectoryProofStoreError("provider directory proof record shape changed")
+        if not is_semantic_shape_valid or not _is_semantic_record_hash_valid(record_fields):
+            raise ProviderDirectoryProofStoreError("provider directory proof record shape changed")
     return record_fields
 
 
@@ -1098,13 +1113,20 @@ def _validated_shard_lines(
     """Validate one compressed shard and return its exact framed records."""
 
     record_lines = _validated_shard_payload(shard_row_by_field, compressed)
-    decoded_records = [_decoded_record(line) for line in record_lines]
-    resource_keys = [(proof_record[0], proof_record[1]) for proof_record in decoded_records]
-    if resource_keys != sorted(set(resource_keys)):
-        raise ProviderDirectoryProofStoreError("provider directory proof shard order changed")
+    prev_key: tuple[str, str] | None = None
+    first_identity: list[Any] | None = None
+    last_identity: list[Any] | None = None
     resource_count_by_type: dict[str, int] = {}
-    for proof_record in decoded_records:
+    for line in record_lines:
+        proof_record = _decoded_record(line)
         resource_type = proof_record[0]
+        resource_key = (resource_type, proof_record[1])
+        if prev_key is not None and resource_key <= prev_key:
+            raise ProviderDirectoryProofStoreError("provider directory proof shard order changed")
+        prev_key = resource_key
+        if first_identity is None:
+            first_identity = proof_record[:3]
+        last_identity = proof_record[:3]
         resource_count_by_type[resource_type] = resource_count_by_type.get(resource_type, 0) + 1
     descriptor_by_field = {
         "source_ids_json": _decoded_json_field(shard_row_by_field, "source_ids_json"),
@@ -1114,8 +1136,8 @@ def _validated_shard_lines(
     }
     if (
         descriptor_by_field["resource_counts_json"] != dict(sorted(resource_count_by_type.items()))
-        or descriptor_by_field["first_identity_json"] != decoded_records[0][:3]
-        or descriptor_by_field["last_identity_json"] != decoded_records[-1][:3]
+        or descriptor_by_field["first_identity_json"] != first_identity
+        or descriptor_by_field["last_identity_json"] != last_identity
     ):
         raise ProviderDirectoryProofStoreError("provider directory proof shard descriptor changed")
     return record_lines, descriptor_by_field
@@ -1231,6 +1253,14 @@ def _finalized_proof_record_group(
 ) -> tuple[list[Any], dict[str, int]]:
     """Reduce one exact identity while retaining every observed name digest."""
 
+    if len(proof_records) == 1 or all(entry_fields == proof_records[0] for entry_fields in proof_records[1:]):
+        sole_record_fields = proof_records[0]
+        diagnostics_by_name = (
+            _organization_union_diagnostics(sole_record_fields[10])
+            if len(sole_record_fields) == 11
+            else _empty_semantic_union_diagnostics()
+        )
+        return sole_record_fields, diagnostics_by_name
     unique_proof_records = list(
         {_stable_json(proof_record_fields): proof_record_fields for proof_record_fields in proof_records}.values()
     )
@@ -1317,7 +1347,9 @@ class _ResourceProofAccumulator:
             self.observed_contract = record_contract
         elif self.observed_contract != record_contract:
             raise ProviderDirectoryProofStoreError("provider directory proof shard contract changed")
-        identity_bytes = _stable_json(proof_record_fields[:3]).encode()
+        identity_bytes = _proof_fast.encode_identity_triple(
+            proof_record_fields[0], proof_record_fields[1], proof_record_fields[2], _stable_json
+        )
         if self.resource_count:
             self.dataset_digest.update(b"\n")
         self.dataset_digest.update(identity_bytes)
@@ -1615,39 +1647,29 @@ def _lineage_resource_scope(lineage: _ProofLineage) -> list[str]:
     return lineage.proof_resource_scope or lineage.selected_resources
 
 
-async def _merged_stored_dataset_proof(
-    connection: Any,
-    schema: str,
-    lineage: _ProofLineage,
-    *,
-    proof_table: str | None = None,
-) -> _MergedDatasetProof:
-    """Read and merge all durable shards for one candidate dataset."""
+_DEFAULT_DECODED_RECORD = _decoded_record
+_DEFAULT_VALIDATED_SHARD_LINES = _validated_shard_lines
+_DEFAULT_LOAD_SHARDS = _load_shards
 
-    with tempfile.TemporaryDirectory(prefix="healthporta-provider-proof-") as temporary:
-        directory = Path(temporary)
-        record_spool = _RecordSpool(directory / "records")
-        npi_spool = _RecordSpool(directory / "npis")
-        record_spool.directory.mkdir()
-        npi_spool.directory.mkdir()
-        shard_descriptors = await _load_shards(
-            connection,
-            schema,
-            lineage.dataset_id,
-            record_spool,
-            proof_table=proof_table,
-        )
-        if not shard_descriptors:
-            raise ProviderDirectoryProofStoreError("provider directory durable proof shards are missing")
-        merged_fields = await _drain_proof_steps_async(_complete_spool_steps(record_spool, npi_spool))
+
+def _can_use_fast_proof_merge() -> bool:
+    return (
+        _decoded_record is _DEFAULT_DECODED_RECORD
+        and _validated_shard_lines is _DEFAULT_VALIDATED_SHARD_LINES
+        and _load_shards is _DEFAULT_LOAD_SHARDS
+    )
+
+
+def _finalize_merged_dataset_proof(
+    lineage: _ProofLineage,
+    shard_descriptors: list[dict[str, Any]],
+    merged_fields: tuple[Any, ...],
+) -> _MergedDatasetProof:
     resource_hash_by_type = merged_fields[2]
     resource_count_by_type = merged_fields[3]
     for resource_type in _lineage_resource_scope(lineage):
         resource_count_by_type.setdefault(resource_type, 0)
-        resource_hash_by_type.setdefault(
-            resource_type,
-            hashlib.sha256().hexdigest(),
-        )
+        resource_hash_by_type.setdefault(resource_type, hashlib.sha256().hexdigest())
     return _MergedDatasetProof(
         dataset_hash=merged_fields[0],
         resource_count=merged_fields[1],
@@ -1659,6 +1681,103 @@ async def _merged_stored_dataset_proof(
         resource_hash_contract=merged_fields[6],
         semantic_union_diagnostics=merged_fields[7],
     )
+
+
+async def _merge_spooled_dataset_shards(
+    connection: Any,
+    schema: str,
+    lineage: _ProofLineage,
+    directory: Path,
+    *,
+    proof_table: str | None,
+    use_fast: bool,
+    after_load: Any,
+) -> tuple[list[dict[str, Any]], tuple[Any, ...]]:
+    from db.plan_release_storage import storage_relation
+
+    started_monotonic = time.monotonic()
+    module = sys.modules[__name__]
+    table_ref = _proof_relation(schema) if proof_table is None else storage_relation(schema, proof_table)
+    record_spool = _RecordSpool(directory / "records", should_deduplicate=True)
+    npi_spool = _RecordSpool(directory / "npis", should_deduplicate=True)
+    record_spool.directory.mkdir()
+    npi_spool.directory.mkdir()
+    shard_descriptors = (
+        await _proof_fast.load_shards_pipelined(module, connection, table_ref, lineage.dataset_id, record_spool)
+        if use_fast
+        else await _load_shards(connection, schema, lineage.dataset_id, record_spool, proof_table=proof_table)
+    )
+    if not shard_descriptors:
+        raise ProviderDirectoryProofStoreError("provider directory durable proof shards are missing")
+    if after_load is not None:
+        await after_load()
+    await emit_stage2_progress(
+        f"proof_merge:spool:{len(shard_descriptors)}",
+        is_forced=True,
+        counters_by_name={"proof_shards_loaded": len(shard_descriptors), "proof_shards_total": len(shard_descriptors)},
+        logger=_LOGGER,
+        log_message=(
+            f"Stage 2 proof_merge spooling complete dataset_id={lineage.dataset_id} "
+            f"shards={len(shard_descriptors)} runs={len(record_spool.paths)} "
+            f"load_elapsed={elapsed_seconds(started_monotonic):.2f}s"
+        ),
+    )
+    if use_fast:
+        cancel_event = threading.Event()
+        merged_fields = await _proof_fast.run_cancellable_thread(
+            _proof_fast.complete_spools_verified_sync,
+            module,
+            record_spool,
+            npi_spool,
+            cancel_event,
+            is_spool_prevalidated=True,
+            cancel_event=cancel_event,
+        )
+    else:
+        merged_fields = await _drain_proof_steps_async(_complete_spool_steps(record_spool, npi_spool))
+    return shard_descriptors, merged_fields
+
+
+async def _merged_stored_dataset_proof(
+    connection: Any,
+    schema: str,
+    lineage: _ProofLineage,
+    *,
+    proof_table: str | None = None,
+    after_load: Any = None,
+) -> _MergedDatasetProof:
+    """Read and merge all durable shards for one candidate dataset."""
+    from db.plan_release_storage import storage_relation
+
+    table_ref = _proof_relation(schema) if proof_table is None else storage_relation(schema, proof_table)
+    module = sys.modules[__name__]
+    use_fast = _can_use_fast_proof_merge()
+    started_monotonic = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="healthporta-provider-proof-") as temporary:
+        directory = Path(temporary)
+        if use_fast and _proof_fast.is_sql_shard_connection(connection):
+            disjoint = await _proof_fast.try_merge_disjoint_shards(
+                module, connection, table_ref, lineage.dataset_id, directory, after_load=after_load
+            )
+            if disjoint is not None:
+                return _finalize_merged_dataset_proof(lineage, disjoint[0], disjoint[1])
+        shard_descriptors, merged_fields = await _merge_spooled_dataset_shards(
+            connection,
+            schema,
+            lineage,
+            directory,
+            proof_table=proof_table,
+            use_fast=use_fast,
+            after_load=after_load,
+        )
+    _LOGGER.info(
+        "Stage 2 proof_merge finished dataset_id=%s mode=spool shards=%s rows=%s elapsed=%.2fs",
+        lineage.dataset_id,
+        len(shard_descriptors),
+        merged_fields[1],
+        elapsed_seconds(started_monotonic),
+    )
+    return _finalize_merged_dataset_proof(lineage, shard_descriptors, merged_fields)
 
 
 def _public_shard_descriptor(
@@ -1833,6 +1952,16 @@ async def build_stored_dataset_proof(
         selected_resources=selected_resources,
         proof_resource_scope=options.proof_resource_scope,
     )
+    if _proof_fast.is_sql_shard_connection(connection):
+        from db.plan_release_storage import storage_relation
+
+        table_ref = (
+            _proof_relation(schema) if options.proof_table is None else storage_relation(schema, options.proof_table)
+        )
+        reused = await _proof_fast.match_precomputed_stored_proof(connection, table_ref, schema, lineage, options)
+        if reused is not None:
+            _LOGGER.info("Stage 2 proof_merge reused precomputed proof dataset_id=%s", lineage.dataset_id)
+            return reused
     merged_proof = await _merged_stored_dataset_proof(
         connection,
         schema,

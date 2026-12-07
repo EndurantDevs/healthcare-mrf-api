@@ -365,6 +365,42 @@ async def _stored_rows(directory, dataset_id, resource_type):
             yield stored_row["payload_json"]
 
 
+_DEFAULT_STORED_ROWS = _stored_rows
+
+
+def _can_use_fast_stored_query(directory):
+    from process import provider_directory_generic_source_adapters as adapters
+    from process import provider_directory_generic_source_policy as policy_scope
+
+    has_source_authority = policy_scope._PUBLISHER.get() is not None or policy_scope._FACTORY.get() is not None
+    return (
+        _stored_rows is _DEFAULT_STORED_ROWS
+        and adapters._source_family_rows is adapters._DEFAULT_SOURCE_FAMILY_ROWS
+        and getattr(directory, "db", None) is not None
+        and has_source_authority
+    )
+
+
+async def stored_resource_counts(directory, dataset_id, resource_types):
+    """Count distinct active resource IDs per family without reconstructing payloads when eligible."""
+    requested_types = tuple(dict.fromkeys(resource_types))
+    if not requested_types:
+        return {}
+    if _can_use_fast_stored_query(directory):
+        from process.provider_directory_reference_closure import source_family_distinct_counts
+
+        fast_counts_by_type = await source_family_distinct_counts(directory, dataset_id, requested_types)
+        if fast_counts_by_type is not None:
+            return fast_counts_by_type
+    count_by_type = {}
+    for resource_type in requested_types:
+        total = 0
+        async for _stored_row in _stored_rows(directory, dataset_id, resource_type):
+            total += 1
+        count_by_type[resource_type] = total
+    return count_by_type
+
+
 def reference_fields(
     directory, resource_types, source_types=REFERENCE_SOURCE_TYPES, target_types=REFERENCE_TARGET_TYPES
 ):
@@ -380,8 +416,7 @@ def reference_fields(
     }
 
 
-async def missing_references(directory, dataset_id, fields_by_source):
-    """Hold only ids: acquired targets, then the references the source families make to them."""
+async def _missing_references_streaming(directory, dataset_id, fields_by_source):
     acquired_ids_by_type = {
         target_type: set() for fields_by_target in fields_by_source.values() for target_type in fields_by_target
     }
@@ -404,6 +439,33 @@ async def missing_references(directory, dataset_id, fields_by_source):
                 if key := missing_key(target_type, reference):
                     missing_keys.add(key)
     return sorted(missing_keys)
+
+
+async def missing_references(directory, dataset_id, fields_by_source):
+    """Hold only ids: acquired targets, then the references the source families make to them."""
+    if _can_use_fast_stored_query(directory):
+        from process.provider_directory_reference_closure import source_missing_reference_ids
+
+        fast_result = await source_missing_reference_ids(directory, dataset_id, fields_by_source)
+        if fast_result is not None:
+            return fast_result[0]
+    return await _missing_references_streaming(directory, dataset_id, fields_by_source)
+
+
+_DEFAULT_MISSING_REFERENCES = missing_references
+
+
+async def missing_references_since(directory, dataset_id, fields_by_source, *, watermark=None):
+    """Find newly introduced missing references since watermark, honoring monkeypatched hooks."""
+    if missing_references is not _DEFAULT_MISSING_REFERENCES:
+        return await missing_references(directory, dataset_id, fields_by_source), None
+    if _can_use_fast_stored_query(directory):
+        from process.provider_directory_reference_closure import source_missing_reference_ids
+
+        fast_result = await source_missing_reference_ids(directory, dataset_id, fields_by_source, watermark=watermark)
+        if fast_result is not None:
+            return fast_result
+    return await _missing_references_streaming(directory, dataset_id, fields_by_source), None
 
 
 def _api_base(directory, source_record):

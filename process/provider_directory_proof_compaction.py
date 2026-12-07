@@ -9,6 +9,8 @@ import hashlib
 import json
 import logging
 import tempfile
+import threading
+import time
 import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -17,11 +19,13 @@ from typing import Any
 
 from db.connection import ConnectionProxy
 from process import provider_directory_generic_source_policy as policy_scope
+from process import provider_directory_proof_fast as proof_fast
 from process import provider_directory_proof_store as proof_store
 from process.provider_directory_source_proof_control import (
     lock_proof_parent,
     require_proof_executor,
 )
+from process.provider_directory_stage2_progress import elapsed_seconds, emit_stage2_progress
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +208,15 @@ async def _load_compaction_spool(
             loaded_shards += 1
             if loaded_shards % proof_store._PROOF_CHECKPOINT_ROWS == 0:
                 await asyncio.sleep(0)
+        await emit_stage2_progress(
+            f"proof_compaction:load:{loaded_shards}",
+            phase_key="proof_compaction:load",
+            counters_by_name={"proof_compaction_shards_loaded": loaded_shards},
+            logger=logger,
+            log_message=(
+                f"Stage 2 proof_compaction loading dataset_id={lineage.dataset_id} shards_loaded={loaded_shards}"
+            ),
+        )
         after_shard_id = str(_record_mapping(shard_rows[-1])["shard_id"])
         if len(shard_rows) < _COMPACT_FETCH_SHARDS:
             break
@@ -267,7 +280,10 @@ async def _compact_single_pass(
 ) -> tuple[int, int]:
     """Emit one pass of unique-key shards and spill distinct key variants."""
 
-    paths = await proof_store._drain_proof_steps_async(current_spool.bounded_path_steps())
+    cancel_event = threading.Event()
+    paths = await proof_fast.run_cancellable_thread(
+        proof_fast._compact_spool_sync, proof_store, current_spool, cancel_event, cancel_event=cancel_event
+    )
     emitted_shards = 0
     overflow_records = 0
     previous_line: bytes | None = None
@@ -276,12 +292,12 @@ async def _compact_single_pass(
     assert chunk.items is not None and chunk.seen_keys is not None
     with proof_store._merged_spool_lines(current_spool, paths) as record_lines:
         for row_count, record_line in enumerate(record_lines, 1):
-            if row_count % proof_store._PROOF_CHECKPOINT_ROWS == 0:
+            if row_count % 4096 == 0:
                 await asyncio.sleep(0)
             if record_line == previous_line:
                 continue
             previous_line = record_line
-            record_fields = json.loads(record_line)
+            record_fields = proof_fast.load_json_bytes(record_line)
             resource_key = (record_fields[0], record_fields[1])
             if resource_key == previous_key or resource_key in chunk.seen_keys:
                 overflow_spool.add(record_line)
@@ -322,7 +338,7 @@ async def _rewrite_compacted_shards(
     while True:
         overflow_dir = directory / f"overflow-{pass_ordinal:06d}"
         overflow_dir.mkdir()
-        overflow_spool = proof_store._RecordSpool(overflow_dir)
+        overflow_spool = proof_store._RecordSpool(overflow_dir, should_deduplicate=True)
         emitted_shards, overflow_records = await _compact_single_pass(
             write_conn,
             table_ref,
@@ -349,9 +365,16 @@ async def _run_compaction_rewrite(
 ) -> int:
     """Load, validate, and replace oversized shards inside one temporary spool workspace."""
 
+    started = time.monotonic()
+    await emit_stage2_progress(
+        "proof_compaction:load",
+        is_forced=True,
+        logger=logger,
+        log_message=f"Stage 2 proof_compaction starting dataset_id={lineage.dataset_id}",
+    )
     with tempfile.TemporaryDirectory(prefix="healthporta-provider-proof-compact-") as temporary:
         directory = Path(temporary)
-        record_spool = proof_store._RecordSpool(directory / "records")
+        record_spool = proof_store._RecordSpool(directory / "records", should_deduplicate=True)
         record_spool.directory.mkdir()
         loaded_shards = await _load_compaction_spool(
             write_conn,
@@ -361,6 +384,11 @@ async def _run_compaction_rewrite(
         )
         if loaded_shards <= options.shard_threshold:
             return 0
+        await emit_stage2_progress(
+            f"proof_compaction:rewrite:{loaded_shards}",
+            is_forced=True,
+            counters_by_name={"proof_compaction_shards_loaded": loaded_shards},
+        )
         compacted_shards = await _rewrite_compacted_shards(
             write_conn,
             table_ref,
@@ -370,11 +398,12 @@ async def _run_compaction_rewrite(
             options.target_rows,
         )
     logger.info(
-        "Compacted durable proof shards dataset_id=%s old_shards=%s compacted_shards=%s target_rows=%s",
+        "Compacted durable proof shards dataset_id=%s old_shards=%s compacted_shards=%s target_rows=%s elapsed=%.2fs",
         lineage.dataset_id,
         loaded_shards,
         compacted_shards,
         options.target_rows,
+        elapsed_seconds(started),
     )
     return compacted_shards
 

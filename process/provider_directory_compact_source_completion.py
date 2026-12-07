@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from uuid import uuid4
 
 from db.plan_release_storage import storage_identifier, storage_relation
@@ -17,6 +18,7 @@ from process import provider_directory_generic_source_policy as policy_scope
 from process import provider_directory_generic_source_storage as storage
 from process.native_copy_cleanup import cleanup_interrupted_copy
 from process.provider_directory_stage2_parallel import has_frozen_reader_pool, run_source_reader_tasks
+from process.provider_directory_stage2_progress import elapsed_seconds, emit_stage2_progress
 
 _LOGGER = logging.getLogger(__name__)
 _SHARED_BODY_VALIDATION_MAX_PAGES = 2048
@@ -787,10 +789,19 @@ async def _validate_output_keys(connection, policy, binding, *, selected_verifie
         "AND a.resource_type NOT LIKE 'LU:%:pass:%'"
     )
     key_match = 'o.resource_type COLLATE "C"=a.resource_type COLLATE "C" AND o.resource_id COLLATE "C"=a.resource_id COLLATE "C"'
-    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN):
+    if await _has_foreign_dataset(connection, raw_aliases_relation, dataset_id):
+        has_foreign_active = await connection.fetchval(
+            f"SELECT EXISTS(SELECT 1 FROM {raw_aliases_relation} a WHERE a.dataset_id<>$1 AND {active_alias_where})",
+            dataset_id,
+            *active_args,
+        )
+        storage._require(not has_foreign_active, "compact_resource_keys_changed")
+    # Hoisting dataset_id=$1 to the outer WHERE lets PostgreSQL merge-anti-join _ra_keys and _oa_i0 sequentially
+    # instead of falling back to a Seq Scan + Nested Loop Anti Join with one index probe per alias row.
+    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN, enable_nestloop="off"):
         missing_in_output = await connection.fetchval(
-            f"SELECT count(*)>0 FROM {raw_aliases_relation} a WHERE {active_alias_where} AND NOT EXISTS("
-            f"SELECT 1 FROM {output_relation} o WHERE o.dataset_id=$1 AND a.dataset_id=$1 AND {key_match})",
+            f"SELECT count(*)>0 FROM {raw_aliases_relation} a WHERE a.dataset_id=$1 AND {active_alias_where} "
+            f"AND NOT EXISTS(SELECT 1 FROM {output_relation} o WHERE o.dataset_id=a.dataset_id AND {key_match})",
             dataset_id,
             *active_args,
         )
@@ -803,10 +814,18 @@ async def _validate_output_keys(connection, policy, binding, *, selected_verifie
         else ""
     )
     extra_args = (dataset_id, *active_args, binding["ordinal"]) if selected_verified else (dataset_id, *active_args)
-    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN):
+    if await _has_foreign_dataset(connection, output_relation, dataset_id):
+        if not selected_verified:
+            storage._require(False, "compact_resource_keys_changed")
+        has_foreign_output = await connection.fetchval(
+            f"SELECT EXISTS(SELECT 1 FROM {output_relation} o WHERE {output_filter}o.dataset_id<>$1)",
+            *extra_args,
+        )
+        storage._require(not has_foreign_output, "compact_resource_keys_changed")
+    async with compact_v2._local_settings(connection, **_INDEX_ORDERED_JOIN, enable_nestloop="off"):
         extra_in_output = await connection.fetchval(
-            f"SELECT count(*)>0 FROM {output_relation} o WHERE {output_filter}NOT EXISTS("
-            f"SELECT 1 FROM {raw_aliases_relation} a WHERE a.dataset_id=$1 AND o.dataset_id=$1 "
+            f"SELECT count(*)>0 FROM {output_relation} o WHERE o.dataset_id=$1 AND {output_filter}NOT EXISTS("
+            f"SELECT 1 FROM {raw_aliases_relation} a WHERE a.dataset_id=o.dataset_id "
             f"AND {active_alias_where} AND {key_match})",
             *extra_args,
         )
@@ -860,24 +879,33 @@ async def validate_output(connection, policy, binding, candidate, directory, *, 
     _LOGGER.info("compact_completion_validation population=%s sampled=%s seed=%s", population, sampled, seed)
 
 
-async def complete(publisher, previous, candidate, directory, *, database=None, rebuild_proof_shards=True):
-    """Finish a closed native-ID projection without making a second payload heap."""
-    connection, policy = publisher.connection, publisher.policy
-    uses_latest_postal = completion._uses_latest_observation_merge(directory, candidate)
-    if previous["phase"] == "prepared":
-        verified_flag = await _call_validate_storage(connection, policy, previous, database=database)
-        await validate_output(connection, policy, previous, candidate, directory, selected_verified=bool(verified_flag))
-        if uses_latest_postal and rebuild_proof_shards:
-            await completion.rebuild_latest_proof_shards_for_binding(publisher, previous, candidate, directory)
-        return previous
+async def _emit_completion_step(dataset_id: str, step: str, started_monotonic: float) -> None:
+    await emit_stage2_progress(
+        f"compact_completion:{step}",
+        is_forced=True,
+        logger=_LOGGER,
+        log_message=(
+            f"Stage 2 compact_completion {step} dataset_id={dataset_id} "
+            f"elapsed={elapsed_seconds(started_monotonic):.2f}s"
+        ),
+    )
+
+
+async def _build_prepared_binding(
+    connection, policy, previous, candidate, directory, *, uses_latest_postal: bool, started_monotonic: float
+) -> tuple[dict, bool]:
+    dataset_id = candidate.dataset_id
+    await _emit_completion_step(dataset_id, "repeated_keys", started_monotonic)
     tables_by_root = await _prepare_relations(connection, policy, previous)
     binding_by_field = {**previous, "phase": "prepared", "tables": tables_by_root}
     repeated, has_repeated = await _find_repeated_keys(connection, policy, previous)
+    await emit_stage2_progress("compact_completion:select_aliases", is_forced=True)
     await _select_latest_aliases(
         connection, policy, previous, tables_by_root, repeated=repeated, has_repeated=has_repeated
     )
     appended_override_count = 0
     if not uses_latest_postal and has_repeated:
+        await emit_stage2_progress("compact_completion:resolve_conflicts", is_forced=True)
         conflicts = await _conflicting_keys(connection, policy, previous, repeated=repeated, has_repeated=has_repeated)
         changed = _changed_resources(connection, policy, previous, candidate, directory, conflicts)
         appended_override_count = await _store_changed_resources(
@@ -885,16 +913,70 @@ async def complete(publisher, previous, candidate, directory, *, database=None, 
         )
         await connection.execute(f"DROP TABLE {conflicts}")
     await connection.execute(f"DROP TABLE {repeated}")
+    await _emit_completion_step(dataset_id, "indexes", started_monotonic)
     await _finish_indexes(connection, policy, binding_by_field)
     has_appended_in_tx = not isinstance(appended_override_count, int) or appended_override_count > 0
+    return binding_by_field, has_appended_in_tx
+
+
+async def _validate_and_maybe_rebuild(
+    publisher, binding_by_field, candidate, directory, *, database=None, should_rebuild=False, has_appended_in_tx=False
+) -> None:
+    started_monotonic = time.monotonic()
+    connection, policy = publisher.connection, publisher.policy
+    dataset_id = candidate.dataset_id
+    await _emit_completion_step(dataset_id, "validate_storage", started_monotonic)
     verified_flag = await _call_validate_storage(
         connection, policy, binding_by_field, database=database, has_appended_in_tx=has_appended_in_tx
     )
+    await _emit_completion_step(dataset_id, "validate_output", started_monotonic)
     await validate_output(
         connection, policy, binding_by_field, candidate, directory, selected_verified=bool(verified_flag)
     )
-    if uses_latest_postal and rebuild_proof_shards:
+    if should_rebuild:
         await completion.rebuild_latest_proof_shards_for_binding(publisher, binding_by_field, candidate, directory)
+
+
+async def complete(publisher, previous, candidate, directory, *, database=None, rebuild_proof_shards=True):
+    """Finish a closed native-ID projection without making a second payload heap."""
+    connection, policy = publisher.connection, publisher.policy
+    dataset_id = candidate.dataset_id
+    started_monotonic = time.monotonic()
+    uses_latest_postal = completion._uses_latest_observation_merge(directory, candidate)
+    should_rebuild = uses_latest_postal and rebuild_proof_shards
+    if previous["phase"] == "prepared":
+        await _validate_and_maybe_rebuild(
+            publisher, previous, candidate, directory, database=database, should_rebuild=should_rebuild
+        )
+        _LOGGER.info(
+            "Stage 2 compact_completion prepared validation finished dataset_id=%s elapsed=%.2fs",
+            dataset_id,
+            elapsed_seconds(started_monotonic),
+        )
+        return previous
+    binding_by_field, has_appended_in_tx = await _build_prepared_binding(
+        connection,
+        policy,
+        previous,
+        candidate,
+        directory,
+        uses_latest_postal=uses_latest_postal,
+        started_monotonic=started_monotonic,
+    )
+    await _validate_and_maybe_rebuild(
+        publisher,
+        binding_by_field,
+        candidate,
+        directory,
+        database=database,
+        should_rebuild=should_rebuild,
+        has_appended_in_tx=has_appended_in_tx,
+    )
     storage._validate_binding(binding_by_field, previous["identity"], phases=("prepared",))
     await storage._store(connection, policy, previous["identity"], previous, binding_by_field)
+    _LOGGER.info(
+        "Stage 2 compact_completion finished dataset_id=%s elapsed=%.2fs",
+        dataset_id,
+        elapsed_seconds(started_monotonic),
+    )
     return binding_by_field

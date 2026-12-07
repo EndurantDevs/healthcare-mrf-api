@@ -139,8 +139,9 @@ async def _legacy_candidate_count(directory, context, resource_type):
 
 
 @asynccontextmanager
-async def _candidate_resource_scope(directory, context, resource_type):
+async def _candidate_resource_scope(directory, context, resource_type, *, identity_only=False):
     """Keep aggregate reads in the existing fenced candidate transaction."""
+    from process import provider_directory_compact_reader as compact_reader
     from process.provider_directory_generic_source_policy import _publisher_scope, _require_active_source_session
     from process.provider_directory_source_checkpoint_control import require_checkpoint_executor
 
@@ -162,7 +163,12 @@ async def _candidate_resource_scope(directory, context, resource_type):
         binding = await _locked(connection, policy, identity, phases=("loading",), lock="KEY SHARE")
         await _verify_tables(connection, policy, binding)
         cutoff = max(binding["resets"].get("*", 0), binding["resets"].get(resource_type, 0))
-        table = storage_relation(policy.schema, binding["tables"]["resource_input"]["name"])
+        root = (
+            "resource_aliases"
+            if identity_only and compact_reader.is_compact_resource_view(binding, "resource_input")
+            else "resource_input"
+        )
+        table = storage_relation(policy.schema, binding["tables"][root]["name"])
         yield connection, table, cutoff, binding["ordinal"]
         current = await require_checkpoint_executor(directory.db)
         _require(_publisher_scope(current) == _publisher_scope(publisher), "count_transaction_changed")
@@ -175,7 +181,12 @@ async def candidate_resource_count(directory, context, resource_type, *, distinc
     """Count exact active loading identities, or with distinct=False every active staged row, without an input heap."""
     if not is_source_storage_required():
         return await _legacy_candidate_count(directory, context, resource_type)
-    async with _candidate_resource_scope(directory, context, resource_type) as (connection, table, cutoff, ordinal):
+    async with _candidate_resource_scope(directory, context, resource_type, identity_only=True) as (
+        connection,
+        table,
+        cutoff,
+        ordinal,
+    ):
         counted = 'DISTINCT resource_id COLLATE "C"' if distinct else "*"
         count = await connection.fetchval(
             f"SELECT count({counted}) FROM {table} "
@@ -490,10 +501,18 @@ async def missing_saved_role_links(directory, dataset_id, target_type, role_fiel
         publisher = bound_publisher()
         connection, policy = publisher.connection, publisher.policy
         binding = await _locked(connection, policy, candidate.identity, lock="KEY SHARE")
+        from process import provider_directory_compact_reader as compact_reader
+
         table = storage_relation(policy.schema, binding["tables"]["resource_input"]["name"])
+        id_root = (
+            "resource_aliases"
+            if compact_reader.is_compact_resource_view(binding, "resource_input")
+            else "resource_input"
+        )
+        id_table = storage_relation(policy.schema, binding["tables"][id_root]["name"])
         resets = binding["resets"]
         acquired = connection.cursor(
-            f"SELECT DISTINCT resource_id FROM {table} WHERE dataset_id=$1 AND resource_type=$2 "
+            f"SELECT DISTINCT resource_id FROM {id_table} WHERE dataset_id=$1 AND resource_type=$2 "
             "AND batch_ordinal>$3 AND batch_ordinal<=$4",
             dataset_id,
             target_type,
@@ -596,6 +615,9 @@ async def _source_family_rows(directory, dataset_id, resource_types):
             observations = _family_observations(connection, policy, binding, resource_types)
             async for resource_row in _reduced_rows(observations, dataset_id=dataset_id, prepare=prepare, merge=merge):
                 yield resource_row
+
+
+_DEFAULT_SOURCE_FAMILY_ROWS = _source_family_rows
 
 
 async def source_family_rows(directory, dataset_id, resource_types):
