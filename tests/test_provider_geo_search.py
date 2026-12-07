@@ -173,16 +173,19 @@ def test_nearby_query_prefers_the_network_projection(monkeypatch):
         "search_table_sql": _PROJECTION.table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": False,
+        "search_has_address_score": False,
     }
     assert nearby_search_fields(None, _PROJECTION) == {
         "search_table_sql": _PROJECTION.table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": False,
+        "search_has_address_score": False,
     }
     assert nearby_search_fields(None, typed, "AND a.entity_type_code = :type") == {
         "search_table_sql": typed.table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": True,
+        "search_has_address_score": False,
     }
     assert nearby_search_fields(None, typed, "AND a.procedures_array && :codes") == {"search_table_sql": None}
     monkeypatch.setattr(npi, "scoped_geo_search_relation_sql", lambda *_args: None)
@@ -223,12 +226,13 @@ async def test_lookup_serves_only_a_fresh_current_generation(caplog):
         "include_service_locations": True,
         "schema": "mrf",
         "layout": provider_geo_search.LAYOUT,
+        "layout_with_zip": provider_geo_search.LAYOUT_WITH_ZIP,
         "legacy_layout": provider_geo_search.LEGACY_LAYOUT,
     }
     pin_sql, pin_parameters = fresh.statements[0]
     assert pin_sql.startswith("SELECT pg_try_advisory_xact_lock_shared(:retire_lock) AND")
     assert pin_parameters["retire_lock"] == provider_geo_search.RETIRE_LOCK_ID
-    assert "s.layout IN (:layout, :legacy_layout)" in guard_sql
+    assert "s.layout IN (:layout, :layout_with_zip, :legacy_layout)" in guard_sql
     assert "has_table_privilege(" in guard_sql
 
     prior = _Rows([(True,)], [("provider_geo_search_g5", provider_geo_search.LAYOUT, True, False)])

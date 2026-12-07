@@ -758,7 +758,7 @@ async def test_empty_native_stage_inventory_gets_a_fresh_owned_context(monkeypat
     monkeypatch.setattr(native.db, "scalar", AsyncMock(return_value=None))
     context = await address._new_context("run_" + "2" * 32, "test_schema")
     assert context["import_date"].startswith("cms") and context["import_date"] != "shared"
-    assert native.db.scalar.await_count == len(native.SUPPORT_TABLE_MODELS) + 4
+    assert native.db.scalar.await_count == len(native.SUPPORT_TABLE_MODELS) + 7
 
 
 @pytest.mark.parametrize("failure", ["version", "relations", "geo", "authority", "facility"])

@@ -42,7 +42,7 @@ def compact_geo_catalog():
     predicate = "type=ANY ARRAY['primary','secondary','practice','site'] AND COALESCE(address_precision,'')<>'city_zip' AND lat IS NOT NULL AND long IS NOT NULL"
     definitions_by_name = {
         "network_geo_search_pkey": f"CREATE UNIQUE INDEX network_geo_search_pkey ON {table} USING btree(location_key)",
-        "network_geo_search_gn": f"CREATE INDEX network_geo_search_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) WHERE {predicate}",
+        "network_geo_search_gn": f"CREATE INDEX network_geo_search_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) INCLUDE(max_network_score) WHERE {predicate}",
     }
     descriptor_by_field = {
         "contract": search.CONTRACT,

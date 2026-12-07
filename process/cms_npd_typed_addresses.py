@@ -18,7 +18,7 @@ STAGE_TABLE = ADDRESS_TABLE + "_stage"
 OLD_TABLE = ADDRESS_TABLE + "_old"
 ROW_COUNT_KEY = "provider_address"  # key on the release row's row_counts once the table is built
 BUILD_KEY = "provider_address_build"  # BUILD_VERSION the table was built with, recorded next to the count
-BUILD_VERSION = 2  # bump when the staged rows change shape or content: an older table is rebuilt once
+BUILD_VERSION = 3  # bump when the staged rows change shape or content: an older table is rebuilt once
 REFRESH_KEY = "provider_address_refresh"  # set to 1 once the refresh run for this release was admitted
 ARCHIVE_SOURCE = "cms_npd"  # name in HLTHPRT_ADDRESS_CANON_SOURCES
 ARCHIVE_SOURCE_BIT = 256
@@ -49,7 +49,8 @@ CREATE_STAGE = """CREATE TABLE {stage} (
     longitude        double precision,
     updated_at       timestamptz,
     source_record_id text NOT NULL,       -- cms_npd:<npi>:<md5 of the normalized address>
-    address_key      uuid
+    address_key      uuid,
+    role_location_count integer
 )"""
 
 # Work/physical addresses of practitioners and NPI organizations, and the locations of roles that are
@@ -59,20 +60,22 @@ _CANDIDATES = """SELECT a.npi, 'practitioner' AS source_kind, 1 AS kind_rank, a.
        a.postal_code, a.country,
        CASE WHEN count(*) OVER (PARTITION BY a.npi) = 1 THEN p.phones[1] END AS phone,
        CASE WHEN count(*) OVER (PARTITION BY a.npi) = 1 THEN p.faxes[1] END AS fax,
-       NULL::float8 AS latitude, NULL::float8 AS longitude, p.updated_at
+       NULL::float8 AS latitude, NULL::float8 AS longitude, p.updated_at, 1 AS role_location_count
 FROM {release}.practitioner_address a JOIN {release}.practitioner p ON p.npi = a.npi
 WHERE a.use = 'work' AND a.type IN ('physical', 'both') AND btrim(coalesce(a.line1, '')) <> ''
 UNION ALL
 SELECT r.practitioner_npi, 'role_location', 0, l.line1, l.line2, l.city, l.state, l.postal_code, l.country,
-       l.phones[1], l.faxes[1], l.latitude, l.longitude, l.updated_at
+       l.phones[1], l.faxes[1], l.latitude, l.longitude, l.updated_at,
+       GREATEST(coalesce(cardinality(r.location_ids), 1), 1)
 FROM {release}.practitioner_role r CROSS JOIN LATERAL unnest(r.location_ids) AS role_location(id)
 JOIN {release}.location l ON l.id = role_location.id
 WHERE r.practitioner_npi IS NOT NULL AND r.active IS NOT FALSE
+  AND (l.status IS NULL OR lower(l.status) <> 'inactive')
   AND (r.period_end IS NULL OR r.period_end >= CURRENT_DATE)
 UNION ALL
 SELECT o.npi, 'organization', 2, a.line1, a.line2, a.city, a.state, a.postal_code, a.country,
        CASE WHEN count(*) OVER (PARTITION BY o.npi) = 1 THEN o.phones[1] END,
-       CASE WHEN count(*) OVER (PARTITION BY o.npi) = 1 THEN o.faxes[1] END, NULL, NULL, o.updated_at
+       CASE WHEN count(*) OVER (PARTITION BY o.npi) = 1 THEN o.faxes[1] END, NULL, NULL, o.updated_at, 1
 FROM {release}.organization_address a JOIN {release}.organization o ON o.id = a.organization_id
 WHERE o.npi IS NOT NULL AND a.use = 'work' AND a.type IN ('physical', 'both')
   AND btrim(coalesce(a.line1, '')) <> ''"""
@@ -90,7 +93,7 @@ INSERT_STAGE = f"""INSERT INTO {{stage}}
 SELECT DISTINCT ON (npi, address_hash) npi, source_kind, btrim(line1), nullif(btrim(line2), ''),
        nullif(btrim(city), ''), nullif(btrim(state), ''), nullif(btrim(postal_code), ''), country_code,
        nullif(btrim(phone), ''), nullif(btrim(fax), ''), latitude, longitude, updated_at,
-       'cms_npd:' || npi || ':' || address_hash, NULL
+       'cms_npd:' || npi || ':' || address_hash, NULL, role_location_count
 FROM (
     SELECT c.*, {COUNTRY_CODE} AS country_code,
            md5(concat_ws('|', {_norm("c.line1")}, {_norm("c.line2")}, {_norm("c.city")}, {_norm("c.state")},
@@ -99,8 +102,8 @@ FROM (
     FROM ({_CANDIDATES}) c
     WHERE btrim(coalesce(c.line1, '')) <> ''
 ) n
-ORDER BY npi, address_hash, (latitude IS NULL OR longitude IS NULL), kind_rank, updated_at DESC NULLS LAST,
-         line1, line2, city, state, postal_code"""
+ORDER BY npi, address_hash, (latitude IS NULL OR longitude IS NULL), kind_rank, role_location_count ASC NULLS LAST,
+         updated_at DESC NULLS LAST, line1, line2, city, state, postal_code"""
 
 INDEX_STAGE = (
     "ALTER TABLE {stage} ADD CONSTRAINT {stage_name}_pkey PRIMARY KEY (npi, source_record_id)",

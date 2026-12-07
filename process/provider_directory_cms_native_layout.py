@@ -42,7 +42,9 @@ def _native_model(name, targets):
     """Recognize only the signed full native recipe's owned stage names."""
     for model in ENTITY_ADDRESS_RESULT_MODELS:
         if model.__tablename__ in targets and re.fullmatch(
-            re.escape(model.__tablename__) + r"_cms[0-9a-f]{20}(?:_raw|_evidence|_compact)?", name
+            re.escape(model.__tablename__)
+            + r"_cms[0-9a-f]{20}(?:_raw|_evidence|_compact|_pcorrob|_hospbldg|_v5scores)?",
+            name,
         ):
             return model
     return None
@@ -93,6 +95,14 @@ def _declarations(name, model):
                 "index_elements": ("evidence_shard", "location_key")
             }
         }
+    if name.endswith("_pcorrob"):
+        return {
+            f"{name[:55]}_idx_sn": {
+                "index_elements": ("shard", "npi"),
+            }
+        }
+    if name.endswith(("_hospbldg", "_v5scores")):
+        return {}
     declarations_by_name = {
         native._stage_index_name(name, declaration.get("name", "_".join(declaration["index_elements"]))): declaration
         for declaration in getattr(model, "__my_additional_indexes__", ())
@@ -187,7 +197,11 @@ def _assert_indexes(indexes, attributes, relation, model, toast_oid, declaration
             ):
                 _reject()
         elif index["indisprimary"]:
-            expected_keys = tuple(column.name for column in model.__table__.primary_key)
+            expected_keys = (
+                ("building_key",)
+                if relation.relation.endswith("_hospbldg")
+                else tuple(column.name for column in model.__table__.primary_key)
+            )
             actual_keys = tuple(attributes_by_number.get(int(key)) for key in index["indkey"].split())
             if (
                 index["index_am"] != "btree"
@@ -451,8 +465,9 @@ def _observed_catalog(relation, relation_map, toast_oid, catalog_rows):
     ):
         _reject()
     _validate_native_catalog_members((relation_map["relation_oid"], toast_oid), catalog_rows)
+    allowed_constraints = ("p", "n", "c") if relation.relation.endswith("_pcorrob") else ("p", "n")
     if triggers or any(
-        constraint["constraint_type"] not in ("p", "n")
+        constraint["constraint_type"] not in allowed_constraints
         or constraint["condeferrable"]
         or constraint["condeferred"]
         or not constraint["convalidated"]

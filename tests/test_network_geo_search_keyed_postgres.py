@@ -75,7 +75,10 @@ async def test_sparse_selected_edges_match_full_rows_with_missing_and_manual_add
     columns = ",".join("a." + column for column in search._LOCATION_COLUMNS)
     relation, arguments = compact_address_native_sql(layout, first_parameter=1, visible_membership_sql="TRUE")
     expected = await db.connection.fetch(
-        f"SELECT {columns},{search._GEO} AS geo,a.canonical_network_ids FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
+        f"SELECT {columns},{search._GEO} AS geo,a.canonical_network_ids,"
+        "COALESCE(a.confidence_score,0)::smallint AS max_network_score,"
+        "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores "
+        f"FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
         *arguments,
     )
     actual = await db.connection.fetch(

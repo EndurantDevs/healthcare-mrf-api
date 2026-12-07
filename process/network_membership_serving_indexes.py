@@ -27,8 +27,11 @@ class NetworkServingIndexesError(ValueError):
 
 
 _OPTIONAL_SOURCE_COUNT_INDEX = "entity_address_unified_idx_source_count"
+_OPTIONAL_CONFIDENCE_SCORE_INDEX = "entity_address_unified_idx_confidence_score"
 _OPTIONAL_OFFICE_PAGE_INDEX = f"entity_address_unified_idx_{ENTITY_ADDRESS_OFFICE_PAGE_INDEX['name']}"
-_OPTIONAL_ADDRESS_INDEXES = frozenset({_OPTIONAL_SOURCE_COUNT_INDEX, _OPTIONAL_OFFICE_PAGE_INDEX})
+_OPTIONAL_ADDRESS_INDEXES = frozenset(
+    {_OPTIONAL_SOURCE_COUNT_INDEX, _OPTIONAL_CONFIDENCE_SCORE_INDEX, _OPTIONAL_OFFICE_PAGE_INDEX}
+)
 
 
 async def _column_metadata(connection, source_table, projection_table):

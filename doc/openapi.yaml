@@ -3593,6 +3593,16 @@ paths:
           required: false
           description: Inclusive minimum stored source_count for each exact address; 0 preserves defaults and positive thresholds exclude unknown support.
           schema: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
+        - name: min_address_score
+          in: query
+          required: false
+          description: Inclusive minimum calibrated address quality score (0..100); defaults to 45 when omitted and 0 disables filtering.
+          schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
+        - name: strict_address_score
+          in: query
+          required: false
+          description: Disable the omitted-default hybrid fallback floor when true.
+          schema: {type: boolean, default: false}
         - name: q
           in: query
           schema:
@@ -3863,6 +3873,11 @@ paths:
           required: false
           description: Inclusive minimum stored source_count for each exact address; 0 preserves defaults and positive thresholds exclude unknown support.
           schema: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
+        - name: min_address_score
+          in: query
+          required: false
+          description: Inclusive minimum calibrated address quality score (0..100); defaults to 45 when omitted and 0 disables filtering.
+          schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
         - name: q
           in: query
           schema:
@@ -4142,6 +4157,16 @@ paths:
           required: false
           description: Inclusive minimum stored source_count for each exact address; 0 preserves defaults and positive thresholds exclude unknown support.
           schema: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
+        - name: min_address_score
+          in: query
+          required: false
+          description: Inclusive minimum calibrated address quality score (0..100); defaults to 45 when omitted and 0 disables filtering.
+          schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
+        - name: strict_address_score
+          in: query
+          required: false
+          description: Disable the omitted-default hybrid fallback floor when true.
+          schema: {type: boolean, default: false}
         - name: npi
           in: path
           required: true
@@ -4296,6 +4321,8 @@ paths:
               required: [npis]
               properties:
                 min_address_sources: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
+                min_address_score: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
+                strict_address_score: {type: boolean, default: false}
                 npis:
                   type: array
                   description: Values must be unique after string/integer normalization.
@@ -4397,6 +4424,16 @@ paths:
           required: false
           description: Inclusive minimum stored source_count for each exact address; 0 preserves defaults and positive thresholds exclude unknown support.
           schema: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
+        - name: min_address_score
+          in: query
+          required: false
+          description: Inclusive minimum calibrated address quality score (0..100); defaults to 45 when omitted and 0 disables filtering.
+          schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
+        - name: strict_address_score
+          in: query
+          required: false
+          description: Disable the omitted-default hybrid fallback floor when true.
+          schema: {type: boolean, default: false}
         - name: npi
           in: path
           required: true

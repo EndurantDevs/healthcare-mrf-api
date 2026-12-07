@@ -71,6 +71,7 @@ _NAMED_GENERATION_REVISIONS = (
     "20261126120000_stored_id_lookups_by_name",
     "20261127120000_retire_reviewed_subset_source_guards",
     "20261203230000_serving_lookup_indexes",
+    "20261207150000_address_payer_corroboration_columns",
 )
 
 
@@ -143,7 +144,7 @@ def test_projection_migration_extends_the_single_installed_head():
     script = ScriptDirectory.from_config(config)
     module = migration()
     assert module.down_revision == "20261013010000_registry_custom_history_events"
-    assert script.get_heads() == ["20261203230000_serving_lookup_indexes"]
+    assert script.get_heads() == ["20261207150000_address_payer_corroboration_columns"]
     assert (
         script.get_revision("20261119090000_cms_npd_typed_release").down_revision
         == "20261116090000_profile_capacity_logical_names"

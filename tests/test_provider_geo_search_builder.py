@@ -119,7 +119,7 @@ async def test_current_generation_is_left_alone():
     assert connection.statements[-2][0] == "SELECT pg_advisory_unlock($1)"
     current_sql, current_args = connection.statements[-1]
     assert current_sql.startswith("SELECT EXISTS")
-    assert "s.layout = $2" in current_sql and current_args == (True, 4, "mrf")
+    assert "s.layout = $2" in current_sql and current_args == (True, 5, "mrf")
     assert "attrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', $3::text, s.table_name))" in current_sql
     assert "attname = 'entity_type_code'" in current_sql
     assert "attnum > 0 AND NOT attisdropped AND atttypid = 'pg_catalog.int4'::pg_catalog.regtype" in current_sql
@@ -147,13 +147,16 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
         next(sql for sql in executed_statements if sql.startswith('CREATE TABLE "mrf"."provider_geo_search_g3" AS'))
     )
     geo_index = executed_statements.index(
-        'CREATE INDEX provider_geo_search_g3_geo ON "mrf"."provider_geo_search_g3" USING gist (geo)'
+        'CREATE INDEX provider_geo_search_g3_geo ON "mrf"."provider_geo_search_g3" USING gist (geo) INCLUDE (address_score)'
+    )
+    geo_def45_index = executed_statements.index(
+        'CREATE INDEX provider_geo_search_g3_geo_def45 ON "mrf"."provider_geo_search_g3" USING gist (geo) WHERE address_score >= 45'
     )
     analyze = executed_statements.index('ANALYZE "mrf"."provider_geo_search_g3"')
     switch = executed_statements.index(
         'UPDATE "mrf"."provider_geo_search_state" SET is_current = false WHERE is_current'
     )
-    assert load < build < geo_index < analyze < switch
+    assert load < build < geo_index < geo_def45_index < analyze < switch
     assert "a.type IN ('primary', 'secondary')" in executed_statements[load]
     assert "a.ctid >= '(0,0)'::tid AND a.ctid < '(1,0)'::tid" in executed_statements[load]
     assert connection.executed(

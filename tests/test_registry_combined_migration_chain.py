@@ -41,6 +41,7 @@ def test_catalog_membership_and_inventory_extend_the_existing_target_head():
         "20261126120000_stored_id_lookups_by_name",
         "20261127120000_retire_reviewed_subset_source_guards",
         "20261203230000_serving_lookup_indexes",
+        "20261207150000_address_payer_corroboration_columns",
     )
     assert scripts.get_heads() == [chain[-1]]
     for predecessor, successor in zip(chain, chain[1:]):

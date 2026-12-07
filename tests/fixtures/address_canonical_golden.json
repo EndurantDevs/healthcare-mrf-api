@@ -3905,8 +3905,8 @@
       "country": "US",
       "expected_identity_key": "v2|4007clarksvillepike301|||TN|37218|US|street",
       "expected_address_key": "f737213e-3b78-eba5-eec1-7f9bfb9b70d7",
-      "expected_premise_identity_key": "v2|4007clarksvillepike301|||TN|37218|US|street",
-      "expected_premise_key": "f737213e-3b78-eba5-eec1-7f9bfb9b70d7"
+      "expected_premise_identity_key": "v2|4007clarksvillepike|||TN|37218|US|street",
+      "expected_premise_key": "8cd25bbc-3f00-5107-180f-aeb72e991354"
     },
     {
       "id": "match-bare-target",
@@ -3957,8 +3957,8 @@
       "country": "US",
       "expected_identity_key": "v2|7108desotoave105c|||TX|75001|US|street",
       "expected_address_key": "e1599593-9d4a-5d6b-a82e-efef0a56383e",
-      "expected_premise_identity_key": "v2|7108desotoave105c|||TX|75001|US|street",
-      "expected_premise_key": "e1599593-9d4a-5d6b-a82e-efef0a56383e"
+      "expected_premise_identity_key": "v2|7108desotoave|||TX|75001|US|street",
+      "expected_premise_key": "aba39357-2165-2d0d-a7d0-71d0c35db07b"
     },
     {
       "id": "match-spaced-target",

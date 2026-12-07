@@ -172,7 +172,10 @@ async def test_bounded_search_matches_full_compact_rows_and_custom_precedence(se
     columns = ",".join("a." + column for column in search._LOCATION_COLUMNS)
     relation, arguments = compact_address_native_sql(db.second_layout, first_parameter=1, visible_membership_sql="TRUE")
     expected = await db.connection.fetch(
-        f"SELECT {columns},{search._GEO} AS geo,a.canonical_network_ids FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
+        f"SELECT {columns},{search._GEO} AS geo,a.canonical_network_ids,"
+        "COALESCE(a.confidence_score,0)::smallint AS max_network_score,"
+        "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores "
+        f"FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
         *arguments,
     )
     actual = await db.connection.fetch(
@@ -181,7 +184,7 @@ async def test_bounded_search_matches_full_compact_rows_and_custom_precedence(se
     assert actual == expected and descriptor["row_count"] == len(expected) == 2
     assert actual[0]["lat"] == 70 and actual[0]["state_name"] == "BB"
     assert actual[0]["canonical_network_ids"] == [7, 42]
-    assert len(actual[0]) == len(search._LOCATION_COLUMNS) + 2
+    assert len(actual[0]) == len(search._LOCATION_COLUMNS) + 4
     candidate = _candidate(db.search_target, db.second_layout, descriptor)
     assert search.geo_search_receipt(candidate) == descriptor
     assert search.geo_search_relation(candidate) == CompactAddressRelation(db.search_target.schema_name, search.TABLE)

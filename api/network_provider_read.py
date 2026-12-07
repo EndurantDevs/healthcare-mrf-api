@@ -683,16 +683,33 @@ class NetworkOfficeSelection:
     long: float | None = None
     radius_miles: float | None = None
     min_address_sources: int = 0
+    min_address_score: int = 0
 
     def arguments(self):
         """Validate typed callers before converting UUID and spatial SQL parameters."""
-        return office_selection(self.location_id, self.lat, self.long, self.radius_miles, self.min_address_sources)
+        return office_selection(
+            self.location_id,
+            self.lat,
+            self.long,
+            self.radius_miles,
+            self.min_address_sources,
+            self.min_address_score,
+        )
 
 
-def office_selection(location_id=None, lat=None, long=None, radius_miles=None, min_address_sources=0):
+def office_selection(
+    location_id=None,
+    lat=None,
+    long=None,
+    radius_miles=None,
+    min_address_sources=0,
+    min_address_score=0,
+):
     """Validate exact office and bounded spatial selectors before any database read."""
     if type(min_address_sources) is not int or not 0 <= min_address_sources <= 2147483647:
         raise NetworkProviderReadError("Office source threshold is invalid")
+    if type(min_address_score) is not int or not 0 <= min_address_score <= 100:
+        raise NetworkProviderReadError("Office score threshold is invalid")
     if location_id is not None:
         try:
             if type(location_id) is not str or str(UUID(location_id)) != location_id or UUID(location_id).int == 0:

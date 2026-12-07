@@ -85,7 +85,7 @@ def test_office_cover_is_optional_before_address_publication(monkeypatch, profil
         assert statements_by_name[name] == (
             "CREATE INDEX IF NOT EXISTS entity_address_unified_20990101_idx_serving_office_page "
             "ON example.entity_address_unified_20990101 (state_name, location_key) "
-            "INCLUDE (type, npi, inferred_npi, row_origin) "
+            "INCLUDE (type, npi, inferred_npi, row_origin, confidence_score) "
             "WHERE row_origin <> 'network_custom' AND type IN ('primary', 'secondary', 'practice', 'site');"
         )
     assert all(spec["name"] != name for spec in admission.stage_indexes(EntityAddressUnified))

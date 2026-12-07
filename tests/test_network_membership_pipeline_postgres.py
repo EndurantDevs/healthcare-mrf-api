@@ -141,7 +141,7 @@ async def test_actual_full_pipeline_closes_before_validation(pipeline_db, monkey
         fixture.control_schema + ".retained_addresses",
     )
     model_columns = set(EntityAddressUnified.__table__.columns.keys())
-    assert len(model_columns) == 66
+    assert len(model_columns) == 76
     assert {column["attname"] for column in source_columns} == model_columns
     await fixture.observer.execute(f'SET ROLE "{fixture.writer_roles["reader"]}"')
     try:

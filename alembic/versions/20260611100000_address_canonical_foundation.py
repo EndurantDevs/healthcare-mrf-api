@@ -5,6 +5,14 @@ from __future__ import annotations
 import os
 
 from alembic import op
+from process.ext.address_canon import (
+    CARDINAL_WORD_MAP,
+    DIRECTIONAL_TOKENS,
+    INLINE_UNIT_COMPASS_LETTERS,
+    INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES,
+    INLINE_UNIT_ROUTE_PREFIX_TOKENS,
+    STREET_SUFFIX_TOKENS,
+)
 from process.ext.address_pub28 import (
     PUB28_DIRECTIONAL_MAP,
     PUB28_INVALID_UNIT_VALUES,
@@ -133,6 +141,14 @@ def _create_functions_sql(schema: str) -> str:
     qschema = _quote_ident(schema)
     street_token_case = _case_pairs({**PUB28_STREET_SUFFIX_MAP, **PUB28_DIRECTIONAL_MAP}, indent="            ")
     ordinal_word_case = _case_pairs(ORDINAL_WORD_MAP, indent="            ")
+    mile_word_case = _case_pairs({**ORDINAL_WORD_MAP, **CARDINAL_WORD_MAP}, indent="            ")
+    inline_suffix_tokens = _sql_in(
+        {key for key, mapped in PUB28_STREET_SUFFIX_MAP.items() if mapped not in INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES}
+    )
+    inline_route_tokens = _sql_in(set(INLINE_UNIT_ROUTE_PREFIX_TOKENS))
+    inline_dir_tokens = _sql_in(set(DIRECTIONAL_TOKENS))
+    inline_unit_or_suffix_tokens = _sql_in(set(PUB28_UNIT_DESIGNATOR_MAP) | set(STREET_SUFFIX_TOKENS))
+    inline_compass_tokens = _sql_in(set(INLINE_UNIT_COMPASS_LETTERS))
     suffix_token_case = _case_pairs({key: "1" for key in PUB28_STREET_SUFFIX_MAP}, indent="            ")
     directional_token_case = _case_pairs({key: "1" for key in PUB28_DIRECTIONAL_MAP}, indent="            ")
     state_case = _case_pairs(PUB28_STATE_MAP)
@@ -581,6 +597,11 @@ AS $$
         SELECT regexp_replace(lower(COALESCE(value, '')), '[^a-z0-9]', '', 'g') AS v
     )
     SELECT CASE
+        WHEN regexp_replace(lower(COALESCE(next_value, '')), '[^a-z0-9]', '', 'g') = 'mile' THEN
+            CASE v
+{mile_word_case}
+                ELSE {qschema}.addr_street_token_norm_v1(v)
+            END
         WHEN {qschema}.addr_street_token_is_suffix_v1(next_value) THEN
             CASE
                 WHEN v ~ '^0*[1-9][0-9]*h$'
@@ -1063,11 +1084,77 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$
 DECLARE
-    street_norm text := {qschema}.addr_street_norm_v1(first_line, second_line);
+    raw_street text := {qschema}.addr_street_text_v1(first_line, second_line);
+    tokens text[];
+    token_count integer;
+    suffix_idx integer;
+    tail_start integer;
+    tail_len integer;
+    t0 text;
+    t1 text;
+    idx integer;
+    strip_inline boolean := false;
+    street_norm text;
     state_code text := {qschema}.addr_state_code_v1(state);
     zip5 text := {qschema}.addr_zip5_norm_v1(zip);
     country_code text := {qschema}.addr_country_code_v1(country);
 BEGIN
+    SELECT COALESCE(array_agg(part ORDER BY ord), ARRAY[]::text[])
+      INTO tokens
+      FROM regexp_split_to_table(lower(COALESCE(raw_street, '')), '[^a-z0-9]+') WITH ORDINALITY AS raw(part, ord)
+     WHERE part <> '';
+    token_count := COALESCE(array_length(tokens, 1), 0);
+    IF COALESCE({qschema}.addr_unit_norm_v1(first_line, second_line), '') = ''
+       AND token_count >= 4
+       AND tokens[1] ~ '^[0-9]+[a-z]?$' THEN
+        FOR idx IN REVERSE token_count..3 LOOP
+            IF tokens[idx] IN ({inline_suffix_tokens}) THEN
+                suffix_idx := idx;
+                EXIT;
+            END IF;
+        END LOOP;
+        IF suffix_idx IS NOT NULL AND NOT (tokens[suffix_idx - 1] IN ({inline_route_tokens})) THEN
+            tail_start := suffix_idx + 1;
+            IF tail_start <= token_count THEN
+                IF tokens[tail_start] IN ({inline_dir_tokens}) AND tail_start + 1 <= token_count THEN
+                    tail_start := tail_start + 1;
+                END IF;
+                tail_len := token_count - tail_start + 1;
+                IF tail_len = 1 THEN
+                    t0 := tokens[tail_start];
+                    IF NOT (t0 IN ({inline_unit_or_suffix_tokens}))
+                       AND NOT (t0 ~ '^0*[1-9][0-9]*(st|nd|rd|th)$' OR t0 ~ '^0*[1-9][0-9]*h$')
+                       AND (
+                           (t0 ~ '^[a-z]$' AND NOT (t0 IN ({inline_compass_tokens})))
+                           OR t0 ~ '^([0-9]{{1,5}}[a-z]?|[a-z][0-9]{{1,5}}[a-z]?)$'
+                       ) THEN
+                        strip_inline := true;
+                    END IF;
+                ELSIF tail_len = 2 THEN
+                    t0 := tokens[tail_start];
+                    t1 := tokens[tail_start + 1];
+                    IF NOT (t0 IN ({inline_unit_or_suffix_tokens}))
+                       AND NOT (t1 IN ({inline_unit_or_suffix_tokens}))
+                       AND (
+                           (t0 ~ '^[0-9]{{1,5}}$' AND t1 ~ '^[a-z]$')
+                           OR (t0 ~ '^[a-z]$' AND NOT (t0 IN ({inline_compass_tokens})) AND t1 ~ '^[0-9]{{1,5}}$')
+                       ) THEN
+                        strip_inline := true;
+                    END IF;
+                END IF;
+                IF strip_inline THEN
+                    tokens := tokens[1 : tail_start - 1];
+                END IF;
+            END IF;
+        END IF;
+    END IF;
+    WITH parts AS (
+        SELECT tok, ord, lead(tok) OVER (ORDER BY ord) AS next_tok
+          FROM unnest(tokens) WITH ORDINALITY AS u(tok, ord)
+    )
+    SELECT NULLIF(string_agg({qschema}.addr_street_token_norm_context_v1(tok, next_tok), '' ORDER BY ord), '')
+      INTO street_norm
+      FROM parts;
     IF country_code <> 'US' OR street_norm IS NULL OR state_code IS NULL OR zip5 IS NULL THEN
         RETURN NULL;
     END IF;

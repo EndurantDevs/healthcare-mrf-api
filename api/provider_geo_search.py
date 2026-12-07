@@ -12,15 +12,18 @@ from sqlalchemy import text
 
 from db.plan_release_storage import storage_identifier, storage_relation
 from process.provider_geo_search import (
+    ADDRESS_SCORE_COLUMN,
     BUILD_LOCK_ID,
     ENTITY_TYPE_COLUMN,
     LAYOUT,
+    LAYOUT_WITH_ZIP,
     LEGACY_LAYOUT,
     LEGACY_SEARCH_COLUMNS,
     RETIRE_LOCK_ID,
     SEARCH_COLUMNS,
     STATE_TABLE,
     TABLE_NAME_PATTERN,
+    geo_address_score_column_available,
     geo_entity_type_column_available,
     input_keys_sql,
 )
@@ -46,6 +49,27 @@ class ProviderGeoSearch:
     table_sql: str
     layout: int = LAYOUT
     has_entity_type_code: bool = False
+    has_address_score: bool = False
+
+
+def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
+    table_name, layout, is_servable, has_entity_type_code = state_record[:4]
+    has_address_score = bool(state_record[4]) if len(state_record) > 4 else False
+    if not is_servable:
+        if table_name not in _stale_tables_logged:
+            _stale_tables_logged.add(table_name)
+            logger.warning(
+                "Provider geo search %s is not readable for the published inputs; reading addresses", table_name
+            )
+        return None
+    if not isinstance(table_name, str) or not TABLE_NAME_PATTERN.fullmatch(table_name):
+        raise ValueError("provider_geo_search_table_invalid")
+    return ProviderGeoSearch(
+        f"{storage_identifier(schema)}.{table_name}",
+        layout,
+        layout in (LAYOUT, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
+        layout == LAYOUT and has_address_score,
+    )
 
 
 async def current_provider_geo_search(connection, schema: str, *, include_service_locations: bool):
@@ -76,36 +100,24 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
     current_rows = await connection.all(
         text(
             f"""SELECT s.table_name, s.layout,
-                       s.layout IN (:layout, :legacy_layout)
+                       s.layout IN (:layout, :layout_with_zip, :legacy_layout)
                        AND s.include_service_locations = :include_service_locations
                        AND COALESCE(has_table_privilege({relation}, 'SELECT'), false)
                        AND ((s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql}))
                             OR (({address_sql}) IS NOT NULL AND ({npi_sql}) IS NOT NULL AND {_REBUILDING}))
                        AS is_servable,
-                       {geo_entity_type_column_available(relation)} AS has_entity_type_code
+                       {geo_entity_type_column_available(relation)} AS has_entity_type_code,
+                       {geo_address_score_column_available(relation)} AS has_address_score
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
         include_service_locations=include_service_locations,
         schema=schema,
         layout=LAYOUT,
+        layout_with_zip=LAYOUT_WITH_ZIP,
         legacy_layout=LEGACY_LAYOUT,
     )
-    if not current_rows:
-        return None
-    table_name, layout, is_servable, has_entity_type_code = current_rows[0]
-    if not is_servable:
-        if table_name not in _stale_tables_logged:
-            _stale_tables_logged.add(table_name)
-            logger.warning(
-                "Provider geo search %s is not readable for the published inputs; reading addresses", table_name
-            )
-        return None
-    if not isinstance(table_name, str) or not TABLE_NAME_PATTERN.fullmatch(table_name):
-        raise ValueError("provider_geo_search_table_invalid")
-    return ProviderGeoSearch(
-        f"{storage_identifier(schema)}.{table_name}", layout, layout == LAYOUT and has_entity_type_code
-    )
+    return _provider_geo_search_from_record(schema, current_rows[0]) if current_rows else None
 
 
 def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> str | None:
@@ -113,9 +125,14 @@ def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> 
     if search is None:
         return None
     used_columns = {quoted or unquoted.lower() for quoted, unquoted in _COLUMN_REFERENCE.findall(" ".join(clauses))}
-    available_columns = SEARCH_COLUMNS if search.layout == LAYOUT else LEGACY_SEARCH_COLUMNS
+    available_columns = (
+        set(SEARCH_COLUMNS) if search.layout in (LAYOUT, LAYOUT_WITH_ZIP) else set(LEGACY_SEARCH_COLUMNS)
+    )
     if search.has_entity_type_code:
-        available_columns |= {ENTITY_TYPE_COLUMN}
+        available_columns.add(ENTITY_TYPE_COLUMN)
+    if search.has_address_score:
+        available_columns.add(ADDRESS_SCORE_COLUMN)
+        available_columns.add("confidence_score")
     return search.table_sql if used_columns <= available_columns else None
 
 
@@ -139,6 +156,7 @@ def nearby_search_fields(network_search_sql, search: ProviderGeoSearch | None, *
         "search_table_sql": search_table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": search.has_entity_type_code,
+        "search_has_address_score": search.has_address_score,
     }
 
 

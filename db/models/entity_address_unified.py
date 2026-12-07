@@ -26,7 +26,7 @@ from db.json_mixin import JSONOutputMixin
 ENTITY_ADDRESS_OFFICE_PAGE_INDEX = {
     "name": "serving_office_page",
     "index_elements": ("state_name", "location_key"),
-    "include": ("type", "npi", "inferred_npi", "row_origin"),
+    "include": ("type", "npi", "inferred_npi", "row_origin", "confidence_score"),
     "where": "row_origin <> 'network_custom' AND type IN ('primary', 'secondary', 'practice', 'site')",
 }
 
@@ -49,6 +49,7 @@ ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES = {
     "service_premise_key_npi",
     "address_sources",
     "source_count",
+    "confidence_score",
     # The phone fallback filters "address_key = ANY(..) OR premise_key = ANY(..)";
     # without a premise_key index the OR scans the serving table.
     "premise_key",
@@ -93,6 +94,7 @@ class EntityAddressUnified(Base, JSONOutputMixin):
                 "(COALESCE(zip5, LEFT(COALESCE(postal_code, ''), 5)))",
                 "npi",
             ),
+            "include": ("confidence_score",),
             "name": "serving_zip5_npi",
             "where": "type IN ('practice','site','primary','secondary')",
         },
@@ -156,6 +158,7 @@ class EntityAddressUnified(Base, JSONOutputMixin):
         },
         {"index_elements": ("address_sources",), "using": "gin", "name": "address_sources"},
         {"index_elements": ("source_count",), "name": "source_count"},
+        {"index_elements": ("confidence_score",), "name": "confidence_score"},
         {"index_elements": ("row_origin",), "name": "row_origin"},
         {"index_elements": ("address_precision",), "name": "address_precision"},
         {"index_elements": ("archive_identity_version",), "name": "archive_identity_version"},
@@ -247,7 +250,7 @@ class EntityAddressUnified(Base, JSONOutputMixin):
             # serving-only refresh. The GiST geo_idx stays available in the full
             # index profile for workloads that need expression-index radius scans.
             "index_elements": ("lat", "long"),
-            "include": ("npi", "address_key"),
+            "include": ("npi", "address_key", "confidence_score"),
             "name": "geo_bbox",
             "where": (
                 "type IN ('primary', 'secondary', 'practice', 'site') "
@@ -293,8 +296,26 @@ class EntityAddressUnified(Base, JSONOutputMixin):
     source_count = Column(Integer, nullable=False, server_default="0")
     independent_source_count = Column(Integer, nullable=False, server_default="0")
     multi_source_confirmed = Column(Boolean, nullable=False, server_default="false")
+    building_key = Column(String(128))
+    global_logit = Column(Float)
+    distinct_payer_count = Column(Integer, nullable=False, server_default="0")
+    distinct_fhir_payer_count = Column(Integer, nullable=False, server_default="0")
+    distinct_mrf_only_payer_count = Column(Integer, nullable=False, server_default="0")
+    fhir_payer_credit = Column(
+        Numeric(precision=6, scale=2, asdecimal=False, decimal_return_scale=None),
+        nullable=False,
+        server_default="0",
+    )
+    mrf_only_payer_credit = Column(
+        Numeric(precision=6, scale=2, asdecimal=False, decimal_return_scale=None),
+        nullable=False,
+        server_default="0",
+    )
+    is_hospital_facility = Column(Boolean, nullable=False, server_default="false")
+    min_payer_npi_location_count = Column(Integer)
     location_confidence_id = Column(SMALLINT, nullable=False, server_default="0")
     confidence_score = Column(SMALLINT)
+    confidence_tier = Column(SMALLINT)
     freshness_score = Column(SMALLINT)
     address_sources = Column(ARRAY(String), nullable=False, server_default=text("'{}'::varchar[]"))
     source_record_ids = Column(ARRAY(String), nullable=False, server_default=text("'{}'::varchar[]"))

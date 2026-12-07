@@ -1,0 +1,241 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Focused unit tests for calibrated V5 ``min_address_score`` parsing, SQL, and rollout guards."""
+
+from __future__ import annotations
+
+import pytest
+from sanic.exceptions import InvalidUsage
+from sanic.request.parameters import RequestParameters
+from sqlalchemy import Column, MetaData, SmallInteger, String, Table
+
+from api.address_score_filter import (
+    ADDRESS_SCORE_FILTER_CONTRACT,
+    ADDRESS_SCORE_FILTER_HEADER,
+    DEFAULT_HYBRID_FALLBACK_SCORE,
+    DEFAULT_MIN_ADDRESS_SCORE,
+    acknowledge_address_score_filter,
+    address_score_filter,
+    address_score_filter_sql,
+    default_hybrid_fallback_score,
+    default_min_address_score,
+    filter_address_score_list,
+    filter_address_score_rows,
+    is_strict_address_score,
+    network_geo_score_filter_sql,
+    parse_min_address_score,
+    parse_min_address_score_with_flag,
+)
+from api.provider_geo_search import ProviderGeoSearch, nearby_search_fields, provider_geo_search_sql
+from api.provider_geo_sql import NearbySqlQuery
+from process import network_geo_search, provider_geo_search
+from process.network_stats_sql import DEFAULT_VERIFIED_ADDRESS_SCORE, verified_address_score_predicate
+
+
+def test_parse_min_address_score_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("HLTHPRT_DEFAULT_MIN_ADDRESS_SCORE", raising=False)
+    assert default_min_address_score() == 45
+    assert DEFAULT_MIN_ADDRESS_SCORE == 45
+    assert DEFAULT_HYBRID_FALLBACK_SCORE == 20
+
+    assert parse_min_address_score_with_flag({}) == (45, False)
+    assert parse_min_address_score_with_flag({"min_address_score": ""}) == (45, False)
+    assert parse_min_address_score_with_flag({"min_address_score": "  "}) == (45, False)
+    assert parse_min_address_score_with_flag({}, use_default=False) == (0, False)
+
+    assert parse_min_address_score_with_flag({"min_address_score": "0"}) == (0, True)
+    assert parse_min_address_score_with_flag({"min_address_score": "10"}) == (10, True)
+    assert parse_min_address_score_with_flag({"min_address_score": "45"}) == (45, True)
+    assert parse_min_address_score_with_flag({"min_address_score": "85"}) == (85, True)
+    assert parse_min_address_score_with_flag({"min_address_score": 100}) == (100, True)
+    assert parse_min_address_score({"min_address_score": "75"}) == 75
+
+    monkeypatch.setenv("HLTHPRT_DEFAULT_MIN_ADDRESS_SCORE", "60")
+    assert parse_min_address_score_with_flag({}) == (60, False)
+    assert parse_min_address_score_with_flag({"min_address_score": "0"}) == (0, True)
+
+    monkeypatch.setenv("HLTHPRT_DEFAULT_HYBRID_FALLBACK_SCORE", "25")
+    assert default_hybrid_fallback_score() == 25
+
+
+@pytest.mark.parametrize("bad_value", ["-1", "101", "abc", "45.5", True, None, "99999"])
+def test_parse_min_address_score_rejects_invalid(bad_value):
+    with pytest.raises(InvalidUsage):
+        parse_min_address_score({"min_address_score": bad_value})
+
+
+def test_parse_min_address_score_rejects_duplicate_query_param():
+    args = RequestParameters({"min_address_score": ["45", "85"]})
+    with pytest.raises(InvalidUsage):
+        parse_min_address_score_with_flag(args)
+
+
+def test_is_strict_address_score():
+    assert is_strict_address_score({}) is False
+    assert is_strict_address_score({"strict_address_score": "false"}) is False
+    assert is_strict_address_score({"strict_address_score": "true"}) is True
+    assert is_strict_address_score({"strict_address_score": "1"}) is True
+
+
+def test_address_score_filter_sql_is_pure_sargable_range_and_guards_legacy():
+    assert address_score_filter_sql("a", 0) == "TRUE"
+    assert address_score_filter_sql("a", 45, score_column="address_score") == "a.address_score >= 45"
+    assert "IS NULL" not in address_score_filter_sql("a", 45, score_column="address_score")
+    assert address_score_filter_sql("a", 45, has_score_column=False, explicit=False) == "TRUE"
+    assert address_score_filter_sql("a", 45, has_score_column=False, explicit=True) == "FALSE"
+
+
+def test_network_geo_score_filter_sql_upper_bound_and_loo():
+    assert network_geo_score_filter_sql("a", 0, [692]) == "TRUE"
+    assert network_geo_score_filter_sql("a", 45) == "a.max_network_score >= 45"
+    sql = network_geo_score_filter_sql("a", 45, [692, 710])
+    assert sql.startswith("(a.max_network_score >= 45 AND (")
+    assert "COALESCE(a.network_scores[public.idx(a.canonical_network_ids, 692)], -1) >= 45" in sql
+    assert "COALESCE(a.network_scores[public.idx(a.canonical_network_ids, 710)], -1) >= 45" in sql
+    assert network_geo_score_filter_sql("a", 45, [692], has_network_scores=False, has_confidence_score=True) == (
+        "a.confidence_score >= 45"
+    )
+    assert (
+        network_geo_score_filter_sql(
+            "a", 45, [692], has_network_scores=False, has_confidence_score=False, explicit=False
+        )
+        == "TRUE"
+    )
+    assert (
+        network_geo_score_filter_sql(
+            "a", 45, [692], has_network_scores=False, has_confidence_score=False, explicit=True
+        )
+        == "FALSE"
+    )
+
+
+def test_sqlalchemy_address_score_filter():
+    meta = MetaData()
+    scored = Table("scored", meta, Column("confidence_score", SmallInteger))
+    legacy = Table("legacy", meta, Column("first_line", String))
+    assert "confidence_score >= 45" in str(address_score_filter(scored, 45))
+    assert str(address_score_filter(legacy, 45, explicit=False)) == "true"
+    assert str(address_score_filter(legacy, 45, explicit=True)) == "false"
+
+
+def test_filter_address_score_list_hybrid_fallback_and_unscored_rollout():
+    unscored_items = [{"first_line": "100 MAIN ST"}, {"first_line": "200 OAK AVE"}]
+    assert len(filter_address_score_list(unscored_items, 45, explicit=False)) == 2
+    assert filter_address_score_list(unscored_items, 45, explicit=True) == []
+
+    mixed_items = [
+        {"first_line": "HIGH", "address_score": 88},
+        {"first_line": "MED", "address_score": 32},
+        {"first_line": "LOW", "address_score": 11},
+    ]
+    assert [
+        address_row["first_line"] for address_row in filter_address_score_list(mixed_items, 45, explicit=False)
+    ] == ["HIGH"]
+    assert [address_row["first_line"] for address_row in filter_address_score_list(mixed_items, 0, explicit=True)] == [
+        "HIGH",
+        "MED",
+        "LOW",
+    ]
+    assert [address_row["first_line"] for address_row in filter_address_score_list(mixed_items, 10, explicit=True)] == [
+        "HIGH",
+        "MED",
+        "LOW",
+    ]
+    assert [address_row["first_line"] for address_row in filter_address_score_list(mixed_items, 85, explicit=True)] == [
+        "HIGH"
+    ]
+
+    mid_score_items = [
+        {"first_line": "MID", "confidence_score": 32},
+        {"first_line": "LOW", "confidence_score": 12},
+    ]
+    assert [
+        address_row["first_line"] for address_row in filter_address_score_list(mid_score_items, 45, explicit=False)
+    ] == ["MID"]
+    assert filter_address_score_list(mid_score_items, 45, explicit=False, strict=True) == []
+    assert filter_address_score_list(mid_score_items, 45, explicit=True) == []
+
+    members: set[int] = set()
+    filtered_map = filter_address_score_rows(
+        {1111111111: mid_score_items, 2222222222: []}, 45, explicit=True, member_npis=members
+    )
+    assert members == {1111111111}
+    assert filtered_map == {1111111111: [], 2222222222: []}
+
+
+def test_provider_geo_search_layout_5_rewrites_confidence_score_predicate():
+    proj_v5 = ProviderGeoSearch(
+        '"mrf".provider_geo_search_g32',
+        layout=provider_geo_search.LAYOUT,
+        has_entity_type_code=True,
+        has_address_score=True,
+    )
+    proj_v4 = ProviderGeoSearch(
+        '"mrf".provider_geo_search_g31',
+        layout=provider_geo_search.LAYOUT_WITH_ZIP,
+        has_entity_type_code=True,
+        has_address_score=False,
+    )
+    assert provider_geo_search.LAYOUT == 5
+    assert provider_geo_search_sql(proj_v5, "AND a.confidence_score >= 45") == proj_v5.table_sql
+    assert provider_geo_search_sql(proj_v4, "AND a.confidence_score >= 45") is None
+
+    fields = nearby_search_fields(None, proj_v5, "AND a.confidence_score >= 45")
+    assert fields["search_has_address_score"] is True
+    nearby_query = NearbySqlQuery(
+        taxonomy_conditions="1=1",
+        extra_clause="\n            AND a.confidence_score >= 45",
+        ilike_clause="",
+        use_taxonomy_filter=False,
+        primary_only=True,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause="",
+        geo_type_clause="TRUE",
+        **fields,
+    )
+    assert "a.address_score >= 45" in nearby_query.search_extra_clause
+    assert "a.confidence_score >= 45" in nearby_query.extra_clause
+
+
+def test_network_geo_search_v2_and_loo_update_sql():
+    assert network_geo_search.CONTRACT == "network_geo_search.postgres.v2"
+    assert network_geo_search.LEGACY_CONTRACT == "network_geo_search.postgres.v1"
+    sql = network_geo_search.network_loo_scores_update_sql(
+        '"cand".network_geo_search',
+        '"mrf".entity_address_unified',
+        '"mrf".npi_building_payer_credit',
+        "network_parent_map(network_id, parent_key) AS (VALUES (1, 'PAYER_A'))",
+    )
+    assert "a.global_logit - c.pos_logit" in sql
+    assert "max_network_score" in sql
+    assert "network_scores" in sql
+    assert DEFAULT_VERIFIED_ADDRESS_SCORE == 45
+    assert verified_address_score_predicate("o") == "COALESCE(o.max_network_score, 0) >= 45"
+    assert verified_address_score_predicate("o", minimum=0) == "TRUE"
+
+
+def test_acknowledge_address_score_filter_header():
+    class _Headers(dict):
+        def get_all(self, key):
+            return list(self.get(key, []))
+
+        def popall(self, key, default=None):
+            return self.pop(key, default)
+
+    req = type("Req", (), {"headers": _Headers({ADDRESS_SCORE_FILTER_HEADER: [ADDRESS_SCORE_FILTER_CONTRACT]})})()
+    resp = type("Resp", (), {"status": 200, "headers": _Headers()})()
+    acknowledge_address_score_filter(req, resp)
+    assert resp.headers[ADDRESS_SCORE_FILTER_HEADER] == ADDRESS_SCORE_FILTER_CONTRACT
+
+
+def test_with_optional_address_columns_wraps_legacy_heaps():
+    from process.network_compact_layout import OPTIONAL_ADDRESS_COLUMN_DEFAULTS, with_optional_address_columns
+
+    inner_sql = "SELECT npi, location_key FROM ONLY mrf.entity_address_unified"
+    assert with_optional_address_columns(inner_sql, ("npi", "location_key")) == inner_sql
+    partial_sql = with_optional_address_columns(inner_sql, ("npi", "confidence_tier", "is_hospital_facility"))
+    assert 'AS legacy("confidence_tier","is_hospital_facility")' in partial_sql
+    assert "NULL::smallint,FALSE::boolean" in partial_sql
+    assert "CROSS JOIN LATERAL" in partial_sql
+    full_sql = with_optional_address_columns(inner_sql)
+    for col_name, _default_sql in OPTIONAL_ADDRESS_COLUMN_DEFAULTS:
+        assert f'"{col_name}"' in full_sql

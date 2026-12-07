@@ -19,13 +19,20 @@ from process.ext.address_pub28 import (
     PUB28_UNIT_DESIGNATOR_MAP,
 )
 
-
 MatchClassification = Literal["exact", "premise_only"]
 _TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _UNIT_PREFIXES = tuple(sorted(set(PUB28_UNIT_DESIGNATOR_MAP.values()), key=len, reverse=True))
-_ROUTE_MARKERS = {
-    token for token, normalized in PUB28_STREET_SUFFIX_MAP.items() if normalized == "hwy"
-} | {"route", "rte", "interstate", "us", "sr", "sh", "cr", "i", "fm"}
+_ROUTE_MARKERS = {token for token, normalized in PUB28_STREET_SUFFIX_MAP.items() if normalized == "hwy"} | {
+    "route",
+    "rte",
+    "interstate",
+    "us",
+    "sr",
+    "sh",
+    "cr",
+    "i",
+    "fm",
+}
 _PARSER_RULES = (
     "candidate_confirmed_bare_unit",
     "unit_designator_punctuation",
@@ -89,7 +96,9 @@ def _stored_key(value: str | None) -> str | None:
         return None
 
 
-def _computed_address_key(record: AddressRecord, first_line: str | None = None, second_line: str | None = None) -> str | None:
+def _computed_address_key(
+    record: AddressRecord, first_line: str | None = None, second_line: str | None = None
+) -> str | None:
     key = address_canon.address_key_v1(
         record.first_line if first_line is None else first_line,
         record.second_line if second_line is None else second_line,
@@ -121,7 +130,7 @@ def _unit(record: AddressRecord) -> str:
 def _unit_value(unit: str) -> tuple[str, str] | None:
     for prefix in _UNIT_PREFIXES:
         if unit.startswith(prefix) and len(unit) > len(prefix):
-            return prefix, unit[len(prefix):]
+            return prefix, unit[len(prefix) :]
     return None
 
 
@@ -133,7 +142,9 @@ def _is_city_different(source: AddressRecord, target: AddressRecord) -> bool:
     return address_canon.city_norm(source.city) != address_canon.city_norm(target.city)
 
 
-def _result(source: AddressRecord, target: AddressRecord, rule: str, classification: MatchClassification | None = None) -> AddressMatch:
+def _result(
+    source: AddressRecord, target: AddressRecord, rule: str, classification: MatchClassification | None = None
+) -> AddressMatch:
     target_key = _stored_key(target.address_key)
     assert target_key is not None
     return AddressMatch(
@@ -157,10 +168,7 @@ def _is_candidate_eligible(source: AddressRecord, target: AddressRecord) -> bool
         and target.is_healthporta_visible
         and target_key
         and target_key == _computed_address_key(target)
-        and (
-            not target.premise_key
-            or stored_premise == _computed_premise_key(target)
-        )
+        and (not target.premise_key or stored_premise == _computed_premise_key(target))
         and address_canon.country_code(source.country) == address_canon.country_code(target.country)
         and address_canon.state_code(source.state)
         and address_canon.state_code(source.state) == address_canon.state_code(target.state)
@@ -216,18 +224,18 @@ def _is_route_number_removed(tokens: list[str], base_end: int) -> bool:
     if base_end < 1 or base_end >= len(tokens):
         return False
     marker = tokens[base_end - 1]
-    return marker in _ROUTE_MARKERS or (
-        marker == "s" and base_end >= 2 and tokens[base_end - 2] == "u"
-    ) or (
-        marker in {"road", "rd"} and base_end >= 2 and tokens[base_end - 2] in {"county", "state"}
-    ) or (
-        marker in {"no", "number"} and base_end >= 2 and tokens[base_end - 2] in _ROUTE_MARKERS
-    ) or (
-        marker == "loop"
-        and (
-            base_end == 2
-            or tokens[base_end - 2] in PUB28_DIRECTIONAL_MAP
-            or tokens[base_end - 2] in {"business", "state"}
+    return (
+        marker in _ROUTE_MARKERS
+        or (marker == "s" and base_end >= 2 and tokens[base_end - 2] == "u")
+        or (marker in {"road", "rd"} and base_end >= 2 and tokens[base_end - 2] in {"county", "state"})
+        or (marker in {"no", "number"} and base_end >= 2 and tokens[base_end - 2] in _ROUTE_MARKERS)
+        or (
+            marker == "loop"
+            and (
+                base_end == 2
+                or tokens[base_end - 2] in PUB28_DIRECTIONAL_MAP
+                or tokens[base_end - 2] in {"business", "state"}
+            )
         )
     )
 
@@ -303,7 +311,10 @@ def _spaced_unit_relation(source: AddressRecord, target: AddressRecord) -> str |
         not source_parts
         or _unit(target)
         or not 1 <= len(target_tokens) <= 2
-        or any(token.lower() in PUB28_DIRECTIONAL_MAP or token.lower() in PUB28_STREET_SUFFIX_MAP for token in target_tokens)
+        or any(
+            token.lower() in PUB28_DIRECTIONAL_MAP or token.lower() in PUB28_STREET_SUFFIX_MAP
+            for token in target_tokens
+        )
         or source_parts[1] != "".join(target_tokens).lower()
     ):
         return None
@@ -334,9 +345,7 @@ def _descriptor_result(source: AddressRecord, target: AddressRecord) -> AddressM
 def _has_explicit_conflict(source: AddressRecord, candidates: Sequence[AddressRecord]) -> bool:
     stem = address_canon.street_completion_norm(source.first_line, "")
     related_candidates = [
-        candidate
-        for candidate in candidates
-        if address_canon.street_completion_norm(candidate.first_line, "") == stem
+        candidate for candidate in candidates if address_canon.street_completion_norm(candidate.first_line, "") == stem
     ]
     directions = {
         value
@@ -413,6 +422,17 @@ def _select_parser_match(
     return None
 
 
+def _has_conflicting_inline_unit(source: AddressRecord, target: AddressRecord) -> bool:
+    """Reject premise-only fallback when an unlabelled inline unit conflicts with an explicit target unit."""
+    if str(source.second_line or "").strip() or _unit(source) or not _has_explicit_unit(target):
+        return False
+    target_parts = _unit_value(_unit(target))
+    if not target_parts:
+        return False
+    premise_decision = address_canon._premise_unit_decision(source.first_line, source.second_line)
+    return bool(premise_decision.unit) and premise_decision.unit != target_parts[1]
+
+
 def compare_address_pair(source: AddressRecord, target: AddressRecord) -> AddressMatch | None:
     """Compare one address pair after applying mandatory provider and geography gates."""
 
@@ -425,7 +445,7 @@ def compare_address_pair(source: AddressRecord, target: AddressRecord) -> Addres
         if result:
             return result
     target_premise = _computed_premise_key(target)
-    if _computed_premise_key(source) == target_premise:
+    if _computed_premise_key(source) == target_premise and not _has_conflicting_inline_unit(source, target):
         return _result(source, target, "canonical_premise_key")
     relation = _street_relation(source.first_line, source.second_line, target.first_line, target.second_line)
     if relation in {"direction_relocation", "terminal_suffix_omission"}:
@@ -458,14 +478,12 @@ def match_address_candidates(source_address: AddressRecord, candidates: Sequence
     ]
     if same_street_bare_matches:
         return _unique_best_result(same_street_bare_matches)
-    preferred_matches = [pair_match for pair_match in pair_matches if pair_match.classification == "exact"] or pair_matches
+    preferred_matches = [
+        pair_match for pair_match in pair_matches if pair_match.classification == "exact"
+    ] or pair_matches
     if len({pair_match.target_address_key for pair_match in preferred_matches}) > 1:
         return None
-    parser_matches = [
-        pair_match
-        for pair_match in preferred_matches
-        if pair_match.rule in _PARSER_RULES
-    ]
+    parser_matches = [pair_match for pair_match in preferred_matches if pair_match.rule in _PARSER_RULES]
     if parser_matches:
         return _select_parser_match(source_address, eligible_candidates, candidates_by_key, parser_matches)
     relaxed_matches = [
@@ -481,6 +499,7 @@ def match_address_candidates(source_address: AddressRecord, candidates: Sequence
 def _record_from_mapping(value: Mapping[str, Any]) -> AddressRecord:
     allowed = AddressRecord.__dataclass_fields__
     return AddressRecord(**{name: value[name] for name in allowed if name in value})
+
 
 def main() -> None:
     """Match JSON batches from stdin for non-Python workbook consumers."""

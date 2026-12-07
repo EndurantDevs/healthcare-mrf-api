@@ -495,12 +495,17 @@ async def _new_context(run_id: str, schema: str) -> dict[str, Any]:
         native.make_class(model, context_by_field["import_date"]).__tablename__
         for model in (native.EntityAddressUnified, *native.SUPPORT_TABLE_MODELS)
     ]
+    from process import address_corroboration_scoring as payer_corroboration
+
     stage_table_names.extend(
         builder(stage_table_names[0])
         for builder in (
             native._raw_stage_table_name,
             native._evidence_stage_table_name,
             native._compact_stage_table_name,
+            payer_corroboration.payer_corroboration_table_name,
+            payer_corroboration.hospital_buildings_table_name,
+            payer_corroboration.score_load_table_name,
         )
     )
     for name in stage_table_names:
