@@ -433,13 +433,11 @@ _VALIDATED_ROW = {}
 
 
 async def _validated_snapshot(connection, snapshot):
-    """Validate a control row once per process; the same row afterwards needs only its transaction setting."""
+    """Validate a control row once per process while inside a transaction."""
     from process.registry_fhir_catalog_custody import validate_fhir_catalog_snapshot_record
 
     control_values = tuple(snapshot.values())
     if _VALIDATED_ROW.get(snapshot["metadata_generation"]) == control_values and connection.is_in_transaction():
-        # The validator applies this before filtered reads; a skipped validation still needs it.
-        await connection.execute("SET LOCAL row_security = off")
         return
     await validate_fhir_catalog_snapshot_record(connection, snapshot)
     _VALIDATED_ROW.clear()

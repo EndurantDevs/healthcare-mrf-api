@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -232,31 +230,6 @@ async def _fetch_network_binding_sources(
     return _collect_binding_rows(binding_records)
 
 
-@asynccontextmanager
-async def _row_security_enabled(connection: Any) -> AsyncIterator[None]:
-    """Re-enable transaction-local row_security while reading RLS-managed metadata tables."""
-    if not hasattr(connection, "execute") or (
-        hasattr(connection, "is_in_transaction") and not connection.is_in_transaction()
-    ):
-        yield
-        return
-    raw_setting = await connection.fetchval("SHOW row_security")
-    if not isinstance(raw_setting, str) or raw_setting.strip().lower() != "off":
-        yield
-        return
-    await connection.execute("SET LOCAL row_security = on")
-    is_completed = False
-    try:
-        yield
-        is_completed = True
-    finally:
-        if is_completed:
-            await connection.execute("SET LOCAL row_security = off")
-        else:
-            with suppress(Exception):
-                await connection.execute("SET LOCAL row_security = off")
-
-
 async def _fetch_live_source_freshness(
     connection: Any,
     source_ids: list[str],
@@ -269,25 +242,24 @@ async def _fetch_live_source_freshness(
     if not await _can_select_relation(connection, mrf_schema, "provider_directory_source"):
         return probed_by_source, published_by_source
     source_rel = storage_relation(mrf_schema, "provider_directory_source")
-    async with _row_security_enabled(connection):
-        source_records = await connection.fetch(
-            "SELECT source_row.source_id, source_row.endpoint_id, "
-            "nullif(to_jsonb(source_row)->>'last_probed_at', '')::timestamp AS last_probed_at "
-            f"FROM {source_rel} AS source_row WHERE source_row.source_id = ANY($1::text[])",
-            source_ids,
-        )
-        endpoint_by_source: dict[str, str] = {}
-        for src_rec in source_records:
-            src_id = str(src_rec["source_id"])
-            probed_dt = _utc_dt(src_rec["last_probed_at"])
-            if probed_dt is not None:
-                probed_by_source[src_id] = probed_dt
-            ep_id = src_rec["endpoint_id"]
-            if isinstance(ep_id, str) and ep_id:
-                endpoint_by_source[src_id] = ep_id
-        endpoint_pub_by_id = await _fetch_live_endpoint_published_at(
-            connection, mrf_schema, sorted(set(endpoint_by_source.values()))
-        )
+    source_records = await connection.fetch(
+        "SELECT source_row.source_id, source_row.endpoint_id, "
+        "nullif(to_jsonb(source_row)->>'last_probed_at', '')::timestamp AS last_probed_at "
+        f"FROM {source_rel} AS source_row WHERE source_row.source_id = ANY($1::text[])",
+        source_ids,
+    )
+    endpoint_by_source: dict[str, str] = {}
+    for src_rec in source_records:
+        src_id = str(src_rec["source_id"])
+        probed_dt = _utc_dt(src_rec["last_probed_at"])
+        if probed_dt is not None:
+            probed_by_source[src_id] = probed_dt
+        ep_id = src_rec["endpoint_id"]
+        if isinstance(ep_id, str) and ep_id:
+            endpoint_by_source[src_id] = ep_id
+    endpoint_pub_by_id = await _fetch_live_endpoint_published_at(
+        connection, mrf_schema, sorted(set(endpoint_by_source.values()))
+    )
     for src_id, ep_id in endpoint_by_source.items():
         if ep_id in endpoint_pub_by_id:
             published_by_source[src_id] = endpoint_pub_by_id[ep_id]

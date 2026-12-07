@@ -57,7 +57,6 @@ async def validate_fhir_catalog_snapshot_data(
         raise ValueError("registry_fhir_catalog_fresh_snapshot_required")
     if not candidate_state["layout_complete"]:
         raise ValueError("registry_fhir_catalog_table_layout_invalid")
-    await connection.execute("SET LOCAL row_security = off")
     return await validate_fhir_catalog_candidate(
         connection, copy_target, expected_snapshot, control_schema=control_schema, standing_grant=standing_grant
     )
@@ -79,5 +78,3 @@ async def validate_fhir_catalog_snapshot_record(connection, snapshot):
         catalog_snapshot_preparation(snapshot)
         validation_by_field = {key: value for key, value in validation_by_field.items() if key != "preparation"}
     verify_fhir_catalog_validation(snapshot, validation_by_field)
-    # PostgreSQL refuses a filtered read with this setting. It does not grant RLS bypass.
-    await connection.execute("SET LOCAL row_security = off")
