@@ -827,7 +827,7 @@ async def test_control_row_validates_once(monkeypatch):
     await catalog._validated_snapshot(connection, snapshot_by_field)
     await catalog._validated_snapshot(connection, dict(snapshot_by_field))
     assert validate.await_count == 2
-    connection.execute.assert_awaited_once_with("SET LOCAL row_security = off")
+    connection.execute.assert_not_awaited()
     await catalog._validated_snapshot(connection, snapshot_by_field | {"source_vector_json": "[{}]"})
     connection.is_in_transaction = lambda: False
     await catalog._validated_snapshot(connection, snapshot_by_field | {"source_vector_json": "[{}]"})

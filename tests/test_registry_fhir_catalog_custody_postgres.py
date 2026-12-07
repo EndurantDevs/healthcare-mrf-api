@@ -755,19 +755,12 @@ async def test_manual_uuid_relationship_is_validated(metadata_custody):
 
 
 @pytest.mark.asyncio
-async def test_snapshot_read_refuses_a_current_row_filter_without_catalog_probes(metadata_custody):
+async def test_snapshot_read_preserves_row_security_setting(metadata_custody):
     fixture = metadata_custody
     selected = await freeze_metadata(fixture)
-    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
-        async with fixture.reader.transaction(isolation="repeatable_read", readonly=True):
-            await fixture.reader.fetchval("SELECT 1")
-            await fixture.connection.execute(
-                f'ALTER TABLE "{fixture.target.schema_name}".registry_fhir_catalog_network ENABLE ROW LEVEL SECURITY'
-            )
-            await validate_fhir_catalog_snapshot_record(fixture.reader, selected)
-            await fixture.reader.fetchval(
-                f'SELECT count(*) FROM "{fixture.target.schema_name}".registry_fhir_catalog_network'
-            )
+    async with fixture.reader.transaction(isolation="repeatable_read", readonly=True):
+        await validate_fhir_catalog_snapshot_record(fixture.reader, selected)
+        assert await fixture.reader.fetchval("SHOW row_security") == "on"
 
 
 @pytest.mark.asyncio

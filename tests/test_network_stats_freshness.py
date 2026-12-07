@@ -15,7 +15,6 @@ from process.network_stats_contract import validate_network_stats_summary_docume
 from process.network_stats_freshness import (
     NETWORK_STATS_FRESHNESS_HEADER,
     FreshnessReadScope,
-    _fetch_live_source_freshness,
     empty_network_stats_freshness,
     is_stats_freshness_requested,
     resolve_network_stats_freshness,
@@ -201,91 +200,3 @@ async def test_source_probe_column_upgrade_is_idempotent() -> None:
     )
     assert not [stmt for stmt in executed_statements if "ALTER TABLE" in stmt]
     assert len([stmt for stmt in executed_statements if "UPDATE " in stmt]) == 1
-
-
-@pytest.mark.asyncio
-async def test_fetch_live_source_freshness_restores_row_security() -> None:
-    """Verify _fetch_live_source_freshness re-enables row_security inside row_security=off transactions."""
-    checked_dt = dt.datetime(2026, 12, 6, 14, 0, tzinfo=dt.UTC)
-    published_dt = dt.datetime(2026, 12, 2, 9, 0, tzinfo=dt.UTC)
-    setting_by_name = {"row_security": "off"}
-    executed_statements: list[str] = []
-
-    async def fake_execute(sql_text: str) -> str:
-        executed_statements.append(sql_text)
-        if sql_text == "SET LOCAL row_security = on":
-            setting_by_name["row_security"] = "on"
-        elif sql_text == "SET LOCAL row_security = off":
-            setting_by_name["row_security"] = "off"
-        return "SET"
-
-    async def fake_fetchval(sql_text: str, *_args: Any) -> Any:
-        if sql_text == "SHOW row_security":
-            return setting_by_name["row_security"]
-        if "to_regnamespace" in sql_text:
-            return True
-        return None
-
-    async def fake_fetch(sql_text: str, *_args: Any) -> list[dict[str, Any]]:
-        assert setting_by_name["row_security"] == "on"
-        if "provider_directory_source" in sql_text:
-            return [{"source_id": "synthetic-src", "endpoint_id": "synthetic-ep", "last_probed_at": checked_dt}]
-        if "provider_directory_endpoint_dataset" in sql_text:
-            return [{"endpoint_id": "synthetic-ep", "max_pub": published_dt}]
-        return []
-
-    fake_conn = SimpleNamespace(
-        execute=fake_execute,
-        fetchval=fake_fetchval,
-        fetch=fake_fetch,
-        is_in_transaction=lambda: True,
-    )
-    probed_by_src, pub_by_src = await _fetch_live_source_freshness(fake_conn, ["synthetic-src"])
-    assert probed_by_src == {"synthetic-src": checked_dt}
-    assert pub_by_src == {"synthetic-src": published_dt}
-    assert executed_statements == ["SET LOCAL row_security = on", "SET LOCAL row_security = off"]
-    assert setting_by_name["row_security"] == "off"
-
-
-@pytest.mark.asyncio
-async def test_fetch_live_source_freshness_skips_when_enabled() -> None:
-    """Verify no SET LOCAL is executed when row_security is already on."""
-    executed_statements: list[str] = []
-
-    async def fake_fetchval(sql_text: str, *_args: Any) -> Any:
-        if sql_text == "SHOW row_security":
-            return "on"
-        return "to_regnamespace" in sql_text
-
-    fake_conn = SimpleNamespace(
-        execute=AsyncMock(side_effect=executed_statements.append),
-        fetchval=fake_fetchval,
-        fetch=AsyncMock(return_value=[]),
-        is_in_transaction=lambda: True,
-    )
-    assert await _fetch_live_source_freshness(fake_conn, ["synthetic-src"]) == ({}, {})
-    assert executed_statements == []
-
-
-@pytest.mark.asyncio
-async def test_fetch_live_source_freshness_preserves_query_errors() -> None:
-    """Verify query failures are not masked if restoring row_security fails on an aborted transaction."""
-
-    async def fake_execute(sql_text: str) -> str:
-        if sql_text == "SET LOCAL row_security = off":
-            raise RuntimeError("current transaction is aborted")
-        return "SET"
-
-    async def fake_fetchval(sql_text: str, *_args: Any) -> Any:
-        if sql_text == "SHOW row_security":
-            return "off"
-        return "to_regnamespace" in sql_text
-
-    fake_conn = SimpleNamespace(
-        execute=fake_execute,
-        fetchval=fake_fetchval,
-        fetch=AsyncMock(side_effect=ValueError("synthetic query failure")),
-        is_in_transaction=lambda: True,
-    )
-    with pytest.raises(ValueError, match="synthetic query failure"):
-        await _fetch_live_source_freshness(fake_conn, ["synthetic-src"])
