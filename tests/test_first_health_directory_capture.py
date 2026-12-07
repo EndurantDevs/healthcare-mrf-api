@@ -25,6 +25,7 @@ from process.first_health_directory_contract import (
     FirstHealthSearchSlice,
     parse_search_result_html,
 )
+from process.first_health_directory_http import FirstHealthHTTPTransport
 from process.first_health_directory_store import FirstHealthCapture
 
 
@@ -194,8 +195,12 @@ class _FakeFirstHealthSession:
         if path == "/LocateProvider/LocateProviderSearchResult/":
             return self._serve_search_result()
         if path == "/LocateProvider/GetDetailedProviderInfo":
-            pid = body_by_key["providerNumber"].split("_")[0]
+            provider_key = body_by_key["providerNumber"]
+            pid = provider_key.split("_")[0]
             self.server.detail_calls_by_pid[pid] += 1
+            self.server.detail_calls_by_key[provider_key] += 1
+            if provider_key in self.server.error_detail_keys or pid in self.server.error_detail_pids:
+                return _FakeResponse(200, b'{"error":"An error occurred while processing your request."}')
             return _FakeResponse(200, self.server.details_by_pid[pid].encode("utf-8"))
         raise AssertionError(f"unexpected path {path}")
 
@@ -212,9 +217,12 @@ class _FakeFirstHealthServer:
         self.details_by_pid = details_by_pid
         self.drift_on_slice = drift_on_slice
         self.shrink_on_slice = shrink_on_slice
+        self.error_detail_keys = set()
+        self.error_detail_pids = set()
         self.drift_triggered = False
         self.endpoint_counts = Counter()
         self.detail_calls_by_pid = Counter()
+        self.detail_calls_by_key = Counter()
         self.page_fetches = Counter()
 
     def make_session(self):
@@ -602,3 +610,171 @@ def test_shrink_then_regrow_reschedules_skipped_tail_page(tmp_path):
         assert (rec, pages, indices) == (121, 7, [6])
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_unservable_detail_prefers_non_hospital_fallback_and_replays_cleanly(tmp_path):
+    """Recover valid details from alternate keys and preserve bounded unservable facilities on replay."""
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    target_slice = f"first-health|{states[0]}"
+    slices_by_key[target_slice].extend(
+        [
+            _card_html(
+                "880001_1_111111111", "Multi Facility", "Multi Clinic", "1 Rd", "Austin, AA 78701", ptype_id="2"
+            ),
+            _card_html(
+                "880001_2_111111111", "Multi Facility", "Multi Clinic", "2 Rd", "Austin, AA 78701", ptype_id="0"
+            ),
+            _card_html("880002_1_222222222", "Alt Key Hosp", "Alt Hosp", "3 Rd", "Austin, AA 78701", ptype_id="2"),
+            _card_html("880002_2_222222222", "Alt Key Hosp", "Alt Hosp", "4 Rd", "Austin, AA 78701", ptype_id="2"),
+            _card_html("880003_1_333333333", "Broken Hosp", "Broken Hosp", "5 Rd", "Austin, AA 78701", ptype_id="2"),
+        ]
+    )
+    details_by_pid["880001"] = _detail_html("880001", _make_valid_npi(801), practice="Multi Clinic")
+    details_by_pid["880002"] = _detail_html("880002", _make_valid_npi(802), practice="Alt Hosp")
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    server.error_detail_keys = {"880001_1_111111111", "880002_1_222222222"}
+    server.error_detail_pids = {"880003"}
+    plan = load_plan(root=tmp_path, network_slugs=("first-health",), off_plan_probes=())
+    options_by_name = {
+        "cancel_check": _noop,
+        "progress": _noop,
+        "pause": _noop,
+        "transport_overrides": {"session_factory": server.make_session, "wait": _async_zero_wait, "min_interval": 0.0},
+    }
+    binding = _RoundRobin50ProxyBinding(count=50)
+
+    async with acquire_directory(plan, "run-unservable-ok", binding, **options_by_name) as (capture, proof):
+        assert server.detail_calls_by_key["880001_1_111111111"] == 0
+        assert server.detail_calls_by_key["880001_2_111111111"] >= 1
+        assert server.detail_calls_by_key["880002_2_222222222"] >= 1
+        assert proof["details_unavailable"] == 1
+        assert proof["details_fetched"] == 42
+        await prepare_capture(None, capture, proof, progress=_noop, cancel_check=_noop)
+        assert proof["resource_counts"]["Organization"] >= 5
+
+    requests_before = sum(server.endpoint_counts.values())
+    async with acquire_directory(plan, "run-unservable-ok", binding, require_retained=True, **options_by_name) as (
+        _retained,
+        replay_proof,
+    ):
+        assert sum(server.endpoint_counts.values()) == requests_before
+        assert replay_proof["details_unavailable"] == 1
+
+
+@pytest.mark.asyncio
+async def test_unservable_detail_fails_closed_on_outage_or_over_cap(tmp_path):
+    """Fail closed when control probes also error (outage) or when unavailable details exceed the cap."""
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    plan = load_plan(root=tmp_path, network_slugs=("first-health",), off_plan_probes=())
+    binding = _RoundRobin50ProxyBinding(count=50)
+
+    outage_server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    outage_server.error_detail_pids = set(details_by_pid)
+    with pytest.raises(Exception, match="first_health_request_retries_exhausted"):
+        async with acquire_directory(
+            plan,
+            "run-detail-outage",
+            binding,
+            cancel_check=_noop,
+            progress=_noop,
+            pause=_noop,
+            transport_overrides={
+                "session_factory": outage_server.make_session,
+                "wait": _async_zero_wait,
+                "min_interval": 0.0,
+            },
+        ):
+            raise AssertionError("global detail error JSON outage was not rejected")
+
+    cap_server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    cap_server.error_detail_pids = {"200038", "200039"}
+    with pytest.raises(Exception, match="first_health_provider_details_unavailable_limit_exceeded"):
+        async with acquire_directory(
+            plan,
+            "run-detail-over-cap",
+            binding,
+            cancel_check=_noop,
+            progress=_noop,
+            pause=_noop,
+            transport_overrides={
+                "session_factory": cap_server.make_session,
+                "wait": _async_zero_wait,
+                "min_interval": 0.0,
+            },
+        ):
+            raise AssertionError("over-cap unavailable details were not rejected")
+
+
+@pytest.mark.asyncio
+async def test_cold_start_detail_error_recovers_alternate_and_defers_for_control(tmp_path):
+    """Recover on cold start (empty provider_details, single worker) via alternates and deferred control."""
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    target_slice = f"first-health|{states[0]}"
+    slices_by_key[target_slice].extend(
+        [
+            _card_html("000000_1_222222222", "Cold Bad Hosp", "Cold Bad", "3 Rd", "Austin, AA 78701", ptype_id="2"),
+            _card_html("000001_1_111111111", "Cold Alt Hosp", "Cold Alt", "1 Rd", "Austin, AA 78701", ptype_id="2"),
+            _card_html("000001_2_111111111", "Cold Alt Hosp", "Cold Alt", "2 Rd", "Austin, AA 78701", ptype_id="2"),
+        ]
+    )
+    details_by_pid["000001"] = _detail_html("000001", _make_valid_npi(901), practice="Cold Alt")
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    server.error_detail_keys = {"000001_1_111111111"}
+    server.error_detail_pids = {"000000"}
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps({"max_concurrency": 1}), encoding="utf-8")
+    plan = load_plan(path=plan_file, root=tmp_path, network_slugs=("first-health",), off_plan_probes=())
+    options_by_name = {
+        "cancel_check": _noop,
+        "progress": _noop,
+        "pause": _noop,
+        "transport_overrides": {"session_factory": server.make_session, "wait": _async_zero_wait, "min_interval": 0.0},
+    }
+    async with acquire_directory(plan, "run-cold-start", _RoundRobin50ProxyBinding(count=50), **options_by_name) as (
+        _capture,
+        proof,
+    ):
+        assert server.detail_calls_by_key["000001_2_111111111"] >= 1
+        assert server.detail_calls_by_key["000000_1_222222222"] == 3
+        assert proof["details_unavailable"] == 1
+        assert proof["details_fetched"] == 41
+
+
+@pytest.mark.asyncio
+async def test_virtual_check_alternates_and_two_controls(tmp_path):
+    """Preserve same-key virtual_check alternates, catch malformed control HTML, and require two controls."""
+    conn = sqlite3.connect(str(tmp_path / "alt.sqlite3"))
+    try:
+        capture = FirstHealthCapture(conn, "plan-id", 1000, is_fresh=True)
+        for net_slug, virtual_val in (("first-health", ""), ("cofinity", "virtual")):
+            conn.execute(
+                "INSERT INTO provider_network_rows VALUES(?, '55_1_9', '55', '1', '9', 'AA', '2', 'H', 'H', "
+                "'1 St', '', 'City', 'AA', '78701', '', '[]', '[]', 0, 0, ?, '')",
+                (net_slug, virtual_val),
+            )
+        assert capture.alternate_detail_keys("55", "55_1_9", "") == [("55_1_9", "virtual")]
+    finally:
+        conn.close()
+
+    states, slices_by_key, details_by_pid = _synthetic_universe(state_count=1)
+    server = _FakeFirstHealthServer(states, slices_by_key, details_by_pid)
+    server.error_detail_pids = {"200001"}
+    details_by_pid["100001"] = _detail_html("999999", _make_valid_npi(1), practice="Wrong Id")
+    transport = FirstHealthHTTPTransport(
+        _RoundRobin50ProxyBinding(count=50),
+        pause=_noop,
+        overrides_by_key={"session_factory": server.make_session, "wait": _async_zero_wait, "min_interval": 0.0},
+    )
+    worker = transport.make_worker_session(worker_id="w-ctrl")
+    try:
+        with pytest.raises(Exception, match="first_health_request_retries_exhausted"):
+            await worker.fetch_provider_detail(
+                "200001_1_123456789",
+                "200001",
+                "",
+                control_provider_fn=lambda: ("100001", "100001_10_123456789", ""),
+            )
+        assert server.detail_calls_by_pid["100001"] == 24
+    finally:
+        await worker.close()

@@ -32,6 +32,9 @@ from process.first_health_directory_contract import (
     SAVE_SORTING_PATH,
     SEARCH_RESULT_PATH,
     SELECT_NETWORK_PATH,
+    FirstHealthDetailControlPending,
+    FirstHealthDetailErrorJson,
+    FirstHealthDetailUnavailable,
     FirstHealthDirectoryError,
     FirstHealthSearchSlice,
     FirstHealthSessionExpired,
@@ -54,6 +57,8 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _PROXY_ERROR_TYPES = (aiohttp.ClientProxyConnectionError, aiohttp.ClientConnectorError)
 _REQUEST_TIMEOUT_SECONDS = 90.0
 _MAX_ATTEMPTS = 24
+_DETAIL_ERROR_JSON_CONFIRM_ATTEMPTS = 2
+_DETAIL_ERROR_JSON_RETRY_DELAY_SECONDS = 1.0
 _MAX_EXCLUDED_PROXIES_PER_WORKER = 10
 _MIN_POOL_WAIT_SECONDS = 5.0
 _MAX_POOL_WAIT_SECONDS = 300.0
@@ -308,31 +313,108 @@ class FirstHealthWorkerSession:
 
         return await self._run_with_retries(_once)
 
-    async def fetch_provider_detail(self, composite_key, provider_id, virtual_check):
-        """Fetch GetDetailedProviderInfo once per unique provider_id across all networks."""
-
-        async def _once():
-            if not self.forgery_value or not self.is_detail_initialized:
-                await self._init_network_session(
-                    NETWORK_SPECS[0],
-                    initial_body=build_slice_search_body(_DETAIL_INIT_SLICE),
-                    initial_slice_key=_DETAIL_INIT_SLICE.slice_key,
-                )
-                self.is_detail_initialized = True
-            st_code, body_bytes = await self._raw_request(
-                "POST",
-                GET_DETAIL_PATH,
-                headers=_ajax_headers(self.forgery_value),
-                json_body={"providerNumber": composite_key, "virtualCheck": virtual_check or ""},
-                track_latency=True,
+    async def _post_detail_once(self, composite_key, provider_id, virtual_check, *, track_latency=True):
+        if not self.forgery_value or not self.is_detail_initialized:
+            await self._init_network_session(
+                NETWORK_SPECS[0],
+                initial_body=build_slice_search_body(_DETAIL_INIT_SLICE),
+                initial_slice_key=_DETAIL_INIT_SLICE.slice_key,
             )
-            if st_code != 200:
-                raise FirstHealthSessionExpired(f"first_health_detail_status_{st_code}")
-            detail_html = body_bytes.decode("utf-8", errors="replace")
+            self.is_detail_initialized = True
+        st_code, body_bytes = await self._raw_request(
+            "POST",
+            GET_DETAIL_PATH,
+            headers=_ajax_headers(self.forgery_value),
+            json_body={"providerNumber": composite_key, "virtualCheck": virtual_check or ""},
+            track_latency=track_latency,
+        )
+        if st_code != 200:
+            raise FirstHealthSessionExpired(f"first_health_detail_status_{st_code}")
+        detail_html = body_bytes.decode("utf-8", errors="replace")
+        body_sha256 = hashlib.sha256(body_bytes).hexdigest()
+        try:
             parsed = parse_detail_html(detail_html, expected_provider_id=provider_id)
-            return parsed, hashlib.sha256(body_bytes).hexdigest()
+        except FirstHealthDetailErrorJson as error:
+            raise FirstHealthDetailErrorJson(str(error), response_sha256=body_sha256) from error
+        return parsed, body_sha256
 
-        return await self._run_with_retries(_once)
+    async def _is_detail_session_healthy(self, control_provider_fn, failed_provider_id):
+        if control_provider_fn is None:
+            return False
+        control_spec = control_provider_fn()
+        if control_spec is None or control_spec[0] == failed_provider_id:
+            return False
+        ctrl_pid, ctrl_key, ctrl_vc = control_spec
+        try:
+            await self._post_detail_once(ctrl_key, ctrl_pid, ctrl_vc, track_latency=False)
+        except FirstHealthDirectoryError as error:
+            if str(error) == "first_health_request_budget_exceeded":
+                raise
+            return False
+        except aiohttp.ClientError, TimeoutError, json.JSONDecodeError:
+            return False
+        return True
+
+    async def _pause_before_retry(self, attempt, *, use_short_delay=False):
+        if use_short_delay:
+            await self.transport.wait(_DETAIL_ERROR_JSON_RETRY_DELAY_SECONDS)
+            return
+        if self.transport.slots.is_in_outage:
+            await self.transport.slots.wait_outage_probe(self.transport.wait)
+            return
+        await self.transport.wait(min(60.0, 2.0 * (1.5 ** (attempt - 1))))
+
+    async def _confirm_detail_error_json(self, error, provider_id, control_provider_fn, confirmed_count):
+        if not await self._is_detail_session_healthy(control_provider_fn, provider_id):
+            return 0
+        next_count = confirmed_count + 1
+        if next_count >= _DETAIL_ERROR_JSON_CONFIRM_ATTEMPTS:
+            self._excluded_proxy_ids.clear()
+            raise FirstHealthDetailUnavailable(
+                "first_health_detail_unavailable",
+                response_sha256=error.response_sha256,
+            ) from error
+        return next_count
+
+    async def fetch_provider_detail(
+        self,
+        composite_key,
+        provider_id,
+        virtual_check,
+        *,
+        control_provider_fn=None,
+        can_defer_cold_start=False,
+    ):
+        """Fetch GetDetailedProviderInfo once per unique provider_id across all networks."""
+        last_error = None
+        confirmed_sessions = 0
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            await self.transport.cancel_check()
+            try:
+                outcome = await self._post_detail_once(composite_key, provider_id, virtual_check)
+                self._excluded_proxy_ids.clear()
+                return outcome
+            except FirstHealthDetailErrorJson as error:
+                last_error = error
+                has_control = control_provider_fn is not None and control_provider_fn() is not None
+                if can_defer_cold_start and not has_control:
+                    await self.reset(exclude_current_proxy=True)
+                    raise FirstHealthDetailControlPending("first_health_detail_control_pending") from error
+                confirmed_sessions = await self._confirm_detail_error_json(
+                    error, provider_id, control_provider_fn, confirmed_sessions
+                )
+                await self.reset(exclude_current_proxy=True)
+                if attempt == _MAX_ATTEMPTS:
+                    break
+                await self._pause_before_retry(attempt, use_short_delay=(confirmed_sessions > 0))
+            except (FirstHealthSessionExpired, aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as error:
+                last_error = error
+                confirmed_sessions = 0
+                await self.reset(exclude_current_proxy=True)
+                if attempt == _MAX_ATTEMPTS:
+                    break
+                await self._pause_before_retry(attempt)
+        raise FirstHealthDirectoryError("first_health_request_retries_exhausted") from last_error
 
     async def fetch_zip_probe_page(
         self,
