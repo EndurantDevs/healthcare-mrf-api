@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 
 from process.first_health_directory_contract import (
+    PAGE_SIZE,
     RESOURCE_TYPES,
     FirstHealthSearchSlice,
     require,
@@ -181,6 +182,22 @@ def _configure_connection(connection):
 
 def _utc_now():
     return datetime.now(UTC).isoformat()
+
+
+def expected_slice_page_count(latest_records, latest_pages, drift_events, *, observed_pages=None):
+    """Return required pages for a slice's latest record total, reconciling stale drifted high-water marks."""
+    records = int(latest_records)
+    pages = int(latest_pages)
+    if records <= 0 or pages <= 0:
+        return 0
+    if int(drift_events) <= 0:
+        return pages
+    target_pages = (
+        int(observed_pages)
+        if observed_pages is not None and int(observed_pages) > 0
+        else (records + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+    return target_pages if pages > target_pages else pages
 
 
 def is_initialized_capture(connection):
@@ -370,13 +387,13 @@ class FirstHealthCapture:
             )
 
     def record_slice_drift(self, slice_key, observed_records, observed_pages):
-        """Record an upstream mid-sweep total change so tail pages stay covered."""
+        """Record an upstream mid-sweep total change so latest_pages tracks latest_records."""
         with self.connection:
             self.connection.execute(
                 """
                 UPDATE slices
                 SET latest_records = ?,
-                    latest_pages = MAX(latest_pages, ?),
+                    latest_pages = ?,
                     drift_events = drift_events + 1
                 WHERE slice_key = ?
                 """,
@@ -748,10 +765,30 @@ class FirstHealthCapture:
         for (compressed,) in cursor:
             yield from json.loads(zlib.decompress(compressed).decode("utf-8"))
 
+    def expected_slice_pages(self, slice_key, latest_records, latest_pages, drift_events):
+        """Return required pages for one slice using stored search-page geometry when reconciling drift."""
+        records = int(latest_records)
+        pages = int(latest_pages)
+        drift = int(drift_events)
+        observed_pages = None
+        if drift > 0 and records > 0 and pages > (records + PAGE_SIZE - 1) // PAGE_SIZE:
+            found = self.connection.execute(
+                "SELECT MAX(total_pages) FROM search_pages WHERE slice_key = ? AND total_records = ?",
+                (slice_key, records),
+            ).fetchone()
+            if found and found[0] is not None:
+                observed_pages = int(found[0])
+        return expected_slice_page_count(records, pages, drift, observed_pages=observed_pages)
+
     def progress(self):
         """Return compact capture progress counters for run telemetry."""
         pages_fetched = int(self.connection.execute("SELECT COUNT(*) FROM search_pages").fetchone()[0])
-        pages_expected = int(self.connection.execute("SELECT COALESCE(SUM(latest_pages), 0) FROM slices").fetchone()[0])
+        pages_expected = sum(
+            self.expected_slice_pages(slice_key, rec, pages, drift)
+            for slice_key, rec, pages, drift in self.connection.execute(
+                "SELECT slice_key, latest_records, latest_pages, drift_events FROM slices"
+            ).fetchall()
+        )
         rows_captured = int(self.connection.execute("SELECT COUNT(*) FROM provider_network_rows").fetchone()[0])
         unique_providers = int(
             self.connection.execute("SELECT COUNT(DISTINCT provider_id) FROM provider_network_rows").fetchone()[0]

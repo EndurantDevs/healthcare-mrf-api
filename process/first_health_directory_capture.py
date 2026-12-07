@@ -270,13 +270,69 @@ async def _discover_network_state_slices(capture, transport, plan, states, cance
     require(total_rows > 0, "first_health_empty_directory")
 
 
+def _expected_slice_pages(capture, slice_entry):
+    return capture.expected_slice_pages(
+        slice_entry["slice"].slice_key,
+        slice_entry["latest_records"],
+        slice_entry["latest_pages"],
+        slice_entry["drift_events"],
+    )
+
+
+class _SliceSweepState:
+    """Shared per-slice pagination state reconciled across concurrent sweep workers."""
+
+    def __init__(self, capture):
+        entries = capture.list_slices()
+        self.capture = capture
+        self.latest_by_slice = {
+            entry["slice"].slice_key: (entry["latest_records"], _expected_slice_pages(capture, entry))
+            for entry in entries
+        }
+        self.max_pages_by_slice = {key: state[1] for key, state in self.latest_by_slice.items()}
+        self.skipped_by_slice = {key: set() for key in self.latest_by_slice}
+        self.buffered_page_keys = set()
+
+    def record_skipped(self, slice_key, page_indices):
+        """Remember tail indices skipped after a downward drift so regrowth can reschedule them."""
+        self.skipped_by_slice[slice_key].update(page_indices)
+
+    def reconcile(self, search_slice, page, queue):
+        """Compare one response against shared slice state and reschedule newly required tail pages."""
+        slice_key = search_slice.slice_key
+        observed = (page.total_records, page.page_count)
+        if observed == self.latest_by_slice[slice_key]:
+            return
+        self.capture.record_slice_drift(slice_key, page.total_records, page.page_count)
+        self.latest_by_slice[slice_key] = observed
+        prev_max = self.max_pages_by_slice.get(slice_key, page.page_count)
+        reschedule_indices = set()
+        if page.page_count > prev_max:
+            reschedule_indices.update(range(prev_max, page.page_count))
+            self.max_pages_by_slice[slice_key] = page.page_count
+        skipped_set = self.skipped_by_slice[slice_key]
+        reopened_indices = {idx for idx in skipped_set if idx < page.page_count}
+        skipped_set.difference_update(reopened_indices)
+        reschedule_indices.update(reopened_indices)
+        if not reschedule_indices:
+            return
+        completed_set = self.capture.completed_page_indices(slice_key)
+        pending_indices = sorted(
+            idx
+            for idx in reschedule_indices
+            if idx not in completed_set and (slice_key, idx) not in self.buffered_page_keys
+        )
+        if pending_indices:
+            queue.put_nowait((search_slice, page.total_records, page.page_count, pending_indices))
+
+
 def _build_interleaved_page_chunks(capture, chunk_size):
     """Build contiguous page chunks interleaved round-robin across slices descending by size."""
     per_slice_queues = []
     for slice_entry in capture.list_slices():
         search_slice = slice_entry["slice"]
         total_records = slice_entry["latest_records"]
-        total_pages = slice_entry["latest_pages"]
+        total_pages = _expected_slice_pages(capture, slice_entry)
         if total_records <= 0 or total_pages <= 0:
             continue
         completed = capture.completed_page_indices(search_slice.slice_key)
@@ -309,9 +365,12 @@ def _verify_slice_completeness(capture):
             continue
         slice_key = slice_entry["slice"].slice_key
         counts_by_page = capture.slice_page_card_counts(slice_key)
-        latest_pages = slice_entry["latest_pages"]
+        expected_pages = _expected_slice_pages(capture, slice_entry)
         latest_records = slice_entry["latest_records"]
-        require(len(counts_by_page) >= latest_pages, "first_health_slice_pages_incomplete")
+        require(
+            len(counts_by_page) >= expected_pages and all(idx in counts_by_page for idx in range(expected_pages)),
+            "first_health_slice_pages_incomplete",
+        )
         total_cards = sum(counts_by_page.values())
         if slice_entry["drift_events"] == 0:
             require(total_cards == latest_records, "first_health_slice_card_count_mismatch")
@@ -331,41 +390,37 @@ async def _run_slice_page_sweep(capture, transport, plan, cancel_check, progress
     chunks = _build_interleaved_page_chunks(capture, plan.page_chunk_size)
     pending_pages = []
     fetched_counts = [0]
-    max_pages_by_slice = {entry["slice"].slice_key: entry["latest_pages"] for entry in capture.list_slices()}
+    sweep_state = _SliceSweepState(capture)
 
     def _flush_pages(*, force_checkpoint=False):
         if pending_pages:
             flush_entries = list(pending_pages)
             pending_pages.clear()
             capture.record_search_pages_batch(flush_entries)
+            sweep_state.buffered_page_keys.clear()
         if force_checkpoint:
             capture.checkpoint_wal()
 
     async def _fetch_chunk(worker_session, chunk_spec, queue):
-        search_slice, expected_records, expected_pages, page_indices = chunk_spec
-        active_records = expected_records
-        active_pages = expected_pages
-        for page_index in page_indices:
+        search_slice, _expected_records, _expected_pages, page_indices = chunk_spec
+        slice_key = search_slice.slice_key
+        for pos, page_index in enumerate(page_indices):
             await cancel_check()
-            if page_index >= active_pages:
+            shared_records, shared_pages = sweep_state.latest_by_slice[slice_key]
+            if page_index >= shared_pages:
+                sweep_state.record_skipped(slice_key, page_indices[pos:])
                 break
             page, sha256_hex = await worker_session.fetch_slice_page(
                 search_slice,
                 page_index,
-                total_records=active_records,
-                page_count=active_pages,
+                total_records=shared_records,
+                page_count=shared_pages,
             )
             require(page.current_page_index == page_index, "first_health_page_index_mismatch")
-            if page.total_records != active_records or page.page_count != active_pages:
-                capture.record_slice_drift(search_slice.slice_key, page.total_records, page.page_count)
-                prev_max = max_pages_by_slice.get(search_slice.slice_key, active_pages)
-                if page.page_count > prev_max:
-                    extra_pages = list(range(prev_max, page.page_count))
-                    max_pages_by_slice[search_slice.slice_key] = page.page_count
-                    queue.put_nowait((search_slice, page.total_records, page.page_count, extra_pages))
-                active_records = page.total_records
-                active_pages = page.page_count
             pending_pages.append((search_slice, page_index, page, sha256_hex))
+            sweep_state.buffered_page_keys.add((slice_key, page_index))
+            sweep_state.skipped_by_slice[slice_key].discard(page_index)
+            sweep_state.reconcile(search_slice, page, queue)
             fetched_counts[0] += 1
             if len(pending_pages) >= _PAGE_BATCH_FLUSH_SIZE:
                 _flush_pages(force_checkpoint=(fetched_counts[0] % _WAL_CHECKPOINT_EVERY_PAGES == 0))
