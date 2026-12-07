@@ -20,6 +20,8 @@ _NATIVE_FIELDS = {
     "address_limit",
     "address_offset",
     "min_address_sources",
+    "min_address_score",
+    "strict_address_score",
 }
 _FIELDS = {"npi", "include", "selector", "network_generation", *_NATIVE_FIELDS}
 
@@ -48,6 +50,13 @@ def _native_args(document):
     args_by_name = {name: document[name] for name in _NATIVE_FIELDS if name in document}
     if "min_address_sources" in args_by_name:
         _decimal(args_by_name["min_address_sources"], 2147483647)
+    if "min_address_score" in args_by_name:
+        _decimal(args_by_name["min_address_score"], 100)
+    if "strict_address_score" in args_by_name and (
+        type(args_by_name["strict_address_score"]) is not str
+        or args_by_name["strict_address_score"] not in {"true", "false"}
+    ):
+        raise ValueError("managed_detail_query_invalid")
     for name in _BOOLEAN_FIELDS:
         if name in args_by_name and (
             type(args_by_name[name]) is not str or args_by_name[name] not in {"true", "false"}

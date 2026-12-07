@@ -104,13 +104,17 @@ class NearbySqlQuery:
     # The all-address projection bakes NPI existence, primary taxonomy and shared identities into each row.
     search_provider_facts: bool = False
     search_has_entity_type_code: bool = False
+    search_has_address_score: bool = False
 
     @property
     def search_extra_clause(self) -> str:
-        """Use the NPI fact on a projection that carries it without changing the cursor filter."""
+        """Rewrite base-table predicates to baked projection columns without altering cursor filters."""
+        clause = self.extra_clause
         if self.search_has_entity_type_code:
-            return self.extra_clause.replace(GEO_ENTITY_TYPE_PREDICATE, "a.entity_type_code = :entity_type_code")
-        return self.extra_clause
+            clause = clause.replace(GEO_ENTITY_TYPE_PREDICATE, "a.entity_type_code = :entity_type_code")
+        if self.search_has_address_score:
+            clause = clause.replace("a.confidence_score >=", "a.address_score >=")
+        return clause
 
     def with_legacy_plan_membership(self, page_clauses: tuple[str, str] | None) -> NearbySqlQuery:
         """Keep plan membership as a boolean filter during native address deduplication."""

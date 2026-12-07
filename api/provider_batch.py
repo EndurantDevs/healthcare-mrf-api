@@ -13,6 +13,11 @@ from sanic.exceptions import InvalidUsage
 from sanic.request.parameters import RequestParameters
 from sqlalchemy import String, column, select, values
 
+from api.address_score_filter import (
+    filter_address_score_rows,
+    parse_min_address_score_with_flag,
+    parse_strict_address_score,
+)
 from api.address_source_filter import filter_address_source_rows, parse_min_address_sources
 from api.endpoint import npi
 from api.endpoint.pagination import parse_pagination
@@ -32,6 +37,8 @@ _CONTROL_KEYS = (
         "primary_only",
         "year",
         "min_address_sources",
+        "min_address_score",
+        "strict_address_score",
     }
 )
 
@@ -52,6 +59,9 @@ async def rank_batch_addresses(
     source_members: set[int] | None = None,
     address_key: str | None = None,
     address_site_key: str | None = None,
+    min_address_score: int | None = None,
+    min_address_score_explicit: bool = False,
+    strict_address_score: bool = False,
 ) -> dict[int, list[dict[str, Any]]]:
     """Fetch and rank summary address candidates with fixed-count reads."""
     base_addresses_by_npi = await npi._fetch_npi_location_candidates_map(npis, session=session)
@@ -60,8 +70,18 @@ async def rank_batch_addresses(
             base_addresses_by_npi, address_key, address_site_key, public_only=True
         )
     base_addresses_by_npi = npi.filter_address_source_rows(
-        base_addresses_by_npi, min_address_sources, member_npis=source_members
+        base_addresses_by_npi,
+        min_address_sources,
+        member_npis=source_members if min_address_sources else None,
     )
+    if min_address_score is not None and min_address_score > 0:
+        base_addresses_by_npi = filter_address_score_rows(
+            base_addresses_by_npi,
+            min_address_score,
+            explicit=min_address_score_explicit,
+            strict=strict_address_score,
+            member_npis=source_members,
+        )
     overlay_addresses_by_npi = (
         {}
         if npi.current_network_address_scope() is not None or min_address_sources
@@ -220,6 +240,16 @@ def _batch_shape_params(batch_params, native_args):
         if "min_address_sources" in batch_params and minimum != batch_params["min_address_sources"]:
             raise InvalidUsage("native batch address source options must agree")
         options_by_field["min_address_sources"] = minimum
+    if "min_address_score" in native_args:
+        min_score, _ = parse_min_address_score_with_flag(native_args)
+        if "min_address_score" in batch_params and min_score != batch_params["min_address_score"]:
+            raise InvalidUsage("native batch address score options must agree")
+        options_by_field["min_address_score"] = min_score
+    if "strict_address_score" in native_args:
+        strict_score = parse_strict_address_score(native_args)
+        if "strict_address_score" in batch_params and strict_score != bool(batch_params["strict_address_score"]):
+            raise InvalidUsage("native batch address score options must agree")
+        options_by_field["strict_address_score"] = strict_score
     npi._normalize_exact_npi(native_args.get("npi"))
     if npi._is_truthy_arg(native_args.get("debug"), default=False):
         options_by_field.update(include_sources=True, include_evidence=True)
@@ -240,6 +270,12 @@ async def read_native_batch(
     params = _batch_shape_params(batch_params, native_args)
     if "min_address_sources" in params and "min_address_sources" not in native_args:
         native_args = RequestParameters({**native_args, "min_address_sources": [str(params["min_address_sources"])]})
+    if "min_address_score" in params and "min_address_score" not in native_args:
+        native_args = RequestParameters({**native_args, "min_address_score": [str(params["min_address_score"])]})
+    if "strict_address_score" in params and "strict_address_score" not in native_args:
+        native_args = RequestParameters(
+            {**native_args, "strict_address_score": ["true" if params["strict_address_score"] else "false"]}
+        )
     state = await _prepare_native_batch(params["npis"], native_args, session, import_context=import_context)
     state = _filter_batch_address_state(state, native_args)
     requires_selected_address = bool(
@@ -308,8 +344,25 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
     details = await npi._build_npi_identity_details_map(npis, session=session)
     has_import_context = import_context is not None
     minimum = parse_min_address_sources(native_args)
+    min_score, score_explicit = parse_min_address_score_with_flag(native_args)
+    strict_score = parse_strict_address_score(native_args)
     member_npis = set()
     if not npi._is_truthy_arg(native_args.get("extra_info"), default=False):
+        batch_kwargs: dict[str, Any] = {}
+        if minimum:
+            batch_kwargs.update(
+                min_address_sources=minimum,
+                source_members=member_npis,
+                address_key=native_args.get("address_key"),
+                address_site_key=native_args.get("address_site_key"),
+            )
+        if min_score:
+            batch_kwargs.update(
+                min_address_score=min_score,
+                min_address_score_explicit=score_explicit,
+                strict_address_score=strict_score,
+                source_members=member_npis,
+            )
         return _NativeBatchState(
             details,
             await npi._rank_npi_batch_addresses(
@@ -317,16 +370,7 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
                 session=session,
                 use_request_session=session is not None,
                 fail_closed=has_import_context,
-                **(
-                    {
-                        "min_address_sources": minimum,
-                        "source_members": member_npis,
-                        "address_key": native_args.get("address_key"),
-                        "address_site_key": native_args.get("address_site_key"),
-                    }
-                    if minimum
-                    else {}
-                ),
+                **batch_kwargs,
             ),
             frozenset(member_npis),
         )
@@ -334,6 +378,14 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
     if minimum:
         base = _select_batch_address_rows(base, native_args.get("address_key"), native_args.get("address_site_key"))
     base = filter_address_source_rows(base, minimum, member_npis=member_npis if minimum else None)
+    if min_score:
+        base = filter_address_score_rows(
+            base,
+            min_score,
+            explicit=score_explicit,
+            strict=strict_score,
+            member_npis=member_npis,
+        )
     overlays = (
         {}
         if npi.current_network_address_scope() is not None or minimum
@@ -371,7 +423,9 @@ def _filter_batch_address_state(state, native_args):
     address_key = native_args.get("address_key")
     site_key = native_args.get("address_site_key")
     minimum = parse_min_address_sources(native_args)
-    if not address_key and not site_key and not minimum:
+    min_score, score_explicit = parse_min_address_score_with_flag(native_args)
+    strict_score = parse_strict_address_score(native_args)
+    if not address_key and not site_key and not minimum and not min_score:
         return state
     selected = _select_batch_address_rows(
         state.addresses,
@@ -379,12 +433,22 @@ def _filter_batch_address_state(state, native_args):
         site_key,
         public_only=minimum and not npi._is_truthy_arg(native_args.get("extra_info"), default=False),
     )
+    filtered = filter_address_source_rows(selected, minimum)
+    dropped_by_score: set[int] = set()
+    if min_score:
+        filtered = filter_address_score_rows(
+            filtered,
+            min_score,
+            explicit=score_explicit,
+            strict=strict_score,
+            member_npis=dropped_by_score,
+        )
     members = state.address_members or (
         frozenset(identity for identity, addresses in selected.items() if addresses)
-        if minimum
-        else state.address_members
+        if (minimum or (min_score and score_explicit))
+        else frozenset(dropped_by_score)
     )
-    return _NativeBatchState(state.details, filter_address_source_rows(selected, minimum), members)
+    return _NativeBatchState(state.details, filtered, members)
 
 
 def _batch_eligibility_args(native_args, requested_count):
@@ -621,6 +685,8 @@ def normalize_native_batch_request(raw_body: Any) -> dict[str, Any]:
         raise InvalidUsage("request body must be a JSON object")
     allowed_fields = {
         "min_address_sources",
+        "min_address_score",
+        "strict_address_score",
         "npis",
         "address_limit",
         "address_offset",
@@ -641,6 +707,20 @@ def normalize_native_batch_request(raw_body: Any) -> dict[str, Any]:
                 )
             }
             if "min_address_sources" in raw_body
+            else {}
+        ),
+        **(
+            {
+                "min_address_score": npi._bounded_npi_batch_integer(
+                    raw_body, "min_address_score", default=0, minimum=0, maximum=100
+                )
+            }
+            if "min_address_score" in raw_body
+            else {}
+        ),
+        **(
+            {"strict_address_score": parse_strict_address_score(raw_body)}
+            if "strict_address_score" in raw_body
             else {}
         ),
         "npis": npi._normalize_npi_batch_npis(raw_body.get("npis")),
@@ -670,13 +750,25 @@ async def build_native_batch_payload(
     """Assemble ordered provider summaries with set-based database reads."""
     npis = list(batch_params["npis"])
     minimum = batch_params.get("min_address_sources", 0)
+    min_score, score_explicit = parse_min_address_score_with_flag(batch_params)
+    strict_score = bool(batch_params.get("strict_address_score", False))
     member_npis = set()
     detail_by_npi = await npi._build_npi_identity_details_map(npis, session=session)
+    rank_kwargs: dict[str, Any] = {}
+    if minimum:
+        rank_kwargs.update(min_address_sources=minimum, source_members=member_npis)
+    if min_score:
+        rank_kwargs.update(
+            min_address_score=min_score,
+            min_address_score_explicit=score_explicit,
+            strict_address_score=strict_score,
+            source_members=member_npis,
+        )
     ranked_addresses_by_npi = await npi._rank_npi_batch_addresses(
         npis,
         session=session,
         use_request_session=session is not None,
-        **({"min_address_sources": minimum, "source_members": member_npis} if minimum else {}),
+        **rank_kwargs,
     )
     selected_addresses_by_npi = await npi._hydrate_npi_batch_addresses(
         npis,

@@ -74,6 +74,11 @@ class CompactNetworkLayout:
         return getattr(self, "_geo_search", None)
 
     @property
+    def geo_search_has_address_scores(self) -> bool:
+        """Report whether the bound network_geo_search receipt uses v2 LOO address score columns."""
+        return bool(self.geo_search is not None and getattr(self, "_geo_search_has_address_scores", False))
+
+    @property
     def city_search(self):
         """Use the location columns only when the candidate published them."""
         return self.geo_search if getattr(self, "_city_search", False) else None
@@ -205,6 +210,7 @@ def replace_compact_layout_base(layout, base):
         "_slice_contract_version",
         "_has_dict_network_ids",
         "_geo_search",
+        "_geo_search_has_address_scores",
         "_city_search",
         "_network_search",
         "_network_stats_schema",
@@ -218,7 +224,7 @@ def replace_compact_layout_base(layout, base):
 def bind_compact_geo_search_candidate(layout, candidate):
     """Bind an optional receipt after the caller authenticates candidate custody."""
     from process.network_compact_readiness import slice_contract_version
-    from process.network_geo_search import geo_search_receipt, geo_search_relation
+    from process.network_geo_search import CONTRACT as GEO_SEARCH_V2_CONTRACT, geo_search_receipt, geo_search_relation
     from process.network_stats_contract import has_network_stats_state_gin, network_stats_receipt, network_stats_schema
 
     validation_raw = candidate.get("validation_json")
@@ -237,6 +243,7 @@ def bind_compact_geo_search_candidate(layout, candidate):
             validation = json.loads(validation)
         object.__setattr__(bound, "_city_search", validation["serving_readiness"].get("city_search") is True)
         object.__setattr__(bound, "_network_search", validation["serving_readiness"].get("network_search") is True)
+        object.__setattr__(bound, "_geo_search_has_address_scores", search.get("contract") == GEO_SEARCH_V2_CONTRACT)
     stats_descriptor = network_stats_receipt(candidate)
     return bind_compact_network_stats(
         bound,

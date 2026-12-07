@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from process.network_compact_layout import compact_identifier
+from process.network_geo_search import DEFAULT_MIN_ADDRESS_SCORE
 from process.network_stats_contract import (
     DIM_TABLE,
     SPECIALTY_TABLE,
@@ -13,6 +14,20 @@ from process.network_stats_contract import (
 )
 
 TAX_MAP_STAGE = "_stats_tax_map"
+DEFAULT_VERIFIED_ADDRESS_SCORE = DEFAULT_MIN_ADDRESS_SCORE
+
+
+def verified_address_score_predicate(
+    alias: str = "o",
+    *,
+    score_column: str = "max_network_score",
+    minimum: int = DEFAULT_VERIFIED_ADDRESS_SCORE,
+) -> str:
+    """Return the calibrated score predicate matching default verified provider counts."""
+    threshold = max(0, min(100, int(minimum)))
+    if not threshold:
+        return "TRUE"
+    return f"COALESCE({alias}.{score_column}, 0) >= {threshold}"
 PO_NPI_STAGE = "_stats_provider_only_npis"
 NPI_STAGE = "_stats_npi_stage"
 OFFICE_STAGE = "_stats_office_stage"

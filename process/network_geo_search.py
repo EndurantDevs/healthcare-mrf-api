@@ -20,8 +20,10 @@ from process.network_membership_copy import MembershipCopyTarget
 from process.network_phase_transactions import build_settings_scope, commit_phase, phase_savepoint, with_build_settings
 
 TABLE = "network_geo_search"
-CONTRACT = "network_geo_search.postgres.v1"
-SEARCH_COLUMNS = (
+LEGACY_CONTRACT = "network_geo_search.postgres.v1"
+CONTRACT = "network_geo_search.postgres.v2"
+DEFAULT_MIN_ADDRESS_SCORE = 45
+LEGACY_SEARCH_COLUMNS = (
     "location_key",
     "npi",
     "address_key",
@@ -43,15 +45,23 @@ SEARCH_COLUMNS = (
     "ptg_source_array",
     "group_plan_array",
 )
+SCORE_SEARCH_COLUMNS = (
+    "confidence_score",
+    "max_network_score",
+    "network_scores",
+    "canonical_network_ids",
+)
+SEARCH_COLUMNS = (*LEGACY_SEARCH_COLUMNS, "confidence_score")
 _REQUIRED_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi")
 _LOCATION_COLUMNS = (*_REQUIRED_LOCATION_COLUMNS, "county_fips")
 _ADDRESS_COLUMNS = (
     ",".join("a." + compact_identifier(name) for name in _REQUIRED_LOCATION_COLUMNS)
     + ",county_fips::text AS county_fips"
 )
-_COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids")
+_COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids", "max_network_score", "network_scores")
 _CITY_INDEX = TABLE + "_city_page"
 _NETWORK_INDEX = TABLE + "_networks"
+_DEFAULT_SCORE_INDEX = TABLE + "_gn_def45"
 _BATCH_ROWS = 200_000
 _SCOPE_FIELDS = ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name")
 _FIELDS = {"contract", "scope", "table_name", "row_count", "sources", "indexes", "sha256"}
@@ -85,7 +95,9 @@ def _json(value):
 
 def _descriptor(receipt):
     _require(
-        type(receipt) is dict and set(receipt) in (_FIELDS, _FIELDS | {"table_oid"}) and receipt["contract"] == CONTRACT
+        type(receipt) is dict
+        and set(receipt) in (_FIELDS, _FIELDS | {"table_oid"})
+        and receipt["contract"] in (CONTRACT, LEGACY_CONTRACT)
     )
     # The digest covers the raw stored receipt, so historical and named receipts both verify unchanged.
     _require(receipt["sha256"] == _digest({key: entry for key, entry in receipt.items() if key != "sha256"}))
@@ -161,10 +173,15 @@ def _normalized_index_definition(definition):
 def _require_index_profile(descriptor):
     table = descriptor["scope"]["schema_name"] + "." + TABLE
     predicate = "type=ANY ARRAY['primary','secondary','practice','site'] AND COALESCE(address_precision,'')<>'city_zip' AND lat IS NOT NULL AND long IS NOT NULL"
+    is_v2 = descriptor.get("contract") == CONTRACT
+    gn_def = (
+        f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) INCLUDE(max_network_score) WHERE {predicate}"
+        if is_v2
+        else f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) WHERE {predicate}"
+    )
     expected_by_name = {
         TABLE + "_pkey": f"CREATE UNIQUE INDEX {TABLE}_pkey ON {table} USING btree(location_key)",
-        TABLE
-        + "_gn": f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) WHERE {predicate}",
+        TABLE + "_gn": gn_def,
     }
     for index in descriptor["indexes"]:
         expected_definition = expected_by_name[index["name"]]
@@ -269,7 +286,9 @@ def _v2_single_artifact_batch_ctes(layout, columns, keyset_predicate, office_arm
     ), addr_page AS (
       SELECT {columns} FROM key_arr ka CROSS JOIN LATERAL ({office_arms}) a
     ), expected AS MATERIALIZED (
-      SELECT {columns},{_GEO} AS geo,kp.canonical_network_ids
+      SELECT {columns},{_GEO} AS geo,kp.canonical_network_ids,
+             COALESCE(a.confidence_score,0)::smallint AS max_network_score,
+             array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(kp.canonical_network_ids)]) AS network_scores
       FROM key_page kp JOIN addr_page a ON a.location_key=kp.location_key
     )"""
 
@@ -327,7 +346,9 @@ def _batch_ctes(layout, *, has_after=False):
     ), addr_page AS (
       SELECT {columns} FROM key_arr ka CROSS JOIN LATERAL ({office_arms}) a
     ), expected AS MATERIALIZED (
-      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids
+      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids,
+             COALESCE(a.confidence_score,0)::smallint AS max_network_score,
+             array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(networks.canonical_network_ids)]) AS network_scores
       FROM networks JOIN addr_page a ON a.location_key=networks.location_key
     )"""
 
@@ -384,7 +405,9 @@ def _single_artifact_page_sql(
     ), addr_page AS (
       SELECT {columns} FROM key_arr ka CROSS JOIN LATERAL ({office_arms}) a
     ), expected AS MATERIALIZED (
-      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids
+      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids,
+             COALESCE(a.confidence_score,0)::smallint AS max_network_score,
+             array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(networks.canonical_network_ids)]) AS network_scores
       FROM networks JOIN addr_page a ON a.location_key=networks.location_key
     ), inserted AS (
       INSERT INTO {target_table} ({target_columns}) SELECT {target_columns} FROM expected RETURNING 1
@@ -469,7 +492,11 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None)
     await network_publication_step("Preparing geographic search")
     table = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE)
     staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
-    shape_query = f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids FROM ONLY {_qualified(layout.base)} a"
+    shape_query = (
+        f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids,"
+        "0::smallint AS max_network_score,ARRAY[]::smallint[] AS network_scores "
+        f"FROM ONLY {_qualified(layout.base)} a"
+    )
     shape = f"AS {with_optional_address_county(shape_query)} WITH NO DATA"
     # Partial output of a build that failed after a phase commit is rebuilt from scratch.
     await connection.execute(f"DROP TABLE IF EXISTS {staged},{table}")
@@ -511,12 +538,15 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
     from process.network_phase_transactions import is_phase_pinned
     from process.registry_network_import_progress import network_publication_step
 
-    await network_publication_step("Building geographic search index", unit="index", total=4)
+    await network_publication_step("Building geographic search index", unit="index", total=5)
     index_statements = (
         f"CREATE UNIQUE INDEX {TABLE}_pkey ON {qualified_table} (location_key)",
-        f"CREATE INDEX {TABLE}_gn ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) WHERE {_PREDICATE}",
-        f"CREATE INDEX {_CITY_INDEX} ON {qualified_table} (state_name,city_name,(coalesce(npi,inferred_npi)))"
-        " WHERE type IN ('primary','secondary','practice','site')",
+        f"CREATE INDEX {TABLE}_gn ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) "
+        f"INCLUDE (max_network_score) WHERE {_PREDICATE}",
+        f"CREATE INDEX {_DEFAULT_SCORE_INDEX} ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) "
+        f"WHERE {_PREDICATE} AND max_network_score >= {DEFAULT_MIN_ADDRESS_SCORE}",
+        f"CREATE INDEX {_CITY_INDEX} ON {qualified_table} (state_name,city_name,(coalesce(npi,inferred_npi))) "
+        "INCLUDE (max_network_score) WHERE type IN ('primary','secondary','practice','site')",
         f"CREATE INDEX {_NETWORK_INDEX} ON {qualified_table} USING gin (canonical_network_ids public.gin__int_ops)",
     )
     if index_pool is not None and is_phase_pinned(connection):
@@ -531,7 +561,70 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
                 await connection.execute(statement)
             await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {TABLE}_pkey")
             await connection.execute(f"ANALYZE {qualified_table}")
-    await network_publication_step("Building geographic search index", unit="index", done=4, total=4)
+    await network_publication_step("Building geographic search index", unit="index", done=5, total=5)
+
+
+def network_loo_scores_update_sql(
+    qualified_table: str,
+    base_address_table: str,
+    credit_table: str,
+    network_parent_map_cte: str,
+) -> str:
+    """Apply exact O(1) per-network leave-one-payer-out scores from persisted credits.
+
+    For each ``network_id`` in ``canonical_network_ids`` whose corporate parent has a
+    persisted ``pos_logit`` in ``npi_building_payer_credit``, subtracts that parent's
+    positive vote (plus ``-1.50`` when removing it leaves zero corroboration/anchors)
+    so no payer corroborates its own directory listings.
+    """
+    return f"""
+    WITH {network_parent_map_cte},
+    per_row AS (
+        SELECT
+            g.location_key,
+            array_agg(
+                LEAST(100, GREATEST(0,
+                    CASE
+                        WHEN c.pos_logit IS NULL THEN COALESCE(g.confidence_score, 0)::int
+                        WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
+                        WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' THEN LEAST(
+                            10,
+                            FLOOR(100.0 / (1.0 + exp(-GREATEST(-15.0, LEAST(15.0,
+                                a.global_logit - c.pos_logit
+                                - CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1
+                                        AND (COALESCE(a.address_source_mask, 0) & 4) = 0
+                                        AND NOT (LOWER(COALESCE(a.type, '')) = 'primary' AND (COALESCE(a.address_source_mask, 0) & 1) <> 0)
+                                       THEN 1.50 ELSE 0.0 END
+                            )))) + 0.5)::int
+                        )
+                        ELSE FLOOR(100.0 / (1.0 + exp(-GREATEST(-15.0, LEAST(15.0,
+                            a.global_logit - c.pos_logit
+                            - CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1
+                                    AND (COALESCE(a.address_source_mask, 0) & 4) = 0
+                                    AND NOT (LOWER(COALESCE(a.type, '')) = 'primary' AND (COALESCE(a.address_source_mask, 0) & 1) <> 0)
+                                   THEN 1.50 ELSE 0.0 END
+                        )))) + 0.5)::int
+                    END
+                ))::smallint ORDER BY u.ord
+            ) AS scores
+          FROM {qualified_table} AS g
+          JOIN ONLY {base_address_table} AS a ON a.location_key = g.location_key
+          CROSS JOIN LATERAL unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)
+          LEFT JOIN network_parent_map AS npm ON npm.network_id = u.network_id
+          LEFT JOIN {credit_table} AS c
+            ON c.npi = COALESCE(a.npi, a.inferred_npi)
+           AND c.building_key = a.building_key
+           AND c.parent_key = npm.parent_key
+         WHERE a.global_logit IS NOT NULL
+           AND a.building_key IS NOT NULL
+         GROUP BY g.location_key
+    )
+    UPDATE {qualified_table} AS g
+       SET network_scores = p.scores,
+           max_network_score = (SELECT MAX(s) FROM unnest(p.scores) AS s)::smallint
+      FROM per_row AS p
+     WHERE g.location_key = p.location_key;
+    """
 
 
 async def prepare_network_geo_search(connection, copy_target, layout, *, index_pool=None):
@@ -560,7 +653,7 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
             "indexes": [
                 {field: index_record[field] for field in ("name", *_INDEX_FIELDS)}
                 for index_record in indexes
-                if index_record["name"] not in (_CITY_INDEX, _NETWORK_INDEX)
+                if index_record["name"] not in (_CITY_INDEX, _NETWORK_INDEX, _DEFAULT_SCORE_INDEX)
             ],
         }
         descriptor_by_field["sha256"] = _digest(descriptor_by_field)
