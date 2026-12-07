@@ -25,6 +25,7 @@ from process.network_fhir_source_witness_contract import (
 )
 from process.network_fhir_typed_contract import (
     ADDRESS_FIELDS,
+    AFFILIATION_SUBJECT_POLICY,
     CELL_COLUMNS,
     HYPEREDGE_KINDS,
     KINDS,
@@ -1380,7 +1381,7 @@ async def _verify_in_replay(source_export, connection, stage, replay, source_pro
     has_plan_tiers = stage.document["contract"] == PLAN_TIER_CONTRACT
     cell_policy = _TypedCellPolicy(
         has_plan_tiers=has_plan_tiers,
-        has_primary_org_fallback=uses_primary_organization_affiliation(origin.source_id),
+        has_primary_org_fallback=stage.document.get("affiliation_subject_policy") == AFFILIATION_SUBJECT_POLICY,
         has_role_npi_policy=stage.document.get("role_npi_policy") == ROLE_NPI_POLICY,
     )
     total = await _consume_with_policy(
@@ -1509,12 +1510,14 @@ async def produce_typed_source_graph(
         await _finalize_stage_table(connection, stage, kind)
     counts = await _counts(connection, stage, total)
     role_npi_policy = ROLE_NPI_POLICY if cell_policy.has_role_npi_policy else None
+    affiliation_subject_policy = AFFILIATION_SUBJECT_POLICY if cell_policy.has_primary_org_fallback else None
     stage.document = graph_document(
         reviewed_origin,
         membership_as_of,
         counts,
         plan_tiers=has_plan_tiers,
         role_npi_policy=role_npi_policy,
+        affiliation_subject_policy=affiliation_subject_policy,
     )
     return stage.document
 

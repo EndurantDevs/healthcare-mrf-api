@@ -26,6 +26,7 @@ from process.network_fhir_source_witness_contract import (
     source_origin,
 )
 from process.network_fhir_typed_contract import (
+    AFFILIATION_SUBJECT_POLICY,
     HYPEREDGE_KINDS,
     ROLE_NPI_POLICY,
     V7_KINDS,
@@ -254,12 +255,14 @@ async def stream_typed_source_hyperedges(source_export, *, source_profile, revie
     except (UnicodeError, ValueError) as error:
         _translate_native_error(error)
     role_npi_policy = ROLE_NPI_POLICY if has_role_npi_policy else None
+    affiliation_subject_policy = AFFILIATION_SUBJECT_POLICY if has_primary_org_fallback else None
     document = graph_document(
         reviewed_origin,
         membership_as_of,
         counts,
         plan_tiers=has_plan_tiers,
         role_npi_policy=role_npi_policy,
+        affiliation_subject_policy=affiliation_subject_policy,
     )
     return capture, document
 

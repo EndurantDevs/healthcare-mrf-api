@@ -11,7 +11,12 @@ from process.provider_directory_anthem import SOURCE_ID as ANTHEM_PROVIDER_DIREC
 from process.provider_directory_bcbs_la import SOURCE_ID as BCBS_LA_PROVIDER_DIRECTORY_SOURCE_ID
 from process.provider_directory_bcbs_ma import SOURCE_ID as BCBS_MA_PROVIDER_DIRECTORY_SOURCE_ID
 from process.provider_directory_blue_kc import SOURCE_ID as BLUE_KC_PROVIDER_DIRECTORY_SOURCE_ID
+from process.provider_directory_blue_shield_ca import SOURCE_ID as BLUE_SHIELD_CA_PROVIDER_DIRECTORY_SOURCE_ID
+from process.provider_directory_communitycare_ok import (
+    SOURCE_IDS as COMMUNITYCARE_OK_PROVIDER_DIRECTORY_SOURCE_IDS,
+)
 from process.provider_directory_priority_health import SOURCE_ID as PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID
+from process.provider_directory_uphp import SOURCE_ID as UPHP_DSNP_PROVIDER_DIRECTORY_SOURCE_ID
 
 POLICY = "fhir-direct-network-office-v3"
 DERIVATION_VERSION = 3
@@ -19,6 +24,7 @@ CONTRACT = "registry-fhir-typed-graph-v3"
 PLAN_TIER_CONTRACT = "registry-fhir-typed-graph-v4"
 PLAN_TIER_NETWORK_POLICY = "uhc-plan-tier-network-v1"
 ROLE_NPI_POLICY = "practitioner-role-npi-v1"
+AFFILIATION_SUBJECT_POLICY = "primary-organization-affiliation-v1"
 AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID = "pdfhir_d68a896335981928bdbbb80e"
 PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
     {
@@ -26,7 +32,29 @@ PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
         BCBS_LA_PROVIDER_DIRECTORY_SOURCE_ID,
         BCBS_MA_PROVIDER_DIRECTORY_SOURCE_ID,
         BLUE_KC_PROVIDER_DIRECTORY_SOURCE_ID,
+        BLUE_SHIELD_CA_PROVIDER_DIRECTORY_SOURCE_ID,
+        *COMMUNITYCARE_OK_PROVIDER_DIRECTORY_SOURCE_IDS,
         PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID,
+        UPHP_DSNP_PROVIDER_DIRECTORY_SOURCE_ID,
+        "pdfhir_1eed5b7129942590a5c9b5cb",  # advanced-health
+        "pdfhir_c8ddf7fb760b7e5b87e592c3",  # bcbs-north-carolina
+        "pdfhir_5c4da9c19d969edfdebc9ce1",  # capital-blue-cross-chip
+        "pdfhir_a756316e811afc3e5c1b9330",  # capital-blue-cross-medicare
+        "pdfhir_8ee2865f928f1d67b8a86090",  # contra-costa
+        "pdfhir_dcb52e671b18d291de4e7c8e",  # globalhealth
+        "pdfhir_3adba7f987062cfaa732e8e5",  # hamaspik
+        "pdfhir_dbb43447f924f1262efe89d8",  # healthteam-advantage
+        "pdfhir_9d5948bff9bc1873bf31c7b6",  # highmark-hmny
+        "pdfhir_00a3d35311756763d420b0d6",  # humana
+        "pdfhir_dd4d8d4cf1e5dd3e609ae0b3",  # independence-provider-directory
+        "pdfhir_00acc07f058fe59d9130639a",  # mcs
+        "pdfhir_fe28faee8697d32d26fb5851",  # mmm-medicare-advantage
+        "pdfhir_268b82b02ce9e6079f1b66df",  # mmm-multihealth-medicaid
+        "pdfhir_e3d82f2cd0a10ab4463dbdda",  # simpra-advantage
+        "pdfhir_c8297209210c66b95b33e10e",  # south-country
+        "pdfhir_08822e1bf5263f3dd5a3d4ce",  # the-health-plan
+        "pdfhir_f69ca89ba9bac422fdccbd52",  # viva-health
+        "pdfhir_a028e800fc0fab7709cddd4f",  # zing-health
     }
 )
 ROLE_NPI_POLICY_SOURCE_IDS = frozenset({AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID})
@@ -106,20 +134,30 @@ def policy_date(value):
     return parsed
 
 
-def graph_document(origin, membership_as_of, counts, *, plan_tiers=False, role_npi_policy=None):
+def graph_document(
+    origin,
+    membership_as_of,
+    counts,
+    *,
+    plan_tiers=False,
+    role_npi_policy=None,
+    affiliation_subject_policy=None,
+):
     """Describe the logical Source edition and the complete graph accounting."""
     policy_date(membership_as_of)
     require(
         type(counts) is dict
         and set(counts) == {"source_rows", "projected_rows", "pair_rows", "reference_rows", "provider_only_roles"}
     )
-    require(all(type(value) is int and 0 <= value < 2**63 for value in counts.values()))
+    require(all(type(count_value) is int and 0 <= count_value < 2**63 for count_value in counts.values()))
     if plan_tiers:
         from process.uhc_provider_file_source_identity import UHC_PROVIDER_FILE_SOURCE_ID
 
         require(source_origin(origin).source_id == UHC_PROVIDER_FILE_SOURCE_ID, "plan_tier_source")
     if role_npi_policy is not None:
         require(role_npi_policy == ROLE_NPI_POLICY, "role_npi_policy")
+    if affiliation_subject_policy is not None:
+        require(affiliation_subject_policy == AFFILIATION_SUBJECT_POLICY, "affiliation_subject_policy")
     return {
         "contract": PLAN_TIER_CONTRACT if plan_tiers else CONTRACT,
         "derivation_version": 4 if plan_tiers else DERIVATION_VERSION,
@@ -130,6 +168,9 @@ def graph_document(origin, membership_as_of, counts, *, plan_tiers=False, role_n
         "counts": dict(counts),
         **({"network_policy": PLAN_TIER_NETWORK_POLICY} if plan_tiers else {}),
         **({"role_npi_policy": ROLE_NPI_POLICY} if role_npi_policy is not None else {}),
+        **(
+            {"affiliation_subject_policy": AFFILIATION_SUBJECT_POLICY} if affiliation_subject_policy is not None else {}
+        ),
     }
 
 
@@ -137,6 +178,7 @@ def validate_graph_document(document):
     """Validate graph data and project historical documents to named Source scope."""
     has_plan_tiers = type(document) is dict and document.get("contract") == PLAN_TIER_CONTRACT
     has_role_npi_policy = type(document) is dict and "role_npi_policy" in document
+    has_affiliation_policy = type(document) is dict and "affiliation_subject_policy" in document
     fields = (
         {
             "contract",
@@ -149,16 +191,20 @@ def validate_graph_document(document):
         }
         | ({"network_policy"} if has_plan_tiers else set())
         | ({"role_npi_policy"} if has_role_npi_policy else set())
+        | ({"affiliation_subject_policy"} if has_affiliation_policy else set())
     )
     require(type(document) is dict and set(document) in (fields, fields | {"database_identity"}))
     if has_role_npi_policy:
         require(document["role_npi_policy"] == ROLE_NPI_POLICY, "role_npi_policy")
+    if has_affiliation_policy:
+        require(document["affiliation_subject_policy"] == AFFILIATION_SUBJECT_POLICY, "affiliation_subject_policy")
     rebuilt = graph_document(
         document["origin"],
         document["membership_as_of"],
         document["counts"],
         plan_tiers=has_plan_tiers,
         role_npi_policy=document["role_npi_policy"] if has_role_npi_policy else None,
+        affiliation_subject_policy=document["affiliation_subject_policy"] if has_affiliation_policy else None,
     )
     require(
         all(document[field] == rebuilt[field] for field in fields - {"origin"})

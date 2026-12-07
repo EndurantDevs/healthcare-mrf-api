@@ -13,6 +13,7 @@ from process.network_fhir_typed_capture import (
     validate_typed_capture,
 )
 from process.network_fhir_typed_contract import (
+    AFFILIATION_SUBJECT_POLICY,
     CONTRACT,
     DERIVATION_VERSION,
     PLAN_TIER_CONTRACT,
@@ -20,6 +21,7 @@ from process.network_fhir_typed_contract import (
     POLICY,
     ROLE_NPI_POLICY,
     policy_date,
+    uses_primary_organization_affiliation,
     uses_role_npi_policy,
 )
 from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
@@ -66,6 +68,19 @@ def source_edition(descriptor):
     return logical_by_field
 
 
+_OPTIONAL_GRAPH_POLICY_FIELDS = ("network_policy", "role_npi_policy", "affiliation_subject_policy")
+
+
+def _declared_graph_policy(graph):
+    policy_by_field = {
+        name: graph[name] for name in ("contract", "derivation_version", "office_policy", "canonicalizer_version")
+    }
+    for name in _OPTIONAL_GRAPH_POLICY_FIELDS:
+        if name in graph:
+            policy_by_field[name] = graph[name]
+    return policy_by_field
+
+
 def graph_policy(source_id):
     """A new semantic derivation must choose a new named preparation."""
     is_plan_tier_graph = source_id == UHC_PROVIDER_FILE_SOURCE_ID
@@ -76,6 +91,11 @@ def graph_policy(source_id):
         "canonicalizer_version": 2,
         **({"network_policy": PLAN_TIER_NETWORK_POLICY} if is_plan_tier_graph else {}),
         **({"role_npi_policy": ROLE_NPI_POLICY} if uses_role_npi_policy(source_id) else {}),
+        **(
+            {"affiliation_subject_policy": AFFILIATION_SUBJECT_POLICY}
+            if uses_primary_organization_affiliation(source_id)
+            else {}
+        ),
     }
 
 
@@ -99,14 +119,9 @@ def _imported_capture_identity(descriptor, membership_as_of, policy_by_field):
 def has_imported_capture_policy_date(capture):
     """Recognize the existing logical import name using its declared historical graph policy."""
     graph = capture["graph"]
-    policy_by_field = {
-        name: graph[name] for name in ("contract", "derivation_version", "office_policy", "canonicalizer_version")
-    }
-    if "network_policy" in graph:
-        policy_by_field["network_policy"] = graph["network_policy"]
-    if "role_npi_policy" in graph:
-        policy_by_field["role_npi_policy"] = graph["role_npi_policy"]
-    expected = _imported_capture_identity(capture["catalog_descriptor"], graph["membership_as_of"], policy_by_field)
+    expected = _imported_capture_identity(
+        capture["catalog_descriptor"], graph["membership_as_of"], _declared_graph_policy(graph)
+    )
     return capture["capture_id"] == str(expected)
 
 
@@ -137,8 +152,7 @@ def is_compatible_typed_recipe(recipe, descriptor, observed_date):
     return (
         compatible_source_edition(pin.catalog_descriptor) == compatible_source_edition(descriptor)
         and (observed_date is None or graph["membership_as_of"] == membership_as_of)
-        and {name: graph.get(name) for name in graph_policy(descriptor["coordinates"]["source_id"])}
-        == graph_policy(descriptor["coordinates"]["source_id"])
+        and _declared_graph_policy(graph) == graph_policy(descriptor["coordinates"]["source_id"])
     )
 
 
