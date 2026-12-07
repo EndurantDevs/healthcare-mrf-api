@@ -538,9 +538,10 @@ async def _validate_in_prepared_scope(
     precomputed_proof: Any,
 ) -> tuple[Any, Any]:
     from process import provider_directory_generic_source_storage as source_storage
-    from process.provider_directory_compact_reader import load_compact_resource_reader
+    from process.provider_directory_compact_reader import is_compact_v2_binding, load_compact_resource_reader
     from process.provider_directory_content_proof import parallel_content_proof_scope
     from process.provider_directory_generic_source_completion import (
+        _uses_latest_observation_merge,
         attach_generic_source_candidate,
         rebuild_latest_proof_shards_for_binding,
     )
@@ -550,8 +551,15 @@ async def _validate_in_prepared_scope(
         publisher,
         binding_by_field,
     ):
+        needs_native_verifier = directory_module.is_semantic_resource_hash_contract(
+            getattr(candidate, "resource_hash_contract", None)
+        ) or (_uses_latest_observation_merge(directory_module, candidate) and is_compact_v2_binding(binding_by_field))
         compact_reader = await load_compact_resource_reader(
-            publisher.connection, publisher.policy.schema, binding_by_field, candidate.dataset_id
+            publisher.connection,
+            publisher.policy.schema,
+            binding_by_field,
+            candidate.dataset_id,
+            include_native_verifier=needs_native_verifier,
         )
         await rebuild_latest_proof_shards_for_binding(
             publisher,

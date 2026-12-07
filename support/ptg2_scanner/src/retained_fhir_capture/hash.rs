@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
-const TRANSPORT_FIELDS: [&str; 4] = [
+pub(crate) const TRANSPORT_FIELDS: [&str; 4] = [
     "resource_url",
     "fhir_self_url",
     "fhir_fetch_url",
@@ -47,7 +47,7 @@ pub(crate) fn has_unsupported_python_number(value: &Value) -> bool {
     }
 }
 
-trait JsonSink {
+pub(crate) trait JsonSink {
     fn push_byte(&mut self, byte: u8);
     fn extend_bytes(&mut self, bytes: &[u8]);
 }
@@ -64,7 +64,7 @@ impl JsonSink for Vec<u8> {
     }
 }
 
-struct Sha256Sink {
+pub(crate) struct Sha256Sink {
     hasher: Sha256,
     buffer: [u8; 4096],
     len: usize,
@@ -72,7 +72,7 @@ struct Sha256Sink {
 
 impl Sha256Sink {
     #[inline]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             hasher: Sha256::new(),
             buffer: [0u8; 4096],
@@ -88,7 +88,7 @@ impl Sha256Sink {
         }
     }
 
-    fn finish_hex(mut self) -> String {
+    pub(crate) fn finish_hex(mut self) -> String {
         self.flush();
         let digest = self.hasher.finalize();
         let mut out = String::with_capacity(64);
@@ -311,13 +311,13 @@ pub(crate) fn semantic_proof_hash_components(
     })
 }
 
-fn has_practitioner_name_fields(content: &Map<String, Value>) -> bool {
+pub(crate) fn has_practitioner_name_fields(content: &Map<String, Value>) -> bool {
     ["names", "family_name", "given_names", "full_name"]
         .iter()
         .all(|field| content.contains_key(*field))
 }
 
-fn strip_volatile_fhir_meta(content: &mut Map<String, Value>) {
+pub(crate) fn strip_volatile_fhir_meta(content: &mut Map<String, Value>) {
     if let Some(Value::Object(metadata)) = content.get_mut("fhir_meta") {
         metadata.remove("lastUpdated");
         if metadata.is_empty() {
@@ -559,7 +559,7 @@ pub(crate) fn json_bytes(value: &Value, spaced: bool, ascii: bool) -> Vec<u8> {
     output
 }
 
-fn write_json_to<S: JsonSink>(value: &Value, spaced: bool, ascii: bool, output: &mut S) {
+pub(crate) fn write_json_to<S: JsonSink>(value: &Value, spaced: bool, ascii: bool, output: &mut S) {
     match value {
         Value::Null => output.extend_bytes(b"null"),
         Value::Bool(true) => output.extend_bytes(b"true"),
@@ -621,7 +621,7 @@ pub(crate) fn write_string(text: &str, ascii: bool, output: &mut Vec<u8>) {
     write_string_to(text, ascii, output);
 }
 
-fn write_string_to<S: JsonSink>(text: &str, ascii: bool, output: &mut S) {
+pub(crate) fn write_string_to<S: JsonSink>(text: &str, ascii: bool, output: &mut S) {
     output.push_byte(b'"');
     let bytes = text.as_bytes();
     let mut start = 0usize;

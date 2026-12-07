@@ -799,7 +799,7 @@ async def rebuild_latest_proof_shards_for_binding(
     from process.provider_directory_compact_reader import (
         UNSET_COMPACT_READER,
         compact_shard_rebuild_scope,
-        load_compact_resource_reader,
+        load_shard_rebuild_reader,
     )
     from process.provider_directory_stage2_progress import elapsed_seconds, emit_stage2_progress
 
@@ -819,7 +819,7 @@ async def rebuild_latest_proof_shards_for_binding(
         storage_relation(policy.schema, alias_table["name"]) if alias_table is not None else output_relation
     )
     resolved_reader = (
-        await load_compact_resource_reader(publisher.connection, policy.schema, binding_by_field, candidate.dataset_id)
+        await load_shard_rebuild_reader(publisher.connection, policy.schema, binding_by_field, candidate.dataset_id)
         if compact_reader in (..., UNSET_COMPACT_READER)
         else compact_reader
     )

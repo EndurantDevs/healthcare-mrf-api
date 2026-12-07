@@ -243,6 +243,146 @@ fn build_provider_directory_proof_records_v1<'py>(
     proof_batch_result_to_py(py, result)
 }
 
+type CompactV2PyRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    u16,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+);
+
+type CompactV1PyRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    u16,
+    Option<Vec<String>>,
+    Option<Vec<String>>,
+    Option<Vec<Option<i32>>>,
+);
+
+#[pyclass(name = "CompactContentVerifier")]
+struct PyCompactContentVerifier {
+    inner: crate::provider_directory_compact_proof::CompactContentVerifier,
+}
+
+#[pymethods]
+impl PyCompactContentVerifier {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: crate::provider_directory_compact_proof::CompactContentVerifier::new(),
+        }
+    }
+
+    fn add_tokens(&mut self, pairs: Vec<(i32, String)>) {
+        self.inner.add_tokens(&pairs);
+    }
+
+    fn add_reference_sets(&mut self, pairs: Vec<(i32, Vec<Option<i32>>)>) -> usize {
+        self.inner.add_reference_sets(&pairs)
+    }
+
+    fn get_set_token_ids(&self, set_id: i32) -> Option<Vec<i32>> {
+        self.inner.get_set_token_ids(set_id)
+    }
+
+    fn has_sets(&self) -> bool {
+        self.inner.has_sets()
+    }
+
+    fn token_count(&self) -> usize {
+        self.inner.token_count()
+    }
+
+    fn set_count(&self) -> usize {
+        self.inner.set_count()
+    }
+
+    fn verify_v2_page(
+        &self,
+        py: Python<'_>,
+        entries: Vec<CompactV2PyRow>,
+        resource_hash_contract: Option<&str>,
+    ) -> PyResult<(Vec<ContentPageFamilyRun>, Vec<usize>)> {
+        let pool = location_canon_pool()?;
+        let verified = py.detach(|| {
+            let native_entries: Vec<crate::provider_directory_compact_proof::CompactV2Row> = entries
+                .into_iter()
+                .map(|entry| {
+                    let flags = entry.5;
+                    crate::provider_directory_compact_proof::CompactV2Row {
+                        resource_type: entry.0,
+                        resource_id: entry.1,
+                        payload_hash: entry.2,
+                        payload_text: entry.3,
+                        provenance_json: entry.4,
+                        has_acquired_sha256: (flags & 1) != 0,
+                        restore_resource_id: (flags & 2) != 0,
+                        url_restore_mask: ((flags >> 2) & 3) as i16,
+                        service_field_state: ((flags >> 4) & 3) as i16,
+                        network_field_state: ((flags >> 6) & 3) as i16,
+                        url_prefix_token_id: entry.6,
+                        service_set_id: entry.7,
+                        network_set_id: entry.8,
+                    }
+                })
+                .collect();
+            pool.install(|| self.inner.verify_v2_page(&native_entries, resource_hash_contract))
+        });
+        let runs = verified
+            .family_runs
+            .into_iter()
+            .map(|(rt, bytes, count)| (rt, PyBytes::new(py, &bytes).unbind(), count))
+            .collect();
+        Ok((runs, verified.fallback_indices))
+    }
+
+    fn verify_v1_page(
+        &self,
+        py: Python<'_>,
+        entries: Vec<CompactV1PyRow>,
+        resource_hash_contract: Option<&str>,
+    ) -> PyResult<(Vec<ContentPageFamilyRun>, Vec<usize>)> {
+        let pool = location_canon_pool()?;
+        let verified = py.detach(|| {
+            let native_entries: Vec<crate::provider_directory_compact_proof::CompactV1Row> = entries
+                .into_iter()
+                .map(|entry| {
+                    let flags = entry.5;
+                    crate::provider_directory_compact_proof::CompactV1Row {
+                        resource_type: entry.0,
+                        resource_id: entry.1,
+                        payload_hash: entry.2,
+                        payload_text: entry.3,
+                        provenance_json: entry.4,
+                        has_acquired_sha256: (flags & 1) != 0,
+                        restore_resource_id: (flags & 2) != 0,
+                        service_field_state: ((flags >> 4) & 3) as i16,
+                        network_field_state: ((flags >> 6) & 3) as i16,
+                        canonical_refs: entry.6,
+                        fallback_refs: entry.7,
+                        network_token_ids: entry.8,
+                    }
+                })
+                .collect();
+            pool.install(|| self.inner.verify_v1_page(&native_entries, resource_hash_contract))
+        });
+        let runs = verified
+            .family_runs
+            .into_iter()
+            .map(|(rt, bytes, count)| (rt, PyBytes::new(py, &bytes).unbind(), count))
+            .collect();
+        Ok((runs, verified.fallback_indices))
+    }
+}
+
 fn register_provider_directory_proof(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(provider_directory_proof_version, m)?)?;
     m.add_function(wrap_pyfunction!(
@@ -257,5 +397,6 @@ fn register_provider_directory_proof(m: &Bound<'_, PyModule>) -> PyResult<()> {
         build_provider_directory_proof_records_from_text_v1,
         m
     )?)?;
+    m.add_class::<PyCompactContentVerifier>()?;
     Ok(())
 }
