@@ -239,3 +239,46 @@ def test_with_optional_address_columns_wraps_legacy_heaps():
     full_sql = with_optional_address_columns(inner_sql)
     for col_name, _default_sql in OPTIONAL_ADDRESS_COLUMN_DEFAULTS:
         assert f'"{col_name}"' in full_sql
+
+
+@pytest.mark.asyncio
+async def test_cached_unified_table_columns_preserves_request_observed_columns_without_schema_cache(monkeypatch):
+    import asyncio
+
+    from api.endpoint import npi as npi_module
+
+    class _FakeResult:
+        def __init__(self, cols):
+            self._cols = [(c,) for c in cols]
+
+        def all(self):
+            return self._cols
+
+    async def _fake_execute_stmt(_stmt, *, session=None, params=None):
+        del session
+        if params and "other_table" in str(params.get("table_ref")):
+            return _FakeResult(["id"])
+        return _FakeResult(["npi", "confidence_score", "global_logit"])
+
+    monkeypatch.setattr(npi_module, "ENABLE_NPI_SCHEMA_CACHE", False)
+    monkeypatch.setattr(npi_module, "_TABLE_COLUMNS_CACHE", {})
+    monkeypatch.setattr(npi_module, "_execute_stmt", _fake_execute_stmt)
+
+    # Without prior observation in this task, returns empty without issuing SQL.
+    assert npi_module._cached_unified_table_columns(None) == set()
+
+    # Observing entity_address_unified records columns in the task context even when schema cache is disabled.
+    cols = await npi_module._table_columns(npi_module.EntityAddressUnified.__tablename__, session=None)
+    assert "global_logit" in cols
+    assert "global_logit" in npi_module._cached_unified_table_columns(None)
+
+    # Observing another table in the same request preserves entity_address_unified columns.
+    await npi_module._table_columns("other_table", session=None)
+    assert "global_logit" in npi_module._cached_unified_table_columns(None)
+
+    # A separate request context starts clean (no cross-request leak).
+    import contextvars
+
+    fresh_ctx = contextvars.Context()
+    assert fresh_ctx.run(npi_module._cached_unified_table_columns, None) == set()
+    await asyncio.sleep(0)
