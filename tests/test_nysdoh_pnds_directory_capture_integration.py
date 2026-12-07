@@ -422,6 +422,202 @@ async def test_socrata_http_fetch_json_releases_sync_and_enforces_guards():
         await redir_client.fetch_json(edition.download_url)
     assert redir_response.release_calls == 1
 
+    blob_url = (
+        "https://sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com"
+        "/files/_00000000-0000-0000-0000-000000000001/blob?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    )
+    json_blob_redir = _FakeResponse(303, headers={"Location": blob_url})
+    json_blob_client = pnds_capture.SocrataPndsHTTP(_FakeSession(lambda _u, _h: json_blob_redir))
+    with pytest.raises(NysdohPndsDirectoryError, match="url_host_forbidden"):
+        await json_blob_client.fetch_json(edition.download_url)
+    assert json_blob_redir.release_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_socrata_http_allows_presigned_archive_redirect_and_guards_chains(tmp_path):
+    """Follow Socrata 303 redirect to allow-listed blob storage on archive download, reject chaining and ETag drift."""
+    body = b"PK\x03\x04synthetic-s3-archive-bytes-0123456789"
+    edition = _edition_for_bytes(body, view_id="skw4-cisw", quarter=2)
+    blob_url = (
+        "https://sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com"
+        "/files/_00000000-0000-0000-0000-000000000001/blob?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    )
+
+    def _s3_handler(url, _headers):
+        if url == edition.download_url:
+            return _FakeResponse(303, headers={"Location": blob_url})
+        assert url == blob_url
+        return _FakeResponse(
+            200,
+            headers={"ETag": '"8800f584c541008ad1644498d778931a"', "Content-Length": str(len(body))},
+            body=body,
+        )
+
+    part_path = tmp_path / "source.zip.part"
+    client = pnds_capture.SocrataPndsHTTP(_FakeSession(_s3_handler))
+    size, hex_digest, etag = await client.download_archive(edition, part_path)
+    assert (size, hex_digest, etag) == (len(body), hashlib.sha256(body).hexdigest(), "8800f584c541008ad1644498d778931a")
+    assert part_path.read_bytes() == body
+
+    # Forbid any redirect chain emitted by the archive blob host itself.
+    def _chained_handler(url, _headers):
+        if url == edition.download_url:
+            return _FakeResponse(303, headers={"Location": blob_url})
+        return _FakeResponse(302, headers={"Location": edition.download_url})
+
+    with pytest.raises(NysdohPndsDirectoryError, match="url_host_forbidden"):
+        await pnds_capture.SocrataPndsHTTP(_FakeSession(_chained_handler)).download_archive(
+            edition, tmp_path / "c.part"
+        )
+
+    # Detect ETag drift if an archive blob host serves a partial body and changes ETag on resume.
+    drift_responses = iter(
+        (
+            _FakeResponse(200, headers={"ETag": '"etag-a"', "Content-Length": str(len(body))}, body=body[:8]),
+            _FakeResponse(
+                206,
+                headers={"ETag": '"etag-b"', "Content-Range": f"bytes 8-{len(body) - 1}/{len(body)}"},
+                body=body[8:],
+            ),
+        )
+    )
+
+    def _drift_handler(url, _headers):
+        if url == edition.download_url:
+            return _FakeResponse(303, headers={"Location": blob_url})
+        return next(drift_responses)
+
+    with pytest.raises(NysdohPndsDirectoryError, match="archive_validator_changed"):
+        await pnds_capture.SocrataPndsHTTP(_FakeSession(_drift_handler)).download_archive(edition, tmp_path / "d.part")
+
+
+@pytest.mark.asyncio
+async def test_socrata_http_persists_redirect_etag_and_restarts_when_missing(tmp_path):
+    """Persist redirect blob ETag across client restarts and restart from zero if absent."""
+    body = b"PK\x03\x04synthetic-restart-archive-bytes-012345"
+    edition = _edition_for_bytes(body, view_id="skw4-cisw", quarter=2)
+    blob_url = (
+        "https://sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com"
+        "/files/_00000000-0000-0000-0000-000000000001/blob?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    )
+    part_path = tmp_path / "resume.zip.part"
+    part_path.write_bytes(body[:8])
+    (tmp_path / "resume.zip.part.etag").write_text("etag-a", encoding="utf-8")
+
+    def _cross_client_drift(url, _headers):
+        if url == edition.download_url:
+            return _FakeResponse(303, headers={"Location": blob_url})
+        return _FakeResponse(
+            206, headers={"ETag": '"etag-b"', "Content-Range": f"bytes 8-{len(body) - 1}/{len(body)}"}, body=body[8:]
+        )
+
+    with pytest.raises(NysdohPndsDirectoryError, match="archive_validator_changed"):
+        await pnds_capture.SocrataPndsHTTP(_FakeSession(_cross_client_drift)).download_archive(edition, part_path)
+
+    # Without a persisted redirect ETag, a redirected 206 discards the unvalidated partial file and restarts cleanly.
+    unvalidated = tmp_path / "unval.zip.part"
+    unvalidated.write_bytes(b"STALE123")
+    restart_responses = iter(
+        (
+            _FakeResponse(
+                206,
+                headers={"ETag": '"etag-fresh"', "Content-Range": f"bytes 8-{len(body) - 1}/{len(body)}"},
+                body=body[8:],
+            ),
+            _FakeResponse(200, headers={"ETag": '"etag-fresh"', "Content-Length": str(len(body))}, body=body),
+        )
+    )
+
+    def _restart_handler(url, _headers):
+        if url == edition.download_url:
+            return _FakeResponse(303, headers={"Location": blob_url})
+        return next(restart_responses)
+
+    size, hex_digest, etag = await pnds_capture.SocrataPndsHTTP(_FakeSession(_restart_handler)).download_archive(
+        edition, unvalidated
+    )
+    assert (size, hex_digest, etag) == (len(body), hashlib.sha256(body).hexdigest(), "etag-fresh")
+    assert unvalidated.read_bytes() == body
+    assert not (tmp_path / "unval.zip.part.etag").exists()
+
+
+@pytest.mark.asyncio
+async def test_socrata_http_clears_old_partial_before_saving_new_redirect_etag(tmp_path, monkeypatch):
+    """Unlink and fsync stale partial bytes before persisting a new redirected 200 ETag."""
+    body = b"PK\x03\x04synthetic-fresh-archive-bytes-01234567"
+    edition = _edition_for_bytes(body, view_id="skw4-cisw", quarter=2)
+    blob_url = (
+        "https://sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com"
+        "/files/_00000000-0000-0000-0000-000000000001/blob?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    )
+    part_path = tmp_path / "replace.zip.part"
+    part_path.write_bytes(b"OLD_BYTES")
+    (tmp_path / "replace.zip.part.etag").write_text("etag-old", encoding="utf-8")
+
+    real_save = pnds_capture._save_redirect_etag
+
+    def _interrupt_after_new_etag(path, etag):
+        real_save(path, etag)
+        if etag == "etag-new":
+            assert not path.exists()
+            raise RuntimeError("simulated_crash_before_body_write")
+
+    monkeypatch.setattr(pnds_capture, "_save_redirect_etag", _interrupt_after_new_etag)
+
+    def _full_200_handler(url, _headers):
+        if url == edition.download_url:
+            return _FakeResponse(303, headers={"Location": blob_url})
+        return _FakeResponse(200, headers={"ETag": '"etag-new"', "Content-Length": str(len(body))}, body=body)
+
+    with pytest.raises(RuntimeError, match="simulated_crash_before_body_write"):
+        await pnds_capture.SocrataPndsHTTP(_FakeSession(_full_200_handler)).download_archive(edition, part_path)
+
+    monkeypatch.setattr(pnds_capture, "_save_redirect_etag", real_save)
+    assert not part_path.exists()
+    restart_session = _FakeSession(_full_200_handler)
+    size, hex_digest, etag = await pnds_capture.SocrataPndsHTTP(restart_session).download_archive(edition, part_path)
+    assert (size, hex_digest, etag) == (len(body), hashlib.sha256(body).hexdigest(), "etag-new")
+    assert part_path.read_bytes() == body
+    assert all("Range" not in headers for _url, headers in restart_session.calls)
+
+
+@pytest.mark.asyncio
+async def test_socrata_http_reset_unlinks_partial_before_etag_sidecar(tmp_path, monkeypatch):
+    """Unlink and fsync stale partial bytes before deleting the .etag sidecar so retries restart at zero."""
+    body = b"PK\x03\x04synthetic-reset-archive-bytes-01234567"
+    edition = _edition_for_bytes(body, view_id="skw4-cisw", quarter=2)
+    blob_url = (
+        "https://sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com"
+        "/files/_00000000-0000-0000-0000-000000000001/blob?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    )
+    part_path = tmp_path / "reset.zip.part"
+    part_path.write_bytes(b"OLD_BYTES")
+    etag_path = tmp_path / "reset.zip.part.etag"
+    etag_path.write_text("etag-old", encoding="utf-8")
+    real_save = pnds_capture._save_redirect_etag
+
+    def _interrupt_before_etag_unlink(path, etag_val):
+        if etag_val is None:
+            assert not path.exists()
+            raise RuntimeError("simulated_crash_before_etag_unlink")
+        real_save(path, etag_val)
+
+    monkeypatch.setattr(pnds_capture, "_save_redirect_etag", _interrupt_before_etag_unlink)
+    with pytest.raises(RuntimeError, match="simulated_crash_before_etag_unlink"):
+        pnds_capture._reset_partial_file(part_path)
+    monkeypatch.setattr(pnds_capture, "_save_redirect_etag", real_save)
+    assert not part_path.exists() and etag_path.read_text(encoding="utf-8") == "etag-old"
+
+    def _full_200_handler(url, _headers):
+        if url == edition.download_url:
+            return _FakeResponse(303, headers={"Location": blob_url})
+        return _FakeResponse(200, headers={"ETag": '"etag-new"', "Content-Length": str(len(body))}, body=body)
+
+    retry_session = _FakeSession(_full_200_handler)
+    size, hex_digest, etag = await pnds_capture.SocrataPndsHTTP(retry_session).download_archive(edition, part_path)
+    assert (size, hex_digest, etag) == (len(body), hashlib.sha256(body).hexdigest(), "etag-new")
+    assert not etag_path.exists() and all("Range" not in headers for _url, headers in retry_session.calls)
+
 
 @pytest.mark.asyncio
 async def test_capture_fails_when_unzip_missing(tmp_path, monkeypatch):

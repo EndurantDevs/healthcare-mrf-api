@@ -20,12 +20,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
 from process.nysdoh_pnds_directory_contract import (
     ADAPTER_ID,
+    ALLOWED_ARCHIVE_REDIRECT_HOSTS,
+    ALLOWED_HOSTS,
     CATALOG_SEARCH_URL,
     COVERAGE_MODE,
     DOWNLOAD_CHUNK_BYTES,
@@ -38,6 +40,7 @@ from process.nysdoh_pnds_directory_contract import (
     MAX_REDIRECTS,
     ORG_NAME,
     PREFIX,
+    PUBLISHER_HOST,
     REQUEST_TIMEOUT_SECONDS,
     RESOURCE_TYPES,
     RETAINED_UNEMITTED_PLANS,
@@ -364,12 +367,58 @@ class NysdohPndsCaptureStore:
         _atomic_file(self.extract_dir / "receipt.json", canonical_json(receipt_map).encode("utf-8"), immutable=True)
 
 
+def _redirect_etag_path(part_path: Path) -> Path:
+    return part_path.with_name(f"{part_path.name}.etag")
+
+
+def _load_redirect_etag(part_path: Path) -> str | None:
+    etag_path = _redirect_etag_path(part_path)
+    if not etag_path.is_file():
+        return None
+    return etag_path.read_text(encoding="utf-8").strip() or None
+
+
+def _fsync_dir(directory: Path) -> None:
+    parent_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _save_redirect_etag(part_path: Path, etag: str | None) -> None:
+    etag_path = _redirect_etag_path(part_path)
+    if etag:
+        _atomic_file(etag_path, etag.encode("utf-8"), immutable=False)
+    else:
+        etag_path.unlink(missing_ok=True)
+        _fsync_dir(part_path.parent)
+
+
+def _reset_partial_file(part_path: Path) -> None:
+    part_path.unlink(missing_ok=True)
+    _fsync_dir(part_path.parent)
+    _save_redirect_etag(part_path, None)
+
+
 def _select_write_mode(
-    response, edition: PndsEdition, existing_size: int, *, is_resuming: bool
+    response,
+    edition: PndsEdition,
+    existing_size: int,
+    *,
+    is_resuming: bool,
+    response_host: str = PUBLISHER_HOST,
+    expected_redirect_etag: str | None = None,
 ) -> tuple[str, int, str]:
     response_etag = normalize_etag(response.headers.get("ETag"))
-    if response_etag:
-        require(response_etag == edition.blob_id, "nysdoh_pnds_archive_validator_changed")
+    if response_host in ALLOWED_HOSTS:
+        if response_etag:
+            require(response_etag == edition.blob_id, "nysdoh_pnds_archive_validator_changed")
+    elif is_resuming and response.status == 206:
+        require(
+            expected_redirect_etag is not None and response_etag == expected_redirect_etag,
+            "nysdoh_pnds_archive_validator_changed",
+        )
     if is_resuming and response.status == 206:
         match = _CONTENT_RANGE_RE.fullmatch(response.headers.get("Content-Range", "").strip())
         if match is None:
@@ -401,6 +450,7 @@ class SocrataPndsHTTP:
         self._ssl_context = ssl.create_default_context()
         self.origin_requests = 0
         self.bytes_downloaded = 0
+        self._expected_redirect_etag: str | None = None
 
     def _request_options(self, url: str, headers_by_name: dict[str, str]) -> dict[str, Any]:
         options_map: dict[str, Any] = {
@@ -417,8 +467,11 @@ class SocrataPndsHTTP:
         if self._cancel_check is not None:
             await self._cancel_check()
 
-    async def _open_with_redirects(self, start_url: str, headers_by_name: dict[str, str]) -> aiohttp.ClientResponse:
+    async def _open_with_redirects(
+        self, start_url: str, headers_by_name: dict[str, str], *, allow_archive_redirect: bool = False
+    ) -> tuple[aiohttp.ClientResponse, str]:
         current_url = validated_url(start_url)
+        current_host = (urlsplit(current_url).hostname or "").lower()
         for _ in range(MAX_REDIRECTS + 1):
             await self._check_cancel()
             self.origin_requests += 1
@@ -427,18 +480,22 @@ class SocrataPndsHTTP:
                 location = response.headers.get("Location", "")
                 response.release()
                 require(bool(location), "nysdoh_pnds_redirect_missing_location")
-                current_url = validated_url(urljoin(current_url, location))
+                require(current_host not in ALLOWED_ARCHIVE_REDIRECT_HOSTS, "nysdoh_pnds_url_host_forbidden")
+                current_url = validated_url(
+                    urljoin(current_url, location), allow_archive_redirect=allow_archive_redirect
+                )
+                current_host = (urlsplit(current_url).hostname or "").lower()
                 continue
             if response.status in _HOLD_STATUSES:
                 response.release()
                 raise NysdohPndsDirectoryError("nysdoh_pnds_publisher_hold")
-            return response
+            return response, current_host
         raise NysdohPndsDirectoryError("nysdoh_pnds_too_many_redirects")
 
     async def fetch_json(self, url: str) -> dict[str, Any]:
         """Fetch bounded strict JSON from an allow-listed Socrata endpoint."""
         for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
-            response = await self._open_with_redirects(url, {"Accept": "application/json"})
+            response, _ = await self._open_with_redirects(url, {"Accept": "application/json"})
             try:
                 if response.status in _TRANSIENT_STATUSES and attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
                     delay = min(retry_delay(response.headers.get("Retry-After")), 60.0)
@@ -498,16 +555,37 @@ class SocrataPndsHTTP:
         is_resuming = existing_size > 0
         if is_resuming:
             headers_by_name["Range"] = f"bytes={existing_size}-"
-        response = await self._open_with_redirects(edition.download_url, headers_by_name)
+        response, response_host = await self._open_with_redirects(
+            edition.download_url, headers_by_name, allow_archive_redirect=True
+        )
         try:
             if response.status in _TRANSIENT_STATUSES and attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
                 delay = min(retry_delay(response.headers.get("Retry-After")), 60.0)
                 response.release()
                 await asyncio.sleep(delay)
                 return False, edition.blob_id
+            if (
+                response_host not in ALLOWED_HOSTS
+                and is_resuming
+                and response.status == 206
+                and self._expected_redirect_etag is None
+            ):
+                _reset_partial_file(part_path)
+                return False, edition.blob_id
             file_mode, start_offset, etag = _select_write_mode(
-                response, edition, existing_size, is_resuming=is_resuming
+                response,
+                edition,
+                existing_size,
+                is_resuming=is_resuming,
+                response_host=response_host,
+                expected_redirect_etag=self._expected_redirect_etag,
             )
+            if file_mode == "wb":
+                _reset_partial_file(part_path)
+                self._expected_redirect_etag = (
+                    None if response_host in ALLOWED_HOSTS else normalize_etag(response.headers.get("ETag"))
+                )
+                _save_redirect_etag(part_path, self._expected_redirect_etag)
             written = await self._write_response_body(
                 response, edition, part_path, file_mode, start_offset, progress_callback
             )
@@ -524,8 +602,12 @@ class SocrataPndsHTTP:
             existing_size = part_path.stat().st_size if part_path.is_file() else 0
             require(existing_size <= edition.blob_size, "nysdoh_pnds_partial_archive_oversized")
             if existing_size == edition.blob_size:
+                _save_redirect_etag(part_path, None)
                 total_size, hex_digest = _file_sha256(part_path)
                 return total_size, hex_digest, edition.blob_id
+            self._expected_redirect_etag = _load_redirect_etag(part_path) if existing_size > 0 else None
+            if existing_size == 0:
+                _save_redirect_etag(part_path, None)
             try:
                 is_done, etag = await self._download_once(edition, part_path, existing_size, attempt, progress_callback)
             except aiohttp.ClientError, TimeoutError:
@@ -534,6 +616,7 @@ class SocrataPndsHTTP:
                     continue
                 raise NysdohPndsDirectoryError("nysdoh_pnds_download_failed") from None
             if is_done:
+                _save_redirect_etag(part_path, None)
                 total_size, hex_digest = _file_sha256(part_path)
                 return total_size, hex_digest, etag
         raise NysdohPndsDirectoryError("nysdoh_pnds_http_retries_exhausted")
