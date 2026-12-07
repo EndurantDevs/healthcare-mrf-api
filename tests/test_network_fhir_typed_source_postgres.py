@@ -179,6 +179,7 @@ async def test_strict_subject_reference_and_acceptance_boundaries(monkeypatch):
             ("role-office", "1234567893", 1),
         ]
         assert stage.document["counts"]["provider_only_roles"] == 1
+        assert "affiliation_subject_policy" not in stage.document
 
 
 @pytest.mark.parametrize("force_sql_fallback", [False, True])
@@ -227,6 +228,7 @@ async def test_primary_organization_affiliation_fallback_replays_cleanly(monkeyp
             ("role-office", "1234567893", 1),
         ]
         assert stage.document["counts"]["provider_only_roles"] == 1
+        assert stage.document["affiliation_subject_policy"] == typed_contract.AFFILIATION_SUBJECT_POLICY
 
 
 def _labeled_npi_identifier(npi_value, type_text):
