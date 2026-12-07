@@ -28,6 +28,7 @@ async def test_named_captured_inventory_is_held_and_relocked_by_name():
         database._transaction_binding = lambda: SimpleNamespace(session=cutover)
         await bindings.lock_selected_publication_dependencies(database, "mrf")
         session.scalar.assert_not_awaited()
+        assert str(session.execute.await_args_list[-1].args[0]) == "CLOSE ALL"
         statement = str(cutover.execute.await_args.args[0])
         assert statement == 'LOCK TABLE ONLY "mrf"."geo", ONLY "tiger_capture"."zcta5" IN ACCESS SHARE MODE NOWAIT'
     assert bindings._HELD_PUBLICATION_DEPENDENCIES.get() is None

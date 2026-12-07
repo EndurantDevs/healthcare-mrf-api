@@ -404,7 +404,8 @@ async def test_publication_fences_missing_or_invalid_named_inputs(monkeypatch, c
     if change is None:
         async with manager as observed:
             assert observed == bindings_by_name
-            assert len(session.execute.await_args_list) == 2
+            assert len(session.execute.await_args_list) == 3
+            assert str(session.execute.await_args_list[2].args[0]) == "CLOSE ALL"
     else:
         with pytest.raises(RuntimeError, match="publication dependency"):
             async with manager:
