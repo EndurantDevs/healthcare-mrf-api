@@ -707,3 +707,41 @@ async def test_deferred_schema_drop_logs_warning_only_for_privilege_error(caplog
         dropped = await sweep._has_dropped_schema_restrict(_ErrorConnection(), "directory_edition_" + "a" * 32)
     assert dropped is False
     assert bool(caplog.records) is expects_warning
+
+
+@pytest.mark.asyncio
+async def test_unreadable_reference_schema_defers_dependent_steps_without_failing(monkeypatch, caplog):
+    """An unreadable in-flight candidate schema defers reference-dependent sweeps fail-closed."""
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(return_value={"state": "noop"}))
+    monkeypatch.setattr(
+        sweep, "retire_unpublished_fhir_catalog_candidates", AsyncMock(return_value={"state": "retired", "schemas": []})
+    )
+    monkeypatch.setattr(
+        sweep,
+        "_collect_referenced_tokens",
+        AsyncMock(side_effect=asyncpg.InsufficientPrivilegeError("permission denied for schema network_candidate_x")),
+    )
+    edition = "directory_edition_" + "c" * 32
+    connection = _FakeConnection(
+        existing_relations=_full_relations(),
+        directory_edition_schemas=[edition],
+        stale_editions={edition},
+    )
+    with caplog.at_level("WARNING", logger=sweep.__name__):
+        report = await sweep.run_storage_retention_sweep(connection, control_schema="registry", should_execute=True)
+
+    assert report["state"] == "executed"
+    assert report["steps"]["openaddresses_old_table"] == {
+        "state": "retired",
+        "tables": ["openaddresses_geocode_old"],
+        "deferred": [],
+    }
+    for step_name, key in (
+        ("orphaned_fhir_catalogs", "schemas"),
+        ("retained_address_tables", "tables"),
+        ("superseded_directory_editions", "schemas"),
+        ("orphaned_capture_schemas", "schemas"),
+    ):
+        assert report["steps"][step_name] == {"state": "deferred", "reason": "reference_schema_unreadable", key: []}
+    assert any("unreadable schema" in rec.message for rec in caplog.records)
+    assert not any(sql.startswith("DROP SCHEMA") or edition in sql for sql in connection.statements)
