@@ -520,3 +520,103 @@ async def test_v2_network_search_predicate_avoids_slice_unnest_and_keeps_parity(
         assert sa_rows == expected_rows
 
     await _assert_v2_network_search_plans(db, projected, dialect)
+
+
+def _assert_base_indexed_without_subquery(plan_root, base_relation):
+    nodes = _plan_nodes(plan_root)
+    assert not any(node.get("Node Type") == "Subquery Scan" for node in nodes), nodes
+    base_nodes = [
+        node
+        for node in nodes
+        if node.get("Schema") == base_relation.schema_name and node.get("Relation Name") == base_relation.table_name
+    ]
+    assert base_nodes, nodes
+    assert all(node.get("Node Type") in {"Index Scan", "Index Only Scan"} for node in base_nodes), base_nodes
+
+
+async def _seed_pushdown_base_rows(connection, base_rel, custom_rel):
+    base_qualified = f'"{base_rel.schema_name}"."{base_rel.table_name}"'
+    await connection.execute(
+        f"INSERT INTO {base_qualified}(location_key,entity_type,entity_id,npi,entity_name,row_origin,checksum,type) "
+        "SELECT 'pushdown-'||lpad(seq::text,5,'0'),'npi','synth-'||seq::text,2000000000+seq,'synth','base',"
+        "seq,'practice' FROM generate_series(1,6000) seq"
+    )
+    await connection.execute(
+        f"INSERT INTO {base_qualified}(location_key,entity_type,entity_id,npi,entity_name,row_origin,checksum,type) "
+        "VALUES ('suppressed-base-custom','npi','synth-sup',2000099999,'hidden','network_custom',99999,'practice')"
+    )
+    await connection.execute(f"CREATE INDEX IF NOT EXISTS base_npi_idx ON {base_qualified}(npi)")
+    await connection.execute(
+        f"CREATE INDEX IF NOT EXISTS base_eff_npi_idx ON {base_qualified}(COALESCE(npi,inferred_npi))"
+    )
+    await connection.execute(f"ANALYZE {base_qualified}")
+    await connection.execute(f'ANALYZE "{custom_rel.schema_name}"."{custom_rel.table_name}"')
+
+
+def _pushdown_plan_cases(v2_layout, projected):
+    join_lk = (
+        "WITH page_geo AS MATERIALIZED (SELECT 1111111111::bigint AS npi_code, CAST(:lk AS varchar(64)) AS lk) "
+        "SELECT page_geo.npi_code, a.location_key FROM page_geo "
+        "JOIN {rel} a ON a.npi=page_geo.npi_code AND a.location_key=page_geo.lk"
+    )
+    return (
+        (compact_address_relation_sql(projected, network_ids=(42,), location_lookup=True), join_lk, False),
+        (compact_address_relation_sql(projected, network_ids=(42,), location_lookup=False), join_lk, False),
+        (
+            compact_address_relation_sql(v2_layout, network_ids=None),
+            join_lk.replace("1111111111", "2000000042"),
+            True,
+        ),
+        (
+            compact_address_relation_sql(projected, network_ids=(42,), location_lookup=True),
+            "WITH page_geo AS MATERIALIZED (SELECT CAST(:lk AS varchar(64)) AS lk) "
+            "SELECT lk FROM page_geo WHERE EXISTS (SELECT 1 FROM {rel} a WHERE a.location_key=page_geo.lk)",
+            False,
+        ),
+        (
+            compact_address_relation_sql(projected, network_ids=(42,), location_lookup=True),
+            "WITH fn AS MATERIALIZED (SELECT 1111111111::bigint AS npi) "
+            "SELECT COUNT(DISTINCT COALESCE(a.npi,a.inferred_npi)) FROM fn "
+            "JOIN {rel} a ON COALESCE(a.npi,a.inferred_npi)=fn.npi",
+            False,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_compact_office_union_pushes_join_and_exists_predicates_into_base_heap(search_db):
+    """Filter-free UNION ALL arms let PostgreSQL push JOIN and EXISTS predicates into base indexes."""
+    import json
+
+    from sqlalchemy import text
+    from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+
+    database = search_db
+    v2_layout, projected = await _prepare_v2_network_search_layout(database)
+    await _seed_pushdown_base_rows(database.connection, projected.base, projected.custom)
+    dialect = PGDialect_asyncpg()
+    parameters_by_name = compact_address_parameters(projected) | {"_canonical_network_ids": [42]}
+    for rel_sql, template, use_base_key in _pushdown_plan_cases(v2_layout, projected):
+        compiled = text("EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) " + template.format(rel=rel_sql)).compile(
+            dialect=dialect
+        )
+        bound_by_name = {**parameters_by_name, "lk": "pushdown-00042" if use_base_key else database.keys[0]}
+        explained = await database.connection.fetchval(
+            str(compiled), *(bound_by_name[name] for name in compiled.positiontup)
+        )
+        _assert_base_indexed_without_subquery(json.loads(explained)[0]["Plan"], projected.base)
+
+    visible_sql = compact_address_relation_sql(v2_layout, network_ids=None, visible_membership_sql="TRUE")
+    compiled = text(
+        f"SELECT * FROM {visible_sql} a WHERE a.location_key=ANY(CAST(:keys AS text[])) ORDER BY a.location_key"
+    ).compile(dialect=dialect)
+    parity_parameters_by_name = compact_address_parameters(v2_layout) | {
+        "keys": [database.keys[0], database.keys[2], "pushdown-00042", "suppressed-base-custom"]
+    }
+    matched_rows = await database.connection.fetch(
+        str(compiled), *(parity_parameters_by_name[name] for name in compiled.positiontup)
+    )
+    assert [(entry["location_key"], entry["entity_name"]) for entry in matched_rows] == sorted(
+        [(database.keys[0], "manual override"), (database.keys[2], "manual custom"), ("pushdown-00042", "synth")]
+    )
+    assert all("_compact_is_base" not in dict(entry) for entry in matched_rows)

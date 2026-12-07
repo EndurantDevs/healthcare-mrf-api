@@ -72,7 +72,7 @@ async def test_selected_office_page(monkeypatch, size, extra, staged, computed, 
         assert "SELECT DISTINCT location_key" in selection
         assert selection.count("ref.artifact_candidate_id=") == 2
         assert "native.location_key=key.location_key OFFSET 0" in selection
-        assert "custom.location_key=base.location_key" in selection
+        assert "custom.location_key=_compact_office.location_key" in selection
         assert "c.taxonomy_array && q.int_codes" in selection
 
 

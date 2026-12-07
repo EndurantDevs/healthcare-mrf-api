@@ -154,7 +154,7 @@ def test_shared_relation_reuses_typed_layout_and_exact_consumed_pins(batch_bound
     )
     assert "ANY(" not in sql and " OR (TRUE)" in sql
     assert sql.count("edge.location_key=office.location_key") == 2
-    assert "custom.location_key=base.location_key" in sql
+    assert "custom.location_key=_compact_office.location_key" in sql
     assert '"' + manifest.schema_name + '".entity_address_unified' not in sql
 
 

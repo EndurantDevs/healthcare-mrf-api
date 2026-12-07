@@ -124,6 +124,9 @@ def test_imported_geo_builder_dedupes_before_ordering_and_uses_typed_binds(direc
     assert "a.*, d.*" not in count_sql and "ST_Distance(" not in count_sql
     assert page_sql.index("LIMIT") < page_sql.index("hydrated_geo AS MATERIALIZED") < page_sql.index("a.*, d.*")
     assert page_sql.index("hydrated_geo AS MATERIALIZED") < page_sql.index("ST_Distance(")
+    hydrated_fragment = page_sql.split("hydrated_geo AS MATERIALIZED", 1)[1]
+    assert "JOIN LATERAL (" in hydrated_fragment and "OFFSET 0" in hydrated_fragment
+    assert "JOIN LATERAL (" in geo_sql._NATIVE_NEARBY_SQL_TEMPLATE and "OFFSET 0" in geo_sql._NATIVE_NEARBY_SQL_TEMPLATE
     assert set(context.compiled.values) <= set(statements.parameters)
     assert set(context.compiled.values) <= set(statements.page._bindparams)
 

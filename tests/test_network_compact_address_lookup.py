@@ -247,3 +247,26 @@ def test_native_projection_retains_requested_membership_arrays():
     assert 'office."location_key"' in query and 'office."row_origin"' in query
     assert "ARRAY(SELECT DISTINCT membership.network_id" in query
     assert arguments == tuple(compact.compact_address_parameters(_layout()).values())
+
+
+def test_office_rows_keeps_union_arms_filter_free_without_leaking_columns():
+    layout = _layout()
+    rows_sql = compact._office_rows(layout, "location_key,city_name")
+    assert rows_sql.startswith('SELECT _compact_office."location_key",_compact_office."city_name" FROM (')
+    union_body = rows_sql.split("FROM (", 1)[1].split(") _compact_office WHERE ", 1)[0]
+    base_arm, custom_arm = union_body.split(" UNION ALL ")
+    assert " WHERE " not in base_arm and " WHERE " not in custom_arm
+    assert base_arm.endswith(
+        f'TRUE AS _compact_is_base FROM ONLY "{layout.base.schema_name}"."{layout.base.table_name}"'
+    )
+    assert custom_arm.endswith(
+        f'FALSE AS _compact_is_base FROM ONLY "{layout.custom.schema_name}"."{layout.custom.table_name}"'
+    )
+    assert '"row_origin"' in base_arm
+    assert '_compact_office."row_origin"' not in rows_sql.split(" FROM (", 1)[0]
+    assert "_compact_is_base" not in rows_sql.split(" FROM (", 1)[0]
+    assert "WHERE NOT _compact_office._compact_is_base OR (" in rows_sql
+
+    no_custom = compact._office_rows(replace(layout, custom=None), "location_key,city_name")
+    assert "UNION ALL" not in no_custom and "_compact_is_base" not in no_custom
+    assert no_custom.endswith("WHERE row_origin<>'network_custom'")

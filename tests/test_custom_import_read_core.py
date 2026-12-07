@@ -1366,17 +1366,23 @@ async def test_bounded_read_window_rejects_elapsed_and_database_timeouts(monkeyp
     clock_values = iter((0.0, 1.0))
     monkeypatch.setattr(read_core, "time", SimpleNamespace(monotonic=lambda: next(clock_values, 1.0)))
     has_entered_window = False
-    with pytest.raises(CustomImportReadUnavailableError, match="bounded read is unavailable"):
+    with pytest.raises(CustomImportReadUnavailableError, match="bounded read is unavailable") as elapsed_error:
         async with read_core._bounded_read_window(object(), timeout_ms=1):
             has_entered_window = True
     assert has_entered_window
+    assert elapsed_error.value.__cause__ is None and elapsed_error.value.__suppress_context__ is True
+    assert getattr(elapsed_error.value, "sqlstate", None) is None
+    assert getattr(elapsed_error.value, "_read_caught_class", None) == "TimeoutError"
 
     timeout_driver = RuntimeError("database timeout")
     timeout_driver.sqlstate = "57014"
     monkeypatch.setattr(read_core, "time", SimpleNamespace(monotonic=lambda: 0.0))
-    with pytest.raises(CustomImportReadUnavailableError, match="bounded read is unavailable"):
+    with pytest.raises(CustomImportReadUnavailableError, match="bounded read is unavailable") as db_timeout_error:
         async with read_core._bounded_read_window(object(), timeout_ms=1):
             raise DBAPIError(None, None, timeout_driver)
+    assert db_timeout_error.value.__cause__ is None and db_timeout_error.value.__suppress_context__ is True
+    assert getattr(db_timeout_error.value, "sqlstate", None) == "57014"
+    assert getattr(db_timeout_error.value, "_read_caught_class", None) == "DBAPIError"
 
     non_timeout_driver = RuntimeError("database failure")
     non_timeout_driver.sqlstate = "23505"
