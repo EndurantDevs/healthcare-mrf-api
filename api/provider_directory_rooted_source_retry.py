@@ -348,14 +348,16 @@ def _is_unserved_scan(scan):
 
 def _is_molina_route_parent(launch, ancestor_by_field, current_params):
     """Admit stopped proxied Molina runs while preserving proxy cooldown lineage."""
+    from api.provider_directory_source_worker import FHIRSourcePublicationLaunch
     from process import provider_directory_molina as molina
     from process.control_cancel import has_terminalized_active_worker_cancel_signal
     from process.provider_directory_fhir import _selected_resources
 
+    is_publication_launch = type(launch) is FHIRSourcePublicationLaunch
     if (
         launch.source_id != molina.SOURCE_ID
         or launch.endpoint_scope != molina.API_BASE
-        or not launch.pool_secret_name
+        or (bool(launch.pool_secret_name) if is_publication_launch else not launch.pool_secret_name)
         or ancestor_by_field.get("source_http_proxy_binding") is None
         or ancestor_by_field.get("source_http_proxy_cooldowns") is None
         or not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal"))
@@ -517,10 +519,7 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
     if not (
         _is_import_completion_route_parent(launch, ancestor_by_field, current_params, intermediates=intermediates)
         or _is_canceled_completion_intermediate(launch, ancestor_by_field, current_params, intermediates=intermediates)
-        or (
-            type(launch) is FHIRSourceWorkerLaunch
-            and _is_molina_route_parent(launch, ancestor_by_field, current_params)
-        )
+        or _is_molina_route_parent(launch, ancestor_by_field, current_params)
         or _is_bcbs_mi_route_parent(launch, ancestor_by_field, current_params)
         or _is_first_health_route_parent(launch, ancestor_by_field, current_params)
         or has_no_proxy_audit

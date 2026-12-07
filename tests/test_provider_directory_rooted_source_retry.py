@@ -693,6 +693,38 @@ async def test_started_canceled_molina_proxied_chain_preserves_cooldowns(
 
 
 @pytest.mark.asyncio
+async def test_molina_publication_launch_accepts_stopped_proxied_ancestor(monkeypatch):
+    """Allow publication ancestry verification across a stopped proxied Molina parent without a proxy pool."""
+    from dataclasses import replace
+
+    from process import provider_directory_molina as molina
+
+    lineage_rows = _molina_rows(include_unstarted_intermediate=True)
+    lineage_rows[-1]["status"] = "succeeded"
+    connection, _calls, route_by_field = _configure_molina_proxy_launch(monkeypatch, lineage_rows)
+    publication_launch = source.FHIRSourcePublicationLaunch(
+        run_id=RUN_ID,
+        job_id="provider_directory_publish_" + RUN_ID,
+        image=route_by_field["image"],
+        root_run_id=lineage_rows[0]["run_id"],
+        secret_name=route_by_field["secret_name"],
+        source_id=molina.SOURCE_ID,
+        endpoint_scope=molina.API_BASE,
+        retry_of_run_id=lineage_rows[-2]["run_id"],
+        attempt_id=RUN_ID + ":" + "a" * 32,
+        handoff_sha256="b" * 64,
+    )
+    admitted = await source.require_fhir_source_route_ancestry(connection, publication_launch)
+    assert admitted == publication_launch
+    workers.acquire_control_run_worker_action_lock.assert_any_await(connection, lineage_rows[1]["run_id"])
+    with pytest.raises(ValueError, match="fhir_source_worker_route_changed"):
+        await source.require_fhir_source_route_ancestry(
+            connection,
+            replace(publication_launch, pool_secret_name="source-proxy-pool"),
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "drift",
     [
