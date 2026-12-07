@@ -3,6 +3,8 @@
 
 import asyncio
 import hashlib
+import logging
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +37,7 @@ from process.provider_directory_role_merge import (
 )
 from process.provider_directory_source_storage_binding import FHIRSourceCandidateHandoff, named_source_document
 
+_LOGGER = logging.getLogger(__name__)
 _KEYS = {
     storage.RESOURCE: ("dataset_id", "resource_type", "resource_id"),
     storage.RELATIONS[1]: ("dataset_id", "resource_id"),
@@ -341,16 +344,19 @@ async def _reduced_rows(rows, *, dataset_id, prepare, merge):
     previous_key, pending_rows, pending_bytes = None, [], COPY_FRAME_BYTES
     async for row in rows:
         key = (row["resource_type"], row["resource_id"])
-        row_bytes = _reduction_row_bytes(row)
         storage._require(previous_key is None or key >= previous_key, "resource_order_changed")
         if pending_rows and key != previous_key:
             yield complete(pending_rows)
             pending_rows, pending_bytes = [], COPY_FRAME_BYTES
-        elif pending_rows and (len(pending_rows) == _KEY_CHUNK_ROWS or pending_bytes + row_bytes > COPY_MAX_BYTES):
-            pending_rows = [reduced(pending_rows)]
-            pending_bytes = COPY_FRAME_BYTES + _reduction_row_bytes(pending_rows[0])
+        elif pending_rows:
+            if pending_bytes == COPY_FRAME_BYTES:
+                pending_bytes += _reduction_row_bytes(pending_rows[0])
+            row_bytes = _reduction_row_bytes(row)
+            if len(pending_rows) == _KEY_CHUNK_ROWS or pending_bytes + row_bytes > COPY_MAX_BYTES:
+                pending_rows = [reduced(pending_rows)]
+                pending_bytes = COPY_FRAME_BYTES + _reduction_row_bytes(pending_rows[0])
+            pending_bytes += row_bytes
         pending_rows.append(row)
-        pending_bytes += row_bytes
         previous_key = key
     if pending_rows:
         yield complete(pending_rows)
@@ -795,9 +801,17 @@ async def rebuild_latest_proof_shards_for_binding(
         compact_shard_rebuild_scope,
         load_compact_resource_reader,
     )
+    from process.provider_directory_stage2_progress import elapsed_seconds, emit_stage2_progress
 
     if not _uses_latest_observation_merge(directory, candidate):
         return
+    started = time.monotonic()
+    await emit_stage2_progress(
+        "proof_rebuild",
+        is_forced=True,
+        logger=_LOGGER,
+        log_message=f"Stage 2 proof_rebuild starting dataset_id={candidate.dataset_id} parallel={allow_parallel}",
+    )
     policy = publisher.policy
     output_relation = storage_relation(policy.schema, binding_by_field["tables"][storage.RESOURCE]["name"])
     alias_table = binding_by_field["tables"].get("resource_output_aliases")
@@ -820,6 +834,11 @@ async def rebuild_latest_proof_shards_for_binding(
             index_relation=index_relation,
             allow_parallel=allow_parallel,
         )
+    _LOGGER.info(
+        "Stage 2 proof_rebuild finished dataset_id=%s elapsed=%.2fs",
+        candidate.dataset_id,
+        elapsed_seconds(started),
+    )
 
 
 async def _complete_payloads(
@@ -1169,6 +1188,14 @@ async def prepare_generic_source_handoff(publisher, binding_by_field):
         storage._require(binding_by_field["admission"] == admission_by_field, "admission_changed")
         await _verify_handoff_controls(connection, policy, binding_by_field)
         return FHIRSourceCandidateHandoff(storage._encoded(binding_by_field))
+    from process.provider_directory_stage2_progress import emit_stage2_progress
+
+    await emit_stage2_progress(
+        "handoff:prepare",
+        is_forced=True,
+        logger=_LOGGER,
+        log_message=f"Stage 2 handoff starting dataset_id={identity['dataset_id']}",
+    )
     await _finish_derived_indexes(connection, policy, binding_by_field)
     await _relationships(connection, policy, binding_by_field)
     if binding_by_field["contract"] == storage.CMS_ISOLATED_CONTRACT:

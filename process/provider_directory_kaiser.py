@@ -222,10 +222,10 @@ async def _advertised_total(directory, source_record, resource_type, timeout):
 
 
 async def _stored_count(directory, dataset_id, resource_type):
-    stored_count = 0
-    async for _stored_row in uhc_scan._stored_rows(directory, dataset_id, resource_type):
-        stored_count += 1
-    return stored_count
+    return (await uhc_scan.stored_resource_counts(directory, dataset_id, (resource_type,))).get(resource_type, 0)
+
+
+_DEFAULT_STORED_COUNT = _stored_count
 
 
 async def _repair_references(directory, source_record, persist, dataset_id, *, timeout, run_id):
@@ -242,14 +242,32 @@ async def _repair_references(directory, source_record, persist, dataset_id, *, t
     all_resources = {*CRAWLED_RESOURCES, *NODE_RESOURCES}
     fields_by_source = uhc_scan.reference_fields(directory, all_resources, CRAWLED_RESOURCES, NODE_RESOURCES)
     fields_by_source |= NODE_REFERENCE_FIELDS
+    from process.provider_directory_stage2_progress import emit_stage2_progress
+
     attempted_keys = set()
+    watermark = None
     for repair_round in range(REPAIR_ROUNDS + 1):
-        stored_missing = await uhc_scan.missing_references(directory, dataset_id, fields_by_source)
+        await emit_stage2_progress(
+            f"reference_closure:round={repair_round + 1}",
+            is_forced=True,
+            counters_by_name={"reference_closure_round": repair_round + 1},
+        )
+        stored_missing, watermark = await uhc_scan.missing_references_since(
+            directory, dataset_id, fields_by_source, watermark=watermark
+        )
         # A 404 stays missing in storage; it is counted once and never read again.
         missing_keys = [key for key in stored_missing if key not in attempted_keys]
         if not missing_keys or repair_round == REPAIR_ROUNDS:
             return reader, missing_keys
         attempted_keys.update(missing_keys)
+        await emit_stage2_progress(
+            f"reference_closure:round={repair_round + 1}:fetch={len(missing_keys)}",
+            is_forced=True,
+            counters_by_name={
+                "reference_closure_round": repair_round + 1,
+                "reference_closure_attempted": len(attempted_keys),
+            },
+        )
         if failed_keys := await reader.read(missing_keys):
             return reader, failed_keys
 
@@ -269,10 +287,12 @@ async def close_references(directory, source_record, persist, diagnostics_by_typ
     )
     run_key = (source_record["source_id"], run_id)
     _STORED_INCLUDES.pop(run_key, None)
-    stored_by_type = {
-        resource_type: await _stored_count(directory, dataset_id, resource_type)
-        for resource_type in (*CRAWLED_RESOURCES, *NODE_RESOURCES)
-    }
+    all_resource_types = (*CRAWLED_RESOURCES, *NODE_RESOURCES)
+    stored_by_type = (
+        await uhc_scan.stored_resource_counts(directory, dataset_id, all_resource_types)
+        if _stored_count is _DEFAULT_STORED_COUNT
+        else {rt: await _stored_count(directory, dataset_id, rt) for rt in all_resource_types}
+    )
     count_by_type.update({resource_type: stored_by_type[resource_type] for resource_type in NODE_RESOURCES})
     for resource_type, diagnostic in zip(CRAWLED_RESOURCES, crawled_diagnostics):
         before = _TOTALS.pop((*run_key, resource_type), None)
