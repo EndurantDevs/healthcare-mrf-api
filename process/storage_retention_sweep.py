@@ -701,6 +701,45 @@ async def _sweep_orphan_catalog_schemas(
         await _release_advisory_locks(connection, locked_keys)
 
 
+async def _sweep_reference_steps(
+    connection: Any,
+    data_schema: str,
+    resolved_control: str,
+    control_ident: str,
+    stale_after: timedelta,
+    *,
+    should_execute: bool,
+) -> dict[str, Any]:
+    """Run reference-dependent cleanup steps, deferring all fail-closed if a reference schema is unreadable."""
+    try:
+        referenced_tokens = await _collect_referenced_tokens(connection, control_ident)
+    except asyncpg.InsufficientPrivilegeError as error:
+        _logger.warning("Deferred reference-dependent retention sweeps due to unreadable schema: %s", error)
+        return {
+            step_name: {"state": "deferred", "reason": "reference_schema_unreadable", key: []}
+            for step_name, key in (
+                ("orphaned_fhir_catalogs", "schemas"),
+                ("retained_address_tables", "tables"),
+                ("superseded_directory_editions", "schemas"),
+                ("orphaned_capture_schemas", "schemas"),
+            )
+        }
+    return {
+        "orphaned_fhir_catalogs": await _sweep_orphan_catalog_schemas(
+            connection, resolved_control, referenced_tokens, should_execute=should_execute
+        ),
+        "retained_address_tables": await _sweep_retained_address_tables(
+            connection, data_schema, control_ident, referenced_tokens, should_execute=should_execute
+        ),
+        "superseded_directory_editions": await _sweep_directory_editions(
+            connection, control_ident, referenced_tokens, stale_after, should_execute=should_execute
+        ),
+        "orphaned_capture_schemas": await _sweep_orphan_capture_schemas(
+            connection, control_ident, referenced_tokens, should_execute=should_execute
+        ),
+    }
+
+
 async def run_storage_retention_sweep(
     connection: Any,
     *,
@@ -732,21 +771,13 @@ async def run_storage_retention_sweep(
         report_by_step["superseded_published_catalogs"] = await _sweep_superseded_published_catalogs(
             connection, resolved_control, should_execute=should_execute
         )
-        referenced_tokens = await _collect_referenced_tokens(connection, control_ident)
-        report_by_step["orphaned_fhir_catalogs"] = await _sweep_orphan_catalog_schemas(
-            connection, resolved_control, referenced_tokens, should_execute=should_execute
-        )
-        report_by_step["retained_address_tables"] = await _sweep_retained_address_tables(
-            connection, data_schema, control_ident, referenced_tokens, should_execute=should_execute
-        )
         report_by_step["openaddresses_old_table"] = await _sweep_openaddresses_old(
             connection, data_schema, should_execute=should_execute
         )
-        report_by_step["superseded_directory_editions"] = await _sweep_directory_editions(
-            connection, control_ident, referenced_tokens, stale_after, should_execute=should_execute
-        )
-        report_by_step["orphaned_capture_schemas"] = await _sweep_orphan_capture_schemas(
-            connection, control_ident, referenced_tokens, should_execute=should_execute
+        report_by_step.update(
+            await _sweep_reference_steps(
+                connection, data_schema, resolved_control, control_ident, stale_after, should_execute=should_execute
+            )
         )
         return {
             "state": "executed" if should_execute else "dry_run",
