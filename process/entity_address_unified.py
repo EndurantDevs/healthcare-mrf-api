@@ -3764,11 +3764,7 @@ def _source_selects(
                 NULL::date AS date_added,
                 NULL::varchar AS place_id,
                 pd.address_key AS address_key,
-                GREATEST(
-                    COALESCE(pd.role_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.provider_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.location_updated_at, TIMESTAMP 'epoch')
-                )::timestamp AS updated_at,
+                COALESCE(pd.role_updated_at, pd.location_updated_at, pd.provider_updated_at)::timestamp AS updated_at,
                 'provider_directory_fhir'::varchar AS address_source,
                 (
                     'provider_directory_fhir:practitioner_role:'
@@ -3869,11 +3865,7 @@ def _source_selects(
                 NULL::date AS date_added,
                 NULL::varchar AS place_id,
                 pd.address_key AS address_key,
-                GREATEST(
-                    COALESCE(pd.affiliation_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.provider_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.location_updated_at, TIMESTAMP 'epoch')
-                )::timestamp AS updated_at,
+                COALESCE(pd.affiliation_updated_at, pd.location_updated_at, pd.provider_updated_at)::timestamp AS updated_at,
                 'provider_directory_fhir'::varchar AS address_source,
                 (
                     'provider_directory_fhir:organization_affiliation:'

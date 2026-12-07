@@ -68985,11 +68985,7 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
             {location_lat_expr} AS lat,
             {location_long_expr} AS long,
             'street'::varchar AS address_precision,
-            GREATEST(
-                COALESCE(role.updated_at, TIMESTAMP 'epoch'),
-                COALESCE(practitioner.updated_at, TIMESTAMP 'epoch'),
-                COALESCE(loc.updated_at, TIMESTAMP 'epoch')
-            ) AS source_updated_at,
+            COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at,
             now() AS published_at
           FROM {practitioner_role_table} AS role
           JOIN {practitioner_table} AS practitioner
@@ -69087,11 +69083,7 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
             {location_lat_expr} AS lat,
             {location_long_expr} AS long,
             'street'::varchar AS address_precision,
-            GREATEST(
-                COALESCE(affiliation.updated_at, TIMESTAMP 'epoch'),
-                COALESCE(organization.updated_at, TIMESTAMP 'epoch'),
-                COALESCE(loc.updated_at, TIMESTAMP 'epoch')
-            ) AS source_updated_at,
+            COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at,
             now() AS published_at
           FROM {affiliation_table} AS affiliation
           JOIN LATERAL (
@@ -69566,11 +69558,7 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                 {location_lat_expr} AS lat,
                 {location_long_expr} AS long,
                 'street'::varchar AS address_precision,
-                GREATEST(
-                    COALESCE(role.updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(practitioner.updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(loc.updated_at, TIMESTAMP 'epoch')
-                ) AS source_updated_at,
+                COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at,
                 now() AS published_at
               FROM {practitioner_role_table} AS role
               JOIN {practitioner_table} AS practitioner
@@ -69685,11 +69673,7 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                 {location_lat_expr} AS lat,
                 {location_long_expr} AS long,
                 'street'::varchar AS address_precision,
-                GREATEST(
-                    COALESCE(affiliation.updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(organization.updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(loc.updated_at, TIMESTAMP 'epoch')
-                ) AS source_updated_at,
+                COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at,
                 now() AS published_at
               FROM {affiliation_table} AS affiliation
               JOIN LATERAL (
