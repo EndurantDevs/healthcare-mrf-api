@@ -4599,6 +4599,7 @@ _RAW_STAGE_COLUMNS_SQL = f"""
         address_source varchar,
         source_record_id varchar,
         address_key uuid,
+        address_is_aliased boolean NOT NULL DEFAULT false,
         premise_key uuid,
         archive_identity_version varchar(16) NOT NULL DEFAULT '{ARCHIVE_IDENTITY_VERSION}',
         address_precision varchar(32) NOT NULL DEFAULT 'unknown',
@@ -4895,6 +4896,7 @@ def _available_archive_fields_sql() -> str:
 
     return (
         "a.address_key AS archive_address_key, "
+        "COALESCE(a.address_is_aliased, false) AS address_is_aliased, "
         "a.premise_key, "
         "'v' || COALESCE(a.identity_version, 2)::text AS archive_identity_version, "
         "COALESCE(a.precision, 'unknown') AS address_precision, "
@@ -4933,7 +4935,14 @@ def _available_archive_enrichment_sql(
     )
     archive_join = f"""
           LEFT JOIN LATERAL (
-              SELECT archive_row.*
+              SELECT archive_row.*,
+                     (
+                         active_alias.source_address_key IS NOT NULL
+                         OR (
+                             {computed_address_key} IS NOT NULL
+                             AND {computed_address_key} IS DISTINCT FROM archive_row.address_key
+                         )
+                     ) AS address_is_aliased
                 FROM (VALUES {candidate_values}) AS candidate(address_key, priority)
                 LEFT JOIN {db_schema}.address_alias_v1 AS active_alias
                   ON active_alias.source_address_key = candidate.address_key
@@ -4963,6 +4972,7 @@ def _unavailable_archive_fields_sql() -> str:
 
     return (
         "NULL::uuid AS archive_address_key, "
+        "false AS address_is_aliased, "
         "NULL::uuid AS premise_key, "
         f"'{ARCHIVE_IDENTITY_VERSION}'::varchar AS archive_identity_version, "
         "CASE WHEN r.address_key IS NULL THEN 'unknown' ELSE 'street' END::varchar AS address_precision, "
@@ -5025,6 +5035,7 @@ def _enriched_raw_keyed_cte_sql(*, archive_available: bool) -> str:
             postal_code,
             country_code,
             {"archive_address_key" if archive_available else "source_address_key"} AS address_key,
+            {"address_is_aliased" if archive_available else "false"} AS address_is_aliased,
             premise_key,
             archive_identity_version,
             address_precision,
@@ -5061,6 +5072,7 @@ def _enriched_raw_update_sql(
     return f"""
     UPDATE {db_schema}.{raw_table} r
        SET address_key = k.address_key,
+           address_is_aliased = k.address_is_aliased,
            premise_key = k.premise_key,
            archive_identity_version = k.archive_identity_version,
            address_precision = k.address_precision,
@@ -6809,7 +6821,7 @@ def _raw_materialize_aggregate_identity_sql() -> str:
             bit_or(COALESCE(address_source_mask, 0))::bigint AS address_source_mask,
             MIN(COALESCE(location_confidence_id, 0))::smallint AS location_confidence_id,
             (ARRAY_AGG(base_address_version ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS base_address_version,
-            (ARRAY_AGG(checksum ORDER BY source_priority ASC, updated_at DESC NULLS LAST, LENGTH(COALESCE(first_line, '')) DESC, source_record_id ASC))[1]::bigint AS checksum,
+            (ARRAY_AGG(checksum ORDER BY address_is_aliased ASC, source_priority ASC, updated_at DESC NULLS LAST, LENGTH(COALESCE(first_line, '')) DESC, source_record_id ASC))[1]::bigint AS checksum,
             MAX(npi)::bigint AS npi,
             MAX(inferred_npi)::bigint AS inferred_npi,
             MAX(inference_confidence)::float8 AS inference_confidence,
@@ -6835,12 +6847,12 @@ def _raw_materialize_aggregate_address_sql(
             COALESCE(MAX(plans_network_array), ARRAY[0]::int[])::int[] AS plans_network_array,
             COALESCE(MAX(procedures_array), ARRAY[0]::int[])::int[] AS procedures_array,
             COALESCE(MAX(medications_array), ARRAY[0]::int[])::int[] AS medications_array,
-            (ARRAY_AGG(first_line ORDER BY source_priority ASC, (first_line IS NULL), LENGTH(COALESCE(first_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS first_line,
-            (ARRAY_AGG(second_line ORDER BY source_priority ASC, (second_line IS NULL), LENGTH(COALESCE(second_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS second_line,
-            (ARRAY_AGG(city_name ORDER BY source_priority ASC, (city_name IS NULL), LENGTH(COALESCE(city_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS city_name,
-            (ARRAY_AGG(state_name ORDER BY source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
-            (ARRAY_AGG(postal_code ORDER BY source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
-            (ARRAY_AGG(country_code ORDER BY source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
+            (ARRAY_AGG(first_line ORDER BY address_is_aliased ASC, source_priority ASC, (first_line IS NULL), LENGTH(COALESCE(first_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS first_line,
+            (ARRAY_AGG(second_line ORDER BY address_is_aliased ASC, source_priority ASC, (second_line IS NULL), LENGTH(COALESCE(second_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS second_line,
+            (ARRAY_AGG(city_name ORDER BY address_is_aliased ASC, source_priority ASC, (city_name IS NULL), LENGTH(COALESCE(city_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS city_name,
+            (ARRAY_AGG(state_name ORDER BY address_is_aliased ASC, source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
+            (ARRAY_AGG(postal_code ORDER BY address_is_aliased ASC, source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
+            (ARRAY_AGG(country_code ORDER BY address_is_aliased ASC, source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
             (ARRAY_AGG(telephone_number ORDER BY (telephone_number IS NULL), source_priority ASC, LENGTH(COALESCE(telephone_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS telephone_number,
             (ARRAY_AGG(fax_number ORDER BY (fax_number IS NULL), source_priority ASC, LENGTH(COALESCE(fax_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS fax_number,
             (ARRAY_AGG(phone_number ORDER BY (phone_number IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS phone_number,

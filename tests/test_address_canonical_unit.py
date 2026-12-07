@@ -1669,6 +1669,35 @@ def test_entity_address_unified_sql_carries_address_key(monkeypatch):
     _assert_unified_address_sql_contract(enrich_sql, insert_sql, materialize_sql, monkeypatch)
 
 
+def test_entity_address_unified_prefers_canonical_rows_over_aliased_rows():
+    """Aliased raw rows lose display-field tie-breaks to non-aliased canonical rows."""
+    raw_sql = entity_address_unified._prepare_raw_stage_sql("mrf", "entity_address_unified_raw")
+    enrich_sql = entity_address_unified._enrich_raw_stage_sql("mrf", "entity_address_unified_raw")
+    unavailable_fields = entity_address_unified._unavailable_archive_fields_sql()
+    keyed_no_archive = entity_address_unified._enriched_raw_keyed_cte_sql(archive_available=False)
+    materialize_sql = entity_address_unified._materialize_from_raw_sql(
+        "mrf",
+        "entity_address_unified_stage",
+        "entity_address_unified_raw",
+    )
+    direct_sql = entity_address_unified._direct_materialize_aggregated_cte_sql(
+        "checksum",
+        "ARRAY[]::varchar[] AS source_record_ids",
+    )
+
+    assert "address_is_aliased boolean NOT NULL DEFAULT false" in raw_sql
+    assert "active_alias.source_address_key IS NOT NULL" in enrich_sql
+    assert "IS DISTINCT FROM archive_row.address_key" in enrich_sql
+    assert ") AS address_is_aliased" in enrich_sql
+    assert "COALESCE(a.address_is_aliased, false) AS address_is_aliased" in enrich_sql
+    assert "address_is_aliased = k.address_is_aliased" in enrich_sql
+    assert "false AS address_is_aliased" in unavailable_fields
+    assert "false AS address_is_aliased" in keyed_no_archive
+    for field in ("checksum", "first_line", "second_line", "city_name", "state_name", "postal_code", "country_code"):
+        assert f"ARRAY_AGG({field} ORDER BY address_is_aliased ASC, source_priority ASC" in materialize_sql
+    assert "address_is_aliased" not in direct_sql
+
+
 def test_entity_address_unified_can_inline_source_evidence():
     inline_sql = entity_address_unified._materialize_from_raw_sql(
         "mrf",
