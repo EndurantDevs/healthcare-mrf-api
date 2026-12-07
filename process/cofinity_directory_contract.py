@@ -391,6 +391,27 @@ class _HTMLTextExtractor(HTMLParser):
         return "".join(self._parts)
 
 
+_CELL_CLOSE_START_TAGS = frozenset({"h3", "th", "td", "tr", "tbody", "thead", "tfoot", "table"})
+_CELL_CLOSE_END_TAGS = frozenset({"tr", "tbody", "thead", "tfoot", "table"})
+_SWALLOWED_ENDTAG_RE_BY_TAG = {
+    "h3": re.compile(r"</h3\s*>$", re.IGNORECASE),
+    "th": re.compile(r"</(?:th|tr|tbody|thead|tfoot|table)\s*>$", re.IGNORECASE),
+    "td": re.compile(r"</(?:td|tr|tbody|thead|tfoot|table)\s*>$", re.IGNORECASE),
+}
+
+
+def _swallowed_endtag_prefix(raw_starttag, capture_tag):
+    if not raw_starttag:
+        return None
+    pattern = _SWALLOWED_ENDTAG_RE_BY_TAG.get(capture_tag)
+    if pattern is None:
+        return None
+    match = pattern.search(raw_starttag)
+    if match is None:
+        return None
+    return html.unescape(raw_starttag[: match.start()])
+
+
 class _DetailHTMLParser(HTMLParser):
     """Parse headings and th/td rows from GetDetailedProviderInfo while ignoring script/style elements."""
 
@@ -400,33 +421,20 @@ class _DetailHTMLParser(HTMLParser):
         self._capture_tag: str | None = None
         self._buffer: list[str] = []
         self._pending_label: str | None = None
+        self._is_skipping_next_cdata = False
         self.headings: list[str] = []
         self.rows: list[tuple[str, list[str]]] = []
 
-    def handle_starttag(self, tag, attrs):
-        """Begin capturing h3/th/td content and track script/style nesting."""
-        tag_lower = tag.lower()
-        if tag_lower in {"script", "style"}:
-            self._skip_depth += 1
+    def set_cdata_mode(self, *args, **kwargs):
+        """Skip CDATA/RCDATA mode entry when a malformed cell start tag swallowed its own closing tag."""
+        if self._is_skipping_next_cdata:
+            self._is_skipping_next_cdata = False
             return
-        if self._skip_depth > 0:
-            return
-        if tag_lower in {"h3", "th", "td"} and self._capture_tag is None:
-            self._capture_tag = tag_lower
-            self._buffer = []
-            return
-        if tag_lower == "br" and self._capture_tag == "td":
-            self._buffer.append("\n")
-        elif self._capture_tag in {"h3", "th"}:
-            self._buffer.append(" ")
+        super().set_cdata_mode(*args, **kwargs)
 
-    def handle_endtag(self, tag):
-        """Finalize captured heading or th/td cell on matching end tag."""
-        tag_lower = tag.lower()
-        if tag_lower in {"script", "style"} and self._skip_depth > 0:
-            self._skip_depth -= 1
-            return
-        if self._skip_depth > 0 or tag_lower != self._capture_tag:
+    def _finalize_capture(self):
+        tag_lower = self._capture_tag
+        if tag_lower is None:
             return
         raw_text = "".join(self._buffer).replace("\xa0", " ")
         self._capture_tag = None
@@ -440,11 +448,56 @@ class _DetailHTMLParser(HTMLParser):
             self.rows.append((self._pending_label, lines))
             self._pending_label = None
 
+    def handle_starttag(self, tag, attrs):
+        """Begin capturing h3/th/td content and track script/style nesting."""
+        self._is_skipping_next_cdata = False
+        tag_lower = tag.lower()
+        if self._skip_depth == 0 and self._capture_tag is not None:
+            swallowed_prefix = _swallowed_endtag_prefix(self.get_starttag_text(), self._capture_tag)
+            if swallowed_prefix is not None:
+                self._buffer.append(swallowed_prefix)
+                self._finalize_capture()
+                self._is_skipping_next_cdata = True
+                return
+        if tag_lower in {"script", "style"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if self._capture_tag is not None and tag_lower in _CELL_CLOSE_START_TAGS:
+            self._finalize_capture()
+        if tag_lower in {"h3", "th", "td"} and self._capture_tag is None:
+            self._capture_tag = tag_lower
+            self._buffer = []
+            return
+        if tag_lower == "br" and self._capture_tag == "td":
+            self._buffer.append("\n")
+        elif self._capture_tag in {"h3", "th"}:
+            self._buffer.append(" ")
+
+    def handle_endtag(self, tag):
+        """Finalize captured heading or th/td cell on matching or enclosing end tag."""
+        self._is_skipping_next_cdata = False
+        tag_lower = tag.lower()
+        if tag_lower in {"script", "style"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or self._capture_tag is None:
+            return
+        if tag_lower == self._capture_tag or tag_lower in _CELL_CLOSE_END_TAGS:
+            self._finalize_capture()
+
     def handle_data(self, *args: str, **kwargs: str) -> None:
         """Buffer decoded character data for active h3/th/td elements."""
+        self._is_skipping_next_cdata = False
         text_chunk = args[0] if args else kwargs.get("data", "")
         if self._skip_depth == 0 and self._capture_tag is not None:
             self._buffer.append(text_chunk)
+
+    def close(self):
+        """Flush any buffered text and finalize an unclosed heading or cell at EOF."""
+        super().close()
+        self._finalize_capture()
 
 
 def _strip_tags_to_text(fragment):

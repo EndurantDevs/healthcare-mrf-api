@@ -258,6 +258,48 @@ def test_parse_detail_html_extracts_npi_and_multiple_locations():
 
     with pytest.raises(CofinityDirectoryError, match="cofinity_detail_provider_mismatch"):
         parse_detail_html(_SAMPLE_DETAIL_HTML, expected_provider_id="9999999")
+
+
+def test_parse_detail_unescaped_angle_bracket():
+    """Preserve unescaped < tokens before closing tags without swallowing the next table row."""
+    from process.first_health_directory_contract import parse_detail_html as parse_first_health_detail
+
+    malformed_html = """
+    <h3>Accepting New Patients <clinic</h3>
+    <table><tbody>
+      <tr><th><b>Practice Name</b></th><td>River Bend Counseling &amp; Care <LLC\r\n</td></tr>
+    </tbody></table>
+    <table><tbody>
+      <tr><th><b>Provider number</b></th><td>1000001</td></tr>
+      <tr><th><b>Medical license number</b></th><td>LIC-1 <script\r\n</td></tr>
+      <tr><th><b>National provider identifier (NPI) number:</b></th><td>1234567893</td></tr>
+      <tr><th><b>Gender</b></th><td>Female<title\r\n</td></tr>
+    </tbody></table>
+    <script>var ignored = "<tr><th>Provider number</th><td>9999999</td></tr>";</script>
+    """
+    detail = parse_detail_html(malformed_html, expected_provider_id="1000001")
+    assert detail.accepting_new_patients is True
+    assert detail.practice_name == "River Bend Counseling & Care <LLC"
+    assert detail.medical_license == "LIC-1 <script"
+    assert detail.npi == "1234567893"
+    assert detail.gender == "Female<title"
+    fh_detail = parse_first_health_detail(malformed_html, expected_provider_id="1000001")
+    assert fh_detail.provider_id == "1000001"
+    assert fh_detail.practice_name == "River Bend Counseling & Care <LLC"
+
+
+def test_parse_detail_implicit_cell_close():
+    """Close th/td cells implicitly on enclosing table tags and at EOF when end tags are omitted."""
+    implicit_html = """
+    <table><tbody>
+      <tr><th>Practice Name<td>North Valley Group <LLC\r\n</tr>
+      <tr><th>Provider number</th><td>1000001</tr>
+      <tr><th>National provider identifier (NPI) number:</th><td>1234567893
+    """
+    detail = parse_detail_html(implicit_html, expected_provider_id="1000001")
+    assert detail.provider_id == "1000001"
+    assert detail.practice_name == "North Valley Group <LLC"
+    assert detail.npi == "1234567893"
     with pytest.raises(CofinitySessionExpired):
         parse_detail_html('"SelectNetworkType"', expected_provider_id="1000001")
     with pytest.raises(CofinitySessionExpired):
