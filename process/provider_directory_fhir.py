@@ -58033,18 +58033,17 @@ async def _locked_endpoint_verification_state(
 
 def _private_verification_state_sql(dataset_ref: str) -> str:
     """Lock one private contender with bounded metadata and native-only predicates."""
+    from process.provider_directory_source_candidate_admission import DISPOSED_PRIVATE_CANDIDATE_SQL
+
     receipt_present = (
         f"NOT ({_artifact_admission_seal_absent_sql()}) OR dataset.artifact_selection_receipt_json IS NOT NULL"
     )
     return f"""
-        SELECT dataset.dataset_id, dataset.endpoint_id, dataset.import_run_id,
-               dataset.acquisition_root_run_id, dataset.status,
-               dataset.dataset_hash, dataset.resource_count,
-               ({receipt_present}) AS has_admission_receipt,
+        SELECT dataset.dataset_id, dataset.endpoint_id, dataset.import_run_id, dataset.acquisition_root_run_id,
+               dataset.status, dataset.dataset_hash, dataset.resource_count,
+               ({receipt_present}) AS has_admission_receipt, {DISPOSED_PRIVATE_CANDIDATE_SQL} AS disposed_candidate,
                ({_retired_partition_candidate_nonblocking_sql(dataset_ref)}) AS retired_candidate,
-               CASE
-                   WHEN CAST(:include_twin_states AS boolean)
-                   THEN dataset.publication_metadata_json::jsonb
+               CASE WHEN CAST(:include_twin_states AS boolean) THEN dataset.publication_metadata_json::jsonb
                    WHEN ({receipt_present}) THEN NULL::jsonb
                    WHEN octet_length(dataset.publication_metadata_json::text)
                         <= {ADMISSION_LEGACY_METADATA_MAX_BYTES}
@@ -58073,7 +58072,7 @@ def _private_verification_state_sql(dataset_ref: str) -> str:
 
 def _is_private_candidate_blocking(state_by_field: dict[str, Any]) -> bool:
     """Ignore only a bounded, provably invalid unsealed private content proof."""
-    if state_by_field["retired_candidate"] is True:
+    if state_by_field["retired_candidate"] is True or state_by_field.get("disposed_candidate") is True:
         return False
     metadata = state_by_field["publication_metadata_json"]
     if state_by_field["has_admission_receipt"] or not isinstance(metadata, Mapping):

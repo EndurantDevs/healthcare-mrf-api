@@ -681,3 +681,29 @@ async def test_catalog_still_being_prepared_pins_its_inventoried_directory_editi
         stale_editions={edition},
     )
     assert edition in await sweep._collect_referenced_tokens(connection, '"registry"')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expects_warning"),
+    [
+        (asyncpg.InsufficientPrivilegeError("must be owner of schema"), True),
+        (asyncpg.LockNotAvailableError("lock timeout"), False),
+    ],
+)
+async def test_deferred_schema_drop_logs_warning_only_for_privilege_error(caplog, error, expects_warning):
+    from contextlib import asynccontextmanager
+
+    class _ErrorConnection:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def execute(self, sql):
+            if "GRANT USAGE" in sql:
+                raise error
+
+    with caplog.at_level("WARNING", logger=sweep.__name__):
+        dropped = await sweep._has_dropped_schema_restrict(_ErrorConnection(), "directory_edition_" + "a" * 32)
+    assert dropped is False
+    assert bool(caplog.records) is expects_warning
