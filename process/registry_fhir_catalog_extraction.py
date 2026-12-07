@@ -132,8 +132,17 @@ def _display_name(value, maximum):
         return None
     if type(value) is not str:
         _fail()
-    # Replace ASCII control runs in optional source display names so dirty publisher text does not abort extraction.
-    return _text(_CONTROL_CHARS.sub(" ", value), maximum)
+    try:
+        value.encode()
+    except UnicodeError:
+        _fail()
+    # Replace ASCII control runs and bound overlong optional display names on a UTF-8 boundary so dirty
+    # or verbose publisher text fits varchar(512) storage without aborting catalog extraction.
+    cleaned = _CONTROL_CHARS.sub(" ", value).strip()
+    encoded = cleaned.encode()
+    if len(encoded) > maximum:
+        cleaned = encoded[:maximum].decode("utf-8", "ignore").rstrip()
+    return _text(cleaned, maximum)
 
 
 def _items(value):
@@ -217,22 +226,44 @@ def fhir_network_reference_target(reference, source_uri):
 _network_target = fhir_network_reference_target
 
 
+def _has_valid_row_identity(row, profile):
+    if type(row) is not dict or set(row) != {"resource_type", "resource_id", "payload_hash", "payload_json"}:
+        return False
+    resource_type, resource_id = row["resource_type"], row["resource_id"]
+    if type(row["payload_hash"]) is not str or re.fullmatch(r"[0-9a-f]{64}", row["payload_hash"]) is None:
+        return False
+    payload = row["payload_json"]
+    if type(payload) is not dict:
+        return False
+    if profile == "raw_fhir":
+        return (payload.get("resourceType"), payload.get("id")) == (resource_type, resource_id)
+    return payload.get("resource_id", resource_id) == resource_id
+
+
+def is_non_fhir_insurance_plan_row(row, profile):
+    """Return True for an intact InsurancePlan row whose upstream id breaks strict FHIR R4 id syntax."""
+    if profile not in PROFILES or not _has_valid_row_identity(row, profile):
+        return False
+    if row["resource_type"] != "InsurancePlan":
+        return False
+    resource_id = row["resource_id"]
+    if type(resource_id) is not str or not resource_id.strip() or _FHIR_ID.fullmatch(resource_id) is not None:
+        return False
+    try:
+        return _text(resource_id, 256, strip=False) == resource_id
+    except FHIRCatalogExtractionError:
+        return False
+
+
 def _resource(row, profile):
     if type(row) is not dict or set(row) != {"resource_type", "resource_id", "payload_hash", "payload_json"}:
         _fail()
     resource_type, resource_id = row["resource_type"], row["resource_id"]
     if resource_type not in RESOURCE_TYPES or type(resource_id) is not str or not _FHIR_ID.fullmatch(resource_id):
         _fail()
-    if type(row["payload_hash"]) is not str or re.fullmatch(r"[0-9a-f]{64}", row["payload_hash"]) is None:
+    if not _has_valid_row_identity(row, profile):
         _fail()
-    payload = row["payload_json"]
-    if type(payload) is not dict:
-        _fail()
-    if profile == "raw_fhir" and (payload.get("resourceType"), payload.get("id")) != (resource_type, resource_id):
-        _fail()
-    if profile != "raw_fhir" and payload.get("resource_id", resource_id) != resource_id:
-        _fail()
-    return resource_type, resource_id, payload
+    return resource_type, resource_id, row["payload_json"]
 
 
 def _organization(row, payload, is_normalized):

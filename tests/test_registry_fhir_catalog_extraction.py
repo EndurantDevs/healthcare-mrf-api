@@ -13,6 +13,7 @@ from process.registry_fhir_catalog_extraction import (
     extract_fhir_catalog_batch,
     fhir_catalog_text,
     fhir_source_uri,
+    is_non_fhir_insurance_plan_row,
     iter_fhir_catalog_pages,
 )
 
@@ -216,7 +217,7 @@ def test_optional_alias_filter_retains_collection_input_and_primary_name_guards(
     for aliases in (["Good"] * 101, ["x" * 513] * 101, "Good", {"alias": "Good"}):
         with pytest.raises(FHIRCatalogExtractionError):
             extract(aliases)
-    for name in ("é" * 257, 7, {"name": "Example"}):
+    for name in (7, {"name": "Example"}, "\ud800", "a" * 512 + "\ud800"):
         with pytest.raises(FHIRCatalogExtractionError):
             extract(["Good"], name=name)
     for raw_name, expected in (
@@ -225,11 +226,18 @@ def test_optional_alias_filter_retains_collection_input_and_primary_name_guards(
         ("Example\r\n\tPlan", "Example Plan"),
         ("Example\x7fName", "Example Name"),
         (" \r\n\x1a\x7f ", None),
+        ("x" * 513, "x" * 512),
+        ("é" * 257, "é" * 256),
+        ("a" + "é" * 256, "a" + "é" * 255),
+        ("a" * 511 + " é", "a" * 511),
+        ("\r\n" + "x" * 512, "x" * 512),
     ):
         batch = extract(["Good"], name=raw_name)
         extracted_name = batch.organizations[0].name if resource_type == "Organization" else batch.edges[0].plan_name
         assert extracted_name == expected
-    for strict_bad in ("bad\nname", "bad\x7fname"):
+        if extracted_name is not None:
+            assert len(extracted_name.encode()) <= 512
+    for strict_bad in ("bad\nname", "bad\x7fname", "x" * 513, "é" * 257):
         with pytest.raises(FHIRCatalogExtractionError):
             fhir_catalog_text(strict_bad, 512)
     with pytest.raises(FHIRCatalogExtractionError, match="input_bounds"):
@@ -365,7 +373,7 @@ def test_invalid_or_overlarge_batch_refuses_without_truncation(mutation):
     if mutation == "identity":
         rows[0]["payload_json"]["resource_id"] = "different"
     if mutation == "name":
-        rows[0]["payload_json"]["name"] = "x" * 513
+        rows[0]["payload_json"]["name"] = 123
     if mutation in {"input", "output"}:
         options_by_name["max_" + mutation + "_bytes"] = 1
     with pytest.raises(FHIRCatalogExtractionError):
@@ -567,3 +575,102 @@ async def test_page_decode_refuses_invalid_or_underreported_json_before_yield(pa
             )
         )
     connection.fetch.assert_awaited_once()
+
+
+@pytest.mark.parametrize("profile", ["raw_fhir", "published_normalized", "retained_normalized"])
+def test_non_fhir_insurance_plan_row_classifier_accepts_only_intact_plan_ids(profile):
+    is_raw = profile == "raw_fhir"
+    for bad_id in ("plan-100`", "plan_100", "p" * 65):
+        candidate = row("InsurancePlan", bad_id, {"name": "Synthetic Plan"}, raw=is_raw)
+        assert is_non_fhir_insurance_plan_row(candidate, profile) is True
+        with pytest.raises(FHIRCatalogExtractionError):
+            extract_fhir_catalog_batch([candidate], profile=profile)
+
+    assert (
+        is_non_fhir_insurance_plan_row(row("InsurancePlan", "plan-100", {"name": "Valid"}, raw=is_raw), profile)
+        is False
+    )
+    assert (
+        is_non_fhir_insurance_plan_row(row("Organization", "org-100`", {"name": "Org"}, raw=is_raw), profile) is False
+    )
+    assert is_non_fhir_insurance_plan_row(row("InsurancePlan", "", {"name": "Empty"}, raw=is_raw), profile) is False
+    assert is_non_fhir_insurance_plan_row(row("InsurancePlan", "   ", {"name": "Blank"}, raw=is_raw), profile) is False
+    assert (
+        is_non_fhir_insurance_plan_row(row("InsurancePlan", "plan\n1", {"name": "Ctrl"}, raw=is_raw), profile) is False
+    )
+    assert (
+        is_non_fhir_insurance_plan_row(row("InsurancePlan", "p" * 257, {"name": "Long"}, raw=is_raw), profile) is False
+    )
+
+    bad_hash_row = row("InsurancePlan", "plan-100`", {"name": "Synthetic"}, raw=is_raw)
+    bad_hash_row["payload_hash"] = "A" * 64
+    assert is_non_fhir_insurance_plan_row(bad_hash_row, profile) is False
+
+    mismatched = row("InsurancePlan", "plan-100`", {"name": "Synthetic"}, raw=is_raw)
+    mismatched["payload_json"]["id" if is_raw else "resource_id"] = "other-id`"
+    assert is_non_fhir_insurance_plan_row(mismatched, profile) is False
+    assert (
+        is_non_fhir_insurance_plan_row(row("InsurancePlan", "plan-100`", {"name": "X"}, raw=is_raw), "unknown") is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_stage_plan_observations_skips_non_fhir_plan_ids(monkeypatch):
+    from process import registry_fhir_catalog_sync as sync
+
+    pages = [
+        (
+            row("Organization", "net-1", {"name": "Example Network", "type_codes": [{"code": "ntwk"}]}),
+            row("InsurancePlan", "plan-100`", {"name": "Backtick Plan", "network_refs": ["Organization/net-1"]}),
+            row("InsurancePlan", "plan-200", {"name": "Valid Plan", "network_refs": ["Organization/net-1"]}),
+        ),
+        (row("InsurancePlan", "plan-300`", {"name": "Only Skipped Page", "network_refs": ["Organization/net-1"]}),),
+    ]
+
+    async def fake_pages(*_args, **_kwargs):
+        for page in pages:
+            yield page
+
+    monkeypatch.setattr(sync, "iter_fhir_catalog_pages", fake_pages)
+    written_rows = []
+
+    async def capture(rows):
+        written_rows.extend(rows)
+
+    descriptor_map = {
+        "profile": "published_normalized",
+        "source_uri": "https://example.test/fhir",
+        "coordinates": {"source_id": "src-example"},
+    }
+    source_count = await sync._stage_plan_observations(
+        None, "source_schema", "dataset-1", descriptor_map, None, capture, "b" * 64
+    )
+    assert source_count == 4
+    assert [(observation[1], observation[2]) for observation in written_rows] == [
+        ("InsurancePlan", "plan-200"),
+        ("Organization", "net-1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stage_plan_observations_rejects_invalid_or_duplicate_ids(monkeypatch):
+    from process import registry_fhir_catalog_sync as sync
+
+    descriptor_map = {
+        "profile": "published_normalized",
+        "source_uri": "https://example.test/fhir",
+        "coordinates": {"source_id": "src-example"},
+    }
+    duplicate_plan = row("InsurancePlan", "plan-100`", {"name": "Dup Plan"})
+    bad_org = row("Organization", "org-100`", {"name": "Bad Org"})
+
+    for bad_page in ((duplicate_plan, duplicate_plan), (bad_org,)):
+
+        async def fake_pages(*_args, _page=bad_page, **_kwargs):
+            yield _page
+
+        monkeypatch.setattr(sync, "iter_fhir_catalog_pages", fake_pages)
+        with pytest.raises(FHIRCatalogExtractionError):
+            await sync._stage_plan_observations(
+                None, "source_schema", "dataset-1", descriptor_map, None, AsyncMock(), "b" * 64
+            )
