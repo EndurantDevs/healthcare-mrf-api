@@ -843,3 +843,92 @@ async def match_precomputed_stored_proof(
     if current_inventory != precomputed.shard_inventory:
         return None
     return precomputed.proof
+
+
+async def _fetch_public_shard_descriptors(
+    proof_store: Any,
+    connection: Any,
+    table_ref: str,
+    dataset_id: str,
+) -> list[dict[str, Any]]:
+    """Read ordered public shard descriptors without loading compressed payload bytes."""
+    public_descriptors: list[dict[str, Any]] = []
+    after_shard_id = ""
+    while True:
+        page_entries = await connection.all(
+            "SELECT shard_id, endpoint_id, acquisition_root_run_id, "
+            "source_ids_json, resource_count, resource_counts_json, "
+            "first_identity_json, last_identity_json, input_sha256, "
+            "artifact_sha256, artifact_byte_count "
+            f"FROM {table_ref} "
+            "WHERE dataset_id=:dataset_id AND shard_id > :after_shard_id "
+            f"ORDER BY shard_id LIMIT {_HEADER_PAGE_SIZE};",
+            dataset_id=dataset_id,
+            after_shard_id=after_shard_id,
+        )
+        if not page_entries:
+            return public_descriptors
+        for raw_entry in page_entries:
+            entry_by_field = proof_store._row_mapping(raw_entry)
+            descriptor_by_field = {
+                "dataset_id": dataset_id,
+                "shard_id": entry_by_field["shard_id"],
+                "endpoint_id": entry_by_field["endpoint_id"],
+                "acquisition_root_run_id": entry_by_field["acquisition_root_run_id"],
+                "source_ids_json": proof_store._decoded_json_field(entry_by_field, "source_ids_json"),
+                "resource_count": entry_by_field["resource_count"],
+                "resource_counts_json": proof_store._decoded_json_field(entry_by_field, "resource_counts_json"),
+                "first_identity_json": proof_store._decoded_json_field(entry_by_field, "first_identity_json"),
+                "last_identity_json": proof_store._decoded_json_field(entry_by_field, "last_identity_json"),
+                "input_sha256": entry_by_field["input_sha256"],
+                "artifact_sha256": entry_by_field["artifact_sha256"],
+                "artifact_byte_count": entry_by_field["artifact_byte_count"],
+            }
+            public_descriptors.append(proof_store._public_shard_descriptor(descriptor_by_field))
+        after_shard_id = str(public_descriptors[-1]["shard_id"])
+        if len(page_entries) < _HEADER_PAGE_SIZE:
+            return public_descriptors
+
+
+async def verify_frozen_proof_descriptors(
+    proof_store: Any,
+    connection: Any,
+    schema: str,
+    lineage_by_field: Mapping[str, Any],
+    expected_metadata: Any,
+    options: Any,
+) -> Any | None:
+    """Verify frozen proof shard descriptors against sealed header metadata without decompressing payloads."""
+    from db.plan_release_storage import storage_relation
+
+    table_ref = (
+        proof_store._proof_relation(schema)
+        if options.proof_table is None
+        else storage_relation(schema, options.proof_table)
+    )
+    dataset_id = str(lineage_by_field["dataset_id"])
+    public_descriptors = await _fetch_public_shard_descriptors(proof_store, connection, table_ref, dataset_id)
+    if not public_descriptors:
+        raise proof_store.ProviderDirectoryProofStoreError("provider directory durable proof shards are missing")
+    try:
+        validated_by_field = proof_store.validate_stored_dataset_proof_metadata(
+            expected_metadata,
+            dataset_id=dataset_id,
+            endpoint_id=lineage_by_field["endpoint_id"],
+            acquisition_root_run_id=lineage_by_field["acquisition_root_run_id"],
+            source_ids=lineage_by_field["source_ids"],
+            selected_resources=lineage_by_field["selected_resources"],
+            options=options,
+        )
+    except proof_store.ProviderDirectoryProofStoreError:
+        return None
+    if validated_by_field["shards"] != public_descriptors or validated_by_field != expected_metadata:
+        return None
+    return proof_store.ProviderDirectoryStoredProof(
+        dataset_hash=validated_by_field["dataset_hash"],
+        resource_count=validated_by_field["resource_count"],
+        resource_hashes=dict(validated_by_field["resource_hashes"]),
+        resource_counts=dict(validated_by_field["resource_counts"]),
+        source_metrics=dict(validated_by_field["source_metrics"]),
+        metadata=validated_by_field,
+    )

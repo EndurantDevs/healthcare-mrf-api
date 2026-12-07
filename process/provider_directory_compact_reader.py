@@ -718,6 +718,23 @@ async def fetch_proof_shard_range_rows(
     return chunk_rows
 
 
+def has_verified_frozen_body_hashes(binding_by_field: Mapping[str, Any] | None) -> bool:
+    """Report whether validate_frozen_output verifies every stored body and token hash for this layout."""
+    if not isinstance(binding_by_field, Mapping):
+        return False
+    if binding_by_field.get("contract") != generic_storage.NAMED_COMPACT_CONTRACT:
+        return False
+    tables_by_root = binding_by_field.get("tables")
+    if not isinstance(tables_by_root, Mapping) or "resource_output_aliases" not in tables_by_root:
+        return False
+    payload_format = binding_by_field.get("payload_format")
+    if payload_format == compact_payload.SHARED_BODY_FORMAT:
+        return compact_layout.SHARED_BODY_ROOT in tables_by_root
+    if payload_format == compact_payload.COMPACT_V2_FORMAT:
+        return compact_layout.SHARED_BODY_ROOT in tables_by_root and "resource_shared_body_index" in tables_by_root
+    return False
+
+
 async def run_frozen_direct_content_proof(
     reader: Any,
     directory: Any,
@@ -726,8 +743,9 @@ async def run_frozen_direct_content_proof(
     *,
     scope_resources: tuple[str, ...],
     contract: str | None,
+    verify_payload_hashes: bool = True,
 ) -> tuple[Any, tuple[str, str]]:
-    """Run direct frozen-candidate content proof with compact token expansion when eligible."""
+    """Run direct frozen-candidate content proof, using identity-only scans when payloads are already validated."""
     from process.provider_directory_content_proof import (
         compact_content_proof_scope,
         parallel_content_proof_scope,
@@ -735,13 +753,18 @@ async def run_frozen_direct_content_proof(
     from process.provider_directory_stage2_parallel import has_frozen_reader_pool
 
     dataset_id = document["identity"]["dataset_id"]
-    coordinates = (policy.schema, document["tables"][generic_storage.RESOURCE]["name"])
-    compact_reader = await load_compact_resource_reader(reader.connection, policy.schema, document, dataset_id)
     index_table = document["tables"].get("resource_output_aliases") or document["tables"][generic_storage.RESOURCE]
+    index_coordinates = (index_table.get("schema", policy.schema), index_table["name"])
+    if verify_payload_hashes:
+        coordinates = (policy.schema, document["tables"][generic_storage.RESOURCE]["name"])
+        compact_reader = await load_compact_resource_reader(reader.connection, policy.schema, document, dataset_id)
+    else:
+        coordinates = index_coordinates
+        compact_reader = None
     proof_scope = (
         parallel_content_proof_scope(
             None,
-            (index_table.get("schema", policy.schema), index_table["name"]),
+            index_coordinates,
             coordinates,
             compact_reader=compact_reader,
         )
@@ -753,7 +776,7 @@ async def run_frozen_direct_content_proof(
             reader,
             dataset_id,
             scope_resources,
-            verify_payload_hashes=True,
+            verify_payload_hashes=verify_payload_hashes,
             resource_hash_contract=contract,
             resource_relation=coordinates,
         )

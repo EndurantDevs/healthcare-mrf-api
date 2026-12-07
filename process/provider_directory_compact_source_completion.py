@@ -855,6 +855,117 @@ async def validate_output_structure(connection, policy, binding, *, selected_ver
         await _validate_selected_aliases(connection, policy, binding)
 
 
+async def _validate_frozen_v2_sets(connection, tables, dataset_id):
+    """Verify frozen v2 tokens and reference sets match their content hashes and shape."""
+    rs, rt = tables.relation("reference_sets"), tables.relation("reference_tokens")
+    invalid_tokens = await connection.fetchval(
+        f"SELECT count(*)>0 FROM {rt} WHERE dataset_id<>$1 OR token_hash<>sha256(convert_to(reference_text,'UTF8'))",
+        dataset_id,
+    )
+    storage._require(not invalid_tokens, "compact_reference_changed")
+    invalid_shape = await connection.fetchval(
+        f"SELECT count(*)>0 FROM {rs} "
+        "WHERE dataset_id<>$1 OR coalesce(array_ndims(token_ids),1)<>1 "
+        "OR array_position(token_ids,NULL) IS NOT NULL",
+        dataset_id,
+    )
+    storage._require(not invalid_shape, "compact_reference_changed")
+    invalid_hashes = await connection.fetchval(
+        f"SELECT EXISTS(SELECT FROM {rs} s CROSS JOIN LATERAL ("
+        "SELECT count(t.token_id) AS matched,"
+        "convert_to('['||coalesce(string_agg(to_jsonb(t.reference_text)::text,',' ORDER BY e.ordinal),'')||']','UTF8') "
+        "AS ref_bytes FROM unnest(s.token_ids) WITH ORDINALITY e(token_id,ordinal) "
+        f"LEFT JOIN {rt} t ON t.dataset_id=$1 AND t.token_id=e.token_id) enc "
+        "WHERE enc.matched IS DISTINCT FROM cardinality(s.token_ids) OR s.set_hash<>sha256(enc.ref_bytes))",
+        dataset_id,
+    )
+    storage._require(not invalid_hashes, "compact_reference_changed")
+
+
+async def _validate_frozen_v2_aliases(connection, tables, dataset_id):
+    """Verify every published v2 output alias points to valid body, provenance, set and token slots."""
+    oa = tables.relation("aliases")
+    sb, pb = tables.relation("shared_bodies"), tables.relation("body_blocks")
+    rs, rt = tables.relation("reference_sets"), tables.relation("reference_tokens")
+    async with compact_v2._local_settings(
+        connection,
+        work_mem="512MB",
+        enable_nestloop="off",
+        enable_mergejoin="off",
+        max_parallel_workers_per_gather="0",
+    ):
+        invalid_alias = await connection.fetchval(
+            f"SELECT count(*)>0 FROM {oa} a "
+            f"LEFT JOIN (SELECT shared_block_ordinal,cardinality(bodies) AS body_count "
+            f"FROM {sb} WHERE dataset_id=$1 OFFSET 0) sb ON sb.shared_block_ordinal=a.shared_block_ordinal "
+            f"LEFT JOIN (SELECT batch_ordinal,block_ordinal,cardinality(bodies) AS body_count "
+            f"FROM {pb} WHERE dataset_id=$1 OFFSET 0) pb "
+            "ON a.block_ordinal>=0 AND (pb.batch_ordinal,pb.block_ordinal)=(a.batch_ordinal,a.block_ordinal) "
+            f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ss "
+            "ON a.service_field_state=2 AND ss.set_id=a.service_set_id "
+            f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ns "
+            "ON a.network_field_state=2 AND ns.set_id=a.network_set_id "
+            f"LEFT JOIN (SELECT token_id FROM {rt} WHERE dataset_id=$1) up "
+            "ON a.url_restore_mask>0 AND up.token_id=a.url_prefix_token_id "
+            "WHERE a.dataset_id<>$1 OR a.resource_type='' OR a.resource_id='' "
+            "OR a.payload_hash!~'^[0-9a-f]{64}$' "
+            "OR (a.acquired_resource_sha256 IS NOT NULL AND a.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
+            "OR sb.shared_block_ordinal IS NULL OR a.shared_body_ordinal<0 OR a.shared_body_ordinal>=sb.body_count "
+            "OR (a.block_ordinal>=0 AND (pb.block_ordinal IS NULL OR a.body_ordinal<0 OR a.body_ordinal>=pb.body_count)) "
+            "OR (a.service_field_state=2 AND ss.set_id IS NULL) "
+            "OR (a.network_field_state=2 AND ns.set_id IS NULL) "
+            "OR (a.url_restore_mask>0 AND up.token_id IS NULL)",
+            dataset_id,
+        )
+    storage._require(not invalid_alias, "compact_alias_changed")
+
+
+async def _validate_frozen_v1_output(connection, tables, dataset_id):
+    """Verify published v1 output aliases, set hashes, and shared-body content hashes."""
+    output_alias_sql = f"SELECT * FROM {tables.relation('aliases')}"
+    await _validate_aliases(connection, tables, output_alias_sql, dataset_id)
+    references = (
+        "CASE WHEN s.canonical_refs IS NOT NULL THEN ARRAY(SELECT "
+        "'HealthcareService/'||replace(e.reference::text,'-','') FROM unnest(s.canonical_refs) "
+        "WITH ORDINALITY e(reference,ordinal) ORDER BY e.ordinal) ELSE s.fallback_refs END"
+    )
+    invalid_sets = await connection.fetchval(
+        f"SELECT count(*)>0 FROM {tables.relation('reference_sets')} s "
+        "WHERE s.dataset_id<>$1 OR coalesce(array_ndims(s.canonical_refs),1)<>1 "
+        "OR coalesce(array_ndims(s.fallback_refs),1)<>1 "
+        "OR array_position(s.canonical_refs,NULL) IS NOT NULL OR array_position(s.fallback_refs,NULL) IS NOT NULL "
+        "OR s.set_hash<>sha256(convert_to('['||coalesce((SELECT string_agg(to_json(e.reference)::text,',' "
+        f"ORDER BY e.ordinal) FROM unnest({references}) WITH ORDINALITY e(reference,ordinal)),'')||']','UTF8'))",
+        dataset_id,
+    )
+    storage._require(not invalid_sets, "compact_reference_changed")
+    if tables.shared_bodies is None:
+        return
+    await _validate_shared_bodies(connection, tables, dataset_id, allow_parallel=has_frozen_reader_pool())
+
+
+async def validate_frozen_output(connection, policy, binding):
+    """Verify published compact tables and body-to-hash integrity without rescanning discarded raw inputs."""
+    output_tables = _output_tables(policy, binding)
+    dataset_id = binding["identity"]["dataset_id"]
+    witness = storage_relation(policy.schema, binding["tables"]["witness_input"]["name"])
+    storage._require(
+        not await connection.fetchval(f"SELECT EXISTS(SELECT FROM {witness})"), "compact_witness_unsupported"
+    )
+    if output_tables.is_v2:
+        await _validate_frozen_v2_sets(connection, output_tables, dataset_id)
+        if output_tables.shared_body_index is not None:
+            await compact_v2._validate_v2_shared_index(
+                connection,
+                output_tables.relation("shared_bodies"),
+                output_tables.relation("shared_body_index"),
+                dataset_id,
+            )
+        await _validate_frozen_v2_aliases(connection, output_tables, dataset_id)
+        return
+    await _validate_frozen_v1_output(connection, output_tables, dataset_id)
+
+
 async def validate_output(connection, policy, binding, candidate, directory, *, selected_verified=False):
     """Validate every small result or a repeatable logical-key sample of a large one."""
     await validate_output_structure(connection, policy, binding, selected_verified=selected_verified)

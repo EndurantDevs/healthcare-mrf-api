@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ ROLE_KIND = "PractitionerRole"
 _NATIVE_VERIFY_BATCH_SIZE = 5000
 _FALLBACK_VERIFY_BATCH_SIZE = 1000
 _PARALLEL_PROOF_RANGE_ROWS = 50_000
+_IDENTITY_OFFLOAD_MIN_ROWS = 512
+_SIMPLE_IDENTITY_RE = re.compile(r"^[A-Za-z0-9._:/+-]+$")
 _PARALLEL_PROOF_SCOPE: ContextVar[tuple[object, tuple[str, str], tuple[str, str] | None] | None] = ContextVar(
     "provider_directory_parallel_content_proof_scope",
     default=None,
@@ -317,7 +320,64 @@ async def _fold_python_rows(directory, digests, resource_rows, verify_payload_ha
             await asyncio.sleep(0.001)
 
 
+def _encode_identity_page_sync(directory, page_rows):
+    """Encode identity-only rows into contiguous family runs without per-row event-loop sleeps."""
+    family_runs = []
+    current_family = None
+    current_identities = []
+    match_simple = _SIMPLE_IDENTITY_RE.fullmatch
+    for resource_row in page_rows:
+        row_map = resource_row._mapping if hasattr(resource_row, "_mapping") else resource_row
+        try:
+            resource_type = row_map["resource_type"]
+            resource_id = row_map["resource_id"]
+            payload_hash = row_map["payload_hash"]
+        except KeyError, TypeError, IndexError:
+            resource_type = resource_id = payload_hash = None
+        if (
+            type(resource_type) is str
+            and type(resource_id) is str
+            and type(payload_hash) is str
+            and match_simple(resource_type) is not None
+            and match_simple(resource_id) is not None
+            and match_simple(payload_hash) is not None
+        ):
+            encoded_identity = f'["{resource_type}","{resource_id}","{payload_hash}"]'.encode("ascii")
+        else:
+            identity = directory._endpoint_dataset_hash_identity(resource_row)
+            resource_type = identity[0]
+            encoded_identity = directory._stable_identity_json(identity).encode("utf-8")
+        if resource_type != current_family:
+            if current_identities:
+                family_runs.append((current_family, b"\n".join(current_identities), len(current_identities)))
+            current_family = resource_type
+            current_identities = [encoded_identity]
+        else:
+            current_identities.append(encoded_identity)
+    if current_identities:
+        family_runs.append((current_family, b"\n".join(current_identities), len(current_identities)))
+    return family_runs
+
+
+async def _encode_identity_page_runs(directory, page_rows):
+    """Run identity-only encoding in a worker thread for large pages and yield cleanly."""
+    if len(page_rows) >= _IDENTITY_OFFLOAD_MIN_ROWS:
+        return await drain_operation(
+            asyncio.to_thread(_encode_identity_page_sync, directory, page_rows),
+            preserve_cancellation=True,
+        )
+    encoded_runs = _encode_identity_page_sync(directory, page_rows)
+    await asyncio.sleep(0)
+    return encoded_runs
+
+
 async def _fold_content_page(digests, resource_rows, config: _ProofRunConfig):
+    if not config.verify_payload_hashes:
+        for resource_type, encoded_identities, count in await _encode_identity_page_runs(
+            config.directory, resource_rows
+        ):
+            digests.add_identities(resource_type, encoded_identities, count)
+        return
     if config.encoder is not None:
         encoded_roles = await _verified_merged_role_page(
             config.directory, resource_rows, config.encoder, config.resource_hash_contract
@@ -416,7 +476,9 @@ async def _encode_python_page_runs(page_rows, config: _ProofRunConfig):
 
 async def _encode_driver_page(page_rows, config: _ProofRunConfig):
     """Verify one driver-fetched page in Rust or Python and return compact identity runs only."""
-    if config.verify_payload_hashes and (config.encoder is not None or config.verifier is not None):
+    if not config.verify_payload_hashes:
+        return await _encode_identity_page_runs(config.directory, page_rows)
+    if config.encoder is not None or config.verifier is not None:
         offloaded = await _verify_page_offload(page_rows, config)
         if offloaded is not None:
             page_runs, page_fallbacks = offloaded
