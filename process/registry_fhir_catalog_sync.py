@@ -35,8 +35,10 @@ from process.registry_fhir_catalog_enrichment import (
     enrich_fhir_catalog_edges,
 )
 from process.registry_fhir_catalog_extraction import (
+    FHIRCatalogExtractionError,
     FHIRCatalogOrganization,
     catalog_reference_edge,
+    is_non_fhir_insurance_plan_row,
     iter_fhir_catalog_batches,
     iter_fhir_catalog_pages,
 )
@@ -1732,6 +1734,21 @@ def _staged_source_row(disposition, generation, counts_by_kind):
     )
 
 
+def _partition_catalog_plan_rows(resource_batch, profile):
+    """Separate intact non-FHIR InsurancePlan ids so isolated upstream ids do not abort source staging."""
+    valid_rows = []
+    skipped_ids = set()
+    for source_row in resource_batch:
+        if is_non_fhir_insurance_plan_row(source_row, profile):
+            resource_id = source_row["resource_id"]
+            if resource_id in skipped_ids:
+                raise FHIRCatalogExtractionError("registry_fhir_catalog_duplicate_resource")
+            skipped_ids.add(resource_id)
+            continue
+        valid_rows.append(source_row)
+    return valid_rows, len(skipped_ids)
+
+
 async def _stage_plan_observations(
     source_connection,
     read_schema,
@@ -1749,8 +1766,12 @@ async def _stage_plan_observations(
         resource_types=("Organization", "InsurancePlan"),
         resource_relation=resource_relation,
     ):
+        valid_rows, skipped = _partition_catalog_plan_rows(resource_batch, descriptor["profile"])
+        source_count += skipped
+        if not valid_rows:
+            continue
         for batch in iter_fhir_catalog_batches(
-            resource_batch,
+            valid_rows,
             profile=descriptor["profile"],
             source_uri=descriptor["source_uri"],
             plan_tiers=supports_plan_tiers(descriptor),
