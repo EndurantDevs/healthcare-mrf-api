@@ -1296,6 +1296,8 @@ def _fill_address_scalars(base: dict[str, Any], duplicate: Mapping[str, Any]) ->
         "formatted_address",
         "lat",
         "long",
+        "date_added",
+        "last_seen_at",
         "place_id",
         "premise_key",
         PUBLIC_ADDRESS_SITE_KEY,
@@ -13036,7 +13038,7 @@ _PROVIDER_DIRECTORY_OVERLAY_QUERY_TEMPLATE = """
               FROM matched_overlays AS overlay
               JOIN {schema}.provider_directory_source AS source ON source.source_id = overlay.source_id
               JOIN current_datasets AS dataset
-                ON dataset.endpoint_id = source.endpoint_id AND dataset.run_id = overlay.last_seen_run_id
+                ON dataset.endpoint_id = source.endpoint_id AND dataset.run_id = overlay.last_seen_run_id{unified_watermark_filter}
               JOIN LATERAL (
                   SELECT CASE
                              WHEN overlay.resource_type = 'PractitionerRole' THEN resource.payload_json::jsonb
@@ -13085,9 +13087,38 @@ _PROVIDER_DIRECTORY_OVERLAY_QUERY_TEMPLATE = """
 """
 
 
+def _overlay_unified_watermark_filter_sql(schema: str, *, exclude_superseded_by_unified: bool) -> str:
+    """Suppress overlay datasets already superseded by the published unified address generation."""
+    if not exclude_superseded_by_unified:
+        return ""
+    return (
+        f"\n               AND NOT EXISTS (\n"
+        f"                   SELECT 1\n"
+        f"                     FROM {schema}.entity_address_result_generation AS unified_gen\n"
+        f"                    WHERE unified_gen.singleton IS TRUE\n"
+        f"                      AND unified_gen.published_at IS NOT NULL\n"
+        f"                      AND (dataset.published_at AT TIME ZONE 'UTC') <= unified_gen.published_at\n"
+        f"               )"
+    )
+
+
+async def _should_exclude_superseded_overlay_datasets(*, session: Any = None) -> bool:
+    """Fence live overlay rows behind the unified address watermark when serving unified rows."""
+    if not _is_unified_address_serving_requested():
+        return False
+    if not await _is_table_available(EntityAddressUnified.__tablename__, session=session):
+        return False
+    if not await _is_table_available("entity_address_result_generation", session=session):
+        return False
+    generation_columns = await _table_columns("entity_address_result_generation", session=session)
+    return {"singleton", "published_at"} <= generation_columns
+
+
 def _provider_directory_overlay_query_sql(
     overlay_columns: set[str],
     editions=(),
+    *,
+    exclude_superseded_by_unified: bool = False,
 ) -> str:
     """Build the current-resource provider-directory address overlay query."""
     lat_select, long_select, coordinate_group_by = _overlay_coordinate_sql(overlay_columns)
@@ -13100,6 +13131,10 @@ def _provider_directory_overlay_query_sql(
             current_dataset_ctes_sql=directory_current_dataset_ctes_sql(schema),
             overlay_table_sql=overlay_table_sql,
             premise_filter=premise_filter,
+            unified_watermark_filter=_overlay_unified_watermark_filter_sql(
+                schema,
+                exclude_superseded_by_unified=exclude_superseded_by_unified,
+            ),
             formatted_address_select=_overlay_formatted_address_sql(overlay_columns),
             lat_select=lat_select,
             long_select=long_select,
@@ -13137,11 +13172,13 @@ async def _fetch_provider_directory_address_overlay_map(
     if not all(visibility_table_states):
         return {}
     overlay_columns = await _table_columns(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, session=session)
+    exclude_superseded_by_unified = await _should_exclude_superseded_overlay_datasets(session=session)
     editions = await _named_directory_editions(session, _runtime_db_schema()) if session is not None else ()
     overlay_query = text(
         _provider_directory_overlay_query_sql(
             overlay_columns,
             editions=editions,
+            exclude_superseded_by_unified=exclude_superseded_by_unified,
         )
     )
     overlay_result = await _execute_stmt(
