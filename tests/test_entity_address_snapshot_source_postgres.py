@@ -219,6 +219,19 @@ async def test_native_guard_survives_idle_timeout_and_overlaps_complete_family_l
     async with _selected_inputs(monkeypatch) as (database, selected, names, guard_engine):
         held = dependencies._HELD_PUBLICATION_DEPENDENCIES.get()
         assert len(selected) == 6 and len(held.relation_names) == 7
+        holder_pid = await database.scalar(
+            "SELECT pid FROM pg_locks WHERE granted AND mode='AccessShareLock' "
+            "AND relation='tiger.captured_support'::regclass AND pid<>pg_backend_pid()"
+        )
+        assert holder_pid is not None
+        async with database.engine.connect() as observer:
+            holder_state = (
+                await observer.execute(
+                    text("SELECT state, backend_xmin FROM pg_stat_activity WHERE pid=:pid"),
+                    {"pid": holder_pid},
+                )
+            ).one()
+        assert holder_state == ("idle in transaction", None)
         assert await held.session.scalar(text("SHOW idle_in_transaction_session_timeout")) == "0"
         assert await held.session.scalar(text("SHOW transaction_timeout")) == "0"
         await asyncio.sleep(2.2)

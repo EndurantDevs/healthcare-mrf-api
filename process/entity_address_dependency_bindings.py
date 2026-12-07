@@ -245,6 +245,8 @@ async def _hold_publication_dependencies(database, schema, session, captured_rel
             "THEN set_config('transaction_timeout', '0', true) END"
         )
     )
+    # Close the extended-protocol unnamed portal so READ COMMITTED drops backend_xmin while idle.
+    await session.execute(text("CLOSE ALL"))
     relation_names = set()
     for relation in [*captured_relations_by_name.values(), *bindings.values()]:
         namespace = projection._sql_identifier(relation["schema_name"], field_name="dependency schema")
