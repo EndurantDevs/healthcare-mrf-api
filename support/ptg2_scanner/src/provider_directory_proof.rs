@@ -97,7 +97,11 @@ fn is_semantic_contract(contract: &str) -> bool {
     matches!(contract, "semantic_content_v3" | "semantic_content_v4")
 }
 
-fn format_identity_line(resource_type: &str, resource_id: &str, payload_hash: &str) -> Vec<u8> {
+pub(crate) fn format_identity_line(
+    resource_type: &str,
+    resource_id: &str,
+    payload_hash: &str,
+) -> Vec<u8> {
     let mut out =
         Vec::with_capacity(resource_type.len() + resource_id.len() + payload_hash.len() + 10);
     out.push(b'[');

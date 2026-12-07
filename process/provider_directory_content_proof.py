@@ -487,24 +487,56 @@ async def _encode_driver_page(page_rows, config: _ProofRunConfig):
     return await _encode_python_page_runs(page_rows, config)
 
 
+async def _verify_native_compact_page(raw_entries, config: _ProofRunConfig):
+    """Verify raw compact SQL entries directly in Rust and fall back only for unverified indices."""
+    page_runs, page_fallbacks = await drain_operation(
+        asyncio.to_thread(config.compact_reader.verify_raw_page_native, raw_entries, config.resource_hash_contract),
+        preserve_cancellation=True,
+    )
+    if page_fallbacks:
+        fallback_rows = config.compact_reader.assemble_fallback_rows(
+            raw_entries, page_fallbacks, payload_key="payload_json_text"
+        )
+        if len(fallback_rows) != len(page_fallbacks):
+            raise RuntimeError("provider_directory_compact_native_fallback_unassembled")
+        await _run_fallback_assertions(
+            config.directory, fallback_rows, list(range(len(fallback_rows))), config.resource_hash_contract
+        )
+    return page_runs
+
+
 async def _verify_compact_range_on_driver(driver, range_spec: _ParallelRangeSpec, config: _ProofRunConfig):
     """Stream one disjoint key range via the compact in-memory token reader."""
     cursor_id = range_spec.lower_id
     range_runs = []
+    use_native_compact = config.compact_reader.has_native_verifier()
     while True:
-        page_rows, next_cursor_id, raw_count = await config.compact_reader.fetch_range_page(
-            driver,
-            range_spec.resource_type,
-            cursor_id,
-            range_spec.upper_id,
-            config.batch_size,
-            payload_key="payload_json_text",
-        )
-        if raw_count == 0:
-            break
-        cursor_id = next_cursor_id
-        if page_rows:
-            range_runs.extend(await _encode_driver_page(page_rows, config))
+        if use_native_compact:
+            raw_entries, next_cursor_id, raw_count = await config.compact_reader.fetch_raw_range_page(
+                driver,
+                range_spec.resource_type,
+                cursor_id,
+                range_spec.upper_id,
+                config.batch_size,
+            )
+            if raw_count == 0:
+                break
+            cursor_id = next_cursor_id
+            range_runs.extend(await _verify_native_compact_page(raw_entries, config))
+        else:
+            page_rows, next_cursor_id, raw_count = await config.compact_reader.fetch_range_page(
+                driver,
+                range_spec.resource_type,
+                cursor_id,
+                range_spec.upper_id,
+                config.batch_size,
+                payload_key="payload_json_text",
+            )
+            if raw_count == 0:
+                break
+            cursor_id = next_cursor_id
+            if page_rows:
+                range_runs.extend(await _encode_driver_page(page_rows, config))
         if raw_count < config.batch_size or (
             range_spec.upper_id is not None and cursor_id is not None and cursor_id >= range_spec.upper_id
         ):
@@ -678,8 +710,45 @@ async def _fold_offloaded_or_python(digests, resource_rows, offloaded, config: _
         digests.add_identities(family, encoded_identities, count)
 
 
+async def _run_pipelined_native_compact_proof(driver, digests, config: _ProofRunConfig):
+    """Overlap native Rust compact-page verification with the next single-connection DB fetch."""
+    raw_entries, next_cursor, raw_count = await config.compact_reader.fetch_raw_dataset_page(
+        driver, None, None, config.batch_size
+    )
+    has_more = raw_count >= config.batch_size
+    while next_cursor is not None:
+        after_type, after_id = next_cursor
+        if has_more:
+            verify_task = asyncio.create_task(_verify_native_compact_page(raw_entries, config))
+            try:
+                next_entries, next_cursor, next_count = await config.compact_reader.fetch_raw_dataset_page(
+                    driver, after_type, after_id, config.batch_size
+                )
+                page_runs = await verify_task
+            except BaseException:
+                if not verify_task.done():
+                    verify_task.cancel()
+                await asyncio.gather(verify_task, return_exceptions=True)
+                raise
+            _fold_range_runs(digests, page_runs)
+            raw_entries = next_entries
+            has_more = next_count >= config.batch_size
+            continue
+        _fold_range_runs(digests, await _verify_native_compact_page(raw_entries, config))
+        break
+
+
 async def _run_pipelined_content_proof(connection, digests, config: _ProofRunConfig):
     """Overlap native Rust page verification with the next single-connection DB fetch."""
+    if (
+        config.verify_payload_hashes
+        and config.compact_reader is not None
+        and config.compact_reader.has_native_verifier()
+    ):
+        driver = _compact_fetch_driver(connection)
+        if driver is not None:
+            await _run_pipelined_native_compact_proof(driver, digests, config)
+            return
     resource_rows, next_cursor, has_more = await _fetch_content_page_with_cursor(connection, config, None, None)
     while next_cursor is not None:
         after_type, after_id = next_cursor

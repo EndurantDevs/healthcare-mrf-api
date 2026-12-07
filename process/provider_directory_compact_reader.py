@@ -21,7 +21,10 @@ from process import provider_directory_compact_source_storage as compact_layout
 from process import provider_directory_generic_source_storage as generic_storage
 
 MAX_IN_MEMORY_REFERENCE_TOKENS = 5_000_000
+MAX_IN_MEMORY_REFERENCE_SETS = 5_000_000
+MAX_IN_MEMORY_REFERENCE_SET_ENTRIES = 100_000_000
 _TOKEN_LOAD_BATCH_SIZE = 100_000
+_SET_LOAD_BATCH_SIZE = 50_000
 _MAX_URL_PREFIX_CACHE_ENTRIES = 4_096
 _MAX_ENCODED_SET_CACHE_ENTRIES = 65_536
 UNSET_COMPACT_READER = object()
@@ -300,8 +303,19 @@ class CompactResourceReader:
     reference_sets: str
     token_json_by_id: Mapping[int, str]
     token_text_by_id: Mapping[int, str] | None = None
+    native_verifier: Any | None = None
     _url_prefix_by_id: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
     _encoded_set_by_id: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
+
+    def has_native_verifier(self) -> bool:
+        """Report whether a native Rust compact verifier is attached for this layout."""
+        if self.native_verifier is None:
+            return False
+        return (not self.is_v2) or bool(self.native_verifier.has_sets())
+
+    def has_native_v2_sets(self) -> bool:
+        """Report whether compact-v2 reference sets are loaded in the native Rust verifier."""
+        return self.is_v2 and self.native_verifier is not None and bool(self.native_verifier.has_sets())
 
     def is_matching_target(self, dataset_id: str, resource_relation: tuple[str, str] | None) -> bool:
         """Report whether this reader targets the requested dataset and output relation."""
@@ -309,7 +323,32 @@ class CompactResourceReader:
             return False
         return resource_relation is None or resource_relation == (self.schema_name, self.resource_name)
 
+    def _v2_native_query_skeleton(self) -> tuple[str, str]:
+        select_from = (
+            "SELECT a.dataset_id,a.resource_type,a.resource_id,a.payload_hash,"
+            "a.acquired_resource_sha256,a.restore_resource_id,a.url_prefix_token_id,"
+            "a.url_restore_mask,a.service_field_state,a.network_field_state,"
+            "a.service_set_id,a.network_set_id,"
+            "sb.bodies[a.shared_body_ordinal + 1] AS payload_text,"
+            "CASE WHEN a.block_ordinal<0 THEN '{}' ELSE pb.bodies[a.body_ordinal + 1] END AS provenance_json "
+            f"FROM {self.output_aliases} a "
+            f"JOIN {self.shared_bodies} sb "
+            "ON (sb.dataset_id,sb.shared_block_ordinal)=(a.dataset_id,a.shared_block_ordinal) "
+            f"LEFT JOIN {self.body_blocks} pb "
+            "ON a.block_ordinal>=0 AND (pb.dataset_id,pb.batch_ordinal,pb.block_ordinal)"
+            "=(a.dataset_id,a.batch_ordinal,a.block_ordinal)"
+        )
+        integrity_where = (
+            "sb.bodies[a.shared_body_ordinal + 1] IS NOT NULL "
+            "AND (a.block_ordinal<0 OR (pb.block_ordinal IS NOT NULL "
+            "AND pb.bodies[a.body_ordinal + 1] IS NOT NULL)) "
+            "AND (a.url_restore_mask=0 OR a.url_prefix_token_id IS NOT NULL)"
+        )
+        return select_from, integrity_where
+
     def _query_skeleton(self) -> tuple[str, str]:
+        if self.has_native_v2_sets():
+            return self._v2_native_query_skeleton()
         if self.is_v2:
             select_from = (
                 "SELECT a.dataset_id,a.resource_type,a.resource_id,a.payload_hash,"
@@ -441,6 +480,17 @@ class CompactResourceReader:
         parts.append(f'"{field_name}":{encoded}')
         return True
 
+    def _resolve_v2_token_ids(
+        self, raw_record: Mapping[str, Any], field_state: int, set_id: int | None, column_name: str
+    ) -> list[int] | None:
+        if field_state != 2:
+            return None
+        if column_name in raw_record:
+            return raw_record[column_name]
+        if set_id is None or self.native_verifier is None:
+            return None
+        return self.native_verifier.get_set_token_ids(set_id)
+
     def _v2_addition_parts(self, raw_record: Mapping[str, Any]) -> list[str] | None:
         parts: list[str] = []
         resource_id = raw_record["resource_id"]
@@ -458,19 +508,21 @@ class CompactResourceReader:
                 parts.append(f'"fhir_self_url":{encoded_url}')
         service_set_id = raw_record["service_set_id"] if "service_set_id" in raw_record else None
         network_set_id = raw_record["network_set_id"] if "network_set_id" in raw_record else None
+        service_state = raw_record["service_field_state"]
+        network_state = raw_record["network_field_state"]
         is_service_ok = self._has_appended_v2_token_field(
             parts,
             "healthcare_service_refs",
-            raw_record["service_field_state"],
+            service_state,
             service_set_id,
-            raw_record["service_token_ids"],
+            self._resolve_v2_token_ids(raw_record, service_state, service_set_id, "service_token_ids"),
         )
         is_network_ok = is_service_ok and self._has_appended_v2_token_field(
             parts,
             "network_refs",
-            raw_record["network_field_state"],
+            network_state,
             network_set_id,
-            raw_record["network_token_ids"],
+            self._resolve_v2_token_ids(raw_record, network_state, network_set_id, "network_token_ids"),
         )
         return parts if is_network_ok else None
 
@@ -518,6 +570,103 @@ class CompactResourceReader:
                 materialized_rows.append(assembled_row)
         return materialized_rows
 
+    async def fetch_raw_range_page(
+        self,
+        driver: Any,
+        resource_type: str,
+        lower_id: str | None,
+        upper_id: str | None,
+        limit: int,
+    ) -> tuple[list[Any], str | None, int]:
+        """Fetch one raw compact single-family keyset page without assembling JSON in Python."""
+        query = self.range_page_sql(has_lower=lower_id is not None, has_upper=upper_id is not None)
+        query_args: list[Any] = [self.dataset_id, resource_type]
+        if lower_id is not None:
+            query_args.append(lower_id)
+        if upper_id is not None:
+            query_args.append(upper_id)
+        query_args.append(limit)
+        raw_entries = await driver.fetch(query, *query_args)
+        if not raw_entries:
+            return [], None, 0
+        return raw_entries, raw_entries[-1]["resource_id"], len(raw_entries)
+
+    async def fetch_raw_dataset_page(
+        self,
+        driver: Any,
+        after_type: str | None,
+        after_id: str | None,
+        limit: int,
+    ) -> tuple[list[Any], tuple[str, str] | None, int]:
+        """Fetch one raw compact full-dataset keyset page without assembling JSON in Python."""
+        has_cursor = after_type is not None
+        query = self.dataset_page_sql(has_cursor=has_cursor)
+        query_args: list[Any] = [self.dataset_id]
+        if has_cursor:
+            query_args.extend((after_type, after_id))
+        query_args.append(limit)
+        raw_entries = await driver.fetch(query, *query_args)
+        if not raw_entries:
+            return [], None, 0
+        last_entry = raw_entries[-1]
+        return raw_entries, (last_entry["resource_type"], last_entry["resource_id"]), len(raw_entries)
+
+    def verify_raw_page_native(
+        self, raw_entries: list[Any], resource_hash_contract: str | None
+    ) -> tuple[list[tuple[str, bytes, int]], list[int]]:
+        """Verify raw compact SQL entries directly in Rust without Python JSON assembly."""
+        if self.is_v2:
+            compact_tuples = [
+                (
+                    entry["resource_type"],
+                    entry["resource_id"],
+                    entry["payload_hash"],
+                    entry["payload_text"],
+                    entry["provenance_json"],
+                    (1 if entry["acquired_resource_sha256"] is not None else 0)
+                    | (2 if entry["restore_resource_id"] else 0)
+                    | ((int(entry["url_restore_mask"]) & 3) << 2)
+                    | ((int(entry["service_field_state"]) & 3) << 4)
+                    | ((int(entry["network_field_state"]) & 3) << 6),
+                    entry["url_prefix_token_id"],
+                    entry["service_set_id"],
+                    entry["network_set_id"],
+                )
+                for entry in raw_entries
+            ]
+            return self.native_verifier.verify_v2_page(compact_tuples, resource_hash_contract)
+        compact_tuples = [
+            (
+                entry["resource_type"],
+                entry["resource_id"],
+                entry["payload_hash"],
+                entry["payload_text"],
+                entry["provenance_json"],
+                (1 if entry["acquired_resource_sha256"] is not None else 0)
+                | (2 if entry["restore_resource_id"] else 0)
+                | ((int(entry["service_field_state"]) & 3) << 4)
+                | ((int(entry["network_field_state"]) & 3) << 6),
+                [str(uuid_val) for uuid_val in entry["canonical_refs"]]
+                if entry["canonical_refs"] is not None
+                else None,
+                list(entry["fallback_refs"]) if entry["fallback_refs"] is not None else None,
+                list(entry["network_token_ids"]) if entry["network_token_ids"] is not None else None,
+            )
+            for entry in raw_entries
+        ]
+        return self.native_verifier.verify_v1_page(compact_tuples, resource_hash_contract)
+
+    def assemble_fallback_rows(
+        self, raw_entries: list[Any], fallback_indices: list[int], *, payload_key: str
+    ) -> list[dict[str, Any]]:
+        """Assemble only the rows flagged for Python fallback verification."""
+        fallback_rows: list[dict[str, Any]] = []
+        for idx in fallback_indices:
+            assembled = self.assemble_row(raw_entries[idx], payload_key=payload_key)
+            if assembled is not None:
+                fallback_rows.append(assembled)
+        return fallback_rows
+
     async def fetch_range_page(
         self,
         driver: Any,
@@ -529,18 +678,12 @@ class CompactResourceReader:
         payload_key: str,
     ) -> tuple[list[dict[str, Any]], str | None, int]:
         """Fetch and assemble one bounded single-family keyset page."""
-        query = self.range_page_sql(has_lower=lower_id is not None, has_upper=upper_id is not None)
-        query_args: list[Any] = [self.dataset_id, resource_type]
-        if lower_id is not None:
-            query_args.append(lower_id)
-        if upper_id is not None:
-            query_args.append(upper_id)
-        query_args.append(limit)
-        raw_records = await driver.fetch(query, *query_args)
-        if not raw_records:
+        raw_records, next_cursor_id, raw_count = await self.fetch_raw_range_page(
+            driver, resource_type, lower_id, upper_id, limit
+        )
+        if raw_count == 0:
             return [], None, 0
-        next_cursor_id = raw_records[-1]["resource_id"]
-        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor_id, len(raw_records)
+        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor_id, raw_count
 
     async def fetch_dataset_page(
         self,
@@ -552,18 +695,18 @@ class CompactResourceReader:
         payload_key: str,
     ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, int]:
         """Fetch and assemble one bounded full-dataset ordered keyset page."""
-        has_cursor = after_type is not None
-        query = self.dataset_page_sql(has_cursor=has_cursor)
-        query_args: list[Any] = [self.dataset_id]
-        if has_cursor:
-            query_args.extend((after_type, after_id))
-        query_args.append(limit)
-        raw_records = await driver.fetch(query, *query_args)
-        if not raw_records:
+        raw_records, next_cursor, raw_count = await self.fetch_raw_dataset_page(driver, after_type, after_id, limit)
+        if raw_count == 0:
             return [], None, 0
-        last_raw = raw_records[-1]
-        next_cursor = (last_raw["resource_type"], last_raw["resource_id"])
-        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor, len(raw_records)
+        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor, raw_count
+
+
+def _native_compact_verifier_class() -> Any | None:
+    try:
+        from ptg2_address_canon import CompactContentVerifier
+    except ImportError:
+        return None
+    return CompactContentVerifier
 
 
 async def _fetch_token_json_by_id(
@@ -572,6 +715,8 @@ async def _fetch_token_json_by_id(
     dataset_id: str,
     max_tokens: int,
     batch_size: int,
+    *,
+    native_verifier: Any | None = None,
 ) -> dict[int, str] | None:
     effective_batch_size = max(1, int(batch_size))
     token_json_by_id: dict[int, str] = {}
@@ -596,11 +741,99 @@ async def _fetch_token_json_by_id(
             return token_json_by_id
         if len(token_json_by_id) + len(token_rows) > max_tokens:
             return None
+        native_pairs: list[tuple[int, str]] | None = [] if native_verifier is not None else None
         for token_row in token_rows:
-            token_json_by_id[token_row["token_id"]] = _encode_json_value(token_row["reference_text"])
+            tid = token_row["token_id"]
+            ref_text = token_row["reference_text"]
+            token_json_by_id[tid] = _encode_json_value(ref_text)
+            if native_pairs is not None:
+                native_pairs.append((tid, ref_text))
+        if native_pairs:
+            native_verifier.add_tokens(native_pairs)
         if len(token_rows) < batch_limit:
             return token_json_by_id
         after_token_id = token_rows[-1]["token_id"]
+
+
+def is_compact_v2_binding(binding_by_field: Mapping[str, Any] | None) -> bool:
+    """Report whether the storage binding uses compact-v2 with reference-set indirection."""
+    return (
+        isinstance(binding_by_field, Mapping)
+        and binding_by_field.get("payload_format") == compact_payload.COMPACT_V2_FORMAT
+    )
+
+
+async def load_shard_rebuild_reader(
+    connection: Any, schema_name: str, binding_by_field: Mapping[str, Any] | None, dataset_id: str
+) -> CompactResourceReader | None:
+    """Load the compact reader for proof-shard rebuilds, enabling native sets only for compact-v2."""
+    return await load_compact_resource_reader(
+        connection,
+        schema_name,
+        binding_by_field,
+        dataset_id,
+        include_native_verifier=is_compact_v2_binding(binding_by_field),
+    )
+
+
+async def _has_loaded_native_reference_sets(
+    connection: Any,
+    sets_relation: str,
+    dataset_id: str,
+    native_verifier: Any,
+    *,
+    max_sets: int = MAX_IN_MEMORY_REFERENCE_SETS,
+    max_entries: int = MAX_IN_MEMORY_REFERENCE_SET_ENTRIES,
+    batch_size: int = _SET_LOAD_BATCH_SIZE,
+) -> bool:
+    """Keyset-load compact-v2 reference sets into the Rust verifier within strict bounds."""
+    totals = await connection.fetch(
+        f"SELECT count(*) AS set_count, COALESCE(sum(cardinality(token_ids)), 0) AS entry_count "
+        f"FROM {sets_relation} WHERE dataset_id=$1",
+        dataset_id,
+    )
+    if not totals or int(totals[0]["set_count"]) > max_sets or int(totals[0]["entry_count"]) > max_entries:
+        return False
+    effective_batch = max(1, int(batch_size))
+    loaded_sets = 0
+    loaded_entries = 0
+    after_set_id: int | None = None
+    while True:
+        batch_limit = min(effective_batch, max_sets + 1 - loaded_sets)
+        if after_set_id is None:
+            set_entries = await connection.fetch(
+                f"SELECT set_id,token_ids FROM {sets_relation} WHERE dataset_id=$1 ORDER BY set_id LIMIT $2",
+                dataset_id,
+                batch_limit,
+            )
+        else:
+            set_entries = await connection.fetch(
+                f"SELECT set_id,token_ids FROM {sets_relation} "
+                "WHERE dataset_id=$1 AND set_id>$2 ORDER BY set_id LIMIT $3",
+                dataset_id,
+                after_set_id,
+                batch_limit,
+            )
+        if not set_entries:
+            native_verifier.add_reference_sets([])
+            return True
+        loaded_sets += len(set_entries)
+        if loaded_sets > max_sets:
+            return False
+        batch_pairs: list[tuple[int, list[int | None]]] = []
+        expected_entries = 0
+        for set_entry in set_entries:
+            token_ids = list(set_entry["token_ids"])
+            loaded_entries += len(token_ids)
+            if loaded_entries > max_entries:
+                return False
+            expected_entries += len(token_ids)
+            batch_pairs.append((set_entry["set_id"], token_ids))
+        if native_verifier.add_reference_sets(batch_pairs) != expected_entries:
+            return False
+        if len(set_entries) < batch_limit:
+            return True
+        after_set_id = set_entries[-1]["set_id"]
 
 
 async def load_compact_resource_reader(
@@ -611,8 +844,9 @@ async def load_compact_resource_reader(
     *,
     max_tokens: int = MAX_IN_MEMORY_REFERENCE_TOKENS,
     batch_size: int = _TOKEN_LOAD_BATCH_SIZE,
+    include_native_verifier: bool = False,
 ) -> CompactResourceReader | None:
-    """Load an in-memory reference-token map when a prepared compact layout qualifies."""
+    """Load an in-memory reference-token map and optional Rust compact verifier."""
     if not isinstance(binding_by_field, Mapping) or not hasattr(connection, "fetch"):
         return None
     payload_format = binding_by_field.get("payload_format")
@@ -621,11 +855,19 @@ async def load_compact_resource_reader(
     tables_by_root = binding_by_field.get("tables")
     if not isinstance(tables_by_root, Mapping) or not all(root in tables_by_root for root in _REQUIRED_TABLE_ROOTS):
         return None
+    verifier_cls = _native_compact_verifier_class() if include_native_verifier else None
+    native_verifier = verifier_cls() if verifier_cls is not None else None
     tokens_relation = storage_relation(schema_name, tables_by_root[compact_layout.REFERENCE_TOKENS_ROOT]["name"])
-    token_json_by_id = await _fetch_token_json_by_id(connection, tokens_relation, dataset_id, max_tokens, batch_size)
+    token_json_by_id = await _fetch_token_json_by_id(
+        connection, tokens_relation, dataset_id, max_tokens, batch_size, native_verifier=native_verifier
+    )
     if token_json_by_id is None:
         return None
     is_v2 = payload_format == compact_payload.COMPACT_V2_FORMAT
+    sets_relation = storage_relation(schema_name, tables_by_root["resource_reference_sets"]["name"])
+    if is_v2 and native_verifier is not None:
+        if not await _has_loaded_native_reference_sets(connection, sets_relation, dataset_id, native_verifier):
+            native_verifier = None
     return CompactResourceReader(
         schema_name=schema_name,
         resource_name=tables_by_root[generic_storage.RESOURCE]["name"],
@@ -634,8 +876,9 @@ async def load_compact_resource_reader(
         output_aliases=storage_relation(schema_name, tables_by_root["resource_output_aliases"]["name"]),
         body_blocks=storage_relation(schema_name, tables_by_root["resource_body_blocks"]["name"]),
         shared_bodies=storage_relation(schema_name, tables_by_root[compact_layout.SHARED_BODY_ROOT]["name"]),
-        reference_sets=storage_relation(schema_name, tables_by_root["resource_reference_sets"]["name"]),
+        reference_sets=sets_relation,
         token_json_by_id=token_json_by_id,
+        native_verifier=native_verifier,
     )
 
 
@@ -757,7 +1000,9 @@ async def run_frozen_direct_content_proof(
     index_coordinates = (index_table.get("schema", policy.schema), index_table["name"])
     if verify_payload_hashes:
         coordinates = (policy.schema, document["tables"][generic_storage.RESOURCE]["name"])
-        compact_reader = await load_compact_resource_reader(reader.connection, policy.schema, document, dataset_id)
+        compact_reader = await load_compact_resource_reader(
+            reader.connection, policy.schema, document, dataset_id, include_native_verifier=True
+        )
     else:
         coordinates = index_coordinates
         compact_reader = None

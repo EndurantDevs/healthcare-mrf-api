@@ -48,6 +48,7 @@ pub mod normalize;
 mod npi_identifier;
 pub mod output;
 pub mod progress;
+pub mod provider_directory_compact_proof;
 pub mod provider_directory_projection;
 pub mod provider_directory_proof;
 pub mod provider_directory_rows;
