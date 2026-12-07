@@ -2178,3 +2178,153 @@ def test_exact_count_transient_failure_fails_open_and_preserves_deadline(monkeyp
     assert err is None and cover_count is None and uncovered_ids == candidate_ids
     dl_uncovered, dl_count, dl_err = asyncio.run(_check(time.monotonic() - 1.0))
     assert dl_uncovered is None and dl_count is None and dl_err is not None and dl_err.is_deadline
+
+
+def _stored_bcbs_mi_candidate(source_ids: object) -> object:
+    return source_storage._StoredCandidate(
+        identity={"dataset_id": "pdds_test", "metadata": {"source_ids": source_ids, "selected_resources": []}},
+        resource_hash_contract="semantic_content_v4",
+        semantic_projection_as_of="2026-12-05",
+    )
+
+
+def _synthetic_conflicting_org_observations() -> list[dict[str, object]]:
+    import json
+
+    from process.provider_directory_organization_hash import canonical_organization_payload
+
+    first_org = canonical_organization_payload(
+        {
+            "resource_id": "organization-1",
+            "name": "Example Clinic",
+            "active": True,
+            "npi": 1111111112,
+            "type_codes": [{"code": "prvgrp", "display": "Provider Group", "system": None}],
+        }
+    )
+    second_org = canonical_organization_payload(
+        {**first_org, "npi": 2222222224, "type_codes": [{"code": "fac", "display": "Facility", "system": None}]}
+    )
+    return [
+        {
+            "dataset_id": "pdds_test",
+            "resource_type": "Organization",
+            "resource_id": "organization-1",
+            "payload_hash": directory.resource_payload_sha256_for_contract(
+                payload_by_field, "semantic_content_v4", resource_type="Organization"
+            ),
+            "payload_json": json.dumps(payload_by_field),
+            "acquired_resource_sha256": None,
+        }
+        for payload_by_field in (first_org, second_org)
+    ]
+
+
+def test_bcbs_mi_live_candidate_keeps_latest_observation_on_replay(monkeypatch):
+    """Keep the newest observation for BCBS Michigan live candidates while failing closed elsewhere."""
+    from types import SimpleNamespace
+
+    from process import provider_directory_generic_source_completion as completion
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    live_candidate = SimpleNamespace(
+        source_ids=(SOURCE_ID,),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base=f"{BASE}/"),
+    )
+    unrelated = SimpleNamespace(
+        source_ids=("pdfhir_unrelated",),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base="https://other.example.test/fhir"),
+    )
+    missing_ctx = SimpleNamespace(
+        source_ids=(SOURCE_ID,),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=None,
+    )
+    assert completion._uses_latest_observation_merge(directory, live_candidate) is True
+    assert completion._uses_latest_observation_merge(directory, unrelated) is False
+    assert completion._uses_latest_observation_merge(directory, missing_ctx) is False
+
+    _, merge = completion._resource_callbacks(directory, live_candidate)
+    for resource_type in ("Organization", "Practitioner", "Location", "PractitionerRole"):
+        earlier_by_field = {
+            "resource_type": resource_type,
+            "resource_id": "id-1",
+            "payload_hash": "a" * 64,
+            "payload_json": {},
+        }
+        later_by_field = {
+            "resource_type": resource_type,
+            "resource_id": "id-1",
+            "payload_hash": "b" * 64,
+            "payload_json": {},
+        }
+        assert merge(earlier_by_field, later_by_field) is later_by_field
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: True)
+    assert completion._uses_latest_observation_merge(directory, live_candidate) is False
+
+
+def test_bcbs_mi_stored_candidate_merge_policy(monkeypatch):
+    """Allow authenticated BCBS Michigan _StoredCandidate bindings and reject spoofed or mixed ones."""
+    from types import SimpleNamespace
+
+    from process import provider_directory_generic_source_completion as completion
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    stored_candidate = _stored_bcbs_mi_candidate([SOURCE_ID])
+    assert completion._uses_latest_observation_merge(directory, stored_candidate) is True
+
+    class _StoredSubclass(source_storage._StoredCandidate):
+        pass
+
+    spoofed_subclass = _StoredSubclass(
+        identity={"dataset_id": "pdds_test", "metadata": {"source_ids": [SOURCE_ID], "selected_resources": []}},
+        resource_hash_contract="semantic_content_v4",
+        semantic_projection_as_of="2026-12-05",
+    )
+    spoofed_obj = SimpleNamespace(
+        identity={"dataset_id": "pdds_test", "metadata": {"source_ids": [SOURCE_ID]}},
+        resource_hash_contract="semantic_content_v4",
+        checkpoint_context=None,
+    )
+    medica_id = directory.source_selection.medica.SOURCE_ID
+    for rejected in (
+        spoofed_subclass,
+        spoofed_obj,
+        _stored_bcbs_mi_candidate([]),
+        _stored_bcbs_mi_candidate(["pdfhir_unrelated"]),
+        _stored_bcbs_mi_candidate([SOURCE_ID, medica_id]),
+    ):
+        assert completion._uses_latest_observation_merge(directory, rejected) is False
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: True)
+    assert completion._uses_latest_observation_merge(directory, stored_candidate) is False
+
+
+def test_bcbs_mi_stored_candidate_reduces_conflicting_organizations(monkeypatch):
+    """Reduce conflicting Organization observations to the latest row for a BCBS Michigan _StoredCandidate."""
+    from process import provider_directory_generic_source_adapters as adapters
+    from process import provider_directory_generic_source_completion as completion
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    observations = _synthetic_conflicting_org_observations()
+
+    async def _stream():
+        for row in observations:
+            yield row
+
+    prepare, merge = adapters._family_callbacks(directory, _stored_bcbs_mi_candidate([SOURCE_ID]))
+
+    async def _collect():
+        return [
+            row async for row in adapters._reduced_rows(_stream(), dataset_id="pdds_test", prepare=prepare, merge=merge)
+        ]
+
+    reduced = asyncio.run(_collect())
+    assert len(reduced) == 1
+    assert reduced[0]["payload_hash"] == observations[-1]["payload_hash"]
