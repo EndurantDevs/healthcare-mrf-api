@@ -711,6 +711,131 @@ async def test_load_compact_resource_reader_respects_token_cap(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_load_compact_resource_reader_batches_keyset_pages():
+    """Stream tokens in bounded keyset pages, enforce exact token cap, and omit duplicate text map."""
+    from process import provider_directory_compact_reader as compact_reader
+
+    assert compact_reader.MAX_IN_MEMORY_REFERENCE_TOKENS == 5_000_000
+    binding_by_field = {**_prepared_transition_document_by_field(), "payload_format": "provider-directory-compact-v2"}
+    all_rows = [
+        {"token_id": 1, "reference_text": "Organization/net-1"},
+        {"token_id": 2, "reference_text": "HealthcareService/svc-2"},
+        {"token_id": 3, "reference_text": "https://example.test/fhir"},
+        {"token_id": 4, "reference_text": "HealthcareService/svc-4"},
+    ]
+
+    def _paged_conn(source_rows):
+        queries = []
+
+        async def _fetch(sql, *args):
+            queries.append((sql, args))
+            if "token_id>$2" in sql:
+                after_id, limit = args[1], args[2]
+                return [row for row in source_rows if row["token_id"] > after_id][:limit]
+            return source_rows[: args[1]]
+
+        return SimpleNamespace(fetch=_fetch), queries
+
+    exact_conn, exact_queries = _paged_conn(all_rows)
+    reader = await compact_reader.load_compact_resource_reader(
+        exact_conn, "source_schema", binding_by_field, "ds-2", max_tokens=4, batch_size=2
+    )
+    assert reader is not None
+    assert reader.token_text_by_id is None
+    assert len(reader.token_json_by_id) == 4
+    assert len(exact_queries) == 3
+
+    over_conn, _ = _paged_conn(all_rows)
+    assert (
+        await compact_reader.load_compact_resource_reader(
+            over_conn, "source_schema", binding_by_field, "ds-2", max_tokens=3, batch_size=2
+        )
+        is None
+    )
+
+    short_conn, short_queries = _paged_conn(all_rows[:3])
+    short_reader = await compact_reader.load_compact_resource_reader(
+        short_conn, "source_schema", binding_by_field, "ds-2", max_tokens=5, batch_size=2
+    )
+    assert short_reader is not None and len(short_reader.token_json_by_id) == 3 and len(short_queries) == 2
+
+    empty_conn, _ = _paged_conn([])
+    empty_reader = await compact_reader.load_compact_resource_reader(
+        empty_conn, "source_schema", binding_by_field, "ds-2", max_tokens=2, batch_size=2
+    )
+    assert empty_reader is not None and empty_reader.token_json_by_id == {}
+
+
+def test_compact_resource_reader_caches_v2_url_prefix_and_sets():
+    """Decode compact-v2 URL prefixes lazily from token_json_by_id and cache encoded reference sets safely."""
+    import json
+
+    from process import provider_directory_compact_reader as compact_reader
+
+    reader = compact_reader.CompactResourceReader(
+        schema_name="source_schema",
+        resource_name="pdgs_b_r",
+        dataset_id="ds-2",
+        is_v2=True,
+        output_aliases='"source_schema"."pdgs_b_oa"',
+        body_blocks='"source_schema"."pdgs_b_rb"',
+        shared_bodies='"source_schema"."pdgs_b_sb"',
+        reference_sets='"source_schema"."pdgs_b_rs"',
+        token_json_by_id={
+            2: '"HealthcareService/svc-2"',
+            3: '"https://example.test/fhir"',
+            4: '"HealthcareService/svc-4"',
+        },
+    )
+    base_row_by_field = {
+        "dataset_id": "ds-2",
+        "resource_type": "PractitionerRole",
+        "resource_id": "role-1",
+        "payload_hash": "c" * 64,
+        "acquired_resource_sha256": None,
+        "restore_resource_id": False,
+        "url_prefix_token_id": 3,
+        "url_restore_mask": 1,
+        "service_field_state": 2,
+        "network_field_state": 0,
+        "service_set_id": 10,
+        "network_set_id": None,
+        "payload_text": "{}",
+        "provenance_json": "{}",
+        "service_token_ids": [2, 4],
+        "network_token_ids": None,
+    }
+    assert reader.assemble_row(base_row_by_field, payload_key="payload_json_text") is not None
+    second = reader.assemble_row({**base_row_by_field, "resource_id": "role-2"}, payload_key="payload_json_text")
+    assert second is not None
+    assert json.loads(second["payload_json_text"]) == {
+        "resource_url": "https://example.test/fhir/PractitionerRole/role-2",
+        "healthcare_service_refs": ["HealthcareService/svc-2", "HealthcareService/svc-4"],
+    }
+    assert reader._url_prefix_by_id == {3: "https://example.test/fhir"}
+    assert 10 in reader._encoded_set_by_id
+    for patch_by_field in (
+        {"url_prefix_token_id": None},
+        {"url_prefix_token_id": 99},
+        {"service_token_ids": None},
+        {"service_set_id": 11, "service_token_ids": [99]},
+    ):
+        assert reader.assemble_row({**base_row_by_field, **patch_by_field}, payload_key="payload_json_text") is None
+    assert 11 not in reader._encoded_set_by_id
+
+
+def test_store_bounded_clears_before_exceeding_capacity():
+    """Clear bounded compact-reader lookup caches once full so memory stays capped."""
+    from process import provider_directory_compact_reader as compact_reader
+
+    bounded_by_id: dict[int, str] = {}
+    compact_reader._store_bounded(bounded_by_id, 1, "one", 2)
+    compact_reader._store_bounded(bounded_by_id, 2, "two", 2)
+    compact_reader._store_bounded(bounded_by_id, 3, "three", 2)
+    assert bounded_by_id == {3: "three"}
+
+
+@pytest.mark.asyncio
 async def test_frozen_reader_pool_scope_drives_parallel_tasks_and_ordered_map():
     """Drive Stage 3 parallel task and ordered-map execution via frozen_reader_pool_scope without Database."""
     opened_workers = []

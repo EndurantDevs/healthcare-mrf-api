@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 try:
@@ -20,7 +20,10 @@ from process import provider_directory_compact_payload as compact_payload
 from process import provider_directory_compact_source_storage as compact_layout
 from process import provider_directory_generic_source_storage as generic_storage
 
-MAX_IN_MEMORY_REFERENCE_TOKENS = 2_000_000
+MAX_IN_MEMORY_REFERENCE_TOKENS = 5_000_000
+_TOKEN_LOAD_BATCH_SIZE = 100_000
+_MAX_URL_PREFIX_CACHE_ENTRIES = 4_096
+_MAX_ENCODED_SET_CACHE_ENTRIES = 65_536
 UNSET_COMPACT_READER = object()
 _SHARD_REBUILD_READER: ContextVar[Any | None] = ContextVar(
     "provider_directory_shard_rebuild_compact_reader", default=None
@@ -238,6 +241,12 @@ def _splice_json_objects(left_text: str, right_text: str) -> str:
     return f"{left_text[:-1]},{right_text[1:]}"
 
 
+def _store_bounded(cache_by_id: dict[int, str], key: int, value: str, max_entries: int) -> None:
+    if len(cache_by_id) >= max_entries:
+        cache_by_id.clear()
+    cache_by_id[key] = value
+
+
 def _encode_token_list(token_ids: list[int] | None, token_json_by_id: Mapping[int, str]) -> str | None:
     if token_ids is None:
         return None
@@ -291,6 +300,8 @@ class CompactResourceReader:
     reference_sets: str
     token_json_by_id: Mapping[int, str]
     token_text_by_id: Mapping[int, str] | None = None
+    _url_prefix_by_id: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
+    _encoded_set_by_id: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
 
     def is_matching_target(self, dataset_id: str, resource_relation: tuple[str, str] | None) -> bool:
         """Report whether this reader targets the requested dataset and output relation."""
@@ -304,6 +315,7 @@ class CompactResourceReader:
                 "SELECT a.dataset_id,a.resource_type,a.resource_id,a.payload_hash,"
                 "a.acquired_resource_sha256,a.restore_resource_id,a.url_prefix_token_id,"
                 "a.url_restore_mask,a.service_field_state,a.network_field_state,"
+                "a.service_set_id,a.network_set_id,"
                 "sb.bodies[a.shared_body_ordinal + 1] AS payload_text,"
                 "CASE WHEN a.block_ordinal<0 THEN '{}' ELSE pb.bodies[a.body_ordinal + 1] END AS provenance_json,"
                 "ss.token_ids AS service_token_ids,ns.token_ids AS network_token_ids "
@@ -389,6 +401,46 @@ class CompactResourceReader:
             + f' ORDER BY a.resource_type COLLATE "C",a.resource_id COLLATE "C" LIMIT ${param_index}'
         )
 
+    def _resolve_url_prefix(self, token_id: int | None) -> str | None:
+        if token_id is None:
+            return None
+        if self.token_text_by_id is not None:
+            return self.token_text_by_id.get(token_id)
+        cached = self._url_prefix_by_id.get(token_id)
+        if cached is not None:
+            return cached
+        encoded = self.token_json_by_id.get(token_id)
+        if encoded is None:
+            return None
+        decoded = str(json.loads(encoded))
+        _store_bounded(self._url_prefix_by_id, token_id, decoded, _MAX_URL_PREFIX_CACHE_ENTRIES)
+        return decoded
+
+    def _has_appended_v2_token_field(
+        self,
+        parts: list[str],
+        field_name: str,
+        field_state: int,
+        set_id: int | None,
+        token_ids: list[int] | None,
+    ) -> bool:
+        if field_state == 0:
+            return True
+        if field_state == 1:
+            parts.append(f'"{field_name}":null')
+            return True
+        if token_ids is None:
+            return False
+        encoded = self._encoded_set_by_id.get(set_id) if set_id is not None else None
+        if encoded is None:
+            encoded = _encode_token_list(token_ids, self.token_json_by_id)
+            if encoded is None:
+                return False
+            if set_id is not None:
+                _store_bounded(self._encoded_set_by_id, set_id, encoded, _MAX_ENCODED_SET_CACHE_ENTRIES)
+        parts.append(f'"{field_name}":{encoded}')
+        return True
+
     def _v2_addition_parts(self, raw_record: Mapping[str, Any]) -> list[str] | None:
         parts: list[str] = []
         resource_id = raw_record["resource_id"]
@@ -396,7 +448,7 @@ class CompactResourceReader:
             parts.append(f'"resource_id":{_encode_json_value(resource_id)}')
         url_mask = raw_record["url_restore_mask"]
         if url_mask:
-            prefix = (self.token_text_by_id or {}).get(raw_record["url_prefix_token_id"])
+            prefix = self._resolve_url_prefix(raw_record["url_prefix_token_id"])
             if prefix is None:
                 return None
             encoded_url = _encode_json_value(f"{prefix}/{raw_record['resource_type']}/{resource_id}")
@@ -404,19 +456,21 @@ class CompactResourceReader:
                 parts.append(f'"resource_url":{encoded_url}')
             if url_mask & 2:
                 parts.append(f'"fhir_self_url":{encoded_url}')
-        is_service_ok = _has_appended_token_field(
+        service_set_id = raw_record["service_set_id"] if "service_set_id" in raw_record else None
+        network_set_id = raw_record["network_set_id"] if "network_set_id" in raw_record else None
+        is_service_ok = self._has_appended_v2_token_field(
             parts,
             "healthcare_service_refs",
             raw_record["service_field_state"],
+            service_set_id,
             raw_record["service_token_ids"],
-            self.token_json_by_id,
         )
-        is_network_ok = is_service_ok and _has_appended_token_field(
+        is_network_ok = is_service_ok and self._has_appended_v2_token_field(
             parts,
             "network_refs",
             raw_record["network_field_state"],
+            network_set_id,
             raw_record["network_token_ids"],
-            self.token_json_by_id,
         )
         return parts if is_network_ok else None
 
@@ -512,6 +566,43 @@ class CompactResourceReader:
         return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor, len(raw_records)
 
 
+async def _fetch_token_json_by_id(
+    connection: Any,
+    tokens_relation: str,
+    dataset_id: str,
+    max_tokens: int,
+    batch_size: int,
+) -> dict[int, str] | None:
+    effective_batch_size = max(1, int(batch_size))
+    token_json_by_id: dict[int, str] = {}
+    after_token_id: int | None = None
+    while True:
+        batch_limit = min(effective_batch_size, max_tokens + 1 - len(token_json_by_id))
+        if after_token_id is None:
+            token_rows = await connection.fetch(
+                f"SELECT token_id,reference_text FROM {tokens_relation} WHERE dataset_id=$1 ORDER BY token_id LIMIT $2",
+                dataset_id,
+                batch_limit,
+            )
+        else:
+            token_rows = await connection.fetch(
+                f"SELECT token_id,reference_text FROM {tokens_relation} "
+                "WHERE dataset_id=$1 AND token_id>$2 ORDER BY token_id LIMIT $3",
+                dataset_id,
+                after_token_id,
+                batch_limit,
+            )
+        if not token_rows:
+            return token_json_by_id
+        if len(token_json_by_id) + len(token_rows) > max_tokens:
+            return None
+        for token_row in token_rows:
+            token_json_by_id[token_row["token_id"]] = _encode_json_value(token_row["reference_text"])
+        if len(token_rows) < batch_limit:
+            return token_json_by_id
+        after_token_id = token_rows[-1]["token_id"]
+
+
 async def load_compact_resource_reader(
     connection: Any,
     schema_name: str,
@@ -519,6 +610,7 @@ async def load_compact_resource_reader(
     dataset_id: str,
     *,
     max_tokens: int = MAX_IN_MEMORY_REFERENCE_TOKENS,
+    batch_size: int = _TOKEN_LOAD_BATCH_SIZE,
 ) -> CompactResourceReader | None:
     """Load an in-memory reference-token map when a prepared compact layout qualifies."""
     if not isinstance(binding_by_field, Mapping) or not hasattr(connection, "fetch"):
@@ -530,20 +622,10 @@ async def load_compact_resource_reader(
     if not isinstance(tables_by_root, Mapping) or not all(root in tables_by_root for root in _REQUIRED_TABLE_ROOTS):
         return None
     tokens_relation = storage_relation(schema_name, tables_by_root[compact_layout.REFERENCE_TOKENS_ROOT]["name"])
-    token_rows = await connection.fetch(
-        f"SELECT token_id,reference_text FROM {tokens_relation} WHERE dataset_id=$1 ORDER BY token_id LIMIT $2",
-        dataset_id,
-        max_tokens + 1,
-    )
-    if len(token_rows) > max_tokens:
+    token_json_by_id = await _fetch_token_json_by_id(connection, tokens_relation, dataset_id, max_tokens, batch_size)
+    if token_json_by_id is None:
         return None
     is_v2 = payload_format == compact_payload.COMPACT_V2_FORMAT
-    token_json_by_id = {
-        token_row["token_id"]: _encode_json_value(token_row["reference_text"]) for token_row in token_rows
-    }
-    token_text_by_id = (
-        {token_row["token_id"]: token_row["reference_text"] for token_row in token_rows} if is_v2 else None
-    )
     return CompactResourceReader(
         schema_name=schema_name,
         resource_name=tables_by_root[generic_storage.RESOURCE]["name"],
@@ -554,7 +636,6 @@ async def load_compact_resource_reader(
         shared_bodies=storage_relation(schema_name, tables_by_root[compact_layout.SHARED_BODY_ROOT]["name"]),
         reference_sets=storage_relation(schema_name, tables_by_root["resource_reference_sets"]["name"]),
         token_json_by_id=token_json_by_id,
-        token_text_by_id=token_text_by_id,
     )
 
 
