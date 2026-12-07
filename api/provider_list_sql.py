@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import BigInteger, bindparam, column, func, literal_column, select, table, text
 from sqlalchemy.dialects.postgresql import ARRAY
 
+from api.address_score_filter import address_score_filter_sql
 from api.address_source_filter import address_source_filter_sql
 from api.custom_import_provider_sql import ProviderImportQuery, merge_native_params
 from api.network_address_scope import (
@@ -188,27 +189,52 @@ def _provider_list_phone_candidate_limit(
     )
 
 
+def _phone_address_qualifier_sql(
+    alias: str,
+    min_address_sources: int,
+    min_address_score: int,
+    is_score_explicit: bool,
+) -> str:
+    """Return combined source-count and address-score SQL predicates for phone lookups."""
+    parts = [address_source_filter_sql(alias, min_address_sources)] if min_address_sources else []
+    if min_address_score:
+        parts.append(
+            address_score_filter_sql(
+                alias, min_address_score, explicit=is_score_explicit, allow_null=not is_score_explicit
+            )
+        )
+    return " AND ".join(parts)
+
+
 def _address_phone_candidates_cte(
     address_table_sql: str,
     *,
     is_bounded: bool = True,
     editions=(),
     min_address_sources: int = 0,
+    min_address_score: int = 0,
+    min_address_score_explicit: bool = False,
 ) -> str | None:
     """Return indexed phone candidates, including current directory evidence."""
 
     if not _is_unified_address_table(address_table_sql) or is_scoped_address_relation(address_table_sql):
         return None
     direct_phone = _address_phone_digits_filter("phone_address", address_table_sql)
-    if min_address_sources:
-        direct_phone += " AND " + address_source_filter_sql("phone_address", min_address_sources)
+    direct_qualifier = _phone_address_qualifier_sql(
+        "phone_address", min_address_sources, min_address_score, min_address_score_explicit
+    )
+    if direct_qualifier:
+        direct_phone += f" AND {direct_qualifier}"
     service_types = ", ".join(f"'{location_type}'" for location_type in GEO_SERVICE_LOCATION_TYPES)
     phone_candidate_rows_cte = _PHONE_CANDIDATE_ROWS_CTE.format(
         address_table_sql=address_table_sql,
         service_types=service_types,
         direct_phone=direct_phone,
     )
-    if min_address_sources:
+    qualifying_sql = _phone_address_qualifier_sql(
+        "qualifying_address", min_address_sources, min_address_score, min_address_score_explicit
+    )
+    if qualifying_sql:
         phone_candidate_rows_cte = phone_candidate_rows_cte.replace(
             "AND dataset_resource.resource_id = overlay.resource_id",
             "AND dataset_resource.resource_id = overlay.resource_id "
@@ -216,7 +242,7 @@ def _address_phone_candidates_cte(
             f"WHERE qualifying_address.type IN ({service_types}) "
             "AND COALESCE(qualifying_address.npi, qualifying_address.inferred_npi) = overlay.npi "
             "AND qualifying_address.address_key = overlay.address_key "
-            f"AND {address_source_filter_sql('qualifying_address', min_address_sources)})",
+            f"AND {qualifying_sql})",
         )
     candidate_limit_clause = "LIMIT :candidate_limit" if is_bounded else ""
     return named_source_data_sql(
@@ -232,7 +258,13 @@ def _address_phone_candidates_cte(
     )
 
 
-def _address_phone_candidates_lateral_from(address_table_sql: str, alias: str, min_address_sources: int = 0) -> str:
+def _address_phone_candidates_lateral_from(
+    address_table_sql: str,
+    alias: str,
+    min_address_sources: int = 0,
+    min_address_score: int = 0,
+    min_address_score_explicit: bool = False,
+) -> str:
     exact_phone = _address_phone_digits_filter("candidate_address", address_table_sql)
     service_location = _provider_list_address_type_clause(
         "candidate_address",
@@ -242,6 +274,13 @@ def _address_phone_candidates_lateral_from(address_table_sql: str, alias: str, m
     source_filter = (
         f" AND {address_source_filter_sql('candidate_address', min_address_sources)}" if min_address_sources else ""
     )
+    if min_address_score:
+        source_filter += " AND " + address_score_filter_sql(
+            "candidate_address",
+            min_address_score,
+            explicit=min_address_score_explicit,
+            allow_null=not min_address_score_explicit,
+        )
     return f"""
           FROM phone_candidates AS phone_match
      LEFT JOIN phone_provider_directory_evidence AS phone_evidence
@@ -380,6 +419,7 @@ _OTHER_ZIP_PAGE_FILTERS = (
     "display_name",
     "codes",
     "min_address_sources",
+    "min_address_score",
     "plan_network",
     "has_insurance",
     "phone_digits",
@@ -719,6 +759,7 @@ def _provider_page_access(
         "address_site_key",
         "npi",
         "min_address_sources",
+        "min_address_score",
         "procedure_codes_input",
         "medication_codes_input",
     )

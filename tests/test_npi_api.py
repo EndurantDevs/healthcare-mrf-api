@@ -458,7 +458,70 @@ def test_provider_directory_overlay_keeps_old_current_dataset_during_replacement
     assert "resource.resource_type = overlay.resource_type" in sql
     assert "resource.resource_id = overlay.resource_id" in sql
     assert "dataset.run_id = overlay.last_seen_run_id" in sql
+    assert "dataset.published_at" in sql
+    assert "entity_address_result_generation" not in sql
     assert "ORDER BY dataset.created_at" not in sql
+
+
+def test_provider_directory_overlay_excludes_datasets_superseded_by_unified_generation():
+    sql = npi_module._provider_directory_overlay_query_sql(
+        {"lat", "long"},
+        exclude_superseded_by_unified=True,
+    )
+
+    assert "FROM mrf.entity_address_result_generation AS unified_gen" in sql
+    assert "unified_gen.singleton IS TRUE" in sql
+    assert "unified_gen.published_at IS NOT NULL" in sql
+    assert "(dataset.published_at AT TIME ZONE 'UTC') <= unified_gen.published_at" in sql
+
+
+@pytest.mark.asyncio
+async def test_provider_directory_overlay_fetch_applies_unified_watermark_when_serving_unified(monkeypatch):
+    captured_sql_statements: list[str] = []
+
+    class FakeResult:
+        def all(self):
+            return []
+
+    async def fake_table_columns(table_name, **_kwargs):
+        if table_name == "entity_address_result_generation":
+            return {"singleton", "published_at"}
+        return {"lat", "long"}
+
+    async def fake_execute(stmt, **_kwargs):
+        captured_sql_statements.append(str(stmt))
+        return FakeResult()
+
+    monkeypatch.setenv(npi_module.ADDRESS_SERVING_SOURCE_ENV, npi_module.ADDRESS_SERVING_SOURCE_UNIFIED)
+    monkeypatch.setattr(npi_module, "_is_table_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(npi_module, "_table_columns", fake_table_columns)
+    monkeypatch.setattr(npi_module, "_execute_stmt", fake_execute)
+
+    await npi_module._fetch_provider_directory_address_overlay(1234567890)
+    assert "entity_address_result_generation AS unified_gen" in captured_sql_statements[0]
+
+    captured_sql_statements.clear()
+    monkeypatch.setenv(npi_module.ADDRESS_SERVING_SOURCE_ENV, npi_module.ADDRESS_SERVING_SOURCE_LEGACY)
+    await npi_module._fetch_provider_directory_address_overlay(1234567890)
+    assert "entity_address_result_generation" not in captured_sql_statements[0]
+
+
+def test_merge_duplicate_address_preserves_date_added_and_last_seen_at():
+    base_by_field = {
+        "address_key": "00000000-0000-0000-0000-000000000001",
+        "address_sources": ["provider_directory_fhir"],
+        "date_added": None,
+        "last_seen_at": None,
+    }
+    duplicate_by_field = {
+        "address_key": "00000000-0000-0000-0000-000000000001",
+        "address_sources": ["nppes", "provider_directory_fhir"],
+        "date_added": "2026-05-01",
+        "last_seen_at": "2026-11-30 00:00:00",
+    }
+    npi_module._merge_duplicate_address(base_by_field, duplicate_by_field)
+    assert base_by_field["date_added"] == "2026-05-01"
+    assert base_by_field["last_seen_at"] == "2026-11-30 00:00:00"
 
 
 def test_validate_section_filters_requires_classification_or_codes():

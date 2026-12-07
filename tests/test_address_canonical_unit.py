@@ -1669,6 +1669,35 @@ def test_entity_address_unified_sql_carries_address_key(monkeypatch):
     _assert_unified_address_sql_contract(enrich_sql, insert_sql, materialize_sql, monkeypatch)
 
 
+def test_entity_address_unified_prefers_canonical_rows_over_aliased_rows():
+    """Aliased raw rows lose display-field tie-breaks to non-aliased canonical rows."""
+    raw_sql = entity_address_unified._prepare_raw_stage_sql("mrf", "entity_address_unified_raw")
+    enrich_sql = entity_address_unified._enrich_raw_stage_sql("mrf", "entity_address_unified_raw")
+    unavailable_fields = entity_address_unified._unavailable_archive_fields_sql()
+    keyed_no_archive = entity_address_unified._enriched_raw_keyed_cte_sql(archive_available=False)
+    materialize_sql = entity_address_unified._materialize_from_raw_sql(
+        "mrf",
+        "entity_address_unified_stage",
+        "entity_address_unified_raw",
+    )
+    direct_sql = entity_address_unified._direct_materialize_aggregated_cte_sql(
+        "checksum",
+        "ARRAY[]::varchar[] AS source_record_ids",
+    )
+
+    assert "address_is_aliased boolean NOT NULL DEFAULT false" in raw_sql
+    assert "active_alias.source_address_key IS NOT NULL" in enrich_sql
+    assert "IS DISTINCT FROM archive_row.address_key" in enrich_sql
+    assert ") AS address_is_aliased" in enrich_sql
+    assert "COALESCE(a.address_is_aliased, false) AS address_is_aliased" in enrich_sql
+    assert "address_is_aliased = k.address_is_aliased" in enrich_sql
+    assert "false AS address_is_aliased" in unavailable_fields
+    assert "false AS address_is_aliased" in keyed_no_archive
+    for field in ("checksum", "first_line", "second_line", "city_name", "state_name", "postal_code", "country_code"):
+        assert f"ARRAY_AGG({field} ORDER BY address_is_aliased ASC, source_priority ASC" in materialize_sql
+    assert "address_is_aliased" not in direct_sql
+
+
 def test_entity_address_unified_can_inline_source_evidence():
     inline_sql = entity_address_unified._materialize_from_raw_sql(
         "mrf",
@@ -1682,6 +1711,20 @@ def test_entity_address_unified_can_inline_source_evidence():
     assert "COALESCE(e.evidence_sources, address_sources" in inline_sql
     assert "COALESCE(e.evidence_record_ids, source_record_ids" in inline_sql
     assert "LEFT JOIN evidence e" in inline_sql
+    assert "WHERE COALESCE(LOWER(agg.type), '') <> 'mail'" in inline_sql
+    assert "ON COALESCE(LOWER(aggregated.type), '') <> 'mail'" in inline_sql
+
+
+def test_entity_address_unified_excludes_mail_rows_from_multi_source_evidence():
+    """Mailing rows must not donate or inherit cross-type source corroboration."""
+    evidence_table = entity_address_unified._evidence_stage_table_name("entity_address_unified_stage")
+    load_sql = entity_address_unified._load_multi_source_evidence_base_sql(
+        "mrf",
+        "entity_address_unified_stage",
+        evidence_table,
+        evidence_shards=8,
+    )
+    assert "AND COALESCE(LOWER(t.type), '') <> 'mail'" in load_sql
 
 
 def test_entity_address_unified_retains_provider_directory_record_ids_when_aggregation_disabled(monkeypatch):
@@ -3537,7 +3580,7 @@ async def test_entity_address_unified_post_publish_serving_indexes_use_live_tabl
     assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS entity_address_unified_idx_npi" in joined
     assert "ON mrf.entity_address_unified (npi)" in joined
     assert "entity_address_unified_idx_geo_bbox" in joined
-    assert "(lat, long) INCLUDE (npi, address_key)" in joined
+    assert "(lat, long) INCLUDE (npi, address_key, confidence_score)" in joined
     assert "entity_address_unified_idx_geo_idx" in joined
     assert "entity_address_unified_idx_geo_taxonomy" in joined
     assert "taxonomy_array public.gist__intbig_ops" in joined
@@ -3998,7 +4041,7 @@ def _assert_unified_address_index_contract(index_by_name):
     )
     assert index_by_name["geo_bbox"] == {
         "index_elements": ("lat", "long"),
-        "include": ("npi", "address_key"),
+        "include": ("npi", "address_key", "confidence_score"),
         "name": "geo_bbox",
         "where": (
             "type IN ('primary', 'secondary', 'practice', 'site') "

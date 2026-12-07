@@ -102,10 +102,16 @@ def _bind_layout_extensions(layout, schema, serving, search):
         )
     if type(search) is dict:
         from process.network_compact_layout import bind_compact_geo_search
+        from process.network_geo_search import CONTRACT as GEO_SEARCH_V2_CONTRACT
 
         bind_compact_geo_search(layout, CompactAddressRelation(schema, search["table_name"]))
         object.__setattr__(layout, "_city_search", serving.get("city_search") is True)
         object.__setattr__(layout, "_network_search", serving.get("network_search") is True)
+        object.__setattr__(
+            layout,
+            "_geo_search_has_address_scores",
+            search.get("contract") == GEO_SEARCH_V2_CONTRACT and search.get("scores_populated", True) is True,
+        )
     if type(serving.get("network_stats")) is dict:
         from process.network_compact_layout import bind_compact_network_stats
         from process.network_stats_contract import SUMMARY_TABLE

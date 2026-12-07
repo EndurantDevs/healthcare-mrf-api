@@ -52,7 +52,7 @@ ADDRESS_ZIP_RESTORE_REQUIRED_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_REQUIRED"
 ADDRESS_ZIP_RESTORE_SHARDS_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_SHARDS"
 CURRENT_ADDRESS_IDENTITY_VERSION = 2
 CURRENT_ADDRESS_IDENTITY_PREFIX = f"v{CURRENT_ADDRESS_IDENTITY_VERSION}"
-CURRENT_ADDRESS_CANON_RULESET_VERSION = 4
+CURRENT_ADDRESS_CANON_RULESET_VERSION = 5
 _RUST_CANON_VERSION_CACHE: dict[str, bool] = {}
 _LATITUDE_COLUMN_CANDIDATES = ("lat", "latitude")
 _LONGITUDE_COLUMN_CANDIDATES = ("long", "lng", "longitude")
@@ -98,6 +98,83 @@ ORDINAL_WORD_MAP = {
     "twentieth": "20",
     "thirtieth": "30",
 }
+CARDINAL_WORD_MAP = {
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "thirteen": "13",
+    "fourteen": "14",
+    "fifteen": "15",
+    "sixteen": "16",
+    "seventeen": "17",
+    "eighteen": "18",
+    "nineteen": "19",
+    "twenty": "20",
+    "thirty": "30",
+}
+INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES = frozenset(
+    {"byp", "expy", "fwy", "hwy", "loop", "rte", "skwy", "spur", "tpke", "trwy"}
+)
+INLINE_UNIT_ROUTE_PREFIX_TOKENS = frozenset(
+    {
+        "alt",
+        "bia",
+        "bus",
+        "business",
+        "cnty",
+        "co",
+        "county",
+        "cr",
+        "farm",
+        "fire",
+        "fm",
+        "forest",
+        "frontage",
+        "fs",
+        "hc",
+        "highway",
+        "hwy",
+        "indian",
+        "interstate",
+        "military",
+        "national",
+        "old",
+        "parish",
+        "pr",
+        "private",
+        "pvt",
+        "ranch",
+        "range",
+        "rm",
+        "route",
+        "rr",
+        "rt",
+        "rte",
+        "rural",
+        "service",
+        "sh",
+        "sr",
+        "st",
+        "state",
+        "svc",
+        "township",
+        "twp",
+        "us",
+    }
+)
+INLINE_UNIT_COMPASS_LETTERS = frozenset({"n", "s", "e", "w"})
+INLINE_UNIT_ALNUM_RE = re.compile(r"^(?:[0-9]{1,5}[a-z]?|[a-z][0-9]{1,5}[a-z]?)$")
+INLINE_UNIT_DIGITS_RE = re.compile(r"^[0-9]{1,5}$")
+INLINE_UNIT_HOUSE_RE = re.compile(r"^[0-9]+[a-z]?$")
 FLOOR_VALUE_PATTERN = "|".join(
     [
         r"[0-9]+(?:st|nd|rd|th)?",
@@ -285,6 +362,64 @@ def _repeated_line2_suffix_decision(l1: str, l2: str) -> _UnitDecision | None:
     return _UnitDecision(unit=unit, street_text=street_text)
 
 
+def _inline_trailing_unit_decision(joined: str) -> _UnitDecision | None:
+    """Split unlabelled trailing inline unit tokens after a non-route street suffix.
+
+    Guards against highway/route numbers (``US 131``, ``M 55``, ``COUNTY RD 12``,
+    ``STATE RD 7``), grid streets (``2965 W 3500 S``), bare trailing compass
+    directionals (``100 MAIN ST E``), and numeric ordinals (``1ST``).
+    """
+    tokens = re.findall(r"[a-z0-9]+", joined)
+    if len(tokens) < 4 or not INLINE_UNIT_HOUSE_RE.match(tokens[0]):
+        return None
+    suffix_idx: int | None = None
+    for idx in range(len(tokens) - 1, 1, -1):
+        mapped = PUB28_STREET_SUFFIX_MAP.get(tokens[idx])
+        if mapped is not None and mapped not in INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES:
+            suffix_idx = idx
+            break
+    if suffix_idx is None:
+        return None
+    if tokens[suffix_idx - 1] in INLINE_UNIT_ROUTE_PREFIX_TOKENS:
+        return None
+    tail_start = suffix_idx + 1
+    if tail_start >= len(tokens):
+        return None
+    if tokens[tail_start] in DIRECTIONAL_TOKENS and tail_start + 1 < len(tokens):
+        tail_start += 1
+    tail = tokens[tail_start:]
+    if not tail or len(tail) > 2:
+        return None
+    if any(tok in PUB28_UNIT_DESIGNATOR_MAP or tok in STREET_SUFFIX_TOKENS for tok in tail):
+        return None
+    unit = ""
+    if len(tail) == 1:
+        t0 = tail[0]
+        if NUMERIC_ORDINAL_RE.match(t0) or ORDINAL_H_TYPO_RE.match(t0):
+            return None
+        if len(t0) == 1 and t0.isascii() and t0.isalpha():
+            if t0 in INLINE_UNIT_COMPASS_LETTERS:
+                return None
+            unit = t0
+        elif INLINE_UNIT_ALNUM_RE.match(t0):
+            unit = t0
+    else:
+        t0, t1 = tail
+        if INLINE_UNIT_DIGITS_RE.match(t0) and len(t1) == 1 and t1.isascii() and t1.isalpha():
+            unit = f"{t0}{t1}"
+        elif (
+            len(t0) == 1
+            and t0.isascii()
+            and t0.isalpha()
+            and t0 not in INLINE_UNIT_COMPASS_LETTERS
+            and INLINE_UNIT_DIGITS_RE.match(t1)
+        ):
+            unit = f"{t0}{t1}"
+    if not unit:
+        return None
+    return _UnitDecision(unit=unit, street_text=f" {' '.join(tokens[:tail_start])} ")
+
+
 def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
     l1 = (line1 or "").lower()
     l2 = (line2 or "").lower()
@@ -322,6 +457,15 @@ def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
     return _UnitDecision(unit="", street_text=joined)
 
 
+def _premise_unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
+    decision = _unit_decision(line1, line2)
+    if not decision.unit:
+        inline = _inline_trailing_unit_decision(decision.street_text)
+        if inline is not None:
+            return inline
+    return decision
+
+
 def _street_token_norm(value: str) -> str:
     token = re.sub(r"[^a-z0-9]", "", value.lower())
     if not token:
@@ -350,6 +494,12 @@ def _street_token_norm_context(token: str, index: int, tokens: list[str]) -> str
     if not cleaned:
         return ""
     next_token = tokens[index + 1] if index + 1 < len(tokens) else ""
+    next_cleaned = re.sub(r"[^a-z0-9]", "", next_token.lower())
+    if next_cleaned == "mile":
+        if cleaned in CARDINAL_WORD_MAP:
+            return CARDINAL_WORD_MAP[cleaned]
+        if cleaned in ORDINAL_WORD_MAP:
+            return ORDINAL_WORD_MAP[cleaned]
     if _is_street_suffix_token(next_token):
         if cleaned in ORDINAL_WORD_MAP:
             return ORDINAL_WORD_MAP[cleaned]
@@ -566,6 +716,16 @@ def identity_key_v1(
     )
 
 
+def premise_street_norm(line1: str | None, line2: str | None) -> str | None:
+    """Normalize street text for unit-independent premise keys, stripping unlabelled inline units."""
+    raw = _premise_unit_decision(line1, line2).street_text
+    raw = re.sub(r"\bp\s*\.?\s*o\s*\.?\s*box\b", " pobox ", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\bpob\b", " pobox ", raw, flags=re.IGNORECASE)
+    tokens = re.findall(r"[a-z0-9]+", raw.lower())
+    joined = "".join(_normalized_street_tokens(tokens))
+    return joined or None
+
+
 def premise_identity_key_v1(
     first_line: str | None,
     second_line: str | None,
@@ -575,7 +735,7 @@ def premise_identity_key_v1(
     country: str | None = "US",
 ) -> str | None:
     """Build a unit-independent canonical premise identity string."""
-    street = street_norm(first_line, second_line)
+    street = premise_street_norm(first_line, second_line)
     state_value = state_code(state)
     zip_value = zip5_norm(zip_code)
     country_value = country_code(country)

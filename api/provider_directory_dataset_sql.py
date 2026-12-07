@@ -305,7 +305,7 @@ def directory_current_dataset_ctes_sql(schema: str) -> str:
       GROUP BY dataset.endpoint_id
         HAVING COUNT(*) = 1
     ), current_datasets AS MATERIALIZED (
-        SELECT dataset.endpoint_id, dataset.dataset_id,
+        SELECT dataset.endpoint_id, dataset.dataset_id, dataset.published_at,
                COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id)::varchar AS run_id
           FROM {schema}.provider_directory_endpoint_dataset AS dataset
           JOIN current_endpoint_counts AS current_endpoint

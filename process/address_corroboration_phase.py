@@ -1,0 +1,573 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Stage orchestration for V5 cross-payer address corroboration and evidence shards."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from process import address_corroboration_rust_runner as payer_corroboration_rust
+from process import address_corroboration_scoring as payer_corroboration
+from process import entity_address_batch as address_batches
+from process import entity_address_candidate_preparation as candidate_preparation
+from process import entity_address_preparation_admission as preparation_admission
+
+
+@dataclass(frozen=True)
+class PayerCorroborationCallbacks:
+    """Host helpers supplied by ``entity_address_unified`` for stage execution."""
+
+    is_env_enabled: Callable[[str, bool], bool]
+    env_int: Callable[..., int]
+    has_table: Callable[[str, str], Awaitable[bool]]
+    has_table_column: Callable[[str, str, str], Awaitable[bool]]
+    run_sql_phase: Callable[..., Awaitable[int | None]]
+    record_phase_timing: Callable[[dict[str, Any], str, float, int | None], None]
+    default_evidence_shards: int
+    default_evidence_concurrency: int
+    database: Any
+
+
+@dataclass(frozen=True)
+class PayerCorroborationRequest:
+    """Target schema, stage table, and run metadata for corroboration scoring."""
+
+    db_schema: str
+    stage_table: str
+    available_by_name: dict[str, bool]
+    affected_group_table: str | None
+    context_by_key: dict[str, Any]
+    run_id: str | None
+
+
+@dataclass(frozen=True)
+class _CorroborationAvailability:
+    has_overlay: bool
+    has_source: bool
+    has_dataset: bool
+    has_archive: bool
+    has_mrf_evidence: bool
+    has_mrf_year: bool
+    has_registry: bool
+    has_hospital: bool
+    overlay_physical: str
+    archive_physical: str
+    has_overlay_premise: bool
+    has_eligible_col: bool
+    has_credit_table: bool
+    has_source_stats_table: bool
+    has_global_logit_col: bool
+    has_building_key_col: bool
+
+
+@dataclass(frozen=True)
+class _CorroborationRuntime:
+    shards: int
+    concurrency: int
+    is_unlogged: bool
+    corrob_table: str
+
+
+def _evidence_keyed_cte_sql(db_schema: str, evidence_table: str, evidence_shard: int) -> str:
+    return f"""
+    WITH keyed AS MATERIALIZED (
+        SELECT
+            location_key,
+            entity_type,
+            entity_id,
+            address_key,
+            street_key,
+            city_key,
+            state_key,
+            zip_key,
+            country_key,
+            address_sources,
+            source_record_ids
+          FROM {db_schema}.{evidence_table}
+         WHERE evidence_shard = {int(evidence_shard)}
+    ),"""
+
+
+def _evidence_sources_cte_sql() -> str:
+    return """
+    source_evidence AS (
+        SELECT
+            k.entity_type,
+            k.entity_id,
+            k.address_key,
+            k.street_key,
+            k.city_key,
+            k.state_key,
+            k.zip_key,
+            k.country_key,
+            ARRAY_REMOVE(ARRAY_AGG(DISTINCT src.src ORDER BY src.src), NULL)::varchar[] AS evidence_sources
+          FROM keyed AS k
+          LEFT JOIN LATERAL unnest(COALESCE(k.address_sources, ARRAY[]::varchar[])) AS src(src) ON TRUE
+         GROUP BY
+            k.entity_type,
+            k.entity_id,
+            k.address_key,
+            k.street_key,
+            k.city_key,
+            k.state_key,
+            k.zip_key,
+            k.country_key
+    ),"""
+
+
+def _evidence_records_cte_sql() -> str:
+    return """
+    record_evidence AS (
+        SELECT
+            k.entity_type,
+            k.entity_id,
+            k.address_key,
+            k.street_key,
+            k.city_key,
+            k.state_key,
+            k.zip_key,
+            k.country_key,
+            ARRAY_REMOVE(ARRAY_AGG(DISTINCT rid.rid ORDER BY rid.rid), NULL)::varchar[] AS evidence_record_ids
+          FROM keyed AS k
+          LEFT JOIN LATERAL unnest(COALESCE(k.source_record_ids, ARRAY[]::varchar[])) AS rid(rid) ON TRUE
+         GROUP BY
+            k.entity_type,
+            k.entity_id,
+            k.address_key,
+            k.street_key,
+            k.city_key,
+            k.state_key,
+            k.zip_key,
+            k.country_key
+    )"""
+
+
+def _evidence_update_sql(db_schema: str, evidence_table: str) -> str:
+    return f"""
+    UPDATE {db_schema}.{evidence_table} AS e
+       SET evidence_sources = COALESCE(se.evidence_sources, ARRAY[]::varchar[]),
+           evidence_record_ids = COALESCE(re.evidence_record_ids, ARRAY[]::varchar[])
+      FROM source_evidence AS se
+      LEFT JOIN record_evidence AS re
+        ON re.entity_type = se.entity_type
+       AND re.entity_id = se.entity_id
+       AND re.address_key IS NOT DISTINCT FROM se.address_key
+       AND re.street_key IS NOT DISTINCT FROM se.street_key
+       AND re.city_key IS NOT DISTINCT FROM se.city_key
+       AND re.state_key IS NOT DISTINCT FROM se.state_key
+       AND re.zip_key IS NOT DISTINCT FROM se.zip_key
+       AND re.country_key IS NOT DISTINCT FROM se.country_key
+      JOIN keyed AS k
+        ON se.entity_type = k.entity_type
+       AND se.entity_id = k.entity_id
+       AND se.address_key IS NOT DISTINCT FROM k.address_key
+       AND se.street_key IS NOT DISTINCT FROM k.street_key
+       AND se.city_key IS NOT DISTINCT FROM k.city_key
+       AND se.state_key IS NOT DISTINCT FROM k.state_key
+       AND se.zip_key IS NOT DISTINCT FROM k.zip_key
+       AND se.country_key IS NOT DISTINCT FROM k.country_key
+     WHERE e.location_key = k.location_key;
+    """
+
+
+def build_evidence_shard_sql(db_schema: str, evidence_table: str, evidence_shard: int) -> str:
+    """Build SQL that aggregates one multi-source address evidence shard."""
+    return "".join(
+        (
+            _evidence_keyed_cte_sql(db_schema, evidence_table, evidence_shard),
+            _evidence_sources_cte_sql(),
+            _evidence_records_cte_sql(),
+            _evidence_update_sql(db_schema, evidence_table),
+        )
+    )
+
+
+async def _is_table_readable(
+    db_schema: str,
+    table_name: str,
+    callbacks: PayerCorroborationCallbacks,
+    *,
+    is_literal: bool = True,
+) -> bool:
+    """Verify table existence and SELECT privilege when running under an admitted restricted role."""
+    if preparation_admission._ADMISSION.get() is None:
+        return await callbacks.has_table(db_schema, table_name)
+
+    physical = table_name if is_literal else candidate_preparation.table_name(table_name)
+    return bool(
+        await preparation_admission.read_scalar(
+            callbacks.database,
+            "SELECT CASE WHEN to_regclass(:relation) IS NULL THEN false "
+            "ELSE has_table_privilege(current_user, to_regclass(:relation), 'SELECT') END;",
+            relation=f'"{db_schema}"."{physical}"',
+        )
+    )
+
+
+async def _is_available_readable(
+    request: PayerCorroborationRequest,
+    logical_name: str,
+    physical_name: str,
+    callbacks: PayerCorroborationCallbacks,
+) -> bool:
+    if not request.available_by_name.get(logical_name):
+        return False
+    return preparation_admission._ADMISSION.get() is None or await _is_table_readable(
+        request.db_schema, physical_name, callbacks, is_literal=True
+    )
+
+
+async def _resolve_corroboration_availability(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+) -> _CorroborationAvailability:
+    db_schema = request.db_schema
+    overlay_physical = candidate_preparation.table_name("provider_directory_address_overlay")
+    archive_physical = candidate_preparation.table_name("address_archive_v2")
+    has_overlay = await _is_available_readable(
+        request, "provider_directory_address_overlay", overlay_physical, callbacks
+    )
+    has_source = await _is_available_readable(
+        request, "provider_directory_source", "provider_directory_source", callbacks
+    )
+    has_dataset = has_source and await _is_available_readable(
+        request, "provider_directory_endpoint_dataset", "provider_directory_endpoint_dataset", callbacks
+    )
+    has_archive = await _is_available_readable(request, "address_archive_v2", archive_physical, callbacks)
+    has_hospital = await _is_available_readable(
+        request, "provider_enrollment_hospital", "provider_enrollment_hospital", callbacks
+    )
+    has_mrf_evidence = await _is_table_readable(db_schema, "mrf_address_evidence", callbacks)
+    has_registry = (
+        has_mrf_evidence
+        and await _is_table_readable(db_schema, "company_registry", callbacks)
+        and await _is_table_readable(db_schema, "company_group_registry", callbacks)
+        and await _is_table_readable(db_schema, "registry_company_group_assertion", callbacks)
+        and await _is_table_readable(db_schema, "registry_issuer_company_assertion", callbacks)
+    )
+    return _CorroborationAvailability(
+        has_overlay=has_overlay,
+        has_source=has_source,
+        has_dataset=has_dataset,
+        has_archive=has_archive,
+        has_mrf_evidence=has_mrf_evidence,
+        has_mrf_year=has_mrf_evidence and await callbacks.has_table_column(db_schema, "mrf_address_evidence", "year"),
+        has_registry=has_registry,
+        has_hospital=has_hospital,
+        overlay_physical=overlay_physical,
+        archive_physical=archive_physical,
+        has_overlay_premise=has_overlay
+        and await callbacks.has_table_column(db_schema, "provider_directory_address_overlay", "premise_key"),
+        has_eligible_col=has_source
+        and await callbacks.has_table_column(db_schema, "provider_directory_source", "corroboration_eligible"),
+        has_credit_table=await _is_table_readable(db_schema, "npi_building_payer_credit", callbacks),
+        has_source_stats_table=await _is_table_readable(db_schema, "address_corroboration_source_stats", callbacks),
+        has_global_logit_col=await callbacks.has_table_column(db_schema, request.stage_table, "global_logit"),
+        has_building_key_col=await callbacks.has_table_column(db_schema, request.stage_table, "building_key"),
+    )
+
+
+def _resolve_rust_binary(
+    callbacks: PayerCorroborationCallbacks,
+    availability: _CorroborationAvailability,
+) -> Any:
+    if preparation_admission._ADMISSION.get() is not None:
+        return None
+    is_rust_enabled = (
+        callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", True)
+        and availability.has_global_logit_col
+        and availability.has_building_key_col
+    )
+    return payer_corroboration.resolve_rust_scorer_binary() if is_rust_enabled else None
+
+
+async def _run_rust_corroboration(
+    rust_binary: Any,
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    availability: _CorroborationAvailability,
+    runtime: _CorroborationRuntime,
+) -> None:
+    started = time.monotonic()
+    rust_config = payer_corroboration_rust.RustCorroborationConfig(
+        has_overlay=availability.has_overlay,
+        has_source=availability.has_source,
+        has_dataset=availability.has_dataset,
+        has_eligible_column=availability.has_eligible_col,
+        has_overlay_premise=availability.has_overlay_premise,
+        has_mrf_evidence=availability.has_mrf_evidence,
+        has_mrf_year=availability.has_mrf_year,
+        has_registry=availability.has_registry,
+        has_hospital=availability.has_hospital,
+        has_credit_table=availability.has_credit_table,
+        has_source_stats_table=availability.has_source_stats_table,
+        overlay_table=availability.overlay_physical,
+        affected_group_table=request.affected_group_table,
+        is_unlogged=runtime.is_unlogged,
+        shards=runtime.shards,
+    )
+    report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
+        rust_binary,
+        request.db_schema,
+        request.stage_table,
+        rust_config,
+    )
+    callbacks.record_phase_timing(
+        request.context_by_key,
+        "entity-address-unified rust v5 payer corroboration",
+        time.monotonic() - started,
+        int(report_by_field.get("total_stage_rows") or 0),
+    )
+
+
+async def _load_corroboration_pairs(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    availability: _CorroborationAvailability,
+    runtime: _CorroborationRuntime,
+) -> None:
+    if availability.has_overlay:
+        fhir_config = payer_corroboration.FhirCorroborationSqlConfig(
+            shards=runtime.shards,
+            has_source_table=availability.has_source,
+            has_dataset_table=availability.has_dataset,
+            has_eligible_column=availability.has_eligible_col,
+            has_overlay_premise_key=availability.has_overlay_premise,
+            affected_group_table=request.affected_group_table,
+            overlay_table=availability.overlay_physical,
+        )
+        await callbacks.run_sql_phase(
+            payer_corroboration.load_fhir_payer_corroboration_sql(
+                request.db_schema, runtime.corrob_table, config=fhir_config
+            ),
+            context=request.context_by_key,
+            run_id=request.run_id,
+            phase="entity-address-unified loading fhir payer corroboration",
+            unit="rows",
+            done=0,
+            total=1,
+            message="loading distinct FHIR payer-building pairs",
+            emit_start=True,
+            emit_done=True,
+        )
+    if availability.has_mrf_evidence:
+        await callbacks.run_sql_phase(
+            payer_corroboration.load_mrf_payer_corroboration_sql(
+                request.db_schema,
+                runtime.corrob_table,
+                shards=runtime.shards,
+                has_archive_table=availability.has_archive,
+                has_registry_tables=availability.has_registry,
+                has_year_column=availability.has_mrf_year,
+                affected_group_table=request.affected_group_table,
+                archive_table=availability.archive_physical,
+            ),
+            context=request.context_by_key,
+            run_id=request.run_id,
+            phase="entity-address-unified loading mrf payer corroboration",
+            unit="rows",
+            done=0,
+            total=1,
+            message="loading distinct ACA MRF payer-building pairs",
+            emit_start=True,
+            emit_done=True,
+        )
+
+
+async def _index_corroboration_pairs(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    runtime: _CorroborationRuntime,
+) -> None:
+    await callbacks.run_sql_phase(
+        payer_corroboration.index_payer_corroboration_table_sql(request.db_schema, runtime.corrob_table),
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase="entity-address-unified indexing payer corroboration",
+        unit="indexes",
+        done=0,
+        total=1,
+        message="indexing payer corroboration work table",
+        emit_start=True,
+        emit_done=True,
+    )
+    await callbacks.run_sql_phase(
+        f"ANALYZE {request.db_schema}.{runtime.corrob_table};",
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase="entity-address-unified analyzing payer corroboration",
+        unit="tables",
+        done=0,
+        total=1,
+        message="analyzing payer corroboration work table",
+        emit_start=True,
+        emit_done=True,
+    )
+
+
+async def _prepare_hospital_buildings(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    availability: _CorroborationAvailability,
+    runtime: _CorroborationRuntime,
+) -> str:
+    hospital_table = payer_corroboration.hospital_buildings_table_name(request.stage_table)
+    await preparation_admission.create_stage_sql(
+        request.db_schema,
+        hospital_table,
+        payer_corroboration.prepare_hospital_buildings_table_sql(
+            request.db_schema,
+            hospital_table,
+            unlogged=runtime.is_unlogged,
+        ),
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase="entity-address-unified preparing hospital buildings",
+        unit="tables",
+        done=0,
+        total=1,
+        message="creating hospital building work table",
+        emit_start=True,
+        emit_done=True,
+    )
+    try:
+        await callbacks.run_sql_phase(
+            payer_corroboration.load_hospital_buildings_table_sql(
+                request.db_schema,
+                hospital_table,
+                has_archive_table=availability.has_archive,
+                archive_table=availability.archive_physical,
+            ),
+            context=request.context_by_key,
+            run_id=request.run_id,
+            phase="entity-address-unified loading hospital buildings",
+            unit="rows",
+            done=0,
+            total=1,
+            message="loading distinct hospital building keys",
+            emit_start=True,
+            emit_done=True,
+        )
+    except BaseException:
+        await preparation_admission.drop_stage(request.db_schema, hospital_table)
+        raise
+    return hospital_table
+
+
+async def _apply_corroboration_shards(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    availability: _CorroborationAvailability,
+    runtime: _CorroborationRuntime,
+    hospital_table: str | None,
+) -> None:
+    async def _apply_shard(remainder: int) -> None:
+        shard_config = payer_corroboration.ShardCorroborationSqlConfig(
+            shards=runtime.shards,
+            shard=remainder,
+            hospital_table=hospital_table,
+            has_source_stats_table=availability.has_source_stats_table,
+            has_global_logit_column=availability.has_global_logit_col,
+            has_building_key_column=availability.has_building_key_col,
+            affected_group_table=request.affected_group_table,
+        )
+        await callbacks.run_sql_phase(
+            payer_corroboration.apply_payer_corroboration_shard_sql(
+                request.db_schema, request.stage_table, runtime.corrob_table, config=shard_config
+            ),
+            context=request.context_by_key,
+            run_id=request.run_id,
+            phase="entity-address-unified applying payer corroboration",
+            unit="shards",
+            done=remainder,
+            total=runtime.shards,
+            message=f"applying payer corroboration shard {remainder + 1}/{runtime.shards}",
+            emit_start=True,
+        )
+
+    if runtime.shards > 1:
+        sem = asyncio.Semaphore(runtime.concurrency)
+
+        async def _guarded(remainder: int) -> None:
+            async with sem:
+                await _apply_shard(remainder)
+
+        await address_batches.gather(*(_guarded(i) for i in range(runtime.shards)))
+    else:
+        await _apply_shard(0)
+
+
+def _build_corroboration_runtime(
+    stage_table: str,
+    callbacks: PayerCorroborationCallbacks,
+) -> _CorroborationRuntime:
+    shards = callbacks.env_int(
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS",
+        callbacks.default_evidence_shards,
+        minimum=1,
+    )
+    concurrency = min(
+        callbacks.env_int(
+            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_CONCURRENCY",
+            callbacks.default_evidence_concurrency,
+            minimum=1,
+        ),
+        shards,
+    )
+    is_unlogged = callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_EVIDENCE_STAGE", True)
+    return _CorroborationRuntime(
+        shards=shards,
+        concurrency=concurrency,
+        is_unlogged=is_unlogged,
+        corrob_table=payer_corroboration.payer_corroboration_table_name(stage_table),
+    )
+
+
+async def run_payer_corroboration_phase(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+) -> None:
+    """Compute building-level cross-payer corroboration and inverse-fanout confidence scores."""
+    if not callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION", True):
+        return
+    if not await callbacks.has_table_column(request.db_schema, request.stage_table, "distinct_payer_count"):
+        return
+
+    runtime = _build_corroboration_runtime(request.stage_table, callbacks)
+    availability = await _resolve_corroboration_availability(request, callbacks)
+    rust_binary = _resolve_rust_binary(callbacks, availability)
+    if rust_binary is not None:
+        await _run_rust_corroboration(rust_binary, request, callbacks, availability, runtime)
+        return
+
+    hospital_table: str | None = None
+    await preparation_admission.create_stage_sql(
+        request.db_schema,
+        runtime.corrob_table,
+        payer_corroboration.prepare_payer_corroboration_table_sql(
+            request.db_schema, runtime.corrob_table, unlogged=runtime.is_unlogged
+        ),
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase="entity-address-unified preparing payer corroboration",
+        unit="tables",
+        done=0,
+        total=1,
+        message="creating payer corroboration work table",
+        emit_start=True,
+        emit_done=True,
+    )
+    try:
+        await _load_corroboration_pairs(request, callbacks, availability, runtime)
+        if availability.has_overlay or availability.has_mrf_evidence:
+            await _index_corroboration_pairs(request, callbacks, runtime)
+        if availability.has_hospital:
+            hospital_table = await _prepare_hospital_buildings(request, callbacks, availability, runtime)
+        await _apply_corroboration_shards(request, callbacks, availability, runtime, hospital_table)
+    finally:
+        if hospital_table is not None:
+            await preparation_admission.drop_stage(request.db_schema, hospital_table)
+        await preparation_admission.drop_stage(request.db_schema, runtime.corrob_table)

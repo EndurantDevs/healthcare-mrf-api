@@ -36,6 +36,7 @@ from db.models import (
     db,
 )
 from db.models import entity_address_unified as address_model
+from process import address_corroboration_phase as payer_corroboration_phase
 from process import cms_npd_typed_address_source as cms_npd_source
 from process import entity_address_aggregation_batch as aggregate_batches
 from process import entity_address_batch as address_batches
@@ -3764,11 +3765,7 @@ def _source_selects(
                 NULL::date AS date_added,
                 NULL::varchar AS place_id,
                 pd.address_key AS address_key,
-                GREATEST(
-                    COALESCE(pd.role_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.provider_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.location_updated_at, TIMESTAMP 'epoch')
-                )::timestamp AS updated_at,
+                COALESCE(pd.role_updated_at, pd.location_updated_at, pd.provider_updated_at)::timestamp AS updated_at,
                 'provider_directory_fhir'::varchar AS address_source,
                 (
                     'provider_directory_fhir:practitioner_role:'
@@ -3869,11 +3866,7 @@ def _source_selects(
                 NULL::date AS date_added,
                 NULL::varchar AS place_id,
                 pd.address_key AS address_key,
-                GREATEST(
-                    COALESCE(pd.affiliation_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.provider_updated_at, TIMESTAMP 'epoch'),
-                    COALESCE(pd.location_updated_at, TIMESTAMP 'epoch')
-                )::timestamp AS updated_at,
+                COALESCE(pd.affiliation_updated_at, pd.location_updated_at, pd.provider_updated_at)::timestamp AS updated_at,
                 'provider_directory_fhir'::varchar AS address_source,
                 (
                     'provider_directory_fhir:organization_affiliation:'
@@ -4599,6 +4592,7 @@ _RAW_STAGE_COLUMNS_SQL = f"""
         address_source varchar,
         source_record_id varchar,
         address_key uuid,
+        address_is_aliased boolean NOT NULL DEFAULT false,
         premise_key uuid,
         archive_identity_version varchar(16) NOT NULL DEFAULT '{ARCHIVE_IDENTITY_VERSION}',
         address_precision varchar(32) NOT NULL DEFAULT 'unknown',
@@ -4895,6 +4889,7 @@ def _available_archive_fields_sql() -> str:
 
     return (
         "a.address_key AS archive_address_key, "
+        "COALESCE(a.address_is_aliased, false) AS address_is_aliased, "
         "a.premise_key, "
         "'v' || COALESCE(a.identity_version, 2)::text AS archive_identity_version, "
         "COALESCE(a.precision, 'unknown') AS address_precision, "
@@ -4933,7 +4928,14 @@ def _available_archive_enrichment_sql(
     )
     archive_join = f"""
           LEFT JOIN LATERAL (
-              SELECT archive_row.*
+              SELECT archive_row.*,
+                     (
+                         active_alias.source_address_key IS NOT NULL
+                         OR (
+                             {computed_address_key} IS NOT NULL
+                             AND {computed_address_key} IS DISTINCT FROM archive_row.address_key
+                         )
+                     ) AS address_is_aliased
                 FROM (VALUES {candidate_values}) AS candidate(address_key, priority)
                 LEFT JOIN {db_schema}.address_alias_v1 AS active_alias
                   ON active_alias.source_address_key = candidate.address_key
@@ -4963,6 +4965,7 @@ def _unavailable_archive_fields_sql() -> str:
 
     return (
         "NULL::uuid AS archive_address_key, "
+        "false AS address_is_aliased, "
         "NULL::uuid AS premise_key, "
         f"'{ARCHIVE_IDENTITY_VERSION}'::varchar AS archive_identity_version, "
         "CASE WHEN r.address_key IS NULL THEN 'unknown' ELSE 'street' END::varchar AS address_precision, "
@@ -5025,6 +5028,7 @@ def _enriched_raw_keyed_cte_sql(*, archive_available: bool) -> str:
             postal_code,
             country_code,
             {"archive_address_key" if archive_available else "source_address_key"} AS address_key,
+            {"address_is_aliased" if archive_available else "false"} AS address_is_aliased,
             premise_key,
             archive_identity_version,
             address_precision,
@@ -5061,6 +5065,7 @@ def _enriched_raw_update_sql(
     return f"""
     UPDATE {db_schema}.{raw_table} r
        SET address_key = k.address_key,
+           address_is_aliased = k.address_is_aliased,
            premise_key = k.premise_key,
            archive_identity_version = k.archive_identity_version,
            address_precision = k.address_precision,
@@ -6809,7 +6814,7 @@ def _raw_materialize_aggregate_identity_sql() -> str:
             bit_or(COALESCE(address_source_mask, 0))::bigint AS address_source_mask,
             MIN(COALESCE(location_confidence_id, 0))::smallint AS location_confidence_id,
             (ARRAY_AGG(base_address_version ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS base_address_version,
-            (ARRAY_AGG(checksum ORDER BY source_priority ASC, updated_at DESC NULLS LAST, LENGTH(COALESCE(first_line, '')) DESC, source_record_id ASC))[1]::bigint AS checksum,
+            (ARRAY_AGG(checksum ORDER BY address_is_aliased ASC, source_priority ASC, updated_at DESC NULLS LAST, LENGTH(COALESCE(first_line, '')) DESC, source_record_id ASC))[1]::bigint AS checksum,
             MAX(npi)::bigint AS npi,
             MAX(inferred_npi)::bigint AS inferred_npi,
             MAX(inference_confidence)::float8 AS inference_confidence,
@@ -6835,12 +6840,12 @@ def _raw_materialize_aggregate_address_sql(
             COALESCE(MAX(plans_network_array), ARRAY[0]::int[])::int[] AS plans_network_array,
             COALESCE(MAX(procedures_array), ARRAY[0]::int[])::int[] AS procedures_array,
             COALESCE(MAX(medications_array), ARRAY[0]::int[])::int[] AS medications_array,
-            (ARRAY_AGG(first_line ORDER BY source_priority ASC, (first_line IS NULL), LENGTH(COALESCE(first_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS first_line,
-            (ARRAY_AGG(second_line ORDER BY source_priority ASC, (second_line IS NULL), LENGTH(COALESCE(second_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS second_line,
-            (ARRAY_AGG(city_name ORDER BY source_priority ASC, (city_name IS NULL), LENGTH(COALESCE(city_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS city_name,
-            (ARRAY_AGG(state_name ORDER BY source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
-            (ARRAY_AGG(postal_code ORDER BY source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
-            (ARRAY_AGG(country_code ORDER BY source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
+            (ARRAY_AGG(first_line ORDER BY address_is_aliased ASC, source_priority ASC, (first_line IS NULL), LENGTH(COALESCE(first_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS first_line,
+            (ARRAY_AGG(second_line ORDER BY address_is_aliased ASC, source_priority ASC, (second_line IS NULL), LENGTH(COALESCE(second_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS second_line,
+            (ARRAY_AGG(city_name ORDER BY address_is_aliased ASC, source_priority ASC, (city_name IS NULL), LENGTH(COALESCE(city_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS city_name,
+            (ARRAY_AGG(state_name ORDER BY address_is_aliased ASC, source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
+            (ARRAY_AGG(postal_code ORDER BY address_is_aliased ASC, source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
+            (ARRAY_AGG(country_code ORDER BY address_is_aliased ASC, source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
             (ARRAY_AGG(telephone_number ORDER BY (telephone_number IS NULL), source_priority ASC, LENGTH(COALESCE(telephone_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS telephone_number,
             (ARRAY_AGG(fax_number ORDER BY (fax_number IS NULL), source_priority ASC, LENGTH(COALESCE(fax_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS fax_number,
             (ARRAY_AGG(phone_number ORDER BY (phone_number IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS phone_number,
@@ -7203,6 +7208,7 @@ def _inline_source_evidence_sql(sql: str) -> str:
           {address_batches.join_sql("agg")}
           LEFT JOIN LATERAL unnest(COALESCE(agg.address_sources, ARRAY[]::varchar[])) AS src(src) ON TRUE
           LEFT JOIN LATERAL unnest(COALESCE(agg.source_record_ids, ARRAY[]::varchar[])) AS rid(rid) ON TRUE
+         WHERE COALESCE(LOWER(agg.type), '') <> 'mail'
          GROUP BY 1,2,3,4,5,6,7,8
     )"""
     sql = sql[:idx] + evidence_cte + sql[idx:]
@@ -7223,7 +7229,8 @@ def _inline_source_evidence_sql(sql: str) -> str:
     joined_keys = _evidence_group_key_exprs("aggregated")
     join_sql = f"""FROM aggregated{address_batches.join_sql("aggregated")}
       LEFT JOIN evidence e
-        ON e.e_entity_type = aggregated.entity_type
+        ON COALESCE(LOWER(aggregated.type), '') <> 'mail'
+       AND e.e_entity_type = aggregated.entity_type
        AND e.e_entity_id = aggregated.entity_id
        AND e.e_address_key IS NOT DISTINCT FROM aggregated.address_key
        AND e.e_street_key IS NOT DISTINCT FROM ({joined_keys["street"]})::varchar
@@ -7313,6 +7320,7 @@ _LOAD_MULTI_SOURCE_EVIDENCE_SQL = """
           FROM {db_schema}.{stage_table} AS t
           {batch_join}
          WHERE t.location_key IS NOT NULL
+           AND COALESCE(LOWER(t.type), '') <> 'mail'
            {affected_filter}
     )
     INSERT INTO {db_schema}.{evidence_table} (
@@ -7375,123 +7383,6 @@ def _load_multi_source_evidence_base_sql(
     )
 
 
-def _multi_source_evidence_keyed_cte_sql(
-    db_schema: str,
-    evidence_table: str,
-    evidence_shard: int,
-) -> str:
-    """Build the selected evidence-shard key CTE."""
-
-    return f"""
-    WITH keyed AS MATERIALIZED (
-        SELECT
-            location_key,
-            entity_type,
-            entity_id,
-            address_key,
-            street_key,
-            city_key,
-            state_key,
-            zip_key,
-            country_key,
-            address_sources,
-            source_record_ids
-          FROM {db_schema}.{evidence_table}
-         WHERE evidence_shard = {int(evidence_shard)}
-    ),"""
-
-
-def _multi_source_evidence_sources_cte_sql() -> str:
-    """Build the source-evidence aggregation CTE."""
-
-    return """
-    source_evidence AS (
-        SELECT
-            k.entity_type,
-            k.entity_id,
-            k.address_key,
-            k.street_key,
-            k.city_key,
-            k.state_key,
-            k.zip_key,
-            k.country_key,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT src.src ORDER BY src.src), NULL)::varchar[] AS evidence_sources
-          FROM keyed AS k
-          LEFT JOIN LATERAL unnest(COALESCE(k.address_sources, ARRAY[]::varchar[])) AS src(src) ON TRUE
-         GROUP BY
-            k.entity_type,
-            k.entity_id,
-            k.address_key,
-            k.street_key,
-            k.city_key,
-            k.state_key,
-            k.zip_key,
-            k.country_key
-    ),"""
-
-
-def _multi_source_evidence_records_cte_sql() -> str:
-    """Build the source-record-evidence aggregation CTE."""
-
-    return """
-    record_evidence AS (
-        SELECT
-            k.entity_type,
-            k.entity_id,
-            k.address_key,
-            k.street_key,
-            k.city_key,
-            k.state_key,
-            k.zip_key,
-            k.country_key,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT rid.rid ORDER BY rid.rid), NULL)::varchar[] AS evidence_record_ids
-          FROM keyed AS k
-          LEFT JOIN LATERAL unnest(COALESCE(k.source_record_ids, ARRAY[]::varchar[])) AS rid(rid) ON TRUE
-         GROUP BY
-            k.entity_type,
-            k.entity_id,
-            k.address_key,
-            k.street_key,
-            k.city_key,
-            k.state_key,
-            k.zip_key,
-            k.country_key
-    )"""
-
-
-def _multi_source_evidence_update_sql(
-    db_schema: str,
-    evidence_table: str,
-) -> str:
-    """Build the evidence-array update from the aggregated CTEs."""
-
-    return f"""
-    UPDATE {db_schema}.{evidence_table} AS e
-       SET evidence_sources = COALESCE(se.evidence_sources, ARRAY[]::varchar[]),
-           evidence_record_ids = COALESCE(re.evidence_record_ids, ARRAY[]::varchar[])
-      FROM source_evidence AS se
-      LEFT JOIN record_evidence AS re
-        ON re.entity_type = se.entity_type
-       AND re.entity_id = se.entity_id
-       AND re.address_key IS NOT DISTINCT FROM se.address_key
-       AND re.street_key IS NOT DISTINCT FROM se.street_key
-       AND re.city_key IS NOT DISTINCT FROM se.city_key
-       AND re.state_key IS NOT DISTINCT FROM se.state_key
-       AND re.zip_key IS NOT DISTINCT FROM se.zip_key
-       AND re.country_key IS NOT DISTINCT FROM se.country_key
-      JOIN keyed AS k
-        ON se.entity_type = k.entity_type
-       AND se.entity_id = k.entity_id
-       AND se.address_key IS NOT DISTINCT FROM k.address_key
-       AND se.street_key IS NOT DISTINCT FROM k.street_key
-       AND se.city_key IS NOT DISTINCT FROM k.city_key
-       AND se.state_key IS NOT DISTINCT FROM k.state_key
-       AND se.zip_key IS NOT DISTINCT FROM k.zip_key
-       AND se.country_key IS NOT DISTINCT FROM k.country_key
-     WHERE e.location_key = k.location_key;
-    """
-
-
 def _insert_multi_source_evidence_shard_sql(
     db_schema: str,
     stage_table: str,
@@ -7503,18 +7394,7 @@ def _insert_multi_source_evidence_shard_sql(
     """Build SQL that aggregates one multi-source evidence shard."""
 
     del stage_table, evidence_shards
-    return "".join(
-        (
-            _multi_source_evidence_keyed_cte_sql(
-                db_schema,
-                evidence_table,
-                evidence_shard,
-            ),
-            _multi_source_evidence_sources_cte_sql(),
-            _multi_source_evidence_records_cte_sql(),
-            _multi_source_evidence_update_sql(db_schema, evidence_table),
-        )
-    )
+    return payer_corroboration_phase.build_evidence_shard_sql(db_schema, evidence_table, evidence_shard)
 
 
 def _index_multi_source_evidence_table_sql(db_schema: str, evidence_table: str) -> str:
@@ -7552,6 +7432,40 @@ def _apply_multi_source_evidence_sql(
                 IS DISTINCT FROM (COALESCE(CARDINALITY(e.evidence_sources), 0) > 1)
        );
     """
+
+
+async def _run_payer_corroboration_phase(
+    db_schema: str,
+    stage_table: str,
+    *,
+    available: dict[str, bool],
+    is_address_canon_available: bool,
+    affected_group_table: str | None,
+    context: dict,
+    run_id: str | None,
+) -> None:
+    """Compute building-level cross-payer corroboration and inverse-fanout confidence scores."""
+    del is_address_canon_available
+    request = payer_corroboration_phase.PayerCorroborationRequest(
+        db_schema=db_schema,
+        stage_table=stage_table,
+        available_by_name=available,
+        affected_group_table=affected_group_table,
+        context_by_key=context,
+        run_id=run_id,
+    )
+    callbacks = payer_corroboration_phase.PayerCorroborationCallbacks(
+        is_env_enabled=_is_env_enabled,
+        env_int=_env_int,
+        has_table=_has_table,
+        has_table_column=_has_table_column,
+        run_sql_phase=_run_sql_phase,
+        record_phase_timing=_record_phase_timing,
+        default_evidence_shards=DEFAULT_EVIDENCE_SHARDS,
+        default_evidence_concurrency=DEFAULT_EVIDENCE_CONCURRENCY,
+        database=db,
+    )
+    await payer_corroboration_phase.run_payer_corroboration_phase(request, callbacks)
 
 
 def _truncate_support_stage_sql(db_schema: str, stage_tables: dict[type, str]) -> str:
@@ -12439,6 +12353,16 @@ async def process_entity_address_unified_data(ctx, task=None):
         else:
             await _apply_evidence_shard(0)
         await preparation_admission.drop_stage(db_schema, evidence_table)
+
+    await _run_payer_corroboration_phase(
+        db_schema,
+        stage_table,
+        available=available_relation_map,
+        is_address_canon_available=is_address_canon_available,
+        affected_group_table=affected_group_table if is_partial_provider_directory_refresh else None,
+        context=context,
+        run_id=run_id,
+    )
 
     node_id = str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None
     cached_support_counts = context.get("support_counts")

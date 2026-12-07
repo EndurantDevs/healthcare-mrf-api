@@ -40,6 +40,71 @@ def test_scope_projection_parses_each_payload_once(select_sql):
     assert scope_projection.PARSED_PAYLOAD_JOIN in projection_sql
 
 
+def test_scope_projection_uses_fhir_meta_last_updated_only_for_updated_at():
+    """Preserve per-resource fhir_meta.lastUpdated in updated_at while keeping observed_at dataset-scoped."""
+    columns_by_name = {column.name: column for column in importer.ProviderDirectoryPractitionerRole.__table__.columns}
+    observed_sql = scope_projection.payload_column_sql(columns_by_name["observed_at"], "parsed.payload_jsonb")
+    updated_sql = scope_projection.payload_column_sql(columns_by_name["updated_at"], "parsed.payload_jsonb")
+
+    assert observed_sql == "COALESCE(dataset.published_at, dataset.validated_at, dataset.created_at)"
+    assert "parsed.payload_jsonb #>> '{fhir_meta,lastUpdated}'" in updated_sql
+    assert "pg_catalog.pg_input_is_valid" in updated_sql
+    assert "AT TIME ZONE 'UTC'" in updated_sql
+    assert "dataset.published_at, dataset.validated_at, dataset.created_at" in updated_sql
+    assert "parsed.payload_jsonb ->" not in updated_sql
+
+
+def test_role_and_affiliation_overlay_timestamps_prefer_link_resource():
+    """Overlay SQL should not let newer Practitioner/Organization edits mask stale role links."""
+    entity_address_unified = importlib.import_module("process.entity_address_unified")
+
+    overlay_sql = importer.provider_directory_address_overlay_insert_sql("mrf", "overlay_stage")
+    component_role_sql = importer._address_overlay_component_insert_sql(
+        "mrf",
+        "overlay_stage",
+        component="practitioner_role",
+    )
+    component_aff_sql = importer._address_overlay_component_insert_sql(
+        "mrf",
+        "overlay_stage",
+        component="organization_affiliation",
+    )
+
+    assert "COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at" in overlay_sql
+    assert (
+        "COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at" in overlay_sql
+    )
+    assert (
+        "COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at" in component_role_sql
+    )
+    assert (
+        "COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at"
+        in component_aff_sql
+    )
+    assert "GREATEST(\n                COALESCE(role.updated_at" not in overlay_sql
+
+    direct_selects = entity_address_unified._source_selects(
+        "mrf",
+        {
+            "provider_directory_practitioner": True,
+            "provider_directory_practitioner_role": True,
+            "provider_directory_organization": True,
+            "provider_directory_organization_affiliation": True,
+            "provider_directory_location": True,
+        },
+        is_address_canon_available=False,
+    )
+    joined_direct = "\n".join(direct_selects)
+    assert (
+        "COALESCE(pd.role_updated_at, pd.location_updated_at, pd.provider_updated_at)::timestamp AS updated_at"
+        in joined_direct
+    )
+    assert (
+        "COALESCE(pd.affiliation_updated_at, pd.location_updated_at, pd.provider_updated_at)::timestamp AS updated_at"
+        in joined_direct
+    )
+
+
 @pytest.mark.asyncio
 async def test_parsed_payload_columns_equal_per_column_casts(monkeypatch):
     """Null, missing, scalar and nested values must project exactly as before."""

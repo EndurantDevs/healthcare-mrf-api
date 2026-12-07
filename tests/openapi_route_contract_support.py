@@ -81,9 +81,23 @@ ROUTE_QUERY_PARAM_ADDITIONS = {
         "include_profile",
         "include_sources",
         "lookup_stored_geocode",
+        "min_address_score",
         "show",
+        "strict_address_score",
         "sync_geocode",
         "view",
+    },
+    # The profile handler delegates query-parameter extraction to _provider_profile_query_args.
+    ("get", "/npi/id/{npi}/profile"): {
+        "categories",
+        "category",
+        "generation_id",
+        "include_evidence",
+        "include_sensitive",
+        "limit",
+        "min_address_score",
+        "offset",
+        "strict_address_score",
     },
     # Registry parsers reject unknown/duplicate fields before reading a snapshot.
     ("get", "/registry/manage/{kind}"): {"limit", "offset", "record_ids", "custom_revision"},

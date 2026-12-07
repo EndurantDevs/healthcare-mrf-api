@@ -26,7 +26,8 @@ async def group_database(monkeypatch):
             "COALESCE(state_name,state_code,'')::varchar AS state_name,postal_code,country_code,"
             "source_record_id::varchar AS location_key,ARRAY[source_record_id]::varchar[] AS source_record_ids,"
             "ARRAY['provider_directory_fhir']::varchar[] AS address_sources,"
-            "NULL::varchar AS city_norm,NULL::varchar AS state_code,NULL::varchar AS zip5 "
+            "NULL::varchar AS city_norm,NULL::varchar AS state_code,NULL::varchar AS zip5,"
+            "'practice'::varchar AS type "
             f"FROM {schema}.provider_directory_address_overlay"
         )
         await database.status(
@@ -89,7 +90,7 @@ async def assert_partial_groups(monkeypatch):
             await database.status(
                 f"INSERT INTO {schema}.entity_address_unified SELECT entity_type,entity_id,npi,address_key,"
                 "'10 Main St',second_line,city_name,state_name,postal_code,country_code,"
-                "'cache-miss',source_record_ids,address_sources,city_norm,state_code,zip5 "
+                "'cache-miss',source_record_ids,address_sources,city_norm,state_code,zip5,type "
                 f"FROM {schema}.entity_address_unified WHERE location_key LIKE :pattern LIMIT 1",
                 pattern="%:one",
             )

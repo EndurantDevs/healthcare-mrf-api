@@ -56,7 +56,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: f43dd4de7cfe99f09b4a244c55cf864f01f9526a
+        ref: 8d60992448e2b21f51d7f357f83b65c58d68e556
         path: ci
         persist-credentials: false
     - name: Install pinned uv

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from process import address_corroboration_scoring as payer_corroboration
 from process import entity_address_preparation_admission as admitted
 from process import provider_directory_generic_source_policy as source
 from process import provider_directory_serving_recovery_receipts as receipts
@@ -39,6 +40,9 @@ def declared_names(native, import_date):
             native._partial_affected_group_table,
             native._affected_live_location_table,
             native._provider_directory_replacement_stage_table_name,
+            payer_corroboration.payer_corroboration_table_name,
+            payer_corroboration.hospital_buildings_table_name,
+            payer_corroboration.score_load_table_name,
         )
     )
     return frozenset(names)

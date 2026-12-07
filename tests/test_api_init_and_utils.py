@@ -82,7 +82,6 @@ def test_init_api_registers_group(monkeypatch):
 
     app = FakeApp()
     init_api(app)
-
     assert calls_by_name["init"] is True
     assert {"http.lifecycle.handle", "http.lifecycle.response"} <= app.listeners.keys()
     assert app.registered is not None
@@ -91,6 +90,7 @@ def test_init_api_registers_group(monkeypatch):
         (init_api.__globals__["require_internal_plan_release_read"], "request"),
         (init_api.__globals__["add_runtime_identity_headers"], "response"),
         (init_api.__globals__["acknowledge_address_source_filter"], "response"),
+        (init_api.__globals__["acknowledge_address_score_filter"], "response"),
         (private_catalog_response, "response"),
     ]
     assert hasattr(app.registered, "blueprints")

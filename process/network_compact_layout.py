@@ -25,10 +25,40 @@ def compact_identifier(name):
     return '"' + name + '"'
 
 
+OPTIONAL_ADDRESS_COLUMN_DEFAULTS: tuple[tuple[str, str], ...] = (
+    ("county_fips", "NULL::text"),
+    ("building_key", "NULL::varchar(128)"),
+    ("global_logit", "NULL::real"),
+    ("confidence_tier", "NULL::smallint"),
+    ("distinct_payer_count", "0::integer"),
+    ("distinct_fhir_payer_count", "0::integer"),
+    ("distinct_mrf_only_payer_count", "0::integer"),
+    ("fhir_payer_credit", "0::numeric(6,2)"),
+    ("mrf_only_payer_credit", "0::numeric(6,2)"),
+    ("is_hospital_facility", "FALSE::boolean"),
+    ("min_payer_npi_location_count", "NULL::integer"),
+)
+
+
 def with_optional_address_county(rows):
     """Use the office's own county_fips, or a typed NULL if its heap predates that column."""
     # PostgreSQL resolves the unqualified county_fips in each inner SELECT against its own heap first.
     return f"SELECT office.* FROM (VALUES (NULL::text)) AS legacy(county_fips) CROSS JOIN LATERAL ({rows}) office"
+
+
+def with_optional_address_columns(rows: str, requested_columns: tuple[str, ...] | None = None) -> str:
+    """Provide typed fallback values for optional address columns absent from older heaps."""
+    requested_names = None if requested_columns is None else frozenset(requested_columns)
+    selected_pairs = tuple(
+        (col_name, default_sql)
+        for col_name, default_sql in OPTIONAL_ADDRESS_COLUMN_DEFAULTS
+        if requested_names is None or col_name in requested_names
+    )
+    if not selected_pairs:
+        return rows
+    values_sql = ",".join(default_sql for _col_name, default_sql in selected_pairs)
+    names_sql = ",".join(compact_identifier(col_name) for col_name, _default_sql in selected_pairs)
+    return f"SELECT office.* FROM (VALUES ({values_sql})) AS legacy({names_sql}) CROSS JOIN LATERAL ({rows}) office"
 
 
 @dataclass(frozen=True)
@@ -72,6 +102,11 @@ class CompactNetworkLayout:
     def geo_search(self):
         """Return an optional verified search pin without changing historical serialization."""
         return getattr(self, "_geo_search", None)
+
+    @property
+    def has_geo_search_address_scores(self) -> bool:
+        """Report whether the bound network_geo_search receipt uses v2 LOO address score columns."""
+        return bool(self.geo_search is not None and getattr(self, "_geo_search_has_address_scores", False))
 
     @property
     def city_search(self):
@@ -205,6 +240,7 @@ def replace_compact_layout_base(layout, base):
         "_slice_contract_version",
         "_has_dict_network_ids",
         "_geo_search",
+        "_geo_search_has_address_scores",
         "_city_search",
         "_network_search",
         "_network_stats_schema",
@@ -218,6 +254,7 @@ def replace_compact_layout_base(layout, base):
 def bind_compact_geo_search_candidate(layout, candidate):
     """Bind an optional receipt after the caller authenticates candidate custody."""
     from process.network_compact_readiness import slice_contract_version
+    from process.network_geo_search import CONTRACT as GEO_SEARCH_V2_CONTRACT
     from process.network_geo_search import geo_search_receipt, geo_search_relation
     from process.network_stats_contract import has_network_stats_state_gin, network_stats_receipt, network_stats_schema
 
@@ -227,16 +264,21 @@ def bind_compact_geo_search_candidate(layout, candidate):
     has_dict_nets = isinstance(serving_obj, dict) and serving_obj.get("office_dict_network_ids") is True
     bind_compact_slice_contract(layout, slice_contract_version(candidate), has_dict_network_ids=has_dict_nets)
     search = geo_search_receipt(candidate)
-    sources = None
+    search_sources = None
     if search is not None:
-        sources = _rotated_search_sources(search["sources"], layout, candidate)
-    bound = bind_compact_geo_search(layout, geo_search_relation(candidate), sources=sources)
+        search_sources = _rotated_search_sources(search["sources"], layout, candidate)
+    bound = bind_compact_geo_search(layout, geo_search_relation(candidate), sources=search_sources)
     if search is not None:
         validation = candidate["validation_json"]
         if isinstance(validation, str):
             validation = json.loads(validation)
         object.__setattr__(bound, "_city_search", validation["serving_readiness"].get("city_search") is True)
         object.__setattr__(bound, "_network_search", validation["serving_readiness"].get("network_search") is True)
+        object.__setattr__(
+            bound,
+            "_geo_search_has_address_scores",
+            search.get("contract") == GEO_SEARCH_V2_CONTRACT and search.get("scores_populated", True) is True,
+        )
     stats_descriptor = network_stats_receipt(candidate)
     return bind_compact_network_stats(
         bound,

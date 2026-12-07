@@ -692,7 +692,7 @@ _POSTGRES_PHONE_PROVIDER_TABLE_STATEMENTS = (
         telephone_number text, phone_number text, formatted_address text,
         location_key text, address_key uuid, premise_key uuid,
         address_precision text, lat double precision, long double precision,
-        source_count integer, independent_source_count integer,
+        source_count integer, confidence_score smallint, independent_source_count integer,
         multi_source_confirmed boolean, address_sources varchar[],
         source_record_ids varchar[], updated_at timestamptz,
         last_seen_at timestamptz, date_added date, entity_name text

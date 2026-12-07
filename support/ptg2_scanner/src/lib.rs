@@ -1,6 +1,7 @@
 //! Library modules for the PTG2 scanner binaries.
 
 pub mod address_canon;
+pub mod address_corroboration;
 pub mod address_evidence_alias;
 pub mod admission_copy_stream;
 pub mod canonical_network_values;
@@ -714,8 +715,34 @@ mod python_api {
         Ok(dict)
     }
 
+    #[pyfunction]
+    #[pyo3(signature = (first_line=None, postal_code=None, fallback_key=None))]
+    fn v5_normalize_building_key(
+        first_line: Option<&str>,
+        postal_code: Option<&str>,
+        fallback_key: Option<&str>,
+    ) -> Option<String> {
+        crate::address_corroboration::normalize_building_key(first_line, postal_code, fallback_key)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (org_name=None, api_base=None, registry_group_name=None))]
+    fn v5_normalize_payer_parent_key(
+        org_name: Option<&str>,
+        api_base: Option<&str>,
+        registry_group_name: Option<&str>,
+    ) -> String {
+        crate::address_corroboration::normalize_payer_parent_key(
+            org_name,
+            api_base,
+            registry_group_name,
+        )
+    }
+
     #[pymodule]
     fn ptg2_address_canon(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(v5_normalize_building_key, m)?)?;
+        m.add_function(wrap_pyfunction!(v5_normalize_payer_parent_key, m)?)?;
         m.add_class::<crate::network_slice_hasher::NetworkSliceRefHasher>()?;
         m.add_class::<crate::network_validation_sample::NetworkValidationSampler>()?;
         m.add_function(wrap_pyfunction!(

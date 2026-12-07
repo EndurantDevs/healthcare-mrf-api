@@ -513,6 +513,18 @@ def is_scoped_address_relation(table_ref):
     )
 
 
+def has_scoped_geo_search_address_scores() -> bool:
+    """Return True when the active network scope publishes v2 LOO score columns on network_geo_search."""
+    scope = _SCOPE.get()
+    return bool(
+        scope is not None
+        and scope.network_ids is not None
+        and scope.legacy_checksums is None
+        and scope.manifest.compact_layout is not None
+        and scope.manifest.compact_layout.has_geo_search_address_scores
+    )
+
+
 def scoped_geo_search_relation_sql(table_ref, *clauses):
     """Use a verified projection only for supported selected-network GEO predicates."""
     scope = _SCOPE.get()
@@ -525,7 +537,7 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         or not is_scoped_address_relation(table_ref)
     ):
         return None
-    from process.network_geo_search import SEARCH_COLUMNS
+    from process.network_geo_search import LEGACY_SEARCH_COLUMNS, SCORE_SEARCH_COLUMNS
 
     used_columns = {
         quoted or unquoted.lower()
@@ -533,7 +545,10 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
             r'(?<!\w)"?a"?\s*\.\s*(?:"([^"]+)"|([a-z_][a-z0-9_]*))', " ".join(clauses), re.IGNORECASE
         )
     }
-    if not used_columns <= set(SEARCH_COLUMNS):
+    allowed_columns = set(LEGACY_SEARCH_COLUMNS)
+    if scope.manifest.compact_layout.has_geo_search_address_scores:
+        allowed_columns.update(SCORE_SEARCH_COLUMNS)
+    if not used_columns <= allowed_columns:
         return None
     relation = scope.manifest.compact_layout.geo_search
     if relation not in scope.manifest.candidate_relation_pins:
