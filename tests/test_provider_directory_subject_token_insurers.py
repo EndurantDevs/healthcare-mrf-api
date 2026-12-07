@@ -2011,3 +2011,124 @@ def test_subject_token_completion_keeps_latest_observation_on_replay(monkeypatch
 
     monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: True)
     assert completion._uses_latest_observation_merge(directory, bridgespan_candidate) is False
+
+
+def _conflicting_org_rows(contract: str) -> tuple[list[dict[str, object]], str]:
+    from process.provider_directory_organization_hash import canonical_organization_payload
+
+    first_org_by_field = canonical_organization_payload(
+        {
+            "resource_id": "organization-1",
+            "name": "Example Org",
+            "active": True,
+            "npi": 1111111112,
+            "type_codes": [{"code": "prvgrp", "display": "Provider Group", "system": None}],
+            "fhir_meta": {"lastUpdated": "2026-12-06T08:00:00.000+00:00", "versionId": "1.0"},
+        }
+    )
+    second_org_by_field = canonical_organization_payload(
+        {
+            **first_org_by_field,
+            "npi": 2222222224,
+            "type_codes": [{"code": "fac", "display": "Facility", "system": None}],
+        }
+    )
+    observation_rows = []
+    for payload_by_field in (first_org_by_field, second_org_by_field):
+        payload_hash = directory.resource_payload_sha256_for_contract(
+            payload_by_field, contract, resource_type="Organization"
+        )
+        observation_rows.append(
+            {
+                "dataset_id": "pdds_test",
+                "resource_type": "Organization",
+                "resource_id": "organization-1",
+                "payload_hash": payload_hash,
+                "payload_json": json.dumps(payload_by_field),
+                "acquired_resource_sha256": None,
+            }
+        )
+    return observation_rows, str(observation_rows[-1]["payload_hash"])
+
+
+@pytest.mark.asyncio
+async def test_stored_subject_token_candidate_uses_latest_observation_in_family_rows(monkeypatch):
+    from process import provider_directory_generic_source_adapters as adapters
+    from process import provider_directory_generic_source_completion as completion
+    from process import provider_directory_generic_source_storage as storage
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    contract = directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
+
+    def stored_candidate(source_ids: list[str]) -> storage._StoredCandidate:
+        identity_by_field = {"dataset_id": "pdds_test", "metadata": {"source_ids": source_ids}}
+        return storage._StoredCandidate(identity_by_field, contract, "2026-12-06")
+
+    bridgespan_stored = stored_candidate([BRIDGESPAN.source_id])
+    assert completion._uses_latest_observation_merge(directory, bridgespan_stored) is True
+    assert completion._uses_latest_observation_merge(directory, stored_candidate(["pdfhir_unrelated"])) is False
+    assert (
+        completion._uses_latest_observation_merge(
+            directory, stored_candidate([BRIDGESPAN.source_id, REGENCE.source_id])
+        )
+        is False
+    )
+    assert completion._uses_latest_observation_merge(directory, stored_candidate([])) is False
+    unauthenticated_candidate = SimpleNamespace(
+        identity={"dataset_id": "pdds_test", "metadata": {"source_ids": [BRIDGESPAN.source_id]}},
+        resource_hash_contract=contract,
+        checkpoint_context=None,
+    )
+    assert completion._uses_latest_observation_merge(directory, unauthenticated_candidate) is False
+
+    org_rows, second_hash = _conflicting_org_rows(contract)
+
+    async def observations():
+        for org_row in org_rows:
+            yield org_row
+
+    prepare, merge = adapters._family_callbacks(directory, bridgespan_stored)
+    reduced_rows = [
+        reduced_row
+        async for reduced_row in completion._reduced_rows(
+            observations(), dataset_id="pdds_test", prepare=prepare, merge=merge
+        )
+    ]
+    assert len(reduced_rows) == 1
+    assert reduced_rows[0]["payload_hash"] == second_hash
+    assert reduced_rows[0]["payload_json"]["npi"] == 2222222224
+
+    strict_prepare, strict_merge = adapters._family_callbacks(directory, stored_candidate(["pdfhir_unrelated"]))
+    with pytest.raises(ValueError, match="provider_directory_organization_identity_payload_conflict"):
+        [
+            reduced_row
+            async for reduced_row in completion._reduced_rows(
+                observations(), dataset_id="pdds_test", prepare=strict_prepare, merge=strict_merge
+            )
+        ]
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: True)
+    assert completion._uses_latest_observation_merge(directory, bridgespan_stored) is False
+
+
+def test_stored_selection_candidates_use_latest_observation(monkeypatch):
+    from process import provider_directory_generic_source_completion as completion
+    from process import provider_directory_generic_source_storage as storage
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    contract = directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
+    for module_name in ("bcbs_ma", "blue_kc", "medica"):
+        source_id = getattr(directory.source_selection, module_name).SOURCE_ID
+        stored = storage._StoredCandidate(
+            {"dataset_id": "pdds_test", "metadata": {"source_ids": [source_id]}}, contract, None
+        )
+        assert completion._uses_latest_observation_merge(directory, stored) is True
+    mixed = storage._StoredCandidate(
+        {
+            "dataset_id": "pdds_test",
+            "metadata": {"source_ids": [BRIDGESPAN.source_id, directory.source_selection.medica.SOURCE_ID]},
+        },
+        contract,
+        None,
+    )
+    assert completion._uses_latest_observation_merge(directory, mixed) is False

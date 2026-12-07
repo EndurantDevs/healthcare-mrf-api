@@ -71,18 +71,51 @@ def _payload(row):
     return value
 
 
+_SELECTION_LATEST_MODULES = ("bcbs_ma", "blue_kc", "medica")
+
+
+def _selection_source_api_base(selection, source_id):
+    for module_name in _SELECTION_LATEST_MODULES:
+        source_module = getattr(selection, module_name, None)
+        if source_module is not None and source_id == getattr(source_module, "SOURCE_ID", None):
+            return source_module.API_BASE
+    subject_token_module = getattr(selection, "subject_token_fhir", None)
+    insurer = subject_token_module.insurer_for_source_id(source_id) if subject_token_module is not None else None
+    return insurer.api_base if insurer is not None else None
+
+
+def _stored_latest_observation_api_base(selection, candidate):
+    """Return the canonical base when a stored candidate binds one latest-observation source."""
+    if selection is None or type(candidate) is not storage._StoredCandidate:
+        return None
+    metadata_by_field = candidate.identity.get("metadata") if isinstance(candidate.identity, dict) else None
+    source_ids = metadata_by_field.get("source_ids") if isinstance(metadata_by_field, dict) else None
+    if not isinstance(source_ids, (list, tuple)) or not source_ids or is_role_repeat_source(source_ids):
+        return None
+    resolved_bases = [_selection_source_api_base(selection, source_id) for source_id in source_ids]
+    if any(api_base is None for api_base in resolved_bases):
+        return None
+    api_base_set = set(resolved_bases)
+    return next(iter(api_base_set)) if len(api_base_set) == 1 else None
+
+
 def _uses_latest_observation_merge(directory, candidate):
     """Keep the latest observation for signed postal completion or cursor replays."""
-    context = getattr(candidate, "checkpoint_context", None)
-    if context is None or is_role_repeat_source(getattr(candidate, "source_ids", None)):
+    if is_role_repeat_source(getattr(candidate, "source_ids", None)):
         return False
-    canonical_base = directory._canonical_base(context.canonical_api_base)
+    selection = getattr(directory, "source_selection", None)
+    context = getattr(candidate, "checkpoint_context", None)
+    raw_api_base = (
+        context.canonical_api_base if context is not None else _stored_latest_observation_api_base(selection, candidate)
+    )
+    if raw_api_base is None:
+        return False
+    canonical_base = directory._canonical_base(raw_api_base)
     for module_name in ("selecthealth", "molina"):
         source_module = getattr(directory, module_name, None)
         if source_module is not None and canonical_base == source_module.API_BASE:
             return True
-    selection = getattr(directory, "source_selection", None)
-    for module_name in ("bcbs_ma", "blue_kc", "medica"):
+    for module_name in _SELECTION_LATEST_MODULES:
         source_module = getattr(selection, module_name, None)
         if source_module is not None and canonical_base == source_module.API_BASE:
             return True
