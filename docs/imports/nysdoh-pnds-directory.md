@@ -8,8 +8,9 @@ Plan-Net resource surface (`Location`, `Organization`, `OrganizationAffiliation`
 
 No account, registration, API key, or egress proxy is required. Downloads run
 directly over verified HTTPS with strict host allow-listing (`api.us.socrata.com`
-for catalog discovery and `health.data.ny.gov` for view metadata and archive
-download).
+for catalog discovery, `health.data.ny.gov` for view metadata and archive entry
+points, and Socrata's `/files/` blob-storage redirect host for presigned archive
+downloads only).
 
 ## Quarterly Edition Discovery and Retry Reuse
 

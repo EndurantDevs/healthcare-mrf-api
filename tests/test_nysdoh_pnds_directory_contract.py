@@ -204,3 +204,20 @@ def test_quarters_etag_members_and_formatting_helpers():
     )
     assert format_phone("518", "555-0142") == "(518) 555-0142"
     assert format_phone("999", "9999999") == ""
+
+
+def test_validated_url_archive_redirect_allowlist():
+    """Permit Socrata presigned blob-storage redirects only for archive /files/ paths."""
+    blob_url = (
+        "https://sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com"
+        "/files/_00000000-0000-0000-0000-000000000001/blob?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    )
+    with pytest.raises(NysdohPndsDirectoryError, match="url_host_forbidden"):
+        validated_url(blob_url)
+    assert validated_url(blob_url, allow_archive_redirect=True) == blob_url
+    bad_path = "https://sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com/other/blob"
+    with pytest.raises(NysdohPndsDirectoryError, match="url_path_invalid"):
+        validated_url(bad_path, allow_archive_redirect=True)
+    other_bucket = "https://other-bucket.s3-fips.us-east-1.amazonaws.com/files/blob"
+    with pytest.raises(NysdohPndsDirectoryError, match="url_host_forbidden"):
+        validated_url(other_bucket, allow_archive_redirect=True)

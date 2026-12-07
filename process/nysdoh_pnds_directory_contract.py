@@ -25,6 +25,12 @@ ENDPOINT_SCOPE = API_BASE.rstrip("/")
 CATALOG_HOST = "api.us.socrata.com"
 PUBLISHER_HOST = "health.data.ny.gov"
 ALLOWED_HOSTS = frozenset({CATALOG_HOST, PUBLISHER_HOST})
+ALLOWED_ARCHIVE_REDIRECT_HOSTS = frozenset(
+    {
+        "sa-core-blob-storage-us-east-1-fedramp-prod.s3-fips.us-east-1.amazonaws.com",
+        "sa-core-blob-storage-us-east-1-fedramp-prod.s3.us-east-1.amazonaws.com",
+    }
+)
 CATALOG_SEARCH_URL = (
     "https://api.us.socrata.com/api/catalog/v1"
     "?search_context=health.data.ny.gov&domains=health.data.ny.gov"
@@ -621,8 +627,8 @@ def normalize_pndsid(raw_pndsid: str) -> str:
     return cleaned.zfill(4) if cleaned.isascii() and cleaned.isdigit() else cleaned
 
 
-def validated_url(raw_url: str) -> str:
-    """Allow only clean HTTPS URLs targeting the Socrata catalog or NYSDOH Open NY host."""
+def validated_url(raw_url: str, *, allow_archive_redirect: bool = False) -> str:
+    """Allow only clean HTTPS URLs targeting allow-listed Socrata or archive blob hosts."""
     require(type(raw_url) is str and bool(raw_url), "nysdoh_pnds_url_invalid")
     require(
         not any(ord(char) <= 32 or ord(char) == 127 for char in raw_url) and "#" not in raw_url,
@@ -630,9 +636,10 @@ def validated_url(raw_url: str) -> str:
     )
     parsed = urlsplit(raw_url)
     host = (parsed.hostname or "").lower()
+    is_allowed_host = host in ALLOWED_HOSTS or (allow_archive_redirect and host in ALLOWED_ARCHIVE_REDIRECT_HOSTS)
     require(
         parsed.scheme == "https"
-        and host in ALLOWED_HOSTS
+        and is_allowed_host
         and parsed.username is None
         and parsed.password is None
         and parsed.port in (None, 443),
@@ -642,7 +649,8 @@ def validated_url(raw_url: str) -> str:
     require(
         "\\" not in decoded_path
         and "//" not in decoded_path
-        and not any(segment in {".", ".."} for segment in decoded_path.split("/")),
+        and not any(segment in {".", ".."} for segment in decoded_path.split("/"))
+        and (host in ALLOWED_HOSTS or decoded_path.startswith("/files/")),
         "nysdoh_pnds_url_path_invalid",
     )
     return raw_url
