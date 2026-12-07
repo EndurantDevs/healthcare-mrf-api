@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
 import re
 from datetime import timedelta
@@ -22,6 +23,7 @@ from process.network_generation_retirement import (
 )
 from process.registry_fhir_catalog_retention import STALE_AFTER, retire_unpublished_fhir_catalog_candidates
 
+_logger = logging.getLogger(__name__)
 DEFAULT_KEEP_RECENT = 2
 DEFAULT_STALE_HOURS = int(STALE_AFTER.total_seconds() // 3600)
 DEFAULT_DRAIN_SECONDS = 30.0
@@ -102,13 +104,19 @@ async def _locked_schema_names(connection: Any, schema_names: list[str]) -> froz
     return frozenset(lock_entry["nspname"] for lock_entry in lock_entries)
 
 
+def _log_deferred_drop(kind: str, target: str, error: Exception) -> None:
+    if isinstance(error, asyncpg.InsufficientPrivilegeError):
+        _logger.warning("Deferred retention drop of %s %s due to insufficient privilege: %s", kind, target, error)
+
+
 async def _has_dropped_table_restrict(connection: Any, schema_name: str, table_name: str) -> bool:
     relation_ref = storage_relation(schema_name, table_name)
     try:
         async with connection.transaction():
             await connection.execute(f"SET LOCAL lock_timeout='{LOCK_TIMEOUT}'")
             await connection.execute(f"DROP TABLE IF EXISTS {relation_ref} RESTRICT")
-    except _DEFERRED_ERRORS:
+    except _DEFERRED_ERRORS as error:
+        _log_deferred_drop("table", relation_ref, error)
         return False
     return True
 
@@ -142,7 +150,8 @@ async def _has_dropped_schema_restrict(connection: Any, schema_name: str) -> boo
         async with connection.transaction():
             await connection.execute(f"SET LOCAL lock_timeout='{LOCK_TIMEOUT}'")
             await _drop_schema_objects_in_tx(connection, schema_name)
-    except _DEFERRED_ERRORS:
+    except _DEFERRED_ERRORS as error:
+        _log_deferred_drop("schema", schema_name, error)
         return False
     return True
 
@@ -648,7 +657,8 @@ async def _has_dropped_orphan_catalog_restrict(connection: Any, schema_name: str
             if await _catalog_control_schemas(connection) != expected_controls:
                 return False
             await _drop_schema_objects_in_tx(connection, schema_name)
-    except _DEFERRED_ERRORS:
+    except _DEFERRED_ERRORS as error:
+        _log_deferred_drop("catalog schema", schema_name, error)
         return False
     return True
 

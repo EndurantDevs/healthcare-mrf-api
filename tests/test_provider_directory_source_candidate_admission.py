@@ -106,3 +106,71 @@ async def test_twin_verification_never_uses_historical_closure(monkeypatch):
     )
     assert selected["dataset_id"] == "previous"
     verify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disposed_candidate_flag_is_stripped_from_blocking_state(monkeypatch):
+    row_by_field = {**candidate(), "disposed_candidate": False}
+    directory = SimpleNamespace(
+        _private_verification_state_sql=lambda relation: relation,
+        _pagination_checkpoint_row_mapping=dict,
+        _is_private_candidate_blocking=lambda item: True,
+        ENDPOINT_DATASET_VALIDATED="validated",
+    )
+    monkeypatch.setattr(admission, "_has_published_candidate", AsyncMock(return_value=False))
+    selected = await admission.locked_private_verification_state(
+        directory, SimpleNamespace(first=AsyncMock(return_value=row_by_field)), "header", {"include_twin_states": False}
+    )
+    assert selected["dataset_id"] == "previous"
+    assert "disposed_candidate" not in selected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_published", [True, False])
+async def test_record_candidate_handoff_allows_disposed_only_when_published(monkeypatch, is_published):
+    from contextlib import asynccontextmanager
+
+    from process import provider_directory_generic_source_completion as completion
+    from process import provider_directory_generic_source_policy as source_policy
+    from process import provider_directory_generic_source_storage as source_storage
+
+    header = candidate("ds-disposed")
+    connection = SimpleNamespace(fetchrow=AsyncMock(return_value=header))
+    publisher = SimpleNamespace(connection=connection, policy=SimpleNamespace(schema="source_schema"))
+
+    @asynccontextmanager
+    async def noop_tx(*_args, **_kwargs):
+        yield publisher
+
+    monkeypatch.setattr(
+        source_policy, "_FACTORY", SimpleNamespace(get=lambda: SimpleNamespace(storage_binding=object()))
+    )
+    monkeypatch.setattr(source_policy, "source_transaction", noop_tx)
+    monkeypatch.setattr(completion, "source_owner_transaction", noop_tx)
+    monkeypatch.setattr(source_storage, "candidate_identity", lambda *_args: {"dataset_id": "ds-disposed"})
+    monkeypatch.setattr(source_storage, "_locked", AsyncMock(return_value={"phase": "disposed"}))
+    monkeypatch.setattr(admission, "_has_published_candidate", AsyncMock(return_value=is_published))
+    prepare = AsyncMock()
+    monkeypatch.setattr(completion, "prepare_generic_source_handoff", prepare)
+    handoffs_by_dataset = {}
+    cand = SimpleNamespace(dataset_id="ds-disposed")
+    directory = SimpleNamespace(db=object())
+
+    if is_published:
+        await completion.record_candidate_handoff(directory, cand, handoffs_by_dataset)
+        assert handoffs_by_dataset == {}
+    else:
+        with pytest.raises(Exception, match="handoff_missing"):
+            await completion.record_candidate_handoff(directory, cand, handoffs_by_dataset)
+    prepare.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("disposed", "expected_blocking"), [(True, False), (False, True)])
+def test_private_verification_treats_disposed_candidate_as_non_blocking(disposed, expected_blocking):
+    import importlib
+
+    directory = importlib.import_module("process.provider_directory_fhir")
+    sql = directory._private_verification_state_sql("private_header")
+    assert "AS disposed_candidate" in sql
+    state_by_field = {**candidate(), "disposed_candidate": disposed}
+    assert directory._is_private_candidate_blocking(state_by_field) is expected_blocking

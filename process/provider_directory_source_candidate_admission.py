@@ -15,6 +15,14 @@ _CANDIDATE_FIELDS = (
 )
 
 
+DISPOSED_PRIVATE_CANDIDATE_SQL = (
+    "(dataset.status = 'validated' AND dataset.is_current = false "
+    "AND dataset.candidate_storage_json->>'phase' = 'disposed' "
+    "AND dataset.candidate_storage_json->'tables' = '{}'::jsonb "
+    "AND COALESCE(dataset.candidate_storage_json->'admission', 'null'::jsonb) = 'null'::jsonb)"
+)
+
+
 async def _has_published_candidate(candidate_by_field):
     if current_source_storage_binding() is None:
         return False
@@ -53,6 +61,7 @@ async def locked_private_verification_state(directory, connection, dataset_ref, 
         if is_blocking:
             for field in ("import_run_id", "has_admission_receipt", "retired_candidate"):
                 state_by_field.pop(field)
+            state_by_field.pop("disposed_candidate", None)
             if not parameters_by_name["include_twin_states"]:
                 state_by_field["publication_metadata_json"] = None
             return state_by_field

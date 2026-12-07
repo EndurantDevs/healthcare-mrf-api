@@ -1219,6 +1219,19 @@ async def _verify_handoff_controls(connection, policy, binding_by_field):
         storage._require(changed is False, "control_snapshot_changed")
 
 
+async def _is_disposed_published_candidate(publisher, dataset_id):
+    """Accept a disposed candidate on replay only when its named edition is published."""
+    from process.provider_directory_source_candidate_admission import _CANDIDATE_FIELDS, _has_published_candidate
+
+    columns = ",".join(_CANDIDATE_FIELDS)
+    header = await publisher.connection.fetchrow(
+        f"SELECT {columns} FROM {storage_relation(publisher.policy.schema, storage.HEADER)} "
+        "WHERE dataset_id=$1 AND status='validated' AND NOT is_current FOR SHARE",
+        dataset_id,
+    )
+    return header is not None and await _has_published_candidate(dict(header))
+
+
 async def record_candidate_handoff(directory, candidate, handoffs):
     """Recover the exact committed candidate on initial completion and resume."""
     from process import provider_directory_generic_source_policy as source
@@ -1229,9 +1242,14 @@ async def record_candidate_handoff(directory, candidate, handoffs):
     async with source.source_transaction(directory.db, isolation="repeatable read"):
         async with source_owner_transaction(directory.db) as publisher:
             binding_by_field = await storage._locked(
-                publisher.connection, publisher.policy, identity, phases=("ready_for_freeze",)
+                publisher.connection, publisher.policy, identity, phases=("ready_for_freeze", "disposed")
             )
             storage._require(binding_by_field is not None, "handoff_missing")
+            if binding_by_field["phase"] == "disposed":
+                storage._require(
+                    await _is_disposed_published_candidate(publisher, candidate.dataset_id), "handoff_missing"
+                )
+                return
             handoff = await prepare_generic_source_handoff(publisher, binding_by_field)
     # The logical document has no producer field; the receipt keeps the acquisition producer beside it.
     receipt_by_field = {
