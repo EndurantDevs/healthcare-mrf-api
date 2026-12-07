@@ -686,3 +686,26 @@ fn source_resource_ids_follow_the_stored_column_bound() {
         );
     }
 }
+
+#[test]
+fn retained_capture_allows_non_fhir_ascii_insurance_plan_ids_only() {
+    for (kind, identity, accepted) in [
+        ("InsurancePlan", "plan-100`", true),
+        ("InsurancePlan", "plan_100", true),
+        ("InsurancePlan", "plan/100", false),
+        ("InsurancePlan", "plan\n100", false),
+        ("Practitioner", "prac-100`", false),
+        ("Organization", "org-100`", false),
+    ] {
+        let document = context(
+            vec![legacy_row(kind, json!({"resource_id": identity}))],
+            "transport_bound_v1",
+            false,
+        );
+        assert_eq!(
+            encode(&input(&document)).is_ok(),
+            accepted,
+            "{kind}/{identity:?}"
+        );
+    }
+}
