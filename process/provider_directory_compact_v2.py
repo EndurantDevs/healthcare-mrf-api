@@ -1256,19 +1256,35 @@ async def _validate_v2_shared_index(connection, sb, si, dataset_id):
             dataset_id,
         )
         storage._require(not has_foreign, "compact_shared_body_changed")
-    # body_hash is unique in the index, so equal counts plus every slot's hash found at that slot is
-    # the same bijection as the slot-key full join, without hashing or sorting 200M slots to temp.
+    # body_hash is unique in the index, so after checking single-dataset isolation and equal row
+    # counts, grouping the index sequentially by shared_block_ordinal and merge-joining it against
+    # sb's primary key checks the exact bijection without 200M random primary-key index lookups or
+    # spilling sb's payload blocks to temp.
     slot_count = await connection.fetchval(
         f"SELECT coalesce(sum(cardinality(bodies)),0) FROM {sb} WHERE dataset_id=$1", dataset_id
     )
     index_count = await connection.fetchval(f"SELECT count(*) FROM {si}")
     storage._require(slot_count == index_count, "compact_shared_body_changed")
-    async with _local_settings(connection, enable_hashjoin="off", enable_mergejoin="off"):
+    async with _local_settings(
+        connection,
+        work_mem="256MB",
+        enable_hashjoin="off",
+        enable_hashagg="off",
+        enable_nestloop="off",
+    ):
         invalid_shared = await connection.fetchval(
-            f"SELECT EXISTS(SELECT FROM {sb} sb CROSS JOIN LATERAL unnest(sb.bodies) WITH ORDINALITY u(body,ord) "
-            f"LEFT JOIN {si} i ON i.dataset_id=$1 AND i.body_hash=sha256(convert_to(u.body,'UTF8')) "
-            "WHERE sb.dataset_id=$1 AND (i.body_hash IS NULL OR i.shared_block_ordinal<>sb.shared_block_ordinal "
-            "OR i.shared_body_ordinal<>(u.ord - 1)::smallint))",
+            "WITH si_blocks AS ("
+            "SELECT shared_block_ordinal,"
+            "array_agg(body_hash ORDER BY shared_body_ordinal) AS hashes,"
+            "array_agg(shared_body_ordinal ORDER BY shared_body_ordinal) AS ords "
+            f"FROM {si} GROUP BY shared_block_ordinal) "
+            f"SELECT count(*)>0 FROM {sb} sb LEFT JOIN si_blocks i USING(shared_block_ordinal) "
+            "WHERE sb.dataset_id=$1 AND (i.shared_block_ordinal IS NULL "
+            "OR i.hashes IS DISTINCT FROM ARRAY("
+            "SELECT sha256(convert_to(u.body,'UTF8')) FROM unnest(sb.bodies) WITH ORDINALITY u(body,ord) "
+            "ORDER BY u.ord) "
+            "OR i.ords IS DISTINCT FROM ARRAY("
+            "SELECT (slot_ordinal - 1)::smallint FROM generate_series(1,cardinality(sb.bodies)) slot_ordinal))",
             dataset_id,
         )
     storage._require(not invalid_shared, "compact_shared_body_changed")

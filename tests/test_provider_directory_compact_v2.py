@@ -461,6 +461,43 @@ async def test_reference_set_validation_keeps_temp_independent_of_alias_count():
     assert "GROUP BY" not in hash_sql
 
 
+@pytest.mark.asyncio
+async def test_shared_index_validation_uses_block_merge_and_restores_settings():
+    """Shared-index validation groups by block ordinal for merge join instead of nested-loop lookups."""
+    from unittest.mock import call
+
+    setting_by_show = {
+        "SHOW work_mem": "64MB",
+        "SHOW enable_hashjoin": "on",
+        "SHOW enable_hashagg": "on",
+        "SHOW enable_nestloop": "on",
+    }
+    connection = AsyncMock()
+    connection.fetchval.side_effect = lambda sql, *args: setting_by_show.get(
+        sql,
+        0 if "sum(cardinality" in sql or ("count(*)" in sql and ">0" not in sql) else False,
+    )
+    await compact_v2._validate_v2_shared_index(connection, '"s"."sb"', '"s"."si"', "dataset")
+    set_config = "SELECT set_config($1,$2,true)"
+    assert connection.execute.await_args_list == [
+        call(set_config, "work_mem", "256MB"),
+        call(set_config, "enable_hashjoin", "off"),
+        call(set_config, "enable_hashagg", "off"),
+        call(set_config, "enable_nestloop", "off"),
+        call(set_config, "work_mem", "64MB"),
+        call(set_config, "enable_hashjoin", "on"),
+        call(set_config, "enable_hashagg", "on"),
+        call(set_config, "enable_nestloop", "on"),
+    ]
+    emitted_sqls = [awaited.args[0] for awaited in connection.fetchval.await_args_list]
+    join_sql = next(sql for sql in emitted_sqls if "WITH si_blocks AS" in sql)
+    assert "GROUP BY shared_block_ordinal" in join_sql
+    assert "SELECT count(*)>0 FROM" in join_sql
+    assert "USING(shared_block_ordinal)" in join_sql
+    assert "WHERE sb.dataset_id=$1" in join_sql
+    assert "SELECT EXISTS(" not in join_sql
+
+
 def test_fhir_canonical_payload_strips_postgres_nuls_without_colliding_keys():
     """Strip PostgreSQL-incompatible NUL values without merging resource IDs or colliding object keys."""
     import importlib

@@ -676,3 +676,37 @@ async def test_compact_v2_membership_and_witness_parity(monkeypatch):
         finally:
             await connection.close()
             await engine.dispose()
+
+
+async def test_v2_shared_index_block_merge_tamper_cases():
+    """Verify block-level shared-index merge catches slot swaps, duplicates, wrong blocks, and missing rows."""
+    async with _v2_storage() as (connection, tables):
+        shared_bodies = tables.relation("shared_bodies")
+        shared_index = tables.relation("shared_body_index")
+        await compact_v2._validate_v2_shared_index(connection, shared_bodies, shared_index, "dataset")
+        async with connection.transaction():
+            await connection.execute(
+                f"INSERT INTO {shared_bodies} VALUES ('dataset', 0, ARRAY['{{\"k\":1}}', '{{\"k\":2}}']), "
+                "('dataset', 1, ARRAY['{\"k\":3}'])"
+            )
+            await connection.execute(
+                f"INSERT INTO {shared_index} SELECT 'dataset', sha256(convert_to(u.body,'UTF8')), "
+                "sb.shared_block_ordinal, (u.ord - 1)::smallint "
+                f"FROM {shared_bodies} sb CROSS JOIN LATERAL unnest(sb.bodies) WITH ORDINALITY u(body, ord)"
+            )
+        await compact_v2._validate_v2_shared_index(connection, shared_bodies, shared_index, "dataset")
+        tamper_statements = (
+            f"UPDATE {shared_index} SET shared_body_ordinal = 1 - shared_body_ordinal WHERE shared_block_ordinal = 0",
+            f"UPDATE {shared_index} SET shared_body_ordinal = 0 WHERE shared_block_ordinal = 0",
+            f"UPDATE {shared_index} SET shared_block_ordinal = 0, shared_body_ordinal = 2 "
+            "WHERE shared_block_ordinal = 1",
+            f"UPDATE {shared_index} SET body_hash = decode(repeat('00', 32), 'hex') WHERE shared_block_ordinal = 1",
+            f"UPDATE {shared_bodies} SET bodies[2] = bodies[1] WHERE shared_block_ordinal = 0",
+            f"DELETE FROM {shared_index} WHERE shared_block_ordinal = 1",
+        )
+        for statement in tamper_statements:
+            async with connection.transaction():
+                await connection.execute(statement)
+                with pytest.raises(candidate.GenericCandidateError, match="compact_shared_body_changed"):
+                    await compact_v2._validate_v2_shared_index(connection, shared_bodies, shared_index, "dataset")
+                await connection.execute("ROLLBACK")
