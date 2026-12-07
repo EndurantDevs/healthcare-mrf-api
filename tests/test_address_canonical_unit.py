@@ -1682,6 +1682,20 @@ def test_entity_address_unified_can_inline_source_evidence():
     assert "COALESCE(e.evidence_sources, address_sources" in inline_sql
     assert "COALESCE(e.evidence_record_ids, source_record_ids" in inline_sql
     assert "LEFT JOIN evidence e" in inline_sql
+    assert "WHERE COALESCE(LOWER(agg.type), '') <> 'mail'" in inline_sql
+    assert "ON COALESCE(LOWER(aggregated.type), '') <> 'mail'" in inline_sql
+
+
+def test_entity_address_unified_excludes_mail_rows_from_multi_source_evidence():
+    """Mailing rows must not donate or inherit cross-type source corroboration."""
+    evidence_table = entity_address_unified._evidence_stage_table_name("entity_address_unified_stage")
+    load_sql = entity_address_unified._load_multi_source_evidence_base_sql(
+        "mrf",
+        "entity_address_unified_stage",
+        evidence_table,
+        evidence_shards=8,
+    )
+    assert "AND COALESCE(LOWER(t.type), '') <> 'mail'" in load_sql
 
 
 def test_entity_address_unified_retains_provider_directory_record_ids_when_aggregation_disabled(monkeypatch):

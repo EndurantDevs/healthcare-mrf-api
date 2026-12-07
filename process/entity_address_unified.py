@@ -7203,6 +7203,7 @@ def _inline_source_evidence_sql(sql: str) -> str:
           {address_batches.join_sql("agg")}
           LEFT JOIN LATERAL unnest(COALESCE(agg.address_sources, ARRAY[]::varchar[])) AS src(src) ON TRUE
           LEFT JOIN LATERAL unnest(COALESCE(agg.source_record_ids, ARRAY[]::varchar[])) AS rid(rid) ON TRUE
+         WHERE COALESCE(LOWER(agg.type), '') <> 'mail'
          GROUP BY 1,2,3,4,5,6,7,8
     )"""
     sql = sql[:idx] + evidence_cte + sql[idx:]
@@ -7223,7 +7224,8 @@ def _inline_source_evidence_sql(sql: str) -> str:
     joined_keys = _evidence_group_key_exprs("aggregated")
     join_sql = f"""FROM aggregated{address_batches.join_sql("aggregated")}
       LEFT JOIN evidence e
-        ON e.e_entity_type = aggregated.entity_type
+        ON COALESCE(LOWER(aggregated.type), '') <> 'mail'
+       AND e.e_entity_type = aggregated.entity_type
        AND e.e_entity_id = aggregated.entity_id
        AND e.e_address_key IS NOT DISTINCT FROM aggregated.address_key
        AND e.e_street_key IS NOT DISTINCT FROM ({joined_keys["street"]})::varchar
@@ -7313,6 +7315,7 @@ _LOAD_MULTI_SOURCE_EVIDENCE_SQL = """
           FROM {db_schema}.{stage_table} AS t
           {batch_join}
          WHERE t.location_key IS NOT NULL
+           AND COALESCE(LOWER(t.type), '') <> 'mail'
            {affected_filter}
     )
     INSERT INTO {db_schema}.{evidence_table} (
