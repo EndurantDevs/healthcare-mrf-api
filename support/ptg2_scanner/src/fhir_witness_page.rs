@@ -50,6 +50,18 @@ pub fn is_source_resource_id(text: &str) -> bool {
     (1..=256).contains(&text.len()) && id_bytes(text)
 }
 
+/// Validate stored witness row ids, allowing printable non-slash ASCII InsurancePlan ids up to 256 bytes.
+pub fn is_source_resource_id_for_kind(kind: &str, text: &str) -> bool {
+    if kind == "InsurancePlan" {
+        return (1..=256).contains(&text.len())
+            && !text.trim().is_empty()
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, 0x20..=0x7e) && byte != b'/');
+    }
+    is_source_resource_id(text)
+}
+
 fn id_bytes(text: &str) -> bool {
     text.bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
@@ -252,7 +264,7 @@ pub fn validate_witness_page(
             return Err("resource_identity");
         }
         if options.validate_ids {
-            if !is_source_resource_id(row.resource_id) {
+            if !is_source_resource_id_for_kind(row.resource_type, row.resource_id) {
                 return Err("resource_identity");
             }
         } else if !row.resource_type.is_ascii() || !row.resource_id.is_ascii() {
@@ -348,9 +360,11 @@ pub fn fold_stored_resource_roots_page(
     let mut families: BTreeMap<String, (Vec<u8>, usize)> = BTreeMap::new();
     let mut line = Vec::with_capacity(128);
     for (index, &(kind, identity, stored_hash)) in rows.iter().enumerate() {
+        let valid_identity = is_fhir_id(identity)
+            || (kind == "InsurancePlan" && is_source_resource_id_for_kind(kind, identity));
         if !kind.is_ascii()
             || !allowed_kinds.contains(kind)
-            || !is_fhir_id(identity)
+            || !valid_identity
             || !is_lower_hex_64(stored_hash)
         {
             return Err("membership_row_changed");
@@ -496,5 +510,79 @@ mod tests {
             &allowed
         )
         .is_err());
+    }
+
+    #[test]
+    fn witness_and_root_helpers_accept_non_fhir_ascii_insurance_plan_ids() {
+        let hash = "c".repeat(64);
+        let plan_id = "plan-100`";
+        let allowed = BTreeSet::from(["InsurancePlan".to_owned(), "Organization".to_owned()]);
+        let options = WitnessValidationOptions {
+            dataset_id: "ds-1",
+            allowed_kinds: Some(&allowed),
+            after: None,
+            check_marker: true,
+            completion_v3: false,
+            validate_ids: true,
+            validate_hashes: true,
+            max_bytes: 8 * 1024 * 1024,
+        };
+        let valid_rows = [WitnessPageRow {
+            dataset_id: "ds-1",
+            resource_type: "InsurancePlan",
+            resource_id: plan_id,
+            payload_hash: &hash,
+            payload_json: r#"{"resource_id":"plan-100`"}"#,
+            acquired_resource_sha256: None,
+        }];
+        let summary = validate_witness_page(&valid_rows, &options).unwrap();
+        assert_eq!(summary.last_type, "InsurancePlan");
+        assert_eq!(summary.last_id, plan_id);
+        assert_eq!(summary.counts.get("InsurancePlan"), Some(&1));
+
+        for (kind, bad_id) in [
+            ("Organization", "org-100`"),
+            ("InsurancePlan", ""),
+            ("InsurancePlan", "   "),
+            ("InsurancePlan", "plan/1"),
+            ("InsurancePlan", "plan\n1"),
+            ("InsurancePlan", "plan\x7f1"),
+            ("InsurancePlan", "plané"),
+        ] {
+            let bad_rows = [WitnessPageRow {
+                dataset_id: "ds-1",
+                resource_type: kind,
+                resource_id: bad_id,
+                payload_hash: &hash,
+                payload_json: "{}",
+                acquired_resource_sha256: None,
+            }];
+            assert_eq!(
+                validate_witness_page(&bad_rows, &options).unwrap_err(),
+                "resource_identity",
+                "expected rejection for {kind}/{bad_id:?}"
+            );
+        }
+        assert!(is_source_resource_id_for_kind(
+            "InsurancePlan",
+            &"p".repeat(256)
+        ));
+        assert!(!is_source_resource_id_for_kind(
+            "InsurancePlan",
+            &"p".repeat(257)
+        ));
+
+        let (root, families) =
+            fold_stored_resource_roots_page(&[("InsurancePlan", r#"plan"1`"#, &hash)], &allowed)
+                .unwrap();
+        assert_eq!(
+            String::from_utf8(root).unwrap(),
+            format!("[\"InsurancePlan\",\"plan\\\"1`\",\"{hash}\"]")
+        );
+        assert_eq!(families["InsurancePlan"].1, 1);
+        assert!(
+            fold_stored_resource_roots_page(&[("Organization", "org-100`", &hash)], &allowed)
+                .is_err()
+        );
     }
 }

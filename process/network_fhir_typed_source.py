@@ -85,7 +85,7 @@ from process.network_fhir_typed_sql import (
     SUBJECT_STREAM_SQL,
 )
 from process.provider_directory_projection_fhir_values import is_valid_npi
-from process.registry_fhir_catalog_extraction import SOURCE_RESOURCE_ID
+from process.registry_fhir_catalog_extraction import is_source_resource_id_for_kind
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _RESOURCE_FIELDS = {
@@ -221,7 +221,7 @@ def _page_rows(page, origin, counts, after):
         )
         kind, identity = resource_row["resource_type"], resource_row["resource_id"]
         require(
-            type(kind) is str and kind in counts and type(identity) is str and SOURCE_RESOURCE_ID.fullmatch(identity),
+            type(kind) is str and kind in counts and is_source_resource_id_for_kind(kind, identity),
             "resource_identity",
         )
         key = kind, identity

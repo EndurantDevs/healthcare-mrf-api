@@ -224,7 +224,10 @@ fn prepare_native_row(
         return PreparedNativeRow::EarlyError(failure("invalid_rows", index));
     }
     if !allowed_families.contains(row.resource_type)
-        || !source_resource_id(row.resource_id)
+        || !crate::fhir_witness_page::is_source_resource_id_for_kind(
+            row.resource_type,
+            row.resource_id,
+        )
         || !is_valid_hex_64(row.payload_hash)
     {
         return PreparedNativeRow::EarlyError(failure("invalid_row", index));
@@ -414,11 +417,6 @@ fn fhir_id(text: &str) -> bool {
     (1..=64).contains(&text.len()) && id_bytes(text)
 }
 
-// Source rows keep publisher ids up to their 256-character column; some exceed FHIR's 64-character limit.
-fn source_resource_id(text: &str) -> bool {
-    (1..=256).contains(&text.len()) && id_bytes(text)
-}
-
 fn id_bytes(text: &str) -> bool {
     text.bytes()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
@@ -578,7 +576,10 @@ impl<'a> Encoder<'a> {
             return Err(failure("invalid_rows", index));
         }
         if !self.output.families.contains_key(row.resource_type)
-            || !source_resource_id(row.resource_id)
+            || !crate::fhir_witness_page::is_source_resource_id_for_kind(
+                row.resource_type,
+                row.resource_id,
+            )
             || !is_valid_hex_64(row.payload_hash)
         {
             return Err(failure("invalid_row", index));

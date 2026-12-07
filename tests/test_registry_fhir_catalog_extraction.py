@@ -14,6 +14,7 @@ from process.registry_fhir_catalog_extraction import (
     fhir_catalog_text,
     fhir_source_uri,
     is_non_fhir_insurance_plan_row,
+    is_source_resource_id_for_kind,
     iter_fhir_catalog_pages,
 )
 
@@ -674,3 +675,41 @@ async def test_stage_plan_observations_rejects_invalid_or_duplicate_ids(monkeypa
             await sync._stage_plan_observations(
                 None, "source_schema", "dataset-1", descriptor_map, None, AsyncMock(), "b" * 64
             )
+
+
+def test_witness_resource_id_allows_non_fhir_ascii_plan_ids_only():
+    from types import SimpleNamespace
+
+    from process.network_fhir_typed_source import _page_rows
+
+    for valid_id in ("plan-100", "plan-100`", "plan_100", "plan 100", "p" * 256):
+        assert is_source_resource_id_for_kind("InsurancePlan", valid_id) is True
+    for bad_id in ("", "   ", "plan/100", "plan\n100", "plan\x7f100", "plané", "p" * 257, 123):
+        assert is_source_resource_id_for_kind("InsurancePlan", bad_id) is False
+    for strict_kind in ("Organization", "Location", "Practitioner", "PractitionerRole", "OrganizationAffiliation"):
+        assert is_source_resource_id_for_kind(strict_kind, "id-100") is True
+        assert is_source_resource_id_for_kind(strict_kind, "p" * 256) is True
+        assert is_source_resource_id_for_kind(strict_kind, "id-100`") is False
+
+    origin = SimpleNamespace(
+        dataset_id="ds-1",
+        source_id="src-1",
+        resource_counts=(("InsurancePlan", 1), ("Organization", 1)),
+    )
+    counts_by_kind = {"InsurancePlan": 0, "Organization": 0}
+    plan_row_map = {
+        "dataset_id": "ds-1",
+        "resource_type": "InsurancePlan",
+        "resource_id": "plan-100`",
+        "payload_hash": "a" * 64,
+        "payload_json": '{"resource_id":"plan-100`"}',
+        "acquired_resource_sha256": None,
+    }
+    wire_rows, after = _page_rows((plan_row_map,), origin, counts_by_kind, None)
+    assert wire_rows == []
+    assert after == ("InsurancePlan", "plan-100`")
+    assert counts_by_kind == {"InsurancePlan": 1, "Organization": 0}
+
+    bad_org_map = {**plan_row_map, "resource_type": "Organization", "resource_id": "org-100`"}
+    with pytest.raises(ValueError, match="resource_identity"):
+        _page_rows((bad_org_map,), origin, {"InsurancePlan": 0, "Organization": 0}, None)

@@ -17,6 +17,21 @@ PROFILES = ("raw_fhir", "published_normalized", "retained_normalized")
 _FHIR_ID = re.compile(r"[A-Za-z0-9.-]{1,64}\Z")
 # Source rows keep publisher ids up to their 256-character column; some exceed FHIR's 64-character limit.
 SOURCE_RESOURCE_ID = re.compile(r"[A-Za-z0-9.-]{1,256}\Z")
+
+
+def is_source_resource_id_for_kind(resource_type, resource_id):
+    """Validate stored witness row ids, allowing printable non-slash ASCII InsurancePlan ids up to 256 bytes."""
+    if type(resource_id) is not str:
+        return False
+    if resource_type == "InsurancePlan":
+        return (
+            1 <= len(resource_id) <= 256
+            and bool(resource_id.strip())
+            and all(32 <= ord(character) <= 126 and character != "/" for character in resource_id)
+        )
+    return SOURCE_RESOURCE_ID.fullmatch(resource_id) is not None
+
+
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
 _NETWORK_EXTENSIONS = {
     "http://hl7.org/fhir/us/davinci-pdex-plan-net/structuredefinition/network-reference",
