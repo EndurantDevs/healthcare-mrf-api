@@ -768,3 +768,47 @@ async def test_partition_runner_propagates_cancellation_from_dict_context(monkey
         ({"run_id": "run-cancel"}, {"run_id": "run-cancel", "importer": "provider-directory-fhir"})
     ]
     assert harness.urls == []
+
+
+def test_medica_completion_keeps_latest_observation_on_replay(monkeypatch):
+    """Keep the newest observation when concurrent partitions or replays emit differing node fields."""
+    from process import provider_directory_generic_source_completion as completion
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: False)
+    medica_candidate = SimpleNamespace(
+        source_ids=(SOURCE_ID,),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base=f"{BASE}/"),
+    )
+    assert completion._uses_latest_observation_merge(directory, medica_candidate) is True
+
+    unrelated_candidate = SimpleNamespace(
+        source_ids=("pdfhir_unrelated",),
+        resource_hash_contract="semantic_content_v4",
+        import_completion=None,
+        checkpoint_context=SimpleNamespace(canonical_api_base="https://other.example.test/fhir"),
+    )
+    assert completion._uses_latest_observation_merge(directory, unrelated_candidate) is False
+
+    _, merge = completion._resource_callbacks(directory, medica_candidate)
+    for resource_type, resource_id in (
+        ("Organization", "organization-1"),
+        ("Practitioner", "practitioner-1"),
+    ):
+        earlier_by_field = {
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "payload_hash": "a" * 64,
+            "payload_json": {"id": resource_id, "variant": "fac"},
+        }
+        later_by_field = {
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "payload_hash": "b" * 64,
+            "payload_json": {"id": resource_id, "variant": "prvgrp"},
+        }
+        assert merge(earlier_by_field, later_by_field) is later_by_field
+
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _sources: True)
+    assert completion._uses_latest_observation_merge(directory, medica_candidate) is False

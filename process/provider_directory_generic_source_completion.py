@@ -82,7 +82,7 @@ def _uses_latest_observation_merge(directory, candidate):
         if source_module is not None and canonical_base == source_module.API_BASE:
             return True
     selection = getattr(directory, "source_selection", None)
-    for module_name in ("bcbs_ma", "blue_kc"):
+    for module_name in ("bcbs_ma", "blue_kc", "medica"):
         source_module = getattr(selection, module_name, None)
         if source_module is not None and canonical_base == source_module.API_BASE:
             return True
