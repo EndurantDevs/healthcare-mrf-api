@@ -1385,13 +1385,9 @@ async def _frozen_handoff_header(connection, policy, document):
 
 
 async def _frozen_content_proof(connection, directory, policy, document, header):
-    """Verify frozen proof shards against direct dataset content before publication."""
-    from process.provider_directory_proof_store import (
-        PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
-        PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
-        ProviderDirectoryStoredProofOptions,
-        build_stored_dataset_proof,
-    )
+    """Verify frozen proof descriptors against ordered dataset identities before publication."""
+    from process import provider_directory_proof_fast as proof_fast
+    from process import provider_directory_proof_store as proof_store
 
     identity, reader = document["identity"], _FrozenSourceRows(connection)
     metadata = storage._json(header["publication_metadata_json"])
@@ -1406,24 +1402,27 @@ async def _frozen_content_proof(connection, directory, policy, document, header)
         list(scope or resources),
     )
     storage._require(invalid_identity is False, "resource_identity_changed")
-    stored = await build_stored_dataset_proof(
+    proof_options = proof_store.ProviderDirectoryStoredProofOptions(
+        scope, contract, projection_date, document["tables"][proof_store.PROVIDER_DIRECTORY_PROOF_SHARD_TABLE]["name"]
+    )
+    lineage_by_field = {**identity, "source_ids": identity["metadata"]["source_ids"], "selected_resources": resources}
+    stored = await proof_fast.verify_frozen_proof_descriptors(
+        proof_store,
         reader,
         policy.schema,
-        dataset_id=identity["dataset_id"],
-        endpoint_id=identity["endpoint_id"],
-        acquisition_root_run_id=identity["acquisition_root_run_id"],
-        source_ids=identity["metadata"]["source_ids"],
-        selected_resources=resources,
-        options=ProviderDirectoryStoredProofOptions(
-            scope,
-            contract,
-            projection_date,
-            document["tables"][PROVIDER_DIRECTORY_PROOF_SHARD_TABLE]["name"],
-        ),
+        lineage_by_field,
+        metadata.get(proof_store.PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY),
+        proof_options,
     )
-    storage._require(stored.metadata == metadata.get(PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY), "proof_changed")
+    storage._require(stored is not None, "proof_changed")
     direct, coordinates = await compact_reader.run_frozen_direct_content_proof(
-        reader, directory, policy, document, scope_resources=scope or resources, contract=contract
+        reader,
+        directory,
+        policy,
+        document,
+        scope_resources=scope or resources,
+        contract=contract,
+        verify_payload_hashes=not compact_reader.has_verified_frozen_body_hashes(document),
     )
     for field in ("dataset_hash", "resource_count", "resource_hashes", "resource_counts"):
         storage._require(getattr(direct, field) == getattr(stored, field), "content_proof_changed")
@@ -1541,10 +1540,7 @@ async def _validate_frozen_source_handoff(connection, directory, handoff, *, pro
     if document["contract"] == storage.NAMED_COMPACT_CONTRACT:
         from process import provider_directory_compact_source_completion as compact_completion
 
-        verified_flag = await compact_completion._call_validate_storage(connection, policy, document)
-        await compact_completion.validate_output_structure(
-            connection, policy, document, selected_verified=bool(verified_flag)
-        )
+        await compact_completion.validate_frozen_output(connection, policy, document)
     stored = await _frozen_content_proof(connection, directory, policy, document, header)
     await _relationships(connection, policy, document)
     await _every_row(connection, policy, document["tables"][storage.WITNESS]["name"], WITNESS_COLUMNS, _witness)
