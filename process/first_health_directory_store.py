@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from process.first_health_directory_contract import (
     PAGE_SIZE,
     RESOURCE_TYPES,
+    UNAVAILABLE_DETAIL_SHA256_PREFIX,
     FirstHealthSearchSlice,
     require,
 )
@@ -572,7 +573,11 @@ class FirstHealthCapture:
         """Return unique (provider_id, composite_key, virtual_check) tuples missing detail rows."""
         cursor = self.connection.execute(
             """
-            SELECT r.provider_id, MIN(r.composite_key), MAX(r.virtual_check)
+            SELECT r.provider_id,
+                   MIN(
+                       (CASE WHEN r.provider_type_id = '2' THEN '1|' ELSE '0|' END)
+                       || r.composite_key || char(31) || COALESCE(r.virtual_check, '')
+                   )
             FROM provider_network_rows r
             LEFT JOIN provider_details d ON d.provider_id = r.provider_id
             WHERE d.provider_id IS NULL
@@ -580,7 +585,51 @@ class FirstHealthCapture:
             ORDER BY r.provider_id
             """
         )
-        return [(entry[0], entry[1], entry[2] or "") for entry in cursor.fetchall()]
+        pending_specs = []
+        for provider_id, packed_key in cursor.fetchall():
+            composite_key, _sep, virtual_check = packed_key[2:].partition("\x1f")
+            pending_specs.append((provider_id, composite_key, virtual_check))
+        return pending_specs
+
+    def alternate_detail_keys(self, provider_id, exclude_key, exclude_virtual_check="", *, limit=3):
+        """Return up to limit distinct alternate (composite_key, virtual_check) pairs, non-hospital first."""
+        cursor = self.connection.execute(
+            """
+            SELECT composite_key, COALESCE(virtual_check, '')
+            FROM provider_network_rows
+            WHERE provider_id = ?
+              AND NOT (composite_key = ? AND COALESCE(virtual_check, '') = ?)
+            GROUP BY composite_key, COALESCE(virtual_check, '')
+            ORDER BY MIN(CASE WHEN provider_type_id = '2' THEN 1 ELSE 0 END), MIN(provider_type_id), composite_key
+            LIMIT ?
+            """,
+            (provider_id, exclude_key, exclude_virtual_check or "", int(limit)),
+        )
+        return [(row[0], row[1]) for row in cursor.fetchall()]
+
+    def sample_healthy_detail_key(self):
+        """Return one previously served (provider_id, composite_key, virtual_check) control tuple, if any."""
+        found = self.connection.execute(
+            """
+            SELECT d.provider_id, d.sample_composite_key, COALESCE(r.virtual_check, '')
+            FROM provider_details d
+            LEFT JOIN provider_network_rows r
+              ON r.provider_id = d.provider_id AND r.composite_key = d.sample_composite_key
+            WHERE substr(d.sha256, 1, length(?)) != ?
+            LIMIT 1
+            """,
+            (UNAVAILABLE_DETAIL_SHA256_PREFIX, UNAVAILABLE_DETAIL_SHA256_PREFIX),
+        ).fetchone()
+        return None if found is None else (found[0], found[1], found[2] or "")
+
+    def unavailable_detail_count(self):
+        """Return count of providers whose detail endpoint deterministically returned an upstream error JSON."""
+        return int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM provider_details WHERE substr(sha256, 1, length(?)) = ?",
+                (UNAVAILABLE_DETAIL_SHA256_PREFIX, UNAVAILABLE_DETAIL_SHA256_PREFIX),
+            ).fetchone()[0]
+        )
 
     def record_provider_details_batch(self, detail_entries):
         """Persist a batch of validated GetDetailedProviderInfo rows atomically."""
@@ -793,13 +842,15 @@ class FirstHealthCapture:
         unique_providers = int(
             self.connection.execute("SELECT COUNT(DISTINCT provider_id) FROM provider_network_rows").fetchone()[0]
         )
-        details_fetched = int(self.connection.execute("SELECT COUNT(*) FROM provider_details").fetchone()[0])
+        details_unavailable = self.unavailable_detail_count()
+        details_total = int(self.connection.execute("SELECT COUNT(*) FROM provider_details").fetchone()[0])
         return {
             "pages_fetched": pages_fetched,
             "pages_expected": pages_expected,
             "provider_rows_captured": rows_captured,
             "unique_providers": unique_providers,
-            "details_fetched": details_fetched,
+            "details_fetched": max(0, details_total - details_unavailable),
+            "details_unavailable": details_unavailable,
         }
 
     def summary(self, resource_types=RESOURCE_TYPES):

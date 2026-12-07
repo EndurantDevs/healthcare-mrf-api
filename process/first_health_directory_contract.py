@@ -71,6 +71,8 @@ OFF_PLAN_RADIUS_MILES = 5
 OFF_PLAN_MAX_PAGES_PER_ZIP = 1
 MAX_SNAPSHOT_DRIFT_BPS = 50
 MAX_CROSS_PAGE_TIE_BPS = 1000
+MAX_UNAVAILABLE_DETAIL_BPS = 100
+UNAVAILABLE_DETAIL_SHA256_PREFIX = "upstream_detail_error_json:"
 INITIAL_PROXY_CONCURRENCY = 50
 SEARCH_PAGE_CONCURRENCY = 50
 MAX_PROXY_CONCURRENCY = 100
@@ -101,6 +103,7 @@ __all__ = (
     "MAX_REQUESTS_PER_SECOND",
     "MAX_RESPONSE_BYTES",
     "MAX_SNAPSHOT_DRIFT_BPS",
+    "MAX_UNAVAILABLE_DETAIL_BPS",
     "NETWORK_SPECS",
     "NETWORK_SPECS_BY_SLUG",
     "OFF_PLAN_MAX_PAGES_PER_ZIP",
@@ -123,11 +126,15 @@ __all__ = (
     "SELECT_NETWORK_PATH",
     "SOURCE_ID",
     "TRANSPORT",
+    "UNAVAILABLE_DETAIL_SHA256_PREFIX",
     "URN",
     "CofinityLocationDetail",
     "CofinityProviderDetail",
     "CofinitySearchCard",
     "CofinitySearchPage",
+    "FirstHealthDetailControlPending",
+    "FirstHealthDetailErrorJson",
+    "FirstHealthDetailUnavailable",
     "FirstHealthDirectoryError",
     "FirstHealthNetworkSpec",
     "FirstHealthOffPlanProbe",
@@ -157,6 +164,26 @@ class FirstHealthDirectoryError(ValueError):
 
 class FirstHealthSessionExpired(FirstHealthDirectoryError):
     """Signal that the upstream ASP.NET session expired and must be re-initialized."""
+
+
+class FirstHealthDetailErrorJson(FirstHealthSessionExpired):
+    """Signal that GetDetailedProviderInfo returned an upstream JSON error envelope."""
+
+    def __init__(self, code, *, response_sha256=""):
+        super().__init__(code)
+        self.response_sha256 = response_sha256
+
+
+class FirstHealthDetailControlPending(FirstHealthSessionExpired):
+    """Signal that a detail error JSON arrived during cold start before any healthy control existed."""
+
+
+class FirstHealthDetailUnavailable(FirstHealthDirectoryError):
+    """Signal that GetDetailedProviderInfo failed deterministically while a control record succeeded."""
+
+    def __init__(self, code, *, response_sha256=""):
+        super().__init__(code)
+        self.response_sha256 = response_sha256
 
 
 @dataclass(frozen=True)
@@ -330,6 +357,8 @@ def build_paging_body(page_index, total_records, page_count, *, sort_field="Last
 
 def _translate_contract_error(error):
     code = str(error).replace("cofinity_", "first_health_")
+    if code == "first_health_detail_error_json":
+        return FirstHealthDetailErrorJson(code)
     if isinstance(error, CofinitySessionExpired):
         return FirstHealthSessionExpired(code)
     return FirstHealthDirectoryError(code)

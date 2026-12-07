@@ -26,6 +26,7 @@ from process.first_health_directory_contract import (
     MAX_ORIGIN_REQUESTS,
     MAX_PROXY_CONCURRENCY,
     MAX_SNAPSHOT_DRIFT_BPS,
+    MAX_UNAVAILABLE_DETAIL_BPS,
     NETWORK_SPECS,
     OFF_PLAN_MAX_PAGES_PER_ZIP,
     OFF_PLAN_RADIUS_MILES,
@@ -36,7 +37,11 @@ from process.first_health_directory_contract import (
     SEARCH_PAGE_CONCURRENCY,
     SOURCE_ID,
     TRANSPORT,
+    UNAVAILABLE_DETAIL_SHA256_PREFIX,
     URN,
+    CofinityProviderDetail,
+    FirstHealthDetailControlPending,
+    FirstHealthDetailUnavailable,
     FirstHealthOffPlanProbe,
     FirstHealthSearchSlice,
     make_slice_key,
@@ -58,6 +63,7 @@ _WAL_CHECKPOINT_EVERY_PAGES = 500
 _WAL_CHECKPOINT_EVERY_DETAILS = 5000
 _PROGRESS_EVERY_PAGES = 100
 _PROGRESS_EVERY_DETAILS = 2500
+_MAX_COLD_START_DEFERS = 64
 
 __all__ = (
     "ADAPTER_ID",
@@ -437,32 +443,147 @@ async def _run_slice_page_sweep(capture, transport, plan, cancel_check, progress
     return _verify_slice_completeness(capture)
 
 
+def _max_unavailable_details(total_providers):
+    """Allow MAX_UNAVAILABLE_DETAIL_BPS (1.0%), with a 1-provider floor for small multi-provider captures (>= 2)."""
+    if total_providers <= 1:
+        return 0
+    return max(1, (total_providers * MAX_UNAVAILABLE_DETAIL_BPS) // 10_000)
+
+
+def _empty_unavailable_detail(provider_id):
+    return CofinityProviderDetail(
+        provider_id=provider_id,
+        provider_type="",
+        npi="",
+        gender="",
+        accepting_new_patients=None,
+        medical_license="",
+        practice_name="",
+        ecp_flag="",
+        specialties=(),
+        board_certifications=(),
+        hospital_affiliations=(),
+        locations=(),
+    )
+
+
+async def _try_alternate_detail_keys(worker_session, capture, detail_spec, control_provider_fn, *, can_defer):
+    provider_id, sample_composite_key, virtual_check = detail_spec
+    last_sha256 = None
+    for alt_key, alt_virtual_check in capture.alternate_detail_keys(provider_id, sample_composite_key, virtual_check):
+        try:
+            detail, sha256_hex = await worker_session.fetch_provider_detail(
+                alt_key,
+                provider_id,
+                alt_virtual_check,
+                control_provider_fn=control_provider_fn,
+                can_defer_cold_start=can_defer,
+            )
+            return (alt_key, alt_virtual_check, detail, sha256_hex, True), last_sha256
+        except FirstHealthDetailUnavailable as alt_error:
+            last_sha256 = alt_error.response_sha256
+        except FirstHealthDetailControlPending:
+            last_sha256 = None
+    return None, last_sha256
+
+
+async def _fetch_detail_with_alternates(worker_session, capture, detail_spec, control_provider_fn, *, can_defer):
+    provider_id, sample_composite_key, virtual_check = detail_spec
+    try:
+        detail, sha256_hex = await worker_session.fetch_provider_detail(
+            sample_composite_key,
+            provider_id,
+            virtual_check,
+            control_provider_fn=control_provider_fn,
+            can_defer_cold_start=can_defer,
+        )
+        return sample_composite_key, virtual_check, detail, sha256_hex, True
+    except FirstHealthDetailControlPending:
+        alt_outcome, _alt_sha = await _try_alternate_detail_keys(
+            worker_session, capture, detail_spec, control_provider_fn, can_defer=True
+        )
+        if alt_outcome is not None:
+            return alt_outcome
+        raise
+    except FirstHealthDetailUnavailable as primary_error:
+        alt_outcome, alt_sha = await _try_alternate_detail_keys(
+            worker_session, capture, detail_spec, control_provider_fn, can_defer=False
+        )
+        if alt_outcome is not None:
+            return alt_outcome
+        sentinel_sha = f"{UNAVAILABLE_DETAIL_SHA256_PREFIX}{alt_sha or primary_error.response_sha256}"
+        return sample_composite_key, virtual_check, _empty_unavailable_detail(provider_id), sentinel_sha, False
+
+
+class _DetailBatchState:
+    """Mutable progress, control-probe, and cold-start deferral state for detail enrichment."""
+
+    def __init__(self, capture):
+        self.capture = capture
+        self.max_unavailable = _max_unavailable_details(capture.progress()["unique_providers"])
+        self.unavailable_count = capture.unavailable_detail_count()
+        self.healthy_control = capture.sample_healthy_detail_key()
+        self.deferred_ids: set[str] = set()
+        self.buffered_entries = []
+        self.fetched_count = 0
+
+    def flush(self, *, force_checkpoint=False):
+        """Persist buffered provider details and optionally truncate the SQLite WAL."""
+        if self.buffered_entries:
+            entries = list(self.buffered_entries)
+            self.buffered_entries.clear()
+            self.capture.record_provider_details_batch(entries)
+        if force_checkpoint:
+            self.capture.checkpoint_wal()
+
+    def can_defer(self, provider_id):
+        """Return whether a cold-start detail error may be deferred once to seed a control record."""
+        return (
+            self.healthy_control is None
+            and provider_id not in self.deferred_ids
+            and len(self.deferred_ids) < _MAX_COLD_START_DEFERS
+        )
+
+    def record(self, provider_id, outcome):
+        """Record one served or confirmed-unavailable detail outcome while enforcing the cap."""
+        used_key, used_vc, detail, sha256_hex, is_served = outcome
+        if is_served:
+            self.healthy_control = (provider_id, used_key, used_vc)
+        else:
+            self.unavailable_count += 1
+            require(
+                self.unavailable_count <= self.max_unavailable,
+                "first_health_provider_details_unavailable_limit_exceeded",
+            )
+        self.buffered_entries.append((used_key, detail, sha256_hex))
+        self.fetched_count += 1
+
+
 async def _run_detail_enrichment(capture, transport, plan, cancel_check, progress):
     """Fetch GetDetailedProviderInfo once per unique provider_id across all networks over 50 egress proxies."""
     pending_details = capture.pending_provider_details()
-    buffered_details = []
-    fetched_counts = [0]
+    batch_state = _DetailBatchState(capture)
 
-    def _flush_details(*, force_checkpoint=False):
-        if buffered_details:
-            flush_entries = list(buffered_details)
-            buffered_details.clear()
-            capture.record_provider_details_batch(flush_entries)
-        if force_checkpoint:
-            capture.checkpoint_wal()
-
-    async def _fetch_detail(worker_session, detail_spec, _queue):
-        provider_id, sample_composite_key, virtual_check = detail_spec
+    async def _fetch_detail(worker_session, detail_spec, queue):
         await cancel_check()
-        detail, sha256_hex = await worker_session.fetch_provider_detail(
-            sample_composite_key, provider_id, virtual_check
-        )
-        buffered_details.append((sample_composite_key, detail, sha256_hex))
-        fetched_counts[0] += 1
-        if len(buffered_details) >= _DETAIL_BATCH_FLUSH_SIZE:
-            _flush_details(force_checkpoint=(fetched_counts[0] % _WAL_CHECKPOINT_EVERY_DETAILS == 0))
-        if fetched_counts[0] % _PROGRESS_EVERY_DETAILS == 0:
-            _flush_details()
+        provider_id = detail_spec[0]
+        try:
+            outcome = await _fetch_detail_with_alternates(
+                worker_session,
+                capture,
+                detail_spec,
+                lambda: batch_state.healthy_control,
+                can_defer=batch_state.can_defer(provider_id),
+            )
+        except FirstHealthDetailControlPending:
+            batch_state.deferred_ids.add(provider_id)
+            queue.put_nowait(detail_spec)
+            return
+        batch_state.record(provider_id, outcome)
+        if len(batch_state.buffered_entries) >= _DETAIL_BATCH_FLUSH_SIZE:
+            batch_state.flush(force_checkpoint=(batch_state.fetched_count % _WAL_CHECKPOINT_EVERY_DETAILS == 0))
+        if batch_state.fetched_count % _PROGRESS_EVERY_DETAILS == 0:
+            batch_state.flush()
             await progress({**capture.progress(), **transport.transport_snapshot()})
 
     transport.slots.set_phase_capacity(
@@ -472,8 +593,12 @@ async def _run_detail_enrichment(capture, transport, plan, cancel_check, progres
     try:
         await _run_session_workers(pending_details, transport, plan.max_concurrency, _fetch_detail)
     finally:
-        _flush_details(force_checkpoint=True)
+        batch_state.flush(force_checkpoint=True)
     require(len(capture.pending_provider_details()) == 0, "first_health_provider_details_incomplete")
+    require(
+        capture.unavailable_detail_count() <= batch_state.max_unavailable,
+        "first_health_provider_details_unavailable_limit_exceeded",
+    )
 
 
 def _off_plan_extra_page_indices(page_count):
