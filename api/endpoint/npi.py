@@ -303,6 +303,8 @@ CHAIN_PECOS_PROVIDER_TYPE_CODES = {"12-C1"}
 PUBLIC_ADDRESS_EXCLUDED_COLUMNS = {
     "canonical_network_ids",
     "premise_key",
+    "building_key",
+    "global_logit",
     "_address_site_keys",
     "_address_site_key_status",
 }
@@ -312,6 +314,8 @@ PUBLIC_NPI_EXCLUDED_COLUMNS = {
     "search_taxonomy_codes",
 }
 PUBLIC_ADDRESS_SITE_KEY = "address_site_key"
+PUBLIC_ADDRESS_SCORE_KEY = "address_score"
+PUBLIC_ADDRESS_SCORE_TIER_KEY = "address_score_tier"
 PUBLIC_ADDRESS_SOURCE_DEBUG_COLUMNS = {
     "location_key",
     "entity_type",
@@ -330,8 +334,16 @@ PUBLIC_ADDRESS_SOURCE_DEBUG_COLUMNS = {
     "source_count",
     "independent_source_count",
     "multi_source_confirmed",
+    "distinct_payer_count",
+    "distinct_fhir_payer_count",
+    "distinct_mrf_only_payer_count",
+    "fhir_payer_credit",
+    "mrf_only_payer_credit",
+    "is_hospital_facility",
+    "min_payer_npi_location_count",
     "location_confidence_id",
     "confidence_score",
+    "confidence_tier",
     "freshness_score",
     "address_sources",
 }
@@ -373,6 +385,12 @@ PUBLIC_ADDRESS_ATTRIBUTION_COLUMNS = {
     "source_count",
     "independent_source_count",
     "multi_source_confirmed",
+    "distinct_payer_count",
+    "distinct_fhir_payer_count",
+    "distinct_mrf_only_payer_count",
+    "is_hospital_facility",
+    "confidence_score",
+    "confidence_tier",
     "aca_plan_array",
     "aca_network_array",
     "ptg_plan_array",
@@ -497,6 +515,27 @@ def _attach_public_address_site_key(target: dict[str, Any], source: Mapping[str,
         target.setdefault(PUBLIC_ADDRESS_SITE_KEY, premise_key)
 
 
+def _attach_public_address_score(target: dict[str, Any], source: Mapping[str, Any]) -> None:
+    score = source.get(PUBLIC_ADDRESS_SCORE_KEY)
+    if score is None:
+        score = source.get("confidence_score")
+    if score is not None and not isinstance(score, bool):
+        try:
+            numeric = float(score)
+        except (TypeError, ValueError):
+            numeric = None
+        if numeric is not None:
+            target[PUBLIC_ADDRESS_SCORE_KEY] = int(round(numeric)) if numeric.is_integer() else int(round(numeric))
+    tier = source.get(PUBLIC_ADDRESS_SCORE_TIER_KEY)
+    if tier is None:
+        tier = source.get("confidence_tier")
+    if tier is not None and not isinstance(tier, bool):
+        try:
+            target[PUBLIC_ADDRESS_SCORE_TIER_KEY] = int(round(float(tier)))
+        except (TypeError, ValueError):
+            pass
+
+
 def _render_public_formatted_address(value: dict[str, Any]) -> None:
     component_keys = (
         "first_line",
@@ -525,6 +564,7 @@ def _redact_internal_address_fields(value: Any) -> Any:
     if isinstance(value, dict):
         _render_public_formatted_address(value)
         _attach_public_address_site_key(value, value)
+        _attach_public_address_score(value, value)
         for key in PUBLIC_ADDRESS_EXCLUDED_COLUMNS:
             value.pop(key, None)
         for child in value.values():
@@ -1308,6 +1348,14 @@ HYDRATED_IDENTITY_SCALAR_FIELDS = (
     "archive_identity_version",
     "base_address_version",
     "confidence_score",
+    "confidence_tier",
+    "distinct_payer_count",
+    "distinct_fhir_payer_count",
+    "distinct_mrf_only_payer_count",
+    "fhir_payer_credit",
+    "mrf_only_payer_credit",
+    "is_hospital_facility",
+    "min_payer_npi_location_count",
     "entity_id",
     "entity_name",
     "entity_subtype",
@@ -1375,6 +1423,38 @@ def _merge_duplicate_address(base: dict[str, Any], duplicate: Mapping[str, Any])
             or base["independent_source_count"] > 1
             or len(merged_sources) > 1
         )
+    for max_int_field in (
+        "distinct_payer_count",
+        "distinct_fhir_payer_count",
+        "distinct_mrf_only_payer_count",
+    ):
+        base_val = base.get(max_int_field)
+        dup_val = duplicate.get(max_int_field)
+        if base_val is not None or dup_val is not None:
+            base[max_int_field] = max(int(base_val or 0), int(dup_val or 0))
+    for max_num_field in (
+        "address_score",
+        "address_score_tier",
+        "confidence_score",
+        "confidence_tier",
+        "fhir_payer_credit",
+        "mrf_only_payer_credit",
+    ):
+        base_num = _address_number(base, max_num_field)
+        dup_num = _address_number(duplicate, max_num_field)
+        if base_num is not None or dup_num is not None:
+            winner = dup_num if base_num is None else (base_num if dup_num is None else max(base_num, dup_num))
+            if max_num_field in ("address_score", "address_score_tier", "confidence_score", "confidence_tier") and float(winner).is_integer():
+                base[max_num_field] = int(winner)
+            else:
+                base[max_num_field] = winner
+    if base.get("is_hospital_facility") is not None or duplicate.get("is_hospital_facility") is not None:
+        base["is_hospital_facility"] = bool(base.get("is_hospital_facility") or duplicate.get("is_hospital_facility"))
+    base_min_loc = base.get("min_payer_npi_location_count")
+    dup_min_loc = duplicate.get("min_payer_npi_location_count")
+    min_loc_candidates = [int(v) for v in (base_min_loc, dup_min_loc) if v is not None and int(v) > 0]
+    if min_loc_candidates:
+        base["min_payer_npi_location_count"] = min(min_loc_candidates)
 
 
 def _has_contact_value(value: Any) -> bool:
@@ -1521,6 +1601,10 @@ def _provider_location_sort_key(address: Mapping[str, Any]) -> tuple[Any, ...]:
         1,
     )
     independent_source_count = int(address.get("independent_source_count") or 0)
+    distinct_payer_count = int(address.get("distinct_payer_count") or 0)
+    confidence_score = _address_number(address, PUBLIC_ADDRESS_SCORE_KEY)
+    if confidence_score is None:
+        confidence_score = _address_number(address, "confidence_score")
     is_multi_source = bool(address.get("multi_source_confirmed") or independent_source_count > 1)
     has_complete_street = bool(
         address.get("first_line")
@@ -1534,11 +1618,14 @@ def _provider_location_sort_key(address: Mapping[str, Any]) -> tuple[Any, ...]:
         distance is None,
         distance if distance is not None else 0.0,
         status_rank,
+        confidence_score is None,
+        -(confidence_score if confidence_score is not None else 0.0),
         not is_multi_source,
         not has_complete_street,
         not has_coordinates,
         not has_contact,
         _address_type_rank(address),
+        -distinct_payer_count,
         -independent_source_count,
         -_address_freshness_timestamp(address),
         address_key,
@@ -1672,6 +1759,7 @@ def _finalize_public_provider_address(
         address.pop(PUBLIC_ADDRESS_SITE_KEY, None)
     else:
         _attach_public_address_site_key(address, address)
+    _attach_public_address_score(address, address)
     for key in PUBLIC_ADDRESS_EXCLUDED_COLUMNS:
         address.pop(key, None)
     address.pop("_base_row_identities", None)

@@ -1,0 +1,463 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Unit and Rust-to-Python parity tests for V5 address corroboration scoring."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from api.endpoint import npi as npi_module
+from process import address_corroboration_rust_runner as rust_runner
+from process import address_corroboration_scoring as scoring
+from process import cms_npd_typed_addresses as npd_typed
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MIGRATION_PATH = (
+    REPO_ROOT / "alembic" / "versions" / "20261207150000_address_payer_corroboration_columns.py"
+)
+
+
+def _load_migration_module():
+    spec = importlib.util.spec_from_file_location("v5_corrob_mig", MIGRATION_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_normalize_building_key_consolidates_suites_and_number_words():
+    assert scoring.normalize_building_key("1521 GULL RD STE 146 E", "49048-1610") == "1521|GULL|49048"
+    assert scoring.normalize_building_key("1521 Gull Rd 146 E", "49048") == "1521|GULL|49048"
+    assert scoring.normalize_building_key("39500 West Five Mile Rd", "48170") == "39500|5|48170"
+    assert scoring.normalize_building_key("200 First St SW", "55905") == "200|1ST|55905"
+    assert scoring.normalize_building_key("PO BOX 123", "48170", "ABC-DEF") == "uuid:abc-def"
+    assert scoring.normalize_building_key("", "", "") is None
+
+
+@pytest.mark.parametrize(
+    ("org", "api", "group", "expected"),
+    [
+        ("17808", "https://apis.humana.com/v1/cms/providers-54.json", None, "HUMANA"),
+        ("41809", "", "Humana Insurance Company", "HUMANA"),
+        ("17859", "https://json.bestlife.com/cms/2026/providers_wnpi.json", None, "HOST:json.bestlife.com"),
+        ("26075", "https://json.bestlife.com/cms/2027/providers_wnpi.json", None, "HOST:json.bestlife.com"),
+        ("Blue Cross Blue Shield of Texas", "", None, "HCSC"),
+        ("Blue Cross Blue Shield of Illinois", "", None, "HCSC"),
+        ("Blue Cross and Blue Shield of Texas", "https://cmsinterop.tmhp.com/tmhp/fhir/pd/R4", None, "HCSC"),
+        ("State of Texas", "https://cmsinterop.tmhp.com/tmhp/fhir/pd/R4", None, "HCSC"),
+        ("Superior Health Plan", "", None, "CENTENE"),
+        ("QCA Health Plan, Inc.", "", None, "CENTENE"),
+        ("QualChoice Life and Health", "", None, "CENTENE"),
+        ("Arizona Complete Health", "", None, "CENTENE"),
+        ("Iowa Total Care", "", None, "CENTENE"),
+        ("Common Ground Healthcare Cooperative", "", None, "CARESOURCE"),
+        ("Community Insurance Company", "", None, "ELEVANCE_HEALTH"),
+        ("Healthy Alliance Life Insurance Company", "", None, "ELEVANCE_HEALTH"),
+        ("Compcare Health Services Insurance", "", None, "ELEVANCE_HEALTH"),
+        ("BridgeSpan Health Company", "", None, "CAMBIA_REGENCE"),
+        ("Health Options, Inc.", "", None, "FLORIDA_BLUE"),
+        ("Medical Health Insuring Corp of Ohio", "", None, "MEDICAL_MUTUAL"),
+        ("Louisiana Health Service & Indemnity", "", None, "BCBS_LOUISIANA"),
+        ("Regional Plan", "https://fhir.1up.health/r4", None, "ORG:REGIONAL_PLAN"),
+        ("HAP", "", None, "HAP"),
+    ],
+)
+def test_normalize_payer_parent_key_collapses_clones_and_subsidiaries(org, api, group, expected):
+    assert scoring.normalize_payer_parent_key(org, api, group) == expected
+
+
+def test_npi_level_fhir_overrides_mrf_dedup():
+    res = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"CVS_AETNA": 1},
+        mrf_parent_n_locs={"HUMANA": 1, "CENTENE": 1},
+        npi_all_fhir_parents={"CVS_AETNA", "HUMANA"},
+        npi_all_mrf_parents={"HUMANA", "CENTENE"},
+    )
+    # HUMANA is active in FHIR for this NPI, so its MRF row on another building gets zero credit.
+    assert res.distinct_fhir_payer_count == 1
+    assert res.distinct_mrf_only_payer_count == 1
+    assert res.distinct_payer_count == 2
+
+
+def test_exact_additive_loo_matches_direct_recomputation():
+    rels = {
+        "UNITEDHEALTH_GROUP": scoring.SourceReliability(p=0.84, q=0.19, avg_locs_per_npi=2.04),
+        "CVS_AETNA": scoring.SourceReliability(p=0.82, q=0.22, avg_locs_per_npi=2.06),
+        "CIGNA_GROUP": scoring.SourceReliability(p=0.83, q=0.35, avg_locs_per_npi=2.84),
+    }
+    glob = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"UNITEDHEALTH_GROUP": 1, "CVS_AETNA": 2},
+        npi_all_fhir_parents={"UNITEDHEALTH_GROUP", "CVS_AETNA", "CIGNA_GROUP"},
+        fhir_reliability=rels,
+        has_cms_doctors=True,
+        npi_has_primary_anywhere=True,
+        distance_to_anchor_miles=5.0,
+        is_distance_anchor=False,
+    )
+    direct_loo = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"UNITEDHEALTH_GROUP": 1, "CVS_AETNA": 2},
+        npi_all_fhir_parents={"UNITEDHEALTH_GROUP", "CVS_AETNA", "CIGNA_GROUP"},
+        fhir_reliability=rels,
+        has_cms_doctors=True,
+        npi_has_primary_anywhere=True,
+        distance_to_anchor_miles=5.0,
+        is_distance_anchor=False,
+        self_parent="UNITEDHEALTH_GROUP",
+    )
+    sub_logit = scoring.compute_loo_logit(
+        glob.global_logit,
+        rels["UNITEDHEALTH_GROUP"].pos_logit("f", 1),
+    )
+    assert abs(sub_logit - direct_loo.global_logit) < 1e-4
+    assert scoring.score_from_logit(sub_logit) == direct_loo.score
+
+    # Single-payer-only row becoming zero-evidence matches exact recomputation too.
+    solo_glob = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"HAP": 2},
+        npi_all_fhir_parents={"HAP"},
+        fhir_reliability={"HAP": rels["CIGNA_GROUP"]},
+    )
+    solo_loo = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"HAP": 2},
+        npi_all_fhir_parents={"HAP"},
+        fhir_reliability={"HAP": rels["CIGNA_GROUP"]},
+        self_parent="HAP",
+    )
+    solo_sub = scoring.compute_loo_logit(
+        solo_glob.global_logit,
+        rels["CIGNA_GROUP"].pos_logit("f", 2),
+        becomes_zero_evidence=True,
+    )
+    assert abs(solo_sub - solo_loo.global_logit) < 1e-4
+
+
+def test_continuous_geo_distance_and_oos_fallback():
+    near = scoring.geo_distance_logit(4.2, is_anchor=False, moved_out_of_state=True)
+    mid = scoring.geo_distance_logit(25.0, is_anchor=False, moved_out_of_state=True)
+    far_mid = scoring.geo_distance_logit(95.0, is_anchor=False, moved_out_of_state=False)
+    far = scoring.geo_distance_logit(240.0, is_anchor=False, moved_out_of_state=False)
+    oos_fb = scoring.geo_distance_logit(None, is_anchor=False, moved_out_of_state=True)
+    assert near == pytest.approx(scoring.GEO_NEAR_BONUS)
+    assert mid == 0.0
+    assert far_mid == pytest.approx(scoring.GEO_MID_PENALTY)
+    assert far == pytest.approx(scoring.GEO_FAR_PENALTY)
+    assert oos_fb == pytest.approx(scoring.MOVED_OOS_FALLBACK_PENALTY)
+
+
+def test_mail_unknown_and_city_zip_overrides():
+    mail = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"UNITEDHEALTH_GROUP": 1, "CVS_AETNA": 1},
+        has_nppes_primary=True,
+        address_type="mail",
+    )
+    assert mail.score == 0 and mail.tier == 1 and mail.global_logit == -15.0
+
+    unknown = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"UNITEDHEALTH_GROUP": 1},
+        has_nppes_primary=True,
+        address_precision="unknown",
+    )
+    assert unknown.score == 0 and unknown.tier == 1
+
+    city_zip = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"UNITEDHEALTH_GROUP": 1, "CVS_AETNA": 1},
+        has_nppes_primary=True,
+        has_cms_doctors=True,
+        address_precision="city_zip",
+    )
+    assert city_zip.score <= 10
+
+
+def test_self_role_zombie_lag_guarded_to_periodic_full_refresh():
+    assert scoring.is_periodic_full_refresh_distribution(0.82) is True
+    assert scoring.is_periodic_full_refresh_distribution(0.12) is False
+    lazy = scoring.SelfRoleModifiers(role_stale_days=120, is_periodic_full_refresh_source=False)
+    periodic = scoring.SelfRoleModifiers(role_stale_days=120, is_periodic_full_refresh_source=True)
+    assert lazy.logit_delta() == 0.0
+    assert periodic.logit_delta() == pytest.approx(scoring.SELF_ROLE_STALE_DAYS_HIGH_PENALTY)
+
+
+def test_cluster_clone_sources_merges_near_clones():
+    pairs = [(1000 + i, f"{i}|MAIN|48104") for i in range(60)]
+    merged = scoring.cluster_clone_sources(
+        {"HUMANA": pairs, "HIOS_CLONE": pairs[:55], "INDEPENDENT": [(9000 + i, f"{i}|OAK|48104") for i in range(60)]},
+        min_pairs=20,
+    )
+    assert merged == {"HIOS_CLONE": "HUMANA"}
+
+
+def test_select_hybrid_locations_uses_address_score_with_fallback():
+    locs = [{"id": "a", "address_score": 25}, {"id": "b", "address_score": 12}]
+    assert [x["id"] for x in scoring.select_hybrid_locations(locs, high_threshold=45, floor_threshold=20)] == ["a"]
+    locs_hi = [{"id": "a", "address_score": 62}, {"id": "b", "address_score": 28}]
+    assert [x["id"] for x in scoring.select_hybrid_locations(locs_hi, high_threshold=45, floor_threshold=20)] == ["a"]
+
+
+def test_sql_builders_include_all_v5_dedup_fixes():
+    fhir_sql = scoring.load_fhir_payer_corroboration_sql(
+        "mrf", "stage_pcorrob", shards=16, has_source_table=True, has_dataset_table=True, has_eligible_column=True
+    )
+    assert "fhir_src_best" in fhir_sql
+    assert "corroboration_eligible" in fhir_sql
+    assert "cmsinterop.tmhp.com" in fhir_sql
+
+    mrf_sql = scoring.load_mrf_payer_corroboration_sql(
+        "mrf", "stage_pcorrob", shards=16, has_registry_tables=True, has_year_column=True
+    )
+    assert "COALESCE(m.source_url, '')" in mrf_sql
+    assert "LEFT JOIN mrf.company_registry AS comp" in mrf_sql
+    assert "LEFT JOIN mrf.registry_company_group_assertion AS cga" in mrf_sql
+    assert "issuer_max_year" in mrf_sql
+    assert "blue cross blue shield of texas" in mrf_sql
+    assert "superior health plan" in mrf_sql
+
+    shard_sql = scoring.apply_payer_corroboration_shard_sql(
+        "mrf", "stage_t", "stage_pcorrob", shards=16, shard=0, has_source_stats_table=True
+    )
+    assert "npi_fhir_parents" in shard_sql
+    assert "is_mail" in shard_sql
+    assert "global_logit" in shard_sql
+    assert "building_key" in shard_sql
+    assert "sr.is_mail" not in shard_sql.split("UPDATE mrf.stage_t", 1)[1]
+
+
+def test_migration_is_additive_non_blocking_with_no_fks_or_triggers():
+    source = MIGRATION_PATH.read_text(encoding="utf-8")
+    upper = source.upper()
+    assert "LOCK_TIMEOUT = '1S'" in upper
+    assert "FOREIGN KEY" not in upper
+    assert "REFERENCES " not in upper
+    assert "CREATE TRIGGER" not in upper
+    assert "CREATE FUNCTION" not in upper
+    mod = _load_migration_module()
+    assert mod.revision == "20261207150000_address_payer_corroboration_columns"
+    assert npd_typed.BUILD_VERSION == 3
+
+
+def test_public_address_payload_emits_address_score_and_hides_internals():
+    addr = {
+        "first_line": "361 N Canton Center Rd",
+        "city_name": "Canton",
+        "state_name": "MI",
+        "postal_code": "48187",
+        "premise_key": "pk-1",
+        "building_key": "361|CANTON|48187",
+        "global_logit": 1.95,
+        "confidence_score": 88,
+        "confidence_tier": 5,
+        "distinct_payer_count": 4,
+    }
+    out = npi_module._finalize_public_provider_address(
+        dict(addr), include_sources=False, include_evidence=False
+    )
+    assert out["address_score"] == 88
+    assert out["address_score_tier"] == 5
+    assert "building_key" not in out
+    assert "global_logit" not in out
+    assert "premise_key" not in out
+
+    redacted = npi_module._redact_internal_address_fields({"addresses": [dict(addr)]})
+    assert redacted["addresses"][0]["address_score"] == 88
+    assert redacted["addresses"][0]["address_score_tier"] == 5
+    assert "global_logit" not in redacted["addresses"][0]
+
+    merged = {"address_score": 40, "confidence_score": 40, "distinct_payer_count": 1}
+    npi_module._merge_duplicate_address(merged, {"address_score": 82, "confidence_score": 82, "distinct_payer_count": 4})
+    assert merged["address_score"] == 82
+    assert merged["distinct_payer_count"] == 4
+
+    ranked = npi_module._rank_provider_locations(
+        [
+            {"address_key": "k-low", "type": "practice", "address_score": 18},
+            {"address_key": "k-hi", "type": "practice", "address_score": 84},
+        ]
+    )
+    assert ranked[0]["address_key"] == "k-hi"
+
+
+def test_rust_binary_end_to_end_parity_and_dedup(tmp_path: Path):
+    binary = scoring.resolve_rust_scorer_binary()
+    if binary is None:
+        pytest.skip("address_corroboration_score binary not built in local target directory")
+
+    stage = tmp_path / "stage.tsv"
+    fhir_src = tmp_path / "fhir_sources.tsv"
+    fhir = tmp_path / "fhir.tsv"
+    issuer_parents = tmp_path / "issuer_parents.tsv"
+    mrf = tmp_path / "mrf.tsv"
+    hosp = tmp_path / "hospitals.tsv"
+    scores_out = tmp_path / "scores.tsv"
+    credits_out = tmp_path / "credits.tsv"
+    stats_out = tmp_path / "stats.json"
+
+    # NPI 1003000001 has 3 buildings: primary clinic (good), far stale clinic, mail address, city_zip row
+    stage.write_text(
+        "\n".join(
+            [
+                "lk_good\t1003000001\t100 Main St STE 200\t48104\tpk1\tak1\tprimary\t5\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
+                "lk_good_unit\t1003000001\t100 Main St 200\t48104\tpk1b\tak1b\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tpremise",
+                "lk_stale\t1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tpractice\t0\t\\N\tMI\t44.7631\t-85.6206\tpremise",
+                "lk_mail\t1003000001\t100 Main St STE 200\t48104\tpk1\tak1m\tmail\t1\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
+                "lk_cz\t1003000001\t100 Main St STE 200\t48104\tpk1\tak1c\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tcity_zip",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fhir_src.write_text(
+        "\n".join(
+            [
+                "src_uhc\tUnitedHealthcare\thttps://uhc.com/fhir\t2026-11-01T00:00:00\tt",
+                "src_aetna\tAetna\thttps://aetna.com/fhir\t2026-11-01T00:00:00\tt",
+                "src_hap_old\tHAP\thttps://provider-directory-r4.api.hap.org\t2026-08-19T00:00:00\tt",
+                "src_hap_new\tHealth Alliance Plan\thttps://provider-directory-r4.api.hap.org\t2026-10-28T00:00:00\tt",
+                "src_tx_1\tBlue Cross and Blue Shield of Texas\thttps://cmsinterop.tmhp.com/tmhp/fhir/pd/R4\t2026-11-01T00:00:00\tt",
+                "src_tx_2\tState of Texas\thttps://cmsinterop.tmhp.com/tmhp/fhir/pd/R4\t2026-11-01T00:00:00\tt",
+                "src_quar\tBroken Feed\thttps://broken.example.org/fhir\t2026-11-01T00:00:00\tf",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fhir.write_text(
+        "\n".join(
+            [
+                "1003000001\t100 Main St\t48104\tpk1\tak1\tsrc_uhc",
+                "1003000001\t100 Main St Suite 200\t48104\tpk1\tak1\tsrc_aetna",
+                # Stale HAP source claims lk_stale — MUST be dropped because src_hap_new is newer!
+                "1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tsrc_hap_old",
+                # Quarantined source claims lk_stale — MUST be dropped!
+                "1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tsrc_quar",
+                # Active HAP + duplicate tmhp.com both claim lk_good -> tmhp collapses to 1 HCSC!
+                "1003000001\t100 Main St\t48104\tpk1\tak1\tsrc_hap_new",
+                "1003000001\t100 Main St\t48104\tpk1\tak1\tsrc_tx_1",
+                "1003000001\t100 Main St\t48104\tpk1\tak1\tsrc_tx_2",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    issuer_parents.write_text("41809\tHumana Insurance Company\t\n", encoding="utf-8")
+    mrf.write_text(
+        "\n".join(
+            [
+                # 3 cloned Humana HIOS entries -> collapse to 1 HUMANA!
+                "1003000001\t100 Main St\t48104\tak1\t15980\tHumana\thttps://apis.humana.com/v1/cms/providers-1.json",
+                "1003000001\t100 Main St\t48104\tak1\t17808\t17808\thttps://apis.humana.com/v1/cms/providers-1.json",
+                "1003000001\t100 Main St\t48104\tak1\t41809\t41809\t",
+                # 2 cloned Best Life HIOS entries -> collapse to 1 HOST:json.bestlife.com!
+                "1003000001\t100 Main St\t48104\tak1\t17859\t17859\thttps://json.bestlife.com/cms/2026/p.json",
+                "1003000001\t100 Main St\t48104\tak1\t26075\t26075\thttps://json.bestlife.com/cms/2026/p.json",
+                # UHC stale MRF row on lk_stale -> MUST be suppressed because UHC is in FHIR for this NPI!
+                "1003000001\t500 Far Away Rd\t49684\tak2\t99999\tUnitedHealthcare\thttps://uhc.com/mrf.json",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hosp.write_text("500 Far Away Rd\t49684\n", encoding="utf-8")
+
+    cmd = rust_runner.build_rust_scorer_command(
+        binary,
+        stage_path=stage,
+        work_dir=tmp_path / "work",
+        scores_out=scores_out,
+        fhir_path=fhir,
+        fhir_sources_path=fhir_src,
+        mrf_path=mrf,
+        issuer_parents_path=issuer_parents,
+        hospitals_path=hosp,
+        credits_out=credits_out,
+        stats_out=stats_out,
+        recent_cutoff="2024-12-07",
+        shards=4,
+        sample_mod=1,
+        clone_min_pairs=50,
+        em_iters=4,
+        threads=2,
+    )
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+    rows = {}
+    for line in scores_out.read_text(encoding="utf-8").splitlines():
+        cols = line.split("\t")
+        rows[cols[0]] = cols
+
+    # lk_good and lk_good_unit share building_key 100|MAIN|48104 -> 4 FHIR (UHC, Aetna, HAP, HCSC) + 2 MRF (Humana, bestlife)
+    assert rows["lk_good"][1] == "100|MAIN|48104"
+    assert rows["lk_good_unit"][1] == "100|MAIN|48104"
+    assert int(rows["lk_good"][2]) == 6
+    assert int(rows["lk_good"][3]) == 4
+    assert int(rows["lk_good"][4]) == 2
+    assert rows["lk_good"][7] == "f"
+    assert rows["lk_good"][10] == rows["lk_good_unit"][10]
+
+    # lk_stale had stale HAP, quarantined feed, and UHC MRF -> 0 counted payers, hospital=t!
+    assert int(rows["lk_stale"][2]) == 0
+    assert rows["lk_stale"][7] == "t"
+    assert int(rows["lk_stale"][10]) < 15
+
+    # lk_mail reset to 0, lk_cz capped at 10
+    assert int(rows["lk_mail"][10]) == 0 and int(rows["lk_mail"][11]) == 1
+    assert int(rows["lk_cz"][10]) <= 10
+
+    # Exact numerical parity against Python score_address_corroboration using learned EM stats!
+    report = json.loads(stats_out.read_text(encoding="utf-8"))
+    assert "src_hap_old" in report["dropped_stale_fhir_sources"]
+    assert "src_quar" in report["dropped_stale_fhir_sources"]
+    f_rel = {
+        s["parent_key"]: scoring.SourceReliability(p=s["p"], q=s["q"], avg_locs_per_npi=s["avg_locs_per_npi"])
+        for s in report["sources"]
+        if s["channel"] == "f"
+    }
+    m_rel = {
+        s["parent_key"]: scoring.SourceReliability(p=s["p"], q=s["q"], avg_locs_per_npi=s["avg_locs_per_npi"])
+        for s in report["sources"]
+        if s["channel"] == "m"
+    }
+    py_good = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"UNITEDHEALTH_GROUP": 1, "CVS_AETNA": 1, "HAP": 1, "HCSC": 1},
+        mrf_parent_n_locs={"HUMANA": 1, "HOST:json.bestlife.com": 1},
+        fhir_reliability=f_rel,
+        mrf_reliability=m_rel,
+        has_cms_doctors=True,
+        has_nppes_primary=True,
+        has_recent_nppes_primary_here=True,
+    )
+    assert abs(float(rows["lk_good"][9]) - py_good.global_logit) < 1e-3
+    assert int(rows["lk_good"][10]) == py_good.score
+    assert int(rows["lk_good"][11]) == py_good.tier
+
+    dist_stale = scoring.haversine_miles(42.2808, -83.7430, 44.7631, -85.6206)
+    py_stale = scoring.score_address_corroboration(
+        fhir_parent_n_locs={},
+        mrf_parent_n_locs={},
+        npi_all_fhir_parents={"UNITEDHEALTH_GROUP", "CVS_AETNA", "HAP", "HCSC"},
+        npi_all_mrf_parents={"HUMANA", "HOST:json.bestlife.com"},
+        fhir_reliability=f_rel,
+        mrf_reliability=m_rel,
+        has_cms_doctors=False,
+        n_cms_doctors_buildings=1,
+        has_nppes_primary=False,
+        npi_has_primary_anywhere=True,
+        distance_to_anchor_miles=dist_stale,
+        is_distance_anchor=False,
+    )
+    assert abs(float(rows["lk_stale"][9]) - py_stale.global_logit) < 1e-3
+    assert int(rows["lk_stale"][10]) == py_stale.score
+
+    # Verify credits.tsv emitted exactly 6 positive logit entries for lk_good
+    credit_lines = [ln.split("\t") for ln in credits_out.read_text(encoding="utf-8").splitlines()]
+    assert len(credit_lines) == 6
+    assert {c[2] for c in credit_lines} == {
+        "UNITEDHEALTH_GROUP",
+        "CVS_AETNA",
+        "HAP",
+        "HCSC",
+        "HUMANA",
+        "HOST:json.bestlife.com",
+    }

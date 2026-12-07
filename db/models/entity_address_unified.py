@@ -293,8 +293,26 @@ class EntityAddressUnified(Base, JSONOutputMixin):
     source_count = Column(Integer, nullable=False, server_default="0")
     independent_source_count = Column(Integer, nullable=False, server_default="0")
     multi_source_confirmed = Column(Boolean, nullable=False, server_default="false")
+    building_key = Column(String(128))
+    global_logit = Column(Float)
+    distinct_payer_count = Column(Integer, nullable=False, server_default="0")
+    distinct_fhir_payer_count = Column(Integer, nullable=False, server_default="0")
+    distinct_mrf_only_payer_count = Column(Integer, nullable=False, server_default="0")
+    fhir_payer_credit = Column(
+        Numeric(precision=6, scale=2, asdecimal=False, decimal_return_scale=None),
+        nullable=False,
+        server_default="0",
+    )
+    mrf_only_payer_credit = Column(
+        Numeric(precision=6, scale=2, asdecimal=False, decimal_return_scale=None),
+        nullable=False,
+        server_default="0",
+    )
+    is_hospital_facility = Column(Boolean, nullable=False, server_default="false")
+    min_payer_npi_location_count = Column(Integer)
     location_confidence_id = Column(SMALLINT, nullable=False, server_default="0")
     confidence_score = Column(SMALLINT)
+    confidence_tier = Column(SMALLINT)
     freshness_score = Column(SMALLINT)
     address_sources = Column(ARRAY(String), nullable=False, server_default=text("'{}'::varchar[]"))
     source_record_ids = Column(ARRAY(String), nullable=False, server_default=text("'{}'::varchar[]"))

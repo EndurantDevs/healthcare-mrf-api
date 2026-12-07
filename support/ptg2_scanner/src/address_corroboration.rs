@@ -1,0 +1,1187 @@
+//! V5 cross-payer building-level address corroboration and echo-guarded
+//! Empirical-Bayes (Dawid-Skene) log-odds scoring engine.
+//!
+//! Shared between the streaming `address_corroboration_score` CLI binary and
+//! the optional PyO3 Python extension so Rust, Python, and PostgreSQL SQL stay
+//! strictly aligned with zero hardcoded payer brand quality weights.
+
+use std::collections::{HashMap, HashSet};
+
+pub const SCORING_VERSION: u32 = 5;
+
+pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
+pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
+pub const DEFAULT_HIGH_RECALL_THRESHOLD: i16 = 10;
+pub const DEFAULT_STRICT_THRESHOLD: i16 = 85;
+
+// Centered logit bias so address_score = 45 is the calibrated balanced cutpoint.
+pub const V5_LOGIT_BIAS: f64 = -0.72;
+pub const ALPHA_FHIR_POS: f64 = 0.65;
+pub const ALPHA_FHIR_NEG: f64 = 0.24;
+pub const ALPHA_MRF_POS: f64 = 0.42;
+pub const ALPHA_MRF_NEG: f64 = 0.14;
+pub const FANOUT_EXP: f64 = 0.50;
+
+pub const W_CMS_DOCTORS: f64 = 1.35;
+pub const W_CMS_DOCTORS_ABSENT: f64 = -0.30;
+pub const DOC_FANOUT_EXP: f64 = 0.25;
+pub const W_NPPES_PRIMARY: f64 = 1.55;
+pub const W_NPPES_PRIMARY_ABSENT: f64 = -0.25;
+pub const W_RECENT_PRIMARY_HERE: f64 = 0.50;
+pub const ZERO_EVIDENCE_PENALTY: f64 = -1.50;
+
+pub const GEO_NEAR_MILES: f64 = 10.0;
+pub const GEO_NEAR_BONUS: f64 = 0.15;
+pub const GEO_MID_MILES: f64 = 60.0;
+pub const GEO_FAR_MILES: f64 = 150.0;
+pub const GEO_MID_PENALTY: f64 = -0.60;
+pub const GEO_FAR_PENALTY: f64 = -1.05;
+pub const MOVED_OOS_FALLBACK_PENALTY: f64 = -0.95;
+
+pub const LOGIT_CLAMP: f64 = 15.0;
+
+// Optional role-local modifiers applied during per-network LOO scoring.
+pub const SELF_HOURS_BONUS: f64 = 0.20;
+pub const SELF_ROLE_FANOUT_MEDIUM_MIN: usize = 6;
+pub const SELF_ROLE_FANOUT_MEDIUM_PENALTY: f64 = -0.15;
+pub const SELF_ROLE_FANOUT_HIGH_MIN: usize = 11;
+pub const SELF_ROLE_FANOUT_HIGH_PENALTY: f64 = -0.35;
+pub const SELF_ROLE_STALE_DAYS_MEDIUM: i32 = 30;
+pub const SELF_ROLE_STALE_DAYS_MEDIUM_PENALTY: f64 = -1.40;
+pub const SELF_ROLE_STALE_DAYS_HIGH: i32 = 90;
+pub const SELF_ROLE_STALE_DAYS_HIGH_PENALTY: f64 = -2.20;
+pub const SELF_HCS_MISMATCH_PENALTY: f64 = -1.50;
+
+// Unsupervised clone & JV correlation thresholds.
+pub const CLONE_MIN_SIZE_RATIO: f64 = 0.45;
+pub const CLONE_MIN_CONTAINMENT: f64 = 0.85;
+pub const CLONE_MIN_JACCARD: f64 = 0.60;
+pub const HIGH_RHO_THRESHOLD: f64 = 0.78;
+
+const SUITE_STOP_TOKENS: &[&str] = &[
+    "STE", "SUITE", "UNIT", "APT", "BLDG", "FL", "FLOOR", "RM", "ROOM", "DEPT", "STOP", "BOX",
+];
+
+const DIRECTIONAL_TOKENS: &[&str] = &[
+    "N", "S", "E", "W", "NE", "NW", "SE", "SW", "NORTH", "SOUTH", "EAST", "WEST",
+];
+
+const SHARED_FHIR_HOST_SUBSTRINGS: &[&str] = &[
+    "1up.health",
+    "availity.com",
+    "onyxhealth.io",
+    "interopx.com",
+    "edifecs.com",
+    "healthsparq.com",
+    "sapphire-digital.com",
+    "safhir.io",
+    "mulesoft.com",
+    "azure-api.net",
+    "amazonaws.com",
+];
+
+// Deterministic corporate-parent deduplication rules (never confer quality weights).
+const CORPORATE_PARENT_RULES: &[(&str, &[&str])] = &[
+    (
+        "HAP",
+        &["hap.org", "health alliance plan", "hap midwest", "hap empowered"],
+    ),
+    ("CARESOURCE", &["caresource", "common ground"]),
+    (
+        "UNITEDHEALTH_GROUP",
+        &["unitedhealth", "uhc.com", "optum", "all savers", "oxford health"],
+    ),
+    ("COFINITY", &["cofinity"]),
+    ("CVS_AETNA", &["aetna", "cvs health", "cvshealth", "meritain"]),
+    ("HUMANA", &["humana"]),
+    ("CIGNA_GROUP", &["cigna", "evernorth"]),
+    (
+        "ELEVANCE_HEALTH",
+        &[
+            "anthem",
+            "elevance",
+            "wellpoint",
+            "empire blue",
+            "amerigroup",
+            "community insurance company",
+            "healthy alliance life",
+            "compcare health services",
+            "blue cross blue shield of wisconsin",
+        ],
+    ),
+    (
+        "CENTENE",
+        &[
+            "centene",
+            "ambetter",
+            "meridian health plan",
+            "buckeye community",
+            "coordinated care",
+            "celtic insurance",
+            "wellcare",
+            "sunshine state",
+            "peach state",
+            "superior healthplan",
+            "superior health plan",
+            "absolute total care",
+            "allwell",
+            "magnolia health",
+            "home state health",
+            "health net",
+            "silver summit",
+            "western sky",
+            "trillium",
+            "fidelis",
+            "arkansas health",
+            "pa health",
+            "qca health plan",
+            "qualchoice",
+            "arizona complete health",
+            "iowa total care",
+        ],
+    ),
+    (
+        "BCBS_MICHIGAN",
+        &[
+            "blue cross blue shield of michigan",
+            "blue cross and blue shield of michigan",
+            "blue care network",
+            "bcbsm",
+        ],
+    ),
+    ("PRIORITY_HEALTH", &["priority health", "priorityhealth"]),
+    ("MCLAREN", &["mclaren"]),
+    ("MOLINA_HEALTHCARE", &["molina"]),
+    (
+        "OSCAR_HEALTH",
+        &["oscar health", "oscar insurance", "oscar buckeye", "hioscar"],
+    ),
+    ("KAISER_PERMANENTE", &["kaiser"]),
+    ("NOMI_HEALTH", &["nomi health", "nomihealth"]),
+    ("SELECTHEALTH", &["selecthealth", "select health"]),
+    (
+        "HIGHMARK_HEALTH",
+        &["highmark", "api.hmhs.com", "united concordia"],
+    ),
+    ("HEALTHPARTNERS", &["healthpartners", "health partners"]),
+    ("IBX_AMERIHEALTH", &["amerihealth", "independence blue", "ibx.com"]),
+    (
+        "HCSC",
+        &[
+            "hcsc",
+            "health care service corporation",
+            "cmsinterop.tmhp.com",
+            "blue cross and blue shield of texas",
+            "blue cross blue shield of texas",
+            "blue cross and blue shield of illinois",
+            "blue cross blue shield of illinois",
+            "blue cross and blue shield of new mexico",
+            "blue cross blue shield of new mexico",
+            "blue cross and blue shield of oklahoma",
+            "blue cross blue shield of oklahoma",
+            "blue cross and blue shield of montana",
+            "blue cross blue shield of montana",
+            "bcbstx",
+            "bcbsil",
+            "bcbsnm",
+            "bcbsok",
+            "bcbsmt",
+        ],
+    ),
+    ("CAMBIA_REGENCE", &["regence", "cambia", "bridgespan"]),
+    (
+        "FLORIDA_BLUE",
+        &[
+            "florida blue",
+            "guidewell",
+            "blue cross blue shield of florida",
+            "blue cross and blue shield of florida",
+            "health options",
+        ],
+    ),
+    ("BLUE_SHIELD_CA", &["blue shield of california"]),
+    (
+        "BCBS_LOUISIANA",
+        &[
+            "lablue.com",
+            "louisiana health service",
+            "hmo louisiana",
+            "blue cross and blue shield of louisiana",
+            "blue cross blue shield of louisiana",
+        ],
+    ),
+    ("PARAMOUNT", &["paramount"]),
+    (
+        "MEDICAL_MUTUAL",
+        &["medical mutual", "medical health insuring"],
+    ),
+    ("PHP_MI", &["physicians health plan", "u of m health plan"]),
+];
+
+#[inline]
+fn map_number_word(token: &str) -> &str {
+    match token {
+        "FIRST" => "1ST",
+        "SECOND" => "2ND",
+        "THIRD" => "3RD",
+        "FOURTH" => "4TH",
+        "FIFTH" => "5TH",
+        "SIXTH" => "6TH",
+        "SEVENTH" => "7TH",
+        "EIGHTH" => "8TH",
+        "NINTH" => "9TH",
+        "TENTH" => "10TH",
+        "ONE" => "1",
+        "TWO" => "2",
+        "THREE" => "3",
+        "FOUR" => "4",
+        "FIVE" => "5",
+        "SIX" => "6",
+        "SEVEN" => "7",
+        "EIGHT" => "8",
+        "NINE" => "9",
+        "TEN" => "10",
+        "ELEVEN" => "11",
+        "TWELVE" => "12",
+        "THIRTEEN" => "13",
+        "FOURTEEN" => "14",
+        "FIFTEEN" => "15",
+        "SIXTEEN" => "16",
+        _ => token,
+    }
+}
+
+#[inline]
+fn truncate_ascii_or_char(s: &str, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s.to_owned();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+/// Consolidate inline suite and spelled-out street-number variants onto one building key.
+///
+/// Matches Python `normalize_building_key` and PostgreSQL `building_key_sql` identically.
+pub fn normalize_building_key(
+    first_line: Option<&str>,
+    postal_code: Option<&str>,
+    fallback_key: Option<&str>,
+) -> Option<String> {
+    let mut zip5 = [0u8; 5];
+    let mut zlen = 0usize;
+    if let Some(pc) = postal_code {
+        for &b in pc.as_bytes() {
+            if b.is_ascii_digit() {
+                zip5[zlen] = b;
+                zlen += 1;
+                if zlen == 5 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if zlen == 5
+        && let Some(line) = first_line
+        && !line.is_empty()
+    {
+        // Uppercase ASCII alphanumeric runs into tokens, stopping at suite keywords.
+        let mut house: Option<String> = None;
+        let mut primary: Option<String> = None;
+        let mut buf = String::with_capacity(24);
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i <= bytes.len() {
+            let is_alnum = i < bytes.len() && bytes[i].is_ascii_alphanumeric();
+            if is_alnum {
+                buf.push((bytes[i] as char).to_ascii_uppercase());
+            } else if !buf.is_empty() {
+                if SUITE_STOP_TOKENS.contains(&buf.as_str()) {
+                    break;
+                }
+                if house.is_none() {
+                    if !buf.bytes().all(|b| b.is_ascii_digit()) {
+                        break;
+                    }
+                    house = Some(std::mem::take(&mut buf));
+                } else if !DIRECTIONAL_TOKENS.contains(&buf.as_str()) {
+                    primary = Some(map_number_word(&buf).to_owned());
+                    break;
+                }
+                buf.clear();
+            }
+            i += 1;
+        }
+        if let (Some(h), Some(p)) = (house, primary) {
+            let zstr = std::str::from_utf8(&zip5).unwrap_or("");
+            let mut out = String::with_capacity(h.len() + p.len() + 7);
+            out.push_str(&h);
+            out.push('|');
+            out.push_str(&p);
+            out.push('|');
+            out.push_str(zstr);
+            return Some(truncate_ascii_or_char(&out, 128));
+        }
+    }
+
+    let fb = fallback_key.unwrap_or("").trim();
+    if !fb.is_empty() {
+        let out = format!("uuid:{}", fb.to_ascii_lowercase());
+        return Some(truncate_ascii_or_char(&out, 128));
+    }
+    None
+}
+
+fn clean_token(value: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(value.len().min(max_len));
+    let mut prev_sep = true;
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() {
+            if out.len() < max_len {
+                out.push((b as char).to_ascii_uppercase());
+            }
+            prev_sep = false;
+        } else if !prev_sep && out.len() < max_len {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+pub fn extract_host(api_base: &str) -> String {
+    let trimmed = api_base.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    host_port.split(':').next().unwrap_or("").trim().to_owned()
+}
+
+/// Resolve one payer source or marketplace issuer into a canonical corporate-parent key.
+pub fn normalize_payer_parent_key(
+    org_name: Option<&str>,
+    api_base: Option<&str>,
+    registry_group_name: Option<&str>,
+) -> String {
+    let org_text = org_name.unwrap_or("").trim();
+    let api_text = api_base.unwrap_or("").trim();
+    let group_text = registry_group_name.unwrap_or("").trim();
+
+    if org_text.eq_ignore_ascii_case("HAP") {
+        return "HAP".to_owned();
+    }
+
+    let mut combined = String::with_capacity(group_text.len() + org_text.len() + api_text.len() + 2);
+    for ch in group_text.chars() {
+        combined.extend(ch.to_lowercase());
+    }
+    combined.push(' ');
+    for ch in org_text.chars() {
+        combined.extend(ch.to_lowercase());
+    }
+    combined.push(' ');
+    for ch in api_text.chars() {
+        combined.extend(ch.to_lowercase());
+    }
+
+    for &(parent_key, tokens) in CORPORATE_PARENT_RULES {
+        if tokens.iter().any(|tok| combined.contains(tok)) {
+            return parent_key.to_owned();
+        }
+    }
+
+    if !group_text.is_empty() {
+        let g = clean_token(group_text, 64);
+        if !g.is_empty() {
+            return format!("GROUP:{g}");
+        }
+    }
+
+    let host = extract_host(api_text);
+    if !host.is_empty()
+        && !SHARED_FHIR_HOST_SUBSTRINGS
+            .iter()
+            .any(|shared| host.contains(shared))
+    {
+        return format!("HOST:{}", truncate_ascii_or_char(&host, 80));
+    }
+
+    let o = clean_token(org_text, 64);
+    if !o.is_empty() {
+        return format!("ORG:{o}");
+    }
+
+    if !api_text.is_empty() {
+        return format!("API:{}", clean_token(api_text, 80));
+    }
+
+    "ORG:UNKNOWN".to_owned()
+}
+
+#[inline]
+pub fn confidence_tier_for_score(score: i16) -> i16 {
+    if score >= 75 {
+        5
+    } else if score >= 60 {
+        4
+    } else if score >= 45 {
+        3
+    } else if score >= 20 {
+        2
+    } else {
+        1
+    }
+}
+
+#[inline]
+pub fn score_from_logit(logit: f64) -> i16 {
+    let z = logit.clamp(-LOGIT_CLAMP, LOGIT_CLAMP);
+    let p = 100.0 / (1.0 + (-z).exp());
+    (p.round() as i16).clamp(0, 100)
+}
+
+#[inline]
+pub fn per_npi_fanout_credit(n_locs: u32) -> f64 {
+    1.0 / (n_locs.max(1) as f64).powf(FANOUT_EXP)
+}
+
+#[inline]
+pub fn haversine_miles(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_RADIUS_MILES: f64 = 3958.7613;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let rlat1 = lat1.to_radians();
+    let rlat2 = lat2.to_radians();
+    let a = (dlat * 0.5).sin().powi(2) + rlat1.cos() * rlat2.cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * EARTH_RADIUS_MILES * a.clamp(0.0, 1.0).sqrt().asin()
+}
+
+#[inline]
+pub fn geo_distance_logit(distance_miles: Option<f64>, is_anchor: bool, moved_oos: bool) -> f64 {
+    if is_anchor {
+        return 0.0;
+    }
+    match distance_miles {
+        None => {
+            if moved_oos {
+                MOVED_OOS_FALLBACK_PENALTY
+            } else {
+                0.0
+            }
+        }
+        Some(d) if d <= 0.0 => 0.0,
+        Some(d) if d <= GEO_NEAR_MILES => GEO_NEAR_BONUS,
+        Some(d) if d <= GEO_MID_MILES => 0.0,
+        Some(d) if d <= GEO_FAR_MILES => GEO_MID_PENALTY,
+        Some(_) => GEO_FAR_PENALTY,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceReliability {
+    pub p: f64,
+    pub q: f64,
+    pub avg_locs_per_npi: f64,
+    pub n_npis: u64,
+    pub llr_pos: f64,
+    pub llr_neg: f64,
+}
+
+impl SourceReliability {
+    pub fn default_fhir() -> Self {
+        Self::from_pq(0.70, 0.22, 2.0, 0)
+    }
+
+    pub fn default_mrf() -> Self {
+        Self::from_pq(0.50, 0.22, 2.0, 0)
+    }
+
+    pub fn from_pq(p: f64, q: f64, avg_locs_per_npi: f64, n_npis: u64) -> Self {
+        let llr_pos = (p / q).ln().max(0.0);
+        let llr_neg = ((1.0 - p) / (1.0 - q)).ln().min(0.0);
+        Self {
+            p,
+            q,
+            avg_locs_per_npi,
+            n_npis,
+            llr_pos,
+            llr_neg,
+        }
+    }
+
+    #[inline]
+    pub fn pos_logit(&self, channel: u8, n_locs: u32) -> f64 {
+        let alpha = if channel == b'f' {
+            ALPHA_FHIR_POS
+        } else {
+            ALPHA_MRF_POS
+        };
+        alpha * self.llr_pos * per_npi_fanout_credit(n_locs)
+    }
+
+    #[inline]
+    pub fn neg_logit(&self, channel: u8) -> f64 {
+        let alpha = if channel == b'f' {
+            ALPHA_FHIR_NEG
+        } else {
+            ALPHA_MRF_NEG
+        };
+        alpha * self.llr_neg
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmNpiSample {
+    pub has_doc_any: bool,
+    pub has_pri_any: bool,
+    pub fhir_counts: Vec<(u16, u32)>,     // (parent_id, n_locs)
+    pub mrf_only_counts: Vec<(u16, u32)>, // (parent_id, n_locs) excluding fhir parents
+    pub buildings: Vec<EmBuildingSample>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmBuildingSample {
+    pub has_doc: bool,
+    pub has_pri: bool,
+    pub fhir_parents: Vec<u16>,
+    pub mrf_only_parents: Vec<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmModel {
+    pub fhir: HashMap<u16, SourceReliability>,
+    pub mrf: HashMap<u16, SourceReliability>,
+    pub p_doc: f64,
+    pub q_doc: f64,
+    pub p_pri: f64,
+    pub q_pri: f64,
+}
+
+/// Run echo-chamber-guarded unsupervised Dawid-Skene EM over sampled NPIs.
+pub fn fit_dawid_skene_em(
+    samples: &[EmNpiSample],
+    global_fhir_avg: &HashMap<u16, (f64, u64)>,
+    global_mrf_avg: &HashMap<u16, (f64, u64)>,
+    iterations: usize,
+) -> EmModel {
+    // Initialize latent z per candidate building using fanout-damped soft anchors.
+    let mut z_by_npi: Vec<Vec<f64>> = Vec::with_capacity(samples.len());
+    let mut all_fhir_ids: HashSet<u16> = global_fhir_avg.keys().copied().collect();
+    let mut all_mrf_ids: HashSet<u16> = global_mrf_avg.keys().copied().collect();
+
+    for npi in samples {
+        for &(pid, _) in &npi.fhir_counts {
+            all_fhir_ids.insert(pid);
+        }
+        for &(pid, _) in &npi.mrf_only_counts {
+            all_mrf_ids.insert(pid);
+        }
+        let mut zs = Vec::with_capacity(npi.buildings.len());
+        for b in &npi.buildings {
+            let z0 = if b.has_doc && b.has_pri {
+                0.92
+            } else if b.has_doc || b.has_pri {
+                0.76
+            } else {
+                let f_eff: f64 = b
+                    .fhir_parents
+                    .iter()
+                    .map(|pid| {
+                        let nl = lookup_count(&npi.fhir_counts, *pid);
+                        1.0 / (nl.max(1) as f64).powf(0.7)
+                    })
+                    .sum();
+                let m_eff: f64 = b
+                    .mrf_only_parents
+                    .iter()
+                    .map(|pid| {
+                        let nl = lookup_count(&npi.mrf_only_counts, *pid);
+                        1.0 / (nl.max(1) as f64).powf(0.7)
+                    })
+                    .sum();
+                (0.06 + 0.22 * f_eff + 0.12 * m_eff).min(0.82)
+            };
+            zs.push(z0);
+        }
+        z_by_npi.push(zs);
+    }
+
+    let max_f = all_fhir_ids.iter().copied().max().unwrap_or(0) as usize + 1;
+    let max_m = all_mrf_ids.iter().copied().max().unwrap_or(0) as usize + 1;
+
+    let mut p_f = vec![0.70_f64; max_f];
+    let mut q_f = vec![0.22_f64; max_f];
+    let mut p_m = vec![0.50_f64; max_m];
+    let mut q_m = vec![0.22_f64; max_m];
+    let mut p_doc = 0.70_f64;
+    let mut q_doc = 0.09_f64;
+    let mut p_pri = 0.65_f64;
+    let mut q_pri = 0.06_f64;
+
+    let iters = iterations.max(1);
+    for _ in 0..iters {
+        let mut ph_f = vec![0.0_f64; max_f];
+        let mut pt_f = vec![0.0_f64; max_f];
+        let mut nh_f = vec![0.0_f64; max_f];
+        let mut nt_f = vec![0.0_f64; max_f];
+        let mut ph_m = vec![0.0_f64; max_m];
+        let mut pt_m = vec![0.0_f64; max_m];
+        let mut nh_m = vec![0.0_f64; max_m];
+        let mut nt_m = vec![0.0_f64; max_m];
+        let (mut pd_h, mut pd_t, mut qd_h, mut qd_t) = (0.0, 0.0, 0.0, 0.0);
+        let (mut pp_h, mut pp_t, mut qp_h, mut qp_t) = (0.0, 0.0, 0.0, 0.0);
+
+        for (npi, zs) in samples.iter().zip(z_by_npi.iter()) {
+            let sum_z: f64 = zs.iter().sum();
+            let sum_oz: f64 = zs.len() as f64 - sum_z;
+            if npi.has_doc_any {
+                pd_t += sum_z;
+                qd_t += sum_oz;
+            }
+            if npi.has_pri_any {
+                pp_t += sum_z;
+                qp_t += sum_oz;
+            }
+            for &(pid, _) in &npi.fhir_counts {
+                let idx = pid as usize;
+                pt_f[idx] += sum_z;
+                nt_f[idx] += sum_oz;
+            }
+            for &(pid, _) in &npi.mrf_only_counts {
+                let idx = pid as usize;
+                pt_m[idx] += sum_z;
+                nt_m[idx] += sum_oz;
+            }
+            for (b, &zi) in npi.buildings.iter().zip(zs.iter()) {
+                let ozi = 1.0 - zi;
+                if npi.has_doc_any && b.has_doc {
+                    pd_h += zi;
+                    qd_h += ozi;
+                }
+                if npi.has_pri_any && b.has_pri {
+                    pp_h += zi;
+                    qp_h += ozi;
+                }
+                for &pid in &b.fhir_parents {
+                    let idx = pid as usize;
+                    ph_f[idx] += zi;
+                    nh_f[idx] += ozi;
+                }
+                for &pid in &b.mrf_only_parents {
+                    let idx = pid as usize;
+                    ph_m[idx] += zi;
+                    nh_m[idx] += ozi;
+                }
+            }
+        }
+
+        p_doc = ((pd_h + 14.0) / (pd_t + 20.0)).clamp(0.25, 0.92);
+        q_doc = ((qd_h + 2.0) / (qd_t + 20.0)).clamp(0.03, 0.50);
+        p_pri = ((pp_h + 14.0) / (pp_t + 20.0)).clamp(0.25, 0.92);
+        q_pri = ((qp_h + 1.5) / (qp_t + 20.0)).clamp(0.03, 0.50);
+
+        for &pid in &all_fhir_ids {
+            let idx = pid as usize;
+            let avg_l = global_fhir_avg.get(&pid).map(|x| x.0).unwrap_or(2.0);
+            let q_floor = (0.08 * (avg_l - 0.5)).clamp(0.05, 0.55);
+            p_f[idx] = ((ph_f[idx] + 21.0) / (pt_f[idx] + 30.0)).clamp(0.18, 0.92);
+            q_f[idx] = ((nh_f[idx] + 6.0) / (nt_f[idx] + 30.0))
+                .clamp(0.05, 0.80)
+                .max(q_floor);
+        }
+        for &pid in &all_mrf_ids {
+            let idx = pid as usize;
+            let avg_l = global_mrf_avg.get(&pid).map(|x| x.0).unwrap_or(2.0);
+            let q_floor = (0.09 * (avg_l - 0.5)).clamp(0.05, 0.60);
+            p_m[idx] = ((ph_m[idx] + 15.0) / (pt_m[idx] + 30.0)).clamp(0.18, 0.90);
+            q_m[idx] = ((nh_m[idx] + 6.0) / (nt_m[idx] + 30.0))
+                .clamp(0.05, 0.80)
+                .max(q_floor);
+        }
+
+        // E-step (tempered additive rewrite: total_neg + sum_present(pos - neg)).
+        let doc_pos = 0.65 * (p_doc / q_doc).ln();
+        let doc_neg = 0.65 * ((1.0 - p_doc) / (1.0 - q_doc)).ln();
+        let pri_pos = 0.65 * (p_pri / q_pri).ln();
+        let pri_neg = 0.65 * ((1.0 - p_pri) / (1.0 - q_pri)).ln();
+
+        for (npi, zs) in samples.iter().zip(z_by_npi.iter_mut()) {
+            let mut base_ll = -1.7;
+            if npi.has_doc_any {
+                base_ll += doc_neg;
+            }
+            if npi.has_pri_any {
+                base_ll += pri_neg;
+            }
+            for &(pid, _) in &npi.fhir_counts {
+                let idx = pid as usize;
+                base_ll += 0.40 * ((1.0 - p_f[idx]) / (1.0 - q_f[idx])).ln().min(0.0);
+            }
+            for &(pid, _) in &npi.mrf_only_counts {
+                let idx = pid as usize;
+                base_ll += 0.25 * ((1.0 - p_m[idx]) / (1.0 - q_m[idx])).ln().min(0.0);
+            }
+            for (b, zi) in npi.buildings.iter().zip(zs.iter_mut()) {
+                let mut ll = base_ll;
+                if npi.has_doc_any && b.has_doc {
+                    ll += doc_pos - doc_neg;
+                }
+                if npi.has_pri_any && b.has_pri {
+                    ll += pri_pos - pri_neg;
+                }
+                for &pid in &b.fhir_parents {
+                    let idx = pid as usize;
+                    let nl = lookup_count(&npi.fhir_counts, pid);
+                    let pos = 0.50 * (p_f[idx] / q_f[idx]).ln().max(0.0) * per_npi_fanout_credit(nl);
+                    let neg = 0.40 * ((1.0 - p_f[idx]) / (1.0 - q_f[idx])).ln().min(0.0);
+                    ll += pos - neg;
+                }
+                for &pid in &b.mrf_only_parents {
+                    let idx = pid as usize;
+                    let nl = lookup_count(&npi.mrf_only_counts, pid);
+                    let pos = 0.35 * (p_m[idx] / q_m[idx]).ln().max(0.0) * per_npi_fanout_credit(nl);
+                    let neg = 0.25 * ((1.0 - p_m[idx]) / (1.0 - q_m[idx])).ln().min(0.0);
+                    ll += pos - neg;
+                }
+                let clamped = ll.clamp(-10.0, 10.0);
+                *zi = 1.0 / (1.0 + (-clamped).exp());
+            }
+        }
+    }
+
+    let mut fhir = HashMap::with_capacity(all_fhir_ids.len());
+    for pid in all_fhir_ids {
+        let idx = pid as usize;
+        let (avg_l, n_npis) = global_fhir_avg.get(&pid).copied().unwrap_or((2.0, 0));
+        fhir.insert(pid, SourceReliability::from_pq(p_f[idx], q_f[idx], avg_l, n_npis));
+    }
+    let mut mrf = HashMap::with_capacity(all_mrf_ids.len());
+    for pid in all_mrf_ids {
+        let idx = pid as usize;
+        let (avg_l, n_npis) = global_mrf_avg.get(&pid).copied().unwrap_or((2.0, 0));
+        mrf.insert(pid, SourceReliability::from_pq(p_m[idx], q_m[idx], avg_l, n_npis));
+    }
+    EmModel {
+        fhir,
+        mrf,
+        p_doc,
+        q_doc,
+        p_pri,
+        q_pri,
+    }
+}
+
+#[inline]
+fn lookup_count(pairs: &[(u16, u32)], pid: u16) -> u32 {
+    for &(k, v) in pairs {
+        if k == pid {
+            return v;
+        }
+    }
+    1
+}
+
+/// Union-Find merge of near-identical non-anchor feeds within one channel.
+///
+/// Returns `parent_id -> canonical_parent_id` remapping for merged pairs.
+pub fn cluster_clone_sources(
+    rare_pairs_by_parent: &HashMap<u16, Vec<(u64, u64)>>,
+    min_pairs: usize,
+) -> HashMap<u16, u16> {
+    let mut sorted_sets: Vec<(u16, Vec<(u64, u64)>)> = rare_pairs_by_parent
+        .iter()
+        .filter(|(_, v)| v.len() >= min_pairs)
+        .map(|(&k, v)| {
+            let mut copy = v.clone();
+            copy.sort_unstable();
+            copy.dedup();
+            (k, copy)
+        })
+        .filter(|(_, v)| v.len() >= min_pairs)
+        .collect();
+    sorted_sets.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut uf: HashMap<u16, u16> = HashMap::new();
+    fn find(uf: &mut HashMap<u16, u16>, mut x: u16) -> u16 {
+        while let Some(&p) = uf.get(&x) {
+            if p == x {
+                break;
+            }
+            x = p;
+        }
+        x
+    }
+
+    for i in 0..sorted_sets.len() {
+        let (ka, ref va) = sorted_sets[i];
+        for j in (i + 1)..sorted_sets.len() {
+            let (kb, ref vb) = sorted_sets[j];
+            let min_len = va.len().min(vb.len());
+            let max_len = va.len().max(vb.len());
+            if (min_len as f64) / (max_len as f64) < CLONE_MIN_SIZE_RATIO {
+                continue;
+            }
+            let inter = sorted_intersection_len(va, vb);
+            let cont = (inter as f64) / (min_len as f64);
+            let union_len = va.len() + vb.len() - inter;
+            let jac = (inter as f64) / (union_len.max(1) as f64);
+            if cont >= CLONE_MIN_CONTAINMENT && jac >= CLONE_MIN_JACCARD {
+                let ra = find(&mut uf, ka);
+                let rb = find(&mut uf, kb);
+                if ra != rb {
+                    // sorted_sets is ordered largest-first, so keep earlier root ra.
+                    uf.insert(rb, ra);
+                }
+            }
+        }
+    }
+
+    let mut remapping = HashMap::new();
+    for &(k, _) in &sorted_sets {
+        let r = find(&mut uf, k);
+        if r != k {
+            remapping.insert(k, r);
+        }
+    }
+    remapping
+}
+
+/// Detect high-correlation JV / shared-noise source pairs (`rho >= HIGH_RHO_THRESHOLD`)
+/// restricted to shared NPIs' non-anchor addresses.
+pub fn detect_high_rho_pairs(
+    rare_pairs_by_parent: &HashMap<(u8, u16), Vec<(u64, u64)>>,
+    min_shared_npis: usize,
+) -> Vec<((u8, u16), (u8, u16), f64, usize)> {
+    let mut by_src: Vec<((u8, u16), HashMap<u64, Vec<u64>>)> = rare_pairs_by_parent
+        .iter()
+        .filter(|(_, v)| v.len() >= 40)
+        .map(|(&sk, pairs)| {
+            let mut m: HashMap<u64, Vec<u64>> = HashMap::new();
+            for &(npi, bh) in pairs {
+                m.entry(npi).or_default().push(bh);
+            }
+            for v in m.values_mut() {
+                v.sort_unstable();
+                v.dedup();
+            }
+            (sk, m)
+        })
+        .collect();
+    by_src.sort_by_key(|x| x.0);
+
+    let mut out = Vec::new();
+    for i in 0..by_src.len() {
+        let (sa, ref da) = by_src[i];
+        for j in (i + 1)..by_src.len() {
+            let (sb, ref db) = by_src[j];
+            if sa.1 == sb.1 {
+                continue;
+            }
+            let (small, large) = if da.len() <= db.len() {
+                (da, db)
+            } else {
+                (db, da)
+            };
+            let mut shared = 0usize;
+            let (mut inter, mut ca, mut cb) = (0usize, 0usize, 0usize);
+            for (npi, b1) in small {
+                if let Some(b2) = large.get(npi) {
+                    shared += 1;
+                    ca += b1.len();
+                    cb += b2.len();
+                    inter += sorted_intersection_u64_len(b1, b2);
+                }
+            }
+            if shared < min_shared_npis || ca == 0 || cb == 0 {
+                continue;
+            }
+            let sim = (inter as f64) / ((ca as f64) * (cb as f64)).sqrt();
+            if sim > 0.30 {
+                let rho = ((sim - 0.30) / 0.55).min(1.0);
+                if rho >= HIGH_RHO_THRESHOLD {
+                    out.push((sa, sb, rho, shared));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.2.total_cmp(&a.2));
+    out
+}
+
+fn sorted_intersection_len(a: &[(u64, u64)], b: &[(u64, u64)]) -> usize {
+    let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                count += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    count
+}
+
+fn sorted_intersection_u64_len(a: &[u64], b: &[u64]) -> usize {
+    let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                count += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    count
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuildingScoreInput {
+    pub has_cms_doctors: bool,
+    pub has_nppes_primary: bool,
+    pub has_recent_nppes_primary: bool,
+    pub n_cms_doctors_buildings: u32,
+    pub npi_has_primary_anywhere: bool,
+    pub distance_to_anchor_miles: Option<f64>,
+    pub is_distance_anchor: bool,
+    pub moved_out_of_state: bool,
+    pub npi_total_absence_logit: f64,
+    pub present_fhir_pos_sum: f64,
+    pub present_fhir_neg_sum: f64,
+    pub present_mrf_pos_sum: f64,
+    pub present_mrf_neg_sum: f64,
+    pub distinct_fhir_count: u32,
+    pub distinct_mrf_only_count: u32,
+}
+
+/// Compute global V5 additive log-odds for one consolidated building.
+pub fn compute_building_global_logit(input: &BuildingScoreInput) -> f64 {
+    let mut z = V5_LOGIT_BIAS + input.npi_total_absence_logit;
+    z += input.present_fhir_pos_sum - input.present_fhir_neg_sum;
+    z += input.present_mrf_pos_sum - input.present_mrf_neg_sum;
+
+    if input.has_cms_doctors {
+        let scale = 1.0 / (input.n_cms_doctors_buildings.max(1) as f64).powf(DOC_FANOUT_EXP);
+        z += W_CMS_DOCTORS * scale;
+    } else if input.n_cms_doctors_buildings > 0 {
+        z += W_CMS_DOCTORS_ABSENT;
+    }
+
+    if input.has_nppes_primary {
+        z += W_NPPES_PRIMARY;
+        if input.has_recent_nppes_primary {
+            z += W_RECENT_PRIMARY_HERE;
+        }
+    } else if input.npi_has_primary_anywhere {
+        z += W_NPPES_PRIMARY_ABSENT;
+    }
+
+    z += geo_distance_logit(
+        input.distance_to_anchor_miles,
+        input.is_distance_anchor,
+        input.moved_out_of_state,
+    );
+
+    if input.distinct_fhir_count == 0
+        && input.distinct_mrf_only_count == 0
+        && !input.has_cms_doctors
+        && !input.has_nppes_primary
+    {
+        z += ZERO_EVIDENCE_PENALTY;
+    }
+
+    z.clamp(-LOGIT_CLAMP, LOGIT_CLAMP)
+}
+
+/// Compute exact O(1) leave-one-payer-out score from persisted `global_logit`
+/// when `self_pos_logit` is listed at this building.
+pub fn compute_loo_logit(
+    global_logit: f64,
+    self_pos_logit: f64,
+    becomes_zero_evidence: bool,
+    self_role_delta: f64,
+) -> f64 {
+    let mut z = global_logit - self_pos_logit + self_role_delta;
+    if becomes_zero_evidence {
+        z += ZERO_EVIDENCE_PENALTY;
+    }
+    z.clamp(-LOGIT_CLAMP, LOGIT_CLAMP)
+}
+
+/// Apply precision and row-type overrides (`mail`, `unknown`, `city_zip`).
+pub fn finalize_row_score(
+    global_logit: f64,
+    is_mail: bool,
+    is_precision_unknown: bool,
+    is_precision_city_zip: bool,
+) -> (f64, i16, i16) {
+    if is_mail || is_precision_unknown {
+        return (-LOGIT_CLAMP, 0, 1);
+    }
+    let mut score = score_from_logit(global_logit);
+    if is_precision_city_zip {
+        score = score.min(10);
+    }
+    (global_logit, score, confidence_tier_for_score(score))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn building_key_consolidates_inline_suites_and_number_words() {
+        assert_eq!(
+            normalize_building_key(Some("1521 GULL RD STE 146 E"), Some("49048-1610"), None),
+            Some("1521|GULL|49048".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("1521 Gull Rd 146 E"), Some("49048"), None),
+            Some("1521|GULL|49048".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("39500 West Five Mile Rd"), Some("48170"), None),
+            Some("39500|5|48170".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("200 First St SW"), Some("55905"), None),
+            Some("200|1ST|55905".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("PO BOX 123"), Some("48170"), Some("ABC-DEF")),
+            Some("uuid:abc-def".to_owned())
+        );
+    }
+
+    #[test]
+    fn corporate_parent_collapses_hios_source_urls_hcsc_and_tmhp() {
+        assert_eq!(
+            normalize_payer_parent_key(
+                Some("17808"),
+                Some("https://apis.humana.com/v1/cms/providers-54.json"),
+                None,
+            ),
+            "HUMANA"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(
+                Some("17859"),
+                Some("https://json.bestlife.com/cms/2026/providers_wnpi.json"),
+                None,
+            ),
+            "HOST:json.bestlife.com"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("Blue Cross Blue Shield of Texas"), None, None),
+            "HCSC"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(
+                Some("State of Texas"),
+                Some("https://cmsinterop.tmhp.com/tmhp/fhir/pd/R4"),
+                None,
+            ),
+            "HCSC"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("Superior Health Plan"), None, None),
+            "CENTENE"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("Common Ground Healthcare Cooperative"), None, None),
+            "CARESOURCE"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("BridgeSpan Health Company"), None, None),
+            "CAMBIA_REGENCE"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("Health Options, Inc."), None, None),
+            "FLORIDA_BLUE"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(
+                Some("Regional Health Plan"),
+                Some("https://fhir.1up.health/r4"),
+                None,
+            ),
+            "ORG:REGIONAL_HEALTH_PLAN"
+        );
+    }
+
+    #[test]
+    fn exact_additive_loo_matches_recomputation() {
+        let uhc = SourceReliability::from_pq(0.84, 0.19, 2.04, 1000);
+        let aetna = SourceReliability::from_pq(0.82, 0.22, 2.06, 1000);
+        let cigna = SourceReliability::from_pq(0.83, 0.35, 2.84, 1000);
+
+        let total_neg = uhc.neg_logit(b'f') + aetna.neg_logit(b'f') + cigna.neg_logit(b'f');
+        let z_global = compute_building_global_logit(&BuildingScoreInput {
+            has_cms_doctors: true,
+            has_nppes_primary: false,
+            has_recent_nppes_primary: false,
+            n_cms_doctors_buildings: 1,
+            npi_has_primary_anywhere: true,
+            distance_to_anchor_miles: Some(4.5),
+            is_distance_anchor: false,
+            moved_out_of_state: false,
+            npi_total_absence_logit: total_neg,
+            present_fhir_pos_sum: uhc.pos_logit(b'f', 1) + aetna.pos_logit(b'f', 2),
+            present_fhir_neg_sum: uhc.neg_logit(b'f') + aetna.neg_logit(b'f'),
+            present_mrf_pos_sum: 0.0,
+            present_mrf_neg_sum: 0.0,
+            distinct_fhir_count: 2,
+            distinct_mrf_only_count: 0,
+        });
+
+        let z_direct_no_uhc = compute_building_global_logit(&BuildingScoreInput {
+            has_cms_doctors: true,
+            has_nppes_primary: false,
+            has_recent_nppes_primary: false,
+            n_cms_doctors_buildings: 1,
+            npi_has_primary_anywhere: true,
+            distance_to_anchor_miles: Some(4.5),
+            is_distance_anchor: false,
+            moved_out_of_state: false,
+            npi_total_absence_logit: aetna.neg_logit(b'f') + cigna.neg_logit(b'f'),
+            present_fhir_pos_sum: aetna.pos_logit(b'f', 2),
+            present_fhir_neg_sum: aetna.neg_logit(b'f'),
+            present_mrf_pos_sum: 0.0,
+            present_mrf_neg_sum: 0.0,
+            distinct_fhir_count: 1,
+            distinct_mrf_only_count: 0,
+        });
+
+        let z_sub = compute_loo_logit(z_global, uhc.pos_logit(b'f', 1), false, 0.0);
+        assert!((z_direct_no_uhc - z_sub).abs() < 1e-12);
+    }
+
+    #[test]
+    fn clone_clustering_merges_identical_non_anchor_feeds() {
+        let pairs: Vec<(u64, u64)> = (0..60).map(|i| (1000 + i, 5000 + i)).collect();
+        let mut map = HashMap::new();
+        map.insert(1u16, pairs.clone());
+        map.insert(2u16, pairs[..56].to_vec());
+        map.insert(3u16, (0..60).map(|i| (9000 + i, 8000 + i)).collect());
+        let merged = cluster_clone_sources(&map, 20);
+        assert_eq!(merged.get(&2), Some(&1));
+        assert!(!merged.contains_key(&3));
+    }
+
+    #[test]
+    fn mail_and_unknown_precision_force_zero() {
+        assert_eq!(finalize_row_score(3.0, true, false, false), (-15.0, 0, 1));
+        assert_eq!(finalize_row_score(3.0, false, true, false), (-15.0, 0, 1));
+        assert_eq!(finalize_row_score(3.0, false, false, true).1, 10);
+    }
+}
