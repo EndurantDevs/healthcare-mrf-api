@@ -401,13 +401,24 @@ def _validate_reference_page(schema_name, dataset_id, page_rows, page_bytes):
         _fail()
 
 
-async def _verify_reference_workspace(connection, workspace):
+async def _verify_reference_workspace(connection, workspace, *, compact_schema=None):
     if not connection.is_in_transaction():
         _fail("transaction_required")
-    settings = await connection.fetchrow(
-        "SELECT current_setting('transaction_isolation') AS isolation,"
-        "current_setting('transaction_read_only') AS read_only"
-    )
+    if compact_schema is None:
+        settings = await connection.fetchrow(
+            "SELECT current_setting('transaction_isolation') AS isolation,"
+            "current_setting('transaction_read_only') AS read_only"
+        )
+    else:
+        schema_sql = _identifier(compact_schema)
+        settings = await connection.fetchrow(
+            "SELECT current_setting('transaction_isolation') AS isolation,"
+            "current_setting('transaction_read_only') AS read_only,"
+            "to_regclass($1)::text IS NOT NULL AS compact_format_present,"
+            "to_regclass($2)::text IS NOT NULL AS compact_aliases_present",
+            schema_sql + '."provider_directory_payload_format"',
+            schema_sql + '."provider_directory_resource_output_aliases"',
+        )
     if settings["isolation"] not in {"repeatable read", "serializable"}:
         _fail("transaction_required")
     if workspace is None and settings["read_only"] != "off":
@@ -417,6 +428,27 @@ async def _verify_reference_workspace(connection, workspace):
             _fail("workspace_invalid")
         if not workspace.active:
             _fail("workspace_closed")
+    return bool(
+        compact_schema is not None
+        and "compact_format_present" in settings
+        and settings["compact_format_present"]
+        and settings["compact_aliases_present"]
+    )
+
+
+def _compact_probe_schema(schema_name, resource_relation, plan_tiers):
+    if plan_tiers:
+        return None
+    if resource_relation is None:
+        return schema_name
+    if (
+        type(resource_relation) is dict
+        and resource_relation.get("name") == "provider_directory_dataset_resource"
+        and type(resource_relation.get("schema")) is str
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", resource_relation["schema"]) is not None
+    ):
+        return resource_relation["schema"]
+    return None
 
 
 def staged_fhir_catalog_references(
@@ -459,7 +491,8 @@ async def _staged_references(connection, schema_name, dataset_id, bounds, reader
     page_rows, page_bytes = bounds
     source_uri, resource_relation, workspace = readers
     _validate_reference_page(schema_name, dataset_id, page_rows, page_bytes)
-    await _verify_reference_workspace(connection, workspace)
+    compact_schema = _compact_probe_schema(schema_name, resource_relation, plan_tiers)
+    has_compact_layout = await _verify_reference_workspace(connection, workspace, compact_schema=compact_schema)
     resources = fhir_catalog_resource_relation(schema_name=schema_name, resource_relation=resource_relation)
     source_uri = fhir_source_uri(source_uri)
     table_name = workspace.table_name if workspace is not None else "fhir_catalog_refs_" + uuid4().hex
@@ -471,9 +504,21 @@ async def _staged_references(connection, schema_name, dataset_id, bounds, reader
             else _create_stage(table_name, "DROP")
         )
         await drain_operation(connection.execute(statement), preserve_cancellation=True)
-        accounting = await _fill_stage(
-            connection, resources, table_name, dataset_id, page_rows, page_bytes, plan_tiers=plan_tiers
-        )
+        accounting = None
+        if has_compact_layout:
+            from process.registry_fhir_catalog_compact_rollup import try_fill_compact_v2_stage
+
+            accounting = await try_fill_compact_v2_stage(
+                connection,
+                compact_schema,
+                "pg_temp." + _identifier(table_name),
+                dataset_id,
+                page_bytes=page_bytes,
+            )
+        if accounting is None:
+            accounting = await _fill_stage(
+                connection, resources, table_name, dataset_id, page_rows, page_bytes, plan_tiers=plan_tiers
+            )
         stage = FHIRCatalogReferenceStage(
             connection,
             table_name,
