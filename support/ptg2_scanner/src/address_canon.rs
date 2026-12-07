@@ -15,7 +15,7 @@ pub mod display;
 const PUB28_SOURCE: &str = include_str!("../../../process/ext/address_pub28.py");
 pub const ADDRESS_IDENTITY_VERSION: u8 = 2;
 pub const ADDRESS_IDENTITY_PREFIX: &str = "v2";
-pub const ADDRESS_CANON_RULESET_VERSION: u8 = 4;
+pub const ADDRESS_CANON_RULESET_VERSION: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CanonicalAddress {
@@ -703,6 +703,165 @@ fn repeated_bare_line2_unit_decision(l1: &str, l2: &str) -> Option<UnitDecision>
     Some(UnitDecision { unit, street_text })
 }
 
+fn is_inline_unit_excluded_mapped_suffix(mapped: &str) -> bool {
+    matches!(
+        mapped,
+        "byp" | "expy" | "fwy" | "hwy" | "loop" | "rte" | "skwy" | "spur" | "tpke" | "trwy"
+    )
+}
+
+fn is_inline_unit_route_prefix(token: &str) -> bool {
+    matches!(
+        token,
+        "alt"
+            | "bia"
+            | "bus"
+            | "business"
+            | "cnty"
+            | "co"
+            | "county"
+            | "cr"
+            | "farm"
+            | "fire"
+            | "fm"
+            | "forest"
+            | "frontage"
+            | "fs"
+            | "hc"
+            | "highway"
+            | "hwy"
+            | "indian"
+            | "interstate"
+            | "military"
+            | "national"
+            | "old"
+            | "parish"
+            | "pr"
+            | "private"
+            | "pvt"
+            | "ranch"
+            | "range"
+            | "rm"
+            | "route"
+            | "rr"
+            | "rt"
+            | "rte"
+            | "rural"
+            | "service"
+            | "sh"
+            | "sr"
+            | "st"
+            | "state"
+            | "svc"
+            | "township"
+            | "twp"
+            | "us"
+    )
+}
+
+fn is_inline_unit_compass_letter(token: &str) -> bool {
+    matches!(token, "n" | "s" | "e" | "w")
+}
+
+fn is_inline_unit_digits(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    (1..=5).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_digit())
+}
+
+fn is_inline_unit_single_alpha(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 1 && bytes[0].is_ascii_lowercase()
+}
+
+fn is_inline_unit_alnum(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > 7 {
+        return false;
+    }
+    if bytes[0].is_ascii_digit() {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        (1..=5).contains(&digits)
+            && (digits == bytes.len()
+                || (digits + 1 == bytes.len() && bytes[digits].is_ascii_lowercase()))
+    } else if bytes[0].is_ascii_lowercase() {
+        let rest = &bytes[1..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        (1..=5).contains(&digits)
+            && (digits == rest.len()
+                || (digits + 1 == rest.len() && rest[digits].is_ascii_lowercase()))
+    } else {
+        false
+    }
+}
+
+fn inline_trailing_unit_decision(joined: &str) -> Option<UnitDecision> {
+    let tokens: Vec<&str> = joined
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.len() < 4 || !house_number_token(tokens[0]) {
+        return None;
+    }
+    let tbl = tables();
+    let suffix_idx = (2..tokens.len()).rev().find(|&idx| {
+        tbl.suffix
+            .get(tokens[idx])
+            .is_some_and(|mapped| !is_inline_unit_excluded_mapped_suffix(mapped))
+    })?;
+    if is_inline_unit_route_prefix(tokens[suffix_idx - 1]) {
+        return None;
+    }
+    let mut tail_start = suffix_idx + 1;
+    if tail_start >= tokens.len() {
+        return None;
+    }
+    if tbl.directional.contains_key(tokens[tail_start]) && tail_start + 1 < tokens.len() {
+        tail_start += 1;
+    }
+    let tail = &tokens[tail_start..];
+    if tail.is_empty() || tail.len() > 2 {
+        return None;
+    }
+    if tail
+        .iter()
+        .any(|tok| tbl.unit.contains_key(*tok) || tbl.suffix.contains_key(*tok))
+    {
+        return None;
+    }
+    let unit = if tail.len() == 1 {
+        let t0 = tail[0];
+        if numeric_ordinal_value(t0).is_some() || ordinal_h_typo_value(t0).is_some() {
+            return None;
+        }
+        if is_inline_unit_single_alpha(t0) {
+            if is_inline_unit_compass_letter(t0) {
+                return None;
+            }
+            t0.to_string()
+        } else if is_inline_unit_alnum(t0) {
+            t0.to_string()
+        } else {
+            return None;
+        }
+    } else {
+        let (t0, t1) = (tail[0], tail[1]);
+        if is_inline_unit_digits(t0) && is_inline_unit_single_alpha(t1) {
+            format!("{t0}{t1}")
+        } else if is_inline_unit_single_alpha(t0)
+            && !is_inline_unit_compass_letter(t0)
+            && is_inline_unit_digits(t1)
+        {
+            format!("{t0}{t1}")
+        } else {
+            return None;
+        }
+    };
+    Some(UnitDecision {
+        unit,
+        street_text: format!(" {} ", tokens[..tail_start].join(" ")),
+    })
+}
+
 fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
     let l1 = line1.unwrap_or("").to_lowercase();
     let l2 = line2.unwrap_or("").to_lowercase();
@@ -754,6 +913,15 @@ fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
         unit: String::new(),
         street_text: joined,
     }
+}
+
+fn premise_street_norm_from_unit(unit: &UnitDecision) -> Option<String> {
+    if unit.unit.is_empty()
+        && let Some(inline) = inline_trailing_unit_decision(&unit.street_text)
+    {
+        return street_norm_from_text(&inline.street_text);
+    }
+    street_norm_from_text(&unit.street_text)
 }
 
 fn street_token_norm(value: &str) -> String {
@@ -874,10 +1042,45 @@ pub(crate) fn address_evidence_route_marker(value: &str) -> bool {
         .is_some_and(|mapped| mapped == "hwy")
 }
 
+fn cardinal_word_value(token: &str) -> Option<&'static str> {
+    match token {
+        "one" => Some("1"),
+        "two" => Some("2"),
+        "three" => Some("3"),
+        "four" => Some("4"),
+        "five" => Some("5"),
+        "six" => Some("6"),
+        "seven" => Some("7"),
+        "eight" => Some("8"),
+        "nine" => Some("9"),
+        "ten" => Some("10"),
+        "eleven" => Some("11"),
+        "twelve" => Some("12"),
+        "thirteen" => Some("13"),
+        "fourteen" => Some("14"),
+        "fifteen" => Some("15"),
+        "sixteen" => Some("16"),
+        "seventeen" => Some("17"),
+        "eighteen" => Some("18"),
+        "nineteen" => Some("19"),
+        "twenty" => Some("20"),
+        "thirty" => Some("30"),
+        _ => None,
+    }
+}
+
 fn street_token_norm_context(token: &str, next_token: Option<&str>) -> String {
     let cleaned = ascii_alnum_lower(token);
     if cleaned.is_empty() {
         return String::new();
+    }
+    if next_token.is_some_and(|next| ascii_alnum_lower(next) == "mile") {
+        if let Some(value) = cardinal_word_value(&cleaned) {
+            return value.to_string();
+        }
+        if let Some(value) = ordinal_word_value(&cleaned) {
+            return value.to_string();
+        }
     }
     if next_token.is_some_and(street_token_is_suffix) {
         if let Some(value) = ordinal_word_value(&cleaned) {
@@ -1180,8 +1383,9 @@ pub fn canonicalize_address(
 ) -> CanonicalAddress {
     let unit = unit_decision(first_line, second_line);
     let street = street_norm_from_text(&unit.street_text);
+    let premise_street = premise_street_norm_from_unit(&unit);
     let identity_key = identity_key_v1(street.as_deref(), &unit.unit, city, state, zip, country);
-    let premise_identity_key = premise_identity_key_v1(street.as_deref(), state, zip, country);
+    let premise_identity_key = premise_identity_key_v1(premise_street.as_deref(), state, zip, country);
     CanonicalAddress {
         address_key: key_from_identity(identity_key.as_deref()),
         identity_key,
@@ -1531,6 +1735,142 @@ mod tests {
         assert_eq!(
             result.address_key.as_deref(),
             Some("df8e3c6e-cf4e-688c-c629-2cfc5c3be84a")
+        );
+    }
+
+    #[test]
+    fn normalizes_inline_trailing_units_and_preserves_routes_grids_and_directionals() {
+        let bare = canonicalize_address(
+            Some("1521 GULL RD 146 E"),
+            None,
+            Some("KALAMAZOO"),
+            Some("MI"),
+            Some("49048"),
+            Some("US"),
+        );
+        let labeled = canonicalize_address(
+            Some("1521 GULL RD STE 146E"),
+            None,
+            Some("KALAMAZOO"),
+            Some("MI"),
+            Some("49048"),
+            Some("US"),
+        );
+        assert_eq!(bare.unit_norm, "");
+        assert_eq!(bare.premise_key, labeled.premise_key);
+        assert_eq!(
+            bare.premise_identity_key.as_deref(),
+            Some("v2|1521gullrd|||MI|49048|US|street")
+        );
+
+        let ct = canonicalize_address(
+            Some("3711 ELMSLEY CT 101"),
+            None,
+            Some("RICHMOND"),
+            Some("VA"),
+            Some("23233"),
+            Some("US"),
+        );
+        assert_eq!(ct.unit_norm, "");
+        assert_eq!(
+            ct.premise_identity_key.as_deref(),
+            Some("v2|3711elmsleyct|||VA|23233|US|street")
+        );
+
+        let letter = canonicalize_address(
+            Some("5629 STADIUM DR A"),
+            None,
+            Some("KALAMAZOO"),
+            Some("MI"),
+            Some("49009"),
+            Some("US"),
+        );
+        assert_eq!(letter.unit_norm, "");
+        assert_eq!(
+            letter.premise_identity_key.as_deref(),
+            Some("v2|5629stadiumdr|||MI|49009|US|street")
+        );
+
+        let post_dir_unit = canonicalize_address(
+            Some("100 M ST NW 400"),
+            None,
+            Some("WASHINGTON"),
+            Some("DC"),
+            Some("20001"),
+            Some("US"),
+        );
+        assert_eq!(post_dir_unit.unit_norm, "");
+        assert_eq!(
+            post_dir_unit.premise_identity_key.as_deref(),
+            Some("v2|100mstnw|||DC|20001|US|street")
+        );
+
+        for untouched in [
+            "100 M 55",
+            "100 US 131",
+            "100 I 94",
+            "100 SR 7",
+            "100 SH 6",
+            "100 CR 12",
+            "100 FM 1960",
+            "100 HWY 55",
+            "1234 COUNTY RD 12",
+            "500 CO RD 45",
+            "700 STATE RD 7",
+            "800 ST RD 7",
+            "900 TWP RD 42",
+            "2965 W 3500 S",
+            "12391 S 4000 W",
+            "100 MAIN ST E",
+            "100 M ST NW",
+            "100 MAIN ST 1ST",
+        ] {
+            let res = canonicalize_address(
+                Some(untouched),
+                None,
+                Some("TESTVILLE"),
+                Some("MI"),
+                Some("48104"),
+                Some("US"),
+            );
+            assert_eq!(
+                res.premise_identity_key, res.identity_key,
+                "should not strip inline unit from {untouched}"
+            );
+        }
+
+        let five_word = canonicalize_address(
+            Some("15000 FIVE MILE RD"),
+            None,
+            Some("LIVONIA"),
+            Some("MI"),
+            Some("48154"),
+            Some("US"),
+        );
+        let five_num = canonicalize_address(
+            Some("15000 5 MILE RD"),
+            None,
+            Some("LIVONIA"),
+            Some("MI"),
+            Some("48154"),
+            Some("US"),
+        );
+        assert_eq!(five_word.premise_key, five_num.premise_key);
+        assert_eq!(
+            five_word.premise_identity_key.as_deref(),
+            Some("v2|150005milerd|||MI|48154|US|street")
+        );
+        let two_rivers = canonicalize_address(
+            Some("100 TWO RIVERS DR"),
+            None,
+            Some("TESTVILLE"),
+            Some("MI"),
+            Some("48104"),
+            Some("US"),
+        );
+        assert_eq!(
+            two_rivers.premise_identity_key.as_deref(),
+            Some("v2|100tworiversdr|||MI|48104|US|street")
         );
     }
 }
