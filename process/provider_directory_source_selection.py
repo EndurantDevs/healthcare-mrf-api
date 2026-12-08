@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from process import ameritas_directory_integration as ameritas_directory
+from process import apn_namci_directory_integration as apn_namci_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
 from process import cec_vision_directory_integration as cec_vision_directory
@@ -22,11 +23,13 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
+from process import hps_directory_integration as hps_directory
 from process import motivhealth_directory_integration as motivhealth_directory
 from process import mpcn_directory_integration as mpcn_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
 from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
+from process import phpkc_directory_integration as phpkc_directory
 from process import prime_health_services_directory_integration as prime_health_services_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_allcare as allcare
@@ -77,12 +80,14 @@ from process import provider_directory_upmc as upmc
 from process import provider_directory_upmc_bulk as upmc_bulk
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
+from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
 from process import vba_vision_directory_integration as vba_vision_directory
 from process import vsp_directory_integration as vsp_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
+from process import zelis_directory_integration as zelis_directory
 
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
@@ -657,6 +662,11 @@ def requires_verified_session(directory, source_record):
         or motivhealth_directory.is_source(source_record)
         or parkview_signature_care_directory.is_source(source_record)
         or prime_health_services_directory.is_source(source_record)
+        or hps_directory.is_source(source_record)
+        or trilogy_directory.is_source(source_record)
+        or phpkc_directory.is_source(source_record)
+        or apn_namci_directory.is_source(source_record)
+        or zelis_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -829,6 +839,11 @@ LOCATOR_ADAPTERS = (
     motivhealth_directory,
     parkview_signature_care_directory,
     prime_health_services_directory,
+    hps_directory,
+    trilogy_directory,
+    phpkc_directory,
+    apn_namci_directory,
+    zelis_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))

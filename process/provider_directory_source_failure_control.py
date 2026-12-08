@@ -5,6 +5,7 @@ import json
 
 from db.plan_release_storage import storage_relation
 from process import ameritas_directory_capture as ameritas
+from process import apn_namci_directory_capture as apn_namci
 from process import beam_directory_capture as beam
 from process import canopy_dental_directory_capture as canopy_dental
 from process import cec_vision_directory_capture as cec_vision
@@ -13,21 +14,25 @@ from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
 from process import first_health_directory_capture as first_health
 from process import guardian_directory_capture as guardian
+from process import hps_directory_capture as hps
 from process import motivhealth_directory_capture as motivhealth
 from process import mpcn_directory_capture as mpcn
 from process import nomi_directory_capture as nomi
 from process import nysdoh_pnds_directory_capture as nysdoh_pnds
 from process import parkview_signature_care_directory_capture as parkview_signature_care
+from process import phpkc_directory_capture as phpkc
 from process import prime_health_services_directory_capture as prime_health_services
 from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
+from process import trilogy_directory_capture as trilogy
 from process import truassure_dental_directory_capture as truassure_dental
 from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process import unum_vision_directory_capture as unum_vision
 from process import vba_vision_directory_capture as vba_vision
 from process import willamette_dental_directory_capture as willamette_dental
+from process import zelis_directory_capture as zelis
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
 from process.provider_directory_source_storage_binding import require_storage_schema
@@ -61,6 +66,11 @@ def retry_locator(checkpoint):
         motivhealth,
         parkview_signature_care,
         prime_health_services,
+        hps,
+        trilogy,
+        phpkc,
+        apn_namci,
+        zelis,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
