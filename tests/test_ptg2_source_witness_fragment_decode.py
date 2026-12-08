@@ -312,7 +312,7 @@ def test_v6_rejects_invalid_json_before_view_acceptance(raw):
     [
         ("PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES", "recipe_reference_count"),
         ("PTG2_V3_SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES", "evidence_reconstructed_bytes"),
-        ("PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES", "evidence_dictionary_raw_bytes"),
+        ("PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES", "evidence_dictionary_raw_bytes"),
     ],
 )
 def test_v6_checks_work_budgets_before_reconstruction(monkeypatch, constant, header_field):

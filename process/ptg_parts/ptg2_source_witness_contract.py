@@ -6,41 +6,32 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-
 PTG2_V3_SOURCE_WITNESS_CONTRACT = "ptg2_v3_source_witness_v3"
 PTG2_V3_SOURCE_WITNESS_RECORD_CONTRACT = "ptg2_v3_source_witness_record_v2"
-PTG2_V3_SOURCE_WITNESS_SELECTION = (
-    "bottom_k_independent_occurrence_provider_cohorts_v3"
-)
+PTG2_V3_SOURCE_WITNESS_SELECTION = "bottom_k_independent_occurrence_provider_cohorts_v3"
 PTG2_V3_SOURCE_WITNESS_PAYLOAD_CONTRACT = "ptg2_v3_source_witness_payload_v5"
-PTG2_V3_SOURCE_WITNESS_PAYLOAD_COMPRESSION = (
-    "per_record_zlib_shared_evidence_dictionary_v1"
-)
+PTG2_V3_SOURCE_WITNESS_PAYLOAD_COMPRESSION = "per_record_zlib_shared_evidence_dictionary_v1"
 PTG2_V3_SOURCE_WITNESS_OCCURRENCE_TARGET = 10_000
 PTG2_V3_SOURCE_WITNESS_PROVIDER_QUOTA = 1_000
-PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET = (
-    PTG2_V3_SOURCE_WITNESS_OCCURRENCE_TARGET
-    + PTG2_V3_SOURCE_WITNESS_PROVIDER_QUOTA
-)
-PTG2_V3_SOURCE_WITNESS_UNQUERYABLE_POLICY = (
-    "count_but_exclude_from_npi_api_challenges_v1"
-)
+PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET = PTG2_V3_SOURCE_WITNESS_OCCURRENCE_TARGET + PTG2_V3_SOURCE_WITNESS_PROVIDER_QUOTA
+PTG2_V3_SOURCE_WITNESS_UNQUERYABLE_POLICY = "count_but_exclude_from_npi_api_challenges_v1"
 PTG2_V3_SOURCE_WITNESS_MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES = 512 * 1024 * 1024
 PTG2_V3_SOURCE_WITNESS_MAX_PART_BYTES = 64 * 1024 * 1024
 PTG2_V3_SOURCE_WITNESS_MAX_PART_COUNT = (
-    PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES
-    + PTG2_V3_SOURCE_WITNESS_MAX_PART_BYTES
-    - 1
+    PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES + PTG2_V3_SOURCE_WITNESS_MAX_PART_BYTES - 1
 ) // PTG2_V3_SOURCE_WITNESS_MAX_PART_BYTES
 # Compatibility name retained for callers that predate segmented persistence.
 PTG2_V3_SOURCE_WITNESS_MAX_FILE_BYTES = PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES
 PTG2_V3_SOURCE_WITNESS_MAX_RECORD_BYTES = 8 * 1024 * 1024
 PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES = 64 * 1024 * 1024
-# The merge may decode evidence one item at a time, but the persisted audit still
-# needs to consume the complete exact sample.  Bound that logical expansion
-# independently from both the compressed bundle and the process heap.
+# Legacy v5 payloads materialize decoded evidence in memory on read, so keep
+# their aggregate decoded bound at 512 MiB.
 PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES = 512 * 1024 * 1024
+# V6 fragment payloads verify each 4 KiB fragment streamingly and retain only
+# compact locators in memory, so their unique decoded byte budget can exceed
+# the 512 MiB compressed payload ceiling without raising decoded heap bounds.
+PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 SOURCE_BUNDLE_MAGIC = b"PTG2SW02"
 SOURCE_DICTIONARY_BUNDLE_MAGIC = b"PTG2SW03"
 SOURCE_FRAGMENT_BUNDLE_MAGIC = b"PTG2SW04"
@@ -54,18 +45,14 @@ PTG2_V3_SOURCE_WITNESS_MAX_RECIPES = PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET * 2
 # Every token contributes at most one partial fragment; full fragments consume
 # the existing aggregate byte budget. This independently bounds tiny tails.
 PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENTS = (
-    PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES
-    // PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES
+    PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES // PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES
     + PTG2_V3_SOURCE_WITNESS_MAX_RECIPES
 )
 # Each reference occupies 32 stored bytes. These limits follow from the
 # existing stored-byte ceiling, and also bound reconstruction work explicitly.
-PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES = (
-    PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES // 32
-)
+PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES = PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES // 32
 PTG2_V3_SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES = (
-    PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES
-    * PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES
+    PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES * PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES
 )
 PTG2_SOURCE_WITNESS_MANIFEST_FIELDS = (
     "contract",
@@ -141,21 +128,13 @@ class LoadedSourceWitness:
     def occurrence_records(self) -> tuple[SourceWitnessRecord, ...]:
         """Return API-queryable atomic occurrence witnesses."""
 
-        return tuple(
-            witness_record
-            for witness_record in self.records
-            if witness_record.kind == "rate_occurrence"
-        )
+        return tuple(witness_record for witness_record in self.records if witness_record.kind == "rate_occurrence")
 
     @property
     def provider_records(self) -> tuple[SourceWitnessRecord, ...]:
         """Return independently sampled provider-reference witnesses."""
 
-        return tuple(
-            witness_record
-            for witness_record in self.records
-            if witness_record.kind == "provider_reference"
-        )
+        return tuple(witness_record for witness_record in self.records if witness_record.kind == "provider_reference")
 
 
 @dataclass(frozen=True)
@@ -267,8 +246,10 @@ def _strict_manifest_int(
 
 def _strict_manifest_digest(manifest: Mapping[str, Any], field_name: str) -> str:
     field_value = manifest.get(field_name)
-    if not isinstance(field_value, str) or len(field_value) != 64 or any(
-        character not in "0123456789abcdef" for character in field_value
+    if (
+        not isinstance(field_value, str)
+        or len(field_value) != 64
+        or any(character not in "0123456789abcdef" for character in field_value)
     ):
         raise ValueError(f"invalid source witness {field_name}")
     return field_value
@@ -277,7 +258,9 @@ def _strict_manifest_digest(manifest: Mapping[str, Any], field_name: str) -> str
 def _validate_manifest_contract(manifest_by_field: Mapping[str, Any]) -> None:
     is_fragment_format = manifest_by_field.get("format_version") == 6
     expected_value_by_field = {
-        "contract": PTG2_V3_SOURCE_WITNESS_FRAGMENT_PAYLOAD_CONTRACT if is_fragment_format else PTG2_V3_SOURCE_WITNESS_PAYLOAD_CONTRACT,
+        "contract": PTG2_V3_SOURCE_WITNESS_FRAGMENT_PAYLOAD_CONTRACT
+        if is_fragment_format
+        else PTG2_V3_SOURCE_WITNESS_PAYLOAD_CONTRACT,
         "format_version": 6 if is_fragment_format else 5,
         "selection_method": PTG2_V3_SOURCE_WITNESS_SELECTION,
         "population_semantics": "queryable_emitted_price_provider_occurrence_v1",
@@ -285,7 +268,9 @@ def _validate_manifest_contract(manifest_by_field: Mapping[str, Any]) -> None:
         "occurrence_target": PTG2_V3_SOURCE_WITNESS_OCCURRENCE_TARGET,
         "total_target": PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET,
         "provider_quota": PTG2_V3_SOURCE_WITNESS_PROVIDER_QUOTA,
-        "compression": PTG2_V3_SOURCE_WITNESS_FRAGMENT_COMPRESSION if is_fragment_format else PTG2_V3_SOURCE_WITNESS_PAYLOAD_COMPRESSION,
+        "compression": PTG2_V3_SOURCE_WITNESS_FRAGMENT_COMPRESSION
+        if is_fragment_format
+        else PTG2_V3_SOURCE_WITNESS_PAYLOAD_COMPRESSION,
     }
     if any(
         manifest_by_field.get(field_name) != expected_value
@@ -301,7 +286,7 @@ def _validate_fragment_manifest(manifest: Mapping[str, Any]) -> None:
         "fragment_count": PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENTS,
         "recipe_reference_count": PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES,
         "evidence_reconstructed_bytes": PTG2_V3_SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES,
-        "evidence_dictionary_raw_bytes": PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES,
+        "evidence_dictionary_raw_bytes": PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES,
         "evidence_dictionary_stored_bytes": PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES,
     }
     if manifest.get("fragment_byte_count") != PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES or any(
@@ -374,9 +359,7 @@ def validate_source_witness_manifest(
     )
     if expected_source_count is not None and source_count != expected_source_count:
         raise ValueError("source witness source_count mismatch")
-    occurrence_population, provider_population = _manifest_populations(
-        manifest_by_field
-    )
+    occurrence_population, provider_population = _manifest_populations(manifest_by_field)
     _validate_manifest_counts(
         manifest_by_field,
         occurrence_population=occurrence_population,
@@ -444,6 +427,7 @@ __all__ = [
     "PTG2_V3_SOURCE_WITNESS_CONTRACT",
     "PTG2_V3_SOURCE_WITNESS_MAX_BUNDLE_BYTES",
     "PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES",
+    "PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES",
     "PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES",
     "PTG2_V3_SOURCE_WITNESS_MAX_FILE_BYTES",
     "PTG2_V3_SOURCE_WITNESS_MAX_PART_BYTES",

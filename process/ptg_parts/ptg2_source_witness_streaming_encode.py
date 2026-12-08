@@ -16,7 +16,6 @@ from process.ptg_parts.ptg2_source_witness_codec import (
     externalize_source_evidence_record,
 )
 from process.ptg_parts.ptg2_source_witness_contract import (
-    CompressedSourceWitnessRecord,
     PERSISTED_PAYLOAD_MAGIC,
     PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES,
     PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES,
@@ -29,8 +28,9 @@ from process.ptg_parts.ptg2_source_witness_contract import (
     PTG2_V3_SOURCE_WITNESS_SELECTION,
     PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET,
     PTG2_V3_SOURCE_WITNESS_UNQUERYABLE_POLICY,
-    SourceWitnessCandidate,
+    CompressedSourceWitnessRecord,
     SourceWitnessBundleIdentity,
+    SourceWitnessCandidate,
     SourceWitnessEvidenceLocator,
     SourceWitnessRecordLocator,
     WitnessPayloadLimitError,
@@ -74,6 +74,7 @@ class _StreamingBudget:
     decoded_total_bytes: int = 0
     # The payload body always contains one evidence count and one record count.
     stored_body_bytes: int = U32.size * 2
+    decoded_total_limit: int | None = None
 
     def register_decoded_evidence(
         self,
@@ -82,25 +83,21 @@ class _StreamingBudget:
     ) -> None:
         """Account for one unique decoded evidence entry before decompression."""
 
-        if (
-            raw_byte_count <= 0
-            or raw_byte_count > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES
-        ):
-            raise _payload_limit_error(
-                "evidence exceeds its 64 MiB per-entry decoded safety bound"
-            )
+        if raw_byte_count <= 0 or raw_byte_count > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES:
+            raise _payload_limit_error("evidence exceeds its 64 MiB per-entry decoded safety bound")
         existing_count = self.decoded_byte_count_by_sha256.get(evidence_sha256)
         if existing_count is not None:
             if existing_count != raw_byte_count:
-                raise RuntimeError(
-                    "strict V3 source witness evidence locator is inconsistent"
-                )
+                raise RuntimeError("strict V3 source witness evidence locator is inconsistent")
             return
         projected = self.decoded_total_bytes + raw_byte_count
-        if projected > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES:
-            raise _payload_limit_error(
-                "evidence exceeds its 512 MiB aggregate decoded safety bound"
-            )
+        decoded_limit = (
+            PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES
+            if self.decoded_total_limit is None
+            else self.decoded_total_limit
+        )
+        if projected > decoded_limit:
+            raise _payload_limit_error(f"evidence exceeds its {decoded_limit}-byte aggregate decoded safety bound")
         self.decoded_byte_count_by_sha256[evidence_sha256] = raw_byte_count
         self.decoded_total_bytes = projected
 
@@ -109,16 +106,12 @@ class _StreamingBudget:
 
         projected = self.stored_body_bytes + 32 + U32.size + stored_byte_count
         if projected > PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES:
-            raise _payload_limit_error(
-                "exceeds its 512 MiB logical payload safety bound"
-            )
+            raise _payload_limit_error("exceeds its 512 MiB logical payload safety bound")
         self.stored_body_bytes = projected
 
 
 def _payload_limit_error(detail: str) -> WitnessPayloadLimitError:
-    return WitnessPayloadLimitError(
-        f"strict V3 source witness {detail}; the exact audit sample is retained"
-    )
+    return WitnessPayloadLimitError(f"strict V3 source witness {detail}; the exact audit sample is retained")
 
 
 def _preflight_selected_evidence(
@@ -127,18 +120,14 @@ def _preflight_selected_evidence(
     budget = _StreamingBudget()
     for selected_record in selected_records:
         if isinstance(selected_record, SourceWitnessRecordLocator):
-            for evidence_sha256, evidence_locator in (
-                selected_record.evidence_by_sha256.items()
-            ):
+            for evidence_sha256, evidence_locator in selected_record.evidence_by_sha256.items():
                 budget.register_decoded_evidence(
                     evidence_sha256,
                     evidence_locator.raw_byte_count,
                 )
             continue
         if selected_record.evidence_by_sha256 is not None:
-            for evidence_sha256, raw_evidence in (
-                selected_record.evidence_by_sha256.items()
-            ):
+            for evidence_sha256, raw_evidence in selected_record.evidence_by_sha256.items():
                 budget.register_decoded_evidence(
                     evidence_sha256,
                     len(raw_evidence),
@@ -236,9 +225,7 @@ def _stage_locator_record(
         length=record_locator.length,
         field_name="record",
     )
-    if hashlib.sha256(compressed_record).hexdigest() != (
-        record_locator.compressed_sha256
-    ):
+    if hashlib.sha256(compressed_record).hexdigest() != (record_locator.compressed_sha256):
         raise RuntimeError("strict V3 source witness bundle changed before materialization")
     record_fields = decode_record_locator_fields(compressed_record)
     if not _is_record_locator_match(
@@ -306,9 +293,7 @@ def _stage_locator_bundles(
     ] = {}
     for selected_index, selected_record in enumerate(selected_records):
         if isinstance(selected_record, SourceWitnessRecordLocator):
-            locator_indices_by_bundle.setdefault(selected_record.bundle, []).append(
-                (selected_index, selected_record)
-            )
+            locator_indices_by_bundle.setdefault(selected_record.bundle, []).append((selected_index, selected_record))
     for bundle_identity, indexed_locators in locator_indices_by_bundle.items():
         with _materialization_bundle_file(bundle_identity) as bundle_file:
             _materialize_bundle_records_and_evidence(
@@ -380,12 +365,8 @@ def _payload_header(
         "record_count": counts.record_count,
         "sample_digest": sample_hasher.hexdigest(),
         "evidence_dictionary_count": len(staged_evidence),
-        "evidence_dictionary_raw_bytes": sum(
-            evidence.raw_byte_count for evidence in staged_evidence
-        ),
-        "evidence_dictionary_stored_bytes": sum(
-            evidence.payload.length for evidence in staged_evidence
-        ),
+        "evidence_dictionary_raw_bytes": sum(evidence.raw_byte_count for evidence in staged_evidence),
+        "evidence_dictionary_stored_bytes": sum(evidence.payload.length for evidence in staged_evidence),
     }
 
 
@@ -528,10 +509,7 @@ def _encode_staged_payload(
         written_byte_count = _write_staged_payload_entries(
             stage_file,
             output_file,
-            (
-                (staged_record.raw_source_sha256, staged_record.payload)
-                for staged_record in staged_records
-            ),
+            ((staged_record.raw_source_sha256, staged_record.payload) for staged_record in staged_records),
             written_byte_count,
         )
         if written_byte_count != projected_payload_bytes:
@@ -584,14 +562,9 @@ def encode_persisted_source_witness_candidates(
                 )
         if any(staged_record is None for staged_record in staged_record_by_index):
             raise RuntimeError("strict V3 source witness staging is incomplete")
-        staged_records = tuple(
-            staged_record
-            for staged_record in staged_record_by_index
-            if staged_record is not None
-        )
+        staged_records = tuple(staged_record for staged_record in staged_record_by_index if staged_record is not None)
         staged_evidence_entries = tuple(
-            staged_evidence_by_sha256[evidence_sha256]
-            for evidence_sha256 in sorted(staged_evidence_by_sha256)
+            staged_evidence_by_sha256[evidence_sha256] for evidence_sha256 in sorted(staged_evidence_by_sha256)
         )
         header = _payload_header(
             counts,

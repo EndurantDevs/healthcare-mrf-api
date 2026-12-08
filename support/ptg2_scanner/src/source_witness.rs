@@ -46,7 +46,7 @@ const SOURCE_WITNESS_RECORD_MAGIC: &[u8; 8] = b"PTG2SWR2";
 const SOURCE_WITNESS_MAX_COMPRESSED_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const SOURCE_WITNESS_MAX_DECODED_EVIDENCE_BYTES: usize = 64 * 1024 * 1024;
 pub const PROVIDER_SOURCE_RECORD_MAX_BYTES: usize = 64 * 1024 * 1024;
-const SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SOURCE_WITNESS_FRAGMENT_BYTES: usize = 4096;
 const SOURCE_WITNESS_MAX_RECIPE_COUNT: usize = SOURCE_WITNESS_TOTAL_TARGET * 2;
 const SOURCE_WITNESS_MAX_FRAGMENT_COUNT: usize = SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES as usize
@@ -1940,7 +1940,7 @@ mod tests {
         }
         assert_eq!(scratch_budget.used_bytes(), 0);
         assert_eq!(SOURCE_WITNESS_MAX_RECIPE_COUNT, 22000);
-        assert_eq!(SOURCE_WITNESS_MAX_FRAGMENT_COUNT, 153072);
+        assert_eq!(SOURCE_WITNESS_MAX_FRAGMENT_COUNT, 546288);
         assert_eq!(SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES, 16777216);
         assert_eq!(
             SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES,
@@ -2705,6 +2705,10 @@ mod tests {
         assert!(logical_error.to_string().contains("intermediate budget"));
 
         let mut decoded_stage = SourceWitnessBundleStage::new(scratch_budget).unwrap();
+        decoded_stage.decoded_evidence_bytes = 512 * 1024 * 1024;
+        decoded_stage
+            .preflight_raw_evidence(b"above-512-mib-decoded-total")
+            .unwrap();
         decoded_stage.decoded_evidence_bytes = SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES - 1;
         let decoded_error = decoded_stage.preflight_raw_evidence(b"xx").unwrap_err();
 

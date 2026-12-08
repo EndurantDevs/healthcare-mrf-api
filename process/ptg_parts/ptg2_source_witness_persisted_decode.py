@@ -11,10 +11,10 @@ from typing import Any, Mapping, Sequence
 
 from process.ptg_parts.ptg2_source_witness_codec import decode_persisted_record
 from process.ptg_parts.ptg2_source_witness_contract import (
-    LoadedSourceWitness,
     FRAGMENT_PERSISTED_PAYLOAD_MAGIC,
     PERSISTED_PAYLOAD_MAGIC,
     PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES,
+    PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES,
     PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES,
     PTG2_V3_SOURCE_WITNESS_MAX_RECORD_BYTES,
     PTG2_V3_SOURCE_WITNESS_OCCURRENCE_TARGET,
@@ -24,6 +24,7 @@ from process.ptg_parts.ptg2_source_witness_contract import (
     PTG2_V3_SOURCE_WITNESS_SELECTION,
     PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET,
     PTG2_V3_SOURCE_WITNESS_UNQUERYABLE_POLICY,
+    LoadedSourceWitness,
     SourceWitnessRecord,
     source_witness_targets,
 )
@@ -47,9 +48,7 @@ def _read_header(witness_payload: bytes) -> tuple[dict[str, Any], int]:
     try:
         header = json.loads(witness_payload[header_offset:header_end])
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
-            "strict V3 persisted source witness header is invalid"
-        ) from exc
+        raise RuntimeError("strict V3 persisted source witness header is invalid") from exc
     if not isinstance(header, dict):
         raise RuntimeError("strict V3 persisted source witness header is invalid")
     return header, header_end
@@ -66,10 +65,7 @@ def _validate_header_contract(header: Mapping[str, Any]) -> None:
         "total_target": PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET,
         "provider_quota": PTG2_V3_SOURCE_WITNESS_PROVIDER_QUOTA,
     }
-    if any(
-        header.get(field_name) != expected
-        for field_name, expected in required_value_by_field.items()
-    ):
+    if any(header.get(field_name) != expected for field_name, expected in required_value_by_field.items()):
         raise RuntimeError("strict V3 persisted source witness contract is invalid")
 
 
@@ -77,11 +73,9 @@ def _validate_header_scope(
     header: Mapping[str, Any],
     expected_sources: Sequence[str],
 ) -> None:
-    if (
-        nonnegative_int(header, "source_count", error_field_name="source count")
-        != len(expected_sources)
-        or header.get("source_set_digest") != source_set_digest(expected_sources)
-    ):
+    if nonnegative_int(header, "source_count", error_field_name="source count") != len(expected_sources) or header.get(
+        "source_set_digest"
+    ) != source_set_digest(expected_sources):
         raise RuntimeError("strict V3 persisted source witness source set is invalid")
     emitted_rate_rows = nonnegative_int(
         header,
@@ -124,6 +118,15 @@ def _persisted_header(
         "evidence_dictionary_stored_bytes",
     ):
         nonnegative_int(header, field_name, error_field_name=field_name.replace("_", " "))
+    if (
+        nonnegative_int(
+            header,
+            "evidence_dictionary_raw_bytes",
+            error_field_name="evidence dictionary raw bytes",
+        )
+        > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES
+    ):
+        raise RuntimeError("strict V3 evidence dictionary exceeds its aggregate decode budget")
     return header, header_end
 
 
@@ -134,31 +137,18 @@ def _decompress_evidence(compressed_evidence: bytes) -> bytes:
             compressed_evidence,
             PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES + 1,
         )
-        if (
-            len(raw_json) > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES
-            or decompressor.unconsumed_tail
-        ):
-            raise RuntimeError(
-                "strict V3 evidence dictionary entry exceeds its decode budget"
-            )
-        raw_json += decompressor.flush(
-            PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES
-            - len(raw_json)
-            + 1
-        )
+        if len(raw_json) > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES or decompressor.unconsumed_tail:
+            raise RuntimeError("strict V3 evidence dictionary entry exceeds its decode budget")
+        raw_json += decompressor.flush(PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES - len(raw_json) + 1)
     except zlib.error as exc:
-        raise RuntimeError(
-            "strict V3 evidence dictionary entry has invalid zlib framing"
-        ) from exc
+        raise RuntimeError("strict V3 evidence dictionary entry has invalid zlib framing") from exc
     if (
         len(raw_json) > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES
         or decompressor.unconsumed_tail
         or not decompressor.eof
         or decompressor.unused_data
     ):
-        raise RuntimeError(
-            "strict V3 evidence dictionary entry violates its zlib framing"
-        )
+        raise RuntimeError("strict V3 evidence dictionary entry violates its zlib framing")
     return raw_json
 
 
@@ -169,9 +159,7 @@ def _read_evidence_entry(
 ) -> tuple[str, bytes, dict[str, Any], int, int]:
     digest_end = dictionary_offset + 32
     if digest_end > len(witness_payload):
-        raise RuntimeError(
-            "strict V3 evidence dictionary digest is truncated"
-        )
+        raise RuntimeError("strict V3 evidence dictionary digest is truncated")
     evidence_sha256 = witness_payload[dictionary_offset:digest_end].hex()
     if evidence_sha256 <= previous_sha256:
         raise RuntimeError("strict V3 evidence dictionary order is invalid")
@@ -187,17 +175,13 @@ def _read_evidence_entry(
         or compressed_end > len(witness_payload)
     ):
         raise RuntimeError("strict V3 evidence dictionary record is invalid")
-    raw_json = _decompress_evidence(
-        witness_payload[compressed_offset:compressed_end]
-    )
+    raw_json = _decompress_evidence(witness_payload[compressed_offset:compressed_end])
     if hashlib.sha256(raw_json).hexdigest() != evidence_sha256:
         raise RuntimeError("strict V3 evidence dictionary digest is invalid")
     try:
         evidence_object = json.loads(raw_json, parse_float=Decimal, parse_int=int)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
-            "strict V3 evidence dictionary JSON is invalid"
-        ) from exc
+        raise RuntimeError("strict V3 evidence dictionary JSON is invalid") from exc
     if not isinstance(evidence_object, dict):
         raise RuntimeError("strict V3 evidence dictionary JSON must be an object")
     return (
@@ -226,9 +210,7 @@ def _validate_evidence_dictionary_metrics(
         error_field_name="evidence dictionary stored bytes",
     )
     if raw_byte_count != expected_raw_bytes or stored_byte_count != expected_stored_bytes:
-        raise RuntimeError(
-            "strict V3 evidence dictionary byte counts do not match"
-        )
+        raise RuntimeError("strict V3 evidence dictionary byte counts do not match")
 
 
 def _decode_evidence_dictionary(
@@ -249,10 +231,7 @@ def _decode_evidence_dictionary(
         "evidence_dictionary_count",
         error_field_name="evidence dictionary count",
     )
-    if (
-        dictionary_count != expected_count
-        or dictionary_count > PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET * 2
-    ):
+    if dictionary_count != expected_count or dictionary_count > PTG2_V3_SOURCE_WITNESS_TOTAL_TARGET * 2:
         raise RuntimeError("strict V3 evidence dictionary count does not match")
     evidence_by_sha256: dict[str, bytes] = {}
     evidence_object_by_sha256: dict[str, dict[str, Any]] = {}
@@ -265,16 +244,16 @@ def _decode_evidence_dictionary(
             evidence_object,
             dictionary_offset,
             stored_bytes,
-        ) = (
-            _read_evidence_entry(
-                witness_payload,
-                dictionary_offset,
-                previous_sha256,
-            )
+        ) = _read_evidence_entry(
+            witness_payload,
+            dictionary_offset,
+            previous_sha256,
         )
         evidence_by_sha256[evidence_sha256] = raw_json
         evidence_object_by_sha256[evidence_sha256] = evidence_object
         raw_byte_count += len(raw_json)
+        if raw_byte_count > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES:
+            raise RuntimeError("strict V3 evidence dictionary exceeds its aggregate decode budget")
         stored_byte_count += stored_bytes
         previous_sha256 = evidence_sha256
     _validate_evidence_dictionary_metrics(
@@ -336,13 +315,11 @@ def _decode_persisted_records(
     witness_records: list[SourceWitnessRecord] = []
     sample_hasher = hashlib.sha256()
     for _record_index in range(record_count):
-        witness_record, compressed_record, source_sha256, record_offset = (
-            _read_persisted_record(
-                witness_payload,
-                record_offset=record_offset,
-                expected_sources=expected_sources,
-                evidence_by_sha256=evidence_by_sha256,
-            )
+        witness_record, compressed_record, source_sha256, record_offset = _read_persisted_record(
+            witness_payload,
+            record_offset=record_offset,
+            expected_sources=expected_sources,
+            evidence_by_sha256=evidence_by_sha256,
         )
         witness_records.append(witness_record)
         sample_hasher.update(bytes.fromhex(source_sha256))
@@ -382,14 +359,8 @@ def _validate_persisted_counts(
         provider_population=provider_population,
     )
     decoded_counts = (
-        sum(
-            witness_record.kind == "rate_occurrence"
-            for witness_record in witness_records
-        ),
-        sum(
-            witness_record.kind == "provider_reference"
-            for witness_record in witness_records
-        ),
+        sum(witness_record.kind == "rate_occurrence" for witness_record in witness_records),
+        sum(witness_record.kind == "provider_reference" for witness_record in witness_records),
         len(witness_records),
     )
     header_counts = (
