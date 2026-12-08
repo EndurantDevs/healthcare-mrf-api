@@ -176,11 +176,54 @@ def test_fragment_counts_and_work_enforce_exact_bounds(monkeypatch, constant, me
 def test_unique_fragment_decoded_bytes_bound_counts_shared_evidence_once(monkeypatch):
     expected = encode.encode_fragment_source_witness_candidates(_candidates(), _counts(2))
     maximum = expected[1]["evidence_dictionary_raw_bytes"]
-    monkeypatch.setattr(streaming, "PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES", maximum)
+    monkeypatch.setattr(encode, "PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES", maximum)
     assert encode.encode_fragment_source_witness_candidates(_candidates(), _counts(2)) == expected
-    monkeypatch.setattr(streaming, "PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES", maximum - 1)
+    monkeypatch.setattr(encode, "PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES", maximum - 1)
     with pytest.raises(WitnessPayloadLimitError, match="aggregate decoded"):
         encode.encode_fragment_source_witness_candidates(_candidates(), _counts(2))
+
+
+def test_decoded_witness_budget_cap():
+    """Verify v6 fragment budget accepts >512 MiB up to 2 GiB while v5 and stored caps stay 512 MiB."""
+
+    assert streaming.PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES == 512 * 1024 * 1024
+    assert encode.PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES == 2 * 1024 * 1024 * 1024
+    assert streaming.PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES == 512 * 1024 * 1024
+    assert encode.PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENTS == 546_288
+
+    v5_budget = streaming._StreamingBudget()
+    v5_budget.decoded_total_bytes = streaming.PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES - 1
+    with pytest.raises(WitnessPayloadLimitError, match="aggregate decoded"):
+        v5_budget.register_decoded_evidence("c" * 64, 2)
+
+    v6_budget = streaming._StreamingBudget(
+        decoded_total_limit=encode.PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES
+    )
+    v6_budget.decoded_total_bytes = 512 * 1024 * 1024
+    v6_budget.register_decoded_evidence("a" * 64, 4096)
+    assert v6_budget.decoded_total_bytes == 512 * 1024 * 1024 + 4096
+
+    v6_budget.decoded_total_bytes = encode.PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES - 1
+    with pytest.raises(WitnessPayloadLimitError, match="aggregate decoded"):
+        v6_budget.register_decoded_evidence("b" * 64, 2)
+
+
+def test_v5_decoder_enforces_decoded_budget(monkeypatch):
+    """Verify legacy v5 decoding rejects aggregate decoded evidence exceeding its 512 MiB cap."""
+
+    from process.ptg_parts import ptg2_source_witness_persisted_decode as persisted_decode
+
+    payload, metadata = encode_persisted_source_witness(_candidates(), _counts(2))
+    raw_bytes = metadata["evidence_dictionary_raw_bytes"]
+    monkeypatch.setattr(persisted_decode, "PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES", raw_bytes - 1)
+    with pytest.raises(RuntimeError, match="aggregate decode budget"):
+        persisted_decode.decode_persisted_source_witness(payload, expected_raw_source_sha256=[SOURCE_DIGEST])
+
+    monkeypatch.setattr(persisted_decode, "PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES", raw_bytes)
+    header, header_end = persisted_decode._persisted_header(payload, expected_sources=[SOURCE_DIGEST])
+    monkeypatch.setattr(persisted_decode, "PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES", raw_bytes - 1)
+    with pytest.raises(RuntimeError, match="aggregate decode budget"):
+        persisted_decode._decode_evidence_dictionary(payload, dictionary_offset=header_end, header=header)
 
 
 def test_persisted_record_entry_bound_includes_digest_and_length_framing(monkeypatch):

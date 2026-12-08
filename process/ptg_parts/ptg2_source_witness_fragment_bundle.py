@@ -10,8 +10,8 @@ from typing import Any, BinaryIO, Mapping
 from process.ptg_parts.ptg2_source_witness_bundle import _decompress_evidence
 from process.ptg_parts.ptg2_source_witness_contract import (
     PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES,
+    PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES,
     PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES,
-    PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES,
     PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES,
     PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENTS,
     PTG2_V3_SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES,
@@ -45,7 +45,7 @@ def _bounded_fragment_locators(
         if (
             digest <= previous_digest
             or not 0 < raw_length <= PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES
-            or decoded_bytes > PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES
+            or decoded_bytes > PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES
             or stored_length <= 0
             or stored_length + 40 > PTG2_V3_SOURCE_WITNESS_MAX_RECORD_BYTES
             or offset + stored_length > identity.byte_count

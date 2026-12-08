@@ -21,9 +21,9 @@ from process.ptg_parts.ptg2_source_witness_contract import (
     FRAGMENT_PERSISTED_PAYLOAD_MAGIC,
     PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES,
     PTG2_V3_SOURCE_WITNESS_FRAGMENT_COMPRESSION,
+    PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES,
     PTG2_V3_SOURCE_WITNESS_FRAGMENT_PAYLOAD_CONTRACT,
     PTG2_V3_SOURCE_WITNESS_MAX_DECODED_RECORD_BYTES,
-    PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES,
     PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES,
     PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENTS,
     PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES,
@@ -112,7 +112,7 @@ def _header(payload: bytes, sources: Sequence[str]) -> tuple[dict[str, Any], int
     limit_by_field = {
         "fragment_count": PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENTS,
         "evidence_dictionary_count": PTG2_V3_SOURCE_WITNESS_MAX_RECIPES,
-        "evidence_dictionary_raw_bytes": PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES,
+        "evidence_dictionary_raw_bytes": PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES,
         "evidence_dictionary_stored_bytes": PTG2_V3_SOURCE_WITNESS_MAX_PAYLOAD_BYTES,
         "evidence_reconstructed_bytes": PTG2_V3_SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES,
         "recipe_reference_count": PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES,
@@ -184,7 +184,7 @@ def _fragments(witness_payload: bytes, offset: int, header: Mapping[str, Any]) -
         if offset + stored_length > len(witness_payload):
             raise RuntimeError("source witness fragment entry is truncated")
         raw_bytes += raw_length
-        _bounded(raw_bytes, PTG2_V3_SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES, "unique decoded bytes")
+        _bounded(raw_bytes, PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES, "unique decoded bytes")
         frame = _Fragment(raw_length, offset, stored_length)
         _fragment_bytes(witness_payload, digest, frame)
         fragment_by_sha256[digest] = frame

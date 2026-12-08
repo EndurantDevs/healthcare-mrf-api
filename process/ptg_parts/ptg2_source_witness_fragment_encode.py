@@ -16,6 +16,7 @@ from process.ptg_parts.ptg2_source_witness_contract import (
     FRAGMENT_PERSISTED_PAYLOAD_MAGIC,
     PTG2_V3_SOURCE_WITNESS_FRAGMENT_BYTES,
     PTG2_V3_SOURCE_WITNESS_FRAGMENT_COMPRESSION,
+    PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES,
     PTG2_V3_SOURCE_WITNESS_FRAGMENT_PAYLOAD_CONTRACT,
     PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES,
     PTG2_V3_SOURCE_WITNESS_MAX_FRAGMENTS,
@@ -60,7 +61,10 @@ class _Recipe:
 class _FragmentStage:
     def __init__(self, file: BinaryIO) -> None:
         self.file = file
-        self.budget = _StreamingBudget(stored_body_bytes=U32.size * 3)
+        self.budget = _StreamingBudget(
+            stored_body_bytes=U32.size * 3,
+            decoded_total_limit=PTG2_V3_SOURCE_WITNESS_FRAGMENT_MAX_DECODED_TOTAL_BYTES,
+        )
         self.fragments: dict[str, _StagedEvidence] = {}
         self.recipes: dict[str, _Recipe] = {}
         self.reference_count = 0

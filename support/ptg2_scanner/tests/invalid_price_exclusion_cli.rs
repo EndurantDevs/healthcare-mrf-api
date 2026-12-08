@@ -183,7 +183,7 @@ fn source_witness_header(witness: &serde_json::Value) -> serde_json::Value {
     assert_eq!(header["fragment_byte_count"], 4096);
 
     let fragment_count = witness_u32(&mut cursor);
-    assert!((1..=153072).contains(&fragment_count));
+    assert!((1..=546288).contains(&fragment_count));
     assert_eq!(header["fragment_count"], fragment_count);
     let mut fragments = BTreeMap::new();
     for _ in 0..fragment_count {
