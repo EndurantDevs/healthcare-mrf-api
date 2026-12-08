@@ -17,7 +17,11 @@ def provider_snapshot_setup_result(statement, parameters, available_relations):
     from api.provider_profile_snapshot import _SNAPSHOT_RELATIONS_SQL
 
     sql = str(statement)
-    if sql in {"SET LOCAL lock_timeout = '250ms'", "SET LOCAL statement_timeout = '5s'"}:
+    if sql in {
+        "SET LOCAL lock_timeout = '250ms'",
+        "SET LOCAL statement_timeout = '5s'",
+        "SET LOCAL plan_cache_mode = 'force_custom_plan'",
+    }:
         return SimpleNamespace(all=lambda: [])
     if sql.startswith("LOCK TABLE ") and sql.endswith(" IN ACCESS SHARE MODE"):
         names = re.findall(r'"([^\"]+)"\."([^\"]+)"', sql)

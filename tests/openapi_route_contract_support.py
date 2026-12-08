@@ -82,6 +82,7 @@ ROUTE_QUERY_PARAM_ADDITIONS = {
         "include_sources",
         "lookup_stored_geocode",
         "min_address_score",
+        "plan_release_id",
         "show",
         "strict_address_score",
         "sync_geocode",

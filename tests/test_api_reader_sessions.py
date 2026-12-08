@@ -1030,14 +1030,15 @@ async def test_optional_count_expired_cumulative_budget_never_returns_total(monk
 def _provider_reader_pin_statements(session):
     """Check the real named pin precedes temporary work without freezing a SELECT snapshot."""
     statements = [str(statement) for statement, _ in session.executed]
-    assert statements[:3] == [
+    assert statements[:4] == [
         "SET TRANSACTION READ WRITE",
         "SET LOCAL lock_timeout = '250ms'",
         "SET LOCAL statement_timeout = '5s'",
+        "SET LOCAL plan_cache_mode = 'force_custom_plan'",
     ]
-    assert statements[3].startswith("LOCK TABLE ") and statements[3].endswith(" IN ACCESS SHARE MODE")
-    assert '"mrf"."provider_directory_profile_serving_generation"' in statements[3]
-    return statements[4:]
+    assert statements[4].startswith("LOCK TABLE ") and statements[4].endswith(" IN ACCESS SHARE MODE")
+    assert '"mrf"."provider_directory_profile_serving_generation"' in statements[4]
+    return statements[5:]
 
 
 async def test_reader_temporary_setup_precedes_read_only_verification(monkeypatch):

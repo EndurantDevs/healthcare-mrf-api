@@ -28,6 +28,8 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import literal_column, text, tuple_
 
+import api.plan_member_read as plan_member_read
+import api.provider_search_sql as provider_search_sql
 from api import provider_detail_network_metadata
 from api.address_score_filter import (
     address_score_filter,
@@ -238,40 +240,13 @@ from api.provider_profile_snapshot import (
     snapshot_relation_available,
 )
 from api.provider_search_sql import (
-    broad_name_page_sql as _broad_name_page_sql,
-)
-from api.provider_search_sql import (
-    build_provider_name_where as _build_provider_name_where,
-)
-from api.provider_search_sql import (
-    is_location_first_taxonomy_filter as _is_location_first_taxonomy_filter,
-)
-from api.provider_search_sql import (
     plan_release_npi_scope as _plan_release_npi_scope,
-)
-from api.provider_search_sql import (
-    provider_page_npis_sql as _page_npis_sql,
-)
-from api.provider_search_sql import (
-    provider_taxonomy_clauses as _provider_taxonomy_clauses,
-)
-from api.provider_search_sql import (
-    provider_taxonomy_code_parameters as _provider_taxonomy_code_parameters,
-)
-from api.provider_search_sql import (
-    provider_taxonomy_lateral_join as _provider_taxonomy_lateral_join,
 )
 from api.provider_search_sql import (
     provider_taxonomy_matched_npi_cte as _provider_taxonomy_matched_npi_cte,
 )
 from api.provider_search_sql import (
-    relevance_page_sql as _relevance_page_sql,
-)
-from api.provider_search_sql import (
     taxonomy_classification_subquery as _taxonomy_classification_subquery,
-)
-from api.provider_search_sql import (
-    taxonomy_codes_subquery as _taxonomy_codes_subquery,
 )
 from api.provider_specialty_filters import (
     ensure_specialty_resolution_cache,
@@ -5881,7 +5856,7 @@ def _build_npi_where_clause(
     if prefix and not prefix.endswith("."):
         prefix = f"{prefix}."
     name_clause, name_parameters = _names_like_filter_clause(alias, names_like) if names_like else ("", {})
-    return _build_provider_name_where(
+    return provider_search_sql.build_provider_name_where(
         prefix=prefix,
         name_clause=name_clause,
         name_parameters=name_parameters,
@@ -8025,7 +8000,7 @@ async def list_providers(
         is_unified_search = _is_unified_address_table(address_table_sql)
         provider_npi_sql = "COALESCE(c.npi, c.inferred_npi)" if is_unified_search else "c.npi"
 
-        taxonomy_filters = _provider_taxonomy_clauses(filters_by_name)
+        taxonomy_filters = provider_search_sql.provider_taxonomy_clauses(filters_by_name)
 
         npi_where, npi_params = _build_npi_where_clause(
             "b",
@@ -8036,7 +8011,7 @@ async def list_providers(
             entity_type_code,
         )
         use_taxonomy_filter = bool(taxonomy_filters)
-        use_location_first_taxonomy = _is_location_first_taxonomy_filter(
+        use_location_first_taxonomy = provider_search_sql.is_location_first_taxonomy_filter(
             use_taxonomy_filter,
             (
                 npi_where,
@@ -8144,34 +8119,45 @@ async def list_providers(
         taxonomy_conditions = " AND ".join(taxonomy_filters) if taxonomy_filters else "1=1"
         if use_taxonomy_filter and is_ordinary_provider_query and not (codes and len(taxonomy_filters) == 1):
             address_clauses.append(f"EXISTS (SELECT 1 FROM mrf.nucc_taxonomy WHERE {taxonomy_conditions})")
-        taxonomy_subquery = _taxonomy_codes_subquery(taxonomy_conditions)
+        taxonomy_subquery = provider_search_sql.taxonomy_codes_subquery(taxonomy_conditions)
         taxonomy_join = f"CROSS JOIN {taxonomy_subquery}"
         taxonomy_parameters_by_name: dict[str, str] = {}
         taxonomy_code_placeholders: tuple[str, ...] = ()
         if primary_only and use_taxonomy_filter:
-            taxonomy_join += _provider_taxonomy_lateral_join(
+            taxonomy_join += provider_search_sql.provider_taxonomy_lateral_join(
                 provider_npi_sql=provider_npi_sql,
                 primary_only=True,
             )
-        if use_location_first_taxonomy and not npi_where:
+        use_plan_first_count = provider_search_sql.can_use_plan_first_search(
+            plan_member_sql=plan_member_sql,
+            is_unified_search=include_service_locations,
+            npi_where=npi_where,
+            order_by="npi",
+            selective_locators=(zip_code, phone_digits, address_key, address_site_key, exact_npi, native_npis),
+        )
+        if (use_location_first_taxonomy or use_plan_first_count) and not npi_where:
             if codes and len(taxonomy_filters) == 1:
-                taxonomy_parameters_by_name, taxonomy_code_placeholders = _provider_taxonomy_code_parameters(
-                    codes,
-                    "count_provider_taxonomy_code",
+                taxonomy_parameters_by_name, taxonomy_code_placeholders = (
+                    provider_search_sql.provider_taxonomy_code_parameters(
+                        codes,
+                        "count_provider_taxonomy_code",
+                    )
                 )
-                taxonomy_join = _provider_taxonomy_lateral_join(
+                taxonomy_join = provider_search_sql.provider_taxonomy_lateral_join(
                     code_placeholders=taxonomy_code_placeholders,
                     provider_npi_sql=provider_npi_sql,
                     primary_only=primary_only,
                 )
             elif not primary_only:
-                taxonomy_join += _provider_taxonomy_lateral_join(
+                taxonomy_join += provider_search_sql.provider_taxonomy_lateral_join(
                     provider_npi_sql=provider_npi_sql,
                 )
         elif npi_where and codes and len(taxonomy_filters) == 1:
-            taxonomy_parameters_by_name, taxonomy_code_placeholders = _provider_taxonomy_code_parameters(
-                codes,
-                "count_name_provider_taxonomy_code",
+            taxonomy_parameters_by_name, taxonomy_code_placeholders = (
+                provider_search_sql.provider_taxonomy_code_parameters(
+                    codes,
+                    "count_name_provider_taxonomy_code",
+                )
             )
 
         filtered_npi_cte = None
@@ -8195,7 +8181,18 @@ async def list_providers(
                     is_projection_enabled=ENABLE_NPI_SEARCH_TAXONOMY_PROJECTION,
                 )
 
-        if npi_where and use_taxonomy_filter:
+        if use_plan_first_count:
+            tax_spec = (taxonomy_conditions, taxonomy_code_placeholders, primary_only) if use_taxonomy_filter else None
+            plan_sql = provider_search_sql.build_plan_first_count_sql(
+                plan_member_sql,
+                address_table_sql,
+                provider_npi_sql,
+                address_clauses,
+                taxonomy_spec=tax_spec,
+                prefix_cte=import_relation_cte,
+            )
+            query = _provider_list_statement(plan_sql, import_context, native_npis=native_npis)
+        elif npi_where and use_taxonomy_filter:
             query = _provider_list_statement(
                 f"""
                 {_sql_with_ctes(phone_candidates_cte, filtered_npi_cte, taxonomy_matched_npi_cte, import_relation_cte)}
@@ -8659,7 +8656,7 @@ async def list_providers(
             organization_name,
             entity_type_code,
         )
-        taxonomy_clauses = _provider_taxonomy_clauses(filters_by_name)
+        taxonomy_clauses = provider_search_sql.provider_taxonomy_clauses(filters_by_name)
         address_clauses = [
             _provider_list_address_type_clause("c", address_table_sql, include_service_locations=is_unified_search)
         ]
@@ -8683,7 +8680,7 @@ async def list_providers(
         phone_candidates_join = ""
         use_taxonomy_filter = bool(taxonomy_clauses)
         taxonomy_filter = " and ".join(taxonomy_clauses) if taxonomy_clauses else "1=1"
-        use_location_first_taxonomy = _is_location_first_taxonomy_filter(
+        use_location_first_taxonomy = provider_search_sql.is_location_first_taxonomy_filter(
             use_taxonomy_filter,
             (
                 npi_where,
@@ -8696,10 +8693,18 @@ async def list_providers(
                 exact_npi,
             ),
         )
+        use_plan_first_page = provider_search_sql.can_use_plan_first_search(
+            plan_member_sql=plan_member_sql,
+            is_unified_search=is_unified_search,
+            npi_where=npi_where,
+            order_by=order_by,
+            selective_locators=(zip_code, phone_digits, address_key, address_site_key, exact_npi, native_npis),
+        )
         resolve_taxonomy_id = (
             is_ordinary_provider_query
             and is_unified_search
             and not use_location_first_taxonomy
+            and not use_plan_first_page
             and len(codes or ()) == len(taxonomy_clauses) == 1
         )
         if use_taxonomy_filter and not use_location_first_taxonomy:
@@ -8799,9 +8804,11 @@ async def list_providers(
         taxonomy_parameters_by_name: dict[str, str] = {}
         taxonomy_code_placeholders: tuple[str, ...] = ()
         if npi_where and codes and len(taxonomy_clauses) == 1:
-            taxonomy_parameters_by_name, taxonomy_code_placeholders = _provider_taxonomy_code_parameters(
-                codes,
-                "page_name_provider_taxonomy_code",
+            taxonomy_parameters_by_name, taxonomy_code_placeholders = (
+                provider_search_sql.provider_taxonomy_code_parameters(
+                    codes,
+                    "page_name_provider_taxonomy_code",
+                )
             )
         filtered_npi_cte = None
         taxonomy_matched_npi_cte = None
@@ -8842,23 +8849,25 @@ async def list_providers(
             ") AS q"
         )
         if primary_only and use_taxonomy_filter:
-            taxonomy_source += _provider_taxonomy_lateral_join(
+            taxonomy_source += provider_search_sql.provider_taxonomy_lateral_join(
                 provider_npi_sql=provider_npi_sql,
                 primary_only=True,
             )
-        if use_location_first_taxonomy and not npi_where:
+        if (use_location_first_taxonomy or use_plan_first_page) and not npi_where:
             if codes and len(taxonomy_clauses) == 1:
-                taxonomy_parameters_by_name, taxonomy_code_placeholders = _provider_taxonomy_code_parameters(
-                    codes,
-                    "page_provider_taxonomy_code",
+                taxonomy_parameters_by_name, taxonomy_code_placeholders = (
+                    provider_search_sql.provider_taxonomy_code_parameters(
+                        codes,
+                        "page_provider_taxonomy_code",
+                    )
                 )
-                taxonomy_source = _provider_taxonomy_lateral_join(
+                taxonomy_source = provider_search_sql.provider_taxonomy_lateral_join(
                     code_placeholders=taxonomy_code_placeholders,
                     provider_npi_sql=provider_npi_sql,
                     primary_only=primary_only,
                 )
             elif not primary_only:
-                taxonomy_source += _provider_taxonomy_lateral_join(
+                taxonomy_source += provider_search_sql.provider_taxonomy_lateral_join(
                     provider_npi_sql=provider_npi_sql,
                 )
 
@@ -8908,25 +8917,38 @@ async def list_providers(
             selected_keys, fallback_predicate, wrap_page, hydration_source = network_page
             if fallback_predicate is not None:
                 eligible_address_clauses.append(fallback_predicate)
+        plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})" if plan_member_sql is not None else None
+        sub_s_relevance_projection = ""
+        result_order_sql = "ORDER BY sub_s.npi_code ASC"
         if order_by == "relevance":
-            eligible_npis_sql = _relevance_page_sql(
+            eligible_npis_sql = provider_search_sql.relevance_page_sql(
                 address_source, provider_npi_sql, eligible_address_clauses, name_only=use_name_relevance_exists
             )
             page_order_sql = "ORDER BY relevance_score DESC, npi ASC"
             sub_s_relevance_projection = ", pn.relevance_score AS _search_relevance"
             result_order_sql = "ORDER BY sub_s._search_relevance DESC, sub_s.npi_code ASC"
         elif use_bounded_broad_name_page:
-            eligible_npis_sql = _broad_name_page_sql(npi_where, address_table_sql, provider_npi_sql, address_clauses)
+            eligible_npis_sql = provider_search_sql.broad_name_page_sql(
+                npi_where, address_table_sql, provider_npi_sql, address_clauses
+            )
             page_order_sql = "ORDER BY b.npi"
-            sub_s_relevance_projection = ""
-            result_order_sql = "ORDER BY sub_s.npi_code ASC"
+        elif use_plan_first_page and network_page is None:
+            tax_spec = (taxonomy_filter, taxonomy_code_placeholders, primary_only) if use_taxonomy_filter else None
+            eligible_npis_sql = provider_search_sql.build_plan_first_page_sql(
+                plan_member_sql, address_table_sql, provider_npi_sql, eligible_address_clauses, taxonomy_spec=tax_spec
+            )
+            hydration_source = f"{address_table_sql} as c"
+            page_order_sql = "ORDER BY npi"
         else:
             can_stage_zip_plan = is_ordinary_provider_query or scope_native_query
             zip_plan_sql = plan_member_sql if can_stage_zip_plan and is_unified_search and zip_code else None
-            eligible_npis_sql = _page_npis_sql(page_source, provider_npi_sql, eligible_address_clauses, zip_plan_sql)
+            eligible_npis_sql = provider_search_sql.provider_page_npis_sql(
+                page_source, provider_npi_sql, eligible_address_clauses, zip_plan_sql
+            )
             page_order_sql = "ORDER BY npi + 0" if use_computed_page_order else "ORDER BY npi"
-            sub_s_relevance_projection = ""
-            result_order_sql = "ORDER BY sub_s.npi_code ASC"
+        hydration_clauses = provider_search_sql.strip_plan_first_clauses(
+            address_clauses, plan_predicate, strip_taxonomy=use_plan_first_page and network_page is None
+        )
         native_eligible_cte = None
         if scope_native_query:
             native_eligible_cte = f"{_NATIVE_PROVIDER_RELATION} AS MATERIALIZED ({eligible_npis_sql})"
@@ -8969,7 +8991,7 @@ async def list_providers(
                   SELECT {candidate_projection},
                          COUNT(*) OVER () AS provider_address_total
                     FROM {hydration_source}
-                   WHERE {" and ".join(address_clauses)}
+                   WHERE {" and ".join(hydration_clauses)}
                      AND {provider_npi_sql} = pn.npi
                    ORDER BY {_primary_address_order_clause("c", address_table_sql)}
               ) AS g ON TRUE
@@ -11085,6 +11107,9 @@ async def get_npi_batch(request):
     return await serve_native_batch(request)
 
 
+plan_member_read.register_plan_member_routes(blueprint)
+
+
 @blueprint.get("/id/<npi>")
 async def get_npi(request, npi):
     """Return one NPPES- or profile-backed provider with optional provenance."""
@@ -11100,29 +11125,29 @@ async def read_npi_detail(request, npi, *, native_args=None):
     is_strict_score = is_strict_address_score(args)
     request.args.get("min_address_score")
     request.args.get("strict_address_score")
+    request.args.get("plan_release_id")
     network_scope = current_network_address_scope()
     should_force_address_update = _is_truthy_arg(args.get("force_address_update"), default=False)
     include_sources = _is_truthy_arg(args.get("include_sources"), default=False)
     include_evidence = _is_truthy_arg(args.get("include_evidence"), default=False)
-    include_profile = _is_truthy_arg(
-        args.get("include_profile"),
-        default=True,
-    )
+    include_profile = _is_truthy_arg(args.get("include_profile"), default=True)
     if _is_truthy_arg(args.get("debug"), default=False):
-        include_sources = True
-        include_evidence = True
+        include_sources = include_evidence = True
     include_extra_info = _is_truthy_arg(args.get("extra_info"), default=False)
     should_sync_geocode = _is_truthy_arg(
         args.get("sync_geocode"),
         default=network_scope is None
+        and not str(args.get("plan_release_id") or "").strip()
         and _is_environment_flag_enabled(
-            "HLTHPRT_NPI_DETAIL_SYNC_GEOCODE",
-            "HLTHPRT_NPI_API_SYNC_GEOCODE",
-            default=False,
+            "HLTHPRT_NPI_DETAIL_SYNC_GEOCODE", "HLTHPRT_NPI_API_SYNC_GEOCODE", default=False
         ),
     )
-    if network_scope is not None and (should_force_address_update or should_sync_geocode):
-        raise sanic.exceptions.InvalidUsage("Canonical network reads cannot update address data.")
+    plan_release_id = plan_member_read.parse_detail_plan_release_id(
+        args,
+        network_scope,
+        should_force_address_update=should_force_address_update,
+        should_sync_geocode=should_sync_geocode,
+    )
     should_lookup_stored_geocode = _is_truthy_arg(
         args.get("lookup_stored_geocode"),
         default=_is_environment_flag_enabled(
@@ -11519,39 +11544,6 @@ async def read_npi_detail(request, npi, *, native_args=None):
             address_by_field["place_id"] = None
 
         if not address_by_field["lat"]:
-            # try:
-            #     raw_sql = text(f"""SELECT
-            #            g.rating,
-            #            ST_X(g.geomout) As lon,
-            #            ST_Y(g.geomout) As lat,
-            #             pprint_addy(g.addy) as formatted_address
-            #             from mrf.npi,
-            #             standardize_address('us_lex',
-            #                  'us_gaz', 'us_rules', :addr) as addr,
-            #             geocode((
-            #                 (addr).house_num,  --address
-            #                 null,              --predirabbrev
-            #                 (addr).name,       --streetname
-            #                 (addr).suftype,    --streettypeabbrev
-            #                 null,              --postdirabbrev
-            #                 (addr).unit,       --internal
-            #                 (addr).city,       --location
-            #                 (addr).state,      --stateabbrev
-            #                 (addr).postcode,   --zip
-            #                 true,               --parsed
-            #                 null,               -- zip4
-            #                 (addr).house_num    -- address_alphanumeric
-            #             )::norm_addy) as g
-            #            where npi = :npi""")
-            #     addr = await conn.status(raw_sql, addr=t_addr, npi=npi)
-            #
-            #     if addr and len(addr[-1]) and addr[-1][0] and addr[-1][0][0] < 2:
-            #         d['long'] = addr[-1][0][1]
-            #         d['lat'] = addr[-1][0][2]
-            #         d['formatted_address'] = addr[-1][0][3]
-            #         d['place_id'] = None
-            # except:
-            #     pass
             should_update_geo = False
             if request.app.config.get("NPI_API_UPDATE_GEOCODE") and not address_by_field["lat"]:
                 should_update_geo = True
@@ -11643,7 +11635,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
                 except Exception as exc:
                     logger.warning("Google geocoding failed for %s: %s", t_addr, exc)
 
-            if should_update_geo and address_by_field.get("lat") and network_scope is None:
+            if should_update_geo and address_by_field.get("lat") and network_scope is None and plan_release_id is None:
                 request.app.add_task(
                     run_as_writer(
                         update_addr_coordinates,
@@ -11660,6 +11652,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
         return address_by_field
 
     async with provider_profile_read_snapshot(db, _runtime_db_schema(), include_detail=True) as request_session:
+        await plan_member_read.require_plan_release_member(request_session, npi, plan_release_id)
         directory_editions = await _named_directory_editions(request_session, _runtime_db_schema())
         profile_record: dict[str, Any] | None = None
         if include_profile:
@@ -11670,6 +11663,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
             )
         is_response_cache_enabled = bool(
             not should_force_address_update
+            and plan_release_id is None
             and _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS > 0
             and _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS > 0
         )
@@ -12030,7 +12024,8 @@ async def read_npi_detail(request, npi, *, native_args=None):
         sync_geocode=should_sync_geocode,
     ):
         _npi_detail_response_cache_set(cache_key, response_body)
-    return response.raw(response_body, content_type="application/json")
+    response_headers = {"Cache-Control": "private, no-store"} if plan_release_id is not None else None
+    return response.raw(response_body, content_type="application/json", headers=response_headers)
 
 
 NPI_LOCATION_CANDIDATE_COLUMNS = (

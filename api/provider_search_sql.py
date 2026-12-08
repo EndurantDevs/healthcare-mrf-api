@@ -127,6 +127,186 @@ def provider_page_npis_sql(
     """
 
 
+def can_use_plan_first_search(
+    *,
+    plan_member_sql: str | None,
+    is_unified_search: bool,
+    npi_where: str,
+    order_by: str,
+    selective_locators: Sequence[Any],
+) -> bool:
+    """Drive broad plan-scoped searches from sorted plan members instead of scanning addresses."""
+    return (
+        plan_member_sql is not None
+        and is_unified_search
+        and not npi_where
+        and order_by == "npi"
+        and not any(locator not in (None, "", (), [], {}) for locator in selective_locators)
+    )
+
+
+def strip_plan_first_clauses(
+    clauses: Sequence[str],
+    plan_predicate: str | None,
+    *,
+    strip_taxonomy: bool = False,
+) -> list[str]:
+    """Remove predicates already satisfied by plan-member staging or taxonomy semi-joins."""
+    return [
+        clause
+        for clause in clauses
+        if clause != plan_predicate
+        and not (
+            strip_taxonomy
+            and (
+                clause.startswith("c.taxonomy_array && ")
+                or clause.startswith("EXISTS (SELECT 1 FROM mrf.nucc_taxonomy")
+            )
+        )
+    ]
+
+
+def plan_first_taxonomy_exists_sql(
+    taxonomy_filter: str,
+    code_placeholders: Sequence[str],
+    primary_only: bool,
+) -> str:
+    """Build a semi-join taxonomy check driven by sorted plan-member NPIs."""
+    primary_predicate = primary_taxonomy_predicate("           ") if primary_only else ""
+    if code_placeholders:
+        return f"""EXISTS (
+        SELECT 1
+          FROM mrf.npi_taxonomy AS provider_taxonomy
+         WHERE provider_taxonomy.npi = pm.npi
+           AND provider_taxonomy.healthcare_provider_taxonomy_code IN ({", ".join(code_placeholders)}){primary_predicate}
+    )"""
+    return f"""EXISTS (
+        SELECT 1
+          FROM mrf.npi_taxonomy AS provider_taxonomy
+          JOIN mrf.nucc_taxonomy AS nucc
+            ON nucc.code = provider_taxonomy.healthcare_provider_taxonomy_code
+         WHERE provider_taxonomy.npi = pm.npi
+           AND ({taxonomy_filter}){primary_predicate}
+    )"""
+
+
+def _plan_first_where_sql(
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    *,
+    taxonomy_exists_sql: str = "",
+) -> str:
+    predicates = [taxonomy_exists_sql] if taxonomy_exists_sql else []
+    address_filter = " AND ".join(address_clauses)
+    predicates.append(
+        f"""EXISTS (
+        SELECT 1
+          FROM {address_table_sql} AS c
+         WHERE {provider_npi_sql} = pm.npi
+           AND {address_filter}
+    )"""
+    )
+    return "\n       AND ".join(predicates)
+
+
+def plan_first_page_npis_sql(
+    plan_member_sql: str,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    *,
+    taxonomy_exists_sql: str = "",
+) -> str:
+    """Build a streaming NPI-ordered page driven from sorted plan members."""
+    where_sql = _plan_first_where_sql(
+        address_table_sql, provider_npi_sql, address_clauses, taxonomy_exists_sql=taxonomy_exists_sql
+    )
+    return f"""
+    WITH plan_members AS MATERIALIZED (
+        SELECT DISTINCT npi
+          FROM ({plan_member_sql}) AS _plan_scope
+         WHERE npi IS NOT NULL
+         ORDER BY npi
+    )
+    SELECT pm.npi
+      FROM (SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm
+     WHERE {where_sql}
+    """
+
+
+def plan_first_count_sql(
+    plan_member_sql: str,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    *,
+    taxonomy_exists_sql: str = "",
+    prefix_cte: str | None = None,
+) -> str:
+    """Build an exact provider count driven from sorted plan members."""
+    where_sql = _plan_first_where_sql(
+        address_table_sql, provider_npi_sql, address_clauses, taxonomy_exists_sql=taxonomy_exists_sql
+    )
+    plan_cte = f"""plan_members AS MATERIALIZED (
+        SELECT DISTINCT npi
+          FROM ({plan_member_sql}) AS _plan_scope
+         WHERE npi IS NOT NULL
+         ORDER BY npi
+    )"""
+    ctes = f"{prefix_cte},\n    {plan_cte}" if prefix_cte else plan_cte
+    return f"""
+    WITH {ctes}
+    SELECT COUNT(*)
+      FROM (SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm
+     WHERE {where_sql}
+    """
+
+
+def build_plan_first_count_sql(
+    plan_member_sql: str,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    *,
+    taxonomy_spec: tuple[str, Sequence[str], bool] | None = None,
+    prefix_cte: str | None = None,
+) -> str:
+    """Strip redundant plan/taxonomy predicates and build the plan-first count query."""
+    plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})"
+    clauses = strip_plan_first_clauses(address_clauses, plan_predicate, strip_taxonomy=taxonomy_spec is not None)
+    taxonomy_exists = plan_first_taxonomy_exists_sql(*taxonomy_spec) if taxonomy_spec is not None else ""
+    return plan_first_count_sql(
+        plan_member_sql,
+        address_table_sql,
+        provider_npi_sql,
+        clauses,
+        taxonomy_exists_sql=taxonomy_exists,
+        prefix_cte=prefix_cte,
+    )
+
+
+def build_plan_first_page_sql(
+    plan_member_sql: str,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    *,
+    taxonomy_spec: tuple[str, Sequence[str], bool] | None = None,
+) -> str:
+    """Strip redundant plan/taxonomy predicates and build the plan-first page query."""
+    plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})"
+    clauses = strip_plan_first_clauses(address_clauses, plan_predicate, strip_taxonomy=taxonomy_spec is not None)
+    taxonomy_exists = plan_first_taxonomy_exists_sql(*taxonomy_spec) if taxonomy_spec is not None else ""
+    return plan_first_page_npis_sql(
+        plan_member_sql,
+        address_table_sql,
+        provider_npi_sql,
+        clauses,
+        taxonomy_exists_sql=taxonomy_exists,
+    )
+
+
 class ProviderPageSource(NamedTuple):
     """The address source for discovery and its optional indexed lookup relation."""
 

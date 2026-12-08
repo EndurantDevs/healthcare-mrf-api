@@ -4434,6 +4434,13 @@ paths:
           required: false
           description: Disable the omitted-default hybrid fallback floor when true.
           schema: {type: boolean, default: false}
+        - name: plan_release_id
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}$'
+          description: Optional immutable plan release whose published in-network NPI scope constrains results.
         - name: npi
           in: path
           required: true
@@ -10774,6 +10781,8 @@ components:
         are rejected. Native handler validation and response shape are preserved.
       properties:
         min_address_sources: {type: string, pattern: '^(0|[1-9][0-9]{0,9})$', description: Inclusive minimum stored address-source count up to 2147483647.}
+        min_address_score: {type: string, pattern: '^(0|[1-9][0-9]?|100)$', description: Inclusive minimum address score between 0 and 100.}
+        strict_address_score: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         address_grouping: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         address_key: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         address_limit: {$ref: '#/components/schemas/RegistryManagedNativeString'}
@@ -10835,6 +10844,7 @@ components:
         are rejected. Native handler validation and response shape are preserved.
       properties:
         min_address_sources: {type: string, pattern: '^(0|[1-9][0-9]{0,9})$', description: Inclusive minimum stored address-source count up to 2147483647.}
+        min_address_score: {type: string, pattern: '^(0|[1-9][0-9]?|100)$', description: Inclusive minimum address score between 0 and 100.}
         classification: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         codes: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         count_only: {$ref: '#/components/schemas/RegistryManagedNativeString'}
@@ -10868,6 +10878,8 @@ components:
         are rejected. Native handler validation and response shape are preserved.
       properties:
         min_address_sources: {type: string, pattern: '^(0|[1-9][0-9]{0,9})$', description: Inclusive minimum stored address-source count up to 2147483647.}
+        min_address_score: {type: string, pattern: '^(0|[1-9][0-9]?|100)$', description: Inclusive minimum address score between 0 and 100.}
+        strict_address_score: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         address_grouping: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         address_key: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         address_site_key: {$ref: '#/components/schemas/RegistryManagedNativeString'}
@@ -11270,6 +11282,8 @@ components:
         5. Native query source/evidence flags must agree with these booleans.
       properties:
         min_address_sources: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
+        min_address_score: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
+        strict_address_score: {type: boolean, default: false}
         npis:
           type: array
           minItems: 1
