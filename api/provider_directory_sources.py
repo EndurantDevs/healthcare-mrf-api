@@ -25,6 +25,7 @@ from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
+from process import phpkc_directory_integration as phpkc_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -273,6 +274,12 @@ _LOCATOR_SOURCE_SPECS = (
         "cec-vision",
         "Community Eye Care (CEC)",
         "National vision provider directory covering independent clinicians and retail optical chains.",
+    ),
+    (
+        phpkc_directory,
+        "phpkc",
+        "Preferred Health Professionals (PHP)",
+        "Regional multi-network provider directory covering PHP PPO, PHP Physician Only, Freedom Network, Freedom Network Select, and Freedom Network Dental.",
     ),
 )
 

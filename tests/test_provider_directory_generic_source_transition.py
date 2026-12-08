@@ -25,6 +25,7 @@ from process import first_health_directory_capture as first_health
 from process import guardian_directory_capture as guardian
 from process import nomi_directory_capture as nomi
 from process import nysdoh_pnds_directory_capture as nysdoh_pnds
+from process import phpkc_directory_capture as phpkc
 from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_policy as policy_module
 from process import provider_directory_generic_source_storage as storage
@@ -2082,6 +2083,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         principal,
         nysdoh_pnds,
         cec_vision,
+        phpkc,
     ],
     ids=[
         "generic",
@@ -2101,6 +2103,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "principal",
         "nysdoh_pnds",
         "cec_vision",
+        "phpkc",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):

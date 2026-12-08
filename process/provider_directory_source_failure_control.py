@@ -15,6 +15,7 @@ from process import first_health_directory_capture as first_health
 from process import guardian_directory_capture as guardian
 from process import nomi_directory_capture as nomi
 from process import nysdoh_pnds_directory_capture as nysdoh_pnds
+from process import phpkc_directory_capture as phpkc
 from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
@@ -49,6 +50,7 @@ def retry_locator(checkpoint):
         principal,
         nysdoh_pnds,
         cec_vision,
+        phpkc,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)

@@ -24,6 +24,7 @@ from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
+from process import phpkc_directory_integration as phpkc_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_allcare as allcare
 from process import provider_directory_alliant as alliant
@@ -641,6 +642,7 @@ def requires_verified_session(directory, source_record):
         or principal_directory.is_source(source_record)
         or nysdoh_pnds_directory.is_source(source_record)
         or cec_vision_directory.is_source(source_record)
+        or phpkc_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -807,6 +809,7 @@ LOCATOR_ADAPTERS = (
     principal_directory,
     nysdoh_pnds_directory,
     cec_vision_directory,
+    phpkc_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
