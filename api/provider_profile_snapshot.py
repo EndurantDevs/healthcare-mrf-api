@@ -487,6 +487,7 @@ async def lock_reader_relations(session, relation_names):
     relations_by_name = {}
     await session.execute(text("SET LOCAL lock_timeout = '250ms'"))
     await session.execute(text("SET LOCAL statement_timeout = '5s'"))
+    await session.execute(text("SET LOCAL plan_cache_mode = 'force_custom_plan'"))
     relation_names = tuple(sorted(set(relation_names)))
     for schema, name in relation_names:
         if not all(

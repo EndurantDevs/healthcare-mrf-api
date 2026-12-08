@@ -150,10 +150,12 @@ def test_required_linked_geo_preserves_projected_entity_filter_when_composing_me
         extra_filters=(predicate,),
     )
     for statement in (statements.count, statements.page):
-        bounding = str(statement).split("native_eligible_geo AS")[0]
-        assert "a.entity_type_code = :entity_type_code" in bounding
-        assert predicate not in bounding and "JOIN mrf.npi AS d" not in bounding
-        assert "a.npi IN (SELECT npi FROM plan_member_npis)" in bounding
+        sql = str(statement)
+        native_sql = sql.split("custom_import_provider_relation AS")[0]
+        assert "a.entity_type_code = :entity_type_code" in native_sql
+        assert predicate not in native_sql and "JOIN mrf.npi AS d" not in native_sql
+        assert "FULL JOIN plan_members" in native_sql and "SELECT npi FROM mrf.fixture_plan_members" in native_sql
+        assert "EXISTS (SELECT 1 FROM plan_members)" in native_sql
 
 
 @pytest.mark.parametrize("direction", ("asc", "desc"))
@@ -1039,8 +1041,8 @@ async def test_postgres_required_geo_order_pages_within_the_linked_plan(monkeypa
     assert first["has_more"] is True and second["has_more"] is False
     assert len(calls) == 2
     if projected:
-        assert all("a.geo && _ST_Expand(" in sql and "FROM bounding_members AS a" in sql for sql, _ in calls)
-        assert all("a.npi IN (SELECT npi FROM plan_member_npis)" in sql for sql, _ in calls)
+        assert all("FULL JOIN plan_members" in sql and "OFFSET 0" in sql for sql, _ in calls)
+        assert all("EXISTS (SELECT 1 FROM plan_members)" in sql for sql, _ in calls)
     else:
         assert all("(a.npi IN (" in sql and ")) IS TRUE" in sql for sql, _ in calls)
 

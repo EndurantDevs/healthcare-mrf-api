@@ -761,23 +761,46 @@ async def test_get_all_rejects_invalid_primary_only():
         await get_all(types.SimpleNamespace(args={"codes": "207Q00000X", "primary_only": "sometimes"}))
 
 
+def _assert_plan_scoped_sql(page_sql: str, count_sql: str, zip_code: str | None, name_query: str | None) -> None:
+    """Assert expected CTE and membership structure for plan-scoped /api/v1/npi/all SQL."""
+    plan_table_sql = "SELECT npi FROM mrf.ptg2_v3_npi_scope"
+    scoped_sql = f"IN ({plan_table_sql}"
+    assert plan_table_sql in page_sql and plan_table_sql in count_sql
+    assert ("location_npis AS MATERIALIZED" in page_sql) is (zip_code is not None)
+    assert "location_npis AS MATERIALIZED" not in count_sql
+    if name_query:
+        assert scoped_sql in page_sql and scoped_sql in count_sql
+        assert "filtered_npi AS MATERIALIZED" not in page_sql
+        assert "filtered_npi AS MATERIALIZED" in count_sql
+        assert "AND EXISTS (" in page_sql
+        assert page_sql.index(scoped_sql) < page_sql.index("ORDER BY b.npi") < page_sql.index("LIMIT :limit")
+    elif zip_code:
+        location_sql, membership_sql = page_sql.split("SELECT npi FROM location_npis", 1)
+        assert scoped_sql not in location_sql
+        assert "city_name = :city" in location_sql and "state_name = :state" in location_sql
+        assert "COALESCE(c.zip5" in location_sql
+        assert membership_sql.index(scoped_sql) < membership_sql.index("LIMIT :limit")
+        assert membership_sql.count(scoped_sql) == 1
+    else:
+        assert "plan_members AS MATERIALIZED" in page_sql
+        assert "plan_members AS MATERIALIZED" in count_sql
+        assert page_sql.count(plan_table_sql) == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("zip_code", "name_query"), [(None, None), (None, "clinic"), ("84001", None)])
 async def test_get_all_applies_plan_scope_to_page_and_count(monkeypatch, zip_code, name_query):
+    """Verify plan release scoping on both bare plan-first and filtered /api/v1/npi/all queries."""
     conn = RecordingConnection()
     monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
     monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
     snapshot_keys_by_name = {"plan_scope_snapshot_keys_0": [17], "plan_scope_snapshot_keys_1": [23, 29]}
+    scope_sql = (
+        "SELECT npi FROM mrf.ptg2_v3_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+        " UNION ALL SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_1)"
+    )
     monkeypatch.setattr(
-        npi_module,
-        "_plan_release_npi_scope",
-        AsyncMock(
-            return_value=(
-                "SELECT npi FROM mrf.ptg2_v3_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
-                " UNION ALL SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_1)",
-                snapshot_keys_by_name,
-            )
-        ),
+        npi_module, "_plan_release_npi_scope", AsyncMock(return_value=(scope_sql, snapshot_keys_by_name))
     )
 
     await get_all(
@@ -793,30 +816,14 @@ async def test_get_all_applies_plan_scope_to_page_and_count(monkeypatch, zip_cod
         )
     )
 
-    scoped_sql = "IN (SELECT npi FROM mrf.ptg2_v3_npi_scope"
     page_sql = next(sql for sql, _params in conn.sql_calls if "page_npis AS" in sql)
-    count_sql = next(sql for sql, _params in conn.sql_calls if "SELECT COUNT(DISTINCT" in sql)
-    assert scoped_sql in page_sql
-    assert scoped_sql in count_sql
+    count_sql = next(sql for sql, _params in conn.sql_calls if "SELECT COUNT(" in sql)
     assert all(
         params[key] == snapshot_keys
         for _sql, params in conn.sql_calls
         for key, snapshot_keys in snapshot_keys_by_name.items()
     )
-    assert ("location_npis AS MATERIALIZED" in page_sql) is (zip_code is not None)
-    assert "location_npis AS MATERIALIZED" not in count_sql
-    if name_query:
-        assert "filtered_npi AS MATERIALIZED" not in page_sql
-        assert "filtered_npi AS MATERIALIZED" in count_sql
-        assert "AND EXISTS (" in page_sql
-        assert page_sql.index(scoped_sql) < page_sql.index("ORDER BY b.npi") < page_sql.index("LIMIT :limit")
-    if zip_code:
-        location_sql, membership_sql = page_sql.split("SELECT npi FROM location_npis", 1)
-        assert scoped_sql not in location_sql
-        assert "city_name = :city" in location_sql and "state_name = :state" in location_sql
-        assert "COALESCE(c.zip5" in location_sql
-        assert membership_sql.index(scoped_sql) < membership_sql.index("LIMIT :limit")
-        assert membership_sql.count(scoped_sql) == 2
+    _assert_plan_scoped_sql(page_sql, count_sql, zip_code, name_query)
 
 
 @pytest.mark.asyncio

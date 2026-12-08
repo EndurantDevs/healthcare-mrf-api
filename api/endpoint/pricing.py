@@ -1275,16 +1275,11 @@ def _reject_broad_group_plan_provider_expansion(
         return
     specialty_filter = specialty_filter or resolve_provider_specialty_filter(args)
     has_taxonomy_scope = bool(
-        specialty_filter.is_active or args.get("taxonomy_code") or args.get("taxonomy_classification")
+        getattr(specialty_filter, "is_active", False)
+        or args.get("taxonomy_code")
+        or args.get("taxonomy_classification")
     )
-    if not (
-        _parse_bool(
-            args.get("include_providers"),
-            "include_providers",
-            default=True,
-        )
-        or has_taxonomy_scope
-    ):
+    if not (_parse_bool(args.get("include_providers"), "include_providers", default=True) or has_taxonomy_scope):
         return
     has_location = _has_provider_expansion_location(args, context)
     if _parse_int(npi, "npi", minimum=1) is not None:
@@ -11501,14 +11496,13 @@ async def list_providers_by_procedure(request, *, native_args=None, import_conte
                 latitude=latitude,
                 longitude=longitude,
                 has_taxonomy_scope=bool(
-                    ptg_specialty_filter.is_active or args.get("taxonomy_code") or args.get("taxonomy_classification")
+                    getattr(ptg_specialty_filter, "is_active", False)
+                    or args.get("taxonomy_code")
+                    or args.get("taxonomy_classification")
                 ),
             )
         ):
-            guard_release_selection = await resolve_plan_release_guard_selection(
-                session,
-                plan_release_id,
-            )
+            guard_release_selection = await resolve_plan_release_guard_selection(session, plan_release_id)
         broad_expansion_market_type = _release_market_type_for_guard(guard_release_selection)
     office_visit_retry_by_field = (
         em_distance_retry_option(args, pagination) if guard_release_selection is not None else None
@@ -11516,7 +11510,7 @@ async def list_providers_by_procedure(request, *, native_args=None, import_conte
     _parse_bool(args.get("include_providers"), "include_providers", default=True)
     is_broad_office_visit_refused = False
     try:
-        if import_context is None:
+        if import_context is None or args.get("plan_release_id"):
             _reject_broad_group_plan_provider_expansion(
                 args,
                 {

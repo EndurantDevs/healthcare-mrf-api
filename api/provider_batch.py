@@ -11,7 +11,7 @@ from typing import Any
 from sanic import response
 from sanic.exceptions import InvalidUsage
 from sanic.request.parameters import RequestParameters
-from sqlalchemy import String, column, select, values
+from sqlalchemy import String, column, select, text, values
 
 from api.address_score_filter import (
     filter_address_score_rows,
@@ -503,6 +503,34 @@ def _batch_eligibility_args(native_args, requested_count):
     return args
 
 
+def _uses_plan_batch_fast_path(remaining_keys, native_args, import_context, native_scope_preparer, session):
+    return (
+        remaining_keys == {"plan_release_id"}
+        and import_context is None
+        and native_scope_preparer is None
+        and npi.current_network_address_scope() is None
+        and not is_strict_address_score(native_args)
+        and session is not None
+        and hasattr(session, "execute")
+    )
+
+
+async def _plan_release_batch_npis(session, found_npis, plan_release_id):
+    """Intersect a finite batch directly with immutable plan membership."""
+    plan_member_sql, plan_scope_params = await npi._plan_release_npi_scope(session, plan_release_id)
+    if plan_member_sql is None:
+        return sorted(found_npis)
+    result = await session.execute(
+        text(
+            f"SELECT DISTINCT npi FROM ({plan_member_sql}) AS _plan_scope "
+            "WHERE npi = ANY(:batch_plan_npis) ORDER BY npi"
+        ),
+        {**plan_scope_params, "batch_plan_npis": list(found_npis)},
+    )
+    matched_npi_set = {int(value) for value in result.scalars().all()}
+    return [identity for identity in sorted(found_npis) if identity in matched_npi_set]
+
+
 async def _batch_eligible_npis(
     request,
     native_args,
@@ -523,7 +551,10 @@ async def _batch_eligible_npis(
     local_keys = _CONTROL_KEYS | (
         {"address_key", "address_site_key"} if parse_min_address_sources(native_args) else set()
     )
-    if set(native_args) - local_keys - {"npi"}:
+    remaining_keys = set(native_args) - local_keys - {"npi"}
+    if _uses_plan_batch_fast_path(remaining_keys, native_args, import_context, native_scope_preparer, session):
+        selected_npis = await _plan_release_batch_npis(session, found_npis, native_args.get("plan_release_id"))
+    elif remaining_keys:
         args = _batch_eligibility_args(native_args, len(requested))
         reply = await npi.list_providers(
             request,

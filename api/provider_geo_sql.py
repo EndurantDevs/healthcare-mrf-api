@@ -237,14 +237,12 @@ def _common_ctes(
     legacy_page_clauses: tuple[str, str] | None,
 ) -> str:
     nearby = nearby.with_legacy_plan_membership(legacy_page_clauses)
-    projected_plan_membership = None
-    if nearby.search_provider_facts and plan_member_sql is not None and import_context.require_match:
-        projected_plan_membership = plan_member_sql
-        non_plan_clause, _ = nearby_extra_clauses(extra_filters, None, 0)
-        nearby = replace(nearby, extra_clause=non_plan_clause, plan_member_sql=None)
+    if nearby.search_provider_facts and plan_member_sql is not None:
+        scoped_clause, _ = nearby_extra_clauses(extra_filters, plan_member_sql, 0)
+        nearby = replace(nearby, extra_clause=scoped_clause, plan_member_sql=plan_member_sql)
     native_cte = _native_eligible_geo_cte(
         nearby,
-        projected_plan_membership=projected_plan_membership,
+        projected_plan_membership=None,
         spatial_first=plan_member_sql is None
         and import_context.require_match
         and not import_context.prepared.normalized_order_terms,
