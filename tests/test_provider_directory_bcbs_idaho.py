@@ -51,6 +51,12 @@ def test_bcbs_idaho_catalog_and_checkpointed_rest_contract(monkeypatch):
         directory._resource_start_url(source_record, "PractitionerRole", page_count=1000)
         == f"{bcbs_idaho.API_BASE}/PractitionerRole?_count=1000"
     )
+    assert (
+        directory._resource_start_url(source_record, "InsurancePlan", page_count=1000)
+        == f"{bcbs_idaho.API_BASE}/InsurancePlan?_count=100"
+    )
+    assert directory._source_resource_page_count(source_record, "InsurancePlan", 1000) == 100
+    assert directory._source_resource_page_count(source_record, "PractitionerRole", 1000) == 1000
     assert directory._source_resource_fetch_order(source_record, list(bcbs_idaho.RESOURCES)) == list(
         bcbs_idaho.RESOURCE_FETCH_ORDER
     )

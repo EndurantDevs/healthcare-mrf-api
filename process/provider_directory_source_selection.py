@@ -236,6 +236,29 @@ def full_refresh_page_counts(directory):
     }
 
 
+def resource_page_count_caps(directory):
+    """Keep reviewed per-resource page-count caps beside source selection."""
+    return {
+        **{(directory.anthem.API_BASE, resource): cap for resource, cap in directory.anthem.PAGE_COUNT_CAPS.items()},
+        **{
+            (directory.AETNA_PROVIDER_DIRECTORY_DATA_BASE, resource_type): 30
+            for resource_type in directory.AETNA_COMMERCIAL_SUPPORTED_RESOURCES
+        },
+        **{
+            (directory.SCAN_PROVIDER_DIRECTORY_BASE, resource_type): 100
+            for resource_type in directory.DEFAULT_RESOURCES
+        },
+        **{
+            (directory.CIGNA_PROVIDER_DIRECTORY_BASE, resource): cap
+            for resource, cap in directory.cigna.PAGE_COUNT_CAPS.items()
+        },
+        # UHC/Flex InsurancePlan accepts tiny pages but returns Azure 504s for
+        # _count=10/100, so full imports must walk this resource one row at a time.
+        (directory.UHC_PROVIDER_DIRECTORY_BASE, "InsurancePlan"): 1,
+        **{(bcbs_idaho.API_BASE, resource): cap for resource, cap in bcbs_idaho.PAGE_COUNT_CAPS.items()},
+    }
+
+
 def _module_timeout_mins(*source_modules):
     """Map every scanned resource on each source module's API base or bases to that module's request timeout."""
     return {

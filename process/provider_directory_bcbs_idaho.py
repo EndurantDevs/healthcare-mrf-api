@@ -32,6 +32,9 @@ RESOURCE_FETCH_ORDER = (
 )
 
 PAGE_COUNT = 1000
+# Smile CDR pretty-prints InsurancePlan bundles (~100-158 KB per dense plan), so
+# _count=1000 exceeds the 20 MiB JSON body ceiling while _count=100 stays ~11 MiB.
+PAGE_COUNT_CAPS: dict[str, int] = {"InsurancePlan": 100}
 REQUEST_TIMEOUT_SECONDS = 90
 REQUEST_INTERVAL_SECONDS = 0.05
 RESOURCE_SCAN_CONCURRENCY = 4
