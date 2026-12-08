@@ -1040,3 +1040,88 @@ async def test_healthy_fast_path_and_synthetic_scale_timing():
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{prev_schema}", "{control_schema}" CASCADE')
         await connection.close()
+
+
+def _build_unique_shrunk_set_fixtures(base_key: str):
+    prev_offices = [
+        ("npi", f"3010000{idx:03d}", _office_uuid(f"u301:{idx}"), [301, 302], 2, base_key) for idx in range(50)
+    ]
+    prev_offices.extend(
+        ("npi", f"3050000{idx:03d}", _office_uuid(f"u305:{idx}"), [305], 1, base_key) for idx in range(50)
+    )
+    prev_offices.extend(
+        ("npi", f"3060000{idx:03d}", _office_uuid(f"u306:{idx}"), [306], 1, base_key) for idx in range(50)
+    )
+    # Keep healthy offices in [301, 302] only via shrunk sets (no pre-existing [301, 302] set in stage_sets):
+    # offices 0..1 have [301, 302, 305] and offices 2..3 have [301, 302, 305, 306]; remaining 46 have [301] and [302] separately.
+    cand_offices = (
+        [("npi", f"3010000{idx:03d}", _office_uuid(f"u301:{idx}"), [301, 302, 305], 3, base_key) for idx in range(2)]
+        + [
+            ("npi", f"3010000{idx:03d}", _office_uuid(f"u301:{idx}"), [301, 302, 305, 306], 4, base_key)
+            for idx in range(2, 4)
+        ]
+        + [("npi", f"3010000{idx:03d}", _office_uuid(f"u301:{idx}"), [301], 1, base_key) for idx in range(4, 50)]
+        + [("npi", f"3010000{idx:03d}", _office_uuid(f"u301b:{idx}"), [302], 1, base_key) for idx in range(4, 50)]
+    )
+    stats_entries = [
+        (301, 50, 50, 0, 50),
+        (302, 50, 50, 0, 50),
+        (305, 50, 50, 0, 50),
+        (306, 50, 50, 0, 50),
+    ]
+    return prev_offices, cand_offices, stats_entries
+
+
+@pytest.mark.asyncio
+async def test_factored_preservation_updates_unique_shrunk_set_in_place():
+    suffix = uuid4().hex[:10]
+    control_schema, prev_schema = f"pres_shrunk_ctrl_{suffix}", f"pres_shrunk_prev_{suffix}"
+    connection = await asyncpg.connect(_test_dsn())
+    try:
+        await _create_control_schema(connection, control_schema)
+        base_key = _loc_key("shrunk:shared")
+        await connection.execute(
+            f"INSERT INTO \"{control_schema}\".retained_addresses VALUES ($1, 'npi', '1', 'Shrunk Way')", base_key
+        )
+        prev_offices, cand_offices, stats_entries = _build_unique_shrunk_set_fixtures(base_key)
+        await _create_factored_predecessor(connection, prev_schema, prev_offices, [], stats_entries)
+        prev_cand_id = uuid4()
+        await connection.execute(
+            f'INSERT INTO "{control_schema}".network_membership_candidate(candidate_id, schema_name) VALUES ($1, $2)',
+            prev_cand_id,
+            prev_schema,
+        )
+        address_source = PinnedAddressSource(control_schema, "retained_addresses", "b" * 64)
+        manifest = SimpleNamespace(generation_id=10, candidate_id=str(prev_cand_id), schema_name=prev_schema)
+        async with connection.transaction():
+            initial_stage = await _stage_candidate_factored(connection, address_source, cand_offices, [])
+            repaired_stage = await apply_network_generation_preservation(
+                connection,
+                manifest,
+                initial_stage,
+                approved_revision=1,
+                catalog_bindings=None,
+                control_schema=control_schema,
+            )
+            pres = repaired_stage.network_preservation
+            assert pres is not None
+            assert pres.broken_network_ids == (305, 306)
+            assert pres.removed_office_rows == 6
+            assert pres.carried_office_rows == 100
+            assert await _query_factored_npi_counts(connection, repaired_stage) == {
+                301: 50,
+                302: 50,
+                305: 50,
+                306: 50,
+            }
+            sets_rows = await connection.fetch(
+                f'SELECT network_ids FROM pg_temp."{repaired_stage.factored_sets_table}" ORDER BY network_ids'
+            )
+            assert [entry["network_ids"] for entry in sets_rows] == [[301], [301, 302], [302], [305], [306]]
+            actual_rows = await connection.fetchval(
+                f'SELECT COALESCE(sum(membership_rows), 0)::bigint FROM pg_temp."{repaired_stage.table_name}"'
+            )
+            assert repaired_stage.membership_rows == actual_rows == initial_stage.membership_rows - 6 + 100
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{prev_schema}", "{control_schema}" CASCADE')
+        await connection.close()

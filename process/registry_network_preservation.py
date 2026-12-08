@@ -452,7 +452,7 @@ async def _apply_shrunk_factored_sets(connection, stage_mem: str, stage_sets: st
     if update_set_pairs:
         await connection.execute(
             f"""UPDATE {stage_sets} s
-            SET network_ids = u.new_ids
+            SET network_ids = arr.new_ids
             FROM unnest($1::integer[], $2::jsonb[]) AS u(set_id, new_ids_json)
             CROSS JOIN LATERAL (SELECT ARRAY(SELECT jsonb_array_elements_text(u.new_ids_json)::integer) AS new_ids) arr
             WHERE s.network_set_id = u.set_id""",
