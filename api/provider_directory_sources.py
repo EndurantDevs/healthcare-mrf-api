@@ -32,6 +32,7 @@ from process import superior_vision_directory_integration as superior_vision_dir
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
+from process import vba_vision_directory_integration as vba_vision_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
 from process.delta_dental_directory_json import SOURCE_ID as DELTA_DENTAL_SOURCE_ID
@@ -280,6 +281,12 @@ _LOCATOR_SOURCE_SPECS = (
         "willamette-dental",
         "Willamette Dental",
         "Regional dental group directory across Oregon, Washington, and Idaho clinics, including Oregon Health Plan acceptance.",
+    ),
+    (
+        vba_vision_directory,
+        "vba-vision",
+        "VBA Vision",
+        "Vision Benefits of America provider directory covering the nationwide VBA Vision Network across clinicians and optical retail locations.",
     ),
 )
 
