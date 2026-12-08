@@ -1739,7 +1739,13 @@ Plan-Net collections (`M5`), durable checkpoints over validated same-origin
 HTTP 400 and `_count=1` reports `Bundle.total`), primary-organization
 affiliation fallback, and latest-observation replay reduction while retaining
 distinct parallel `plannet-Network` `Organization` IDs that share a display
-name. The four public CareFirst BlueCross BlueShield
+name. The Blue Cross of Idaho public Smile CDR directory (`bcbs-idaho`, rooted
+at `/` without a `/r4` prefix) uses gzipped 1000-row pages across its seven
+populated Plan-Net collections (`A7`; `Endpoint` returns HTTP 401 and is
+excluded), durable checkpoints over server-issued root-path `_getpages`
+continuations, and promotes Plan-Net `network-reference` extensions on
+`OrganizationAffiliation` onto `OrganizationAffiliation.network` during parsing.
+The four public CareFirst BlueCross BlueShield
 CMS Interop 1.0 directories (`carefirst-mapd`, `carefirst-egwp`,
 `carefirst-dsnp`, and `carefirst-chpmd`) use a 0.25-second shared interval,
 gzipped 250-row pages across their five Plan-Net collections (`M5`), browser

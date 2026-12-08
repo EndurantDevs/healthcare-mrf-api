@@ -26,6 +26,7 @@ from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_allcare as allcare
 from process import provider_directory_alliant as alliant
+from process import provider_directory_bcbs_idaho as bcbs_idaho
 from process import provider_directory_bcbs_la as bcbs_la
 from process import provider_directory_bcbs_ma as bcbs_ma
 from process import provider_directory_bcbs_mi as bcbs_mi
@@ -93,6 +94,7 @@ ZING_HEALTH_API_BASE = "https://gateway.1up.health/v1/zing/r4/public"
 BCBS_CHECKPOINT_API_BASES = (
     alliant.API_BASE,
     allcare.API_BASE,
+    bcbs_idaho.API_BASE,
     bcbs_la.API_BASE,
     bcbs_ma.API_BASE,
     bcbs_mi.API_BASE,
@@ -191,6 +193,7 @@ def full_refresh_page_counts(directory):
         directory.kaiser.API_BASE: directory.kaiser.PAGE_COUNT,
         alliant.API_BASE: alliant.PAGE_COUNT,
         allcare.API_BASE: allcare.PAGE_COUNT,
+        bcbs_idaho.API_BASE: bcbs_idaho.PAGE_COUNT,
         bcbs_la.API_BASE: bcbs_la.PAGE_COUNT,
         bcbs_ma.API_BASE: bcbs_ma.PAGE_COUNT,
         bcbs_mi.API_BASE: bcbs_mi.PAGE_COUNT,
@@ -252,7 +255,7 @@ def resource_timeout_mins(directory):
             for resource_type in directory.selecthealth.RESOURCES
         },
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
-        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc, patrius_health),
+        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc, patrius_health, bcbs_idaho),
         **_module_timeout_mins(
             blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
         ),
@@ -1830,64 +1833,49 @@ def selected_dataset_resources(directory, source_records, requested_resources):
     return [resource_type for resource_type in unique_requested_resources if resource_type in eligible_resources]
 
 
+_SINGLE_SOURCE_NORMALIZER_MODULES = (
+    bcbs_mi,
+    blue_shield_ca,
+    bcbs_ne,
+    bcbs_idaho,
+    medica,
+    hmsa,
+    bcbs_ri,
+    countycare,
+    cascade,
+    uphp,
+    nhpri,
+    medmutual,
+    upmc,
+    premera,
+    network_health_wi,
+    priority_health,
+    summacare,
+    ucare,
+    sentara_avmed,
+    paramount,
+    trillium,
+    mclaren,
+    alliant,
+    empower,
+)
+
+
 def normalize_resource_and_url(
     source_id: str,
     resource: dict[str, Any],
     resource_url: str | None,
 ) -> tuple[dict[str, Any], str | None]:
     """Dispatch source-scoped resource and fullUrl normalization before FHIR parsing."""
-    if source_id == bcbs_mi.SOURCE_ID:
-        return bcbs_mi.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == blue_shield_ca.SOURCE_ID:
-        return blue_shield_ca.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == bcbs_ne.SOURCE_ID:
-        return bcbs_ne.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == medica.SOURCE_ID:
-        return medica.normalize_resource_and_url(source_id, resource, resource_url)
     if subject_token_fhir.insurer_for_source_id(source_id) is not None:
         return subject_token_fhir.normalize_resource_and_url(source_id, resource, resource_url)
     if carefirst.lob_for_source_id(source_id) is not None:
         return carefirst.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == hmsa.SOURCE_ID:
-        return hmsa.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == bcbs_ri.SOURCE_ID:
-        return bcbs_ri.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == countycare.SOURCE_ID:
-        return countycare.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == cascade.SOURCE_ID:
-        return cascade.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == uphp.SOURCE_ID:
-        return uphp.normalize_resource_and_url(source_id, resource, resource_url)
     if source_id in capital_health_plan.SOURCE_IDS:
         return capital_health_plan.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == nhpri.SOURCE_ID:
-        return nhpri.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == medmutual.SOURCE_ID:
-        return medmutual.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == upmc.SOURCE_ID:
-        return upmc.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == premera.SOURCE_ID:
-        return premera.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == network_health_wi.SOURCE_ID:
-        return network_health_wi.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == priority_health.SOURCE_ID:
-        return priority_health.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == summacare.SOURCE_ID:
-        return summacare.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == ucare.SOURCE_ID:
-        return ucare.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == sentara_avmed.SOURCE_ID:
-        return sentara_avmed.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == paramount.SOURCE_ID:
-        return paramount.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == trillium.SOURCE_ID:
-        return trillium.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == mclaren.SOURCE_ID:
-        return mclaren.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == alliant.SOURCE_ID:
-        return alliant.normalize_resource_and_url(source_id, resource, resource_url)
-    if source_id == empower.SOURCE_ID:
-        return empower.normalize_resource_and_url(source_id, resource, resource_url)
+    for normalizer_module in _SINGLE_SOURCE_NORMALIZER_MODULES:
+        if source_id == normalizer_module.SOURCE_ID:
+            return normalizer_module.normalize_resource_and_url(source_id, resource, resource_url)
     return resource, resource_url
 
 
