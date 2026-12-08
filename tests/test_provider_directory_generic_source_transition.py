@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from process import ameritas_directory_capture as ameritas
+from process import apn_namci_directory_capture as apn_namci
 from process import beam_directory_capture as beam
 from process import canopy_dental_directory_capture as canopy_dental
 from process import cec_vision_directory_capture as cec_vision
@@ -2082,6 +2083,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         principal,
         nysdoh_pnds,
         cec_vision,
+        apn_namci,
     ],
     ids=[
         "generic",
@@ -2101,6 +2103,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "principal",
         "nysdoh_pnds",
         "cec_vision",
+        "apn_namci",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):

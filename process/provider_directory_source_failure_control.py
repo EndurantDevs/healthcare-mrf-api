@@ -5,6 +5,7 @@ import json
 
 from db.plan_release_storage import storage_relation
 from process import ameritas_directory_capture as ameritas
+from process import apn_namci_directory_capture as apn_namci
 from process import beam_directory_capture as beam
 from process import canopy_dental_directory_capture as canopy_dental
 from process import cec_vision_directory_capture as cec_vision
@@ -49,6 +50,7 @@ def retry_locator(checkpoint):
         principal,
         nysdoh_pnds,
         cec_vision,
+        apn_namci,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)

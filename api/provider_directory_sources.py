@@ -15,6 +15,7 @@ from api.provider_directory_rooted_fhir_publication import (
 )
 from api.provider_directory_source_worker import has_fresh_source_route, is_delta_route_available
 from process import ameritas_directory_integration as ameritas_directory
+from process import apn_namci_directory_integration as apn_namci_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
 from process import cec_vision_directory_integration as cec_vision_directory
@@ -273,6 +274,12 @@ _LOCATOR_SOURCE_SPECS = (
         "cec-vision",
         "Community Eye Care (CEC)",
         "National vision provider directory covering independent clinicians and retail optical chains.",
+    ),
+    (
+        apn_namci_directory,
+        "apn-namci",
+        "Alabama Premier Network (NAMCI)",
+        "Regional PPO provider and facility directory for Alabama Premier Network via NAMCI.",
     ),
 )
 

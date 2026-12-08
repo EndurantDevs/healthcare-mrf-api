@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from process import ameritas_directory_integration as ameritas_directory
+from process import apn_namci_directory_integration as apn_namci_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
 from process import cec_vision_directory_integration as cec_vision_directory
@@ -641,6 +642,7 @@ def requires_verified_session(directory, source_record):
         or principal_directory.is_source(source_record)
         or nysdoh_pnds_directory.is_source(source_record)
         or cec_vision_directory.is_source(source_record)
+        or apn_namci_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -807,6 +809,7 @@ LOCATOR_ADAPTERS = (
     principal_directory,
     nysdoh_pnds_directory,
     cec_vision_directory,
+    apn_namci_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
