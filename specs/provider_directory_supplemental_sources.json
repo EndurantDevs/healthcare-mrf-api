@@ -6268,5 +6268,81 @@
       "provider_directory_manual_only": false,
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "bcbs-idaho-public-provider-directory",
+    "org_name": "Blue Cross of Idaho",
+    "plan_name": null,
+    "api_base": "https://fhir.bcidaho.com",
+    "source": "https://www.bcidaho.com/resources/developers",
+    "source_url": "https://www.bcidaho.com/resources/developers",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Carrier-native Blue Cross of Idaho Smile CDR public Plan-Net FHIR R4 directory rooted at / across seven populated collections (A7; Endpoint returns HTTP 401 and is excluded); OrganizationAffiliation network-reference extensions are normalized onto OrganizationAffiliation.network during parsing.",
+    "endpoint_insurance_plan": "https://fhir.bcidaho.com/InsurancePlan",
+    "endpoint_practitioner_role": "https://fhir.bcidaho.com/PractitionerRole",
+    "endpoint_practitioner": "https://fhir.bcidaho.com/Practitioner",
+    "endpoint_organization": "https://fhir.bcidaho.com/Organization",
+    "endpoint_location": "https://fhir.bcidaho.com/Location",
+    "endpoint_healthcare_service": "https://fhir.bcidaho.com/HealthcareService",
+    "endpoint_organization_affiliation": "https://fhir.bcidaho.com/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://fhir.bcidaho.com",
+      "provider_directory_confirmed_metadata_url": "https://fhir.bcidaho.com/metadata",
+      "provider_directory_confirmed_catalog_url": "https://www.bcidaho.com/resources/developers",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 1000,
+        "PractitionerRole": 1000,
+        "Practitioner": 1000,
+        "Organization": 1000,
+        "Location": 1000,
+        "HealthcareService": 1000,
+        "OrganizationAffiliation": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "HealthcareService",
+        "Practitioner",
+        "Location",
+        "OrganizationAffiliation",
+        "Organization",
+        "InsurancePlan"
+      ],
+      "provider_directory_pagination_gzip": true,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]

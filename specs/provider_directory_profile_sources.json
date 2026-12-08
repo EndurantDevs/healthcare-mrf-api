@@ -16,6 +16,7 @@
     "capital-health-plan-medicare",
     "capital-health-plan-individual",
     "bcbs-alabama",
+    "bcbs-idaho",
     "bcbs-louisiana",
     "bcbs-massachusetts",
     "bcbs-michigan",
@@ -153,6 +154,7 @@
   "source_ids": [
     "cms-npd",
     "pdfhir_e0153166e75593bd07cb0525",
+    "pdfhir_be2bddce7dec62cb494cd8e6",
     "pdfhir_298c025806d67f633c4b3ff8",
     "pdfhir_ee449e5f2b35611be2110004",
     "pdfhir_2061c7c73aa5cc8c95a2fa1b",
@@ -314,6 +316,7 @@
     "sources": [
       {"entry_id": "cms-npd", "source_id": "cms-npd", "resource_profile": "CMS_NPD_R4"},
       {"entry_id": "bcbs-alabama", "source_id": "pdfhir_e0153166e75593bd07cb0525", "resource_profile": "R8"},
+      {"entry_id": "bcbs-idaho", "source_id": "pdfhir_be2bddce7dec62cb494cd8e6", "resource_profile": "A7"},
       {"entry_id": "bcbs-louisiana", "source_id": "pdfhir_298c025806d67f633c4b3ff8", "resource_profile": "A6"},
       {"entry_id": "bcbs-massachusetts", "source_id": "pdfhir_ee449e5f2b35611be2110004", "resource_profile": "M5"},
       {"entry_id": "bcbs-michigan", "source_id": "pdfhir_2061c7c73aa5cc8c95a2fa1b", "resource_profile": "M5"},

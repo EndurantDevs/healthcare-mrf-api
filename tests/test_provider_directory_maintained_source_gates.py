@@ -111,6 +111,7 @@ _MAINTAINED_SOURCE_ID_BY_ENTRY = {
     "excellus-provider-directory": "pdfhir_16514e416a13c8b817e820bf",
     "pacificsource": "pdfhir_19526dc970938f7a212516fa",
     "bcbs-alabama": "pdfhir_e0153166e75593bd07cb0525",
+    "bcbs-idaho": "pdfhir_be2bddce7dec62cb494cd8e6",
     "bcbs-louisiana": "pdfhir_298c025806d67f633c4b3ff8",
     "bcbs-massachusetts": "pdfhir_ee449e5f2b35611be2110004",
     "bcbs-michigan": "pdfhir_2061c7c73aa5cc8c95a2fa1b",
@@ -151,6 +152,7 @@ _MAINTAINED_SOURCE_ID_BY_ENTRY = {
 }
 _MAINTAINED_TABLE_ENTRIES = (
     "bcbs-alabama",
+    "bcbs-idaho",
     "bcbs-louisiana",
     "bcbs-massachusetts",
     "bcbs-michigan",
@@ -205,15 +207,15 @@ def test_all_maintained_sources_can_produce_ready_rows_and_table():
     """Every maintained source keeps its stable source ID, a ready status and a table row."""
     report = _report(_observation_payload_by_kind())
 
-    assert report["maintained_source_count"] == 130
+    assert report["maintained_source_count"] == 131
     assert report["ready"] is True
-    assert len(report["sources"]) == 130
+    assert len(report["sources"]) == 131
     source_id_by_entry = {entry["entry_id"]: entry["source_id"] for entry in report["sources"]}
     for entry_id, source_id in _MAINTAINED_SOURCE_ID_BY_ENTRY.items():
         assert source_id_by_entry[entry_id] == source_id, entry_id
     assert {entry["status"] for entry in report["sources"]} == {"ready"}
     table = gates.format_table(report)
-    assert table.count("\n") == 131
+    assert table.count("\n") == 132
     for expected_entry in _MAINTAINED_TABLE_ENTRIES:
         assert expected_entry in table
     assert "current_terminal_acquisition" not in table
