@@ -128,6 +128,7 @@ _REST_ACQUISITION_CARRIER_ENTRIES = (
     "Blue Cross Blue Shield of Massachusetts (`bcbs-massachusetts`)",
     "Blue Cross and Blue Shield of Kansas City (`blue-kc`)",
     "Blue Cross of Idaho (`bcbs-idaho`)",
+    "Centene (`centene`)",
     "CareFirst BlueCross BlueShield Medicare Advantage (`carefirst-mapd`)",
     "CareFirst BlueCross BlueShield Employer Group Waiver Plan (`carefirst-egwp`)",
     "CareFirst BlueCross BlueShield Medicare Advantage Dual Prime (`carefirst-dsnp`)",
@@ -173,9 +174,9 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 131 |" in rendered_document
+    assert "| Acquisition-configured | 132 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
-    assert "| Probe-only | 12 |" in rendered_document
+    assert "| Probe-only | 11 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
     assert "| Total tracked | 146 |" in rendered_document
     for carrier_entry in _REST_ACQUISITION_CARRIER_ENTRIES:

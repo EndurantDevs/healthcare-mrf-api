@@ -801,6 +801,7 @@ def _reference_closure_modules():
     from process import provider_directory_capital_health_plan as capital_health_plan
     from process import provider_directory_carefirst as carefirst
     from process import provider_directory_cascade as cascade
+    from process import provider_directory_centene as centene
     from process import provider_directory_communitycare_ok as communitycare_ok
     from process import provider_directory_countycare as countycare
     from process import provider_directory_empower as empower
@@ -824,6 +825,7 @@ def _reference_closure_modules():
         kaiser,
         bcbs_mi,
         blue_shield_ca,
+        centene,
         medica,
         subject_token_fhir,
         carefirst,

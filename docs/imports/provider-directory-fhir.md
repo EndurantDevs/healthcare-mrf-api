@@ -580,9 +580,11 @@ recording the page-fetch error in supplemental catalog metrics.
 Centene/WellCare seed rows can contain the stale generic
 `https://fhir.centene.com/provider-directory` base. The importer records that
 base as replaced by the official Centene Partner Portal Provider Directory base
-`https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory`, while keeping
-resource import probe-gated because live requests from non-allowlisted networks
-can return CloudFront HTTP 403. The official Centene documentation also names
+`https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory` as a
+carrier-level `A6` directory (`InsurancePlan`, `Location`, `Organization`,
+`OrganizationAffiliation`, `Practitioner`, and `PractitionerRole`), neutralizing
+subsidiary catalog `plan_name` labels while keeping probes and acquisition
+gated by live reachability. The official Centene documentation also names
 `https://iopc-provider.api.centene.com/iopc/provider/ca/` for California
 provider details; it is retained as metadata for follow-up parsing rather than
 used as the primary normalized base.
@@ -2606,11 +2608,15 @@ Centene seed rows can point at the public partner portal catalog page
 public API catalog advertises `FHIR - Provider Directory` with authentication
 `None`, production host `https://iopc-pd.api.centene.com/iopc/pd/`, and path
 `/fhir/providerdirectory`. The importer maps those portal rows to
-`https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory` and records the
-catalog/doc URLs in metadata. Runtime probes remain the authority for whether
-that base is reachable from the current environment; CloudFront/WAF 403s are
-kept as probe diagnostics instead of treating the portal page as an importable
-FHIR endpoint.
+`https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory` and scans its
+six populated Plan-Net collections (`A6`) sequentially using adaptive half-open
+`_lastUpdated` bisection, strict `Bundle.link[self]` and UTC `meta.lastUpdated`
+anti-bleed validation with isolated-concurrency retries, secondary filter
+harvesting for 1-millisecond bulk-load bursts, valueless-identifier stripping
+and non-Luhn NPI quarantine, latest-observation replay reduction, and post-scan
+direct-GET reference closure. Runtime probes attach supported collection
+predicates (since unfiltered searches return HTTP 400) and remain the authority
+for reachability.
 
 AmeriHealth Caritas seed rows can point at stale Availity paths or the stale
 `https://fhir.amerihealthcaritas.com/provider-directory/` host. AmeriHealth's

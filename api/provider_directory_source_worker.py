@@ -85,14 +85,17 @@ class FHIRSourceWorkerLaunch:
 
 
 def _route_proxy_pool(route):
-    """Read a dedicated proxy Secret reference for the exact Delta observation route."""
+    """Read a dedicated proxy Secret reference for explicitly allowlisted routes."""
     if "proxy_pool" not in route:
         return None
     from process.delta_dental_directory_json import SOURCE_ENDPOINT, SOURCE_ID
+    from process.provider_directory_centene import API_BASE as CENTENE_API_BASE
+    from process.provider_directory_centene import SOURCE_ID as CENTENE_SOURCE_ID
 
     pool = route["proxy_pool"]
+    allowed_routes = {(SOURCE_ID, SOURCE_ENDPOINT), (CENTENE_SOURCE_ID, CENTENE_API_BASE)}
     if (
-        (route["source_id"], route["endpoint_scope"]) != (SOURCE_ID, SOURCE_ENDPOINT)
+        (route["source_id"], route["endpoint_scope"]) not in allowed_routes
         or "proxy_pool_transition" in route
         or type(pool) is not dict
         or set(pool) != {"revision", "secret_name"}

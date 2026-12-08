@@ -39,6 +39,7 @@ from process import provider_directory_blue_shield_ca as blue_shield_ca
 from process import provider_directory_capital_health_plan as capital_health_plan
 from process import provider_directory_carefirst as carefirst
 from process import provider_directory_cascade as cascade
+from process import provider_directory_centene as centene
 from process import provider_directory_christus as christus
 from process import provider_directory_communitycare_ok as communitycare_ok
 from process import provider_directory_countycare as countycare
@@ -107,6 +108,7 @@ BCBS_CHECKPOINT_API_BASES = (
     *carefirst.API_BASES,
     "https://gateway.1up.health/v1/ahf/r4/public",
     cascade.API_BASE,
+    centene.API_BASE,
     *communitycare_ok.API_BASES,
     countycare.API_BASE,
     empower.API_BASE,
@@ -204,6 +206,7 @@ def full_refresh_page_counts(directory):
         **dict.fromkeys(capital_health_plan.API_BASES, capital_health_plan.PAGE_COUNT),
         **dict.fromkeys(carefirst.API_BASES, carefirst.PAGE_COUNT),
         cascade.API_BASE: cascade.PAGE_COUNT,
+        centene.API_BASE: centene.PAGE_COUNT,
         **dict.fromkeys(communitycare_ok.API_BASES, communitycare_ok.PAGE_COUNT),
         countycare.API_BASE: countycare.PAGE_COUNT,
         mclaren.API_BASE: mclaren.PAGE_COUNT,
@@ -255,7 +258,7 @@ def resource_timeout_mins(directory):
             for resource_type in directory.selecthealth.RESOURCES
         },
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
-        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc, patrius_health, bcbs_idaho),
+        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc, patrius_health, bcbs_idaho, centene),
         **_module_timeout_mins(
             blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
         ),
@@ -306,6 +309,8 @@ def pagination_start_url(directory, source, url):
         return bcbs_minnesota.start_url(directory, url)
     if api_base == blue_shield_ca.API_BASE:
         return blue_shield_ca.start_url(directory, url)
+    if api_base == centene.API_BASE:
+        return centene.start_url(directory, url)
     position_pagination_bases = (
         directory.FHIR_OFFSET_PAGINATION_BASES
         | directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
@@ -621,6 +626,7 @@ def requires_verified_session(directory, source_record):
             paramount.API_BASE,
             premera.API_BASE,
             blue_shield_ca.API_BASE,
+            centene.API_BASE,
         }
         or subject_token_fhir.is_source(directory, source_record)
         or directory.current_version_census_contract(source_record) is not None
@@ -636,6 +642,7 @@ def requires_verified_session(directory, source_record):
 _VERIFIED_SESSION_CONCURRENCY_SOURCES = (
     bcbs_mi,
     blue_shield_ca,
+    centene,
     excellus,
     medica,
     univera,
@@ -1459,6 +1466,7 @@ def _uses_gzip_source_transport(directory, source_record) -> bool:
         or bcbs_nc.is_source(directory, source_record)
         or bcbs_mi.is_source(directory, source_record)
         or blue_shield_ca.is_source(directory, source_record)
+        or centene.is_source(directory, source_record)
         or carefirst.is_source(directory, source_record)
         or excellus.is_source(directory, source_record)
         or medica.is_source(directory, source_record)
@@ -1484,6 +1492,8 @@ async def fetch_gzip_source_json(directory, source_record, url, *, timeout):
         return await bcbs_mi.fetch_gzip_json(directory, source_record, url, timeout=timeout)
     if blue_shield_ca.is_source(directory, source_record):
         return await blue_shield_ca.fetch_json(directory, source_record, url, timeout=timeout)
+    if centene.is_source(directory, source_record):
+        return await centene.fetch_json(directory, source_record, url, timeout=timeout)
     if carefirst.is_source(directory, source_record):
         return await carefirst.fetch_json(directory, source_record, url, timeout=timeout)
     if excellus.is_source(directory, source_record):
@@ -1836,6 +1846,7 @@ def selected_dataset_resources(directory, source_records, requested_resources):
 _SINGLE_SOURCE_NORMALIZER_MODULES = (
     bcbs_mi,
     blue_shield_ca,
+    centene,
     bcbs_ne,
     bcbs_idaho,
     medica,
@@ -1951,6 +1962,11 @@ def resolved_source_next_url(api_base: str | None, current_url: str, next_link: 
         return carefirst.resolved_next_url(api_base, current_url, next_link)
     if api_base == blue_shield_ca.API_BASE:
         return blue_shield_ca.resolved_next_url(api_base, current_url, next_link)
+    if api_base == centene.API_BASE:
+        resolved_centene_next = centene.resolved_next_url(api_base, current_url, next_link)
+        if resolved_centene_next is None:
+            raise ValueError("untrusted_pagination_link")
+        return resolved_centene_next
     if api_base == blue_kc.API_BASE:
         return blue_kc.resolved_next_url(current_url, next_link)
     if api_base == medica.API_BASE:
@@ -2006,6 +2022,10 @@ async def dispatch_resource_scan(directory, *, is_anthem_source: bool, **request
         from process import provider_directory_blue_shield_ca_partition as bsca_partition
 
         return await bsca_partition.maybe_fetch_resource_rows(directory, **request_fields)
+    if centene.is_source(directory, request_fields["source_record"]):
+        from process import provider_directory_centene_partition as centene_partition
+
+        return await centene_partition.maybe_fetch_resource_rows(directory, **request_fields)
     if paramount.is_source(directory, request_fields["source_record"]):
         from process import provider_directory_paramount_partition as paramount_partition
 

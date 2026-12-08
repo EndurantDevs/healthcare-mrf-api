@@ -212,6 +212,8 @@ def _source_request_headers(directory, base: str | None) -> dict[str, str]:
         return directory.source_selection.sentara_avmed.request_headers()
     if base == directory.source_selection.blue_kc.API_BASE:
         return directory.source_selection.blue_kc.request_headers()
+    if base == directory.source_selection.centene.API_BASE:
+        return directory.source_selection.centene.request_headers()
     return {}
 
 

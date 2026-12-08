@@ -10,6 +10,9 @@ from process.provider_directory_projection_fhir_values import is_valid_npi
 
 CMS_NPD_SOURCE_ID = "cms-npd"
 CMS_NPD_PSEUDO_EIN_SYSTEM = "https://npd.cms.gov/fhir/sid/us-pseudo-ein"
+QUARANTINED_PROVIDER_IDENTIFIER_SYSTEM = (
+    "https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory/quarantined-provider-identifier"
+)
 
 
 def _clean_text(value: Any) -> str | None:
@@ -74,6 +77,8 @@ def explicit_npi(resource: dict[str, Any], *, valid_only: bool = False, resource
     best_candidate: tuple[int, int, int, int] | None = None
     for index, identifier in enumerate(resource.get("identifier") or []):
         if not isinstance(identifier, dict):
+            continue
+        if (_clean_text(identifier.get("system")) or "").lower() == QUARANTINED_PROVIDER_IDENTIFIER_SYSTEM:
             continue
         identifier_value = _clean_text(identifier.get("value"))
         if not identifier_value:

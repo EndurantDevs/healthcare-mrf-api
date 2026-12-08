@@ -74,7 +74,7 @@ def _payload(row):
     return value
 
 
-_SELECTION_LATEST_MODULES = ("bcbs_ma", "blue_kc", "medica", "bcbs_mi")
+_SELECTION_LATEST_MODULES = ("bcbs_ma", "blue_kc", "medica", "bcbs_mi", "centene")
 
 
 def _selection_source_api_base(selection, source_id):

@@ -2599,12 +2599,19 @@ def test_source_row_from_seed_overrides_centene_partner_portal_base():
         source_row["metadata_json"]["provider_directory_special_case_california_base"]
         == importer.CENTENE_PROVIDER_DIRECTORY_CALIFORNIA_BASE
     )
-    assert source_row["metadata_json"]["provider_directory_coverage_mode"] == "probe_only"
-    assert source_row["metadata_json"]["provider_directory_fully_enumerable_resources"] == []
-    assert (
-        source_row["metadata_json"]["provider_directory_blocked_reason"]
-        == importer.PROVIDER_DIRECTORY_PROBE_ONLY_BLOCKED_REASON
-    )
+    assert source_row["metadata_json"]["provider_directory_coverage_mode"] == "carrier_directory"
+    assert source_row["metadata_json"]["provider_directory_directory_scope"] == "carrier"
+    assert source_row["metadata_json"]["provider_directory_plan_provenance_neutralized"] is True
+    assert source_row["metadata_json"]["provider_directory_acquisition_enabled"] is True
+    assert source_row["metadata_json"]["provider_directory_fully_enumerable_resources"] == [
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "PractitionerRole",
+    ]
+    assert source_row["plan_name"] is None
 
 
 def test_source_row_from_seed_overrides_centene_stale_generic_base():
@@ -14504,9 +14511,9 @@ def test_endpoint_dataset_rejects_incomplete_selected_resource(
     "seed_row",
     [
         {
-            "id": "centene-probe-only",
-            "org_name": "Centene Corporation",
-            "api_base": importer.CENTENE_PROVIDER_DIRECTORY_BASE,
+            "id": "amerihealth-de-probe-only",
+            "org_name": "AmeriHealth Caritas Delaware",
+            "api_base": "https://api-ext.amerihealthcaritas.com/de/provider-api",
             "source": "fixture",
         },
     ],
@@ -15420,8 +15427,8 @@ def _write_supplemental_catalog_fixtures(tmp_path):
 
 
 def _assert_supplemental_catalog_metrics(metrics) -> None:
-    assert metrics["sources_seeded"] == 121
-    assert metrics["supplemental_catalog_sources_considered"] == 121
+    assert metrics["sources_seeded"] == 122
+    assert metrics["supplemental_catalog_sources_considered"] == 122
     catalog_metrics = metrics["supplemental_catalogs"]["catalogs"]
     assert catalog_metrics["reviewed_provider_directory_candidates"]["rows"] == 8
     assert catalog_metrics["amerihealth_caritas"]["rows"] == 1
@@ -15432,7 +15439,7 @@ def _assert_supplemental_catalog_metrics(metrics) -> None:
     assert catalog_metrics["anthem"]["rows"] == 1
     assert catalog_metrics["aetna_provider_directorydata"]["rows"] == 1
     assert catalog_metrics["mvp_health_care"]["rows"] == 1
-    assert catalog_metrics["configured_sources"]["rows"] == 99
+    assert catalog_metrics["configured_sources"]["rows"] == 100
     assert catalog_metrics["provider_directory_blockers"]["rows"] == 3
 
 
