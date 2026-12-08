@@ -882,41 +882,46 @@ async def _validate_frozen_v2_sets(connection, tables, dataset_id):
     storage._require(not invalid_hashes, "compact_reference_changed")
 
 
-async def _validate_frozen_v2_aliases(connection, tables, dataset_id):
-    """Verify every published v2 output alias points to valid body, provenance, set and token slots."""
+def _v2_alias_check_sql(tables) -> str:
+    """Build the set-based v2 alias anti-join with materialized block-count CTEs."""
     oa = tables.relation("aliases")
     sb, pb = tables.relation("shared_bodies"), tables.relation("body_blocks")
     rs, rt = tables.relation("reference_sets"), tables.relation("reference_tokens")
+    return (
+        f"WITH sb AS MATERIALIZED ("
+        f"SELECT shared_block_ordinal,cardinality(bodies) AS body_count FROM {sb} WHERE dataset_id=$1"
+        f"), pb AS MATERIALIZED ("
+        f"SELECT batch_ordinal,block_ordinal,cardinality(bodies) AS body_count FROM {pb} WHERE dataset_id=$1"
+        f") SELECT count(*)>0 FROM {oa} a "
+        "LEFT JOIN sb ON sb.shared_block_ordinal=a.shared_block_ordinal "
+        "LEFT JOIN pb ON a.block_ordinal>=0 AND (pb.batch_ordinal,pb.block_ordinal)=(a.batch_ordinal,a.block_ordinal) "
+        f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ss "
+        "ON a.service_field_state=2 AND ss.set_id=a.service_set_id "
+        f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ns "
+        "ON a.network_field_state=2 AND ns.set_id=a.network_set_id "
+        f"LEFT JOIN (SELECT token_id FROM {rt} WHERE dataset_id=$1) up "
+        "ON a.url_restore_mask>0 AND up.token_id=a.url_prefix_token_id "
+        "WHERE a.dataset_id<>$1 OR a.resource_type='' OR a.resource_id='' "
+        "OR a.payload_hash!~'^[0-9a-f]{64}$' "
+        "OR (a.acquired_resource_sha256 IS NOT NULL AND a.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
+        "OR sb.shared_block_ordinal IS NULL OR a.shared_body_ordinal<0 OR a.shared_body_ordinal>=sb.body_count "
+        "OR (a.block_ordinal>=0 AND (pb.block_ordinal IS NULL OR a.body_ordinal<0 OR a.body_ordinal>=pb.body_count)) "
+        "OR (a.service_field_state=2 AND ss.set_id IS NULL) "
+        "OR (a.network_field_state=2 AND ns.set_id IS NULL) "
+        "OR (a.url_restore_mask>0 AND up.token_id IS NULL)"
+    )
+
+
+async def _validate_frozen_v2_aliases(connection, tables, dataset_id):
+    """Verify every published v2 output alias points to valid body, provenance, set and token slots."""
     async with compact_v2._local_settings(
         connection,
-        work_mem="512MB",
+        work_mem="256MB",
         enable_nestloop="off",
         enable_mergejoin="off",
-        max_parallel_workers_per_gather="0",
+        max_parallel_workers_per_gather="4",
     ):
-        invalid_alias = await connection.fetchval(
-            f"SELECT count(*)>0 FROM {oa} a "
-            f"LEFT JOIN (SELECT shared_block_ordinal,cardinality(bodies) AS body_count "
-            f"FROM {sb} WHERE dataset_id=$1 OFFSET 0) sb ON sb.shared_block_ordinal=a.shared_block_ordinal "
-            f"LEFT JOIN (SELECT batch_ordinal,block_ordinal,cardinality(bodies) AS body_count "
-            f"FROM {pb} WHERE dataset_id=$1 OFFSET 0) pb "
-            "ON a.block_ordinal>=0 AND (pb.batch_ordinal,pb.block_ordinal)=(a.batch_ordinal,a.block_ordinal) "
-            f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ss "
-            "ON a.service_field_state=2 AND ss.set_id=a.service_set_id "
-            f"LEFT JOIN (SELECT set_id FROM {rs} WHERE dataset_id=$1) ns "
-            "ON a.network_field_state=2 AND ns.set_id=a.network_set_id "
-            f"LEFT JOIN (SELECT token_id FROM {rt} WHERE dataset_id=$1) up "
-            "ON a.url_restore_mask>0 AND up.token_id=a.url_prefix_token_id "
-            "WHERE a.dataset_id<>$1 OR a.resource_type='' OR a.resource_id='' "
-            "OR a.payload_hash!~'^[0-9a-f]{64}$' "
-            "OR (a.acquired_resource_sha256 IS NOT NULL AND a.acquired_resource_sha256!~'^[0-9a-f]{64}$') "
-            "OR sb.shared_block_ordinal IS NULL OR a.shared_body_ordinal<0 OR a.shared_body_ordinal>=sb.body_count "
-            "OR (a.block_ordinal>=0 AND (pb.block_ordinal IS NULL OR a.body_ordinal<0 OR a.body_ordinal>=pb.body_count)) "
-            "OR (a.service_field_state=2 AND ss.set_id IS NULL) "
-            "OR (a.network_field_state=2 AND ns.set_id IS NULL) "
-            "OR (a.url_restore_mask>0 AND up.token_id IS NULL)",
-            dataset_id,
-        )
+        invalid_alias = await connection.fetchval(_v2_alias_check_sql(tables), dataset_id)
     storage._require(not invalid_alias, "compact_alias_changed")
 
 
