@@ -113,6 +113,7 @@ async def test_geo_inventory_excludes_unconsumed_families_and_preserves_full_pro
     # Setup locks only the selected present names before any loader read.
     geo_lock = next(event for event in session.events if event.startswith("LOCK TABLE"))
     assert '"mrf"."nucc_taxonomy"' in geo_lock and not any(f'"mrf"."{name}"' in geo_lock for name in _RAW_PARENTS)
+    assert "SELECT set_config('plan_cache_mode', 'force_custom_plan', true)" in session.events
     detail_start = len(session.events)
     async with snapshot.provider_profile_read_snapshot(_database(session), "mrf", include_detail=True):
         assert all(snapshot.snapshot_relation_available("mrf." + name) for name in _RAW_PARENTS)

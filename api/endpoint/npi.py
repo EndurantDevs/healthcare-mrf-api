@@ -175,6 +175,7 @@ from api.provider_geo_sql import (
     fetch_nearby_batch,
     native_geo_entity_scope,
     nearby_batch_identities,
+    nearby_claims_code_filters,
     nearby_extra_clauses,
 )
 from api.provider_geo_sql import normalize_state_filter as _normalize_state_filter
@@ -10201,6 +10202,12 @@ async def get_near_npi(
             request_session,
             plan_release_id_raw,
         )
+        provider_search = await request_geo_search(
+            _provider_list_connection(db, import_context, request_session),
+            address_table_sql,
+            schema=_runtime_db_schema(),
+            include_service_locations=_should_include_geo_service_locations(),
+        )
 
         providers_by_identity: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
         extra_filters: list[str] = []
@@ -10232,58 +10239,14 @@ async def get_near_npi(
                 "AND sex_provider.provider_sex_code = :provider_sex_code"
                 ")"
             )
-        dynamic_code_parameters_by_name: dict[str, int] = {}
-        if filter_year is not None and (procedure_internal_codes or medication_internal_codes):
-            dynamic_code_parameters_by_name["filter_year"] = int(filter_year)
-
-        procedures_array_available = bool(capability_by_name.get("npi_procedures_array_available", True))
-        medications_array_available = bool(capability_by_name.get("npi_medications_array_available", True))
-        procedure_table_available = bool(capability_by_name.get("pricing_provider_procedure_available", False))
-        medication_table_available = bool(capability_by_name.get("pricing_provider_prescription_available", False))
-
-        for idx, code in enumerate(procedure_internal_codes):
-            param = f"procedure_code_{idx}"
-            dynamic_code_parameters_by_name[param] = int(code)
-            array_clause = f"a.procedures_array @> ARRAY[:{param}]::INTEGER[]"
-            claims_pp_relation = "mrf.pricing_provider_procedure"
-            if getattr(request_session, "info", {}).get("api_reader_verified") is True:
-                claims_pp_relation = qualified_relation_sql("mrf", "pricing_provider_procedure")
-            exists_clause = (
-                "EXISTS ("
-                f"SELECT 1 FROM {claims_pp_relation} AS pp "
-                f"WHERE pp.npi = a.npi AND pp.procedure_code = :{param}"
-                + (" AND pp.year = :filter_year" if filter_year is not None else "")
-                + ")"
-            )
-            if procedures_array_available:
-                extra_filters.append(
-                    f"({array_clause} OR {exists_clause})" if procedure_table_available else array_clause
-                )
-            else:
-                extra_filters.append(exists_clause if procedure_table_available else "1=0")
-
-        for idx, code in enumerate(medication_internal_codes):
-            param = f"medication_code_{idx}"
-            dynamic_code_parameters_by_name[param] = int(code)
-            array_clause = f"a.medications_array @> ARRAY[:{param}]::INTEGER[]"
-            claims_pr_relation = "mrf.pricing_provider_prescription"
-            if getattr(request_session, "info", {}).get("api_reader_verified") is True:
-                claims_pr_relation = qualified_relation_sql("mrf", "pricing_provider_prescription")
-            exists_clause = (
-                "EXISTS ("
-                f"SELECT 1 FROM {claims_pr_relation} AS pr "
-                "WHERE pr.npi = a.npi "
-                "AND pr.rx_code_system = 'HP_RX_CODE' "
-                + ("AND pr.year = :filter_year " if filter_year is not None else "")
-                + f"AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END = :{param}"
-                ")"
-            )
-            if medications_array_available:
-                extra_filters.append(
-                    f"({array_clause} OR {exists_clause})" if medication_table_available else array_clause
-                )
-            else:
-                extra_filters.append(exists_clause if medication_table_available else "1=0")
+        claims_code_clauses, dynamic_code_parameters_by_name = nearby_claims_code_filters(
+            procedure_codes=procedure_internal_codes,
+            medication_codes=medication_internal_codes,
+            filter_year=filter_year,
+            capabilities_by_name=capability_by_name,
+            is_verified_reader=getattr(request_session, "info", {}).get("api_reader_verified") is True,
+        )
+        extra_filters.extend(claims_code_clauses)
 
         taxonomy_clauses: list[str] = []
         if zip_codes and (args.get("lat") or args.get("long") or len(zip_codes) > 1 or in_lat is None):
@@ -10306,12 +10269,6 @@ async def get_near_npi(
             ilike_clause = f"\n            AND {_name_like_clause('d', 'q')}"
 
         taxonomy_conditions = " AND ".join(taxonomy_clauses) if taxonomy_clauses else "1=1"
-        provider_search = await request_geo_search(
-            _provider_list_connection(db, import_context, request_session),
-            address_table_sql,
-            schema=_runtime_db_schema(),
-            include_service_locations=_should_include_geo_service_locations(),
-        )
         if min_score:
             pre_extra_clause, _ = nearby_extra_clauses(extra_filters, plan_member_sql, plan_filter_position)
             has_network_projection = (
@@ -10367,15 +10324,18 @@ async def get_near_npi(
             query_parameters_by_name["state"] = state_filter
         query_parameters_by_name = scoped_address_parameters(query_parameters_by_name)
         geo_precision_clause = _exact_geo_precision_clause(address_table_sql)
-        nearby_query = _nearby_sql_query(
-            taxonomy_conditions,
-            extra_clause,
-            ilike_clause,
-            use_taxonomy_filter=bool(taxonomy_clauses),
-            primary_only=is_primary_only,
-            address_table_sql=address_table_sql,
-            geo_precision_clause=geo_precision_clause,
-            provider_search=provider_search,
+        nearby_query = replace(
+            _nearby_sql_query(
+                taxonomy_conditions,
+                extra_clause,
+                ilike_clause,
+                use_taxonomy_filter=bool(taxonomy_clauses),
+                primary_only=is_primary_only,
+                address_table_sql=address_table_sql,
+                geo_precision_clause=geo_precision_clause,
+                provider_search=provider_search,
+            ),
+            plan_member_sql=plan_member_sql,
         )
         use_search_page = is_pagination_requested or bool(taxonomy_clauses) or bool(nearby_query.search_table_sql)
         imported_statements = None
@@ -10418,7 +10378,12 @@ async def get_near_npi(
             batch_cursor = initial_cursor
             collected_rows: list[Any] = []
             collected_identities: set[tuple[int, str]] = set()
-            first_page_search = bool(nearby_query.search_table_sql) if initial_cursor is None else False
+            first_page_search = (
+                bool(nearby_query.search_table_sql)
+                and not (nearby_query.search_provider_facts and bool(nearby_query.ilike_clause))
+                if initial_cursor is None
+                else False
+            )
             async with (
                 _provider_list_connection(db, import_context, request_session) as conn,
                 nearest_first_pages(conn, first_page_search),

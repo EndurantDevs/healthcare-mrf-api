@@ -388,6 +388,8 @@ async def provider_geo_read_snapshot(database, schema):
         _provider_read_snapshot(database, schema, include_detail=True, table_names=_GEO_TABLES) as session,
         provider_address_geo_references(session, schema_name=schema),
     ):
+        # PostGIS radius filters and partitioned plan scopes can collapse to generic plans after five executions.
+        await session.execute(text("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)"))
         yield session
 
 
