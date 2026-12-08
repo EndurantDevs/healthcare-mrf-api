@@ -15,6 +15,7 @@ from api.provider_directory_rooted_fhir_publication import (
 )
 from api.provider_directory_source_worker import has_fresh_source_route, is_delta_route_available
 from process import ameritas_directory_integration as ameritas_directory
+from process import apn_namci_directory_integration as apn_namci_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
 from process import cec_vision_directory_integration as cec_vision_directory
@@ -23,21 +24,25 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
+from process import hps_directory_integration as hps_directory
 from process import motivhealth_directory_integration as motivhealth_directory
 from process import mpcn_directory_integration as mpcn_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
 from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
+from process import phpkc_directory_integration as phpkc_directory
 from process import prime_health_services_directory_integration as prime_health_services_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
+from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
 from process import vba_vision_directory_integration as vba_vision_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
+from process import zelis_directory_integration as zelis_directory
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
 from process.delta_dental_directory_json import SOURCE_ID as DELTA_DENTAL_SOURCE_ID
 from process.provider_directory_publication_catalog_authority import (
@@ -315,6 +320,36 @@ _LOCATOR_SOURCE_SPECS = (
         "prime-health-services",
         "Prime Health Services",
         "National PPO provider directory covering Group Health, Workers Compensation, Auto Liability, Texas HCN, and Health2Business PON networks.",
+    ),
+    (
+        hps_directory,
+        "hps",
+        "Health Payment Systems",
+        "Public HPS PDX provider directory covering HPS PPO, HPS Integrated with WPS, and HPS Integrated with Trilogy.",
+    ),
+    (
+        trilogy_directory,
+        "trilogy",
+        "Trilogy Health Solutions",
+        "Multi-network provider directory covering Trilogy Health Networks, EverPointe, Upward, and Trilogy Works Network.",
+    ),
+    (
+        phpkc_directory,
+        "phpkc",
+        "Preferred Health Professionals (PHP)",
+        "Regional multi-network provider directory covering PHP PPO, PHP Physician Only, Freedom Network, Freedom Network Select, and Freedom Network Dental.",
+    ),
+    (
+        apn_namci_directory,
+        "apn-namci",
+        "Alabama Premier Network (NAMCI)",
+        "Regional PPO provider and facility directory for Alabama Premier Network via NAMCI.",
+    ),
+    (
+        zelis_directory,
+        "zelis",
+        "Zelis",
+        "National multi-network medical and dental provider directory covering 4MOST, HFN, PPOPlus, Maverest, and Qualident networks.",
     ),
 )
 
