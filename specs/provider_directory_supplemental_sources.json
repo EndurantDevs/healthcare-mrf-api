@@ -6414,5 +6414,87 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Organization"
     }
+  },
+  {
+    "id": "providence-health-plan-public-provider-directory",
+    "org_name": "Providence Health Plan",
+    "plan_name": null,
+    "api_base": "https://fhir.phtech.com/php/provider/v1/fhir",
+    "source": "https://fhir.phtech.com/php/provider/v1/fhir/swagger-ui/",
+    "source_url": "https://fhir.phtech.com/php/provider/v1/fhir/swagger-ui/",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Providence Health Plan public PH TECH HAPI FHIR R4 Plan-Net directory supporting all eight declared collections (R8; seven populated plus empty HealthcareService) with gzipped 1000-row pages, server-issued root-path _getpages continuations, durable checkpoints, and 4-way collection scan concurrency.",
+    "endpoint_insurance_plan": "https://fhir.phtech.com/php/provider/v1/fhir/InsurancePlan",
+    "endpoint_practitioner_role": "https://fhir.phtech.com/php/provider/v1/fhir/PractitionerRole",
+    "endpoint_practitioner": "https://fhir.phtech.com/php/provider/v1/fhir/Practitioner",
+    "endpoint_organization": "https://fhir.phtech.com/php/provider/v1/fhir/Organization",
+    "endpoint_location": "https://fhir.phtech.com/php/provider/v1/fhir/Location",
+    "endpoint_healthcare_service": "https://fhir.phtech.com/php/provider/v1/fhir/HealthcareService",
+    "endpoint_organization_affiliation": "https://fhir.phtech.com/php/provider/v1/fhir/OrganizationAffiliation",
+    "endpoint_endpoint": "https://fhir.phtech.com/php/provider/v1/fhir/Endpoint",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://fhir.phtech.com/php/provider/v1/fhir",
+      "provider_directory_confirmed_metadata_url": "https://fhir.phtech.com/php/provider/v1/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://fhir.phtech.com/php/provider/v1/fhir/swagger-ui/",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 1000,
+        "PractitionerRole": 1000,
+        "Practitioner": 1000,
+        "Organization": 1000,
+        "Location": 1000,
+        "HealthcareService": 1000,
+        "OrganizationAffiliation": 1000,
+        "Endpoint": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "Location",
+        "OrganizationAffiliation",
+        "Practitioner",
+        "Organization",
+        "InsurancePlan",
+        "Endpoint",
+        "HealthcareService"
+      ],
+      "provider_directory_pagination_gzip": true,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]

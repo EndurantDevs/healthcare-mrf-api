@@ -138,6 +138,7 @@ def _is_proxy_403_block(directory, base, url) -> bool:
     if base in {
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_idaho.API_BASE,
+        directory.source_selection.providence_health_plan.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.blue_kc.API_BASE,
         directory.source_selection.summacare.API_BASE,
@@ -176,6 +177,7 @@ def _proxy_deferral(directory, source_record, base, url, fetch_result):
         directory.CIGNA_PROVIDER_DIRECTORY_BASE,
         directory.selecthealth.API_BASE,
         directory.source_selection.bcbs_idaho.API_BASE,
+        directory.source_selection.providence_health_plan.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         bcbs_ma.API_BASE,
         directory.source_selection.blue_kc.API_BASE,
@@ -224,6 +226,7 @@ def _uses_proxy_gzip(directory, source_record, base: str | None) -> bool:
     return base in {
         directory.UHC_PROVIDER_DIRECTORY_BASE,
         directory.source_selection.bcbs_idaho.API_BASE,
+        directory.source_selection.providence_health_plan.API_BASE,
         directory.source_selection.bcbs_la.API_BASE,
         directory.source_selection.bcbs_ma.API_BASE,
         directory.source_selection.blue_kc.API_BASE,

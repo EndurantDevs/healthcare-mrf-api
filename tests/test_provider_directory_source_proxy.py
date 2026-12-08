@@ -1305,6 +1305,54 @@ async def test_bcbs_idaho_cold_page_403_does_not_rotate_proxies(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_providence_health_plan_proxy_gzip_and_continuation_403_429_rotation(monkeypatch):
+    providence = importer.source_selection.providence_health_plan
+    source_by_field = {
+        "source_id": "synthetic-providence-health-plan",
+        "canonical_api_base": providence.API_BASE,
+        "api_base": providence.API_BASE,
+        "auth_type": "none",
+    }
+    search_url = f"{providence.API_BASE}?_getpages=synthetic-handle&_getpagesoffset=1000&_count=1000"
+    _configure_source_proxy(monkeypatch, source_by_field)
+    async with scope(
+        monkeypatch,
+        [
+            (403, None),
+            (429, {importer.SOURCE_RETRY_AFTER_FIELD: "30"}),
+            (200, BUNDLE),
+        ],
+        [source_by_field],
+    ) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(source_by_field, search_url, timeout=2)
+        assert fetch_result[:3] == (200, BUNDLE, None)
+        assert len(session.requests) == 3
+        assert len({opts["proxy"] for _u, opts in session.requests}) == 3
+        assert all(
+            "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
+        )
+        assert len(run.bindings[source_by_field["source_id"]].cooldown_snapshot()["cooldowns"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_providence_health_plan_cold_page_403_does_not_rotate_proxies(monkeypatch):
+    providence = importer.source_selection.providence_health_plan
+    source_by_field = {
+        "source_id": "synthetic-providence-health-plan",
+        "canonical_api_base": providence.API_BASE,
+        "api_base": providence.API_BASE,
+        "auth_type": "none",
+    }
+    bare_url = f"{providence.API_BASE}/PractitionerRole?_count=1000"
+    _configure_source_proxy(monkeypatch, source_by_field)
+    async with scope(monkeypatch, [(403, None)], [source_by_field]) as (run, session):
+        fetch_result = await importer._fetch_source_json_unpaced(source_by_field, bare_url, timeout=2)
+        assert fetch_result[:3] == (403, None, None)
+        assert len(session.requests) == 1
+        assert run.bindings[source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
+
+
+@pytest.mark.asyncio
 async def test_cigna_slow_proxy_rotates_after_three_slow_responses(monkeypatch):
     """Rotate off a slow HTTP-200 proxy after 3 slow responses without polluting cooldowns."""
     cigna_base = importer.CIGNA_PROVIDER_DIRECTORY_BASE
