@@ -282,3 +282,110 @@ async def test_cached_unified_table_columns_preserves_request_observed_columns_w
     fresh_ctx = contextvars.Context()
     assert fresh_ctx.run(npi_module._cached_unified_table_columns, None) == set()
     await asyncio.sleep(0)
+
+
+def test_address_score_filter_sql_suppress_index_fences_btree_bitmap():
+    assert address_score_filter_sql("c", 85, explicit=True, suppress_index=True) == "(c.confidence_score + 0) >= 85"
+    assert (
+        address_score_filter_sql("c", 45, explicit=False, allow_null=True, suppress_index=True)
+        == "((c.confidence_score + 0) IS NULL OR (c.confidence_score + 0) >= 45)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_zip_npi_all_uses_computed_order_and_score_fence(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from api.endpoint import npi as npi_module
+    from tests.test_npi_all_names_like import FakeAcquire, RecordingConnection
+
+    conn = RecordingConnection()
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
+    monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+    await npi_module.get_all(
+        SimpleNamespace(args={"zip_code": "10019", "min_address_score": "85", "include_total": "1"})
+    )
+    page_sql = next(sql for sql, _ in conn.sql_calls if "page_npis AS" in sql)
+    count_sql = next(sql for sql, _ in conn.sql_calls if "SELECT COUNT(DISTINCT" in sql)
+    assert "ORDER BY npi + 0" in page_sql
+    assert "(c.confidence_score + 0) >= 85" in page_sql
+    assert "(c.confidence_score + 0) >= 85" in count_sql
+
+
+def test_replay_address_canon_v5_migration_metadata_and_no_new_functions():
+    import importlib.util
+    from pathlib import Path
+
+    migration_path = (
+        Path(__file__).resolve().parent.parent
+        / "alembic"
+        / "versions"
+        / "20261208120000_replay_address_canon_v5_functions.py"
+    )
+    spec = importlib.util.spec_from_file_location("_replay_v5_canon", migration_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.revision == "20261208120000_replay_address_canon_v5_functions"
+    assert module.down_revision == "20261207150000_address_payer_corroboration_columns"
+    assert "CREATE FUNCTION" not in migration_path.read_text(encoding="utf-8").upper()
+
+
+@pytest.mark.asyncio
+async def test_rust_runner_credit_swap_avoids_post_commit_retry(tmp_path):
+    from process import address_corroboration_rust_runner as runner
+
+    class _Tx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _FakeConn:
+        def __init__(self):
+            self.executed: list[str] = []
+
+        def transaction(self):
+            return _Tx()
+
+        async def execute(self, sql: str, *args):
+            del args
+            self.executed.append(sql)
+            if (
+                sql.startswith("DROP TABLE IF EXISTS")
+                and "_prev" in sql
+                and any('RENAME TO "npi_building_payer_credit"' in stmt for stmt in self.executed)
+            ):
+                raise RuntimeError("transient cleanup failure")
+
+        async def copy_to_table(self, *args, **kwargs):
+            del args, kwargs
+
+    conn = _FakeConn()
+    credits_file = tmp_path / "credits.tsv"
+    credits_file.write_text("1003000001\tbk\tCVS_AETNA\tf\t1.5\n", encoding="utf-8")
+    await runner._swap_full_credits(conn, "mrf", "stage_addr_1", credits_file)
+    rename_calls = [stmt for stmt in conn.executed if 'RENAME TO "npi_building_payer_credit"' in stmt]
+    assert len(rename_calls) == 1
+    index_calls = [stmt for stmt in conn.executed if stmt.startswith("CREATE INDEX")]
+    assert len(index_calls) == 1 and "_pcred_pidx" in index_calls[0]
+
+
+def test_provider_batch_filter_preserves_second_pass_members():
+    from sanic.request.parameters import RequestParameters
+
+    from api.provider_batch import _filter_batch_address_state, _NativeBatchState
+
+    state = _NativeBatchState(
+        details={1003000001: {}, 1003000002: {}},
+        addresses={
+            1003000001: [],
+            1003000002: [{"first_line": "10 Main St", "address_score": 10}],
+        },
+        address_members=frozenset({1003000001}),
+    )
+    filtered = _filter_batch_address_state(state, RequestParameters({"min_address_score": ["80"]}))
+    assert filtered.address_members == frozenset({1003000001, 1003000002})
+    assert filtered.addresses[1003000002] == []

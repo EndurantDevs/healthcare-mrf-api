@@ -522,6 +522,10 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None)
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     await connection.execute(f"DROP TABLE {staged}")
+    from process import network_phase_transactions as phases
+
+    current_base = await phases.phase_address_heap(connection, layout.base)
+    await _apply_network_loo_scores(connection, table, current_base)
     if index_pool is None:
         await _build_geo_search_index(connection, table)
     else:
@@ -623,6 +627,97 @@ def network_loo_scores_update_sql(
     """
 
 
+async def _load_network_parent_map(connection, base_schema: str) -> dict[int, str]:
+    from process.address_corroboration_scoring import normalize_payer_parent_key
+
+    rows = await connection.fetch(
+        f"""
+        SELECT DISTINCT ON (b.network_id)
+            b.network_id,
+            b.source_id,
+            s.org_name,
+            s.api_base
+          FROM {base_schema}.registry_network_binding AS b
+          LEFT JOIN {base_schema}.provider_directory_source AS s ON s.source_id = b.source_id
+         WHERE NOT COALESCE(b.archived, false)
+           AND b.network_id IS NOT NULL
+         ORDER BY b.network_id, b.created_at DESC NULLS LAST, b.source_id
+        """
+    )
+    parent_by_network: dict[int, str] = {}
+    for row in rows:
+        parent_key = normalize_payer_parent_key(row["org_name"] or row["source_id"], row["api_base"], None)
+        if parent_key:
+            parent_by_network[int(row["network_id"])] = parent_key
+    return parent_by_network
+
+
+async def _apply_network_loo_scores(connection, qualified_table: str, base_relation: CompactAddressRelation) -> None:
+    """Apply per-network LOO score subtraction when V5 base columns and payer credits are present."""
+    base_qualified = _qualified(base_relation)
+    base_schema = compact_identifier(base_relation.schema_name)
+    credit_table = f"{base_schema}.npi_building_payer_credit"
+    has_loo_prerequisites = bool(
+        await connection.fetchval(
+            """
+            SELECT to_regclass($2::text) IS NOT NULL
+               AND to_regclass($3::text) IS NOT NULL
+               AND to_regclass($4::text) IS NOT NULL
+               AND (
+                   SELECT count(*) = 2
+                     FROM pg_attribute
+                    WHERE attrelid = to_regclass($1::text)
+                      AND attnum > 0
+                      AND NOT attisdropped
+                      AND attname IN ('global_logit', 'building_key')
+               )
+            """,
+            base_qualified,
+            credit_table,
+            f"{base_schema}.registry_network_binding",
+            f"{base_schema}.provider_directory_source",
+        )
+    )
+    if not has_loo_prerequisites or not bool(
+        await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {credit_table})")
+    ):
+        return
+    parent_by_network = await _load_network_parent_map(connection, base_schema)
+    if not parent_by_network:
+        return
+    values_sql = ", ".join(
+        f"({nid}::integer, '{pkey.replace(chr(39), chr(39) * 2)}'::text)"
+        for nid, pkey in sorted(parent_by_network.items())
+    )
+    cte_sql = f"network_parent_map(network_id, parent_key) AS (VALUES {values_sql})"
+    update_sql = network_loo_scores_update_sql(qualified_table, base_qualified, credit_table, cte_sql)
+    await with_build_settings(connection, update_sql, extra_settings=(("work_mem", "1GB"),))
+
+
+async def _has_v5_populated_scores(
+    connection, qualified_table: str, base_relation: CompactAddressRelation, count: int
+) -> bool:
+    if count == 0:
+        return True
+    base_qualified = _qualified(base_relation)
+    has_global_logit = bool(
+        await connection.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1::text) "
+            "AND attname = 'global_logit' AND attnum > 0 AND NOT attisdropped)",
+            base_qualified,
+        )
+    )
+    if not has_global_logit:
+        return False
+    return bool(
+        await connection.fetchval(
+            f"SELECT EXISTS (SELECT 1 FROM ONLY {qualified_table} g "
+            f"JOIN ONLY {base_qualified} a ON a.location_key = g.location_key "
+            "WHERE a.global_logit IS NOT NULL AND g.confidence_score IS NOT NULL)"
+        )
+    )
+
+
 async def prepare_network_geo_search(connection, copy_target, layout, *, index_pool=None):
     """Build only inside the caller's frozen candidate transaction and original limits."""
     _require(type(copy_target) is MembershipCopyTarget and type(layout) is CompactNetworkLayout)
@@ -640,15 +735,10 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
         count = await _build_projection(connection, copy_target, layout, index_pool=index_pool)
         qualified_table = compact_identifier(copy_target.schema_name) + "." + TABLE
         indexes = await _index_records(connection, qualified_table)
-        has_populated_scores = (
-            True
-            if count == 0
-            else bool(
-                await connection.fetchval(
-                    f"SELECT EXISTS (SELECT 1 FROM ONLY {qualified_table} WHERE confidence_score IS NOT NULL)"
-                )
-            )
-        )
+        from process import network_phase_transactions as phases
+
+        current_base = await phases.phase_address_heap(connection, layout.base)
+        has_populated_scores = await _has_v5_populated_scores(connection, qualified_table, current_base, count)
         descriptor_by_field = {
             "contract": CONTRACT,
             "scope": {field: getattr(copy_target, field) for field in _SCOPE_FIELDS},

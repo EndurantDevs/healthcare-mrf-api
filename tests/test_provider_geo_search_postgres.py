@@ -33,7 +33,7 @@ CREATE ROLE {reader} NOLOGIN;
 CREATE TABLE mrf.entity_address_unified (
     location_key varchar(64) PRIMARY KEY, npi bigint, address_key uuid, lat numeric(11,8), long numeric(11,8),
     state_name varchar, type varchar(32), address_precision varchar(32), taxonomy_array integer[], zip5 varchar(5),
-    postal_code varchar(20));
+    postal_code varchar(20), confidence_score smallint DEFAULT 60);
 CREATE TABLE mrf.npi (npi bigint PRIMARY KEY, entity_type_code integer, provider_last_name varchar,
     provider_first_name varchar, provider_organization_name varchar, provider_other_organization_name varchar,
     do_business_as_text varchar);

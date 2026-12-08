@@ -127,6 +127,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261127120000_retire_reviewed_subset_source_guards",
     "20261203230000_serving_lookup_indexes",
     "20261207150000_address_payer_corroboration_columns",
+    "20261208120000_replay_address_canon_v5_functions",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

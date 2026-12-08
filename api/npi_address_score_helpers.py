@@ -555,3 +555,28 @@ def resolve_cached_table_columns(
         hit, cached_cols = reader_get(session, "npi_columns", cache_key)
         return set(cached_cols) if hit else set()
     return set(cached_columns) if cached_columns is not None else get_observed_table_columns(cache_key)
+
+
+_SELECTIVE_UNIFIED_SCORE_FILTERS = ("zip_code", "phone_digits", "address_key", PUBLIC_ADDRESS_SITE_KEY, "npi")
+
+
+def _list_address_score_filter_sql(
+    alias: str,
+    minimum: int,
+    filters_by_name: Mapping[str, Any],
+    *,
+    has_score_column: bool,
+    explicit: bool,
+) -> str:
+    """Emit the list/count unified address-score SQL predicate with index-fence protection."""
+    has_selective_filter = has_score_column and any(
+        filters_by_name.get(key) not in (None, "") for key in _SELECTIVE_UNIFIED_SCORE_FILTERS
+    )
+    return address_score_filter_sql(
+        alias,
+        minimum,
+        has_score_column=has_score_column,
+        explicit=explicit,
+        allow_null=not explicit,
+        suppress_index=has_selective_filter,
+    )

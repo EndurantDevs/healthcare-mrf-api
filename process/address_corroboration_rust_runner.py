@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -179,12 +180,15 @@ async def _swap_credit_table(
                 await raw_conn.execute(
                     f'ALTER TABLE "{db_schema}"."{candidate_table}" RENAME TO "npi_building_payer_credit"'
                 )
-            await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{old_table}"')
-            return
+            break
         except Exception:
             if attempt + 1 >= attempts:
                 raise
             await asyncio.sleep(min(0.5, 0.05 * (attempt + 1)))
+    try:
+        await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{old_table}"')
+    except Exception:
+        logger.warning("Failed to drop previous credit table %s.%s after swap", db_schema, old_table, exc_info=True)
 
 
 async def _upsert_source_stats(raw_conn: Any, db_schema: str, stats_path: Path) -> dict[str, Any]:
@@ -299,7 +303,13 @@ async def _execute_rust_scorer(command_args: list[str]) -> None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _stdout, stderr_bytes = await proc.communicate()
+    try:
+        _stdout, stderr_bytes = await proc.communicate()
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        raise
     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
     if proc.returncode != 0:
         raise RuntimeError(f"Rust V5 corroboration scorer failed (rc={proc.returncode}): {stderr_text}")
@@ -350,7 +360,8 @@ async def _swap_full_credits(
     stage_table: str,
     credits_out: Path,
 ) -> None:
-    credit_cand = f"{stage_table[:52]}_pcred_cand"
+    suffix = uuid.uuid4().hex[:10]
+    credit_cand = f"{stage_table[:40]}_{suffix}_pcred"
     await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{credit_cand}"')
     await raw_conn.execute(
         f"""
@@ -370,7 +381,7 @@ async def _swap_full_credits(
             f'ALTER TABLE "{db_schema}"."{credit_cand}" ADD PRIMARY KEY (npi, building_key, parent_key)'
         )
         await raw_conn.execute(
-            f'CREATE INDEX "{credit_cand[:52]}_pidx" ON "{db_schema}"."{credit_cand}" (npi, parent_key)'
+            f'CREATE INDEX "{credit_cand[:54]}_pidx" ON "{db_schema}"."{credit_cand}" (npi, parent_key)'
         )
         await raw_conn.execute(f'ANALYZE "{db_schema}"."{credit_cand}"')
         await _swap_credit_table(raw_conn, db_schema, credit_cand)

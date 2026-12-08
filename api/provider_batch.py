@@ -481,11 +481,12 @@ def _filter_batch_address_state(state, native_args):
             strict=is_strict_score,
             member_npis=dropped_score_npis,
         )
-    members = state.address_members or (
+    pass_members = (
         frozenset(identity for identity, addresses in selected.items() if addresses)
         if (minimum or (min_score and is_score_explicit))
         else frozenset(dropped_score_npis)
     )
+    members = state.address_members | pass_members
     return _NativeBatchState(state.details, filtered, members)
 
 

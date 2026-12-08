@@ -3601,7 +3601,7 @@ paths:
         - name: strict_address_score
           in: query
           required: false
-          description: Disable the omitted-default hybrid fallback floor when true.
+          description: Accepted for address-score query contract parity; list searches apply min_address_score directly without hybrid fallback.
           schema: {type: boolean, default: false}
         - name: q
           in: query
@@ -4160,7 +4160,7 @@ paths:
         - name: min_address_score
           in: query
           required: false
-          description: Inclusive minimum calibrated address quality score (0..100); defaults to 45 when omitted and 0 disables filtering.
+          description: Inclusive minimum calibrated address quality score (0..100); defaults to 45 when supplied without an explicit override and 0 disables filtering.
           schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
         - name: strict_address_score
           in: query

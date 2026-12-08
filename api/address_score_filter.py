@@ -111,16 +111,24 @@ def address_score_filter_sql(
     has_score_column: bool = True,
     explicit: bool = False,
     allow_null: bool = False,
+    suppress_index: bool = False,
 ) -> str:
-    """Emit a pure sargable range predicate eligible for partial GiST / B-tree indexes."""
+    """Emit a pure sargable range predicate eligible for partial GiST / B-tree indexes.
+
+    When ``suppress_index`` is True (for unified queries already driven by a selective
+    location/contact/identity index), wraps ``score_column`` in ``+ 0`` so PostgreSQL
+    filters score on the fetched heap rows instead of executing a multi-million-row
+    ``BitmapAnd`` against the standalone ``confidence_score`` B-tree index.
+    """
     validated = parse_min_address_score({"min_address_score": minimum}, use_default=False)
     if not validated:
         return "TRUE"
     if not has_score_column:
         return "FALSE" if explicit else "TRUE"
+    score_expr = f"({alias}.{score_column} + 0)" if suppress_index else f"{alias}.{score_column}"
     if allow_null and not explicit:
-        return f"({alias}.{score_column} IS NULL OR {alias}.{score_column} >= {validated})"
-    return f"{alias}.{score_column} >= {validated}"
+        return f"({score_expr} IS NULL OR {score_expr} >= {validated})"
+    return f"{score_expr} >= {validated}"
 
 
 def network_geo_score_filter_sql(
