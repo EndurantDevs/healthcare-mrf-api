@@ -1464,18 +1464,7 @@ UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS = {
     "Practitioner": "practitioner",
 }
 SOURCE_RESOURCE_TIMEOUT_MIN_SECONDS = source_selection.resource_timeout_mins(sys.modules[__name__])
-PROVIDER_DIRECTORY_RESOURCE_PAGE_COUNT_CAPS = {
-    **{(anthem.API_BASE, resource): cap for resource, cap in anthem.PAGE_COUNT_CAPS.items()},
-    **{
-        (AETNA_PROVIDER_DIRECTORY_DATA_BASE, resource_type): 30
-        for resource_type in AETNA_COMMERCIAL_SUPPORTED_RESOURCES
-    },
-    **{(SCAN_PROVIDER_DIRECTORY_BASE, resource_type): 100 for resource_type in DEFAULT_RESOURCES},
-    **{(CIGNA_PROVIDER_DIRECTORY_BASE, resource): cap for resource, cap in cigna.PAGE_COUNT_CAPS.items()},
-    # UHC/Flex InsurancePlan accepts tiny pages but returns Azure 504s for
-    # _count=10/100, so full imports must walk this resource one row at a time.
-    (UHC_PROVIDER_DIRECTORY_BASE, "InsurancePlan"): 1,
-}
+PROVIDER_DIRECTORY_RESOURCE_PAGE_COUNT_CAPS = source_selection.resource_page_count_caps(sys.modules[__name__])
 PREFERRED_FULL_REFRESH_PAGE_COUNT_BY_BASE = source_selection.full_refresh_page_counts(sys.modules[__name__])
 SOURCE_REQUEST_INTERVAL_SECONDS_BY_BASE = {
     HAP_PROVIDER_DIRECTORY_BASE: 20.0,
