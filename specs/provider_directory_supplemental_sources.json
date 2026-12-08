@@ -6183,5 +6183,90 @@
       "provider_directory_acquisition_enabled": true,
       "provider_directory_probe_resource": "Practitioner"
     }
+  },
+  {
+    "id": "patrius-health-public-provider-directory",
+    "org_name": "Patrius Health",
+    "plan_name": null,
+    "api_base": "https://api-patrius-prd.safhir.io/v1/api/provider-directory",
+    "source": "https://docs.safhir.io/client-patrius.html",
+    "source_url": "https://docs.safhir.io/client-patrius.html",
+    "source_detail": "official public Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "none",
+    "requires_registration": false,
+    "last_validated_status": "valid",
+    "note": "Patrius Health public Plan-Net Provider Directory FHIR R4 endpoint (Onyx SAFHIR / Azure FHIR) supporting eight anonymous collections (seven populated plus empty Endpoint) with 500-row pages, same-collection byte-preserved ct continuations, durable checkpoints, and pre/post _summary=count opaque-cursor census verification.",
+    "endpoint_insurance_plan": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/InsurancePlan?_total=accurate",
+    "endpoint_practitioner": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/Practitioner?_total=accurate",
+    "endpoint_organization": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/Organization?_total=accurate",
+    "endpoint_location": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/Location?_total=accurate",
+    "endpoint_practitioner_role": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/PractitionerRole?_total=accurate",
+    "endpoint_healthcare_service": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/HealthcareService?_total=accurate",
+    "endpoint_organization_affiliation": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/OrganizationAffiliation?_total=accurate",
+    "endpoint_endpoint": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/Endpoint?_total=accurate",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api-patrius-prd.safhir.io/v1/api/provider-directory",
+      "provider_directory_confirmed_metadata_url": "https://api-patrius-prd.safhir.io/v1/api/provider-directory/metadata",
+      "provider_directory_confirmed_catalog_url": "https://docs.safhir.io/client-patrius.html",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation",
+        "Endpoint"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "PractitionerRole",
+        "Practitioner",
+        "Organization",
+        "Location",
+        "HealthcareService",
+        "OrganizationAffiliation"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 500,
+        "PractitionerRole": 500,
+        "Practitioner": 500,
+        "Organization": 500,
+        "Location": 500,
+        "HealthcareService": 500,
+        "OrganizationAffiliation": 500,
+        "Endpoint": 500
+      },
+      "provider_directory_resource_fetch_order": [
+        "PractitionerRole",
+        "HealthcareService",
+        "Location",
+        "Practitioner",
+        "Organization",
+        "OrganizationAffiliation",
+        "InsurancePlan",
+        "Endpoint"
+      ],
+      "provider_directory_resource_scan_concurrency": 4,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_opaque_cursor_census": true,
+      "provider_directory_pagination_same_collection": true,
+      "provider_directory_bulk_export_auto_enabled": false,
+      "provider_directory_bulk_export_eligible": false,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]

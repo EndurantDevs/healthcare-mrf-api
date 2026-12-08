@@ -141,6 +141,7 @@ _REST_ACQUISITION_CARRIER_ENTRIES = (
     "GlobalHealth (`globalhealth`)",
     "Upper Peninsula Health Plan MI Coordinated Health (D-SNP) (`uphp-dsnp`)",
     "Neighborhood Health Plan of Rhode Island (`nhpri`)",
+    "Patrius Health (`patrius-health`)",
     "Medical Mutual of Ohio (`medmutual`)",
     "Blue Cross and Blue Shield of Nebraska (`bcbs-nebraska`)",
     "Premera Blue Cross (`premera`)",
@@ -171,11 +172,11 @@ def test_rendered_inventory_summary_and_access_requirements():
     rendered_document = generator.render_markdown(manifest)
 
     assert "## Inventory Summary" in rendered_document
-    assert "| Acquisition-configured | 129 |" in rendered_document
+    assert "| Acquisition-configured | 130 |" in rendered_document
     assert "| Externally supported | 0 |" in rendered_document
     assert "| Probe-only | 12 |" in rendered_document
     assert "| Known not importable | 3 |" in rendered_document
-    assert "| Total tracked | 144 |" in rendered_document
+    assert "| Total tracked | 145 |" in rendered_document
     for carrier_entry in _REST_ACQUISITION_CARRIER_ENTRIES:
         assert f"{carrier_entry} | Acquisition-configured | None | REST" in rendered_document
     assert "### Credentialed Or Registered Access" in rendered_document
