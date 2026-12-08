@@ -734,7 +734,9 @@ def _provider_page_access(
     location = zip_code or filters.get("city") or filters.get("state")
     plain_sort = npi_sort and bool(taxonomy_source)
     # Sort ZIP matches after location lookup instead of scanning the nationwide NPI index.
-    indexed_zip_order = npi_sort and native_only and bare_location and bool(zip_code) and location_lookup
+    indexed_zip_order = (
+        npi_sort and native_only and bool(zip_code) and (ordinary or (bare_location and location_lookup))
+    )
     computed = (
         indexed_zip_order
         or bool(filters.get("plan_network"))

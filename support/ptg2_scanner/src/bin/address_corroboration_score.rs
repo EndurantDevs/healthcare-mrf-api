@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde::Serialize;
@@ -57,6 +57,27 @@ struct Args {
     keep_work: bool,
 }
 
+fn default_recent_cutoff_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // 24-month lookback (730 days) matching Python RECENT_PRIMARY_LOOKBACK_MONTHS.
+    let days = secs.div_euclid(86_400) - 730;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut stage = None;
     let mut fhir = None;
@@ -68,7 +89,7 @@ fn parse_args() -> Result<Args, String> {
     let mut scores_out = None;
     let mut credits_out = None;
     let mut stats_out = None;
-    let mut recent_cutoff = "2024-01-01".to_owned();
+    let mut recent_cutoff = default_recent_cutoff_iso();
     let mut shards = 64usize;
     let mut sample_mod = 100u64;
     let mut clone_min_pairs = 50usize;
@@ -834,9 +855,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let issuer_id = pg_field_fast(cols[4]).unwrap_or("");
             let issuer_name = pg_unescape(cols[5]).unwrap_or_default();
             let source_url = pg_unescape(cols[6]).unwrap_or_default();
-            // Cache by (issuer_id, issuer_name, host) so URL path variations don't explode cache.
-            let host_key = ptg2_scanner::address_corroboration::extract_host(&source_url);
-            let cache_k = (issuer_id.to_owned(), issuer_name.clone(), host_key);
+            // Cache by full (issuer_id, issuer_name, source_url) so payer tokens in URL paths
+            // (e.g. multi-tenant CDN hosts) never collide while keeping cache memory bounded.
+            let cache_k = (
+                issuer_id.to_owned(),
+                issuer_name.clone(),
+                source_url.clone(),
+            );
             let pid = if let Some(&id) = mrf_key_cache.get(&cache_k) {
                 id
             } else {
@@ -868,7 +893,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     effective_group,
                 );
                 let id = interner.intern(p);
-                mrf_key_cache.insert(cache_k, id);
+                if mrf_key_cache.len() < 65_536 {
+                    mrf_key_cache.insert(cache_k, id);
+                }
                 id
             };
             let bldg_hash = xxh3_64(bk.as_bytes());
@@ -1569,7 +1596,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             high_rho_pairs,
             sources,
         };
-        serde_json::to_writer_pretty(BufWriter::new(File::create(sp)?), &report)?;
+        let mut stats_writer = BufWriter::new(File::create(sp)?);
+        serde_json::to_writer_pretty(&mut stats_writer, &report)?;
+        stats_writer.flush()?;
     }
 
     if !args.keep_work {

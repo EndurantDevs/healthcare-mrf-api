@@ -98,6 +98,7 @@ from api.npi_address_score_helpers import (
     _is_address_site_key_match,
     _is_public_street_level_address,
     _json_merge_identity_marker,
+    _list_address_score_filter_sql,
     _merge_address_key_group,
     _merge_address_lists,
     _merge_duplicate_address,
@@ -6451,6 +6452,7 @@ def _match_candidate_query(
             editions=editions,
             min_address_sources=minimum,
             min_address_score=active_min_score,
+            min_address_score_explicit=score_explicit,
             is_bounded=not params.get("clinician_name"),
         )
         bound_parameter_map["candidate_limit"] = min(
@@ -6458,10 +6460,7 @@ def _match_candidate_query(
             _MATCH_CANDIDATES_MAX_INTERNAL_ROWS,
         )
         address_from_sql = _address_phone_candidates_lateral_from(
-            address_table_sql,
-            "a",
-            minimum,
-            active_min_score,
+            address_table_sql, "a", minimum, active_min_score, score_explicit
         )
         phone_provider_directory_match = "phone_match.provider_directory_matched"
         phone_source_record_ids = "COALESCE(phone_evidence.source_record_ids, ARRAY[]::varchar[])"
@@ -8063,12 +8062,12 @@ async def list_providers(
             address_clauses.append(address_source_filter_sql("c", minimum, has_source_count=include_service_locations))
         if active_min_score:
             address_clauses.append(
-                address_score_filter_sql(
+                _list_address_score_filter_sql(
                     "c",
                     active_min_score,
+                    filters_by_name,
                     has_score_column=include_service_locations,
                     explicit=score_explicit,
-                    allow_null=not score_explicit,
                 )
             )
         if (import_context is not None or native_npis is not None) and (
@@ -8364,12 +8363,12 @@ async def list_providers(
             address_clauses.append(address_source_filter_sql("c", minimum, has_source_count=include_service_locations))
         if active_min_score:
             address_clauses.append(
-                address_score_filter_sql(
+                _list_address_score_filter_sql(
                     "c",
                     active_min_score,
+                    filters_by_name,
                     has_score_column=include_service_locations,
                     explicit=score_explicit,
-                    allow_null=not score_explicit,
                 )
             )
         if (import_context is not None or native_npis is not None) and (
@@ -8667,12 +8666,12 @@ async def list_providers(
             address_clauses.append(address_source_filter_sql("c", minimum, has_source_count=is_unified_search))
         if active_min_score:
             address_clauses.append(
-                address_score_filter_sql(
+                _list_address_score_filter_sql(
                     "c",
                     active_min_score,
+                    filters_by_name,
                     has_score_column=is_unified_search,
                     explicit=score_explicit,
-                    allow_null=not score_explicit,
                 )
             )
         if (page_import_context is not None or native_npis is not None) and (
@@ -8891,7 +8890,7 @@ async def list_providers(
             npi_sort=is_npi_order,
             ordinary=is_ordinary_provider_query,
             native_only=is_native_only,
-            bare_location=len(eligible_address_clauses) == 2,
+            bare_location=len(eligible_address_clauses) == 2 + int(bool(minimum)) + int(bool(active_min_score)),
         )
         network_page = _provider_plain_network_page(
             network_scope,
