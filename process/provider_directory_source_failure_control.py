@@ -22,6 +22,7 @@ from process import superior_vision_directory_capture as superior_vision
 from process import truassure_dental_directory_capture as truassure_dental
 from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process import unum_vision_directory_capture as unum_vision
+from process import vba_vision_directory_capture as vba_vision
 from process import willamette_dental_directory_capture as willamette_dental
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
@@ -51,6 +52,7 @@ def retry_locator(checkpoint):
         nysdoh_pnds,
         cec_vision,
         willamette_dental,
+        vba_vision,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)

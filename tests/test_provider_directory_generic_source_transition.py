@@ -35,6 +35,7 @@ from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
 from process import truassure_dental_directory_capture as truassure_dental
 from process import unum_vision_directory_capture as unum_vision
+from process import vba_vision_directory_capture as vba_vision
 from process import willamette_dental_directory_capture as willamette_dental
 from process.provider_directory_generic_candidate import GenericCandidateError
 from process.provider_directory_generic_source_policy import GenericSourcePolicy
@@ -2084,6 +2085,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         nysdoh_pnds,
         cec_vision,
         willamette_dental,
+        vba_vision,
     ],
     ids=[
         "generic",
@@ -2104,6 +2106,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "nysdoh_pnds",
         "cec_vision",
         "willamette_dental",
+        "vba_vision",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):
