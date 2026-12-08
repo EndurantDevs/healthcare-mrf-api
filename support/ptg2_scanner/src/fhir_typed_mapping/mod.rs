@@ -8,6 +8,9 @@
 //!   evidence hashing, and binary COPY membership encoding across bounded `Tid Range Scan` chunks.
 
 mod array_codec;
+mod compact_v2_stream;
+#[cfg(test)]
+mod compact_v2_stream_tests;
 pub(crate) mod factored_mapper;
 mod hyperedge_mapper;
 mod hyperedge_producer;
@@ -51,13 +54,14 @@ pub(crate) fn write_field(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn feed_py_chunk<F>(
+pub(crate) fn feed_py_chunk<T, F>(
     py: pyo3::Python<'_>,
     chunk: &pyo3::Bound<'_, pyo3::PyAny>,
     consume: F,
-) -> pyo3::PyResult<()>
+) -> pyo3::PyResult<T>
 where
-    F: FnOnce(&[u8]) -> Result<(), &'static str> + Send,
+    T: Send,
+    F: FnOnce(&[u8]) -> Result<T, &'static str> + Send,
 {
     use pyo3::types::{PyByteArray, PyByteArrayMethods, PyBytes, PyBytesMethods};
     if let Ok(raw_bytes) = chunk.cast::<PyBytes>() {
@@ -333,8 +337,11 @@ impl CopyStreamState {
             combined.extend_from_slice(chunk);
             match self.parse_buffer(&combined, &mut parse) {
                 Ok(consumed) => {
-                    if consumed < combined.len() {
-                        self.pending.extend_from_slice(&combined[consumed..]);
+                    if consumed == 0 {
+                        self.pending = combined;
+                    } else if consumed < combined.len() {
+                        combined.drain(..consumed);
+                        self.pending = combined;
                     }
                     Ok(())
                 }
