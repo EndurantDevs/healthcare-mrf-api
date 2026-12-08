@@ -474,6 +474,14 @@ fn compact_json_utf8_len_fits(rows: &Bound<'_, PyAny>, max_bytes: usize) -> PyRe
     Ok(Some(true))
 }
 
+fn compact_feed_status_str(status: crate::fhir_typed_mapping::FeedPageStatus) -> &'static str {
+    match status {
+        crate::fhir_typed_mapping::FeedPageStatus::Accepted { .. } => "accepted",
+        crate::fhir_typed_mapping::FeedPageStatus::PlanCacheMiss => "plan_cache_miss",
+        crate::fhir_typed_mapping::FeedPageStatus::Fallback => "fallback",
+    }
+}
+
 #[pymethods]
 impl crate::fhir_typed_mapping::StreamingTypedHyperedgeCapture {
     #[new]
@@ -544,6 +552,59 @@ impl crate::fhir_typed_mapping::StreamingTypedHyperedgeCapture {
             }
             crate::fhir_typed_mapping::FeedPageStatus::Fallback => Ok(("fallback", false)),
         }
+    }
+
+    fn load_compact_v2_network_refs(
+        &mut self,
+        sets: Vec<(i32, Vec<i32>)>,
+        tokens: Vec<(i32, String)>,
+    ) -> PyResult<()> {
+        self.load_compact_v2_network_refs_inner(sets, tokens)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn record_compact_v2_non_projected_counts(
+        &mut self,
+        counts: BTreeMap<String, usize>,
+    ) -> PyResult<()> {
+        self.record_compact_v2_non_projected_counts_inner(counts)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn feed_compact_v2_entity_copy_chunk(
+        &mut self,
+        py: Python<'_>,
+        chunk: &Bound<'_, PyAny>,
+    ) -> PyResult<&'static str> {
+        let pool = location_canon_pool()?;
+        let status = crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            pool.install(|| self.feed_compact_v2_entity_copy_chunk_inner(bytes))
+        })?;
+        Ok(compact_feed_status_str(status))
+    }
+
+    fn finish_compact_v2_entities(&mut self, py: Python<'_>) -> PyResult<()> {
+        let pool = location_canon_pool()?;
+        py.detach(|| pool.install(|| self.finish_compact_v2_entities_inner()))
+            .map_err(PyValueError::new_err)
+    }
+
+    fn feed_compact_v2_role_copy_chunk(
+        &mut self,
+        py: Python<'_>,
+        chunk: &Bound<'_, PyAny>,
+    ) -> PyResult<&'static str> {
+        let pool = location_canon_pool()?;
+        let status = crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            pool.install(|| self.feed_compact_v2_role_copy_chunk_inner(bytes))
+        })?;
+        Ok(compact_feed_status_str(status))
+    }
+
+    fn finish_compact_v2_roles(&mut self, py: Python<'_>) -> PyResult<()> {
+        let pool = location_canon_pool()?;
+        py.detach(|| pool.install(|| self.finish_compact_v2_roles_inner()))
+            .map_err(PyValueError::new_err)
     }
 
     fn finalize(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {

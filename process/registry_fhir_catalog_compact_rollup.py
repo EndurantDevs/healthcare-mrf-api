@@ -8,6 +8,9 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _VALID_RESOURCE_ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
 _VALID_HEX_CHARS = "0123456789abcdef"
+# Conservative upper bound (worst-case 12x JSON escaping on both reference_key and network_ref)
+# kept well below PostgreSQL's 1 GiB text limit so json_agg never raises enlargeStringInfo.
+_MAX_MEMORY_RESOLVED_JSON_BYTES = 128 * 1024 * 1024
 
 _COMPACT_V2_ROLLUP_SQL = (
     """WITH grouped AS MATERIALIZED (
@@ -74,22 +77,27 @@ _COMPACT_V2_ROLLUP_SQL = (
    matched_set_id IS NULL OR array_position(token_ids,NULL) IS NOT NULL
    OR coalesce(cardinality(token_ids),0)>$4
   ))),false) AS needs_fallback,
+  (SELECT count(*)::bigint FROM resolved) AS distinct_references,
+  (SELECT coalesce(sum(octet_length(reference_text)::bigint*12+length(resource_id)::bigint+256),0)::bigint
+   FROM resolved WHERE matched_token_id IS NOT NULL) AS est_json_bytes,
   (SELECT count(*)::bigint FROM resolved WHERE matched_token_id IS NULL OR payload_hash IS NULL) AS missing_join,
   (SELECT count(*)::bigint FROM resolved
    WHERE matched_token_id IS NOT NULL
     AND (octet_length(reference_text)>2048 OR reference_text ~ '[[:cntrl:]]')) AS invalid_refs,
   coalesce((SELECT jsonb_object_agg(resource_type,source_rows) FROM type_counts),'{{}}'::jsonb)::text AS resource_counts
  FROM with_sets
-), inserted AS (
- INSERT INTO {staging}
- (resource_type,reference_key,network_ref,resource_id,payload_hash,reference_ordinal,reference_rows)
- SELECT r.resource_type,to_jsonb(r.reference_text)::text,r.reference_text,
-  r.resource_id,r.payload_hash,r.reference_ordinal,r.reference_rows
- FROM resolved r,summary s
- WHERE NOT s.needs_fallback AND s.invalid_rows=0 AND s.invalid_refs=0 AND s.missing_join=0
- RETURNING 1
 )
-SELECT s.*,(SELECT count(*)::bigint FROM inserted) AS distinct_references FROM summary s"""
+SELECT s.*,
+ coalesce((
+  SELECT json_agg(json_build_array(
+   r.resource_type,to_jsonb(r.reference_text)::text,r.reference_text,
+   r.resource_id,r.payload_hash,r.reference_ordinal,r.reference_rows
+  ))
+  FROM resolved r
+  WHERE NOT s.needs_fallback AND s.invalid_rows=0 AND s.invalid_refs=0
+   AND s.missing_join=0 AND s.distinct_references<=$5 AND s.est_json_bytes<=$6
+ ),'[]'::json)::text AS resolved_refs
+FROM summary s"""
 )
 
 _STATE_ZERO_BODY_FALLBACK_SQL = """SELECT EXISTS(
@@ -117,9 +125,24 @@ async def _needs_state_zero_fallback(connection, tables, dataset_id, resource_ty
     )
 
 
+async def _insert_resolved_refs(connection, staging_relation, resolved_refs_json):
+    from process.registry_fhir_catalog_reference_rollup import _FLUSH_CHUNK_ROWS, _INSERT_SQL
+
+    rows = json.loads(resolved_refs_json)
+    if not rows:
+        return 0
+    insert_sql = _INSERT_SQL.format(target=staging_relation)
+    inserted = 0
+    for start in range(0, len(rows), _FLUSH_CHUNK_ROWS):
+        columns = tuple(list(column) for column in zip(*rows[start : start + _FLUSH_CHUNK_ROWS], strict=True))
+        inserted += await drain_operation(connection.fetchval(insert_sql, *columns), preserve_cancellation=True)
+    return inserted
+
+
 async def try_fill_compact_v2_stage(connection, compact_schema, staging_relation, dataset_id, *, page_bytes):
-    """Aggregate compact-v2 network references directly from aliases/sets/tokens, or return None to fall back."""
+    """Aggregate compact-v2 network references via read-only parallel SQL, or return None to fall back."""
     from process.registry_fhir_catalog_reference_rollup import (
+        MAX_MEMORY_DISTINCT_REFERENCES,
         MAX_PAGE_REFERENCES,
         RESOURCE_TYPES,
         FHIRCatalogReferenceAccounting,
@@ -133,28 +156,40 @@ async def try_fill_compact_v2_stage(connection, compact_schema, staging_relation
         aliases=tables.relation("aliases"),
         reference_sets=tables.relation("reference_sets"),
         reference_tokens=tables.relation("reference_tokens"),
-        staging=staging_relation,
     )
     summary = await drain_operation(
-        connection.fetchrow(query, dataset_id, RESOURCE_TYPES, page_bytes, MAX_PAGE_REFERENCES),
+        connection.fetchrow(
+            query,
+            dataset_id,
+            RESOURCE_TYPES,
+            page_bytes,
+            MAX_PAGE_REFERENCES,
+            MAX_MEMORY_DISTINCT_REFERENCES,
+            _MAX_MEMORY_RESOLVED_JSON_BYTES,
+        ),
         preserve_cancellation=True,
     )
     if summary["state_zero_rows"] > 0 and await _needs_state_zero_fallback(
         connection, tables, dataset_id, RESOURCE_TYPES
     ):
-        await drain_operation(connection.execute(f"DELETE FROM {staging_relation}"), preserve_cancellation=True)
         return None
     if summary["needs_fallback"] or summary["missing_join"]:
         return None
     if summary["invalid_rows"] or summary["invalid_refs"]:
         _fail("source_page_invalid")
+    if (
+        summary["distinct_references"] > MAX_MEMORY_DISTINCT_REFERENCES
+        or summary["est_json_bytes"] > _MAX_MEMORY_RESOLVED_JSON_BYTES
+    ):
+        return None
+    distinct_references = await _insert_resolved_refs(connection, staging_relation, summary["resolved_refs"])
     counts_by_type = dict.fromkeys(RESOURCE_TYPES, 0)
     for kind, count in json.loads(summary["resource_counts"]).items():
         counts_by_type[kind] = count
     return FHIRCatalogReferenceAccounting(
         summary["source_rows"],
         summary["reference_rows"],
-        summary["distinct_references"],
+        distinct_references,
         summary["without_refs"],
         summary["source_bytes"],
         counts_by_type,

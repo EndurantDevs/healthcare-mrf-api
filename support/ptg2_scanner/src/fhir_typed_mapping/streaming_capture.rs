@@ -6,6 +6,7 @@
 //! to canonicalize addresses and resolve factored role hyperedges directly in memory without
 //! materializing `source_cells` or `source_addresses` in PostgreSQL.
 
+use super::compact_v2_stream::CompactV2StreamState;
 use super::hyperedge_producer::{
     push_span, AcceptedRole, ArenaSpan, CanonicalSet, TypedHyperedgeProducer,
 };
@@ -72,7 +73,7 @@ pub struct StreamingCaptureConfig {
     pub max_page_bytes: usize,
 }
 
-fn is_projected_kind(kind: &str) -> bool {
+pub(super) fn is_projected_kind(kind: &str) -> bool {
     matches!(
         kind,
         "Location"
@@ -86,21 +87,21 @@ fn is_projected_kind(kind: &str) -> bool {
 #[cfg_attr(feature = "python", pyo3::pyclass)]
 pub struct StreamingTypedHyperedgeCapture {
     dataset_id: String,
-    source_id: String,
-    source_prefix: Vec<u8>,
-    as_of: (i32, u8, u8),
-    allowed_kinds: BTreeSet<String>,
-    expected_counts: BTreeMap<String, usize>,
-    seen_counts: BTreeMap<String, usize>,
-    completion_v3: bool,
-    plan_tiers: bool,
-    cell_policy: TypedCellPolicy,
-    max_page_bytes: usize,
-    last_key: Option<(String, String)>,
+    pub(super) source_id: String,
+    pub(super) source_prefix: Vec<u8>,
+    pub(super) as_of: (i32, u8, u8),
+    pub(super) allowed_kinds: BTreeSet<String>,
+    pub(super) expected_counts: BTreeMap<String, usize>,
+    pub(super) seen_counts: BTreeMap<String, usize>,
+    pub(super) completion_v3: bool,
+    pub(super) plan_tiers: bool,
+    pub(super) cell_policy: TypedCellPolicy,
+    pub(super) max_page_bytes: usize,
+    pub(super) last_key: Option<(String, String)>,
 
-    source_rows: i64,
-    projected_rows: i64,
-    empty_network_role_count: i64,
+    pub(super) source_rows: i64,
+    pub(super) projected_rows: i64,
+    pub(super) empty_network_role_count: i64,
 
     locations_finalized: bool,
     raw_addr_by_key: FastHashMap<[u8; 32], usize>,
@@ -108,26 +109,28 @@ pub struct StreamingTypedHyperedgeCapture {
     pending_locations: Vec<(Vec<u8>, [u8; 16], usize)>,
 
     pub(super) locations: FastHashMap<Vec<u8>, LocationEntry>,
-    networks: FastHashSet<Vec<u8>>,
-    organizations: FastHashMap<Vec<u8>, Vec<u8>>,
-    practitioners: FastHashMap<Vec<u8>, Vec<u8>>,
+    pub(super) networks: FastHashSet<Vec<u8>>,
+    pub(super) organizations: FastHashMap<Vec<u8>, Vec<u8>>,
+    pub(super) practitioners: FastHashMap<Vec<u8>, Vec<u8>>,
 
     pub(super) org_coverage: Vec<(Vec<u8>, [u8; 64])>,
-    period_bounds_set: FastHashSet<(Option<String>, Option<String>)>,
+    pub(super) period_bounds_set: FastHashSet<(Option<String>, Option<String>)>,
     pub(super) provider_only_arena: Vec<u8>,
     pub(super) provider_only_roles: Vec<ProviderOnlyRecord>,
 
-    raw_net_ids: FastHashMap<Vec<u8>, u32>,
-    raw_net_keys: Vec<Vec<u8>>,
-    raw_loc_ids: FastHashMap<Vec<u8>, u32>,
-    raw_loc_keys: Vec<Vec<u8>>,
-    raw_net_sets: FastHashMap<Vec<(u32, i64)>, u32>,
-    raw_net_set_list: Vec<Vec<(u32, i64)>>,
-    raw_loc_sets: FastHashMap<Vec<(u32, i64)>, u32>,
-    raw_loc_set_list: Vec<Vec<(u32, i64)>>,
+    pub(super) raw_net_ids: FastHashMap<Vec<u8>, u32>,
+    pub(super) raw_net_keys: Vec<Vec<u8>>,
+    pub(super) raw_loc_ids: FastHashMap<Vec<u8>, u32>,
+    pub(super) raw_loc_keys: Vec<Vec<u8>>,
+    pub(super) raw_net_sets: FastHashMap<Vec<(u32, i64)>, u32>,
+    pub(super) raw_net_set_list: Vec<Vec<(u32, i64)>>,
+    pub(super) raw_loc_sets: FastHashMap<Vec<(u32, i64)>, u32>,
+    pub(super) raw_loc_set_list: Vec<Vec<(u32, i64)>>,
 
     pub(super) accepted_arena: Vec<u8>,
     pub(super) accepted_roles: Vec<AcceptedRole>,
+
+    pub(super) compact_v2: CompactV2StreamState,
 
     pub(super) finalized: bool,
     pub(super) canon_networks: Vec<Vec<u8>>,
@@ -191,6 +194,7 @@ impl StreamingTypedHyperedgeCapture {
             raw_loc_set_list: Vec::new(),
             accepted_arena: Vec::new(),
             accepted_roles: Vec::new(),
+            compact_v2: CompactV2StreamState::default(),
             finalized: false,
             canon_networks: Vec::new(),
             canon_locations: Vec::new(),
@@ -208,7 +212,7 @@ impl StreamingTypedHyperedgeCapture {
         rows: &[WitnessPageRow<'_>],
         plan_cache: Option<&PlanTierSelectorCache>,
     ) -> Result<FeedPageStatus, &'static str> {
-        if self.finalized {
+        if self.finalized || self.compact_v2.is_started() {
             return Err("cannot feed witness rows after streaming capture is finalized");
         }
         let after_ref = self
@@ -330,8 +334,7 @@ impl StreamingTypedHyperedgeCapture {
                     self.organizations.clear();
                     self.organizations.shrink_to_fit();
                 }
-                self.ingest_practitioners(run);
-                Ok(())
+                self.ingest_practitioners(run)
             }
             "OrganizationAffiliation" => self.ingest_roles(true, run),
             "PractitionerRole" => self.ingest_roles(false, run),
@@ -339,7 +342,7 @@ impl StreamingTypedHyperedgeCapture {
         }
     }
 
-    fn ingest_locations(&mut self, run: &[ParsedRow<'_>]) -> Result<(), &'static str> {
+    pub(super) fn ingest_locations(&mut self, run: &[ParsedRow<'_>]) -> Result<(), &'static str> {
         for row in run {
             let addr: [Option<String>; 6] = [
                 row.fields.address[0].as_deref().map(str::to_owned),
@@ -376,12 +379,12 @@ impl StreamingTypedHyperedgeCapture {
         Ok(())
     }
 
-    fn finalize_locations(&mut self) -> Result<(), &'static str> {
+    pub(super) fn finalize_locations(&mut self) -> Result<(), &'static str> {
         if self.locations_finalized {
             return Ok(());
         }
-        self.locations_finalized = true;
         if self.raw_addrs.is_empty() {
+            self.locations_finalized = true;
             return Ok(());
         }
         let canonicalized: Vec<Option<([u8; 16], String)>> = self
@@ -419,29 +422,40 @@ impl StreamingTypedHyperedgeCapture {
             }
         }
 
-        let pending = std::mem::take(&mut self.pending_locations);
-        for (resource_id, site_id, addr_idx) in pending {
-            if let Some((address_key, identity)) = &canonicalized[addr_idx]
+        let mut new_locations: FastHashMap<Vec<u8>, LocationEntry> = FastHashMap::default();
+        new_locations.reserve(self.pending_locations.len());
+        for (resource_id, site_id, addr_idx) in &self.pending_locations {
+            if let Some((address_key, identity)) = &canonicalized[*addr_idx]
                 && identity.ends_with("|street")
+                && new_locations
+                    .insert(
+                        resource_id.clone(),
+                        LocationEntry {
+                            site_id: *site_id,
+                            address_key: *address_key,
+                            canonical_identity: identity.as_bytes().to_vec(),
+                        },
+                    )
+                    .is_some()
             {
-                self.locations.insert(
-                    resource_id,
-                    LocationEntry {
-                        site_id,
-                        address_key: *address_key,
-                        canonical_identity: identity.as_bytes().to_vec(),
-                    },
-                );
+                return Err("resource_order");
             }
         }
+        self.locations = new_locations;
+        self.pending_locations.clear();
+        self.pending_locations.shrink_to_fit();
         self.raw_addr_by_key.clear();
         self.raw_addr_by_key.shrink_to_fit();
         self.raw_addrs.clear();
         self.raw_addrs.shrink_to_fit();
+        self.locations_finalized = true;
         Ok(())
     }
 
-    fn ingest_organizations(&mut self, run: &[ParsedRow<'_>]) -> Result<(), &'static str> {
+    pub(super) fn ingest_organizations(
+        &mut self,
+        run: &[ParsedRow<'_>],
+    ) -> Result<(), &'static str> {
         for row in run {
             let hash_bytes = row.payload_hash.as_bytes();
             if hash_bytes.len() != 64 {
@@ -464,16 +478,23 @@ impl StreamingTypedHyperedgeCapture {
         Ok(())
     }
 
-    fn ingest_practitioners(&mut self, run: &[ParsedRow<'_>]) {
+    pub(super) fn ingest_practitioners(
+        &mut self,
+        run: &[ParsedRow<'_>],
+    ) -> Result<(), &'static str> {
         for row in run {
             if row.fields.active != Some(false)
                 && let Some(npi) = row.fields.npi.as_deref()
                 && npi_validity(npi) == NpiValidity::Valid
+                && self
+                    .practitioners
+                    .insert(row.resource_id.as_bytes().to_vec(), npi.as_bytes().to_vec())
+                    .is_some()
             {
-                self.practitioners
-                    .insert(row.resource_id.as_bytes().to_vec(), npi.as_bytes().to_vec());
+                return Err("resource_order");
             }
         }
+        Ok(())
     }
 
     fn ingest_roles(
@@ -612,10 +633,21 @@ impl StreamingTypedHyperedgeCapture {
         if self.finalized {
             return Ok(self.current_counts());
         }
+        if self.compact_v2.is_started() {
+            self.compact_v2.require_finished()?;
+        }
         if self.seen_counts != self.expected_counts {
             return Err("source_counts");
         }
         self.finalize_locations()?;
+        self.org_coverage.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if self
+            .org_coverage
+            .windows(2)
+            .any(|pair| pair[0].0 == pair[1].0)
+        {
+            return Err("resource_order");
+        }
 
         let (raw_to_canon_net, canon_networks) =
             TypedHyperedgeProducer::canonicalize_keys(&self.raw_net_keys)?;
@@ -657,6 +689,13 @@ impl StreamingTypedHyperedgeCapture {
                 .then_with(|| a.is_affiliation.cmp(&b.is_affiliation))
                 .then_with(|| a.resource_id.slice(arena).cmp(b.resource_id.slice(arena)))
         });
+        if self.accepted_roles.windows(2).any(|pair| {
+            pair[0].is_affiliation == pair[1].is_affiliation
+                && pair[0].npi.slice(arena) == pair[1].npi.slice(arena)
+                && pair[0].resource_id.slice(arena) == pair[1].resource_id.slice(arena)
+        }) {
+            return Err("resource_order");
+        }
 
         let po_arena = &self.provider_only_arena;
         self.provider_only_roles.par_sort_unstable_by(|a, b| {
@@ -686,6 +725,7 @@ impl StreamingTypedHyperedgeCapture {
             self.period_bounds_set.drain().collect();
         canon_period_bounds.sort_unstable();
 
+        self.compact_v2.clear_dictionaries();
         self.practitioners.clear();
         self.practitioners.shrink_to_fit();
         self.organizations.clear();

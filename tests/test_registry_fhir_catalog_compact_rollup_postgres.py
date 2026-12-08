@@ -219,3 +219,59 @@ async def test_compact_v2_rollup_rejects_invalid_tokens_ids_and_oversized_bounds
                     await _collect_rollup(connection, "compact_v2_test")
             finally:
                 await tx.rollback()
+
+
+async def test_compact_v2_rollup_parallel_plan_and_cap_fallback(monkeypatch):
+    """The read-only compact-v2 rollup SQL allows PG parallel workers and falls back above distinct cap."""
+    from process import registry_fhir_catalog_compact_rollup as compact_rollup
+
+    sample_rows = _compact_rollup_fixture_rows()
+    fallback_calls = []
+    original_fill_stage = rollup._fill_stage
+
+    async def record_fallback(*args, **kwargs):
+        fallback_calls.append(args[1])
+        return await original_fill_stage(*args, **kwargs)
+
+    async with _v2_storage() as (connection, tables):
+        await _publish_v2_and_flat_schemas(connection, tables, sample_rows)
+        published_tables = await edition.compact_edition_tables(connection, "compact_v2_test")
+        query = compact_rollup._COMPACT_V2_ROLLUP_SQL.format(
+            aliases=published_tables.relation("aliases"),
+            reference_sets=published_tables.relation("reference_sets"),
+            reference_tokens=published_tables.relation("reference_tokens"),
+        )
+        async with connection.transaction(isolation="repeatable_read", readonly=True):
+            await connection.execute(
+                "SET LOCAL max_parallel_workers_per_gather=2; "
+                "SET LOCAL min_parallel_table_scan_size=0; "
+                "SET LOCAL parallel_setup_cost=0; "
+                "SET LOCAL parallel_tuple_cost=0; "
+                "SET LOCAL enable_indexscan=off; "
+                "SET LOCAL enable_bitmapscan=off"
+            )
+            plan_lines = await connection.fetch(
+                "EXPLAIN " + query,
+                "dataset",
+                rollup.RESOURCE_TYPES,
+                rollup.DEFAULT_BYTES,
+                rollup.MAX_PAGE_REFERENCES,
+                rollup.MAX_MEMORY_DISTINCT_REFERENCES,
+                compact_rollup._MAX_MEMORY_RESOLVED_JSON_BYTES,
+            )
+        plan_text = "\n".join(line["QUERY PLAN"] for line in plan_lines)
+        assert "Gather" in plan_text and "Parallel Seq Scan" in plan_text
+
+        monkeypatch.setattr(rollup, "MAX_MEMORY_DISTINCT_REFERENCES", 2)
+        monkeypatch.setattr(rollup, "_fill_stage", record_fallback)
+        async with connection.transaction(isolation="repeatable_read"):
+            accounting, observations = await _collect_rollup(connection, "compact_v2_test")
+        assert len(fallback_calls) == 1
+        assert accounting.distinct_references == 5 and len(observations) == 5
+
+        monkeypatch.setattr(rollup, "MAX_MEMORY_DISTINCT_REFERENCES", 200_000)
+        monkeypatch.setattr(compact_rollup, "_MAX_MEMORY_RESOLVED_JSON_BYTES", 64)
+        async with connection.transaction(isolation="repeatable_read"):
+            byte_accounting, byte_observations = await _collect_rollup(connection, "compact_v2_test")
+    assert len(fallback_calls) == 2
+    assert byte_accounting.distinct_references == 5 and len(byte_observations) == 5

@@ -2,6 +2,7 @@
 """Direct single-pass Rust streaming capture and replay verification for `descriptor_version = 7`."""
 
 import asyncio
+import inspect
 import json
 import re
 from collections import OrderedDict
@@ -187,6 +188,116 @@ class _StreamingCaptureFallback(Exception):
     """Unwind an active Source export cleanly before falling back to v6."""
 
 
+class _CompactV2Fallback(Exception):
+    """Unwind an active compact-v2 export cleanly before retrying standard witness pages."""
+
+
+_COMPACT_V2_STREAM_KEYS = frozenset(
+    {"network_sets", "network_tokens", "non_projected_counts", "entity_chunks", "role_chunks"}
+)
+
+
+def _supports_compact_v2_stream(source_export):
+    try:
+        param = inspect.signature(source_export).parameters.get("compact_v2_stream")
+    except TypeError, ValueError:
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+async def _is_compact_v2_chunks_accepted(chunks_factory, feed_fn):
+    iterator = chunks_factory()
+    try:
+        async for chunk in iterator:
+            try:
+                status = await drain_operation(
+                    asyncio.to_thread(feed_fn, chunk),
+                    preserve_cancellation=True,
+                )
+            except (UnicodeError, ValueError) as error:
+                _translate_native_error(error)
+            if status != "accepted":
+                return False
+        return True
+    finally:
+        await drain_operation(iterator.aclose(), preserve_cancellation=True)
+
+
+async def _has_streamed_compact_v2(capture, compact_stream):
+    require(
+        type(compact_stream) is dict and set(compact_stream) == _COMPACT_V2_STREAM_KEYS,
+        "source_export",
+    )
+    require(
+        callable(compact_stream["entity_chunks"]) and callable(compact_stream["role_chunks"]),
+        "source_export",
+    )
+    try:
+        capture.load_compact_v2_network_refs(compact_stream["network_sets"], compact_stream["network_tokens"])
+        capture.record_compact_v2_non_projected_counts(compact_stream["non_projected_counts"])
+    except (UnicodeError, ValueError) as error:
+        _translate_native_error(error)
+    if not await _is_compact_v2_chunks_accepted(
+        compact_stream["entity_chunks"], capture.feed_compact_v2_entity_copy_chunk
+    ):
+        return False
+    try:
+        await drain_operation(asyncio.to_thread(capture.finish_compact_v2_entities), preserve_cancellation=True)
+    except (UnicodeError, ValueError) as error:
+        _translate_native_error(error)
+    if not await _is_compact_v2_chunks_accepted(compact_stream["role_chunks"], capture.feed_compact_v2_role_copy_chunk):
+        return False
+    try:
+        capture.finish_compact_v2_roles()
+    except (UnicodeError, ValueError) as error:
+        _translate_native_error(error)
+    return True
+
+
+async def _run_export_session(
+    source_export,
+    *,
+    source_profile,
+    selection_by_field,
+    origin,
+    capture,
+    plan_projection,
+    allow_compact_v2,
+):
+    extra_kwargs = {"compact_v2_stream": True} if allow_compact_v2 else {}
+    expected_contract = COMPLETION_CONTRACT if type(origin) is SourceWitnessCompletionOrigin else CONTRACT
+    valid_key_sets = (
+        ({"contract", "origin", "resources"}, {"contract", "origin", "resources", "compact_v2_stream"})
+        if allow_compact_v2
+        else ({"contract", "origin", "resources"},)
+    )
+    async with source_export(source_profile=source_profile, **selection_by_field, **extra_kwargs) as export:
+        require(type(export) is dict and set(export) in valid_key_sets, "source_export")
+        require(
+            export["contract"] == expected_contract and source_origin(export["origin"]) == origin,
+            "source_origin",
+        )
+        require(callable(export["resources"]), "source_export")
+        compact_opener = export.get("compact_v2_stream") if allow_compact_v2 else None
+        if compact_opener is not None:
+            require(callable(compact_opener), "source_export")
+            compact_stream = await drain_operation(compact_opener(), preserve_cancellation=True)
+            if compact_stream is not None:
+                if not await _has_streamed_compact_v2(capture, compact_stream):
+                    raise _CompactV2Fallback()
+                return
+        iterator = export["resources"]()
+        try:
+            is_complete = await _has_streamed_witness_pages(iterator, capture, plan_projection)
+        finally:
+            await drain_operation(iterator.aclose(), preserve_cancellation=True)
+        if not is_complete:
+            raise _StreamingCaptureFallback()
+
+
 async def _has_streamed_witness_pages(iterator, capture, plan_projection):
     from process.network_fhir_typed_source import _STREAM_END, _drain_prefetch_task, _next_witness_page
 
@@ -203,6 +314,56 @@ async def _has_streamed_witness_pages(iterator, capture, plan_projection):
         return True
     finally:
         await _drain_prefetch_task(prefetch_task)
+
+
+async def _stream_with_compact_fallback(
+    source_export,
+    *,
+    source_profile,
+    selection_by_field,
+    origin,
+    new_capture,
+    plan_projection,
+    allow_compact_v2,
+):
+    capture = new_capture()
+    try:
+        try:
+            await _run_export_session(
+                source_export,
+                source_profile=source_profile,
+                selection_by_field=selection_by_field,
+                origin=origin,
+                capture=capture,
+                plan_projection=plan_projection,
+                allow_compact_v2=allow_compact_v2,
+            )
+        except _CompactV2Fallback:
+            capture = new_capture()
+            await _run_export_session(
+                source_export,
+                source_profile=source_profile,
+                selection_by_field=selection_by_field,
+                origin=origin,
+                capture=capture,
+                plan_projection=plan_projection,
+                allow_compact_v2=False,
+            )
+    except _StreamingCaptureFallback:
+        return None
+    return capture
+
+
+def _create_streaming_capture(capture_cls, origin, membership_as_of, flags):
+    return capture_cls(
+        origin.dataset_id,
+        origin.source_id,
+        origin.source_uri.rstrip("/"),
+        membership_as_of,
+        dict(origin.resource_counts),
+        flags,
+        _MAX_PAGE_BYTES,
+    )
 
 
 async def stream_typed_source_hyperedges(source_export, *, source_profile, reviewed_origin, membership_as_of):
@@ -222,47 +383,34 @@ async def stream_typed_source_hyperedges(source_export, *, source_profile, revie
     has_primary_org_fallback = uses_primary_organization_affiliation(origin.source_id)
     has_role_npi_policy = uses_role_npi_policy(origin.source_id)
     flags = (is_completion_v3_origin(origin), has_plan_tiers, has_primary_org_fallback, has_role_npi_policy)
-    capture = capture_cls(
-        origin.dataset_id,
-        origin.source_id,
-        origin.source_uri.rstrip("/"),
-        membership_as_of,
-        dict(origin.resource_counts),
-        flags,
-        _MAX_PAGE_BYTES,
-    )
     selection_by_field = {key: getattr(reviewed_origin, key) for key in ("source_id", "endpoint_id", "dataset_id")}
-    try:
-        async with source_export(source_profile=source_profile, **selection_by_field) as export:
-            require(type(export) is dict and set(export) == {"contract", "origin", "resources"}, "source_export")
-            expected_contract = COMPLETION_CONTRACT if type(origin) is SourceWitnessCompletionOrigin else CONTRACT
-            require(
-                export["contract"] == expected_contract and source_origin(export["origin"]) == origin,
-                "source_origin",
-            )
-            require(callable(export["resources"]), "source_export")
-            iterator = export["resources"]()
-            try:
-                is_complete = await _has_streamed_witness_pages(iterator, capture, plan_projection)
-            finally:
-                await drain_operation(iterator.aclose(), preserve_cancellation=True)
-            if not is_complete:
-                raise _StreamingCaptureFallback()
-    except _StreamingCaptureFallback:
+    allow_compact_v2 = (
+        (not has_plan_tiers)
+        and hasattr(capture_cls, "feed_compact_v2_role_copy_chunk")
+        and _supports_compact_v2_stream(source_export)
+    )
+    capture = await _stream_with_compact_fallback(
+        source_export,
+        source_profile=source_profile,
+        selection_by_field=selection_by_field,
+        origin=origin,
+        new_capture=lambda: _create_streaming_capture(capture_cls, origin, membership_as_of, flags),
+        plan_projection=plan_projection,
+        allow_compact_v2=allow_compact_v2,
+    )
+    if capture is None:
         return None
     try:
         counts = await drain_operation(asyncio.to_thread(capture.finalize), preserve_cancellation=True)
     except (UnicodeError, ValueError) as error:
         _translate_native_error(error)
-    role_npi_policy = ROLE_NPI_POLICY if has_role_npi_policy else None
-    affiliation_subject_policy = AFFILIATION_SUBJECT_POLICY if has_primary_org_fallback else None
     document = graph_document(
         reviewed_origin,
         membership_as_of,
         counts,
         plan_tiers=has_plan_tiers,
-        role_npi_policy=role_npi_policy,
-        affiliation_subject_policy=affiliation_subject_policy,
+        role_npi_policy=ROLE_NPI_POLICY if has_role_npi_policy else None,
+        affiliation_subject_policy=AFFILIATION_SUBJECT_POLICY if has_primary_org_fallback else None,
     )
     return capture, document
 
