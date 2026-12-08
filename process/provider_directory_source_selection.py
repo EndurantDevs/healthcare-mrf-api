@@ -76,6 +76,7 @@ from process import truassure_dental_directory_integration as truassure_dental_d
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
 from process import vsp_directory_integration as vsp_directory
+from process import zelis_directory_integration as zelis_directory
 
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
@@ -641,6 +642,7 @@ def requires_verified_session(directory, source_record):
         or principal_directory.is_source(source_record)
         or nysdoh_pnds_directory.is_source(source_record)
         or cec_vision_directory.is_source(source_record)
+        or zelis_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -807,6 +809,7 @@ LOCATOR_ADAPTERS = (
     principal_directory,
     nysdoh_pnds_directory,
     cec_vision_directory,
+    zelis_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))

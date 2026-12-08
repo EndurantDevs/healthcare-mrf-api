@@ -32,6 +32,7 @@ from process import superior_vision_directory_integration as superior_vision_dir
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
+from process import zelis_directory_integration as zelis_directory
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
 from process.delta_dental_directory_json import SOURCE_ID as DELTA_DENTAL_SOURCE_ID
 from process.provider_directory_publication_catalog_authority import (
@@ -273,6 +274,12 @@ _LOCATOR_SOURCE_SPECS = (
         "cec-vision",
         "Community Eye Care (CEC)",
         "National vision provider directory covering independent clinicians and retail optical chains.",
+    ),
+    (
+        zelis_directory,
+        "zelis",
+        "Zelis",
+        "National multi-network medical and dental provider directory covering 4MOST, HFN, PPOPlus, Maverest, and Qualident networks.",
     ),
 )
 
