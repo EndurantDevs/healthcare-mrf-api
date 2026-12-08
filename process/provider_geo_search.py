@@ -224,7 +224,8 @@ WITH eligible AS (
      WHERE e.group_rank = 1
 )
 SELECT * FROM placed
- ORDER BY public.ST_GeoHash(public.ST_MakePoint(long::double precision, lat::double precision), 9)"""
+ ORDER BY ({ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}) DESC,
+          public.ST_GeoHash(public.ST_MakePoint(long::double precision, lat::double precision), 9)"""
 
 
 async def _ensure_state_table(connection, schema: str) -> None:

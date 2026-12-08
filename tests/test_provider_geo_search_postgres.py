@@ -177,7 +177,9 @@ async def test_projection_answers_exactly_like_the_address_table(geo_db):
     async with geo_db.engine.connect() as connection:
         read = _ReadConnection(connection)
         search = await _lookup(read)
-        assert search == ProviderGeoSearch('"mrf".provider_geo_search_g1', has_entity_type_code=True)
+        assert search == ProviderGeoSearch(
+            '"mrf".provider_geo_search_g1', has_entity_type_code=True, has_address_score=True
+        )
         shared_rows = await geo_db.connection.fetch(
             "SELECT npi, state_name FROM mrf.provider_geo_search_g1 WHERE shares_identity ORDER BY state_name"
         )
@@ -281,7 +283,7 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
     async with geo_db.engine.connect() as connection:
         read = _ReadConnection(connection)
         prior = await _lookup(read)
-        assert prior == ProviderGeoSearch('"mrf".provider_geo_search_g1')
+        assert prior == ProviderGeoSearch('"mrf".provider_geo_search_g1', has_address_score=True)
         expected = await _answers(read, None, parameters_by_name, **options_by_name)
         assert 0 < expected[0] == len(expected[1])
         assert await _answers(read, prior, parameters_by_name, **options_by_name) == expected
@@ -292,7 +294,9 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
     async with geo_db.engine.connect() as connection:
         read = _ReadConnection(connection)
         successor = await _lookup(read)
-        assert successor == ProviderGeoSearch('"mrf".provider_geo_search_g2', has_entity_type_code=True)
+        assert successor == ProviderGeoSearch(
+            '"mrf".provider_geo_search_g2', has_entity_type_code=True, has_address_score=True
+        )
         assert await _answers(read, successor, parameters_by_name, **options_by_name) == expected
 
 
@@ -605,3 +609,166 @@ async def test_a_lookup_falls_back_while_a_retirement_holds_the_pin(geo_db):
         await retirer.close()
     async with geo_db.engine.connect() as connection:
         assert (await _lookup(_ReadConnection(connection))).table_sql.endswith("provider_geo_search_g1")
+
+
+async def _seed_plan_and_procedure_fixtures(connection):
+    """Create synthetic plan-scope and procedure fixtures for projection parity checks."""
+    await connection.execute("""
+        CREATE TABLE mrf.fixture_plan_members (snapshot_key bigint, npi bigint);
+        INSERT INTO mrf.fixture_plan_members VALUES
+            (1, 2), (1, 4), (1, 6), (1, 8), (1, 10), (1, 12),
+            (2, 8), (2, 14), (2, 16), (2, NULL),
+            (3, 18);
+        CREATE TABLE mrf.pricing_provider_procedure (npi bigint, year integer, procedure_code bigint);
+        INSERT INTO mrf.pricing_provider_procedure VALUES
+            (2, 2024, 99213), (8, 2023, 99213), (12, 2024, 99213), (14, 2024, 99213), (18, 2024, 99213);
+    """)
+
+
+async def _assert_projected_plan_case(read, search, member_sql, filters, ilike, extra_parameters):
+    """Verify exact count and ordered identity parity for one plan-scoped query case."""
+    from api.provider_geo_sql import nearby_extra_clauses
+
+    extra_clause, _ = nearby_extra_clauses(filters, member_sql, len(filters))
+    parameters_by_name = {**_CHICAGO, "radius": 25.0, **extra_parameters}
+    live_nearby = _query(None, extra_clause=extra_clause, ilike_clause=ilike)
+    proj_nearby = replace(_query(search, extra_clause=extra_clause, ilike_clause=ilike), plan_member_sql=member_sql)
+    live_count = (await read.all(text(build_native_nearby_count_sql(live_nearby)), **parameters_by_name))[0][0]
+    proj_count = (await read.all(text(build_native_nearby_count_sql(proj_nearby)), **parameters_by_name))[0][0]
+    assert proj_count == live_count, (filters, ilike, extra_parameters)
+    live_rows = await read.all(
+        text(build_native_nearby_sql(live_nearby, use_search_page=True)), limit=200, **parameters_by_name
+    )
+    proj_rows = await read.all(
+        text(build_native_nearby_sql(proj_nearby, use_search_page=True)), limit=200, **parameters_by_name
+    )
+    live_ids = list(dict.fromkeys((row._mapping["npi_code"], row._mapping["address_key"]) for row in live_rows))
+    proj_ids = list(dict.fromkeys((row._mapping["npi_code"], row._mapping["address_key"]) for row in proj_rows))
+    assert proj_ids == live_ids, (filters, ilike, extra_parameters)
+
+
+@pytest.mark.asyncio
+async def test_projected_plan_scope_name_and_procedure_match_live_addresses(geo_db):
+    """Verify exact parity for plan scopes, name filters, procedure EXISTS, and cursor continuation."""
+    from api.endpoint.npi import _name_like_clause, _nearby_cursor_filter
+    from api.provider_geo_sql import fetch_nearby_batch, nearby_extra_clauses
+
+    await _seed_plan_and_procedure_fixtures(geo_db.connection)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    member_sql = "SELECT npi FROM mrf.fixture_plan_members WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    proc_filter = (
+        "EXISTS (SELECT 1 FROM mrf.pricing_provider_procedure AS pp "
+        "WHERE pp.npi = a.npi AND pp.procedure_code = :procedure_code_0)"
+    )
+    name_clause = "\n AND " + _name_like_clause("d", "q")
+    parity_cases = (
+        ([], "", {"plan_scope_snapshot_keys_0": [1, 2]}),
+        ([], "", {"plan_scope_snapshot_keys_0": [999]}),
+        ([proc_filter], "", {"plan_scope_snapshot_keys_0": [1, 2], "procedure_code_0": 99213}),
+        ([], name_clause, {"plan_scope_snapshot_keys_0": [1, 2], "q": "%provider 8%"}),
+        ([], name_clause, {"plan_scope_snapshot_keys_0": [1, 2], "q": "%missing%"}),
+        (
+            [proc_filter],
+            name_clause,
+            {"plan_scope_snapshot_keys_0": [1, 2], "procedure_code_0": 99213, "q": "%provider 1%"},
+        ),
+    )
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None
+        for filters, ilike, extra_parameters in parity_cases:
+            await _assert_projected_plan_case(read, search, member_sql, filters, ilike, extra_parameters)
+        extra_clause, _ = nearby_extra_clauses([], member_sql, 0)
+        parameters_by_name = {**_CHICAGO, "radius": 25.0, "plan_scope_snapshot_keys_0": [1, 2]}
+        proj_nearby = replace(_query(search, extra_clause=extra_clause), plan_member_sql=member_sql)
+        first_rows = await read.all(
+            text(build_native_nearby_sql(proj_nearby, use_search_page=True)), limit=200, **parameters_by_name
+        )
+        all_ids = list(
+            dict.fromkeys((entry._mapping["npi_code"], entry._mapping["address_key"]) for entry in first_rows)
+        )
+        second_row = next(
+            entry._mapping
+            for entry in first_rows
+            if (entry._mapping["npi_code"], entry._mapping["address_key"]) == all_ids[1]
+        )
+        cursor_clause, cursor_params = _nearby_cursor_filter(
+            (float(second_row["cursor_distance_meters"]), int(second_row["npi_code"]), str(second_row["address_key"]))
+        )
+        continued = await fetch_nearby_batch(
+            read,
+            proj_nearby,
+            cursor_clause,
+            {**parameters_by_name, **cursor_params, "limit": 20},
+            {"use_search_page": True, "legacy_page_clauses": None},
+            is_requested_continuation=True,
+        )
+        continued_ids = list(
+            dict.fromkeys((entry._mapping["npi_code"], entry._mapping["address_key"]) for entry in continued)
+        )
+        assert len(all_ids) >= 4 and continued_ids == all_ids[2:]
+
+
+async def _seed_stale_claims_fixtures(connection):
+    await connection.execute("""
+        ALTER TABLE mrf.entity_address_unified
+            ADD COLUMN procedures_array integer[] DEFAULT '{}',
+            ADD COLUMN medications_array integer[] DEFAULT '{}';
+        UPDATE mrf.entity_address_unified SET procedures_array = ARRAY[99213] WHERE npi = 4;
+        UPDATE mrf.entity_address_unified SET medications_array = ARRAY[5001] WHERE npi = 6;
+        CREATE TABLE mrf.pricing_provider_procedure (npi bigint, year integer, procedure_code bigint);
+        INSERT INTO mrf.pricing_provider_procedure VALUES (2, 2024, 99213), (8, 2023, 99213);
+        CREATE TABLE mrf.pricing_provider_prescription (
+            npi bigint, year integer, rx_code_system varchar, rx_code varchar
+        );
+        INSERT INTO mrf.pricing_provider_prescription VALUES
+            (2, 2024, 'HP_RX_CODE', '05001'), (10, 2023, 'HP_RX_CODE', '5001');
+    """)
+
+
+@pytest.mark.asyncio
+async def test_claims_code_filters_preserve_stale_array_and_year_parity(geo_db):
+    """Preserve exact array-or-year parity when claims tables diverge from stored arrays."""
+    from api.provider_geo_search import nearby_search_fields
+    from api.provider_geo_sql import nearby_claims_code_filters, nearby_extra_clauses
+
+    await _seed_stale_claims_fixtures(geo_db.connection)
+    await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
+    capabilities_by_name = {
+        "npi_procedures_array_available": True,
+        "npi_medications_array_available": True,
+        "pricing_provider_procedure_available": True,
+        "pricing_provider_prescription_available": True,
+    }
+    proc_clauses, proc_params = nearby_claims_code_filters(
+        procedure_codes=[99213],
+        medication_codes=[],
+        filter_year=2024,
+        capabilities_by_name=capabilities_by_name,
+        is_verified_reader=False,
+    )
+    med_clauses, med_params = nearby_claims_code_filters(
+        procedure_codes=[],
+        medication_codes=[5001],
+        filter_year=2024,
+        capabilities_by_name=capabilities_by_name,
+        is_verified_reader=False,
+    )
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None
+        for clauses, extra_params, expected_npis in (
+            (proc_clauses, proc_params, {2, 4}),
+            (med_clauses, med_params, {2, 6}),
+        ):
+            extra_clause, _ = nearby_extra_clauses(clauses, None, len(clauses))
+            assert nearby_search_fields(None, search, extra_clause) == {"search_table_sql": None}
+            live_nearby = _query(None, extra_clause=extra_clause)
+            parameters_by_name = {**_CHICAGO, "radius": 25.0, **extra_params}
+            matched = await read.all(text(build_native_nearby_sql(live_nearby)), limit=200, **parameters_by_name)
+            assert {int(entry._mapping["npi_code"]) for entry in matched} == expected_npis
+            assert (await read.all(text(build_native_nearby_count_sql(live_nearby)), **parameters_by_name))[0][
+                0
+            ] == len(expected_npis)

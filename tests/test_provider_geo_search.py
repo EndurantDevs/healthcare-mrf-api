@@ -365,3 +365,156 @@ def test_bounded_continuation_reads_only_the_disc_up_to_the_batch_edge():
     assert filters in probe and f"{radius} * :page_edge_share)" in probe
     assert "a.npi, a.address_key) > (" in probe and ":cursor_distance_meters" in probe
     assert probe.rstrip().endswith("OFFSET :limit - 1 LIMIT 1") and "DISTINCT" not in probe
+
+
+def test_projected_plan_scope_uses_full_join_count_and_hashed_page_probe():
+    from api.provider_geo_sql import nearby_extra_clauses
+
+    member_sql = "SELECT npi FROM mrf.fixture_plan_members WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    proc_exists = (
+        "EXISTS (SELECT 1 FROM mrf.pricing_provider_procedure AS pp "
+        "WHERE pp.npi = a.npi AND pp.procedure_code = :procedure_code_0)"
+    )
+    source_exists = (
+        "EXISTS (SELECT 1 FROM mrf.entity_address_unified source_address "
+        "WHERE source_address.location_key = a.location_key AND source_address.source_count >= 2)"
+    )
+    extra_clause, _ = nearby_extra_clauses([source_exists, "a.state_name = :state", proc_exists], member_sql, 2)
+    nearby = replace(_nearby(extra_clause=extra_clause), plan_member_sql=member_sql)
+
+    count_sql = build_native_nearby_count_sql(nearby)
+    assert "WITH plan_members AS MATERIALIZED (" in count_sql
+    assert f"SELECT DISTINCT npi FROM ({member_sql}) AS _plan_scope WHERE npi IS NOT NULL" in count_sql
+    assert "WHERE EXISTS (SELECT 1 FROM plan_members)" in count_sql
+    assert "FULL JOIN plan_members" in count_sql and "OFFSET 0" in count_sql
+    # Location-level EXISTS stays on local_a; NPI-only EXISTS evaluates after the FULL JOIN.
+    assert count_sql.index(source_exists) < count_sql.index("FULL JOIN plan_members") < count_sql.index(proc_exists)
+
+    page_sql = build_native_nearby_sql(nearby, use_search_page=True)
+    page_cte = page_sql.split("hydrated_geo AS")[0]
+    assert "WITH plan_members AS MATERIALIZED (" in page_cte
+    assert "(a.npi IN (SELECT npi FROM plan_members)) IS TRUE" in page_cte
+    assert page_cte.index("(a.npi IN (SELECT npi FROM plan_members)) IS TRUE") < page_cte.index(proc_exists)
+
+    edge_sql = build_nearby_page_edge_sql(nearby)
+    assert edge_sql.startswith("WITH plan_members AS MATERIALIZED (")
+    assert "(a.npi IN (SELECT npi FROM plan_members)) IS TRUE" in edge_sql
+
+    cursor = "\n AND a.cursor_distance_meters > :cursor"
+    cursor_full = build_native_nearby_sql(nearby, cursor_clause=cursor)
+    assert "FULL JOIN plan_members" in cursor_full and "OFFSET 0" in cursor_full
+    cursor_bounded = build_native_nearby_sql(nearby, cursor_clause=cursor, cursor_bounded=True)
+    assert "FULL JOIN plan_members" not in cursor_bounded
+    assert "(a.npi IN (SELECT npi FROM plan_members)) IS TRUE" in cursor_bounded
+
+
+def test_projected_name_search_materializes_matched_npis_for_page_and_plan_count():
+    from api.provider_geo_sql import nearby_extra_clauses
+
+    member_sql = "SELECT npi FROM mrf.fixture_plan_members WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    ilike = "\n AND LOWER(COALESCE(d.provider_last_name, '')) LIKE :q"
+    extra_clause, _ = nearby_extra_clauses(["a.address_score >= 45"], member_sql, 0)
+    plan_named = replace(_nearby(extra_clause=extra_clause, ilike_clause=ilike), plan_member_sql=member_sql)
+
+    for sql in (
+        build_native_nearby_count_sql(plan_named),
+        build_native_nearby_sql(plan_named, use_search_page=True).split("hydrated_geo AS")[0],
+    ):
+        assert "WITH matched_npis AS MATERIALIZED (" in sql
+        assert f"FROM ({member_sql}) AS _plan_scope" in sql
+        assert "JOIN mrf.npi AS d ON d.npi = _plan_scope.npi" in sql
+        assert "WHERE EXISTS (SELECT 1 FROM matched_npis)" in sql
+        assert "FULL JOIN matched_npis" in sql and "OFFSET 0" in sql
+
+    unscoped_named = _nearby(ilike_clause=ilike)
+    unscoped_page = build_native_nearby_sql(unscoped_named, use_search_page=True).split("hydrated_geo AS")[0]
+    assert "WITH matched_npis AS MATERIALIZED (" in unscoped_page
+    assert "SELECT d.npi FROM mrf.npi AS d WHERE TRUE" in unscoped_page
+    assert "FULL JOIN matched_npis" in unscoped_page and "OFFSET 0" in unscoped_page
+
+
+def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool):
+    """Stub nearby dependencies to verify claims-code projection eligibility and fallback."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    recorded_statements: list[str] = []
+    bitmap_flags: list[bool] = []
+
+    class _Conn:
+        async def all(self, statement, **_params):
+            sql = str(statement)
+            recorded_statements.append(sql)
+            return [(0,)] if "AS total_count" in sql else []
+
+    @asynccontextmanager
+    async def _acquire():
+        yield _Conn()
+
+    @asynccontextmanager
+    async def _track_nearest(_conn, enabled):
+        bitmap_flags.append(bool(enabled))
+        yield
+
+    @asynccontextmanager
+    async def _snapshot(_db, _schema):
+        yield None
+
+    monkeypatch.setattr(npi, "db", SimpleNamespace(acquire=_acquire, has_reader_session=lambda: False))
+    monkeypatch.setattr(npi, "provider_geo_read_snapshot", _snapshot)
+    monkeypatch.setattr(npi, "nearest_first_pages", _track_nearest)
+    monkeypatch.setattr(npi, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+    monkeypatch.setattr(npi, "_plan_release_npi_scope", AsyncMock(return_value=(None, {})))
+    monkeypatch.setattr(npi, "_resolve_filter_year", AsyncMock(return_value=(2024, "default")))
+    monkeypatch.setattr(npi, "_resolve_internal_filter_codes", AsyncMock(return_value=([1001], None)))
+    capabilities_by_name = {
+        "npi_procedures_array_available": has_arrays,
+        "npi_medications_array_available": has_arrays,
+        "pricing_provider_procedure_available": True,
+        "pricing_provider_prescription_available": True,
+    }
+    monkeypatch.setattr(npi, "_resolve_npi_filter_capabilities", AsyncMock(return_value=capabilities_by_name))
+    projection = ProviderGeoSearch('"mrf".provider_geo_search_g7', has_entity_type_code=True, has_address_score=True)
+    monkeypatch.setattr(npi, "request_geo_search", AsyncMock(return_value=projection))
+    return recorded_statements, bitmap_flags
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_near_claims_filters_projection_and_array_fallback(monkeypatch):
+    """Stay on provider_geo_search when arrays are absent; keep live array-or-year parity when present."""
+    import json
+    from types import SimpleNamespace
+
+    query_args_by_name = {
+        "lat": "41.8",
+        "long": "-87.6",
+        "radius": "10",
+        "procedure_codes": "99213",
+        "medication_codes": "1001",
+        "q": "dental",
+        "include_total": "1",
+        "limit": "10",
+    }
+    table_only_sql, table_only_bitmap = _install_claims_projection_fakes(monkeypatch, has_arrays=False)
+    reply = await npi.get_near_npi(SimpleNamespace(args=query_args_by_name, app=SimpleNamespace()))
+    assert json.loads(reply.body)["items"] == []
+    assert table_only_bitmap == [False]
+    assert len(table_only_sql) == 2
+    for sql in table_only_sql:
+        assert '"mrf".provider_geo_search_g7' in sql
+        assert "a.procedures_array" not in sql and "a.medications_array" not in sql
+        assert "AND pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year)" in sql
+        assert "AND pr.year = :filter_year AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END" in sql
+
+    with_arrays_sql, _ = _install_claims_projection_fakes(monkeypatch, has_arrays=True)
+    reply_arrays = await npi.get_near_npi(SimpleNamespace(args=query_args_by_name, app=SimpleNamespace()))
+    assert json.loads(reply_arrays.body)["items"] == []
+    assert len(with_arrays_sql) == 2
+    for sql in with_arrays_sql:
+        assert '"mrf".provider_geo_search_g7' not in sql
+        assert "a.procedures_array @> ARRAY[:procedure_code_0]::INTEGER[]" in sql
+        assert "a.medications_array @> ARRAY[:medication_code_0]::INTEGER[]" in sql
+        assert "AND pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year)" in sql
+        assert "AND pr.year = :filter_year AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END" in sql

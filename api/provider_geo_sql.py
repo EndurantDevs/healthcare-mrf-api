@@ -14,6 +14,14 @@ from sanic.exceptions import InvalidUsage
 from sqlalchemy import BigInteger, bindparam, column, select, table, text
 
 from api.custom_import_provider_sql import ProviderImportQuery
+from api.provider_geo_scope_sql import (
+    nearby_claims_code_filters,
+    projected_full_join_count_sql,
+    projected_full_join_eligible_cte,
+    projected_full_join_page_sql,
+    search_scope_cte,
+    strip_plan_membership_clause,
+)
 from api.provider_geo_search import nearest_first_pages
 from api.provider_list_sql import _address_zip5_filter, _provider_list_connection, _provider_list_parameters
 from db.tiger_models import Zip_zcta5
@@ -105,6 +113,7 @@ class NearbySqlQuery:
     search_provider_facts: bool = False
     search_has_entity_type_code: bool = False
     search_has_address_score: bool = False
+    plan_member_sql: str | None = None
 
     @property
     def search_extra_clause(self) -> str:
@@ -232,7 +241,7 @@ def _common_ctes(
     if nearby.search_provider_facts and plan_member_sql is not None and import_context.require_match:
         projected_plan_membership = plan_member_sql
         non_plan_clause, _ = nearby_extra_clauses(extra_filters, None, 0)
-        nearby = replace(nearby, extra_clause=non_plan_clause)
+        nearby = replace(nearby, extra_clause=non_plan_clause, plan_member_sql=None)
     native_cte = _native_eligible_geo_cte(
         nearby,
         projected_plan_membership=projected_plan_membership,
@@ -315,10 +324,26 @@ def build_nearby_page_edge_sql(nearby: NearbySqlQuery, *, legacy_page_clauses: t
         npi_column = "a.npi"
         geo_source = f"{nearby.search_table_sql or nearby.address_table_sql} AS a"
         filters += f"\n   AND {_provider_exists_sql('a.npi', provider_predicates)}"
+        scope_prefix = ""
     else:
-        npi_column, geo_source, filters = _native_geo_source(nearby)
+        scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = (
+            search_scope_cte(nearby) if on_search and nearby.search_provider_facts else ("", "", "", "", False)
+        )
+        if scope_cte:
+            scoped_nearby = replace(
+                nearby,
+                extra_clause=local_extra,
+                ilike_clause="" if clears_ilike else nearby.ilike_clause,
+                plan_member_sql=None,
+            )
+            npi_column, geo_source, filters = _native_geo_source(scoped_nearby)
+            filters += f"\n       AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
+            scope_prefix = f"WITH {scope_cte}\n"
+        else:
+            npi_column, geo_source, filters = _native_geo_source(nearby)
+            scope_prefix = ""
     distance = f"{_nearby_geography(nearby)} <-> {_GEO_CENTER}"
-    return f"""SELECT {distance} AS page_edge_meters
+    return f"""{scope_prefix}SELECT {distance} AS page_edge_meters
   FROM {geo_source}
  WHERE ST_DWithin({_nearby_geography(nearby)}, {_GEO_CENTER}, {_GEO_RADIUS} * :page_edge_share){filters}
    AND ({distance}, {npi_column}, a.address_key) > (
@@ -329,6 +354,46 @@ def build_nearby_page_edge_sql(nearby: NearbySqlQuery, *, legacy_page_clauses: t
 OFFSET :limit - 1 LIMIT 1"""
 
 
+def _projected_eligible_geo_cte(
+    nearby: NearbySqlQuery, *, spatial_first: bool, cursor_bounded: bool, radius: str
+) -> str | None:
+    """Return a materialized-scope eligible-geo CTE when provider_geo_search carries plan/name filters."""
+    scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = search_scope_cte(nearby)
+    if not scope_cte:
+        return None
+    if not (cursor_bounded and not clears_ilike):
+        scoped_nearby = replace(
+            nearby,
+            extra_clause=local_extra,
+            ilike_clause="" if clears_ilike else nearby.ilike_clause,
+            plan_member_sql=None,
+        )
+        _npi_column, geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
+        return projected_full_join_eligible_cte(
+            (scope_cte, scope_name, deferred_exists),
+            relation_name=_NATIVE_GEO_RELATION,
+            geo_source=geo_source,
+            filters=filters,
+            radius=radius,
+            row_keys=_address_row_key_columns(nearby.address_table_sql),
+            geography=_nearby_geography(nearby),
+            tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
+        )
+    scoped_nearby = replace(
+        nearby, extra_clause=local_extra, ilike_clause="" if clears_ilike else nearby.ilike_clause, plan_member_sql=None
+    )
+    npi_column, geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
+    filters += f"\n       AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
+    return _eligible_geo_cte_sql(
+        nearby,
+        npi_column=npi_column,
+        geo_source=geo_source,
+        filters=filters,
+        radius=radius,
+        preceding_ctes=f"{scope_cte},\n",
+    )
+
+
 def _native_eligible_geo_cte(
     nearby: NearbySqlQuery,
     *,
@@ -337,44 +402,69 @@ def _native_eligible_geo_cte(
     cursor_bounded: bool = False,
     defer_provider_checks: bool = False,
 ) -> str:
+    """Build the deduplicated eligible-address CTE for cursor and custom-import geo queries."""
     on_search = bool(nearby.search_table_sql)
+    # <-> is spherical while ST_DWithin is spheroidal: widen a bounded disc by more than their largest difference.
+    radius = f"LEAST({_GEO_RADIUS}, {_PAGE_EDGE} * 1.01)" if cursor_bounded else _GEO_RADIUS
+    if projected_plan_membership is None and on_search and nearby.search_provider_facts and not defer_provider_checks:
+        projected_cte = _projected_eligible_geo_cte(
+            nearby, spatial_first=spatial_first, cursor_bounded=cursor_bounded, radius=radius
+        )
+        if projected_cte is not None:
+            return projected_cte
     npi_column, geo_source, filters = _native_geo_source(
         nearby, spatial_first=spatial_first, defer_provider_checks=defer_provider_checks
     )
-    row_keys = _address_row_key_columns(nearby.address_table_sql)
-    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
-    geography = _nearby_geography(nearby)
-    center = _GEO_CENTER
-    # <-> is spherical while ST_DWithin is spheroidal: widen a bounded disc by more than their largest difference.
-    radius = f"LEAST({_GEO_RADIUS}, {_PAGE_EDGE} * 1.01)" if cursor_bounded else _GEO_RADIUS
     preceding_ctes = ""
     if projected_plan_membership is not None:
         if not on_search or not nearby.search_provider_facts:
             raise ValueError("plan membership prefilter requires a provider geo projection")
+        row_keys = _address_row_key_columns(nearby.address_table_sql)
         columns = ", ".join(f"a.{column}" for column in dict.fromkeys(("npi", "address_key", "geo", "type", *row_keys)))
         # Use PostGIS's index bound, then check exact distance only for plan members.
         preceding_ctes = f"""plan_member_npis AS MATERIALIZED ({projected_plan_membership}),
 bounding_members AS MATERIALIZED (
     SELECT {columns}
       FROM {geo_source}
-     WHERE {geography} && _ST_Expand({center}, {radius}){filters}
+     WHERE {_nearby_geography(nearby)} && _ST_Expand({_GEO_CENTER}, {radius}){filters}
        AND a.npi IN (SELECT npi FROM plan_member_npis)
 ),
 """
-        npi_column = "a.npi"
-        geo_source = "bounding_members AS a"
-        filters = ""
+        npi_column, geo_source, filters = "a.npi", "bounding_members AS a", ""
+    return _eligible_geo_cte_sql(
+        nearby,
+        npi_column=npi_column,
+        geo_source=geo_source,
+        filters=filters,
+        radius=radius,
+        preceding_ctes=preceding_ctes,
+    )
+
+
+def _eligible_geo_cte_sql(
+    nearby: NearbySqlQuery,
+    *,
+    npi_column: str,
+    geo_source: str,
+    filters: str,
+    radius: str,
+    preceding_ctes: str,
+) -> str:
+    """Render the standard DISTINCT ON eligible-address CTE."""
+    row_keys = _address_row_key_columns(nearby.address_table_sql)
+    address_key_columns = ",\n           ".join(f"a.{column} AS _geo_address_{column}" for column in row_keys)
+    geography = _nearby_geography(nearby)
     return f"""{preceding_ctes}{_NATIVE_GEO_RELATION} AS MATERIALIZED (
     SELECT DISTINCT ON ({npi_column}, a.address_key)
            {npi_column} AS npi_code,
            a.address_key,
-           {geography} <-> {center} AS cursor_distance_meters,
+           {geography} <-> {_GEO_CENTER} AS cursor_distance_meters,
            {address_key_columns}
       FROM {geo_source}
-     WHERE ST_DWithin({geography}, {center}, {radius}){filters}
+     WHERE ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}
      ORDER BY {npi_column} ASC,
               a.address_key ASC,
-              {geography} <-> {center} ASC,
+              {geography} <-> {_GEO_CENTER} ASC,
               CASE a.type
                   WHEN 'primary' THEN 0
                   WHEN 'practice' THEN 1
@@ -800,8 +890,11 @@ async def fetch_nearby_batch(
     and for the first page, one read of the whole radius serves the batch.
     """
     batch_parameters_by_name = dict(parameters_by_name)
+    use_bounded_continuation = is_requested_continuation and not (
+        nearby.search_provider_facts and bool(nearby.ilike_clause)
+    )
     edge_sql = build_nearby_page_edge_sql(nearby, legacy_page_clauses=page_options_by_name.get("legacy_page_clauses"))
-    for _attempt in range(_BOUNDED_CONTINUATION_ATTEMPTS if is_requested_continuation else 0):
+    for _attempt in range(_BOUNDED_CONTINUATION_ATTEMPTS if use_bounded_continuation else 0):
         central_meters = BOUNDED_CONTINUATION_RADIUS_SHARE * float(batch_parameters_by_name["radius"]) * 1609.34
         if batch_parameters_by_name["cursor_distance_meters"] > central_meters:
             break
@@ -936,6 +1029,24 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
                 defer_primary=can_defer_primary,
             )
     taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
+    total = (
+        "COUNT(*) FILTER (WHERE NOT a.shares_identity) "
+        "+ COUNT(DISTINCT (a.npi, a.address_key)) FILTER (WHERE a.shares_identity)"
+        if nearby.search_provider_facts
+        else "COUNT(DISTINCT (a.npi, a.address_key))"
+    )
+    if (
+        nearby.search_provider_facts
+        and strip_plan_membership_clause(nearby.search_extra_clause, nearby.plan_member_sql)[1]
+    ):
+        return projected_full_join_count_sql(
+            nearby,
+            taxonomy_where=taxonomy_where,
+            bbox_clause=bbox_clause,
+            total_expr=total,
+            search_geo_predicates=_search_geo_predicates,
+            search_npi_source=_search_npi_source,
+        )
     name_scope = name_filter = ""
     if nearby.search_provider_facts and nearby.ilike_clause and not _PROVIDER_COLUMN.search(nearby.search_extra_clause):
         # Let the trigram index select names once before matching projected offices.
@@ -946,12 +1057,6 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
         name_filter = "\n   AND a.npi IN (SELECT npi FROM matched_npis)"
         nearby = replace(nearby, ilike_clause="")
     predicates = _search_geo_predicates(nearby, taxonomy_where) + name_filter + "\n   " + bbox_clause
-    total = (
-        "COUNT(*) FILTER (WHERE NOT a.shares_identity) "
-        "+ COUNT(DISTINCT (a.npi, a.address_key)) FILTER (WHERE a.shares_identity)"
-        if nearby.search_provider_facts
-        else "COUNT(DISTINCT (a.npi, a.address_key))"
-    )
     return f"""{name_scope}SELECT {total} AS total_count
   FROM {nearby.search_table_sql} AS a{_search_npi_source(nearby)[1]}
  WHERE {predicates};"""
@@ -1006,12 +1111,30 @@ def _search_geo_predicates(nearby: NearbySqlQuery, taxonomy_where: str) -> str:
 def _native_search_page(nearby: NearbySqlQuery) -> str:
     """Limit physical search rows before hydrating wide provider/address records."""
     taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
+    scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = search_scope_cte(nearby)
+    if scope_cte and clears_ilike:
+        return projected_full_join_page_sql(
+            nearby,
+            (scope_cte, scope_name, local_extra, deferred_exists),
+            taxonomy_where=taxonomy_where,
+            search_geo_predicates=_search_geo_predicates,
+            hydrated_geo_cte=_hydrated_geo_cte,
+        )
+    scope_prefix = ""
     split = (
         _split_provider_filters(nearby.search_extra_clause, nearby.ilike_clause)
         if not nearby.search_provider_facts
         else None
     )
-    if split is not None:
+    if scope_cte:
+        scoped_nearby = replace(nearby, extra_clause=local_extra, plan_member_sql=None)
+        npi_column, npi_join = _search_npi_source(scoped_nearby)
+        predicates = (
+            _search_geo_predicates(scoped_nearby, taxonomy_where)
+            + f"\n   AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
+        )
+        scope_prefix = f"{scope_cte},\n"
+    elif split is not None:
         a_extra, provider_predicates = split
         npi_column, npi_join = "a.npi", ""
         predicates = (
@@ -1021,13 +1144,12 @@ def _native_search_page(nearby: NearbySqlQuery) -> str:
     else:
         npi_column, npi_join = _search_npi_source(nearby)
         predicates = _search_geo_predicates(nearby, taxonomy_where)
-    return f"""WITH page_geo AS MATERIALIZED (
+    return f"""WITH {scope_prefix}page_geo AS MATERIALIZED (
     SELECT {npi_column} AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-           a.geo <-> Geography(ST_MakePoint(CAST(:in_long AS double precision), CAST(:in_lat AS double precision)))
-               AS cursor_distance_meters
+           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
       FROM {nearby.search_table_sql} AS a{npi_join}
      WHERE {predicates}
-     ORDER BY a.geo <-> Geography(ST_MakePoint(CAST(:in_long AS double precision), CAST(:in_lat AS double precision))),
+     ORDER BY a.geo <-> {_GEO_CENTER},
               a.npi, a.address_key,
               CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
               a.location_key
