@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -304,8 +305,11 @@ class CompactResourceReader:
     token_json_by_id: Mapping[int, str]
     token_text_by_id: Mapping[int, str] | None = None
     native_verifier: Any | None = None
+    tokens_relation: str | None = None
+    max_cached_tokens: int = MAX_IN_MEMORY_REFERENCE_TOKENS
     _url_prefix_by_id: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
     _encoded_set_by_id: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
+    _cache_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     def has_native_verifier(self) -> bool:
         """Report whether a native Rust compact verifier is attached for this layout."""
@@ -667,6 +671,119 @@ class CompactResourceReader:
                 fallback_rows.append(assembled)
         return fallback_rows
 
+    def _record_token_ids(self, raw_record: Mapping[str, Any]) -> set[int]:
+        referenced_ids: set[int] = set()
+        if self.is_v2 and raw_record["url_restore_mask"]:
+            prefix_token_id = raw_record["url_prefix_token_id"]
+            if prefix_token_id is not None:
+                referenced_ids.add(prefix_token_id)
+        token_lists = (
+            (
+                raw_record["service_token_ids"] if raw_record["service_field_state"] == 2 else None,
+                raw_record["network_token_ids"] if raw_record["network_field_state"] == 2 else None,
+            )
+            if self.is_v2
+            else (raw_record["network_token_ids"] if raw_record["network_field_state"] == 2 else None,)
+        )
+        for token_ids in token_lists:
+            if token_ids:
+                referenced_ids.update(token_ids)
+        return referenced_ids
+
+    async def _fetch_token_subset(self, driver: Any, token_ids: list[int], chunk_size: int) -> dict[int, str]:
+        fetched_by_id: dict[int, str] = {}
+        step = max(1, chunk_size)
+        for start in range(0, len(token_ids), step):
+            token_entries = await driver.fetch(
+                f"SELECT token_id,reference_text FROM {self.tokens_relation} "
+                "WHERE dataset_id=$1 AND token_id=ANY($2::integer[])",
+                self.dataset_id,
+                token_ids[start : start + step],
+            )
+            for token_entry in token_entries:
+                fetched_by_id[token_entry["token_id"]] = _encode_json_value(token_entry["reference_text"])
+        return fetched_by_id
+
+    async def _assemble_oversized_row(
+        self, driver: Any, raw_record: Mapping[str, Any], row_token_ids: set[int], *, payload_key: str
+    ) -> dict[str, Any] | None:
+        chunk_cap = max(1, self.max_cached_tokens)
+        row_tokens_by_id = {
+            token_id: self.token_json_by_id[token_id] for token_id in row_token_ids if token_id in self.token_json_by_id
+        }
+        missing_ids = sorted(row_token_ids.difference(row_tokens_by_id))
+        if missing_ids:
+            row_tokens_by_id.update(await self._fetch_token_subset(driver, missing_ids, chunk_cap))
+        transient_reader = CompactResourceReader(
+            schema_name=self.schema_name,
+            resource_name=self.resource_name,
+            dataset_id=self.dataset_id,
+            is_v2=self.is_v2,
+            output_aliases=self.output_aliases,
+            body_blocks=self.body_blocks,
+            shared_bodies=self.shared_bodies,
+            reference_sets=self.reference_sets,
+            token_json_by_id=row_tokens_by_id,
+        )
+        return transient_reader.assemble_row(raw_record, payload_key=payload_key)
+
+    async def _flush_paged_subbatch(
+        self, driver: Any, subbatch_records: list[Any], subbatch_token_ids: set[int], *, payload_key: str
+    ) -> list[dict[str, Any]]:
+        cap = max(1, self.max_cached_tokens)
+        async with self._cache_lock:
+            missing_ids = sorted(subbatch_token_ids.difference(self.token_json_by_id))
+            if missing_ids:
+                if len(self.token_json_by_id) + len(missing_ids) > cap:
+                    self.token_json_by_id.clear()
+                    self._url_prefix_by_id.clear()
+                    self._encoded_set_by_id.clear()
+                    missing_ids = sorted(subbatch_token_ids)
+                fetched_by_id = await self._fetch_token_subset(driver, missing_ids, cap)
+                self.token_json_by_id.update(fetched_by_id)
+            return self.assemble_batch(subbatch_records, payload_key=payload_key)
+
+    async def _assemble_paged_batch(
+        self, driver: Any, raw_records: list[Any], *, payload_key: str
+    ) -> list[dict[str, Any]]:
+        if self.tokens_relation is None or not isinstance(self.token_json_by_id, dict):
+            return self.assemble_batch(raw_records, payload_key=payload_key)
+        cap = max(1, self.max_cached_tokens)
+        assembled_entries: list[dict[str, Any]] = []
+        pending_records: list[Any] = []
+        subbatch_token_ids: set[int] = set()
+        for raw_record in raw_records:
+            row_token_ids = self._record_token_ids(raw_record)
+            if len(row_token_ids) > cap:
+                if pending_records:
+                    assembled_entries.extend(
+                        await self._flush_paged_subbatch(
+                            driver, pending_records, subbatch_token_ids, payload_key=payload_key
+                        )
+                    )
+                    pending_records, subbatch_token_ids = [], set()
+                oversized_entry = await self._assemble_oversized_row(
+                    driver, raw_record, row_token_ids, payload_key=payload_key
+                )
+                if oversized_entry is not None:
+                    assembled_entries.append(oversized_entry)
+                continue
+            new_token_count = sum(1 for token_id in row_token_ids if token_id not in subbatch_token_ids)
+            if pending_records and len(subbatch_token_ids) + new_token_count > cap:
+                assembled_entries.extend(
+                    await self._flush_paged_subbatch(
+                        driver, pending_records, subbatch_token_ids, payload_key=payload_key
+                    )
+                )
+                pending_records, subbatch_token_ids = [], set()
+            pending_records.append(raw_record)
+            subbatch_token_ids.update(row_token_ids)
+        if pending_records:
+            assembled_entries.extend(
+                await self._flush_paged_subbatch(driver, pending_records, subbatch_token_ids, payload_key=payload_key)
+            )
+        return assembled_entries
+
     async def fetch_range_page(
         self,
         driver: Any,
@@ -683,7 +800,8 @@ class CompactResourceReader:
         )
         if raw_count == 0:
             return [], None, 0
-        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor_id, raw_count
+        assembled = await self._assemble_paged_batch(driver, raw_records, payload_key=payload_key)
+        return assembled, next_cursor_id, raw_count
 
     async def fetch_dataset_page(
         self,
@@ -698,7 +816,8 @@ class CompactResourceReader:
         raw_records, next_cursor, raw_count = await self.fetch_raw_dataset_page(driver, after_type, after_id, limit)
         if raw_count == 0:
             return [], None, 0
-        return self.assemble_batch(raw_records, payload_key=payload_key), next_cursor, raw_count
+        assembled = await self._assemble_paged_batch(driver, raw_records, payload_key=payload_key)
+        return assembled, next_cursor, raw_count
 
 
 def _native_compact_verifier_class() -> Any | None:
@@ -845,6 +964,7 @@ async def load_compact_resource_reader(
     max_tokens: int = MAX_IN_MEMORY_REFERENCE_TOKENS,
     batch_size: int = _TOKEN_LOAD_BATCH_SIZE,
     include_native_verifier: bool = False,
+    allow_paged_tokens: bool = False,
 ) -> CompactResourceReader | None:
     """Load an in-memory reference-token map and optional Rust compact verifier."""
     if not isinstance(binding_by_field, Mapping) or not hasattr(connection, "fetch"):
@@ -861,8 +981,13 @@ async def load_compact_resource_reader(
     token_json_by_id = await _fetch_token_json_by_id(
         connection, tokens_relation, dataset_id, max_tokens, batch_size, native_verifier=native_verifier
     )
+    paged_tokens_relation: str | None = None
     if token_json_by_id is None:
-        return None
+        if not allow_paged_tokens:
+            return None
+        token_json_by_id = {}
+        paged_tokens_relation = tokens_relation
+        native_verifier = None
     is_v2 = payload_format == compact_payload.COMPACT_V2_FORMAT
     sets_relation = storage_relation(schema_name, tables_by_root["resource_reference_sets"]["name"])
     if is_v2 and native_verifier is not None:
@@ -879,6 +1004,45 @@ async def load_compact_resource_reader(
         reference_sets=sets_relation,
         token_json_by_id=token_json_by_id,
         native_verifier=native_verifier,
+        tokens_relation=paged_tokens_relation,
+        max_cached_tokens=max_tokens,
+    )
+
+
+async def load_compact_edition_reader(
+    connection: Any,
+    schema_name: str,
+    dataset_id: str,
+    *,
+    max_tokens: int = MAX_IN_MEMORY_REFERENCE_TOKENS,
+    batch_size: int = _TOKEN_LOAD_BATCH_SIZE,
+) -> CompactResourceReader | None:
+    """Open a CompactResourceReader for a published compact edition, paging tokens when above cap."""
+    if not hasattr(connection, "fetchrow") or not hasattr(connection, "fetch"):
+        return None
+    from process.provider_directory_compact_edition import compact_edition_tables
+
+    tables = await compact_edition_tables(connection, schema_name)
+    if tables is None or tables.shared_bodies is None or tables.reference_tokens is None:
+        return None
+    tokens_relation = tables.relation("reference_tokens")
+    token_json_by_id = await _fetch_token_json_by_id(connection, tokens_relation, dataset_id, max_tokens, batch_size)
+    paged_tokens_relation: str | None = None
+    if token_json_by_id is None:
+        token_json_by_id = {}
+        paged_tokens_relation = tokens_relation
+    return CompactResourceReader(
+        schema_name=schema_name,
+        resource_name=generic_storage.RESOURCE,
+        dataset_id=dataset_id,
+        is_v2=tables.is_v2,
+        output_aliases=tables.relation("aliases"),
+        body_blocks=tables.relation("body_blocks"),
+        shared_bodies=tables.relation("shared_bodies"),
+        reference_sets=tables.relation("reference_sets"),
+        token_json_by_id=token_json_by_id,
+        tokens_relation=paged_tokens_relation,
+        max_cached_tokens=max_tokens,
     )
 
 
