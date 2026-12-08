@@ -342,3 +342,27 @@ async def test_verify_frozen_proof_descriptors_rejects_shard_drift(intake_case, 
             assert verified is None
         finally:
             await savepoint.rollback()
+
+
+@pytest.mark.asyncio
+async def test_validate_frozen_v2_aliases_materializes_block_counts(intake_case, monkeypatch):
+    """Frozen v2 alias anti-join materializes sb/pb block counts so TOAST bodies are not re-evaluated per alias."""
+    case, policy, document_by_field, _, _, _ = await _prepare_validated_frozen_case(
+        intake_case, monkeypatch, compact_v2.COMPACT_V2_FORMAT
+    )
+    output_tables = compact_completion._output_tables(policy, document_by_field)
+    query = compact_completion._v2_alias_check_sql(output_tables)
+    async with case.connection.transaction():
+        async with compact_v2._local_settings(
+            case.connection,
+            work_mem="256MB",
+            enable_nestloop="off",
+            enable_mergejoin="off",
+            max_parallel_workers_per_gather="4",
+        ):
+            plan_rows = await case.connection.fetch("EXPLAIN " + query, case.candidate.dataset_id)
+    plan_lines = [row[0] for row in plan_rows]
+    plan_text = "\n".join(plan_lines)
+    assert "CTE sb" in plan_text
+    assert "CTE pb" in plan_text
+    assert not any("Filter:" in line and "cardinality(" in line for line in plan_lines)
