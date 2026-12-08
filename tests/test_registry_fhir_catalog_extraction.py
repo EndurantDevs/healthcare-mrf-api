@@ -688,8 +688,10 @@ def test_witness_resource_id_allows_non_fhir_ascii_plan_ids_only():
         assert is_source_resource_id_for_kind("InsurancePlan", bad_id) is False
     for strict_kind in ("Organization", "Location", "Practitioner", "PractitionerRole", "OrganizationAffiliation"):
         assert is_source_resource_id_for_kind(strict_kind, "id-100") is True
+        assert is_source_resource_id_for_kind(strict_kind, "123_group_456") is True
         assert is_source_resource_id_for_kind(strict_kind, "p" * 256) is True
         assert is_source_resource_id_for_kind(strict_kind, "id-100`") is False
+        assert is_source_resource_id_for_kind(strict_kind, "id/100") is False
 
     origin = SimpleNamespace(
         dataset_id="ds-1",

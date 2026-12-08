@@ -242,19 +242,23 @@ async def test_reference_resource_identity_validation_survives_page_aggregation(
 @pytest.mark.asyncio
 async def test_reference_resource_identity_accepts_ascii_boundaries(reference_database):
     fixture = reference_database
-    resource_id = "Az09.-" + "x" * 250
+    resource_id = "Az09._-" + "x" * 249
+    underscore_id = "123_group_456"
     payload_hash = "0123456789abcdef" * 4
     await copy_resources(
         fixture,
-        [("dataset", "PractitionerRole", resource_id, payload_hash, '{"network_refs":["Organization/network"]}')],
+        [
+            ("dataset", "PractitionerRole", underscore_id, payload_hash, '{"network_refs":["Organization/network"]}'),
+            ("dataset", "PractitionerRole", resource_id, payload_hash, '{"network_refs":["Organization/network"]}'),
+        ],
     )
     async with fixture.connection.transaction(isolation="repeatable_read"):
         async with rollup.staged_fhir_catalog_references(
             fixture.connection, schema_name=fixture.schema, dataset_id="dataset"
         ) as stage:
             edges = [edge async for batch in stage.iter_batches() for edge in batch]
-            assert len(edges) == 1 and stage.accounting.source_rows == stage.accounting.reference_rows == 1
-            assert (edges[0].edge.owner_resource_id, edges[0].edge.source_hash) == (resource_id, payload_hash)
+            assert len(edges) == 1 and stage.accounting.source_rows == stage.accounting.reference_rows == 2
+            assert (edges[0].edge.owner_resource_id, edges[0].edge.source_hash) == (underscore_id, payload_hash)
 
 
 @pytest.mark.asyncio

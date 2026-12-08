@@ -694,6 +694,7 @@ fn retained_capture_allows_non_fhir_ascii_insurance_plan_ids_only() {
         ("InsurancePlan", "plan_100", true),
         ("InsurancePlan", "plan/100", false),
         ("InsurancePlan", "plan\n100", false),
+        ("PractitionerRole", "123_group_456", true),
         ("Practitioner", "prac-100`", false),
         ("Organization", "org-100`", false),
     ] {
