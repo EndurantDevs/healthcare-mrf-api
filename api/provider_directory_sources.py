@@ -23,8 +23,12 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
+from process import motivhealth_directory_integration as motivhealth_directory
+from process import mpcn_directory_integration as mpcn_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
+from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
+from process import prime_health_services_directory_integration as prime_health_services_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
@@ -287,6 +291,30 @@ _LOCATOR_SOURCE_SPECS = (
         "vba-vision",
         "VBA Vision",
         "Vision Benefits of America provider directory covering the nationwide VBA Vision Network across clinicians and optical retail locations.",
+    ),
+    (
+        mpcn_directory,
+        "mpcn",
+        "Mississippi Physicians Care Network (MPCN)",
+        "Regional medical provider directory covering Full MPCN Network, MPCN Practitioner/Ancillary ONLY Network, and First Choice High Performance Network (HPN).",
+    ),
+    (
+        motivhealth_directory,
+        "motivhealth",
+        "MotivHealth Insurance Company",
+        "Regional medical provider directory covering Motiv Network, Wasatch Network, Wasatch Plus Network, and Custom Health Solutions.",
+    ),
+    (
+        parkview_signature_care_directory,
+        "parkview-signature-care",
+        "Parkview Signature Care",
+        "Regional medical provider directory covering Parkview Signature Care PPO and Parkview Signature Care EPO.",
+    ),
+    (
+        prime_health_services_directory,
+        "prime-health-services",
+        "Prime Health Services",
+        "National PPO provider directory covering Group Health, Workers Compensation, Auto Liability, Texas HCN, and Health2Business PON networks.",
     ),
 )
 
