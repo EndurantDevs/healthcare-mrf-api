@@ -22,8 +22,12 @@ from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
 from process import guardian_directory_integration as guardian_directory
+from process import motivhealth_directory_integration as motivhealth_directory
+from process import mpcn_directory_integration as mpcn_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
+from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
+from process import prime_health_services_directory_integration as prime_health_services_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_allcare as allcare
 from process import provider_directory_alliant as alliant
@@ -649,6 +653,10 @@ def requires_verified_session(directory, source_record):
         or nysdoh_pnds_directory.is_source(source_record)
         or cec_vision_directory.is_source(source_record)
         or willamette_dental_directory.is_source(source_record)
+        or mpcn_directory.is_source(source_record)
+        or motivhealth_directory.is_source(source_record)
+        or parkview_signature_care_directory.is_source(source_record)
+        or prime_health_services_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -817,6 +825,10 @@ LOCATOR_ADAPTERS = (
     cec_vision_directory,
     willamette_dental_directory,
     vba_vision_directory,
+    mpcn_directory,
+    motivhealth_directory,
+    parkview_signature_care_directory,
+    prime_health_services_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))

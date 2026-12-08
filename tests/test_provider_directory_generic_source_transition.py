@@ -23,8 +23,12 @@ from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
 from process import first_health_directory_capture as first_health
 from process import guardian_directory_capture as guardian
+from process import motivhealth_directory_capture as motivhealth
+from process import mpcn_directory_capture as mpcn
 from process import nomi_directory_capture as nomi
 from process import nysdoh_pnds_directory_capture as nysdoh_pnds
+from process import parkview_signature_care_directory_capture as parkview_signature_care
+from process import prime_health_services_directory_capture as prime_health_services
 from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_policy as policy_module
 from process import provider_directory_generic_source_storage as storage
@@ -2086,6 +2090,10 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         cec_vision,
         willamette_dental,
         vba_vision,
+        mpcn,
+        motivhealth,
+        parkview_signature_care,
+        prime_health_services,
     ],
     ids=[
         "generic",
@@ -2107,6 +2115,10 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "cec_vision",
         "willamette_dental",
         "vba_vision",
+        "mpcn",
+        "motivhealth",
+        "parkview_signature_care",
+        "prime_health_services",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):
