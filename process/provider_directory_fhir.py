@@ -5346,34 +5346,7 @@ def _centene_provider_directory_override(seed_row_by_field: dict[str, Any]) -> d
     )
     if not should_override:
         return None
-    return {
-        "api_base": CENTENE_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": CENTENE_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "endpoints": _source_override_endpoint_fields(CENTENE_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "centene_iopc_pd_providerdirectory",
-            "provider_directory_override_reason": (
-                "Centene's partner portal catalog publishes the concrete public FHIR Provider Directory "
-                "production host and path; seed rows can point at the portal API catalog page instead."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": CENTENE_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_catalog_url": CENTENE_PARTNER_PORTAL_APIS_URL,
-            "provider_directory_confirmed_doc_url": CENTENE_PROVIDER_DIRECTORY_DOC_URL,
-            "provider_directory_replaces_stale_generic_api_bases": [CENTENE_STALE_GENERIC_BASE],
-            "provider_directory_special_case_california_base": CENTENE_PROVIDER_DIRECTORY_CALIFORNIA_BASE,
-            "provider_directory_resource_probe_caveat": (
-                "Official Centene documentation publishes this Provider Directory base, but live "
-                "metadata/resource probes can return CloudFront HTTP 403 from non-allowlisted networks; "
-                "normal probe validation still gates resource import."
-            ),
-            "provider_directory_coverage_mode": "probe_only",
-            "provider_directory_fully_enumerable_resources": [],
-            "provider_directory_blocked_reason": (PROVIDER_DIRECTORY_PROBE_ONLY_BLOCKED_REASON),
-        },
-    }
+    return source_selection.centene.seed_override(sys.modules[__name__], seed_row_by_field)
 
 
 def _amerihealth_caritas_api_plan_code(api_base: str | None) -> str | None:

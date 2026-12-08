@@ -258,6 +258,7 @@ async def import_resources_with_source_session(directory, source_records, rest_p
                     anthem.request_concurrency(directory, source_records),
                     bcbs_mi.request_concurrency(directory, source_records),
                     directory.source_selection.blue_shield_ca.request_concurrency(directory, source_records),
+                    directory.source_selection.centene.request_concurrency(directory, source_records),
                     directory.source_selection.medica.request_concurrency(directory, source_records),
                     directory.source_selection.paramount.request_concurrency(directory, source_records),
                     directory.source_selection.subject_token_fhir.request_concurrency(directory, source_records),

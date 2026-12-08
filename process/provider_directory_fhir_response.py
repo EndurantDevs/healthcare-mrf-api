@@ -696,6 +696,7 @@ def _request_slots_type(directory, source_record, url):
         or directory._is_url_within_api_base(url, directory.source_selection.medica.API_BASE)
         or directory._is_url_within_api_base(url, directory.source_selection.paramount.API_BASE)
         or directory._is_url_within_api_base(url, directory.source_selection.blue_shield_ca.API_BASE)
+        or directory._is_url_within_api_base(url, directory.source_selection.centene.API_BASE)
         or directory.source_selection.subject_token_fhir.is_request_url(directory, url)
     ):
         return _BcbsMiRequestSlots
