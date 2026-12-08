@@ -47,7 +47,7 @@ pub fn is_fhir_id(text: &str) -> bool {
 }
 
 pub fn is_source_resource_id(text: &str) -> bool {
-    (1..=256).contains(&text.len()) && id_bytes(text)
+    (1..=256).contains(&text.len()) && source_id_bytes(text)
 }
 
 /// Validate stored witness row ids, allowing printable non-slash ASCII InsurancePlan ids up to 256 bytes.
@@ -65,6 +65,11 @@ pub fn is_source_resource_id_for_kind(kind: &str, text: &str) -> bool {
 fn id_bytes(text: &str) -> bool {
     text.bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+fn source_id_bytes(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn exact_source_text(text: &str, maximum: usize) -> bool {
@@ -360,8 +365,7 @@ pub fn fold_stored_resource_roots_page(
     let mut families: BTreeMap<String, (Vec<u8>, usize)> = BTreeMap::new();
     let mut line = Vec::with_capacity(128);
     for (index, &(kind, identity, stored_hash)) in rows.iter().enumerate() {
-        let valid_identity = is_fhir_id(identity)
-            || (kind == "InsurancePlan" && is_source_resource_id_for_kind(kind, identity));
+        let valid_identity = is_source_resource_id_for_kind(kind, identity);
         if !kind.is_ascii()
             || !allowed_kinds.contains(kind)
             || !valid_identity
@@ -584,5 +588,34 @@ mod tests {
             fold_stored_resource_roots_page(&[("Organization", "org-100`", &hash)], &allowed)
                 .is_err()
         );
+
+        let role_id = "123_group_456";
+        assert!(!is_fhir_id(role_id));
+        assert!(is_source_resource_id(role_id));
+        assert!(is_source_resource_id_for_kind("PractitionerRole", role_id));
+        let role_allowed = BTreeSet::from(["PractitionerRole".to_owned()]);
+        let role_options = WitnessValidationOptions {
+            allowed_kinds: Some(&role_allowed),
+            ..options
+        };
+        let role_rows = [WitnessPageRow {
+            dataset_id: "ds-1",
+            resource_type: "PractitionerRole",
+            resource_id: role_id,
+            payload_hash: &hash,
+            payload_json: r#"{"resource_id":"123_group_456"}"#,
+            acquired_resource_sha256: None,
+        }];
+        let role_summary = validate_witness_page(&role_rows, &role_options).unwrap();
+        assert_eq!(role_summary.last_type, "PractitionerRole");
+        assert_eq!(role_summary.last_id, role_id);
+        let (role_root, role_families) =
+            fold_stored_resource_roots_page(&[("PractitionerRole", role_id, &hash)], &role_allowed)
+                .unwrap();
+        assert_eq!(
+            String::from_utf8(role_root).unwrap(),
+            format!("[\"PractitionerRole\",\"{role_id}\",\"{hash}\"]")
+        );
+        assert_eq!(role_families["PractitionerRole"].1, 1);
     }
 }

@@ -81,7 +81,7 @@ fn streaming_capture_produces_all_eight_tables_in_single_pass() {
         make_row("Practitioner", "prac-1", HASH_A, &prac_json),
         make_row(
             "PractitionerRole",
-            "role-1",
+            "123_group_456",
             HASH_A,
             r#"{"active":true,"practitioner_ref":"https://example.org/fhir/Practitioner/prac-1","network_refs":["Organization/org-net"],"location_refs":["Location/loc-1","Location/loc-inactive"],"period_start":"2026-02-01"}"#,
         ),

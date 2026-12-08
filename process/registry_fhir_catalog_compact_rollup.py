@@ -6,7 +6,7 @@ import json
 from process.provider_directory_compact_edition import compact_edition_tables
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
-_VALID_RESOURCE_ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"
+_VALID_RESOURCE_ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
 _VALID_HEX_CHARS = "0123456789abcdef"
 
 _COMPACT_V2_ROLLUP_SQL = (

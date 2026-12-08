@@ -275,7 +275,7 @@ impl NetworkValidationSampler {
         }
         for (kind, id, references) in rows {
             let index = role_index(kind)?;
-            if !identity(id) {
+            if !crate::fhir_witness_page::is_source_resource_id(id) {
                 return Err(ERROR);
             }
             let references: serde_json::Value =
@@ -498,6 +498,17 @@ mod tests {
                 .push_source_batch(&[(kind, id, "null")])
                 .is_err());
         }
+        let mut underscore = sampler("source-role-witness", 2);
+        underscore
+            .push_source_batch(&[("PractitionerRole", "123_group_456", "[\"Organization/a\"]")])
+            .unwrap();
+        assert_eq!(
+            underscore.selected_rows("a").unwrap(),
+            vec![vec![
+                "PractitionerRole".to_string(),
+                "123_group_456".to_string()
+            ]]
+        );
     }
 
     #[test]

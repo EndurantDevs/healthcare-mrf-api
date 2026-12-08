@@ -32,7 +32,7 @@ def _compact_rollup_fixture_rows():
     return [
         _role_record(
             "PractitionerRole",
-            "role-001",
+            "123_group_001",
             network_refs=["Organization/net-b", "Organization/net-a", "Organization/net-b"],
         ),
         _role_record(

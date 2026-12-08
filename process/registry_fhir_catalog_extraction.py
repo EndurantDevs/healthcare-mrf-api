@@ -15,8 +15,8 @@ DEFAULT_BYTES = 8 * 1024 * 1024
 RESOURCE_TYPES = ("InsurancePlan", "Organization", "OrganizationAffiliation", "PractitionerRole")
 PROFILES = ("raw_fhir", "published_normalized", "retained_normalized")
 _FHIR_ID = re.compile(r"[A-Za-z0-9.-]{1,64}\Z")
-# Source rows keep publisher ids up to their 256-character column; some exceed FHIR's 64-character limit.
-SOURCE_RESOURCE_ID = re.compile(r"[A-Za-z0-9.-]{1,256}\Z")
+# Source rows keep publisher ids up to their 256-character column; some exceed 64 chars or contain underscores.
+SOURCE_RESOURCE_ID = re.compile(r"[A-Za-z0-9._-]{1,256}\Z")
 
 
 def is_source_resource_id_for_kind(resource_type, resource_id):

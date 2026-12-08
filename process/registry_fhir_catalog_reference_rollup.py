@@ -132,7 +132,7 @@ _PAGE_SQL = """WITH page AS (
  SELECT count(*)::bigint AS source_rows,coalesce(sum(source_bytes),0)::bigint AS source_bytes,
  count(*) FILTER(WHERE refs IS NULL OR refs='null'::jsonb OR refs='[]'::jsonb)::bigint AS without_refs,
  count(*) FILTER(WHERE source_bytes>$6 OR resource_id IS NULL OR length(resource_id) NOT BETWEEN 1 AND 256
-   OR resource_id ~ '[^A-Za-z0-9.-]'
+   OR resource_id ~ '[^A-Za-z0-9._-]'
    OR payload_kind IS DISTINCT FROM 'object'
    OR length(payload_hash)<>64 OR payload_hash ~ '[^0-9a-f]' OR payload_hash IS NULL
    OR (raw_refs IS NOT NULL AND raw_refs<>'null'::jsonb AND jsonb_typeof(raw_refs)<>'array'))::bigint AS invalid_rows,
