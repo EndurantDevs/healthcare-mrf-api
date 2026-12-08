@@ -29,6 +29,7 @@ from process import principal_directory_integration as principal_directory
 from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
+from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
@@ -273,6 +274,12 @@ _LOCATOR_SOURCE_SPECS = (
         "cec-vision",
         "Community Eye Care (CEC)",
         "National vision provider directory covering independent clinicians and retail optical chains.",
+    ),
+    (
+        trilogy_directory,
+        "trilogy",
+        "Trilogy Health Solutions",
+        "Multi-network provider directory covering Trilogy Health Networks, EverPointe, Upward, and Trilogy Works Network.",
     ),
 )
 

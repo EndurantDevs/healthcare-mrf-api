@@ -19,6 +19,7 @@ from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
+from process import trilogy_directory_capture as trilogy
 from process import truassure_dental_directory_capture as truassure_dental
 from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process import unum_vision_directory_capture as unum_vision
@@ -49,6 +50,7 @@ def retry_locator(checkpoint):
         principal,
         nysdoh_pnds,
         cec_vision,
+        trilogy,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)

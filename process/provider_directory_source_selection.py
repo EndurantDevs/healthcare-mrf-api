@@ -72,6 +72,7 @@ from process import provider_directory_upmc as upmc
 from process import provider_directory_upmc_bulk as upmc_bulk
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
+from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
@@ -641,6 +642,7 @@ def requires_verified_session(directory, source_record):
         or principal_directory.is_source(source_record)
         or nysdoh_pnds_directory.is_source(source_record)
         or cec_vision_directory.is_source(source_record)
+        or trilogy_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -807,6 +809,7 @@ LOCATOR_ADAPTERS = (
     principal_directory,
     nysdoh_pnds_directory,
     cec_vision_directory,
+    trilogy_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
