@@ -52,6 +52,7 @@ _EXPECTED_ENTRIES_BY_SOURCE_ID = {
     "pdfhir_fe28faee8697d32d26fb5851": "mmm-medicare-advantage",
     "pdfhir_268b82b02ce9e6079f1b66df": "mmm-multihealth-medicaid",
     "pdfhir_b754385efb92555b6aa885ca": "priority-health",
+    "pdfhir_a34623fe8b4e8c49c0bb2029": "providence-health-plan",
     "pdfhir_e3d82f2cd0a10ab4463dbdda": "simpra-advantage",
     "pdfhir_c8297209210c66b95b33e10e": "south-country",
     "pdfhir_08822e1bf5263f3dd5a3d4ce": "the-health-plan",

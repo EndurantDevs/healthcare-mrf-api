@@ -61,6 +61,7 @@ from process import provider_directory_paramount as paramount
 from process import provider_directory_patrius_health as patrius_health
 from process import provider_directory_premera as premera
 from process import provider_directory_priority_health as priority_health
+from process import provider_directory_providence_health_plan as providence_health_plan
 from process import provider_directory_sentara_avmed as sentara_avmed
 from process import provider_directory_subject_token_fhir as subject_token_fhir
 from process import provider_directory_summacare as summacare
@@ -137,6 +138,7 @@ BCBS_CHECKPOINT_API_BASES = (
     uphp.API_BASE,
     nhpri.API_BASE,
     patrius_health.API_BASE,
+    providence_health_plan.API_BASE,
     medmutual.API_BASE,
     upmc.API_BASE,
     premera.API_BASE,
@@ -225,6 +227,7 @@ def full_refresh_page_counts(directory):
         uphp.API_BASE: uphp.PAGE_COUNT,
         nhpri.API_BASE: nhpri.PAGE_COUNT,
         patrius_health.API_BASE: patrius_health.PAGE_COUNT,
+        providence_health_plan.API_BASE: providence_health_plan.PAGE_COUNT,
         medmutual.API_BASE: medmutual.PAGE_COUNT,
         upmc.API_BASE: upmc.PAGE_COUNT,
         premera.API_BASE: premera.PAGE_COUNT,
@@ -282,7 +285,9 @@ def resource_timeout_mins(directory):
             for resource_type in directory.selecthealth.RESOURCES
         },
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
-        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc, patrius_health, bcbs_idaho, centene),
+        **_module_timeout_mins(
+            summacare, sentara_avmed, paramount, blue_kc, patrius_health, bcbs_idaho, centene, providence_health_plan
+        ),
         **_module_timeout_mins(
             blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
         ),

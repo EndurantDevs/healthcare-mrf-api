@@ -1860,6 +1860,19 @@ opaque-cursor census reconciliation across its seven populated collections
 `InsurancePlan` carry native Plan-Net network references to a typed
 `plannet-Network` Organization, so no source-specific normalization is applied.
 
+The Providence Health Plan (`providence-health-plan`) public PH TECH HAPI FHIR
+R4 directory uses gzipped 1000-row pages across its eight declared collections
+(`R8`), server-issued root-path `_getpages` continuations with durable
+checkpoints, shared 0.05-second pacing, and 4-way collection scan concurrency
+across its seven populated collections (`InsurancePlan`, `PractitionerRole`,
+`Practitioner`, `Organization`, `Location`, `OrganizationAffiliation`, and
+`Endpoint`) and empty `HealthcareService` collection. `PractitionerRole`,
+`OrganizationAffiliation`, and `InsurancePlan` carry native Plan-Net network
+references to typed `plannet-Network` Organizations, and
+`OrganizationAffiliation` populates `organization` without
+`participatingOrganization` so typed FHIR graph projection applies the
+primary-organization affiliation fallback.
+
 The public Blue Shield of California and Promise Health Plan Plan-Net FHIR R4
 directory (`blue-shield-ca`) covers all eight populated collections (`R8`) using
 gzipped 100-row pages over stateless `_getpages`/`_pageId` JWE continuation

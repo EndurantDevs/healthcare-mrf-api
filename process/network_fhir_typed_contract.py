@@ -16,6 +16,9 @@ from process.provider_directory_communitycare_ok import (
     SOURCE_IDS as COMMUNITYCARE_OK_PROVIDER_DIRECTORY_SOURCE_IDS,
 )
 from process.provider_directory_priority_health import SOURCE_ID as PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID
+from process.provider_directory_providence_health_plan import (
+    SOURCE_ID as PROVIDENCE_HEALTH_PLAN_PROVIDER_DIRECTORY_SOURCE_ID,
+)
 from process.provider_directory_uphp import SOURCE_ID as UPHP_DSNP_PROVIDER_DIRECTORY_SOURCE_ID
 
 POLICY = "fhir-direct-network-office-v3"
@@ -35,6 +38,7 @@ PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
         BLUE_SHIELD_CA_PROVIDER_DIRECTORY_SOURCE_ID,
         *COMMUNITYCARE_OK_PROVIDER_DIRECTORY_SOURCE_IDS,
         PRIORITY_HEALTH_PROVIDER_DIRECTORY_SOURCE_ID,
+        PROVIDENCE_HEALTH_PLAN_PROVIDER_DIRECTORY_SOURCE_ID,
         UPHP_DSNP_PROVIDER_DIRECTORY_SOURCE_ID,
         "pdfhir_1eed5b7129942590a5c9b5cb",  # advanced-health
         "pdfhir_c8ddf7fb760b7e5b87e592c3",  # bcbs-north-carolina
