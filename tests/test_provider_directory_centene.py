@@ -145,7 +145,7 @@ def _make_partition_request(
     row_batch_handler: Any = None,
 ) -> centene_partition.CentenePartitionRequest:
     resume_plan_by_field = {
-        "kind": "centene_time_bisect_v1",
+        "kind": centene_partition._PLAN_KIND,
         "resource_type": resource_type,
         "start_ms": start_ms,
         "end_ms": end_ms,
@@ -181,6 +181,9 @@ def test_centene_supplemental_seed_and_manifest_identity():
     root = Path(__file__).resolve().parents[1]
     supplemental = json.loads((root / "specs/provider_directory_supplemental_sources.json").read_text(encoding="utf-8"))
     seed_row = next(entry for entry in supplemental if entry.get("id") == "centene-public-provider-directory")
+    assert seed_row["metadata_json"]["provider_directory_expected_nonempty_resources"] == list(
+        centene.EXPECTED_NONEMPTY_RESOURCES
+    )
     source_row = directory._source_row_from_seed(seed_row)
 
     assert source_row["source_id"] == centene.SOURCE_ID
@@ -191,6 +194,9 @@ def test_centene_supplemental_seed_and_manifest_identity():
     assert source_row["metadata_json"]["provider_directory_coverage_mode"] == "carrier_directory"
     assert source_row["metadata_json"]["provider_directory_resource_scan_concurrency"] == 1
     assert source_row["metadata_json"]["provider_directory_resource_fetch_order"] == list(centene.FETCH_ORDER)
+    assert source_row["metadata_json"]["provider_directory_expected_nonempty_resources"] == list(
+        centene.EXPECTED_NONEMPTY_RESOURCES
+    )
     directory._attach_provider_directory_endpoint_ids([source_row])
     assert source_row["endpoint_id"] == centene.ENDPOINT_ID
 
@@ -343,15 +349,27 @@ def test_centene_normalize_strips_valueless_stubs_and_quarantines_bad_npi():
 
 
 def test_centene_initial_intervals_cover_full_range_without_gaps():
-    """Verify initial bisection intervals form an exact contiguous partition in LIFO stack order."""
-    now = datetime.datetime(2026, 12, 8, 12, 0, tzinfo=datetime.UTC)
-    end_ms, interval_stack = centene_partition.build_initial_intervals(now_utc=now)
+    """Verify latest-edition intervals cover the current snapshot contiguously without historical years."""
+    now_2026 = datetime.datetime(2026, 12, 8, 12, 0, tzinfo=datetime.UTC)
+    end_ms, interval_stack = centene_partition.build_initial_intervals(now_utc=now_2026, resource_type="Organization")
     chronological_intervals = list(reversed(interval_stack))
     assert chronological_intervals[0][0] == centene.START_EPOCH_MS
     assert chronological_intervals[-1][1] == end_ms
     for prev, curr in zip(chronological_intervals, chronological_intervals[1:], strict=False):
         assert prev[1] == curr[0]
         assert prev[0] < prev[1]
+
+    _ip_end, ip_stack = centene_partition.build_initial_intervals(now_utc=now_2026, resource_type="InsurancePlan")
+    assert len(ip_stack) <= 13
+    assert ip_stack[-1][0] == centene.START_EPOCH_MS
+
+    # Q1 rollover in 2027 retains 2026; Q2+ advances cleanly to 2027-01-01.
+    assert centene_partition.current_snapshot_start_ms(
+        now_utc=datetime.datetime(2027, 1, 15, 0, 0, tzinfo=datetime.UTC)
+    ) == centene.parse_last_updated_ms("2026-01-01T00:00:00.000Z")
+    assert centene_partition.current_snapshot_start_ms(
+        now_utc=datetime.datetime(2027, 6, 1, 0, 0, tzinfo=datetime.UTC)
+    ) == centene.parse_last_updated_ms("2027-01-01T00:00:00.000Z")
 
 
 def test_centene_proxy_headers_slots_and_latest_observation_wiring():
@@ -374,7 +392,7 @@ def test_centene_proxy_headers_slots_and_latest_observation_wiring():
 
 @pytest.mark.asyncio
 async def test_centene_partition_runner_bisects_recovers_bleed_and_handles_mhn_self_loop(monkeypatch):
-    """Bisect dense windows, recover from server bleed, and terminate self-looping next cursors."""
+    """Advance keyset cursor, recover from genuine entry bleed, and terminate self-looping next cursors."""
     centene_partition.clear_runtimes()
     monkeypatch.setattr(centene, "LEAF_SPLIT_THRESHOLD", 2)
     monkeypatch.setenv(centene.CONCURRENCY_ENV, "2")
@@ -386,7 +404,7 @@ async def test_centene_partition_runner_bisects_recovers_bleed_and_handles_mhn_s
         _synthetic_org("org-b", centene.format_utc_ms(window_start_ms + 1_500)),
         _synthetic_org("org-c", centene.format_utc_ms(window_start_ms + 2_500)),
     ]
-    flags_by_key = {"bleed": False}
+    flags_by_key = {"entry_bleed": False, "self_loop_hit": False}
 
     async def _fake_fetch(_src: Any, url: str, *, timeout: int):
         del timeout
@@ -396,20 +414,16 @@ async def test_centene_partition_runner_bisects_recovers_bleed_and_handles_mhn_s
             for rec in org_records
             if ge_ms <= (centene.parse_last_updated_ms(rec["meta"]["lastUpdated"]) or -1) < lt_ms
         ]
-        if not flags_by_key["bleed"] and ge_ms == window_start_ms and lt_ms == window_start_ms + 2_000:
-            flags_by_key["bleed"] = True
-            return (
-                200,
-                _bundle(
-                    centene.build_window_url("Organization", window_start_ms + 90_000, window_start_ms + 95_000), []
-                ),
-                None,
-                5,
-            )
-        if ge_ms == window_start_ms + 2_000 and lt_ms == window_end_ms:
+        if not flags_by_key["entry_bleed"] and ge_ms == window_start_ms and lt_ms == window_end_ms:
+            flags_by_key["entry_bleed"] = True
+            wrong_ts = centene.format_utc_ms(window_start_ms + 90_000)
+            return 200, _bundle(url, [_synthetic_org("bleed-org", wrong_ts)]), None, 5
+        if ge_ms == window_start_ms + 2_500 and lt_ms == window_start_ms + 2_501:
+            if "_next=loop" in url:
+                flags_by_key["self_loop_hit"] = True
             next_u = f"{centene.build_window_url('Organization', ge_ms, lt_ms)}&_next=loop&_page=2"
             return 200, _bundle(url, matched_records, next_url=next_u), None, 5
-        return 200, _bundle(url, matched_records), None, 5
+        return 200, _bundle(url, matched_records[:2]), None, 5
 
     checkpoint_records: list[dict[str, Any]] = []
     written_ids: list[str] = []
@@ -428,10 +442,273 @@ async def test_centene_partition_runner_bisects_recovers_bleed_and_handles_mhn_s
         row_batch_handler=_row_handler,
     )
     fetch_result = await centene_partition.CentenePartitionRunner(fake_dir, request).fetch_partitioned_rows()
-    assert (fetch_result.complete, fetch_result.error, flags_by_key["bleed"]) == (True, None, True)
+    assert (fetch_result.complete, fetch_result.error, flags_by_key["entry_bleed"]) == (True, None, True)
     assert sorted(written_ids) == ["org-a", "org-b", "org-c"]
     final_plan = checkpoint_records[-1]["completeness"][centene.PARTITION_PLAN_KEY]
     assert (final_plan["pending"], final_plan["bleed_retries"], checkpoint_records[-1]["next_url"]) == ([], 1, None)
+
+
+@pytest.mark.asyncio
+async def test_centene_partition_runner_terminates_1ms_self_loop():
+    """Verify a 1ms slice with a self-looping cursor fetches page 2 and terminates cleanly."""
+    centene_partition.clear_runtimes()
+    instant_ms = centene.parse_last_updated_ms("2026-12-07T00:00:02.500Z")
+    assert instant_ms is not None
+    org_c = _synthetic_org("org-c", centene.format_utc_ms(instant_ms))
+    flags_by_key = {"self_loop_hit": False}
+
+    async def _loop_fetch(_src: Any, url: str, *, timeout: int):
+        del timeout
+        if "_next=loop" in url:
+            flags_by_key["self_loop_hit"] = True
+        next_u = f"{centene.build_window_url('Organization', instant_ms, instant_ms + 1)}&_next=loop&_page=2"
+        return 200, _bundle(url, [org_c], next_url=next_u), None, 5
+
+    loop_request = _make_partition_request(
+        "Organization", directory.ProviderDirectoryOrganization, instant_ms, instant_ms + 1, run_id="run-1-loop"
+    )
+    loop_result = await centene_partition.CentenePartitionRunner(
+        _make_fake_directory(_loop_fetch, []), loop_request
+    ).fetch_partitioned_rows()
+    assert (loop_result.complete, flags_by_key["self_loop_hit"]) == (True, True)
+    assert [parsed_row["resource_id"] for parsed_row in loop_result.rows] == ["org-c"]
+
+
+@pytest.mark.asyncio
+async def test_centene_keyset_advances_past_sub_threshold_truncated_pages_without_has_next(monkeypatch):
+    """Capture all rows when Centene returns <150 post-filtered rows with has_next=False."""
+    centene_partition.clear_runtimes()
+    monkeypatch.setattr(centene, "LEAF_SPLIT_THRESHOLD", 150)
+    window_start_ms = centene.parse_last_updated_ms("2026-07-01T00:00:00.000Z")
+    assert window_start_ms is not None
+    window_end_ms = window_start_ms + 60_000
+    all_orgs = [
+        _synthetic_org(f"org-{idx}", centene.format_utc_ms(window_start_ms + idx * 5_000)) for idx in range(1, 7)
+    ]
+
+    async def _truncated_fetch(_src: Any, url: str, *, timeout: int):
+        del timeout
+        ge_ms, lt_ms = _parse_window_bounds(url)
+        matched_orgs = [
+            rec
+            for rec in all_orgs
+            if ge_ms <= (centene.parse_last_updated_ms(rec["meta"]["lastUpdated"]) or -1) < lt_ms
+        ]
+        # Simulate post-filtering returning only 2 visible rows and dropping link[next].
+        return 200, _bundle(url, matched_orgs[:2]), None, 5
+
+    fake_dir = _make_fake_directory(_truncated_fetch, [])
+    request = _make_partition_request(
+        "Organization", directory.ProviderDirectoryOrganization, window_start_ms, window_end_ms, run_id="run-trunc"
+    )
+    fetch_result = await centene_partition.CentenePartitionRunner(fake_dir, request).fetch_partitioned_rows()
+    assert fetch_result.complete is True
+    assert sorted(parsed_row["resource_id"] for parsed_row in fetch_result.rows) == [
+        f"org-{idx}" for idx in range(1, 7)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_centene_handles_self_link_bleed_and_deleted_row_empty_pages(monkeypatch):
+    """Accept verified entries despite self-link bleed; split empty deleted-row windows; fail unverified 1ms empty."""
+    centene_partition.clear_runtimes()
+    monkeypatch.setattr(centene_partition, "_MAX_EMPTY_SELF_RETRIES", 2)
+    window_start_ms = centene.parse_last_updated_ms("2026-09-01T00:00:00.000Z")
+    assert window_start_ms is not None
+    window_end_ms = window_start_ms + 4_000
+    hidden_org = _synthetic_org("org-late", centene.format_utc_ms(window_start_ms + 3_000))
+    third_party_self = f"{centene.API_BASE}/Organization?_include=Location:organization&address-postalcode=60426"
+    call_counts_by_slice: dict[tuple[int, int], int] = {}
+
+    async def _bleeding_fetch(_src: Any, url: str, *, timeout: int):
+        del timeout
+        ge_ms, lt_ms = _parse_window_bounds(url)
+        call_counts_by_slice[(ge_ms, lt_ms)] = call_counts_by_slice.get((ge_ms, lt_ms), 0) + 1
+        # Full window has deleted rows masking the second half via has_next.
+        if ge_ms == window_start_ms and lt_ms == window_end_ms:
+            return 200, _bundle(third_party_self, [], next_url=f"{url}&_next=del1&_page=2"), None, 5
+        matched_orgs = [hidden_org] if ge_ms <= (window_start_ms + 3_000) < lt_ms else []
+        if matched_orgs:
+            # Non-empty pages are accepted even when external traffic corrupts Bundle.link[self].
+            return 200, _bundle(third_party_self, matched_orgs), None, 5
+        # Empty slice bleeds once, then verifies cleanly on retry.
+        if call_counts_by_slice[(ge_ms, lt_ms)] == 1:
+            return 200, _bundle(third_party_self, []), None, 5
+        return 200, _bundle(url, []), None, 5
+
+    fake_dir = _make_fake_directory(_bleeding_fetch, [])
+    request = _make_partition_request(
+        "Organization", directory.ProviderDirectoryOrganization, window_start_ms, window_end_ms, run_id="run-self-bleed"
+    )
+    fetch_result = await centene_partition.CentenePartitionRunner(fake_dir, request).fetch_partitioned_rows()
+    assert fetch_result.complete is True
+    assert [parsed_row["resource_id"] for parsed_row in fetch_result.rows] == ["org-late"]
+
+    # An unverified 1ms empty slice must fail instead of silently completing empty.
+    async def _always_bleed_empty(_src: Any, url: str, *, timeout: int):
+        del url, timeout
+        return 200, _bundle(third_party_self, []), None, 5
+
+    fail_request = _make_partition_request(
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        window_start_ms,
+        window_start_ms + 1,
+        run_id="run-unverified-empty",
+    )
+    fail_result = await centene_partition.CentenePartitionRunner(
+        _make_fake_directory(_always_bleed_empty, []), fail_request
+    ).fetch_partitioned_rows()
+    assert fail_result.complete is False
+    assert fail_result.error == "centene_empty_self_verification_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_centene_splits_unread_continuation_and_fails_empty_1ms_budget(monkeypatch):
+    """Split multi-ms windows with unread continuations and fail when 1ms empty-page budget expires."""
+    centene_partition.clear_runtimes()
+    monkeypatch.setattr(centene_partition, "_MAX_EMPTY_1MS_PAGES", 2)
+    window_start_ms = centene.parse_last_updated_ms("2026-09-02T00:00:00.000Z")
+    assert window_start_ms is not None
+    window_end_ms = window_start_ms + 10_000
+    early_org = _synthetic_org("org-early", centene.format_utc_ms(window_start_ms + 2_000))
+    late_org = _synthetic_org("org-late", centene.format_utc_ms(window_start_ms + 8_000))
+
+    async def _unsorted_continuation_fetch(_src: Any, url: str, *, timeout: int):
+        del timeout
+        ge_ms, lt_ms = _parse_window_bounds(url)
+        if ge_ms == window_start_ms and lt_ms == window_end_ms:
+            # Page 1 returns late_org first and points to a continuation; runner must split instead of retiring [0, 8000).
+            return 200, _bundle(url, [late_org], next_url=f"{url}&_next=p2&_page=2"), None, 5
+        matched_orgs = [
+            rec
+            for rec in (early_org, late_org)
+            if ge_ms <= (centene.parse_last_updated_ms(rec["meta"]["lastUpdated"]) or -1) < lt_ms
+        ]
+        return 200, _bundle(url, matched_orgs), None, 5
+
+    split_request = _make_partition_request(
+        "Organization", directory.ProviderDirectoryOrganization, window_start_ms, window_end_ms, run_id="run-cont-split"
+    )
+    split_result = await centene_partition.CentenePartitionRunner(
+        _make_fake_directory(_unsorted_continuation_fetch, []), split_request
+    ).fetch_partitioned_rows()
+    assert split_result.complete is True
+    assert sorted(parsed_row["resource_id"] for parsed_row in split_result.rows) == ["org-early", "org-late"]
+
+    # 1ms empty deleted-row chain hitting budget cap with next_url still set must fail instead of completing empty.
+    base_1ms = centene.build_window_url("Organization", window_start_ms, window_start_ms + 1)
+
+    async def _endless_empty_1ms(_src: Any, url: str, *, timeout: int):
+        del timeout
+        page_idx = int(dict(parse_qsl(urlsplit(url).query, keep_blank_values=True)).get("_page") or "1")
+        return 200, _bundle(url, [], next_url=f"{base_1ms}&_next=e{page_idx + 1}&_page={page_idx + 1}"), None, 5
+
+    empty_budget_request = _make_partition_request(
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        window_start_ms,
+        window_start_ms + 1,
+        run_id="run-empty-budget",
+    )
+    empty_budget_result = await centene_partition.CentenePartitionRunner(
+        _make_fake_directory(_endless_empty_1ms, []), empty_budget_request
+    ).fetch_partitioned_rows()
+    assert empty_budget_result.complete is False
+    assert empty_budget_result.error and empty_budget_result.error.startswith(
+        "centene_1ms_empty_page_budget_exhausted:"
+    )
+
+
+@pytest.mark.asyncio
+async def test_centene_fails_cyclic_empty_1ms_cursor() -> None:
+    window_start_ms = 1_767_225_600_000
+    base_1ms = centene.build_window_url("Organization", window_start_ms, window_start_ms + 1)
+
+    async def _cyclic_empty_1ms(_src: Any, url: str, *, timeout: int):
+        del timeout
+        return 200, _bundle(url, [], next_url=f"{base_1ms}&_next=loop&_page=2"), None, 5
+
+    empty_cycle_request = _make_partition_request(
+        "Organization",
+        directory.ProviderDirectoryOrganization,
+        window_start_ms,
+        window_start_ms + 1,
+        run_id="run-empty-cycle",
+    )
+    empty_cycle_result = await centene_partition.CentenePartitionRunner(
+        _make_fake_directory(_cyclic_empty_1ms, []), empty_cycle_request
+    ).fetch_partitioned_rows()
+    assert empty_cycle_result.complete is False
+    assert empty_cycle_result.error and empty_cycle_result.error.startswith("centene_1ms_empty_cursor_cycle:")
+
+
+def _build_burst_refine_fetch(
+    instant_ms: int,
+    instant_iso: str,
+    practitioner_records: list[dict[str, Any]],
+    call_counts_by_key: dict[str, int],
+):
+    base_url = centene.build_window_url("Practitioner", instant_ms, instant_ms + 1)
+    wrong_self = centene.build_window_url("Practitioner", instant_ms, instant_ms + 1, extra_params=(("family", "a"),))
+
+    async def _burst_fetch(_src: Any, url: str, *, timeout: int):
+        del timeout
+        query_by_name = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+        if query_by_name.get("family:exact") == "s":
+            return 200, _bundle(url, [_synthetic_practitioner("p-exact-s", instant_iso)]), None, 5
+        family_prefix = query_by_name.get("family")
+        if family_prefix is None:
+            if query_by_name.get("_page") == "2":
+                return None, None, "TimeoutError", 15_000
+            call_counts_by_key["base_p1_calls"] += 1
+            next_u = None if call_counts_by_key["base_p1_calls"] == 1 else f"{base_url}&_next=c2&_page=2"
+            return 200, _bundle(url, practitioner_records[:2], next_url=next_u), None, 5
+        if family_prefix == "s":
+            return None, None, "TimeoutError", 15_000
+        if family_prefix == "s'":
+            return 200, _bundle(url, [_synthetic_practitioner("p-apos", instant_iso)]), None, 5
+        if family_prefix == "sm":
+            return 200, _bundle(url, [practitioner_records[2]]), None, 5
+        if family_prefix == "m":
+            call_counts_by_key["family_m_calls"] += 1
+            if call_counts_by_key["family_m_calls"] == 1:
+                return 200, _bundle(wrong_self, [practitioner_records[0]]), None, 5
+            return 200, _bundle(url, [practitioner_records[3]]), None, 5
+        return 200, _bundle(url, []), None, 5
+
+    return _burst_fetch
+
+
+@pytest.mark.asyncio
+async def test_centene_1ms_burst_recovers_dropped_next_and_refines_timeout_prefix(monkeypatch):
+    """Retry dropped next links on full 1ms burst pages and refine timed-out 1-char secondary prefixes."""
+    centene_partition.clear_runtimes()
+    monkeypatch.setattr(centene, "LEAF_SPLIT_THRESHOLD", 2)
+    monkeypatch.setattr(centene, "PAGE_COUNT", 2)
+    monkeypatch.setattr(centene, "_ALPHANUMERIC_PREFIXES", ("s", "m"))
+    instant_ms = centene.parse_last_updated_ms("2026-06-18T16:01:20.567Z")
+    assert instant_ms is not None
+    instant_iso = centene.format_utc_ms(instant_ms)
+    practitioner_records = [_synthetic_practitioner(f"p-{idx}", instant_iso) for idx in (1, 2, 3, 4)]
+    call_counts_by_key = {"base_p1_calls": 0, "family_m_calls": 0}
+    burst_fetch = _build_burst_refine_fetch(instant_ms, instant_iso, practitioner_records, call_counts_by_key)
+    request = _make_partition_request(
+        "Practitioner", directory.ProviderDirectoryPractitioner, instant_ms, instant_ms + 1, run_id="run-refine"
+    )
+    fetch_result = await centene_partition.CentenePartitionRunner(
+        _make_fake_directory(burst_fetch, []), request
+    ).fetch_partitioned_rows()
+    assert fetch_result.complete is True
+    assert call_counts_by_key == {"base_p1_calls": 2, "family_m_calls": 2}
+    assert sorted(parsed_row["resource_id"] for parsed_row in fetch_result.rows) == [
+        "p-1",
+        "p-2",
+        "p-3",
+        "p-4",
+        "p-apos",
+        "p-exact-s",
+    ]
 
 
 @pytest.mark.asyncio

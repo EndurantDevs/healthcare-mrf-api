@@ -20,7 +20,11 @@ _LOGGER = logging.getLogger(__name__)
 
 _TRANSIENT_COOLDOWN_DELAYS = (2.0, 5.0, 15.0, 30.0, 60.0, 120.0)
 _MAX_BLEED_RETRIES = 6
-_MAX_1MS_NEXT_PAGES = 100
+_MAX_EMPTY_SELF_RETRIES = 12
+_MAX_DROPPED_NEXT_RETRIES = 4
+_MAX_1MS_NEXT_PAGES = 2000
+_MAX_EMPTY_1MS_PAGES = 50
+_PLAN_KIND = "centene_keyset_v2"
 _MAX_COMMIT_BATCH_ROWS = 4000
 _CHECKPOINT_LEAF_FLUSH_INTERVAL = 200
 _MAX_COMMITTED_DIGEST_CACHE = 4_000_000
@@ -31,7 +35,7 @@ _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _WIDE_SPLIT_HTTP_STATUSES = frozenset({408, 500, 502, 503, 504})
 _DAY_MS = 86_400_000
 _SIX_HOURS_MS = 6 * 3_600_000
-_WEEK_MS = 7 * _DAY_MS
+_MONTH_MS = 30 * _DAY_MS
 
 
 @dataclass
@@ -141,48 +145,42 @@ def _datetime_to_utc_ms(dt: datetime.datetime) -> int:
     return int(delta // datetime.timedelta(milliseconds=1))
 
 
-def build_initial_intervals(*, now_utc: datetime.datetime | None = None) -> tuple[int, list[list[int]]]:
-    """Build exact disjoint half-open [start_ms, end_ms) intervals in reverse chronological stack order."""
+def _append_stepped_intervals(intervals: list[list[int]], start_ms: int, limit_ms: int, step_ms: int) -> int:
+    cursor = start_ms
+    while cursor < limit_ms:
+        nxt = min(cursor + step_ms, limit_ms)
+        if cursor < nxt:
+            intervals.append([cursor, nxt])
+        cursor = nxt
+    return cursor
+
+
+def current_snapshot_start_ms(*, now_utc: datetime.datetime | None = None) -> int:
+    """Return the rolling current-edition start boundary (clamped at 2026-01-01T00:00:00Z)."""
+    current = (now_utc or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
+    start_year = current.year - 1 if current.month <= 3 else current.year
+    year_start_ms = _datetime_to_utc_ms(datetime.datetime(start_year, 1, 1, tzinfo=datetime.UTC))
+    return max(centene.START_EPOCH_MS, year_start_ms)
+
+
+def build_initial_intervals(
+    *,
+    now_utc: datetime.datetime | None = None,
+    resource_type: str | None = None,
+) -> tuple[int, list[list[int]]]:
+    """Build exact disjoint half-open [start_ms, end_ms) intervals for the latest edition in LIFO order."""
     current = (now_utc or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
     today_midnight = datetime.datetime(current.year, current.month, current.day, tzinfo=datetime.UTC)
-    end_bound = today_midnight + datetime.timedelta(days=2)
-    end_bound_ms = _datetime_to_utc_ms(end_bound)
-    recent_cutoff_ms = max(centene.START_EPOCH_MS, _datetime_to_utc_ms(today_midnight - datetime.timedelta(days=7)))
-    current_year_start_ms = _datetime_to_utc_ms(datetime.datetime(current.year, 1, 1, tzinfo=datetime.UTC))
+    window_start_ms = current_snapshot_start_ms(now_utc=current)
+    end_bound_ms = _datetime_to_utc_ms(today_midnight + datetime.timedelta(days=2))
+    recent_cutoff_ms = max(window_start_ms, _datetime_to_utc_ms(today_midnight - datetime.timedelta(days=7)))
 
     intervals: list[list[int]] = []
-    # 1. Historical empty witness year [2020-01-01, 2021-01-01)
-    y2021_ms = _datetime_to_utc_ms(datetime.datetime(2021, 1, 1, tzinfo=datetime.UTC))
-    if centene.START_EPOCH_MS < min(y2021_ms, end_bound_ms):
-        intervals.append([centene.START_EPOCH_MS, min(y2021_ms, end_bound_ms)])
-
-    # 2. Quarterly slices for completed years 2021 .. current.year - 1
-    for year in range(2021, current.year):
-        quarter_starts = [
-            _datetime_to_utc_ms(datetime.datetime(year, month, 1, tzinfo=datetime.UTC)) for month in (1, 4, 7, 10)
-        ]
-        quarter_starts.append(_datetime_to_utc_ms(datetime.datetime(year + 1, 1, 1, tzinfo=datetime.UTC)))
-        for idx in range(4):
-            seg_start = quarter_starts[idx]
-            seg_end = min(quarter_starts[idx + 1], end_bound_ms)
-            if seg_start < seg_end:
-                intervals.append([seg_start, seg_end])
-
-    # 3. Weekly slices for current year up to recent_cutoff_ms
-    cursor = max(current_year_start_ms, intervals[-1][1] if intervals else centene.START_EPOCH_MS)
-    while cursor < recent_cutoff_ms:
-        nxt = min(cursor + _WEEK_MS, recent_cutoff_ms, end_bound_ms)
-        if cursor < nxt:
-            intervals.append([cursor, nxt])
-        cursor = nxt
-
-    # 4. 6-hour slices for the most recent 7 days through today + 2 days
-    cursor = max(cursor, recent_cutoff_ms)
-    while cursor < end_bound_ms:
-        nxt = min(cursor + _SIX_HOURS_MS, end_bound_ms)
-        if cursor < nxt:
-            intervals.append([cursor, nxt])
-        cursor = nxt
+    if resource_type == "InsurancePlan":
+        _append_stepped_intervals(intervals, window_start_ms, end_bound_ms, _MONTH_MS)
+    else:
+        cursor = _append_stepped_intervals(intervals, window_start_ms, min(recent_cutoff_ms, end_bound_ms), _DAY_MS)
+        _append_stepped_intervals(intervals, cursor, end_bound_ms, _SIX_HOURS_MS)
 
     # Reverse so LIFO pending.pop() visits intervals in strict chronological order (oldest -> newest).
     intervals.reverse()
@@ -190,12 +188,14 @@ def build_initial_intervals(*, now_utc: datetime.datetime | None = None) -> tupl
 
 
 def build_initial_plan(resource_type: str, *, now_utc: datetime.datetime | None = None) -> dict[str, Any]:
-    """Create a fresh durable _lastUpdated bisection plan for one Centene collection."""
-    end_bound_ms, pending = build_initial_intervals(now_utc=now_utc)
+    """Create a fresh durable latest-edition _lastUpdated keyset-bisection plan for one Centene collection."""
+    reference_now = (now_utc or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
+    start_ms = current_snapshot_start_ms(now_utc=reference_now)
+    end_bound_ms, pending = build_initial_intervals(now_utc=reference_now, resource_type=resource_type)
     return {
-        "kind": "centene_time_bisect_v1",
+        "kind": _PLAN_KIND,
         "resource_type": resource_type,
-        "start_ms": centene.START_EPOCH_MS,
+        "start_ms": start_ms,
         "end_ms": end_bound_ms,
         "pending": pending,
         "pages": 0,
@@ -281,6 +281,8 @@ class _BurstWalkSpec:
     initial_ids: frozenset[str]
     bundle_total: int | None
     allow_unresolved_cycle: bool
+    fast_timeout_fallback: bool = False
+    require_self_match: bool = False
 
 
 @dataclass(frozen=True)
@@ -322,6 +324,8 @@ class _WindowFetchSpec:
     timeout: int
     fast_split_wide: bool
     force_isolated: bool = False
+    require_cursor_links: bool = False
+    require_self_match: bool = False
 
 
 @dataclass
@@ -346,6 +350,10 @@ class _WindowFetchOutcome:
     retry_not_before: str | None = None
     diagnostic_by_field: dict[str, Any] | None = None
     bundle_total: int | None = None
+    self_matched: bool = True
+    max_last_updated_ms: int | None = None
+    is_unverified_empty: bool = False
+    is_monotonic_asc: bool = True
 
 
 async def _is_stopped_during_sleep(stop_event: asyncio.Event, delay_seconds: float) -> bool:
@@ -723,6 +731,116 @@ class CentenePartitionRunner:
             return outcome, None, None, None, False
         return None, status_code, response_body, error, error != _COOLDOWN_DEFERRED_ERROR
 
+    def _should_retry_cursor_links(
+        self, spec: _WindowFetchSpec, state: _FetchLoopState, inspected: centene.WindowBundleInspection
+    ) -> tuple[bool, str | None]:
+        if spec.require_self_match and not inspected.is_self_matched:
+            state.bleed_attempt += 1
+            if state.bleed_attempt >= _MAX_BLEED_RETRIES:
+                return False, "centene_bleed_self_mismatch"
+            return True, None
+        if not spec.require_cursor_links:
+            return False, None
+        if inspected.is_next_bled:
+            state.bleed_attempt += 1
+            if state.bleed_attempt >= _MAX_DROPPED_NEXT_RETRIES:
+                return False, "centene_bleed_next_mismatch"
+            return True, None
+        is_full_without_next = (
+            len(inspected.entries) >= centene.LEAF_SPLIT_THRESHOLD and inspected.resolved_next is None
+        )
+        if not is_full_without_next:
+            return False, None
+        should_retry = (not inspected.is_self_matched and state.bleed_attempt < _MAX_DROPPED_NEXT_RETRIES) or (
+            len(inspected.entries) == centene.PAGE_COUNT and state.bleed_attempt == 0
+        )
+        if should_retry:
+            state.bleed_attempt += 1
+            return True, None
+        return False, None
+
+    def _classify_nonempty_bundle(
+        self, spec: _WindowFetchSpec, state: _FetchLoopState, inspected: centene.WindowBundleInspection
+    ) -> _WindowFetchOutcome | None:
+        should_retry, link_err = self._should_retry_cursor_links(spec, state, inspected)
+        if should_retry:
+            return None
+        self.source_fetch_elapsed_ms += state.total_elapsed_ms
+        if link_err is not None:
+            return _WindowFetchOutcome(
+                200, [], None, link_err, state.total_elapsed_ms, bleed_retries=state.bleed_attempt
+            )
+        return _WindowFetchOutcome(
+            200,
+            inspected.entries,
+            inspected.resolved_next,
+            None,
+            state.total_elapsed_ms,
+            bleed_retries=state.bleed_attempt,
+            bundle_total=inspected.bundle_total,
+            self_matched=inspected.is_self_matched,
+            max_last_updated_ms=inspected.max_last_updated_ms,
+            is_monotonic_asc=inspected.is_monotonic_asc,
+        )
+
+    def _classify_empty_bundle(
+        self, state: _FetchLoopState, inspected: centene.WindowBundleInspection
+    ) -> _WindowFetchOutcome | None:
+        if inspected.resolved_next is not None or (inspected.is_self_matched and not inspected.is_next_bled):
+            self.source_fetch_elapsed_ms += state.total_elapsed_ms
+            return _WindowFetchOutcome(
+                200,
+                [],
+                inspected.resolved_next,
+                None,
+                state.total_elapsed_ms,
+                bleed_retries=state.bleed_attempt,
+                bundle_total=inspected.bundle_total,
+                self_matched=inspected.is_self_matched,
+            )
+        state.bleed_attempt += 1
+        if state.bleed_attempt < _MAX_EMPTY_SELF_RETRIES:
+            return None
+        self.source_fetch_elapsed_ms += state.total_elapsed_ms
+        return _WindowFetchOutcome(
+            200,
+            [],
+            None,
+            None,
+            state.total_elapsed_ms,
+            bleed_retries=state.bleed_attempt,
+            bundle_total=inspected.bundle_total,
+            self_matched=False,
+            is_unverified_empty=True,
+        )
+
+    def _classify_ok_bundle(
+        self,
+        spec: _WindowFetchSpec,
+        state: _FetchLoopState,
+        response_body: dict[str, Any] | None,
+    ) -> _WindowFetchOutcome | None:
+        """Inspect one HTTP 200 Bundle and decide whether to accept, retry isolated, or fail."""
+        inspected = centene.inspect_window_bundle(
+            self.directory, spec.url, self.request.resource_type, spec.start_ms, spec.end_ms, response_body
+        )
+        if not inspected.is_entries_valid:
+            state.bleed_attempt += 1
+            if state.bleed_attempt >= _MAX_BLEED_RETRIES:
+                self.source_fetch_elapsed_ms += state.total_elapsed_ms
+                return _WindowFetchOutcome(
+                    200,
+                    [],
+                    None,
+                    inspected.error or "centene_bleed_exhausted",
+                    state.total_elapsed_ms,
+                    bleed_retries=state.bleed_attempt,
+                )
+            return None
+        if inspected.entries:
+            return self._classify_nonempty_bundle(spec, state, inspected)
+        return self._classify_empty_bundle(state, inspected)
+
     def _classify_attempt_response(
         self,
         spec: _WindowFetchSpec,
@@ -733,76 +851,33 @@ class CentenePartitionRunner:
     ) -> _WindowFetchOutcome | None:
         """Return a terminal/verified outcome, or None to continue the retry loop."""
         if status_code == 200 and not error:
-            is_valid, mismatch, entries, resolved_next = centene.validate_window_bundle(
-                self.directory, spec.url, self.request.resource_type, spec.start_ms, spec.end_ms, response_body
-            )
-            if is_valid:
-                self.source_fetch_elapsed_ms += state.total_elapsed_ms
-                raw_total = response_body.get("total") if isinstance(response_body, dict) else None
-                bundle_total = raw_total if type(raw_total) is int and raw_total >= 0 else None
-                return _WindowFetchOutcome(
-                    200,
-                    entries,
-                    resolved_next,
-                    None,
-                    state.total_elapsed_ms,
-                    bleed_retries=state.bleed_attempt,
-                    bundle_total=bundle_total,
-                )
-            state.bleed_attempt += 1
-            if state.bleed_attempt >= _MAX_BLEED_RETRIES:
-                self.source_fetch_elapsed_ms += state.total_elapsed_ms
-                return _WindowFetchOutcome(
-                    200,
-                    [],
-                    None,
-                    mismatch or "centene_bleed_exhausted",
-                    state.total_elapsed_ms,
-                    bleed_retries=state.bleed_attempt,
-                )
-            return None
+            return self._classify_ok_bundle(spec, state, response_body)
         return self._handle_non_ok_response(spec, state, status_code, response_body, error)
 
-    async def _fetch_verified_bundle(
-        self,
-        url: str,
-        start_ms: int,
-        end_ms: int,
-        cursor_key: str,
-        *,
-        timeout: int,
-        fast_split_wide: bool,
-        force_isolated: bool = False,
+    def _stopped_fetch_outcome(
+        self, state: _FetchLoopState, *, is_deadline: bool, retry_not_before: str | None = None
     ) -> _WindowFetchOutcome:
-        """Fetch one Centene Bundle with anti-bleed validation and isolated-drain retries."""
-        spec = _WindowFetchSpec(url, start_ms, end_ms, cursor_key, timeout, fast_split_wide, force_isolated)
+        return _WindowFetchOutcome(
+            None,
+            [],
+            None,
+            None if is_deadline else "centene_scan_stopped",
+            state.total_elapsed_ms,
+            is_deadline=is_deadline,
+            bleed_retries=state.bleed_attempt,
+            retry_not_before=retry_not_before,
+        )
+
+    async def _fetch_verified_bundle(self, spec: _WindowFetchSpec) -> _WindowFetchOutcome:
+        """Fetch one Centene Bundle with entry anti-bleed validation and isolated-drain retries."""
         state = _FetchLoopState()
         while state.transient_attempt <= len(_TRANSIENT_COOLDOWN_DELAYS):
             await self._check_cancelled()
             if self._is_stopped():
-                err = None if self.is_deadline_reached else "centene_scan_stopped"
-                return _WindowFetchOutcome(
-                    None,
-                    [],
-                    None,
-                    err,
-                    state.total_elapsed_ms,
-                    is_deadline=self.is_deadline_reached,
-                    bleed_retries=state.bleed_attempt,
-                )
+                return self._stopped_fetch_outcome(state, is_deadline=self.is_deadline_reached)
             is_deadline, is_stopped, wait_rnb = await self._wait_for_cooldown()
             if is_deadline or is_stopped:
-                err = None if is_deadline else "centene_scan_stopped"
-                return _WindowFetchOutcome(
-                    None,
-                    [],
-                    None,
-                    err,
-                    state.total_elapsed_ms,
-                    is_deadline=is_deadline,
-                    bleed_retries=state.bleed_attempt,
-                    retry_not_before=wait_rnb,
-                )
+                return self._stopped_fetch_outcome(state, is_deadline=is_deadline, retry_not_before=wait_rnb)
             early_outcome, status_code, response_body, error, has_payload = await self._fetch_attempt_payload(
                 spec, state
             )
@@ -1008,6 +1083,11 @@ class CentenePartitionRunner:
         )
         return _WindowFetchOutcome(None, [], None, cycle_err, 0)
 
+    def _unverified_empty_outcome(self, elapsed_ms: int, bleed_retries: int) -> _WindowFetchOutcome:
+        return _WindowFetchOutcome(
+            200, [], None, "centene_empty_self_verification_exhausted", elapsed_ms, bleed_retries=bleed_retries
+        )
+
     async def _walk_isolated_burst_pages(
         self, spec: _BurstWalkSpec, acc: _BurstAccumulator
     ) -> _WindowFetchOutcome | None:
@@ -1016,26 +1096,32 @@ class CentenePartitionRunner:
         walk_seen_ids = set(spec.initial_ids)
         next_url = spec.first_next_url
         page_num = 1
+        page_timeout = centene.WIDE_WINDOW_TIMEOUT_SECONDS if spec.fast_timeout_fallback else self.request_timeout
         while next_url and page_num < _MAX_1MS_NEXT_PAGES:
             if self._is_stopped():
-                err = None if self.is_deadline_reached else "centene_scan_stopped"
-                return _WindowFetchOutcome(None, [], None, err, 0, is_deadline=self.is_deadline_reached)
+                return self._stopped_fetch_outcome(_FetchLoopState(), is_deadline=self.is_deadline_reached)
             url_hash = _url_digest(next_url)
             if url_hash in seen_hashes:
                 return self._cycle_outcome(spec, walk_seen_ids, page_num)
             seen_hashes.add(url_hash)
             outcome = await self._fetch_verified_bundle(
-                next_url,
-                spec.start_ms,
-                spec.end_ms,
-                f"{spec.key_prefix}:p{page_num + 1}",
-                timeout=self.request_timeout,
-                fast_split_wide=False,
-                force_isolated=True,
+                _WindowFetchSpec(
+                    next_url,
+                    spec.start_ms,
+                    spec.end_ms,
+                    f"{spec.key_prefix}:p{page_num + 1}",
+                    page_timeout,
+                    spec.fast_timeout_fallback,
+                    force_isolated=True,
+                    require_cursor_links=True,
+                    require_self_match=spec.require_self_match,
+                )
             )
             acc.bleed_retries += outcome.bleed_retries
-            if _is_failed_outcome(outcome):
+            if outcome.should_bisect or _is_failed_outcome(outcome):
                 return outcome
+            if outcome.is_unverified_empty:
+                return self._unverified_empty_outcome(outcome.elapsed_ms, outcome.bleed_retries)
             acc.pages_fetched += 1
             acc.absorb(outcome.entries)
             walk_seen_ids.update(_entry_ids(outcome.entries))
@@ -1044,8 +1130,7 @@ class CentenePartitionRunner:
         if not next_url:
             return None
         if self._is_stopped():
-            err = None if self.is_deadline_reached else "centene_scan_stopped"
-            return _WindowFetchOutcome(None, [], None, err, 0, is_deadline=self.is_deadline_reached)
+            return self._stopped_fetch_outcome(_FetchLoopState(), is_deadline=self.is_deadline_reached)
         if _url_digest(next_url) in seen_hashes:
             return self._cycle_outcome(spec, walk_seen_ids, page_num)
         budget_err = (
@@ -1061,21 +1146,32 @@ class CentenePartitionRunner:
         extra_params: tuple[tuple[str, str], ...],
         acc: _BurstAccumulator,
     ) -> _WindowFetchOutcome | None:
+        """Fetch one secondary 1ms filter slice and refine overflowing 1-char prefixes on timeout."""
         if self._is_stopped():
-            err = None if self.is_deadline_reached else "centene_scan_stopped"
-            return _WindowFetchOutcome(None, [], None, err, 0, is_deadline=self.is_deadline_reached)
+            return self._stopped_fetch_outcome(_FetchLoopState(), is_deadline=self.is_deadline_reached)
         start_ms, end_ms = overflow.interval[0], overflow.interval[1]
+        refined_filters = centene.refined_secondary_filters(extra_params)
+        can_refine = bool(refined_filters)
+        req_timeout = centene.WIDE_WINDOW_TIMEOUT_SECONDS if can_refine else self.request_timeout
         sub_url = centene.build_window_url(self.request.resource_type, start_ms, end_ms, extra_params=extra_params)
         sub_outcome = await self._fetch_verified_bundle(
-            sub_url,
-            start_ms,
-            end_ms,
-            f"{overflow.cursor_key}:1ms:{filter_label}",
-            timeout=self.request_timeout,
-            fast_split_wide=False,
-            force_isolated=True,
+            _WindowFetchSpec(
+                sub_url,
+                start_ms,
+                end_ms,
+                f"{overflow.cursor_key}:1ms:{filter_label}",
+                req_timeout,
+                can_refine,
+                force_isolated=True,
+                require_cursor_links=True,
+                require_self_match=True,
+            )
         )
         acc.bleed_retries += sub_outcome.bleed_retries
+        if sub_outcome.should_bisect and can_refine:
+            return await self._collect_refined_secondary_filters(overflow, refined_filters, acc)
+        if sub_outcome.is_unverified_empty:
+            return self._unverified_empty_outcome(sub_outcome.elapsed_ms, sub_outcome.bleed_retries)
         if _is_failed_outcome(sub_outcome):
             return sub_outcome
         acc.pages_fetched += 1
@@ -1083,16 +1179,33 @@ class CentenePartitionRunner:
         if sub_outcome.resolved_next is None:
             return None
         sub_spec = _BurstWalkSpec(
-            start_ms=start_ms,
-            end_ms=end_ms,
-            start_url=sub_url,
-            first_next_url=sub_outcome.resolved_next,
-            key_prefix=f"{overflow.cursor_key}:1ms:{filter_label}",
-            initial_ids=frozenset(_entry_ids(sub_outcome.entries)),
-            bundle_total=sub_outcome.bundle_total,
+            start_ms,
+            end_ms,
+            sub_url,
+            sub_outcome.resolved_next,
+            f"{overflow.cursor_key}:1ms:{filter_label}",
+            frozenset(_entry_ids(sub_outcome.entries)),
+            sub_outcome.bundle_total,
             allow_unresolved_cycle=False,
+            fast_timeout_fallback=can_refine,
+            require_self_match=True,
         )
-        return await self._walk_isolated_burst_pages(sub_spec, acc)
+        walk_outcome = await self._walk_isolated_burst_pages(sub_spec, acc)
+        if walk_outcome is not None and walk_outcome.should_bisect and can_refine:
+            return await self._collect_refined_secondary_filters(overflow, refined_filters, acc)
+        return walk_outcome
+
+    async def _collect_refined_secondary_filters(
+        self,
+        overflow: _OverflowSlice,
+        refined_filters: list[tuple[str, tuple[tuple[str, str], ...]]],
+        acc: _BurstAccumulator,
+    ) -> _WindowFetchOutcome | None:
+        for child_label, child_params in refined_filters:
+            child_err = await self._collect_secondary_burst_filter(overflow, child_label, child_params, acc)
+            if child_err is not None:
+                return child_err
+        return None
 
     async def _collect_1ms_burst(
         self, overflow: _OverflowSlice
@@ -1111,9 +1224,10 @@ class CentenePartitionRunner:
             initial_ids=frozenset(_entry_ids(overflow.entries)),
             bundle_total=overflow.bundle_total,
             allow_unresolved_cycle=bool(secondary_filters),
+            fast_timeout_fallback=bool(secondary_filters),
         )
         walk_error = await self._walk_isolated_burst_pages(base_spec, acc)
-        if walk_error is not None:
+        if walk_error is not None and not (walk_error.should_bisect and secondary_filters):
             return walk_error, [], acc.pages_fetched, acc.bleed_retries
         for filter_label, extra_params in secondary_filters:
             sub_err = await self._collect_secondary_burst_filter(overflow, filter_label, extra_params, acc)
@@ -1141,6 +1255,37 @@ class CentenePartitionRunner:
                 self.in_flight.remove(interval)
             self.pending.append(interval)
             self.work_cv.notify_all()
+
+    async def _finish_interval_advance(
+        self,
+        interval: list[int],
+        done_slice: list[int],
+        remaining_tail: list[int],
+        entries: list[dict[str, Any]],
+        page_url: str,
+        *,
+        added_pages: int,
+        added_bleeds: int,
+    ) -> None:
+        """Atomically record entries for done_slice and enqueue remaining_tail for keyset continuation."""
+        parsed_rows = self._parse_bundle_entries(entries, page_url)
+        async with self.buffer_lock, self.work_cv:
+            self.pending_rows.extend(parsed_rows)
+            self.uncommitted_leaves.append(done_slice)
+            self.pending_pages += added_pages
+            self.pending_rows_count += len(parsed_rows)
+            self.pending_leaves += 1
+            self.pending_bleed_retries += added_bleeds
+            if interval in self.in_flight:
+                self.in_flight.remove(interval)
+            self.pending.append(remaining_tail)
+            self.work_cv.notify_all()
+            should_flush = (
+                len(self.pending_rows) >= self.commit_batch_rows
+                or self.pending_leaves >= _CHECKPOINT_LEAF_FLUSH_INTERVAL
+            )
+        if should_flush:
+            await self._flush_buffered_progress(is_forced=False)
 
     async def _finish_interval_leaf(
         self,
@@ -1206,12 +1351,16 @@ class CentenePartitionRunner:
         """Verify page 2 on a <150-entry window with a next link to distinguish self-loops from overflow."""
         assert outcome.resolved_next is not None
         page2 = await self._fetch_verified_bundle(
-            outcome.resolved_next,
-            interval[0],
-            interval[1],
-            f"{cursor_key}:p2check",
-            timeout=self.request_timeout,
-            fast_split_wide=False,
+            _WindowFetchSpec(
+                outcome.resolved_next,
+                interval[0],
+                interval[1],
+                f"{cursor_key}:p2check",
+                self.request_timeout,
+                False,
+                force_isolated=True,
+                require_cursor_links=True,
+            )
         )
         total_bleeds = added_bleeds + page2.bleed_retries
         if _is_failed_outcome(page2):
@@ -1247,29 +1396,87 @@ class CentenePartitionRunner:
             interval, outcome.entries, url, added_pages=total_pages, added_bleeds=total_bleeds
         )
 
-    async def _process_interval(self, interval: list[int]) -> None:
-        """Fetch one half-open _lastUpdated interval, bisecting dense/slow windows or emitting a leaf."""
-        start_ms, end_ms = interval[0], interval[1]
-        span_ms = end_ms - start_ms
-        is_wide = span_ms > centene.WIDE_SPLIT_MIN_SPAN_MS
-        url = centene.build_window_url(self.request.resource_type, start_ms, end_ms)
-        cursor_key = f"{self.request.resource_type}:{start_ms}:{end_ms}"
-        timeout = centene.WIDE_WINDOW_TIMEOUT_SECONDS if is_wide else self.request_timeout
-
-        outcome = await self._fetch_verified_bundle(
-            url, start_ms, end_ms, cursor_key, timeout=timeout, fast_split_wide=is_wide
+    async def _fail_empty_1ms_chain(
+        self, interval: list[int], next_url: str, seen_hashes: set[str], page_num: int, total_bleeds: int
+    ) -> None:
+        err_kind = (
+            "centene_1ms_empty_cursor_cycle"
+            if _url_digest(next_url) in seen_hashes
+            else "centene_1ms_empty_page_budget_exhausted"
         )
-        added_pages = 1 if outcome.status_code == 200 and outcome.error is None else 0
-        added_bleeds = outcome.bleed_retries
-        if outcome.should_bisect and span_ms > 1:
-            await self._finish_interval_split(
-                interval, split_interval(start_ms, end_ms), added_pages=0, added_bleeds=added_bleeds
+        budget_err = f"{err_kind}:{self.request.resource_type}:{interval[0]}:{interval[1]}:pages={page_num}"
+        await self._finish_interval_abort(interval)
+        await self._record_failure(_WindowFetchOutcome(None, [], None, budget_err, 0, bleed_retries=total_bleeds))
+
+    async def _check_empty_1ms_next_link(
+        self,
+        interval: list[int],
+        outcome: _WindowFetchOutcome,
+        url: str,
+        cursor_key: str,
+        *,
+        added_pages: int,
+        added_bleeds: int,
+    ) -> None:
+        """Follow bounded empty cursor pages on a 1ms deleted-row slice to uncover any later visible entries."""
+        seen_hashes: set[str] = {_url_digest(url)}
+        next_url = outcome.resolved_next
+        total_pages, total_bleeds, page_num = added_pages, added_bleeds, 1
+        while next_url and page_num < _MAX_EMPTY_1MS_PAGES:
+            url_hash = _url_digest(next_url)
+            if url_hash in seen_hashes:
+                break
+            seen_hashes.add(url_hash)
+            spec = _WindowFetchSpec(
+                next_url,
+                interval[0],
+                interval[1],
+                f"{cursor_key}:empty_p{page_num + 1}",
+                self.request_timeout,
+                False,
+                True,
+                True,
             )
+            page = await self._fetch_verified_bundle(spec)
+            total_bleeds += page.bleed_retries
+            if page.is_unverified_empty or _is_failed_outcome(page):
+                err_outcome = (
+                    self._unverified_empty_outcome(page.elapsed_ms, total_bleeds) if page.is_unverified_empty else page
+                )
+                await self._finish_interval_abort(interval)
+                await self._record_failure(err_outcome)
+                return
+            total_pages += 1
+            if page.entries:
+                overflow = _OverflowSlice(
+                    interval,
+                    page.entries,
+                    page.resolved_next,
+                    url,
+                    cursor_key,
+                    total_pages,
+                    total_bleeds,
+                    page.bundle_total,
+                )
+                await self._finish_or_split_overflow(overflow)
+                return
+            next_url = page.resolved_next
+            page_num += 1
+        if next_url:
+            await self._fail_empty_1ms_chain(interval, next_url, seen_hashes, page_num, total_bleeds)
             return
-        if _is_failed_outcome(outcome):
-            await self._finish_interval_abort(interval)
-            await self._record_failure(outcome)
-            return
+        await self._finish_interval_leaf(interval, [], url, added_pages=total_pages, added_bleeds=total_bleeds)
+
+    async def _process_single_ms_interval(
+        self,
+        interval: list[int],
+        outcome: _WindowFetchOutcome,
+        url: str,
+        cursor_key: str,
+        *,
+        added_pages: int,
+        added_bleeds: int,
+    ) -> None:
         if len(outcome.entries) >= centene.LEAF_SPLIT_THRESHOLD:
             await self._finish_or_split_overflow(
                 _OverflowSlice(
@@ -1293,6 +1500,110 @@ class CentenePartitionRunner:
             interval, outcome.entries, url, added_pages=added_pages, added_bleeds=added_bleeds
         )
 
+    async def _process_nonempty_interval(
+        self,
+        interval: list[int],
+        outcome: _WindowFetchOutcome,
+        url: str,
+        cursor_key: str,
+        *,
+        added_pages: int,
+        added_bleeds: int,
+    ) -> None:
+        """Split unread continuations/overflows, or keyset-advance verified monotonic no-next pages."""
+        start_ms, end_ms = interval[0], interval[1]
+        if end_ms - start_ms == 1:
+            await self._process_single_ms_interval(
+                interval, outcome, url, cursor_key, added_pages=added_pages, added_bleeds=added_bleeds
+            )
+            return
+        # Never retire [start_ms, max_lu) while a continuation is unread, at/above split threshold, or unsorted.
+        if (
+            outcome.resolved_next is not None
+            or len(outcome.entries) >= centene.LEAF_SPLIT_THRESHOLD
+            or not outcome.is_monotonic_asc
+        ):
+            await self._finish_interval_split(
+                interval, split_interval(start_ms, end_ms), added_pages=added_pages, added_bleeds=added_bleeds
+            )
+            return
+        max_lu = outcome.max_last_updated_ms
+        advance_boundary = max_lu if (max_lu is not None and max_lu > start_ms) else start_ms + 1
+        await self._finish_interval_advance(
+            interval,
+            [start_ms, advance_boundary],
+            [advance_boundary, end_ms],
+            outcome.entries,
+            url,
+            added_pages=added_pages,
+            added_bleeds=added_bleeds,
+        )
+
+    async def _process_empty_interval(
+        self,
+        interval: list[int],
+        outcome: _WindowFetchOutcome,
+        url: str,
+        cursor_key: str,
+        *,
+        added_pages: int,
+        added_bleeds: int,
+    ) -> None:
+        start_ms, end_ms = interval[0], interval[1]
+        span_ms = end_ms - start_ms
+        if outcome.resolved_next is not None:
+            if span_ms > 1:
+                await self._finish_interval_split(
+                    interval, split_interval(start_ms, end_ms), added_pages=added_pages, added_bleeds=added_bleeds
+                )
+                return
+            await self._check_empty_1ms_next_link(
+                interval, outcome, url, cursor_key, added_pages=added_pages, added_bleeds=added_bleeds
+            )
+            return
+        if outcome.is_unverified_empty:
+            if span_ms > 1:
+                await self._finish_interval_split(
+                    interval, split_interval(start_ms, end_ms), added_pages=added_pages, added_bleeds=added_bleeds
+                )
+                return
+            await self._finish_interval_abort(interval)
+            await self._record_failure(self._unverified_empty_outcome(outcome.elapsed_ms, added_bleeds))
+            return
+        await self._finish_interval_leaf(interval, [], url, added_pages=added_pages, added_bleeds=added_bleeds)
+
+    async def _process_interval(self, interval: list[int]) -> None:
+        """Fetch one half-open _lastUpdated interval, advancing keyset cursor or splitting deleted/slow slices."""
+        start_ms, end_ms = interval[0], interval[1]
+        span_ms = end_ms - start_ms
+        is_wide = span_ms > centene.WIDE_SPLIT_MIN_SPAN_MS
+        url = centene.build_window_url(self.request.resource_type, start_ms, end_ms)
+        cursor_key = f"{self.request.resource_type}:{start_ms}:{end_ms}"
+        timeout = centene.WIDE_WINDOW_TIMEOUT_SECONDS if is_wide else self.request_timeout
+        spec = _WindowFetchSpec(
+            url, start_ms, end_ms, cursor_key, timeout, is_wide, require_cursor_links=(span_ms == 1)
+        )
+        outcome = await self._fetch_verified_bundle(spec)
+        added_pages = 1 if outcome.status_code == 200 and outcome.error is None else 0
+        added_bleeds = outcome.bleed_retries
+        if outcome.should_bisect and span_ms > 1:
+            await self._finish_interval_split(
+                interval, split_interval(start_ms, end_ms), added_pages=0, added_bleeds=added_bleeds
+            )
+            return
+        if _is_failed_outcome(outcome):
+            await self._finish_interval_abort(interval)
+            await self._record_failure(outcome)
+            return
+        if outcome.entries:
+            await self._process_nonempty_interval(
+                interval, outcome, url, cursor_key, added_pages=added_pages, added_bleeds=added_bleeds
+            )
+            return
+        await self._process_empty_interval(
+            interval, outcome, url, cursor_key, added_pages=added_pages, added_bleeds=added_bleeds
+        )
+
     async def _worker_loop(self) -> None:
         while not self._is_stopped():
             await self._check_cancelled()
@@ -1311,7 +1622,7 @@ class CentenePartitionRunner:
             saved = resume.completeness.get(centene.PARTITION_PLAN_KEY)
             if (
                 isinstance(saved, dict)
-                and saved.get("kind") == "centene_time_bisect_v1"
+                and saved.get("kind") == _PLAN_KIND
                 and saved.get("resource_type") == self.request.resource_type
                 and isinstance(saved.get("pending"), list)
                 and all(
