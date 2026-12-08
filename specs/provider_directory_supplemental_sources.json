@@ -6357,7 +6357,7 @@
     "auth_type": "none",
     "requires_registration": false,
     "last_validated_status": "valid",
-    "note": "Carrier-native Centene Corporation public Plan-Net FHIR R4 directory across six populated collections (A6); scanned sequentially with anti-bleed adaptive _lastUpdated bisection, identifier normalization, and post-scan reference closure.",
+    "note": "Carrier-native Centene Corporation public Plan-Net FHIR R4 directory across six A6 collections (five active current-edition collections plus InsurancePlan check); scanned sequentially with anti-bleed current-edition _lastUpdated keyset advancement, identifier normalization, and post-scan reference closure.",
     "endpoint_insurance_plan": "https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory/InsurancePlan",
     "endpoint_location": "https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory/Location",
     "endpoint_organization": "https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory/Organization",
@@ -6385,7 +6385,6 @@
         "PractitionerRole"
       ],
       "provider_directory_expected_nonempty_resources": [
-        "InsurancePlan",
         "Location",
         "Organization",
         "OrganizationAffiliation",

@@ -47,7 +47,13 @@ FETCH_ORDER = (
     "Practitioner",
     "Location",
 )
-EXPECTED_NONEMPTY_RESOURCES = RESOURCES
+EXPECTED_NONEMPTY_RESOURCES = (
+    "Location",
+    "Organization",
+    "OrganizationAffiliation",
+    "Practitioner",
+    "PractitionerRole",
+)
 
 PAGE_COUNT = 200
 LEAF_SPLIT_THRESHOLD = 150
@@ -55,11 +61,11 @@ REQUEST_TIMEOUT_SECONDS = 60
 WIDE_WINDOW_TIMEOUT_SECONDS = 15
 WIDE_SPLIT_MIN_SPAN_MS = 60_000
 QUARTER_SPLIT_MIN_SPAN_MS = 3_600_000
-START_EPOCH_ISO = "2020-01-01T00:00:00.000Z"
-START_EPOCH_MS = 1_577_836_800_000
+START_EPOCH_ISO = "2026-01-01T00:00:00.000Z"
+START_EPOCH_MS = 1_767_225_600_000
 
 CONCURRENCY_ENV = "HLTHPRT_CENTENE_CONCURRENCY"
-DEFAULT_CONCURRENCY = 3
+DEFAULT_CONCURRENCY = 4
 MAX_CONCURRENCY = 6
 RESOURCE_SCAN_CONCURRENCY = 1
 PARTITION_PLAN_KEY = "centene_time_bisect_plan"
@@ -168,6 +174,7 @@ _US_STATE_CODES = (
     "MP",
 )
 _ALPHANUMERIC_PREFIXES = tuple("abcdefghijklmnopqrstuvwxyz0123456789")
+_SECONDARY_PUNCTUATION_CHARS = ("'", "-", " ", ".")
 _ORG_TYPE_CODES = ("ntwk", "prov", "pay", "bus", "prvgrp", "fac", "payer", "3", "4", "5", "6")
 
 _FHIR_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -183,7 +190,9 @@ _FILTER_QUERY_NAMES = frozenset(
         "address-postalcode",
         "address-state",
         "family",
+        "family:exact",
         "name",
+        "name:exact",
         "network",
         "type",
     }
@@ -357,6 +366,23 @@ def instant_secondary_filters(resource_type: str) -> list[tuple[str, tuple[tuple
     return []
 
 
+def refined_secondary_filters(
+    extra_params: tuple[tuple[str, str], ...],
+) -> list[tuple[str, tuple[tuple[str, str], ...]]]:
+    """Subdivide an overflowing 1-char family/name prefix into exact + 2-char alphanumeric/punctuation slices."""
+    if len(extra_params) != 1:
+        return []
+    param_name, prefix = extra_params[0]
+    if param_name not in {"family", "name"} or len(prefix) != 1:
+        return []
+    refined_filters: list[tuple[str, tuple[tuple[str, str], ...]]] = [
+        (f"{param_name}:exact:{prefix}", ((f"{param_name}:exact", prefix),))
+    ]
+    for ch in (*_ALPHANUMERIC_PREFIXES, *_SECONDARY_PUNCTUATION_CHARS):
+        refined_filters.append((f"{param_name}:{prefix}{ch}", ((param_name, f"{prefix}{ch}"),)))
+    return refined_filters
+
+
 def start_url(directory: Any, url: str) -> str:
     """Attach a fast supported predicate only to reachability probes (_count=1); strip _count otherwise."""
     del directory
@@ -489,6 +515,96 @@ def extract_bundle_link(bundle: dict[str, Any], relation: str) -> str | None:
     return url
 
 
+@dataclass(frozen=True)
+class WindowBundleInspection:
+    """Structured anti-bleed inspection separating entry validity from link-interceptor bleed."""
+
+    is_entries_valid: bool
+    error: str | None
+    entries: list[dict[str, Any]]
+    is_self_matched: bool
+    resolved_next: str | None
+    is_next_bled: bool
+    max_last_updated_ms: int | None
+    bundle_total: int | None
+    is_monotonic_asc: bool = True
+
+
+def _validate_window_entries(
+    directory: Any,
+    resource_type: str,
+    start_ms: int,
+    end_ms: int,
+    body: dict[str, Any],
+) -> tuple[bool, str | None, list[dict[str, Any]], int | None, bool]:
+    raw_entries = body.get("entry")
+    if raw_entries is not None:
+        if not isinstance(raw_entries, list):
+            return False, "centene_invalid_bundle", [], None, False
+        if any(
+            not isinstance(raw_entry, dict) or not isinstance(raw_entry.get("resource"), dict)
+            for raw_entry in raw_entries
+        ):
+            return False, "centene_bleed_resource_type_mismatch", [], None, False
+    entries = directory._bundle_entries(body)
+    max_lu_ms: int | None = None
+    prev_lu_ms: int | None = None
+    is_monotonic_asc = True
+    for entry in entries:
+        resource = entry.get("resource")
+        if not isinstance(resource, dict) or resource.get("resourceType") != resource_type:
+            return False, "centene_bleed_resource_type_mismatch", [], None, False
+        rid = resource.get("id")
+        if not isinstance(rid, str) or not rid:
+            return False, "centene_bleed_missing_id", [], None, False
+        meta = resource.get("meta")
+        lu_ms = parse_last_updated_ms(meta.get("lastUpdated") if isinstance(meta, dict) else None)
+        if lu_ms is None or not (start_ms <= lu_ms < end_ms):
+            return False, "centene_bleed_timestamp_out_of_window", [], None, False
+        if prev_lu_ms is not None and lu_ms < prev_lu_ms:
+            is_monotonic_asc = False
+        prev_lu_ms = lu_ms
+        if max_lu_ms is None or lu_ms > max_lu_ms:
+            max_lu_ms = lu_ms
+    return True, None, entries, max_lu_ms, is_monotonic_asc
+
+
+def inspect_window_bundle(
+    directory: Any,
+    requested_url: str,
+    resource_type: str,
+    start_ms: int,
+    end_ms: int,
+    body: Any,
+) -> WindowBundleInspection:
+    """Inspect a Centene Bundle, strictly validating entries while recording link bleed separately."""
+    if not isinstance(body, dict) or body.get("resourceType") != "Bundle":
+        return WindowBundleInspection(False, "centene_invalid_bundle", [], False, None, False, None, None, False)
+    is_entries_valid, entry_err, entries, max_lu_ms, is_monotonic_asc = _validate_window_entries(
+        directory, resource_type, start_ms, end_ms, body
+    )
+    if not is_entries_valid:
+        return WindowBundleInspection(False, entry_err, [], False, None, False, None, None, False)
+    self_link = extract_bundle_link(body, "self")
+    is_self_matched = is_matching_self_link(requested_url, self_link)
+    has_next_relation, next_link = _extract_relation_link(body, "next")
+    resolved_next = resolved_next_url(API_BASE, requested_url, next_link) if next_link else None
+    is_next_bled = has_next_relation and resolved_next is None
+    raw_total = body.get("total")
+    bundle_total = raw_total if type(raw_total) is int and raw_total >= 0 else None
+    return WindowBundleInspection(
+        is_entries_valid=True,
+        error=None,
+        entries=entries,
+        is_self_matched=is_self_matched,
+        resolved_next=resolved_next,
+        is_next_bled=is_next_bled,
+        max_last_updated_ms=max_lu_ms,
+        bundle_total=bundle_total,
+        is_monotonic_asc=is_monotonic_asc,
+    )
+
+
 def validate_window_bundle(
     directory: Any,
     requested_url: str,
@@ -498,41 +614,14 @@ def validate_window_bundle(
     body: Any,
 ) -> tuple[bool, str | None, list[dict[str, Any]], str | None]:
     """Reject responses corrupted by Centene's concurrent-request server bleed bug."""
-    if not isinstance(body, dict) or body.get("resourceType") != "Bundle":
-        return False, "centene_invalid_bundle", [], None
-    self_link = extract_bundle_link(body, "self")
-    if not is_matching_self_link(requested_url, self_link):
+    inspected = inspect_window_bundle(directory, requested_url, resource_type, start_ms, end_ms, body)
+    if not inspected.is_entries_valid:
+        return False, inspected.error, [], None
+    if not inspected.is_self_matched:
         return False, "centene_bleed_self_mismatch", [], None
-    has_next_relation, next_link = _extract_relation_link(body, "next")
-    resolved_next = None
-    if has_next_relation:
-        if next_link is None:
-            return False, "centene_bleed_next_mismatch", [], None
-        resolved_next = resolved_next_url(API_BASE, requested_url, next_link)
-        if resolved_next is None:
-            return False, "centene_bleed_next_mismatch", [], None
-    raw_entries = body.get("entry")
-    if raw_entries is not None:
-        if not isinstance(raw_entries, list):
-            return False, "centene_invalid_bundle", [], None
-        if any(
-            not isinstance(raw_entry, dict) or not isinstance(raw_entry.get("resource"), dict)
-            for raw_entry in raw_entries
-        ):
-            return False, "centene_bleed_resource_type_mismatch", [], None
-    entries = directory._bundle_entries(body)
-    for entry in entries:
-        resource = entry.get("resource")
-        if not isinstance(resource, dict) or resource.get("resourceType") != resource_type:
-            return False, "centene_bleed_resource_type_mismatch", [], None
-        rid = resource.get("id")
-        if not isinstance(rid, str) or not rid:
-            return False, "centene_bleed_missing_id", [], None
-        meta = resource.get("meta")
-        lu_ms = parse_last_updated_ms(meta.get("lastUpdated") if isinstance(meta, dict) else None)
-        if lu_ms is None or not (start_ms <= lu_ms < end_ms):
-            return False, "centene_bleed_timestamp_out_of_window", [], None
-    return True, None, entries, resolved_next
+    if inspected.is_next_bled:
+        return False, "centene_bleed_next_mismatch", [], None
+    return True, None, inspected.entries, inspected.resolved_next
 
 
 async def fetch_json(
