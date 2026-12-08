@@ -756,6 +756,7 @@
     "performcare-pa": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
     "performcare-nj": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
     "bcbs-massachusetts": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
-    "blue-kc": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"}
+    "blue-kc": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"},
+    "patrius-health": {"terminal_status": null, "run_id": null, "access_verification": "not_recorded", "checked_at": null, "proof_state": "not_recorded"}
   }
 }

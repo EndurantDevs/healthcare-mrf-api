@@ -55,6 +55,7 @@ from process import provider_directory_molina as molina
 from process import provider_directory_network_health_wi as network_health_wi
 from process import provider_directory_nhpri as nhpri
 from process import provider_directory_paramount as paramount
+from process import provider_directory_patrius_health as patrius_health
 from process import provider_directory_premera as premera
 from process import provider_directory_priority_health as priority_health
 from process import provider_directory_sentara_avmed as sentara_avmed
@@ -130,6 +131,7 @@ BCBS_CHECKPOINT_API_BASES = (
     "https://gateway.1up.health/v1/healthteam-advantage/r4/public",
     uphp.API_BASE,
     nhpri.API_BASE,
+    patrius_health.API_BASE,
     medmutual.API_BASE,
     upmc.API_BASE,
     premera.API_BASE,
@@ -215,6 +217,7 @@ def full_refresh_page_counts(directory):
         VNS_HEALTH_API_BASE: 100,
         uphp.API_BASE: uphp.PAGE_COUNT,
         nhpri.API_BASE: nhpri.PAGE_COUNT,
+        patrius_health.API_BASE: patrius_health.PAGE_COUNT,
         medmutual.API_BASE: medmutual.PAGE_COUNT,
         upmc.API_BASE: upmc.PAGE_COUNT,
         premera.API_BASE: premera.PAGE_COUNT,
@@ -249,7 +252,7 @@ def resource_timeout_mins(directory):
             for resource_type in directory.selecthealth.RESOURCES
         },
         **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
-        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc),
+        **_module_timeout_mins(summacare, sentara_avmed, paramount, blue_kc, patrius_health),
         **_module_timeout_mins(
             blue_shield_ca, bcbs_ri, bcbs_ne, priority_health, nhpri, medmutual, upmc, premera, network_health_wi, ucare
         ),

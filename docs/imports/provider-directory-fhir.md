@@ -1841,6 +1841,17 @@ NUCC taxonomy codings that place the 10-character NUCC code in `display` and an
 internal integer in `code` are normalized before parsing so downstream
 projection extracts the standard taxonomy code.
 
+The Patrius Health (`patrius-health`) public Plan-Net FHIR R4 directory uses
+500-row pages across its eight declared collections (`R8`), same-collection
+byte-preserved `ct` continuations with durable checkpoints, shared 0.05-second
+pacing with 4-way collection scan concurrency, and pre/post `_summary=count`
+opaque-cursor census reconciliation across its seven populated collections
+(`InsurancePlan`, `PractitionerRole`, `Practitioner`, `Organization`,
+`Location`, `HealthcareService`, and `OrganizationAffiliation`) and empty
+`Endpoint` collection. `PractitionerRole`, `OrganizationAffiliation`, and
+`InsurancePlan` carry native Plan-Net network references to a typed
+`plannet-Network` Organization, so no source-specific normalization is applied.
+
 The public Blue Shield of California and Promise Health Plan Plan-Net FHIR R4
 directory (`blue-shield-ca`) covers all eight populated collections (`R8`) using
 gzipped 100-row pages over stateless `_getpages`/`_pageId` JWE continuation
