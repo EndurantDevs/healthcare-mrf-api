@@ -17,6 +17,7 @@ import pytest
 from process import ameritas_directory_capture as ameritas
 from process import beam_directory_capture as beam
 from process import canopy_dental_directory_capture as canopy_dental
+from process import cec_vision_directory_capture as cec_vision
 from process import cofinity_directory_capture as cofinity
 from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
@@ -2080,6 +2081,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         first_health,
         principal,
         nysdoh_pnds,
+        cec_vision,
     ],
     ids=[
         "generic",
@@ -2098,6 +2100,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "first_health",
         "principal",
         "nysdoh_pnds",
+        "cec_vision",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):

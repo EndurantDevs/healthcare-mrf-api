@@ -16,6 +16,7 @@ from typing import Any
 from process import ameritas_directory_integration as ameritas_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
+from process import cec_vision_directory_integration as cec_vision_directory
 from process import cofinity_directory_integration as cofinity_directory
 from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
@@ -639,6 +640,7 @@ def requires_verified_session(directory, source_record):
         or united_concordia_dental_directory.is_source(source_record)
         or principal_directory.is_source(source_record)
         or nysdoh_pnds_directory.is_source(source_record)
+        or cec_vision_directory.is_source(source_record)
         or directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
         in {
             bcbs_minnesota.API_BASE,
@@ -804,6 +806,7 @@ LOCATOR_ADAPTERS = (
     first_health_directory,
     principal_directory,
     nysdoh_pnds_directory,
+    cec_vision_directory,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))

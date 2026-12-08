@@ -17,6 +17,7 @@ from api.provider_directory_source_worker import has_fresh_source_route, is_delt
 from process import ameritas_directory_integration as ameritas_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
+from process import cec_vision_directory_integration as cec_vision_directory
 from process import cofinity_directory_integration as cofinity_directory
 from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
@@ -266,6 +267,12 @@ _LOCATOR_SOURCE_SPECS = (
         "nysdoh-pnds",
         "NYSDOH PNDS",
         "Quarterly New York State open-data provider directory selected by exact (PNDSID, PlanName, indicator) triples.",
+    ),
+    (
+        cec_vision_directory,
+        "cec-vision",
+        "Community Eye Care (CEC)",
+        "National vision provider directory covering independent clinicians and retail optical chains.",
     ),
 )
 
