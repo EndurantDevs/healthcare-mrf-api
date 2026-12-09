@@ -921,21 +921,31 @@ class CentenePartitionRunner:
                 parsed_rows.append(parsed[1])
         return parsed_rows
 
-    async def _write_rows(self, raw_rows: list[dict[str, Any]]) -> list[bytes]:
-        deduped_rows: list[dict[str, Any]] = []
+    def _coalesce_batch_rows(self, raw_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[bytes]]:
+        """Deduplicate observations and keep only the latest row per resource_id in one flush batch."""
         seen_digests: set[bytes] = set()
         committed_digests: list[bytes] = []
-        for parsed_row in raw_rows:
-            rid = parsed_row.get("resource_id")
-            if not isinstance(rid, str) or not rid:
+        latest_by_resource_id: dict[str, tuple[int, int, dict[str, Any]]] = {}
+        for row_index, parsed_row in enumerate(raw_rows):
+            resource_id = parsed_row.get("resource_id")
+            if not isinstance(resource_id, str) or not resource_id:
                 continue
             last_updated, version_id = _row_meta_tokens(parsed_row)
-            digest = _observation_digest(self.request.resource_type, rid, last_updated, version_id)
+            digest = _observation_digest(self.request.resource_type, resource_id, last_updated, version_id)
             if digest in seen_digests or digest in self.runtime.committed_digests:
                 continue
             seen_digests.add(digest)
-            deduped_rows.append(parsed_row)
             committed_digests.append(digest)
+            last_updated_ms = centene.parse_last_updated_ms(last_updated)
+            rank_ms = -1 if last_updated_ms is None else last_updated_ms
+            existing = latest_by_resource_id.get(resource_id)
+            if existing is None or (rank_ms, row_index) >= (existing[0], existing[1]):
+                latest_by_resource_id[resource_id] = (rank_ms, row_index, parsed_row)
+        deduped_rows = [entry[2] for entry in sorted(latest_by_resource_id.values(), key=lambda entry: entry[1])]
+        return deduped_rows, committed_digests
+
+    async def _write_rows(self, raw_rows: list[dict[str, Any]]) -> list[bytes]:
+        deduped_rows, committed_digests = self._coalesce_batch_rows(raw_rows)
         if not deduped_rows:
             return []
         if self.request.retain_rows:
