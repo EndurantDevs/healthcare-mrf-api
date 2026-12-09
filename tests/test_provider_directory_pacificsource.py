@@ -54,15 +54,26 @@ def test_pacificsource_seed_matches_catalog_without_product_claims(monkeypatch):
     ]
     for resource in importer.DEFAULT_RESOURCES:
         cap = {
-            "PractitionerRole": 1,
+            "PractitionerRole": 5,
             "OrganizationAffiliation": 50,
-            **{name: 200 for name in ("Practitioner", "Location", "Organization", "HealthcareService")},
+            **{
+                name: 200
+                for name in (
+                    "Practitioner",
+                    "Location",
+                    "Organization",
+                    "HealthcareService",
+                    "InsurancePlan",
+                )
+            },
         }.get(resource, 100)
         assert importer._source_resource_timeout(source_by_field, resource, 15) == 90
         assert (
             importer._resource_start_url(source_by_field, resource, page_count=1000)
             == f"{BASE}/{resource}?_format=json&_count={cap}"
         )
+    assert metadata["provider_directory_request_interval_seconds"] == 1.0
+    assert importer._source_request_interval_seconds(source_by_field) == 1.0
     assert importer._resource_start_url(source_by_field, "MedicationKnowledge", page_count=100) is None
     assert not importer._is_seed_row_query_match(seed_rows[0], "unrelated payer")
 
@@ -132,19 +143,21 @@ async def test_large_collections_use_existing_verified_partition_acquisition(mon
     assert config.minimum_width == config.boundary_precision == importer.datetime.timedelta(seconds=1)
     assert config.census_mode == "unfiltered-leaf-sum-v1"
     assert config.volatile_metadata_paths == ()
+    assert config.page_count == (5 if resource == "PractitionerRole" else 200)
+    assert config.ceiling == (50 if resource == "PractitionerRole" else 2000)
     assert config.page_count <= config.ceiling
 
 
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
-        ({}, 8),
+        ({}, 2),
         ({"source_concurrency": 2}, 1),
         ({"checkpointing_enabled": False}, 1),
         ({"deferred_materialization": False}, 1),
     ],
 )
-def test_pacificsource_eight_cursor_request_retains_shared_scan_gates(monkeypatch, overrides, expected):
+def test_pacificsource_scan_concurrency_gates(monkeypatch, overrides, expected):
     source = _parallel_resource_source()
     source.update(importer._source_row_from_seed(importer.pacificsource.seed_rows()[0]))
     source["_partition_checkpoint_source_ids"] = (SOURCE_ID,)
@@ -310,3 +323,42 @@ async def test_pacificsource_checkpoint_resume_exceeds_noncheckpoint_page_ceilin
     fetch.assert_awaited_once_with(source_row_map, url, timeout=90)
     assert save.await_args.kwargs["next_url"] is None
     assert save.await_args.kwargs["pages_processed"] == 40001
+
+
+@pytest.mark.asyncio
+async def test_pacificsource_request_slots_aimd():
+    from types import SimpleNamespace
+
+    from process import provider_directory_fhir_response as fhir_response
+
+    source_row_map = importer._source_row_from_seed(importer.pacificsource.seed_rows()[0])
+    source_row_map["_provider_directory_request_pacing_state"] = {}
+    url = f"{BASE}/Practitioner?_count=200"
+    assert fhir_response._request_slots_type(importer, source_row_map, url) is fhir_response._ProxiedAimdRequestSlots
+
+    session = SimpleNamespace(closed=False, connector=SimpleNamespace(limit=100, limit_per_host=100))
+    with _source_http_test_session(session):
+        _, slots, _ = fhir_response._source_response_slots(importer, source_row_map, url)
+    assert isinstance(slots, fhir_response._ProxiedAimdRequestSlots)
+    assert slots.capacity == 2
+    assert slots.limit == 2
+
+    async def fail_503():
+        return (503, None, None, 100)
+
+    async def ok_200():
+        return (200, {"resourceType": "Bundle", "type": "searchset", "entry": []}, None, 100)
+
+    await slots.send(importer, fail_503, {})
+    assert slots.limit == 1
+
+    for _ in range(slots.RECOVERY_CLEAN_RESPONSES - 1):
+        await slots.send(importer, ok_200, {})
+        assert slots.limit == 1
+    await slots.send(importer, ok_200, {})
+    assert slots.limit == 2
+
+
+def test_pacificsource_slot_capacity_scoping():
+    assert importer.pacificsource.slot_capacity(importer, f"{BASE}/Practitioner", 100) == 2
+    assert importer.pacificsource.slot_capacity(importer, "https://directory.example/fhir/Practitioner", 100) == 100
