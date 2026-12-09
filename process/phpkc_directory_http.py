@@ -43,6 +43,11 @@ PROXY_429_COOLDOWN_SECONDS = 60.0
 _TRANSIENT_STATUSES = frozenset({408, 423, 425, 500, 502, 503, 504})
 _TIMEOUT_STATUSES = frozenset({408, 504})
 _PROXY_ERROR_TYPES = (aiohttp.ClientProxyConnectionError, aiohttp.ClientConnectorError)
+_OVERSIZE_CLIENT_ERROR_TYPES = (
+    aiohttp.ServerDisconnectedError,
+    aiohttp.ClientPayloadError,
+    aiohttp.ClientOSError,
+)
 _CHUNK_BYTES = 256 * 1024
 _DEFAULT_MAX_ATTEMPTS = 6
 _PROXY_MAX_ATTEMPTS = 12
@@ -94,6 +99,12 @@ def _json_request_headers() -> dict[str, str]:
         "Referer": f"{ENDPOINT_SCOPE}/",
         "X-Requested-With": "XMLHttpRequest",
     }
+
+
+def _is_oversize_disconnect(error: aiohttp.ClientError) -> bool:
+    if isinstance(error, aiohttp.ClientConnectorError):
+        return False
+    return isinstance(error, _OVERSIZE_CLIENT_ERROR_TYPES)
 
 
 class _RetryableHttpError(Exception):
@@ -447,6 +458,7 @@ class PhpkcHTTPTransport:
             self.slots.observe_outcome("transient", send_epoch=send_epoch, send_limit=send_limit)
             raise _RetryableHttpError(
                 "phpkc_directory_transport_failed",
+                is_timeout=_is_oversize_disconnect(error),
                 exclude_proxy=self.proxy_binding is not None,
                 proxy_id=proxy_id,
                 waited_direct_epoch=send_retry_epoch,
@@ -532,7 +544,11 @@ class PhpkcHTTPTransport:
                 if error.exclude_proxy:
                     self._exclude_proxy_id(excluded_ids, error.proxy_id)
                 if attempt < self.max_attempts and not error.has_retry_boundary:
-                    backoff = min(30.0, 1.0 * (1.5 ** (attempt - 1))) if self.proxy_binding is None else 0.5
+                    backoff = (
+                        min(30.0, 1.0 * (1.5 ** (attempt - 1)))
+                        if self.proxy_binding is None
+                        else min(10.0, 0.5 * (1.5 ** (attempt - 1)))
+                    )
                     await self.wait(backoff)
         raise PhpkcDirectoryError(last_error.code if last_error else "phpkc_directory_transport_failed")
 
