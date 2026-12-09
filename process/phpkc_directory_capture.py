@@ -30,6 +30,7 @@ from process.phpkc_directory_contract import (
     REMOTE_COVERAGE_MILES_THRESHOLD,
     RESOURCE_TYPES,
     SOURCE_ID,
+    SPECIALTY_BATCH_SIZE,
     SUBDIVIDE_ROW_THRESHOLD,
     SUPPLEMENTAL_ANCHORS,
     TRANSPORT,
@@ -94,7 +95,8 @@ class PhpkcCaptureOptions:
     transport_factory: Any = PhpkcHTTPTransport
     transport_overrides: dict[str, Any] | None = None
     network_specs: tuple[PhpkcNetworkSpec, ...] = NETWORK_SPECS
-    include_blank_specialty_fallback: bool = True
+    include_blank_specialty_fallback: bool = False
+    specialty_batch_size: int = SPECIALTY_BATCH_SIZE
     check_regional_anchors: bool = True
     force_regional_anchors: bool = False
     subdivide_row_threshold: int = SUBDIVIDE_ROW_THRESHOLD
@@ -115,16 +117,20 @@ def _build_anchor_slices(
     anchor_id: str,
     *,
     include_blank_fallback: bool,
+    specialty_batch_size: int = SPECIALTY_BATCH_SIZE,
 ) -> list[PhpkcSliceSpec]:
+    batch_size = max(1, int(specialty_batch_size))
     planned_slices: list[PhpkcSliceSpec] = []
     for spec in network_specs:
-        for specialty_id in specialties_by_type.get(spec.provider_type_id, ()):
+        specialty_ids = list(specialties_by_type.get(spec.provider_type_id, ()))
+        for offset in range(0, len(specialty_ids), batch_size):
+            batched_specialty_id = ",".join(specialty_ids[offset : offset + batch_size])
             planned_slices.append(
                 PhpkcSliceSpec(
-                    slice_key=make_slice_key(spec.directory_id, specialty_id, "", anchor_id),
+                    slice_key=make_slice_key(spec.directory_id, batched_specialty_id, "", anchor_id),
                     directory_id=spec.directory_id,
                     provider_type_id=spec.provider_type_id,
-                    specialty_id=specialty_id,
+                    specialty_id=batched_specialty_id,
                     name_prefix="",
                     anchor_id=anchor_id,
                 )
@@ -144,6 +150,16 @@ def _build_anchor_slices(
     return planned_slices
 
 
+def _specialty_parts(specialty_id: str) -> list[str]:
+    return [part for part in specialty_id.split(",") if part]
+
+
+def _can_subdivide_slice(slice_spec: PhpkcSliceSpec) -> bool:
+    if len(_specialty_parts(slice_spec.specialty_id)) > 1:
+        return True
+    return len(slice_spec.name_prefix) < MAX_PREFIX_DEPTH
+
+
 def _child_prefix_slices(parent_spec: PhpkcSliceSpec) -> list[PhpkcSliceSpec]:
     return [
         PhpkcSliceSpec(
@@ -161,6 +177,31 @@ def _child_prefix_slices(parent_spec: PhpkcSliceSpec) -> list[PhpkcSliceSpec]:
         )
         for next_char in PREFIX_ALPHABET
     ]
+
+
+def _subdivide_slice(slice_spec: PhpkcSliceSpec) -> list[PhpkcSliceSpec]:
+    parts = _specialty_parts(slice_spec.specialty_id)
+    if len(parts) > 1:
+        midpoint = len(parts) // 2
+        return [
+            PhpkcSliceSpec(
+                slice_key=make_slice_key(
+                    slice_spec.directory_id,
+                    ",".join(child_parts),
+                    slice_spec.name_prefix,
+                    slice_spec.anchor_id,
+                ),
+                directory_id=slice_spec.directory_id,
+                provider_type_id=slice_spec.provider_type_id,
+                specialty_id=",".join(child_parts),
+                name_prefix=slice_spec.name_prefix,
+                anchor_id=slice_spec.anchor_id,
+            )
+            for child_parts in (parts[:midpoint], parts[midpoint:])
+        ]
+    if len(slice_spec.name_prefix) < MAX_PREFIX_DEPTH:
+        return _child_prefix_slices(slice_spec)
+    return []
 
 
 async def _ensure_specialties(
@@ -193,7 +234,8 @@ async def _execute_slice(
     subdivide_threshold: int,
 ) -> list[PhpkcSliceSpec]:
     anchor = ANCHORS_BY_ID[slice_spec.anchor_id]
-    can_subdivide = len(slice_spec.name_prefix) < MAX_PREFIX_DEPTH
+    can_subdivide = _can_subdivide_slice(slice_spec)
+    is_batched_specialty = len(_specialty_parts(slice_spec.specialty_id)) > 1
     try:
         raw_bytes = await transport.fetch_search_slice(
             directory_id=slice_spec.directory_id,
@@ -202,17 +244,18 @@ async def _execute_slice(
             last_or_facility_name=slice_spec.name_prefix,
             anchor=anchor,
             slice_key=slice_spec.slice_key,
+            allow_timeout_subdivide=is_batched_specialty,
         )
     except PhpkcSliceOversizedError:
         if not can_subdivide:
             raise
-        children = _child_prefix_slices(slice_spec)
+        children = _subdivide_slice(slice_spec)
         store.mark_slice_subdivided(slice_spec.slice_key, children)
         return children
 
     validated_entries = parse_provider_search_response(raw_bytes, directory_id=slice_spec.directory_id)
     if can_subdivide and len(validated_entries) >= subdivide_threshold:
-        children = _child_prefix_slices(slice_spec)
+        children = _subdivide_slice(slice_spec)
         store.mark_slice_subdivided(slice_spec.slice_key, children)
         return children
 
@@ -253,7 +296,7 @@ async def _drain_pending_slices(
                 for child in child_specs:
                     queue.put_nowait(child)
                 completed_counts[0] += 1
-                if completed_counts[0] % 25 == 0:
+                if completed_counts[0] % 10 == 0:
                     await _emit_progress(
                         progress_callback,
                         {"phase": "sweep_slices", **store.slice_progress_counts()},
@@ -303,6 +346,7 @@ async def _sweep_regional_anchors_if_needed(
                     specialties_by_type,
                     anchor.anchor_id,
                     include_blank_fallback=options.include_blank_specialty_fallback,
+                    specialty_batch_size=options.specialty_batch_size,
                 )
             )
         store.enqueue_slices(extra_slices)
@@ -329,6 +373,7 @@ def _ensure_kc_slices_planned(
         specialties_by_type,
         KC_ANCHOR.anchor_id,
         include_blank_fallback=options.include_blank_specialty_fallback,
+        specialty_batch_size=options.specialty_batch_size,
     )
     store.enqueue_slices(kc_slices)
     store.set_meta("kc_slices_planned", "1")

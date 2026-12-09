@@ -42,6 +42,7 @@ REQUEST_TIMEOUT_SECONDS = 90.0
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_TEXT_LENGTH = 4096
 DEFAULT_MAX_DISTANCE_MILES = 500
+SPECIALTY_BATCH_SIZE = 6
 SUBDIVIDE_ROW_THRESHOLD = 4500
 MAX_PREFIX_DEPTH = 2
 REMOTE_COVERAGE_MILES_THRESHOLD = 120.0
@@ -382,6 +383,7 @@ def parse_specialty_list_response(raw_bytes: bytes) -> tuple[PhpkcSpecialty, ...
         spec_id = _first_nonempty_field(raw_entry, id_fields)
         if not spec_id:
             continue
+        require("," not in spec_id, "phpkc_directory_specialty_entry_invalid")
         spec_name = _first_nonempty_field(raw_entry, name_fields) or spec_id
         specialties_by_id.setdefault(spec_id, spec_name)
     require(bool(specialties_by_id), "phpkc_directory_specialties_empty")
