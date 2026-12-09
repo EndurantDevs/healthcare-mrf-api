@@ -384,3 +384,184 @@ async def test_prune_editions_for_overlay_and_record_ids():
         ["provider_directory_fhir:practitioner_role:src_c:role-1"],
     )
     assert rec_pruned == (ed_c,)
+
+
+def test_geo_envelope_bounds_handles_midlat_polar_and_antimeridian():
+    """Compute outer WGS84 envelopes safely across equator, poles, and +-180 longitude."""
+    from api.ptg2_address_assurance_sql import geo_envelope_bounds
+
+    mid_bounds = geo_envelope_bounds(41.9, -87.65, 10.0)
+    assert mid_bounds["geo_min_lat"] < 41.9 < mid_bounds["geo_max_lat"]
+    assert mid_bounds["geo_min_long"] < -87.65 < mid_bounds["geo_max_long"]
+    assert (41.9 - mid_bounds["geo_min_lat"]) < (-87.65 - mid_bounds["geo_min_long"])
+
+    polar_bounds = geo_envelope_bounds(88.8, 10.0, 25.0)
+    assert polar_bounds["geo_min_long"] == -180.0 and polar_bounds["geo_max_long"] == 180.0
+
+    antimeridian_bounds = geo_envelope_bounds(20.0, 179.95, 25.0)
+    assert antimeridian_bounds["geo_min_long"] == -180.0 and antimeridian_bounds["geo_max_long"] == 180.0
+
+
+def _build_combined_zip_radius_context(serving):
+    """Build a combined ZIP + radius + taxonomy location query context."""
+    parameter_map: dict[str, object] = {}
+    filter_parts = serving._membership_filter_sql(
+        {
+            "zip5": "60601",
+            "lat": "41.88",
+            "long": "-87.62",
+            "radius_miles": "10",
+            "taxonomy_codes": "207Q00000X",
+        },
+        candidate_npis=None,
+        uses_unified_addresses=True,
+        address_zip5_sql=serving._ptg2_address_zip5_sql("addr", unified=True),
+        parameter_map=parameter_map,
+        literal_service_address_types=True,
+        include_taxonomy_filters=True,
+    )
+    assert filter_parts is not None
+    address_filter_sql, distance_sql = filter_parts
+    parameter_map["shared_snapshot_key"] = 1
+    taxonomy_index_sql = serving._membership_taxonomy_index_sql({"taxonomy_codes": ["207Q00000X"]}, parameter_map)
+    provider_sql = " AND ".join(serving._membership_taxonomy_filters({"taxonomy_codes": "207Q00000X"}, parameter_map))
+    return serving._MembershipLocationQuery(
+        address_table="mrf.entity_address_unified",
+        npi_scope_table="mrf.ptg2_v4_npi_scope",
+        filter_sql=f"npi_scope.snapshot_key = :shared_snapshot_key AND ({address_filter_sql})",
+        parameter_map=parameter_map,
+        distance_sql=distance_sql,
+        knn_order_sql=None,
+        address_assurance_sql="assured",
+        address_filter_sql=address_filter_sql,
+        taxonomy_index_sql=taxonomy_index_sql,
+        provider_filter_sql=provider_sql,
+    )
+
+
+def test_unified_located_scan_splits_zip_radius_and_uses_bbox_stale_fallback():
+    """Split disjoint exact-ZIP missing-point OR arm and use count-verified geo_bbox fallback."""
+    from api import ptg2_serving as serving
+    from api.ptg2_address_assurance_sql import _split_combined_zip_radius_filter
+
+    context = _build_combined_zip_radius_context(serving)
+    scan_sql = serving._membership_unified_located_scan_sql(context)
+    assert "WITH fast_located AS MATERIALIZED" in scan_sql
+    assert "bbox_counts AS MATERIALIZED" in scan_sql
+    assert "COALESCE(fc.fast_row_count, 0) < bc.bbox_row_count" in scan_sql
+    assert "(SELECT (ST_DWithin(" in scan_sql
+    assert "NULL::double precision AS distance_miles" in scan_sql
+
+    sparse_parameter_map = dict(context.parameter_map, candidate_npis=[1000000001, 1000000002])
+    sparse_ctx = serving._MembershipLocationQuery(
+        address_table="mrf.entity_address_unified",
+        npi_scope_table="mrf.ptg2_v4_npi_scope",
+        filter_sql=context.filter_sql,
+        parameter_map=sparse_parameter_map,
+        distance_sql=context.distance_sql,
+        knn_order_sql=None,
+        address_assurance_sql="assured",
+        taxonomy_index_sql=None,
+    )
+    sparse_sql = serving._membership_unified_located_scan_sql(sparse_ctx)
+    assert "(SELECT (ST_DWithin(" in sparse_sql
+    assert "NULL::double precision AS distance_miles" in sparse_sql
+
+    unbalanced = (
+        "((COALESCE(addr.zip5, LEFT((COALESCE(addr.postal_code, ''::varchar))::text, 5)::varchar)"
+        " = :zip5 AND (addr.lat IS NULL AND addr.long IS NULL)) OR (unclosed"
+    )
+    assert _split_combined_zip_radius_filter(unbalanced, {"zip5": "60601", "geo_lat": 41.0}) == (unbalanced, None)
+
+
+def _synthetic_imported_location_scope(imported, serving):
+    """Construct a synthetic _NativeScope backed by a real _MembershipLocationQuery."""
+    from tests.test_custom_import_plan_pricing import _selection
+
+    real_location = serving._MembershipLocationQuery(
+        address_table="mrf.entity_address_unified",
+        npi_scope_table="synthetic.npi_scope",
+        filter_sql="npi_scope.snapshot_key = :shared_snapshot_key",
+        parameter_map={"shared_snapshot_key": 1},
+        distance_sql="NULL::double precision",
+        knn_order_sql=None,
+    )
+    return imported._NativeScope(
+        _selection().in_network_bindings[0],
+        SimpleNamespace(shared_snapshot_key=1, uses_shared_blocks=True),
+        {"npi": "1000000001"},
+        real_location,
+    )
+
+
+@pytest.mark.asyncio
+async def test_imported_plan_pricing_short_circuits_empty_and_narrows_bounded(monkeypatch):
+    """Short-circuit empty required-match intersections and bound non-empty location contexts."""
+    from api import custom_import_plan_pricing as imported
+    from api import custom_import_plan_staging as plan_staging
+    from api import ptg2_serving as serving
+    from tests.test_custom_import_plan_pricing import _import_context
+
+    monkeypatch.setattr(serving, "_manifest_provider_predicates", lambda *_a, **_k: [])
+    monkeypatch.setattr(serving, "_ptg2_npi_scope_table", lambda _t: "synthetic.npi_scope")
+    scope = _synthetic_imported_location_scope(imported, serving)
+
+    empty_session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalars=lambda: ())))
+    stage_members = AsyncMock()
+    monkeypatch.setattr(plan_staging, "stage_native_memberships", stage_members)
+    await imported._stage_scope(
+        empty_session, scope, [{"code_key": 1}], _import_context(require_match=True), serving, False
+    )
+    assert empty_session.execute.await_count == 1
+    stage_members.assert_not_awaited()
+
+    bounded_ctx = serving._MembershipLocationQuery(
+        address_table="mrf.entity_address_unified",
+        npi_scope_table="synthetic.npi_scope",
+        filter_sql=(
+            "npi_scope.snapshot_key = :shared_snapshot_key AND addr.npi = ANY(CAST(:candidate_npis AS bigint[]))"
+        ),
+        parameter_map={"shared_snapshot_key": 1, "candidate_npis": [1000000001]},
+        distance_sql="NULL::double precision",
+        knn_order_sql=None,
+    )
+    loc_builder = AsyncMock(return_value=bounded_ctx)
+    monkeypatch.setattr(serving, "_membership_location_query", loc_builder)
+    hit_session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalars=lambda: (1000000001,))))
+    narrowed = await imported._narrow_scope_to_imported_npis(
+        hit_session, scope, _import_context(require_match=True), serving
+    )
+    assert narrowed is not None and narrowed.location_context is bounded_ctx
+    assert loc_builder.await_args.kwargs["candidate_npis"] == (1000000001,)
+    assert loc_builder.await_args.kwargs["offset"] == 1
+
+
+@pytest.mark.asyncio
+async def test_imported_plan_pricing_narrow_handles_missing_relation_and_cap(monkeypatch):
+    """Fail closed when location context vanishes and preserve full scope over the cap."""
+    from api import custom_import_plan_pricing as imported
+    from api import ptg2_serving as serving
+    from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
+    from tests.test_custom_import_plan_pricing import _import_context
+
+    monkeypatch.setattr(serving, "_manifest_provider_predicates", lambda *_a, **_k: [])
+    monkeypatch.setattr(serving, "_ptg2_npi_scope_table", lambda _t: "synthetic.npi_scope")
+    scope = _synthetic_imported_location_scope(imported, serving)
+    hit_session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalars=lambda: (1000000001,))))
+
+    monkeypatch.setattr(serving, "_membership_location_query", AsyncMock(return_value=None))
+    with pytest.raises(PlanPricingProjectionUnavailable, match="exact address relation"):
+        await imported._narrow_scope_to_imported_npis(hit_session, scope, _import_context(require_match=True), serving)
+
+    monkeypatch.setattr(imported, "_IMPORTED_LOCATION_NPI_CAP", 1)
+    cap_session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(scalars=lambda: (1000000001, 1000000002)))
+    )
+    assert (
+        await imported._narrow_scope_to_imported_npis(cap_session, scope, _import_context(require_match=True), serving)
+        is scope
+    )
+    assert (
+        await imported._narrow_scope_to_imported_npis(cap_session, scope, _import_context(require_match=False), serving)
+        is scope
+    )

@@ -1,6 +1,16 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Shared complete-address assurance SQL before optional provider ranking."""
 
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from typing import Any
+
+_UNIFIED_ZIP5_SQL = "COALESCE(addr.zip5, LEFT((COALESCE(addr.postal_code, ''::varchar))::text, 5)::varchar)"
+_MISSING_POINT_SQL = "(addr.lat IS NULL AND addr.long IS NULL)"
+_SPARSE_CANDIDATE_NPI_LIMIT = 4096
+
 UNIFIED_ASSURED_LOCATION_CTES_SQL = """
 WITH located AS MATERIALIZED (
     {located_scan_sql}
@@ -102,3 +112,211 @@ WITH located AS MATERIALIZED (
      AND cms.address_key = located.address_key
      AND cms.premise_key = located.premise_key
 )"""
+
+
+def geo_envelope_bounds(geo_lat: float, geo_long: float, geo_radius: float) -> dict[str, float]:
+    """Return a strict outer WGS84 degree envelope for one statute-mile radius."""
+    lat_delta = geo_radius / 68.0 + 0.01
+    min_lat = max(geo_lat - lat_delta, -90.0)
+    max_lat = min(geo_lat + lat_delta, 90.0)
+    max_abs_lat = max(abs(min_lat), abs(max_lat))
+    if max_abs_lat >= 89.0:
+        min_long, max_long = -180.0, 180.0
+    else:
+        lon_miles_per_deg = max(68.0 * math.cos(math.radians(max_abs_lat)), 0.01)
+        lon_delta = geo_radius / lon_miles_per_deg + 0.01
+        if geo_long - lon_delta < -180.0 or geo_long + lon_delta > 180.0:
+            min_long, max_long = -180.0, 180.0
+        else:
+            min_long = geo_long - lon_delta
+            max_long = geo_long + lon_delta
+    return {
+        "geo_min_lat": min_lat,
+        "geo_max_lat": max_lat,
+        "geo_min_long": min_long,
+        "geo_max_long": max_long,
+    }
+
+
+def _split_combined_zip_radius_filter(
+    filter_sql: str,
+    parameter_map: Mapping[str, Any],
+) -> tuple[str, str | None]:
+    """Separate disjoint missing-point exact-ZIP and geocoded radius arms."""
+    if "zip5" not in parameter_map or "geo_lat" not in parameter_map:
+        return filter_sql, None
+    exact_without_point = f"({_UNIFIED_ZIP5_SQL} = :zip5 AND {_MISSING_POINT_SQL})"
+    or_prefix = f"({exact_without_point} OR "
+    start_offset = filter_sql.find(or_prefix)
+    if start_offset < 0:
+        return filter_sql, None
+    paren_depth = 0
+    end_offset = -1
+    for char_offset in range(start_offset, len(filter_sql)):
+        character = filter_sql[char_offset]
+        if character == "(":
+            paren_depth += 1
+        elif character == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                end_offset = char_offset
+                break
+    if end_offset < 0:
+        return filter_sql, None
+    combined_expr = filter_sql[start_offset : end_offset + 1]
+    radius_branch = filter_sql[start_offset + len(or_prefix) : end_offset]
+    geocoded_sql = filter_sql.replace(combined_expr, radius_branch, 1)
+    missing_point_sql = filter_sql.replace(combined_expr, exact_without_point, 1)
+    return geocoded_sql, missing_point_sql
+
+
+def _fence_geo_dwithin_sql(filter_sql: str, dwithin_sql: str | None) -> str:
+    """Keep selective NPI/address-key scans off the broad GiST BitmapAnd."""
+    if not dwithin_sql or dwithin_sql not in filter_sql:
+        return filter_sql
+    return filter_sql.replace(dwithin_sql, f"(SELECT {dwithin_sql} OFFSET 0)", 1)
+
+
+def _located_select_sql(
+    address_table: str,
+    npi_scope_table: str,
+    distance_sql: str,
+    where_sql: str,
+) -> str:
+    """Render one located-address projection branch."""
+    return f"""
+        SELECT
+            addr.location_key,
+            addr.npi,
+            addr.address_key,
+            addr.premise_key,
+            addr.address_source_mask,
+            addr.geo_evidence_source_id,
+            addr.geo_assurance_version,
+            {distance_sql} AS distance_miles,
+            addr.type,
+            addr.checksum
+        FROM {address_table} addr
+        JOIN {npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
+        WHERE {where_sql}"""
+
+
+def _bbox_stale_keys_ctes_sql(query_context: Any, fast_branch_sql: str) -> str:
+    """Render count-verified geo_bbox CTEs for stale taxonomy fallback."""
+    return f"""
+        WITH fast_located AS MATERIALIZED (
+            {fast_branch_sql}
+        ), fast_counts AS MATERIALIZED (
+            SELECT fl.address_key, fl.npi, COUNT(*)::integer AS fast_row_count
+            FROM fast_located fl
+            GROUP BY fl.address_key, fl.npi
+        ), bbox_counts AS MATERIALIZED (
+            SELECT addr.address_key, addr.npi, COUNT(*)::integer AS bbox_row_count
+            FROM {query_context.address_table} addr
+            JOIN {query_context.npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
+            WHERE npi_scope.snapshot_key = :shared_snapshot_key
+              AND addr.npi IS NOT NULL
+              AND addr.address_key IS NOT NULL
+              AND addr.type IN ('primary', 'secondary', 'practice', 'site')
+              AND COALESCE(addr.address_precision, '') <> 'city_zip'
+              AND addr.lat IS NOT NULL
+              AND addr.long IS NOT NULL
+              AND addr.lat BETWEEN CAST(:geo_min_lat AS numeric) AND CAST(:geo_max_lat AS numeric)
+              AND addr.long BETWEEN CAST(:geo_min_long AS numeric) AND CAST(:geo_max_long AS numeric)
+              AND ({query_context.provider_filter_sql})
+            GROUP BY addr.address_key, addr.npi
+        ), stale_keys AS MATERIALIZED (
+            SELECT bc.address_key, bc.npi
+            FROM bbox_counts bc
+            LEFT JOIN fast_counts fc
+              ON fc.address_key = bc.address_key
+             AND fc.npi = bc.npi
+            WHERE COALESCE(fc.fast_row_count, 0) < bc.bbox_row_count
+        )"""
+
+
+def _bbox_indexed_taxonomy_scan_sql(
+    query_context: Any,
+    geocoded_filter_sql: str,
+    fenced_geocoded_filter_sql: str,
+) -> str:
+    """Use composite geo+taxonomy GiST plus count-verified geo_bbox fallback."""
+    fast_branch_sql = _located_select_sql(
+        query_context.address_table,
+        query_context.npi_scope_table,
+        query_context.distance_sql,
+        f"{geocoded_filter_sql}\n          AND {query_context.taxonomy_index_sql}",
+    )
+    ctes_sql = _bbox_stale_keys_ctes_sql(query_context, fast_branch_sql)
+    return f"""{ctes_sql}
+        SELECT * FROM fast_located
+        UNION ALL
+        SELECT
+            addr.location_key,
+            addr.npi,
+            addr.address_key,
+            addr.premise_key,
+            addr.address_source_mask,
+            addr.geo_evidence_source_id,
+            addr.geo_assurance_version,
+            {query_context.distance_sql} AS distance_miles,
+            addr.type,
+            addr.checksum
+        FROM stale_keys sk
+        JOIN {query_context.address_table} addr
+          ON addr.address_key = sk.address_key
+         AND addr.npi = sk.npi
+        JOIN {query_context.npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
+        WHERE {fenced_geocoded_filter_sql}
+          AND ({query_context.taxonomy_index_sql}) IS NOT TRUE"""
+
+
+def build_unified_located_scan_sql(query_context: Any, *, dwithin_sql: str | None = None) -> str:
+    """Render an indexed taxonomy branch plus its exact mismatch fallback."""
+    parameter_map = query_context.parameter_map
+    geocoded_filter_sql, missing_point_filter_sql = _split_combined_zip_radius_filter(
+        query_context.filter_sql,
+        parameter_map,
+    )
+    candidate_npis = parameter_map.get("candidate_npis")
+    if isinstance(candidate_npis, (list, tuple)) and 0 < len(candidate_npis) <= _SPARSE_CANDIDATE_NPI_LIMIT:
+        geocoded_filter_sql = _fence_geo_dwithin_sql(geocoded_filter_sql, dwithin_sql)
+    taxonomy_index_sql = query_context.taxonomy_index_sql
+    uses_bbox_fallback = (
+        taxonomy_index_sql is not None
+        and "geo_min_lat" in parameter_map
+        and query_context.address_table.endswith(".entity_address_unified")
+        and "addr.address_key IS NOT NULL" in geocoded_filter_sql
+        and "addr.type IN ('primary', 'secondary', 'practice', 'site')" in geocoded_filter_sql
+    )
+    if taxonomy_index_sql is None:
+        scan_sql = _located_select_sql(
+            query_context.address_table,
+            query_context.npi_scope_table,
+            query_context.distance_sql,
+            geocoded_filter_sql,
+        )
+    elif uses_bbox_fallback:
+        fenced_sql = _fence_geo_dwithin_sql(geocoded_filter_sql, dwithin_sql)
+        scan_sql = _bbox_indexed_taxonomy_scan_sql(query_context, geocoded_filter_sql, fenced_sql)
+    else:
+        base_scan_sql = _located_select_sql(
+            query_context.address_table,
+            query_context.npi_scope_table,
+            query_context.distance_sql,
+            geocoded_filter_sql,
+        )
+        scan_sql = (
+            f"{base_scan_sql}\n          AND {taxonomy_index_sql}\n"
+            "        UNION ALL\n"
+            f"{base_scan_sql}\n          AND ({taxonomy_index_sql}) IS NOT TRUE"
+        )
+    if missing_point_filter_sql is None:
+        return scan_sql
+    missing_branch_sql = _located_select_sql(
+        query_context.address_table,
+        query_context.npi_scope_table,
+        "NULL::double precision",
+        missing_point_filter_sql,
+    )
+    return f"{scan_sql}\n        UNION ALL\n{missing_branch_sql}"

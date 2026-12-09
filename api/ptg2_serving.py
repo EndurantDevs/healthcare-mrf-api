@@ -97,7 +97,13 @@ from api.provider_specialty_filters import (
     provider_specialty_taxonomy_semijoin_sql,
     resolve_provider_specialty_filter,
 )
-from api.ptg2_address_assurance_sql import UNIFIED_ASSURED_LOCATION_CTES_SQL as _UNIFIED_ASSURED_LOCATION_CTES_SQL
+from api.ptg2_address_assurance_sql import (
+    UNIFIED_ASSURED_LOCATION_CTES_SQL as _UNIFIED_ASSURED_LOCATION_CTES_SQL,
+)
+from api.ptg2_address_assurance_sql import (
+    build_unified_located_scan_sql,
+    geo_envelope_bounds,
+)
 from api.ptg2_address_policy import (
     PTG2_LEGACY_ADDRESS_COLUMNS as _PTG2_LEGACY_ADDRESS_COLUMNS,
 )
@@ -9054,6 +9060,7 @@ class _MembershipLocationQuery:
     address_filter_sql: str | None = None
     taxonomy_index_sql: str | None = None
     knn_prefilter_sql: str = "TRUE"
+    provider_filter_sql: str = "TRUE"
 
 
 _MEMBERSHIP_NPI_SQL = """
@@ -9478,10 +9485,7 @@ def _membership_geo_sql(
         geo_lat=geo_lat,
         geo_long=geo_long,
         geo_radius_miles=geo_radius,
-        geo_min_lat=geo_lat - geo_radius / 69.0,
-        geo_max_lat=geo_lat + geo_radius / 69.0,
-        geo_min_long=geo_long - geo_radius / 69.0,
-        geo_max_long=geo_long + geo_radius / 69.0,
+        **geo_envelope_bounds(geo_lat, geo_long, geo_radius),
     )
     distance_sql = _ptg2_geo_distance_miles_sql("addr.lat::float8", "addr.long::float8")
     if uses_unified_addresses:
@@ -9895,6 +9899,10 @@ async def _membership_location_query(
             return None
         address_filter_sql, distance_sql = filter_sql_parts
         parameter_map["shared_snapshot_key"] = _required_shared_snapshot_key(serving_tables)
+        provider_clauses = [
+            *(_membership_taxonomy_filters(dict(args), parameter_map) if taxonomy_index_sql is not None else ()),
+            *(["addr.npi = :provider_npi"] if "provider_npi" in parameter_map else []),
+        ]
         return _MembershipLocationQuery(
             address_table=address_table,
             npi_scope_table=_ptg2_npi_scope_table(serving_tables),
@@ -9906,6 +9914,7 @@ async def _membership_location_query(
             address_filter_sql=address_filter_sql,
             taxonomy_index_sql=taxonomy_index_sql,
             knn_prefilter_sql=knn_prefilter_sql,
+            provider_filter_sql=" AND ".join(provider_clauses) or "TRUE",
         )
 
 
@@ -10791,28 +10800,9 @@ def _membership_unified_located_scan_sql(
 ) -> str:
     """Render an indexed taxonomy branch plus its exact mismatch fallback."""
 
-    base_scan_sql = f"""
-        SELECT
-            addr.location_key,
-            addr.npi,
-            addr.address_key,
-            addr.premise_key,
-            addr.address_source_mask,
-            addr.geo_evidence_source_id,
-            addr.geo_assurance_version,
-            {query_context.distance_sql} AS distance_miles,
-            addr.type,
-            addr.checksum
-        FROM {query_context.address_table} addr
-        JOIN {query_context.npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
-        WHERE {query_context.filter_sql}"""
-    taxonomy_index_sql = query_context.taxonomy_index_sql
-    if taxonomy_index_sql is None:
-        return base_scan_sql
-    return (
-        f"{base_scan_sql}\n          AND {taxonomy_index_sql}\n"
-        "        UNION ALL\n"
-        f"{base_scan_sql}\n          AND ({taxonomy_index_sql}) IS NOT TRUE"
+    return build_unified_located_scan_sql(
+        query_context,
+        dwithin_sql=_ptg2_geo_dwithin_sql("addr.lat", "addr.long"),
     )
 
 
