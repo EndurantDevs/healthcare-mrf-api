@@ -1103,7 +1103,8 @@ def _is_scoped_job_set_matching(spec, request, jobs):
         is_cms_registry_job_matching,
     )
 
-    if any(_has_broad_proxy_pool_reference(job) for job in jobs):
+    source_launch = request.fhir_source_launch if type(request) is _AdmittedWorkerRequest else None
+    if any(_has_broad_worker_secret_reference(job, source_launch) for job in jobs):
         return False
     launch = authorized_cms_registry_worker_launch(spec, request)
     if launch is not None and any(not is_cms_registry_job_matching(job, launch) for job in jobs):
@@ -1600,42 +1601,66 @@ def _worker_job_env_from() -> list[dict[str, Any]]:
     for name in _csv(os.getenv("HLTHPRT_WORKER_JOB_ENV_FROM_CONFIGMAP", "")):
         env_from_list.append({"configMapRef": {"name": name}})
     for name in _csv(os.getenv("HLTHPRT_WORKER_JOB_ENV_FROM_SECRET", "")):
-        _reject_broad_proxy_pool_secret(name)
+        _reject_broad_worker_secret(name)
         env_from_list.append({"secretRef": {"name": name}})
     return env_from_list
 
 
-def _reject_broad_proxy_pool_secret(secret_name):
-    """Keep the configured pool available only through its explicit Source keyref."""
+def _reject_broad_worker_secret(secret_name):
+    """Keep route credentials off broad worker environments and volumes."""
+    _reject_edition_publisher_secret(secret_name)
     pool_secrets = provider_directory_source_worker.configured_source_proxy_pool_secrets()
     if secret_name in pool_secrets:
         raise ValueError("worker_proxy_pool_broad_secret_forbidden")
 
 
-def _has_broad_proxy_pool_reference(job):
-    """Refuse inherited pool env or mounted pool data before reusing any worker Job."""
-    pool_secrets = provider_directory_source_worker.configured_source_proxy_pool_secrets()
-    if not pool_secrets:
+def _reject_edition_publisher_secret(secret_name):
+    if secret_name == provider_directory_source_publication.reserved_edition_secret_name():
+        raise ValueError("worker_edition_publisher_secret_forbidden")
+
+
+def _has_broad_worker_secret_reference(job, launch=None):
+    """Allow the edition Secret only at the admitted publication container's exact keyref."""
+    reserved_secrets = set(provider_directory_source_worker.configured_source_proxy_pool_secrets())
+    edition_name = provider_directory_source_publication.reserved_edition_secret_name()
+    if edition_name:
+        reserved_secrets.add(edition_name)
+    if not reserved_secrets:
         return False
     try:
         pod = job["spec"]["template"]["spec"]
         containers = [*pod.get("containers", []), *pod.get("initContainers", []), *pod.get("ephemeralContainers", [])]
+        if edition_name:
+            allowed_entries = []
+            if (
+                type(launch) is provider_directory_source_worker.FHIRSourcePublicationLaunch
+                and launch.edition_secret
+                and launch.edition_secret == provider_directory_source_publication.configured_edition_secret()
+            ):
+                allowed_entries = provider_directory_source_publication.environment(launch)
+            if any(
+                entry.get("valueFrom", {}).get("secretKeyRef", {}).get("name") == edition_name
+                and (container is not pod["containers"][0] or entry not in allowed_entries)
+                for container in containers
+                for entry in container.get("env", [])
+            ):
+                return True
         if any(
-            reference.get("secretRef", {}).get("name") in pool_secrets
+            reference.get("secretRef", {}).get("name") in reserved_secrets
             for container in containers
             for reference in container.get("envFrom", [])
         ):
             return True
         for volume in pod.get("volumes", []):
-            if volume.get("secret", {}).get("secretName") in pool_secrets:
+            if volume.get("secret", {}).get("secretName") in reserved_secrets:
                 return True
             if any(
-                reference.get("secret", {}).get("name") in pool_secrets
+                reference.get("secret", {}).get("name") in reserved_secrets
                 for reference in volume.get("projected", {}).get("sources", [])
             ):
                 return True
         return False
-    except KeyError, AttributeError, TypeError:
+    except KeyError, IndexError, AttributeError, TypeError:
         return True
 
 
@@ -1702,6 +1727,7 @@ def _worker_job_secret_env(
         secret_key = str(secret_env_spec.get("key") or "").strip()
         if not environment_name or not secret_name or not secret_key:
             continue
+        _reject_edition_publisher_secret(secret_name)
         secret_key_reference_by_field: dict[str, Any] = {
             "name": secret_name,
             "key": secret_key,
@@ -1958,7 +1984,7 @@ def _worker_job_secret_source(
     mount_spec: dict[str, Any],
     secret_name: str,
 ) -> dict[str, Any] | None:
-    _reject_broad_proxy_pool_secret(secret_name)
+    _reject_broad_worker_secret(secret_name)
     secret_source_by_field: dict[str, Any] = {"secretName": secret_name}
     if bool(mount_spec.get("optional", False)):
         secret_source_by_field["optional"] = True

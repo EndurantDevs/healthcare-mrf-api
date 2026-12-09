@@ -33,7 +33,7 @@ jobs:
       actions: read
       packages: write
     env:
-      CI_REVISION: cd8e00cc0134afc2413227c95676deea89428cf3
+      CI_REVISION: 8d60992448e2b21f51d7f357f83b65c58d68e556
       PYTHONDONTWRITEBYTECODE: '1'
       IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
       MEASUREMENT_ARTIFACT_ID: ${{ inputs.measurement_artifact_id }}
@@ -44,7 +44,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: cd8e00cc0134afc2413227c95676deea89428cf3
+        ref: 8d60992448e2b21f51d7f357f83b65c58d68e556
         path: ci
         persist-credentials: false
     - name: Install pinned uv
@@ -60,7 +60,7 @@ jobs:
       run: python3 ci/scripts/source_image_recovery.py prepare
     - name: Download validated image archive
       if: steps.image.outputs.publish == 'true'
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ steps.image.outputs.artifact_id }}
         digest-mismatch: error
@@ -75,6 +75,7 @@ jobs:
       run: python3 ci/scripts/source_image_recovery.py stage
     - name: Upload DEV image publication intent
       if: steps.image.outputs.publish == 'true'
+      id: intent-artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: healthcare-public-image-recovery-intent-${{ github.run_id }}-${{ github.run_attempt }}
@@ -85,6 +86,7 @@ jobs:
       if: steps.image.outputs.publish == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
+        IMAGE_INTENT_ARTIFACT_ID: ${{ steps.intent-artifact.outputs.artifact-id }}
       run: python3 ci/scripts/source_image_recovery.py publish
     - name: Upload DEV image receipt
       if: steps.image.outputs.publish == 'true'
@@ -99,6 +101,8 @@ jobs:
       if: always() && steps.image.outputs.publish == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
+        IMAGE_INTENT_ARTIFACT_ID: ${{ steps.intent-artifact.outputs.artifact-id }}
+        IMAGE_RECEIPT_ARTIFACT_ID: ${{ steps.receipt-artifact.outputs.artifact-id }}
       run: python3 ci/scripts/source_image_recovery.py reconcile
     outputs:
       receipt_artifact_id: ${{ steps.receipt-artifact.outputs.artifact-id }}

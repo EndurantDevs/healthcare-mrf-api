@@ -11,11 +11,13 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from api import control_workers as workers
+from api import provider_directory_source_publication as publication
 from api import provider_directory_source_worker as source
 from process.ext.source_http_proxy import SourceProxyConfig
 from tests.test_provider_directory_fresh_source_route import _admitted, _fresh_route, _fresh_run, configured_runtime
 from tests.test_provider_directory_source_worker_launch import (
     IMAGE,
+    JOB_ID,
     RUN_ID,
     SPEC,
     _canceled_route_parent,
@@ -829,7 +831,7 @@ def test_existing_job_cannot_hide_broad_pool(monkeypatch, mode, path):
     monkeypatch.delenv("HLTHPRT_WORKER_JOB_ENV_FROM_SECRET", raising=False)
     job = workers._worker_job_manifest(spec, request, IMAGE)
     _inject_broad_pool(job, path)
-    assert workers._has_broad_proxy_pool_reference(job)
+    assert workers._has_broad_worker_secret_reference(job)
     monkeypatch.setattr(workers, "_is_kubernetes_configured", lambda: True)
     monkeypatch.setattr(workers, "_kubernetes_request", lambda *_args: {"items": [job]})
     assert workers._kubernetes_worker_state(spec, request)["job_status"] == "purpose_mismatch"
@@ -857,9 +859,74 @@ def test_unrelated_broad_secrets_remain_available(monkeypatch, mode):
         {"secretRef": {"name": "ordinary-secret"}},
     ]
     assert {"name": "ordinary-mount", "secret": {"secretName": "ordinary-certs"}} in pod["volumes"]
-    assert not workers._has_broad_proxy_pool_reference(job)
+    assert not workers._has_broad_worker_secret_reference(job)
     monkeypatch.setattr(workers, "_is_kubernetes_configured", lambda: True)
     monkeypatch.setattr(workers, "_kubernetes_request", lambda *_args: {"items": [job]})
     assert workers._kubernetes_worker_state(spec, request)["job_status"] != "purpose_mismatch"
     if mode != "nonfhir":
         assert source.is_fhir_source_job_matching(job, request.fhir_source_launch)
+
+
+@pytest.mark.usefixtures("enabled_proxy")
+@pytest.mark.parametrize("mode", ["enabled", "nonfhir"])
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("HLTHPRT_WORKER_JOB_ENV_FROM_SECRET", "synthetic-edition"),
+        (
+            "HLTHPRT_WORKER_JOB_SECRET_ENV_JSON",
+            '[{"name":"OTHER_DSN","secretName":"synthetic-edition","key":"EDITION_DSN"}]',
+        ),
+        (
+            "HLTHPRT_WORKER_JOB_SECRET_VOLUME_MOUNTS_JSON",
+            '[{"name":"edition","secretName":"synthetic-edition","mountPath":"/test/edition"}]',
+        ),
+    ],
+)
+def test_edition_publisher_secret_rejects_other_worker_selectors(monkeypatch, mode, setting, value):
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-edition:EDITION_DSN")
+    spec, request = _worker_request(mode)
+    monkeypatch.setenv(setting, value)
+    with pytest.raises(ValueError, match="worker_edition_publisher_secret_forbidden"):
+        workers._worker_job_manifest(spec, request, IMAGE)
+
+
+@pytest.mark.usefixtures("enabled_proxy")
+@pytest.mark.parametrize("mode", ["enabled", "nonfhir"])
+def test_worker_reuse_rejects_unadmitted_edition_keyref(monkeypatch, mode):
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-edition:EDITION_DSN")
+    spec, request = _worker_request(mode)
+    job = workers._worker_job_manifest(spec, request, IMAGE)
+    assert workers._is_scoped_job_set_matching(spec, request, [job])
+    job["spec"]["template"]["spec"]["containers"][0]["env"].append(
+        {"name": "EDITION_DSN", "valueFrom": {"secretKeyRef": {"name": "synthetic-edition", "key": "EDITION_DSN"}}}
+    )
+    assert not workers._is_scoped_job_set_matching(spec, request, [job])
+
+
+@pytest.mark.usefixtures("enabled_proxy")
+def test_malformed_edition_selector_does_not_disable_an_unrelated_worker(monkeypatch):
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-edition:PATH")
+    spec, request = _worker_request("nonfhir")
+    job = workers._worker_job_manifest(spec, request, IMAGE)
+    assert workers._is_scoped_job_set_matching(spec, request, [job])
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_ENV_FROM_SECRET", "synthetic-edition")
+    with pytest.raises(ValueError, match="worker_edition_publisher_secret_forbidden"):
+        workers._worker_job_manifest(spec, request, IMAGE)
+
+
+@pytest.mark.parametrize("change", ["second_key", "sidecar"])
+def test_named_worker_reuse_reserves_the_exact_edition_key_and_container(monkeypatch, change):
+    edition = ("synthetic-edition", "EDITION_DSN")
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, ":".join(edition))
+    launch = source.FHIRSourcePublicationLaunch(RUN_ID, JOB_ID, IMAGE, edition_secret=edition)
+    containers = [{"env": publication.environment(launch)}]
+    job_by_field = {"spec": {"template": {"spec": {"containers": containers}}}}
+    assert not workers._has_broad_worker_secret_reference(job_by_field, launch)
+    if change == "sidecar":
+        containers.append({"env": publication.environment(launch)})
+    else:
+        containers[0]["env"].append(
+            {"name": "OTHER_DSN", "valueFrom": {"secretKeyRef": {"name": edition[0], "key": "OTHER_DSN"}}}
+        )
+    assert workers._has_broad_worker_secret_reference(job_by_field, launch)

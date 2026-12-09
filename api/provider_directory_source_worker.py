@@ -195,6 +195,7 @@ class FHIRSourcePublicationLaunch(FHIRSourceWorkerLaunch):
 
     attempt_id: str = ""
     handoff_sha256: str = ""
+    edition_secret: tuple[str, str] | None = None
 
 
 def _delta_observed_route_review(route):
@@ -357,7 +358,7 @@ def _source_route(admitted_run, *, routes=None):
     return matches[0]
 
 
-def _fresh_source_route(admitted_run, params, routes, *, root=None):
+def _fresh_source_route(admitted_run, params, routes, *, root=None, is_completed=False):
     """Select a fresh source or explicitly enabled native retry of that source."""
     source_ids = params.get("source_ids")
     candidates = [
@@ -388,11 +389,8 @@ def _fresh_source_route(admitted_run, params, routes, *, root=None):
         and parent is None
         and not {"retry_of_run_id", "provider_directory_pagination_root_run_id"}.intersection(params)
     )
-    if (
-        len(matches) != 1
-        or not valid_lineage
-        or admitted_run.get("status") not in {"queued", "starting", "running", "finalizing"}
-    ):
+    allowed_statuses = {"succeeded"} if is_completed else {"queued", "starting", "running", "finalizing"}
+    if len(matches) != 1 or not valid_lineage or admitted_run.get("status") not in allowed_statuses:
         raise ValueError("fhir_source_worker_route_changed")
     return matches[0]
 
@@ -992,14 +990,22 @@ def authorized_fhir_source_worker_launch(spec, launch_request):
         raise ValueError("fhir_source_worker_admission_unavailable")
     is_publication = type(launch) is FHIRSourcePublicationLaunch
     _require_fhir_job_identity(spec, launch_request, launch.run_id, launch.job_id, publication=is_publication)
-    if is_publication and (
-        not re.fullmatch(re.escape(launch.run_id) + r":[0-9a-f]{32}", launch.attempt_id)
-        or not re.fullmatch(r"[0-9a-f]{64}", launch.handoff_sha256)
-        or any((launch.policy_revision, launch.pool_revision, launch.pool_secret_name, launch.proxy_cooldowns_json))
-    ):
-        raise ValueError("fhir_source_worker_admission_unavailable")
-    if not is_publication:
-        _require_proxy_launch(launch)
+    if is_publication:
+        from api.provider_directory_source_publication import configured_edition_secret
+
+        if not re.fullmatch(re.escape(launch.run_id) + r":[0-9a-f]{32}", launch.attempt_id) or not re.fullmatch(
+            r"[0-9a-f]{64}", launch.handoff_sha256
+        ):
+            raise ValueError("fhir_source_worker_admission_unavailable")
+        if launch.edition_secret is None:
+            if any(
+                (launch.policy_revision, launch.pool_revision, launch.pool_secret_name, launch.proxy_cooldowns_json)
+            ):
+                raise ValueError("fhir_source_worker_admission_unavailable")
+            return launch
+        if launch.root_run_id or launch.retry_of_run_id or launch.edition_secret != configured_edition_secret():
+            raise ValueError("fhir_source_worker_admission_unavailable")
+    _require_proxy_launch(launch)
     return launch
 
 
@@ -1213,8 +1219,12 @@ def source_proxy_environment(spec, launch_request, environment):
     from api.provider_directory_source_publication import environment as publication_environment
 
     launch = authorized_fhir_source_worker_launch(spec, launch_request)
+    publication_entries = publication_environment(launch)
+    if type(launch) is FHIRSourcePublicationLaunch and launch.edition_secret:
+        if any(entry["name"] == launch.edition_secret[1] for entry in environment):
+            raise ValueError("fhir_source_publication_route_invalid")
     if launch is None or not launch.pool_secret_name:
-        return publication_environment(launch)
+        return publication_entries
     expected_by_field = {
         "name": PROXY_POOL_ENV,
         "valueFrom": {"secretKeyRef": {"name": launch.pool_secret_name, "key": PROXY_POOL_ENV}},
@@ -1230,7 +1240,7 @@ def source_proxy_environment(spec, launch_request, environment):
         if any(entry["name"] == MANIFEST_ENV for entry in environment):
             raise ValueError("delta_dental_finder_authorized_manifest_changed")
         fields.append({"name": MANIFEST_ENV, "value": MANIFEST_PATH})
-    return fields
+    return fields + publication_entries
 
 
 def source_proxy_annotations(spec, launch_request):
@@ -1280,7 +1290,11 @@ def fresh_route_annotations(spec, launch_request):
 
 
 def _source_route_annotations(launch):
-    if type(launch) is not FHIRSourceWorkerLaunch or not launch.secret_name:
+    if type(launch) is not FHIRSourceWorkerLaunch and not (
+        type(launch) is FHIRSourcePublicationLaunch and launch.edition_secret
+    ):
+        return {}
+    if not launch.secret_name:
         return {}
     if _configured_launch_route(launch)["root_run_id"] is not None:
         return {}
@@ -1444,7 +1458,7 @@ def is_fhir_source_job_matching(job, launch, launch_request=None):
     """Refuse changed bootstrap code, native target or process isolation on reuse."""
     from api.control_workers import (
         _BY_WORKER_CLASS,
-        _has_broad_proxy_pool_reference,
+        _has_broad_worker_secret_reference,
         _worker_job_container_security_context,
         _worker_job_manifest,
         _worker_job_pod_security_context,
@@ -1453,8 +1467,8 @@ def is_fhir_source_job_matching(job, launch, launch_request=None):
     )
     from api.provider_directory_source_publication import ROLE
 
-    if type(launch) not in (FHIRSourceWorkerLaunch, FHIRSourcePublicationLaunch) or _has_broad_proxy_pool_reference(
-        job
+    if type(launch) not in (FHIRSourceWorkerLaunch, FHIRSourcePublicationLaunch) or _has_broad_worker_secret_reference(
+        job, launch
     ):
         return False
     spec = _BY_WORKER_CLASS[_WORKER_CLASS]
