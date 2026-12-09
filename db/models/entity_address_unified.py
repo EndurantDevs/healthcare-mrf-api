@@ -86,12 +86,11 @@ class EntityAddressUnified(Base, JSONOutputMixin):
             "where": "type='primary'",
         },
         {"index_elements": ("zip5", "npi"), "name": "primary_zip5_npi", "where": "type='primary'"},
-        # Serving-type ZIP lookup for group-plan provider enumeration: the
-        # expression must match the query's zip5 fallback exactly so the
-        # planner can use it, and the WHERE mirrors the serving address types.
+        # Serving-type plain (zip5, npi) lookup for ZIP and ZCTA-radius enumeration:
+        # plain column keys preserve MCV join statistics and enable zero-heap Index-Only Scans.
         {
             "index_elements": (
-                "(COALESCE(zip5, LEFT(COALESCE(postal_code, ''), 5)))",
+                "zip5",
                 "npi",
             ),
             "include": ("confidence_score",),

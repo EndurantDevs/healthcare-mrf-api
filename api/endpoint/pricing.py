@@ -7488,19 +7488,17 @@ async def group_plan_providers(request, *, native_args=None):
         if uses_unified_addresses
         else "UPPER(COALESCE(addr.state_name, ''))"
     )
-    zip5_expr = (
-        "COALESCE(addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5))"
+    zip_any_clause = (
+        "(COALESCE(addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5)) = ANY(:location_zips) "
+        "AND (addr.zip5 = ANY(:location_zips) OR addr.zip5 IS NULL))"
         if uses_unified_addresses
-        else "LEFT(COALESCE(addr.postal_code, ''), 5)"
+        else "LEFT(COALESCE(addr.postal_code, ''), 5) = ANY(:location_zips)"
     )
     location_zips: list[str] = []
     if zip5:
         if zip_radius_miles > 0:
             radius_rows = await _zip_radius_rows(
-                session,
-                zip5=zip5,
-                radius_miles=zip_radius_miles,
-                state_hint=state or None,
+                session, zip5=zip5, radius_miles=zip_radius_miles, state_hint=state or None
             )
             location_zips = sorted(
                 {str(radius_record.get("zip5")) for radius_record in radius_rows if radius_record.get("zip5")} | {zip5}
@@ -7523,7 +7521,7 @@ async def group_plan_providers(request, *, native_args=None):
         location_clauses.append(f"{state_expr} = :location_state")
     if location_zips:
         query_params_by_name["location_zips"] = location_zips
-        location_clauses.append(f"{zip5_expr} = ANY(:location_zips)")
+        location_clauses.append(zip_any_clause)
     location_predicate = ""
     if needs_address_scope:
         location_where = "\n                      AND ".join(location_clauses)
@@ -7645,7 +7643,7 @@ async def group_plan_providers(request, *, native_args=None):
             address_clauses.append(f"{state_expr} = :location_state")
         if location_zips:
             address_parameters_by_name["location_zips"] = location_zips
-            address_clauses.append(f"{zip5_expr} = ANY(:location_zips)")
+            address_clauses.append(zip_any_clause)
         address_where = "\n                   AND ".join(address_clauses)
         coverage_match_sql = _group_plan_provider_coverage_match_sql(
             "addr",

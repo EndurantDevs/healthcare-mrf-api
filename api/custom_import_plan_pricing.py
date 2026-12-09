@@ -105,20 +105,21 @@ async def _stage_imported_scores(session, import_context, compiled):
     await session.execute(plan_sql.plan_analyze_statement(plan_sql.IMPORTED))
 
 
-def _native_candidate_query(scope, serving):
+def _native_candidate_query(scope, serving, *, include_location: bool = True):
     """Share exact pinned native admission and its actual selective predicates."""
 
     parameters_by_name = {"shared_snapshot_key": serving._required_shared_snapshot_key(scope.serving_tables)}
     predicates = ["native.snapshot_key = :shared_snapshot_key"]
     provider_predicates = serving._manifest_provider_predicates(scope.args, parameters_by_name, npi_sql="native.npi")
     predicates.extend(provider_predicates)
-    is_selective = bool(provider_predicates) or scope.location_context is not None
+    has_location = include_location and scope.location_context is not None
+    is_selective = bool(provider_predicates) or has_location
     if scope.args.get("npi") not in (None, "", "null"):
         predicates.append("native.npi = :provider_npi")
         parameters_by_name["provider_npi"] = int(scope.args["npi"])
         is_selective = True
     location_join, location_columns = "", "NULL::double precision AS distance_miles, NULL::varchar AS location_hash"
-    if scope.location_context is not None:
+    if has_location:
         location_sql = serving._unpaged_membership_location_sql(scope.location_context)
         location_join = f"JOIN ({location_sql}) location ON location.npi = native.npi"
         location_columns = "location.distance_miles, location.location_hash"
@@ -132,12 +133,16 @@ def _native_candidate_query(scope, serving):
     return sql, parameters_by_name, is_selective
 
 
-def _native_score_scope(scope_code_rows, serving):
+def _native_score_scope(scope_code_rows, serving, *, include_location: bool = True):
     """Narrow scores across every contributing binding without decoding memberships."""
 
     statements, is_selective = [], False
     for scope, _code_rows in scope_code_rows:
-        sql, parameters_by_name, is_binding_selective = _native_candidate_query(scope, serving)
+        sql, parameters_by_name, is_binding_selective = _native_candidate_query(
+            scope,
+            serving,
+            include_location=include_location,
+        )
         is_selective = is_selective or is_binding_selective
         native_sql = text(sql)
         used_parameters = native_sql.compile().params
@@ -225,6 +230,57 @@ async def _narrow_scope_to_imported_npis(session, scope, import_context, serving
     return replace(scope, location_context=bounded_location)
 
 
+def _staged_candidates_score_scope():
+    """Project already-staged native candidate NPIs without repeating spatial scans."""
+
+    staged = text(f"SELECT npi FROM pg_temp.{plan_sql.CANDIDATES}").columns(npi=BigInteger()).subquery()
+    return select(staged.c.npi).distinct()
+
+
+async def _stage_unmatched_native_candidates(session, scope_code_rows, serving):
+    """Stage native location eligibility once before optional imported score ordering."""
+
+    for scope, _code_rows in scope_code_rows:
+        native_sql, parameters_by_name, _selective = _native_candidate_query(scope, serving)
+        statement = text(f"""
+            INSERT INTO pg_temp.{plan_sql.CANDIDATES}
+                (binding_ordinal, npi, import_missing, import_rank, distance_miles, location_hash)
+            SELECT :native_binding_ordinal, native.npi, TRUE, NULL::bigint,
+                   native.distance_miles, native.location_hash
+              FROM ({native_sql}) native
+        """)
+        try:
+            await session.execute(
+                statement,
+                {**parameters_by_name, "native_binding_ordinal": scope.binding.binding_ordinal},
+            )
+        except IntegrityError:
+            raise PTG2ManifestArtifactError("the native eligibility relation repeated an NPI") from None
+
+
+async def _apply_imported_ranks_to_staged_candidates(session):
+    """Attach optional imported ranks onto pre-staged native candidates."""
+
+    await session.execute(
+        text(f"""
+            UPDATE pg_temp.{plan_sql.CANDIDATES} AS candidate
+               SET import_missing = FALSE,
+                   import_rank = imported.import_rank
+              FROM pg_temp.{plan_sql.IMPORTED} AS imported
+             WHERE imported.npi = candidate.npi
+        """)
+    )
+
+
+async def _stage_scope_occurrences_and_prices(session, scope, code_rows, serving, needs_prices):
+    """Stage memberships, occurrences, and optional prices for staged candidates."""
+
+    await plan_staging.stage_native_memberships(session, scope, serving)
+    await plan_staging.stage_native_occurrences(session, scope, code_rows, serving)
+    if needs_prices:
+        await plan_staging.stage_native_prices(session, scope, serving)
+
+
 async def _stage_scope(session, scope, code_rows, import_context, serving, needs_prices):
     """Stage factorized native inputs, with no provider or occurrence match cap."""
 
@@ -244,10 +300,7 @@ async def _stage_scope(session, scope, code_rows, import_context, serving, needs
         )
     except IntegrityError:
         raise PTG2ManifestArtifactError("the native eligibility relation repeated an NPI") from None
-    await plan_staging.stage_native_memberships(session, narrowed_scope, serving)
-    await plan_staging.stage_native_occurrences(session, narrowed_scope, code_rows, serving)
-    if needs_prices:
-        await plan_staging.stage_native_prices(session, narrowed_scope, serving)
+    await _stage_scope_occurrences_and_prices(session, narrowed_scope, code_rows, serving, needs_prices)
 
 
 async def _select_native_entries(session, scopes, import_context, args, pagination, needs_prices):
@@ -424,6 +477,33 @@ def _complete_native_entry(
     return provider_rates[0]
 
 
+async def _prepare_and_stage_scores(session, scope_code_rows, import_context, serving):
+    """Stage imported scores import-first for required matches or after one location pass."""
+    if not scope_code_rows:
+        return import_context, False
+    has_real_location = any(
+        type(scope.location_context) is serving._MembershipLocationQuery for scope, _ in scope_code_rows
+    )
+    has_prestaged_candidates = False
+    if not import_context.require_match and has_real_location and import_context.native_scope_preparer is not None:
+        await _stage_unmatched_native_candidates(session, scope_code_rows, serving)
+        has_prestaged_candidates = True
+        import_context = await import_context.scope_native(_staged_candidates_score_scope())
+    elif import_context.native_scope_preparer is not None:
+        native_scope = _native_score_scope(
+            scope_code_rows,
+            serving,
+            include_location=not (import_context.require_match and has_real_location),
+        )
+        if native_scope is not None:
+            import_context = await import_context.scope_native(native_scope)
+    compiled = compile_npi_entity_relation(import_context.prepared.statement)
+    await _stage_imported_scores(session, import_context, compiled)
+    if has_prestaged_candidates:
+        await _apply_imported_ranks_to_staged_candidates(session)
+    return import_context, has_prestaged_candidates
+
+
 async def search_imported_plan_providers(session, args, pagination, selection, import_context):
     """Count and page complete native groups in SQL, then hydrate only the page."""
 
@@ -438,24 +518,23 @@ async def search_imported_plan_providers(session, args, pagination, selection, i
     ):
         raise PlanPricingProjectionUnsupported("imported provider scores require full provider entries")
     scopes = await _native_scopes(session, selection, args, serving)
-    scope_code_rows = []
-    for scope in scopes:
-        code_rows = await load_sealed_code_rows(session, scope.serving_tables, scope.args)
-        if code_rows:
-            scope_code_rows.append((scope, code_rows))
-    if scope_code_rows:
-        if import_context.native_scope_preparer is not None:
-            native_scope = _native_score_scope(scope_code_rows, serving)
-            if native_scope is not None:
-                import_context = await import_context.scope_native(native_scope)
-        compiled = compile_npi_entity_relation(import_context.prepared.statement)
-        await _stage_imported_scores(session, import_context, compiled)
+    scope_code_rows = [
+        (scope, code_rows)
+        for scope in scopes
+        if (code_rows := await load_sealed_code_rows(session, scope.serving_tables, scope.args))
+    ]
+    import_context, has_prestaged_candidates = await _prepare_and_stage_scores(
+        session, scope_code_rows, import_context, serving
+    )
     needs_prices = any(args.get(name) for name in _PRICE_FILTERS) or (
         not import_context.prepared.normalized_order_terms
         and str(args.get("order_by") or "total_allowed_amount") in COST_ORDER_FIELDS
     )
     for scope, code_rows in scope_code_rows:
-        await _stage_scope(session, scope, code_rows, import_context, serving, needs_prices)
+        if has_prestaged_candidates:
+            await _stage_scope_occurrences_and_prices(session, scope, code_rows, serving, needs_prices)
+        else:
+            await _stage_scope(session, scope, code_rows, import_context, serving, needs_prices)
     for table_name in (plan_sql.CANDIDATES, plan_sql.MEMBERSHIPS, plan_sql.OCCURRENCES, plan_sql.PRICES):
         await session.execute(plan_sql.plan_analyze_statement(table_name))
     total, selected = await _select_native_entries(session, scopes, import_context, args, pagination, needs_prices)

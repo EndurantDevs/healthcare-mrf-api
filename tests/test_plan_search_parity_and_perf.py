@@ -436,21 +436,46 @@ def _build_combined_zip_radius_context(serving):
         address_filter_sql=address_filter_sql,
         taxonomy_index_sql=taxonomy_index_sql,
         provider_filter_sql=provider_sql,
+        zcta_relation_sql="tiger.zcta5",
     )
 
 
-def test_unified_located_scan_splits_zip_radius_and_uses_bbox_stale_fallback():
-    """Split disjoint exact-ZIP missing-point OR arm and use count-verified geo_bbox fallback."""
+def test_unified_located_scan_uses_zcta_zip5_and_wide_bbox():
+    """Use ZCTA + plain (zip5, npi) Index-Only Scan for <=50mi radius and short-circuited bbox over 50mi."""
+    from dataclasses import replace
+
     from api import ptg2_serving as serving
     from api.ptg2_address_assurance_sql import _split_combined_zip_radius_filter
 
     context = _build_combined_zip_radius_context(serving)
     scan_sql = serving._membership_unified_located_scan_sql(context)
-    assert "WITH fast_located AS MATERIALIZED" in scan_sql
-    assert "bbox_counts AS MATERIALIZED" in scan_sql
-    assert "COALESCE(fc.fast_row_count, 0) < bc.bbox_row_count" in scan_sql
+    assert "WITH eligible_npis AS MATERIALIZED" in scan_sql
+    assert "eligible_zips AS MATERIALIZED" in scan_sql
+    assert "zip_index_npis AS MATERIALIZED" in scan_sql
+    assert "null_zip_npi_hits AS MATERIALIZED" in scan_sql
+    assert "ON addr.zip5 = ez.zip5" in scan_sql
+    assert "ON addr.zip5 IS NULL" in scan_sql
+    assert "UNION\n            SELECT CAST(:zip5 AS varchar) AS zip5" in scan_sql
     assert "(SELECT (ST_DWithin(" in scan_sql
-    assert "NULL::double precision AS distance_miles" in scan_sql
+    assert "CASE WHEN (addr.lat IS NULL AND addr.long IS NULL) THEN NULL::double precision" in scan_sql
+
+    unpaged_sql = serving._unpaged_membership_location_sql(context)
+    assert "jsonb_build_object" not in unpaged_sql
+    assert "CONCAT('entity_address_unified:', ranked.location_key) AS location_hash" in unpaged_sql
+
+    unpinned_context = replace(context, zcta_relation_sql=None)
+    unpinned_sql = serving._membership_unified_located_scan_sql(unpinned_context)
+    assert "eligible_zips AS MATERIALIZED" not in unpinned_sql
+    assert "WITH fast_located AS MATERIALIZED" in unpinned_sql
+
+    wide_context = replace(
+        context,
+        parameter_map=dict(context.parameter_map, geo_radius_miles=75.0),
+    )
+    wide_sql = serving._membership_unified_located_scan_sql(wide_context)
+    assert "WITH fast_located AS MATERIALIZED" in wide_sql
+    assert "bbox_counts AS MATERIALIZED" in wide_sql
+    assert "WHEN (" in wide_sql and ") IS NOT TRUE THEN (" in wide_sql
 
     sparse_parameter_map = dict(context.parameter_map, candidate_npis=[1000000001, 1000000002])
     sparse_ctx = serving._MembershipLocationQuery(
@@ -467,10 +492,7 @@ def test_unified_located_scan_splits_zip_radius_and_uses_bbox_stale_fallback():
     assert "(SELECT (ST_DWithin(" in sparse_sql
     assert "NULL::double precision AS distance_miles" in sparse_sql
 
-    unbalanced = (
-        "((COALESCE(addr.zip5, LEFT((COALESCE(addr.postal_code, ''::varchar))::text, 5)::varchar)"
-        " = :zip5 AND (addr.lat IS NULL AND addr.long IS NULL)) OR (unclosed"
-    )
+    unbalanced = "((addr.zip5 = :zip5 AND (addr.lat IS NULL AND addr.long IS NULL)) OR (unclosed"
     assert _split_combined_zip_radius_filter(unbalanced, {"zip5": "60601", "geo_lat": 41.0}) == (unbalanced, None)
 
 
@@ -565,3 +587,105 @@ async def test_imported_plan_pricing_narrow_handles_missing_relation_and_cap(mon
         await imported._narrow_scope_to_imported_npis(cap_session, scope, _import_context(require_match=False), serving)
         is scope
     )
+
+
+@pytest.mark.asyncio
+async def test_required_match_score_scope_skips_unpaged_location(monkeypatch):
+    """Required-match location requests narrow custom_import by snapshot+taxonomy without unpaged spatial scans."""
+    from dataclasses import replace
+
+    from sqlalchemy.dialects.postgresql import dialect
+
+    from api import custom_import_plan_pricing as imported
+    from api import ptg2_serving as serving
+    from tests.test_custom_import_plan_pricing import _import_context, _selection
+
+    scope = _synthetic_imported_location_scope(imported, serving)
+    monkeypatch.setattr(imported, "_native_scopes", AsyncMock(return_value=[scope]))
+    monkeypatch.setattr(imported, "load_sealed_code_rows", AsyncMock(return_value=[{"code_key": 1}]))
+    monkeypatch.setattr(serving, "_manifest_provider_predicates", lambda *_a, **_k: ["native.npi > 0"])
+    monkeypatch.setattr(serving, "_ptg2_npi_scope_table", lambda _t: "synthetic.npi_scope")
+    unpaged_location = AsyncMock(side_effect=AssertionError("score scope must not run unpaged location SQL"))
+    monkeypatch.setattr(serving, "_unpaged_membership_location_sql", unpaged_location)
+    monkeypatch.setattr(imported, "_stage_imported_scores", AsyncMock())
+    monkeypatch.setattr(imported, "_stage_scope", AsyncMock())
+    monkeypatch.setattr(imported, "_select_native_entries", AsyncMock(return_value=(0, [])))
+    monkeypatch.setattr(imported, "_hydrate_selected_entries", AsyncMock(return_value=[]))
+
+    captured_scopes = []
+    base_query = _import_context(require_match=True)
+
+    async def prepare_scope(native_scope):
+        captured_scopes.append(str(native_scope.compile(dialect=dialect())))
+        return base_query.prepared
+
+    session = SimpleNamespace(execute=AsyncMock())
+    await imported.search_imported_plan_providers(
+        session,
+        {"code": "99213", "code_system": "CPT"},
+        SimpleNamespace(offset=0, limit=5, page=1),
+        _selection(),
+        replace(base_query, native_scope_preparer=prepare_scope),
+    )
+    assert len(captured_scopes) == 1
+    assert "native.npi > 0" in captured_scopes[0]
+    assert "JOIN (" not in captured_scopes[0]
+    imported._stage_scope.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_optional_match_location_prestages_candidates_once(monkeypatch):
+    """Optional-match location requests run unpaged location SQL once and scope scores from staged candidates."""
+    from dataclasses import replace
+
+    from sqlalchemy.dialects.postgresql import dialect
+
+    from api import custom_import_plan_pricing as imported
+    from api import ptg2_serving as serving
+    from tests.test_custom_import_plan_pricing import _import_context, _selection
+
+    scope = _synthetic_imported_location_scope(imported, serving)
+    monkeypatch.setattr(imported, "_native_scopes", AsyncMock(return_value=[scope]))
+    monkeypatch.setattr(imported, "load_sealed_code_rows", AsyncMock(return_value=[{"code_key": 1}]))
+    monkeypatch.setattr(serving, "_manifest_provider_predicates", lambda *_a, **_k: [])
+    monkeypatch.setattr(serving, "_ptg2_npi_scope_table", lambda _t: "synthetic.npi_scope")
+    location_calls = []
+
+    def fake_unpaged(_ctx):
+        location_calls.append(1)
+        return "SELECT 1000000001::bigint AS npi, 1.0::double precision AS distance_miles, 'loc-1' AS location_hash"
+
+    monkeypatch.setattr(serving, "_unpaged_membership_location_sql", fake_unpaged)
+    monkeypatch.setattr(imported, "_stage_imported_scores", AsyncMock())
+    monkeypatch.setattr(imported, "_stage_scope_occurrences_and_prices", AsyncMock())
+    monkeypatch.setattr(imported, "_stage_scope", AsyncMock())
+    monkeypatch.setattr(imported, "_select_native_entries", AsyncMock(return_value=(0, [])))
+    monkeypatch.setattr(imported, "_hydrate_selected_entries", AsyncMock(return_value=[]))
+
+    captured_scopes = []
+    base_query = _import_context(require_match=False)
+
+    async def prepare_scope(native_scope):
+        captured_scopes.append(str(native_scope.compile(dialect=dialect())))
+        return base_query.prepared
+
+    executed_statements: list[str] = []
+
+    async def fake_execute(stmt, _params=None):
+        executed_statements.append(str(stmt))
+        return SimpleNamespace()
+
+    session = SimpleNamespace(execute=AsyncMock(side_effect=fake_execute))
+    await imported.search_imported_plan_providers(
+        session,
+        {"code": "99213", "code_system": "CPT"},
+        SimpleNamespace(offset=0, limit=5, page=1),
+        _selection(),
+        replace(base_query, native_scope_preparer=prepare_scope),
+    )
+    assert len(location_calls) == 1
+    assert len(captured_scopes) == 1
+    assert "pg_temp.custom_import_plan_candidates" in captured_scopes[0]
+    assert any("UPDATE pg_temp.custom_import_plan_candidates" in sql for sql in executed_statements)
+    imported._stage_scope_occurrences_and_prices.assert_awaited_once()
+    imported._stage_scope.assert_not_awaited()

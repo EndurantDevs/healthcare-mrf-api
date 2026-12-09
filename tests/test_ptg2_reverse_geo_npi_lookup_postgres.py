@@ -397,3 +397,131 @@ async def test_npi_only_reader_preserves_assurance_exhaustion_and_fail_closed(
                 missing_npi_rows,
                 3,
             )
+
+
+async def _insert_located_scan_parity_fixture(database, schema: str) -> None:
+    """Seed ZCTA-matched, NULL-zip5, stale-taxonomy 60mi, and out-of-radius 100mi candidates."""
+    await _insert_spatial_reference_rows(database, schema)
+    await database.status(
+        f"ALTER TABLE {schema}.entity_address_unified ADD COLUMN IF NOT EXISTS taxonomy_array integer[]"
+    )
+    await database.status(
+        f"""
+        INSERT INTO {schema}.ptg2_v3_npi_scope (snapshot_key, npi)
+        VALUES (41, 1990000401), (41, 1990000402), (41, 1990000403), (41, 1990000404)
+        """
+    )
+    await database.status(
+        f"""
+        INSERT INTO {schema}.entity_address_unified (
+            location_key, npi, address_key, premise_key,
+            address_source_mask, address_sources, source_count, source_mask,
+            type, checksum, first_line, city_name, state_name, state_code,
+            postal_code, zip5, country_code, address_precision, lat, long, taxonomy_array
+        ) VALUES
+            (
+                'in-radius-zcta', 1990000401,
+                '00000000-0000-0000-0000-000000000401', '10000000-0000-0000-0000-000000000401',
+                1, ARRAY['nppes']::varchar[], 1, 1,
+                'practice', 401, '401 TEST WAY', 'TEST CITY', 'TS', 'TS',
+                '00001', '00001', 'US', 'street', 42.01, -83.01, ARRAY[207]
+            ),
+            (
+                'in-radius-null-zip', 1990000402,
+                '00000000-0000-0000-0000-000000000402', '10000000-0000-0000-0000-000000000402',
+                1, ARRAY['nppes']::varchar[], 1, 1,
+                'practice', 402, '402 TEST WAY', 'TEST CITY', 'TS', 'TS',
+                NULL, NULL, 'US', 'street', 42.02, -83.02, NULL
+            ),
+            (
+                'wide-radius-60mi-stale-tax', 1990000403,
+                '00000000-0000-0000-0000-000000000403', '10000000-0000-0000-0000-000000000403',
+                1, ARRAY['nppes']::varchar[], 1, 1,
+                'practice', 403, '403 TEST WAY', 'TEST CITY', 'TS', 'TS',
+                '00001', '00001', 'US', 'street', 42.80, -83.00, NULL
+            ),
+            (
+                'outside-75mi-radius', 1990000404,
+                '00000000-0000-0000-0000-000000000404', '10000000-0000-0000-0000-000000000404',
+                1, ARRAY['nppes']::varchar[], 1, 1,
+                'practice', 404, '404 TEST WAY', 'TEST CITY', 'TS', 'TS',
+                '00001', '00001', 'US', 'street', 43.50, -83.00, ARRAY[207]
+            )
+        """
+    )
+
+
+@pytest.mark.asyncio
+async def test_located_scan_preserves_null_zip_radius_parity():
+    """Keep NULL-zip5 geocoded addresses in bounded <=50mi radius-only located scans."""
+    async with _temporary_schema() as (database, schema):
+        await _insert_located_scan_parity_fixture(database, schema)
+        parameter_map: dict[str, object] = {"shared_snapshot_key": 41}
+        distance_sql, geo_clauses = serving._membership_geo_sql(
+            {"lat": 42.0, "long": -83.0, "radius_miles": 15},
+            uses_unified_addresses=True,
+            parameter_map=parameter_map,
+        )
+        coordinate_filter_sql = (
+            "npi_scope.snapshot_key = :shared_snapshot_key "
+            "AND addr.address_key IS NOT NULL "
+            "AND addr.type IN ('primary', 'secondary', 'practice', 'site') "
+            f"AND ({' AND '.join(geo_clauses)})"
+        )
+        zcta_query = serving._MembershipLocationQuery(
+            address_table=f"{schema}.entity_address_unified",
+            npi_scope_table=f"{schema}.ptg2_v3_npi_scope",
+            filter_sql=coordinate_filter_sql,
+            parameter_map=parameter_map,
+            distance_sql=distance_sql,
+            knn_order_sql=None,
+            zcta_relation_sql=f"{schema}.zcta5",
+        )
+        coordinate_query = replace(zcta_query, zcta_relation_sql=None)
+        zcta_sql = serving._membership_unified_located_scan_sql(zcta_query)
+        coordinate_sql = serving._membership_unified_located_scan_sql(coordinate_query)
+        assert "null_zip_npi_hits AS MATERIALIZED" in zcta_sql
+        assert "eligible_zips AS MATERIALIZED" not in coordinate_sql
+
+        zcta_rows = await database.all(zcta_sql, **parameter_map)
+        coordinate_rows = await database.all(coordinate_sql, **parameter_map)
+        zcta_npis = sorted(int(result_row._mapping["npi"]) for result_row in zcta_rows)
+        coordinate_npis = sorted(int(result_row._mapping["npi"]) for result_row in coordinate_rows)
+        assert zcta_npis == [1990000401, 1990000402]
+        assert zcta_npis == coordinate_npis
+
+
+@pytest.mark.asyncio
+async def test_located_scan_executes_above_50_mile_bbox_fallback():
+    """Execute the >50mi taxonomy bbox fallback on PostgreSQL and verify returned NPIs."""
+    async with _temporary_schema() as (database, schema):
+        await _insert_located_scan_parity_fixture(database, schema)
+        parameter_map: dict[str, object] = {"shared_snapshot_key": 41, "taxonomy_codes": [207]}
+        distance_sql, geo_clauses = serving._membership_geo_sql(
+            {"lat": 42.0, "long": -83.0, "radius_miles": 75},
+            uses_unified_addresses=True,
+            parameter_map=parameter_map,
+        )
+        wide_filter_sql = (
+            "npi_scope.snapshot_key = :shared_snapshot_key "
+            "AND addr.address_key IS NOT NULL "
+            "AND addr.type IN ('primary', 'secondary', 'practice', 'site') "
+            f"AND ({' AND '.join(geo_clauses)})"
+        )
+        wide_query = serving._MembershipLocationQuery(
+            address_table=f"{schema}.entity_address_unified",
+            npi_scope_table=f"{schema}.ptg2_v3_npi_scope",
+            filter_sql=wide_filter_sql,
+            parameter_map=parameter_map,
+            distance_sql=distance_sql,
+            knn_order_sql=None,
+            taxonomy_index_sql="addr.taxonomy_array && :taxonomy_codes",
+            provider_filter_sql="TRUE",
+            zcta_relation_sql=f"{schema}.zcta5",
+        )
+        wide_sql = serving._membership_unified_located_scan_sql(wide_query)
+        assert "WITH fast_located AS MATERIALIZED" in wide_sql
+        assert "stale_keys AS MATERIALIZED" in wide_sql
+        wide_rows = await database.all(wide_sql, **parameter_map)
+        wide_npis = sorted(int(result_row._mapping["npi"]) for result_row in wide_rows)
+        assert wide_npis == [1990000401, 1990000402, 1990000403]

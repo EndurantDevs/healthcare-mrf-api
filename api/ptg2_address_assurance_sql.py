@@ -7,9 +7,47 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-_UNIFIED_ZIP5_SQL = "COALESCE(addr.zip5, LEFT((COALESCE(addr.postal_code, ''::varchar))::text, 5)::varchar)"
+from api.ptg2_geo_policy import _reference_relation
+
+_UNIFIED_ZIP5_SQL = "addr.zip5"
 _MISSING_POINT_SQL = "(addr.lat IS NULL AND addr.long IS NULL)"
 _SPARSE_CANDIDATE_NPI_LIMIT = 4096
+_ZCTA_ZIP5_MAX_RADIUS_MILES = 50.0
+_ASSURED_TAIL_MARKER = "\n), selected AS MATERIALIZED ("
+
+
+def resolve_zcta_relation_sql(
+    schema_name: str,
+    *,
+    uses_unified: bool,
+    parameter_map: Mapping[str, Any],
+) -> str | None:
+    """Resolve the snapshot-pinned ZCTA relation while geo reference bindings are active."""
+    if not uses_unified or "geo_min_lat" not in parameter_map:
+        return None
+    return _reference_relation(schema_name, "zcta5")
+
+
+def trim_unpaged_assured_location_sql(
+    unpaged_sql: str,
+    *,
+    uses_unified: bool,
+    location_hash_sql: str,
+) -> str:
+    """Project unpaged assured (npi, distance_miles, location_hash) without JSON hydration."""
+    if not uses_unified or _ASSURED_TAIL_MARKER not in unpaged_sql:
+        return unpaged_sql
+    prefix_sql, _ = unpaged_sql.split(_ASSURED_TAIL_MARKER, 1)
+    return (
+        f"{prefix_sql}\n)\n"
+        "SELECT\n"
+        "    ranked.npi,\n"
+        "    ranked.distance_miles,\n"
+        f"    {location_hash_sql} AS location_hash\n"
+        "FROM ranked\n"
+        "WHERE ranked.address_rank = 1\n"
+    )
+
 
 UNIFIED_ASSURED_LOCATION_CTES_SQL = """
 WITH located AS MATERIALIZED (
@@ -171,10 +209,19 @@ def _split_combined_zip_radius_filter(
 
 
 def _fence_geo_dwithin_sql(filter_sql: str, dwithin_sql: str | None) -> str:
-    """Keep selective NPI/address-key scans off the broad GiST BitmapAnd."""
+    """Keep selective NPI/ZIP/address-key scans off the broad GiST BitmapAnd."""
     if not dwithin_sql or dwithin_sql not in filter_sql:
         return filter_sql
     return filter_sql.replace(dwithin_sql, f"(SELECT {dwithin_sql} OFFSET 0)", 1)
+
+
+def _located_projection_columns_sql(distance_sql: str) -> str:
+    """Render the shared projection list for located unified address scans."""
+    return (
+        "addr.location_key, addr.npi, addr.address_key, addr.premise_key, "
+        "addr.address_source_mask, addr.geo_evidence_source_id, addr.geo_assurance_version, "
+        f"{distance_sql} AS distance_miles, addr.type, addr.checksum"
+    )
 
 
 def _located_select_sql(
@@ -184,25 +231,88 @@ def _located_select_sql(
     where_sql: str,
 ) -> str:
     """Render one located-address projection branch."""
+    projection_sql = _located_projection_columns_sql(distance_sql)
     return f"""
-        SELECT
-            addr.location_key,
-            addr.npi,
-            addr.address_key,
-            addr.premise_key,
-            addr.address_source_mask,
-            addr.geo_evidence_source_id,
-            addr.geo_assurance_version,
-            {distance_sql} AS distance_miles,
-            addr.type,
-            addr.checksum
+        SELECT {projection_sql}
         FROM {address_table} addr
         JOIN {npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
         WHERE {where_sql}"""
 
 
+def _zcta_eligible_zips_cte_sql(zcta_relation: str, *, include_exact_zip: bool) -> str:
+    """Render the ZCTA envelope + bound exact-ZIP union CTE."""
+    exact_zip_union_sql = (
+        "\n            UNION\n            SELECT CAST(:zip5 AS varchar) AS zip5" if include_exact_zip else ""
+    )
+    return f"""SELECT DISTINCT z.zcta5ce::varchar AS zip5
+            FROM {zcta_relation} z
+            WHERE z.the_geom && public.ST_MakeEnvelope(
+                CAST(:geo_min_long AS double precision),
+                CAST(:geo_min_lat AS double precision),
+                CAST(:geo_max_long AS double precision),
+                CAST(:geo_max_lat AS double precision),
+                4269
+            ){exact_zip_union_sql}"""
+
+
+def _zcta_zip5_indexed_scan_sql(
+    query_context: Any,
+    fenced_where_sql: str,
+    *,
+    has_missing_point_arm: bool,
+) -> str:
+    """Drive bounded radius lookups via ZCTA envelope + plain (zip5, npi) Index-Only Scan."""
+    eligible_zips_sql = _zcta_eligible_zips_cte_sql(
+        query_context.zcta_relation_sql,
+        include_exact_zip="zip5" in query_context.parameter_map,
+    )
+    distance_expr_sql = (
+        f"CASE WHEN {_MISSING_POINT_SQL} THEN NULL::double precision ELSE {query_context.distance_sql} END"
+        if has_missing_point_arm
+        else query_context.distance_sql
+    )
+    provider_filter_sql = getattr(query_context, "provider_filter_sql", None) or "TRUE"
+    projection_sql = _located_projection_columns_sql(distance_expr_sql)
+    return f"""
+        WITH eligible_npis AS MATERIALIZED (
+            SELECT addr.npi
+            FROM {query_context.npi_scope_table} addr
+            WHERE addr.snapshot_key = :shared_snapshot_key
+              AND ({provider_filter_sql})
+        ), eligible_zips AS MATERIALIZED (
+            {eligible_zips_sql}
+        ), zip_index_npis AS MATERIALIZED (
+            SELECT ez.zip5, addr.npi
+            FROM eligible_zips ez
+            JOIN {query_context.address_table} addr ON addr.zip5 = ez.zip5
+            WHERE addr.type IN ('practice', 'site', 'primary', 'secondary') AND addr.npi IS NOT NULL
+        ), zip_npi_hits AS MATERIALIZED (
+            SELECT DISTINCT zin.zip5, zin.npi
+            FROM zip_index_npis zin
+            JOIN eligible_npis en ON en.npi = zin.npi
+        ), null_zip_npi_hits AS MATERIALIZED (
+            SELECT DISTINCT addr.npi
+            FROM {query_context.address_table} addr
+            JOIN eligible_npis en ON en.npi = addr.npi
+            WHERE addr.zip5 IS NULL
+              AND addr.type IN ('practice', 'site', 'primary', 'secondary')
+              AND addr.npi IS NOT NULL
+        )
+        SELECT {projection_sql}
+        FROM zip_npi_hits hit
+        JOIN {query_context.address_table} addr ON addr.zip5 = hit.zip5 AND addr.npi = hit.npi
+        JOIN {query_context.npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
+        WHERE {fenced_where_sql}
+        UNION ALL
+        SELECT {projection_sql}
+        FROM null_zip_npi_hits null_hit
+        JOIN {query_context.address_table} addr ON addr.zip5 IS NULL AND addr.npi = null_hit.npi
+        JOIN {query_context.npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
+        WHERE {fenced_where_sql}"""
+
+
 def _bbox_stale_keys_ctes_sql(query_context: Any, fast_branch_sql: str) -> str:
-    """Render count-verified geo_bbox CTEs for stale taxonomy fallback."""
+    """Render count-verified geo_bbox CTEs for wide-radius stale taxonomy fallback."""
     return f"""
         WITH fast_located AS MATERIALIZED (
             {fast_branch_sql}
@@ -240,7 +350,7 @@ def _bbox_indexed_taxonomy_scan_sql(
     geocoded_filter_sql: str,
     fenced_geocoded_filter_sql: str,
 ) -> str:
-    """Use composite geo+taxonomy GiST plus count-verified geo_bbox fallback."""
+    """Use composite geo+taxonomy GiST plus short-circuited geo_bbox fallback."""
     fast_branch_sql = _located_select_sql(
         query_context.address_table,
         query_context.npi_scope_table,
@@ -267,23 +377,60 @@ def _bbox_indexed_taxonomy_scan_sql(
           ON addr.address_key = sk.address_key
          AND addr.npi = sk.npi
         JOIN {query_context.npi_scope_table} npi_scope ON npi_scope.npi = addr.npi
-        WHERE {fenced_geocoded_filter_sql}
-          AND ({query_context.taxonomy_index_sql}) IS NOT TRUE"""
+        WHERE CASE
+            WHEN ({query_context.taxonomy_index_sql}) IS NOT TRUE THEN ({fenced_geocoded_filter_sql})
+            ELSE FALSE
+        END"""
+
+
+def _can_use_zcta_zip5_scan(
+    query_context: Any,
+    geocoded_filter_sql: str,
+    *,
+    is_sparse_candidates: bool,
+) -> bool:
+    zcta_relation = getattr(query_context, "zcta_relation_sql", None)
+    if not zcta_relation:
+        return False
+    parameter_map = query_context.parameter_map
+    if is_sparse_candidates or "geo_min_lat" not in parameter_map:
+        return False
+    try:
+        radius_miles = float(parameter_map.get("geo_radius_miles") or 0.0)
+    except TypeError, ValueError:
+        return False
+    return (
+        0.0 < radius_miles <= _ZCTA_ZIP5_MAX_RADIUS_MILES
+        and query_context.address_table.endswith(".entity_address_unified")
+        and "addr.address_key IS NOT NULL" in geocoded_filter_sql
+        and "addr.type IN ('primary', 'secondary', 'practice', 'site')" in geocoded_filter_sql
+    )
 
 
 def build_unified_located_scan_sql(query_context: Any, *, dwithin_sql: str | None = None) -> str:
-    """Render an indexed taxonomy branch plus its exact mismatch fallback."""
+    """Render a ZCTA (zip5, npi) Index-Only Scan or indexed taxonomy scan."""
     parameter_map = query_context.parameter_map
     geocoded_filter_sql, missing_point_filter_sql = _split_combined_zip_radius_filter(
         query_context.filter_sql,
         parameter_map,
     )
     candidate_npis = parameter_map.get("candidate_npis")
-    if isinstance(candidate_npis, (list, tuple)) and 0 < len(candidate_npis) <= _SPARSE_CANDIDATE_NPI_LIMIT:
+    is_sparse_candidates = (
+        isinstance(candidate_npis, (list, tuple)) and 0 < len(candidate_npis) <= _SPARSE_CANDIDATE_NPI_LIMIT
+    )
+    if is_sparse_candidates:
         geocoded_filter_sql = _fence_geo_dwithin_sql(geocoded_filter_sql, dwithin_sql)
+    if _can_use_zcta_zip5_scan(query_context, geocoded_filter_sql, is_sparse_candidates=is_sparse_candidates):
+        fenced_full_sql = _fence_geo_dwithin_sql(query_context.filter_sql, dwithin_sql)
+        return _zcta_zip5_indexed_scan_sql(
+            query_context,
+            fenced_full_sql,
+            has_missing_point_arm=missing_point_filter_sql is not None,
+        )
     taxonomy_index_sql = query_context.taxonomy_index_sql
     uses_bbox_fallback = (
-        taxonomy_index_sql is not None
+        not is_sparse_candidates
+        and taxonomy_index_sql is not None
         and "geo_min_lat" in parameter_map
         and query_context.address_table.endswith(".entity_address_unified")
         and "addr.address_key IS NOT NULL" in geocoded_filter_sql

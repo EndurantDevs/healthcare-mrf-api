@@ -103,6 +103,8 @@ from api.ptg2_address_assurance_sql import (
 from api.ptg2_address_assurance_sql import (
     build_unified_located_scan_sql,
     geo_envelope_bounds,
+    resolve_zcta_relation_sql,
+    trim_unpaged_assured_location_sql,
 )
 from api.ptg2_address_policy import (
     PTG2_LEGACY_ADDRESS_COLUMNS as _PTG2_LEGACY_ADDRESS_COLUMNS,
@@ -482,7 +484,7 @@ def _ptg2_geo_knn_meters_sql(lat_sql: str, long_sql: str) -> str:
 def _ptg2_address_zip5_sql(alias: str, *, unified: bool) -> str:
     """Return the zip5 expression that matches the hot address-serving index."""
     if unified:
-        return f"COALESCE({alias}.zip5, LEFT((COALESCE({alias}.postal_code, ''::varchar))::text, 5)::varchar)"
+        return f"{alias}.zip5"
     return f"LEFT(COALESCE({alias}.postal_code, ''), 5)"
 
 
@@ -9061,6 +9063,7 @@ class _MembershipLocationQuery:
     taxonomy_index_sql: str | None = None
     knn_prefilter_sql: str = "TRUE"
     provider_filter_sql: str = "TRUE"
+    zcta_relation_sql: str | None = None
 
 
 _MEMBERSHIP_NPI_SQL = """
@@ -9868,24 +9871,20 @@ async def _membership_location_query(
     offset: int = 0,
 ) -> _MembershipLocationQuery | None:
     """Build one bounded address lookup against immutable snapshot membership."""
-    async with (
+    geo_ctx = (
         provider_address_geo_references(session, schema_name=PTG2_SCHEMA, request_args=args)
         if current_network_address_scope() is None
         else nullcontext()
-    ):
+    )
+    async with geo_ctx:
         _require_strict_shared_v3(serving_tables)
         address_table = await _membership_address_table_for_request(session, args)
         if not address_table:
             return None
-        uses_unified_addresses = _is_unified_address_table(address_table)
-        parameter_map = _membership_location_parameters(
-            uses_unified_addresses=uses_unified_addresses, limit=limit, offset=offset
-        )
+        uses_unified = _is_unified_address_table(address_table)
+        parameter_map = _membership_location_parameters(uses_unified_addresses=uses_unified, limit=limit, offset=offset)
         knn_order_sql = _membership_knn_order_sql(
-            args,
-            candidate_npis=candidate_npis,
-            uses_unified_addresses=uses_unified_addresses,
-            offset=offset,
+            args, candidate_npis=candidate_npis, uses_unified_addresses=uses_unified, offset=offset
         )
         filter_sql_parts, knn_prefilter_sql, taxonomy_index_sql = _membership_location_filter_plan(
             args,
@@ -9893,28 +9892,31 @@ async def _membership_location_query(
             knn_order_sql,
             candidate_npis=candidate_npis,
             coarse_taxonomy_knn=coarse_taxonomy_knn,
-            uses_unified_addresses=uses_unified_addresses,
+            uses_unified_addresses=uses_unified,
         )
         if filter_sql_parts is None:
             return None
         address_filter_sql, distance_sql = filter_sql_parts
         parameter_map["shared_snapshot_key"] = _required_shared_snapshot_key(serving_tables)
         provider_clauses = [
-            *(_membership_taxonomy_filters(dict(args), parameter_map) if taxonomy_index_sql is not None else ()),
+            *_membership_taxonomy_filters(dict(args), parameter_map),
             *(["addr.npi = :provider_npi"] if "provider_npi" in parameter_map else []),
         ]
         return _MembershipLocationQuery(
             address_table=address_table,
             npi_scope_table=_ptg2_npi_scope_table(serving_tables),
-            filter_sql=(f"npi_scope.snapshot_key = :shared_snapshot_key AND ({address_filter_sql})"),
+            filter_sql=f"npi_scope.snapshot_key = :shared_snapshot_key AND ({address_filter_sql})",
             parameter_map=parameter_map,
             distance_sql=distance_sql,
             knn_order_sql=knn_order_sql,
-            address_assurance_sql=_membership_address_assurance_sql(args, uses_unified_addresses),
+            address_assurance_sql=_membership_address_assurance_sql(args, uses_unified),
             address_filter_sql=address_filter_sql,
             taxonomy_index_sql=taxonomy_index_sql,
             knn_prefilter_sql=knn_prefilter_sql,
             provider_filter_sql=" AND ".join(provider_clauses) or "TRUE",
+            zcta_relation_sql=resolve_zcta_relation_sql(
+                PTG2_SCHEMA, uses_unified=uses_unified, parameter_map=parameter_map
+            ),
         )
 
 
@@ -9924,7 +9926,6 @@ def _membership_knn_prefilter_sql(
     knn_order_sql: str | None,
 ) -> str:
     """Render exact provider predicates before raw KNN limits."""
-
     return (
         " AND ".join(_membership_taxonomy_filters(dict(args), parameter_map) if knn_order_sql is not None else ())
         or "TRUE"
@@ -9955,7 +9956,6 @@ def _membership_location_taxonomy_index_sql(
     include_taxonomy_filters: bool,
 ) -> str | None:
     """Use the unified taxonomy index only for spatial requests."""
-
     has_spatial_filter = (
         args.get("lat") not in (None, "", "null")
         or args.get("long") not in (None, "", "null")
@@ -10843,16 +10843,16 @@ def _membership_location_sql(
 
 def _unpaged_membership_location_sql(query_context: _MembershipLocationQuery) -> str:
     """Retain exact native address eligibility before imported global ordering."""
-
-    # A KNN prefix is not a complete candidate relation for a different order.
-    from dataclasses import replace
-
     complete_context = replace(query_context, knn_order_sql=None)
     sql = _membership_location_sql(complete_context, limit=1, offset=0)
     window = "LIMIT :limit OFFSET :offset"
     if sql.count(window) != 1:
         raise PTG2ManifestArtifactError("PTG2 location relation has an invalid page window")
-    return sql.replace(window, "")
+    return trim_unpaged_assured_location_sql(
+        sql.replace(window, ""),
+        uses_unified=_is_unified_address_table(complete_context.address_table),
+        location_hash_sql=_ptg2_address_location_hash_sql("ranked", complete_context.address_table),
+    )
 
 
 def _membership_npi_sql(query_context: _MembershipLocationQuery) -> str:
