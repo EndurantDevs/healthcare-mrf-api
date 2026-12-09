@@ -174,15 +174,25 @@ def _unique_schemas(*names: str | None) -> tuple[str, ...]:
 
 async def _resolve_selectable_relation(connection, schemas: Sequence[str], table_name: str) -> str | None:
     for schema_name in schemas:
-        qualified = f"{compact_identifier(schema_name)}.{compact_identifier(table_name)}"
         can_read = bool(
             await connection.fetchval(
-                "SELECT to_regclass($1::text) IS NOT NULL AND has_table_privilege(current_user, $1::text, 'SELECT')",
-                qualified,
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                      FROM pg_catalog.pg_namespace AS n
+                      JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid
+                     WHERE n.nspname = $1::text
+                       AND c.relname = $2::text
+                       AND has_schema_privilege(current_user, n.oid, 'USAGE')
+                       AND has_table_privilege(current_user, c.oid, 'SELECT')
+                )
+                """,
+                schema_name,
+                table_name,
             )
         )
         if can_read:
-            return qualified
+            return f"{compact_identifier(schema_name)}.{compact_identifier(table_name)}"
     return None
 
 
