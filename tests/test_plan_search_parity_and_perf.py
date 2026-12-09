@@ -450,8 +450,10 @@ def test_unified_located_scan_uses_zcta_zip5_and_wide_bbox():
     context = _build_combined_zip_radius_context(serving)
     scan_sql = serving._membership_unified_located_scan_sql(context)
     assert "WITH eligible_npis AS MATERIALIZED" in scan_sql
+    assert "SELECT DISTINCT addr.npi" in scan_sql
     assert "eligible_zips AS MATERIALIZED" in scan_sql
-    assert "zip_index_npis AS MATERIALIZED" in scan_sql
+    assert "zip_npi_hits AS MATERIALIZED" in scan_sql
+    assert "OFFSET 0" in scan_sql
     assert "null_zip_npi_hits AS MATERIALIZED" in scan_sql
     assert "ON addr.zip5 = ez.zip5" in scan_sql
     assert "ON addr.zip5 IS NULL" in scan_sql
@@ -461,6 +463,10 @@ def test_unified_located_scan_uses_zcta_zip5_and_wide_bbox():
 
     unpaged_sql = serving._unpaged_membership_location_sql(context)
     assert "jsonb_build_object" not in unpaged_sql
+    assert "jsonb_object_agg(" in unpaged_sql
+    assert "nppes_map.keys ?" in unpaged_sql
+    assert "mrf_map.keys ?" in unpaged_sql
+    assert "cms_map.keys ?" in unpaged_sql
     assert "CONCAT('entity_address_unified:', ranked.location_key) AS location_hash" in unpaged_sql
 
     unpinned_context = replace(context, zcta_relation_sql=None)
@@ -590,8 +596,8 @@ async def test_imported_plan_pricing_narrow_handles_missing_relation_and_cap(mon
 
 
 @pytest.mark.asyncio
-async def test_required_match_score_scope_skips_unpaged_location(monkeypatch):
-    """Required-match location requests narrow custom_import by snapshot+taxonomy without unpaged spatial scans."""
+async def test_required_match_location_prestages_candidates_and_prunes_misses(monkeypatch):
+    """Required-match location requests pre-stage bounded local NPIs once and delete non-matching candidates."""
     from dataclasses import replace
 
     from sqlalchemy.dialects.postgresql import dialect
@@ -605,9 +611,18 @@ async def test_required_match_score_scope_skips_unpaged_location(monkeypatch):
     monkeypatch.setattr(imported, "load_sealed_code_rows", AsyncMock(return_value=[{"code_key": 1}]))
     monkeypatch.setattr(serving, "_manifest_provider_predicates", lambda *_a, **_k: ["native.npi > 0"])
     monkeypatch.setattr(serving, "_ptg2_npi_scope_table", lambda _t: "synthetic.npi_scope")
-    unpaged_location = AsyncMock(side_effect=AssertionError("score scope must not run unpaged location SQL"))
-    monkeypatch.setattr(serving, "_unpaged_membership_location_sql", unpaged_location)
+    location_calls = []
+
+    def fake_unpaged(_ctx):
+        location_calls.append(1)
+        return (
+            "SELECT 1000000001::bigint AS npi, 1.0::double precision AS distance_miles, 'loc-1' AS location_hash "
+            "WHERE 1 = :shared_snapshot_key"
+        )
+
+    monkeypatch.setattr(serving, "_unpaged_membership_location_sql", fake_unpaged)
     monkeypatch.setattr(imported, "_stage_imported_scores", AsyncMock())
+    monkeypatch.setattr(imported, "_stage_scope_occurrences_and_prices", AsyncMock())
     monkeypatch.setattr(imported, "_stage_scope", AsyncMock())
     monkeypatch.setattr(imported, "_select_native_entries", AsyncMock(return_value=(0, [])))
     monkeypatch.setattr(imported, "_hydrate_selected_entries", AsyncMock(return_value=[]))
@@ -619,10 +634,118 @@ async def test_required_match_score_scope_skips_unpaged_location(monkeypatch):
         captured_scopes.append(str(native_scope.compile(dialect=dialect())))
         return base_query.prepared
 
-    session = SimpleNamespace(execute=AsyncMock())
+    executed_statements: list[str] = []
+
+    async def fake_execute(stmt, _params=None):
+        executed_statements.append(str(stmt))
+        return SimpleNamespace()
+
+    session = SimpleNamespace(execute=AsyncMock(side_effect=fake_execute))
     await imported.search_imported_plan_providers(
         session,
         {"code": "99213", "code_system": "CPT"},
+        SimpleNamespace(offset=0, limit=5, page=1),
+        _selection(),
+        replace(base_query, native_scope_preparer=prepare_scope),
+    )
+    assert len(location_calls) == 1
+    assert len(captured_scopes) == 1
+    assert "pg_temp.custom_import_plan_candidates" in captured_scopes[0]
+    assert any("UPDATE pg_temp.custom_import_plan_candidates" in sql for sql in executed_statements)
+    assert any("DELETE FROM pg_temp.custom_import_plan_candidates" in sql for sql in executed_statements)
+    imported._stage_scope_occurrences_and_prices.assert_awaited_once()
+    imported._stage_scope.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_multi_binding_location_stages_shared_zcta_pass_once(monkeypatch):
+    """Multi-snapshot shared-V3 location scopes share one partition-pruned location evaluation."""
+    from dataclasses import replace
+
+    from api import custom_import_plan_pricing as imported
+    from api import ptg2_serving as serving
+    from tests.test_custom_import_plan_pricing import _selection
+
+    scope0 = _synthetic_imported_location_scope(imported, serving)
+    binding1 = replace(scope0.binding, binding_ordinal=1, snapshot_id=803)
+    scope1 = imported._NativeScope(
+        binding1,
+        SimpleNamespace(shared_snapshot_key=2, uses_shared_blocks=True),
+        dict(scope0.args),
+        replace(scope0.location_context, parameter_map={"shared_snapshot_key": 2}),
+    )
+    monkeypatch.setattr(serving, "_manifest_provider_predicates", lambda *_a, **_k: ["native.npi > 0"])
+    monkeypatch.setattr(serving, "_ptg2_npi_scope_table", lambda _t: "synthetic.npi_scope")
+    monkeypatch.setattr(
+        serving,
+        "_unpaged_membership_location_sql",
+        lambda _ctx: (
+            "SELECT addr.npi, 1.0::double precision AS distance_miles, 'loc' AS location_hash "
+            "FROM synthetic.npi_scope addr WHERE addr.snapshot_key = :shared_snapshot_key"
+        ),
+    )
+
+    executed_queries: list[tuple[str, dict]] = []
+
+    async def fake_execute(stmt, params=None):
+        executed_queries.append((str(stmt), dict(params or {})))
+        return SimpleNamespace()
+
+    session = SimpleNamespace(execute=AsyncMock(side_effect=fake_execute))
+    await imported._stage_unmatched_native_candidates(
+        session,
+        [(scope0, [{"code_key": 1}]), (scope1, [{"code_key": 1}])],
+        serving,
+    )
+    assert len(executed_queries) == 1
+    sql, params_by_name = executed_queries[0]
+    assert "WITH shared_locations AS MATERIALIZED" in sql
+    assert "IN (:multi_snap_key_0, :multi_snap_key_1)" in sql
+    assert "UNION ALL" in sql
+    assert params_by_name["multi_snap_key_0"] == 1 and params_by_name["multi_snap_key_1"] == 2
+    assert params_by_name["multi_binding_ord_0"] == scope0.binding.binding_ordinal
+    assert params_by_name["multi_binding_ord_1"] == 1
+
+
+@pytest.mark.asyncio
+async def test_broad_state_required_match_preserves_import_first_staging(monkeypatch):
+    """State-wide required-match queries keep import-first narrowing instead of ranking the whole state."""
+    from dataclasses import replace
+
+    from sqlalchemy.dialects.postgresql import dialect
+
+    from api import custom_import_plan_pricing as imported
+    from api import ptg2_serving as serving
+    from tests.test_custom_import_plan_pricing import _import_context, _selection
+
+    base_scope = _synthetic_imported_location_scope(imported, serving)
+    state_location = replace(base_scope.location_context, parameter_map={"shared_snapshot_key": 1, "state": "CA"})
+    state_scope = replace(base_scope, args={"state": "CA"}, location_context=state_location)
+    monkeypatch.setattr(imported, "_native_scopes", AsyncMock(return_value=[state_scope]))
+    monkeypatch.setattr(imported, "load_sealed_code_rows", AsyncMock(return_value=[{"code_key": 1}]))
+    monkeypatch.setattr(serving, "_manifest_provider_predicates", lambda *_a, **_k: ["native.npi > 0"])
+    monkeypatch.setattr(serving, "_ptg2_npi_scope_table", lambda _t: "synthetic.npi_scope")
+    monkeypatch.setattr(
+        serving,
+        "_unpaged_membership_location_sql",
+        AsyncMock(side_effect=AssertionError("broad state score scope must stay import-first")),
+    )
+    monkeypatch.setattr(imported, "_stage_imported_scores", AsyncMock())
+    monkeypatch.setattr(imported, "_stage_scope", AsyncMock())
+    monkeypatch.setattr(imported, "_select_native_entries", AsyncMock(return_value=(0, [])))
+    monkeypatch.setattr(imported, "_hydrate_selected_entries", AsyncMock(return_value=[]))
+
+    captured_scopes: list[str] = []
+    base_query = _import_context(require_match=True)
+
+    async def prepare_scope(native_scope):
+        captured_scopes.append(str(native_scope.compile(dialect=dialect())))
+        return base_query.prepared
+
+    session = SimpleNamespace(execute=AsyncMock())
+    await imported.search_imported_plan_providers(
+        session,
+        {"code": "99213", "code_system": "CPT", "state": "CA"},
         SimpleNamespace(offset=0, limit=5, page=1),
         _selection(),
         replace(base_query, native_scope_preparer=prepare_scope),

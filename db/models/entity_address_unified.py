@@ -31,6 +31,7 @@ ENTITY_ADDRESS_OFFICE_PAGE_INDEX = {
 }
 
 ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX = "geo_primary_bbox"
+ENTITY_ADDRESS_SERVING_ZIP5_NPI_INDEX = "serving_zip5_npi"
 
 ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES = {
     "npi",
@@ -38,7 +39,7 @@ ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES = {
     "coalesced_npi",
     "primary_state_city_npi",
     "primary_zip5_npi",
-    "serving_zip5_npi",
+    ENTITY_ADDRESS_SERVING_ZIP5_NPI_INDEX,
     "serving_zip5_taxonomy",
     ENTITY_ADDRESS_OFFICE_PAGE_INDEX["name"],
     "primary_phone_npi",

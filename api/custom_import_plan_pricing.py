@@ -237,10 +237,96 @@ def _staged_candidates_score_scope():
     return select(staged.c.npi).distinct()
 
 
-async def _stage_unmatched_native_candidates(session, scope_code_rows, serving):
-    """Stage native location eligibility once before optional imported score ordering."""
+def _multi_binding_location_group(scope, serving):
+    """Identify shared-V3 location scopes that can share one partition-pruned ZCTA pass."""
+    if type(scope.location_context) is not serving._MembershipLocationQuery:
+        return None
+    loc_sql = serving._unpaged_membership_location_sql(scope.location_context)
+    eq_count = loc_sql.count("= :shared_snapshot_key")
+    if eq_count == 0 or loc_sql.count(":shared_snapshot_key") != eq_count:
+        return None
+    npi_scope_table = serving._ptg2_npi_scope_table(scope.serving_tables)
+    prov_params_by_name: dict[str, Any] = {}
+    prov_preds = tuple(serving._manifest_provider_predicates(scope.args, prov_params_by_name, npi_sql="native.npi"))
+    npi_arg = scope.args.get("npi")
+    provider_npi = int(npi_arg) if npi_arg not in (None, "", "null") else None
+    non_snap_loc_params = tuple(
+        sorted(
+            (param_name, repr(param_value))
+            for param_name, param_value in scope.location_context.parameter_map.items()
+            if param_name != "shared_snapshot_key"
+        )
+    )
+    non_snap_prov_params = tuple(
+        sorted((param_name, repr(param_value)) for param_name, param_value in prov_params_by_name.items())
+    )
+    signature = (npi_scope_table, loc_sql, non_snap_loc_params, prov_preds, non_snap_prov_params, provider_npi)
+    return signature, npi_scope_table, loc_sql, prov_preds, prov_params_by_name, provider_npi
 
+
+async def _stage_multi_binding_location_group(session, scopes, group_meta, serving):
+    """Evaluate shared ZCTA + address assurance once across partition-pruned bindings."""
+    _sig, npi_scope_table, loc_sql, prov_preds, prov_params_by_name, provider_npi = group_meta
+    snap_placeholders = ", ".join(f":multi_snap_key_{idx}" for idx in range(len(scopes)))
+    shared_loc_sql = loc_sql.replace("= :shared_snapshot_key", f"IN ({snap_placeholders})")
+    parameters_by_name = {
+        param_name: param_value
+        for param_name, param_value in scopes[0].location_context.parameter_map.items()
+        if param_name != "shared_snapshot_key"
+    }
+    parameters_by_name.update(prov_params_by_name)
+    extra_predicates = list(prov_preds)
+    if provider_npi is not None:
+        extra_predicates.append("native.npi = :provider_npi")
+        parameters_by_name["provider_npi"] = provider_npi
+    extra_where = (" AND " + " AND ".join(extra_predicates)) if extra_predicates else ""
+    branches = []
+    for idx, scope in enumerate(scopes):
+        parameters_by_name[f"multi_snap_key_{idx}"] = serving._required_shared_snapshot_key(scope.serving_tables)
+        parameters_by_name[f"multi_binding_ord_{idx}"] = int(scope.binding.binding_ordinal)
+        branches.append(f"""
+            SELECT CAST(:multi_binding_ord_{idx} AS integer), native.npi, TRUE, NULL::bigint,
+                   location.distance_miles, location.location_hash
+              FROM {npi_scope_table} native
+              JOIN shared_locations location ON location.npi = native.npi
+             WHERE native.snapshot_key = :multi_snap_key_{idx}{extra_where}
+        """)
+    statement = text(f"""
+        INSERT INTO pg_temp.{plan_sql.CANDIDATES}
+            (binding_ordinal, npi, import_missing, import_rank, distance_miles, location_hash)
+        WITH shared_locations AS MATERIALIZED (
+            {shared_loc_sql}
+        )
+        {" UNION ALL ".join(branches)}
+    """)
+    try:
+        await session.execute(statement, parameters_by_name)
+    except IntegrityError:
+        raise PTG2ManifestArtifactError("the native eligibility relation repeated an NPI") from None
+
+
+async def _stage_unmatched_native_candidates(session, scope_code_rows, serving):
+    """Stage native location eligibility once before imported filtering or ordering."""
+
+    grouped_by_sig: dict[Any, tuple[Any, list[Any]]] = {}
+    fallback_scopes: list[Any] = []
     for scope, _code_rows in scope_code_rows:
+        group_meta = _multi_binding_location_group(scope, serving) if len(scope_code_rows) > 1 else None
+        if group_meta is None:
+            fallback_scopes.append(scope)
+            continue
+        sig = group_meta[0]
+        if sig not in grouped_by_sig:
+            grouped_by_sig[sig] = (group_meta, [])
+        grouped_by_sig[sig][1].append(scope)
+
+    for group_meta, grouped_scopes in grouped_by_sig.values():
+        if len(grouped_scopes) >= 2:
+            await _stage_multi_binding_location_group(session, grouped_scopes, group_meta, serving)
+        else:
+            fallback_scopes.extend(grouped_scopes)
+
+    for scope in fallback_scopes:
         native_sql, parameters_by_name, _selective = _native_candidate_query(scope, serving)
         statement = text(f"""
             INSERT INTO pg_temp.{plan_sql.CANDIDATES}
@@ -258,8 +344,8 @@ async def _stage_unmatched_native_candidates(session, scope_code_rows, serving):
             raise PTG2ManifestArtifactError("the native eligibility relation repeated an NPI") from None
 
 
-async def _apply_imported_ranks_to_staged_candidates(session):
-    """Attach optional imported ranks onto pre-staged native candidates."""
+async def _apply_imported_ranks_to_staged_candidates(session, *, require_match: bool = False):
+    """Attach imported ranks onto pre-staged native candidates and prune required-match misses."""
 
     await session.execute(
         text(f"""
@@ -270,6 +356,13 @@ async def _apply_imported_ranks_to_staged_candidates(session):
              WHERE imported.npi = candidate.npi
         """)
     )
+    if require_match:
+        await session.execute(
+            text(f"""
+                DELETE FROM pg_temp.{plan_sql.CANDIDATES} AS candidate
+                 WHERE candidate.import_missing
+            """)
+        )
 
 
 async def _stage_scope_occurrences_and_prices(session, scope, code_rows, serving, needs_prices):
@@ -477,15 +570,35 @@ def _complete_native_entry(
     return provider_rates[0]
 
 
+def _is_selective_spatial_location(scope, serving) -> bool:
+    """Return True when location is bounded by an exact ZIP, NPI, or <=50mi spatial radius."""
+    if type(scope.location_context) is not serving._MembershipLocationQuery:
+        return False
+    if scope.args.get("npi") not in (None, "", "null"):
+        return True
+    params_by_name = scope.location_context.parameter_map
+    if params_by_name.get("zip5") not in (None, "", "null"):
+        return True
+    radius_value = params_by_name.get("geo_radius_miles")
+    if radius_value is None:
+        return False
+    try:
+        return 0.0 < float(radius_value) <= 50.0
+    except TypeError, ValueError:
+        return False
+
+
 async def _prepare_and_stage_scores(session, scope_code_rows, import_context, serving):
-    """Stage imported scores import-first for required matches or after one location pass."""
+    """Pre-stage selective spatial candidates once; keep import-first for broad required-match regions."""
     if not scope_code_rows:
         return import_context, False
     has_real_location = any(
         type(scope.location_context) is serving._MembershipLocationQuery for scope, _ in scope_code_rows
     )
+    all_selective_spatial = all(_is_selective_spatial_location(scope, serving) for scope, _ in scope_code_rows)
+    use_prestaged_location = has_real_location and (not import_context.require_match or all_selective_spatial)
     has_prestaged_candidates = False
-    if not import_context.require_match and has_real_location and import_context.native_scope_preparer is not None:
+    if use_prestaged_location and import_context.native_scope_preparer is not None:
         await _stage_unmatched_native_candidates(session, scope_code_rows, serving)
         has_prestaged_candidates = True
         import_context = await import_context.scope_native(_staged_candidates_score_scope())
@@ -500,7 +613,7 @@ async def _prepare_and_stage_scores(session, scope_code_rows, import_context, se
     compiled = compile_npi_entity_relation(import_context.prepared.statement)
     await _stage_imported_scores(session, import_context, compiled)
     if has_prestaged_candidates:
-        await _apply_imported_ranks_to_staged_candidates(session)
+        await _apply_imported_ranks_to_staged_candidates(session, require_match=import_context.require_match)
     return import_context, has_prestaged_candidates
 
 
