@@ -453,7 +453,7 @@ def test_reuse_rejects_route_local_pool_leaks(monkeypatch, expanded_proxy, path,
         return POOL_TWO if value == _pool_selector()["secretName"] else value
 
     job = replace_secret(job)
-    assert workers._has_broad_proxy_pool_reference(job)
+    assert workers._has_broad_worker_secret_reference(job)
     monkeypatch.setattr(workers, "_is_kubernetes_configured", lambda: True)
     monkeypatch.setattr(workers, "_kubernetes_request", lambda *_args: {"items": [job]})
     assert workers._kubernetes_worker_state(spec, request)["job_status"] == "purpose_mismatch"
@@ -539,7 +539,7 @@ def test_reuse_refuses_old_pool_after_global_promotion(monkeypatch, promoted_pro
     spec, request = _worker_request(mode)
     job = workers._worker_job_manifest(spec, request, IMAGE)
     _inject_broad_pool(job, path)
-    assert workers._has_broad_proxy_pool_reference(job)
+    assert workers._has_broad_worker_secret_reference(job)
     monkeypatch.setattr(workers, "_is_kubernetes_configured", lambda: True)
     monkeypatch.setattr(workers, "_kubernetes_request", lambda *_args: {"items": [job]})
     assert workers._kubernetes_worker_state(spec, request)["job_status"] == "purpose_mismatch"

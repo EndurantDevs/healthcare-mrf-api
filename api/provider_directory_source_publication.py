@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -14,6 +15,8 @@ ROLE = "source-publication"
 ROUTES_ENV = "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_ROUTES_JSON"
 HANDOFF_ENV = "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_HANDOFF_SHA256"
 ATTEMPT_ENV = "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_ATTEMPT_ID"
+NAMED_EDITION_SECRET_ENV = "HLTHPRT_PROVIDER_DIRECTORY_NAMED_EDITION_PUBLISHER_SECRET"
+_EDITION_SECRET_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,251}[a-z0-9])?")
 
 
 def selected_spec(spec, payload):
@@ -190,8 +193,14 @@ async def admit_launch(connection, request):
     if any(route["root_run_id"] is None for route in routes):
         raise ValueError("fhir_source_publication_route_invalid")
     route = source._source_route(run, routes=routes)
+    edition_secret = None
+    if route is None:
+        route, edition_secret = _named_edition_route(run, routes)
     if route is None:
         raise ValueError("fhir_source_publication_disabled")
+    proxy_by_field = (
+        source._proxy_fields(run["params"]["source_ids"], route["endpoint_scope"], route) if edition_secret else {}
+    )
     request.admitted_job = (
         run["run_id"],
         source._IMPORTER,
@@ -203,15 +212,61 @@ async def admit_launch(connection, request):
         run["run_id"],
         job_identity["job_id"],
         route["image"],
-        root_run_id=route["root_run_id"],
+        root_run_id=route["root_run_id"] or "",
         secret_name=route["secret_name"],
         source_id=route["source_id"],
         endpoint_scope=route["endpoint_scope"],
         retry_of_run_id=run["params"].get("retry_of_run_id") or "",
         attempt_id=attempt,
         handoff_sha256=handoff_sha256,
+        edition_secret=edition_secret,
+        **proxy_by_field,
     )
     request.fhir_source_launch = launch
+
+
+def reserved_edition_secret_name():
+    """Reserve a valid edition Secret for publication even if its key is misconfigured."""
+    secret_name = os.getenv(NAMED_EDITION_SECRET_ENV, "").strip().partition(":")[0]
+    return secret_name if _EDITION_SECRET_NAME.fullmatch(secret_name) else None
+
+
+def configured_edition_secret():
+    """Read the exact Secret and connection key reserved for named publication."""
+    selector = os.getenv(NAMED_EDITION_SECRET_ENV, "").strip()
+    if not selector:
+        return None
+    secret_name, _, key = selector.partition(":")
+    if not _EDITION_SECRET_NAME.fullmatch(secret_name) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,248}_DSN", key):
+        raise ValueError("fhir_source_publication_route_invalid")
+    return secret_name, key
+
+
+def _named_edition_route(run, publication_routes):
+    from process.ext.source_http_proxy import SourceProxyConfig
+    from process.provider_directory_generic_source_storage import NAMED_CONTRACTS
+
+    edition_secret = configured_edition_secret()
+    params = run["params"]
+    receipt = next(iter(run["metrics"]["source_candidate_handoffs"].values()))
+    if (
+        not edition_secret
+        or receipt["document"]["contract"] not in NAMED_CONTRACTS
+        or run["retry_of_run_id"] is not None
+        or {"retry_of_run_id", "provider_directory_pagination_root_run_id", "rooted_graph"}.intersection(params)
+    ):
+        return None, None
+    routes = source._configured_routes()
+    if any(route["root_run_id"] == run["run_id"] for route in routes):
+        return None, None
+    reserved_names = {route["secret_name"] for route in (*routes, *publication_routes)}
+    if edition_secret[0] in reserved_names or edition_secret[0] in source.configured_source_proxy_pool_secrets():
+        raise ValueError("fhir_source_publication_route_invalid")
+    ordinary_routes = [route for route in routes if not source._delta_observed_route_review(route)]
+    route = source._fresh_source_route(run, params, ordinary_routes, is_completed=True)
+    if route is not None:
+        source._require_selected_directory_route(params, route, SourceProxyConfig.from_environment())
+    return route, edition_secret
 
 
 def require_original_stopped(launch):
@@ -236,4 +291,8 @@ def environment(launch):
     """Emit the exact native proof expected by the fixed publication bootstrap."""
     if type(launch) is not source.FHIRSourcePublicationLaunch:
         return []
-    return [{"name": HANDOFF_ENV, "value": launch.handoff_sha256}, {"name": ATTEMPT_ENV, "value": launch.attempt_id}]
+    entries = [{"name": HANDOFF_ENV, "value": launch.handoff_sha256}, {"name": ATTEMPT_ENV, "value": launch.attempt_id}]
+    if launch.edition_secret:
+        secret_name, key = launch.edition_secret
+        entries.append({"name": key, "valueFrom": {"secretKeyRef": {"name": secret_name, "key": key}}})
+    return entries

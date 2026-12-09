@@ -6,6 +6,7 @@ import hashlib
 import json
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -730,3 +731,130 @@ async def test_publication_refuses_a_producer_recorded_twice(runtime):
     with pytest.raises(ValueError, match="^fhir_source_publication_handoff_invalid$"):
         publication._completed_proof(runtime.recorded)
     assert (await workers.guarded_ensure_worker(_request()))["status"] == "failed" and runtime.calls == []
+
+
+@pytest.fixture
+def named_fresh(runtime, monkeypatch):
+    """A fresh named source has only its acquisition route and the one shared edition Secret."""
+    routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+    routes[0]["root_run_id"] = None
+    monkeypatch.setenv(source.ROUTES_ENV, json.dumps(routes))
+    monkeypatch.delenv(publication.ROUTES_ENV)
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-edition:EDITION_DSN")
+    runtime.recorded["metrics"]["source_candidate_handoffs"]["dataset"] = _receipt(_named_handoff())
+    return runtime
+
+
+async def test_named_publication_uses_fresh_route_and_shared_edition_secret(named_fresh):
+    before = deepcopy(named_fresh.recorded)
+    launch_results = [await workers.guarded_ensure_worker(_request()) for _ in range(2)]
+    assert [launch_result["status"] for launch_result in launch_results] == ["started", "already_running"]
+    assert len(named_fresh.jobs) == 1 and named_fresh.recorded == before
+    container = named_fresh.jobs[0]["spec"]["template"]["spec"]["containers"][0]
+    assert container["image"] == OLD_IMAGE and container["args"] == ["publish"]
+    environment_by_name = {entry["name"]: entry for entry in container["env"]}
+    assert environment_by_name["EDITION_DSN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "synthetic-edition",
+        "key": "EDITION_DSN",
+    }
+    assert environment_by_name["PUBLISHER_DSN"]["valueFrom"]["secretKeyRef"]["name"] == "synthetic-original"
+    assert environment_by_name[publication.ATTEMPT_ENV]["value"] == before["progress"]["attempt_id"]
+    annotations_by_name = named_fresh.jobs[0]["metadata"]["annotations"]
+    assert annotations_by_name["healthporta.com/source-id"] == "example-source"
+    assert annotations_by_name["healthporta.com/source-endpoint-scope"] == "https://example.test/fhir"
+    assert "healthporta.com/source-root-run-id" not in annotations_by_name
+
+
+@pytest.mark.parametrize("change", ["no_secret", "legacy_contract", "other_source", "route_secret"])
+async def test_named_edition_route_requires_secret_named_handoff_and_exact_source(named_fresh, monkeypatch, change):
+    if change == "no_secret":
+        monkeypatch.delenv(publication.NAMED_EDITION_SECRET_ENV)
+    elif change == "legacy_contract":
+        named_fresh.recorded["metrics"]["source_candidate_handoffs"]["dataset"] = _receipt(_handoff())
+    elif change == "other_source":
+        routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+        routes[0]["source_id"] = "other-source"
+        monkeypatch.setenv(source.ROUTES_ENV, json.dumps(routes))
+    else:
+        monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-original:EDITION_DSN")
+    request = workers._AdmittedWorkerRequest(_request())
+    expected = "route_invalid" if change == "route_secret" else "disabled"
+    with pytest.raises(ValueError, match=f"^fhir_source_publication_{expected}$"):
+        await publication.admit_launch(named_fresh.native, request)
+    assert (await workers.guarded_ensure_worker(_request()))["status"] == "failed"
+    assert not named_fresh.jobs
+
+
+@pytest.mark.parametrize("selector", ["synthetic-edition", "synthetic-edition:PATH", "synthetic-proxy:EDITION_DSN"])
+async def test_named_publication_refuses_invalid_or_proxy_secret(named_fresh, monkeypatch, selector):
+    monkeypatch.setenv(source.PROXY_POOL_SECRET_ENV, "synthetic-proxy")
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, selector)
+    with pytest.raises(ValueError, match="^fhir_source_publication_route_invalid$"):
+        await publication.admit_launch(named_fresh.native, workers._AdmittedWorkerRequest(_request()))
+    assert not named_fresh.jobs
+
+
+async def test_named_publication_refuses_duplicate_publisher_variable(named_fresh, monkeypatch):
+    monkeypatch.setenv(publication.NAMED_EDITION_SECRET_ENV, "synthetic-edition:PUBLISHER_DSN")
+    with pytest.raises(ValueError, match="^fhir_source_publication_route_invalid$"):
+        await workers.guarded_ensure_worker(_request())
+    assert not named_fresh.jobs
+
+
+@pytest.mark.parametrize("scope", ["retry", "explicit_root", "seed_only", "dataset_rehydrate_only", "rooted_graph"])
+async def test_named_publication_requires_a_fresh_acquisition(named_fresh, monkeypatch, scope):
+    if scope == "retry":
+        named_fresh.recorded["retry_of_run_id"] = "run_" + "e" * 32
+    elif scope == "explicit_root":
+        routes = json.loads(workers.os.environ[source.ROUTES_ENV])
+        monkeypatch.setenv(source.ROUTES_ENV, json.dumps([*routes, {**routes[0], "root_run_id": RUN_ID}]))
+    else:
+        named_fresh.recorded["params"][scope] = True
+    with pytest.raises(ValueError, match="^fhir_source_publication_disabled$"):
+        await publication.admit_launch(named_fresh.native, workers._AdmittedWorkerRequest(_request()))
+    assert not named_fresh.jobs
+
+
+async def test_proxied_named_publication_repeats_the_acquisition_proxy_binding(named_fresh, monkeypatch):
+    policy_by_field = {
+        "version": 1,
+        "revision": "synthetic-policy",
+        "sources": [{"source_id": "example-source", "endpoint_scope": "https://example.test/fhir", "use_proxy": True}],
+    }
+    monkeypatch.setenv(source.PROXY_POLICY_ENV, json.dumps(policy_by_field))
+    monkeypatch.setenv(source.PROXY_POOL_SECRET_ENV, "synthetic-proxy-pool")
+    monkeypatch.setenv(source.PROXY_POOL_REVISION_ENV, "synthetic-pool")
+    selectors = json.loads(workers.os.environ["HLTHPRT_WORKER_JOB_SECRET_ENV_JSON"])
+    pool_selector_by_field = {
+        "name": source.PROXY_POOL_ENV,
+        "key": source.PROXY_POOL_ENV,
+        "secretName": "synthetic-proxy-pool",
+        "sourceProxyPool": True,
+        "purposes": [source.PURPOSE],
+        "importers": [source._IMPORTER],
+        "workerClasses": [SPEC.worker_class],
+    }
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps([*selectors, pool_selector_by_field]))
+    assert (await workers.guarded_ensure_worker(_request()))["status"] == "started"
+
+    job = named_fresh.jobs[0]
+    environment_by_name = {entry["name"]: entry for entry in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert environment_by_name[source.PROXY_POOL_ENV]["valueFrom"]["secretKeyRef"]["name"] == "synthetic-proxy-pool"
+    assert json.loads(environment_by_name[source.PROXY_BINDING_ENV]["value"])["pool_revision"] == "synthetic-pool"
+    assert json.loads(environment_by_name[source.PROXY_COOLDOWNS_ENV]["value"])["cooldowns"] == []
+    assert {"EDITION_DSN", publication.ATTEMPT_ENV, publication.HANDOFF_ENV} <= set(environment_by_name)
+    annotations_by_name = job["metadata"]["annotations"]
+    assert annotations_by_name["healthporta.com/source-proxy-policy-revision"] == "synthetic-policy"
+    assert annotations_by_name["healthporta.com/source-proxy-pool-revision"] == "synthetic-pool"
+
+
+async def test_per_run_publication_still_refuses_a_proxy_binding(runtime):
+    request = workers._AdmittedWorkerRequest(_request())
+    await publication.admit_launch(runtime.native, request)
+    spec = publication.selected_spec(SPEC, request)
+    assert source.authorized_fhir_source_worker_launch(spec, request) is request.fhir_source_launch
+    request.fhir_source_launch = replace(
+        request.fhir_source_launch, policy_revision="synthetic-policy", pool_secret_name="synthetic-proxy-pool"
+    )
+    with pytest.raises(ValueError, match="^fhir_source_worker_admission_unavailable$"):
+        source.authorized_fhir_source_worker_launch(spec, request)

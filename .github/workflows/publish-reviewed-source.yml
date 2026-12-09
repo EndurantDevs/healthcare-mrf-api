@@ -38,7 +38,7 @@ jobs:
       packages: write
       checks: read
     env:
-      CI_REVISION: 9fb0750a2493a314a98eff8a0ec29b31e642efc6
+      CI_REVISION: 8d60992448e2b21f51d7f357f83b65c58d68e556
       PYTHONDONTWRITEBYTECODE: '1'
       IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
       MEASUREMENT_ARTIFACT_ID: ${{ inputs.measurement_artifact_id }}
@@ -46,13 +46,13 @@ jobs:
       SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
       NATIVE_ARTIFACT_ID: ${{ inputs.native_artifact_id }}
       REVIEWED_IMAGE_APPROVAL_APP_ID: '4849671'
-      REVIEWED_VALIDATION_WORKFLOW_BLOB: b223f08ad4828b3e92b41e87a770410418f95008
+      REVIEWED_VALIDATION_WORKFLOW_BLOB: 95277d1766c5d97f07a6bf5970d4cfd74fec61d6
     steps:
     - name: Check out trusted image publisher
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 9fb0750a2493a314a98eff8a0ec29b31e642efc6
+        ref: 8d60992448e2b21f51d7f357f83b65c58d68e556
         path: ci
         persist-credentials: false
     - name: Install pinned uv
@@ -68,7 +68,7 @@ jobs:
       run: python3 ci/scripts/publish_reviewed_image.py prepare
     - name: Download validated image archive
       if: steps.image.outputs.publish == 'true'
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ steps.image.outputs.artifact_id }}
         digest-mismatch: error
@@ -78,7 +78,7 @@ jobs:
         github-token: ${{ github.token }}
     - name: Download validated coverage measurement
       if: steps.image.outputs.publish == 'true'
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ steps.image.outputs.measurement_artifact_id }}
         digest-mismatch: error
@@ -93,6 +93,7 @@ jobs:
       run: python3 ci/scripts/publish_reviewed_image.py stage
     - name: Upload DEV image publication intent
       if: steps.image.outputs.publish == 'true'
+      id: intent-artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: healthcare-public-image-reviewed-intent-${{ github.run_id }}-${{ github.run_attempt }}
@@ -103,6 +104,7 @@ jobs:
       if: steps.image.outputs.publish == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
+        IMAGE_INTENT_ARTIFACT_ID: ${{ steps.intent-artifact.outputs.artifact-id }}
       run: python3 ci/scripts/publish_reviewed_image.py publish
     - name: Upload DEV image receipt
       if: steps.image.outputs.publish == 'true'
@@ -117,6 +119,8 @@ jobs:
       if: always() && steps.image.outputs.publish == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
+        IMAGE_INTENT_ARTIFACT_ID: ${{ steps.intent-artifact.outputs.artifact-id }}
+        IMAGE_RECEIPT_ARTIFACT_ID: ${{ steps.receipt-artifact.outputs.artifact-id }}
       run: python3 ci/scripts/publish_reviewed_image.py reconcile
     outputs:
       receipt_artifact_id: ${{ steps.receipt-artifact.outputs.artifact-id }}

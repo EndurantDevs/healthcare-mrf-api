@@ -130,7 +130,7 @@ To finish publication after a successful acquisition, use the authenticated
 }
 ```
 
-This mode is disabled by default. The server must configure
+Publication is disabled by default. To enable it for a specific run, configure
 `HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_ROUTES_JSON` with an exact
 `root_run_id`, `source_id`, `endpoint_scope`, immutable `image`, and `secret_name`
 route. Its field format matches the acquisition routes above, but publication
@@ -139,6 +139,17 @@ refused. The stored run must have succeeded without an error, retain one
 unchanged candidate handoff and its acquisition attempt, and report
 `source_publication.state=incomplete`. The original acquisition Job and Pods must
 be stopped before the separate publication Job can start.
+
+For a completed fresh named acquisition with no exact publication route, set
+`HLTHPRT_PROVIDER_DIRECTORY_NAMED_EDITION_PUBLISHER_SECRET` on the server to
+`secret-name:CONNECTION_DSN`. The worker reads the connection from that Secret
+key through an environment variable of the same name. Use the key expected by
+the publication worker. The edition Secret must be separate from acquisition,
+publication-route and proxy credentials. The server matches the fresh
+acquisition route by source and endpoint and retains its image, source
+credentials and proxy policy. Retried acquisitions and legacy handoffs require
+an exact publication route. Enabling this route requires a publication worker
+that supports named handoffs.
 
 Admission reads the native run under its existing action fence and preserves
 the original run, queue-job identity, candidate and producer. The server selects
