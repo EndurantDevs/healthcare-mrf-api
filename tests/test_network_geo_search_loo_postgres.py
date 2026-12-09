@@ -300,7 +300,24 @@ async def test_resolve_loo_score_inputs_fallback_and_empty_credit_gates(search_d
         f'INSERT INTO "{base_schema}".registry_network_binding (network_id, source_id, archived) '
         "VALUES (42, 's1', false)"
     )
-    resolved = await loo.resolve_loo_score_inputs(conn, layout.base)
+    unreadable_schema = f"no_usage_{base_schema[-12:]}"
+    restricted_role = f"role_fb_{base_schema[-12:]}"
+    await conn.execute(f'CREATE SCHEMA "{unreadable_schema}"')
+    await conn.execute(f'CREATE TABLE "{unreadable_schema}".registry_network_binding (network_id integer)')
+    await conn.execute(f'CREATE ROLE "{restricted_role}" NOLOGIN')
+    await conn.execute(f'GRANT USAGE ON SCHEMA "{base_schema}" TO "{restricted_role}"')
+    await conn.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA "{base_schema}" TO "{restricted_role}"')
+    await conn.execute(f'REVOKE ALL ON SCHEMA "{unreadable_schema}" FROM "{restricted_role}"')
+    await conn.execute(f'REVOKE ALL ON SCHEMA "{unreadable_schema}" FROM PUBLIC')
+    await conn.execute(f'SET LOCAL ROLE "{restricted_role}"')
+    assert (
+        await loo._resolve_selectable_relation(
+            conn, ("missing_schema_candidate", unreadable_schema, base_schema), "registry_network_binding"
+        )
+        == f'"{base_schema}"."registry_network_binding"'
+    )
+    resolved = await loo.resolve_loo_score_inputs(conn, layout.base, control_schema=unreadable_schema)
+    await conn.execute("RESET ROLE")
     assert resolved is not None
     credit_table, networks_by_parent = resolved
     assert credit_table.endswith('."npi_building_payer_credit"')
