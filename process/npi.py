@@ -9,7 +9,6 @@ import re
 import tempfile
 import time
 import uuid
-import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
@@ -1338,12 +1337,7 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
                         continue
                 else:
                     print(f"Downloaded file size: {os.path.getsize(tmp_filename)} bytes")
-                try:
-                    await unzip(tmp_filename, tmpdirname, buffer_size=10 * 1024 * 1024)
-                except Exception:
-                    print(f"Failed to unzip {tmp_filename}, trying with zipfile")
-                    with zipfile.ZipFile(tmp_filename, "r") as zip_ref:
-                        zip_ref.extractall(tmpdirname)
+                await unzip(tmp_filename, tmpdirname, buffer_size=10 * 1024 * 1024)
                 npi_file = [
                     filename
                     for filename in glob.glob(f"{tmpdirname}/npi*.csv")

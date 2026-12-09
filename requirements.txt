@@ -8,6 +8,7 @@ aioshutil
 aiosignal>=1.4.0
 alembic>=1.20.1
 arq>=0.28.0
+async-unzip==0.9.1
 asyncpg>=0.32.0,<0.33
 attrs>=26.1.0
 Brotli

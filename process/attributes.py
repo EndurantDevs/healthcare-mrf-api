@@ -8,7 +8,6 @@ import os
 import re
 import sys
 import tempfile
-import zipfile
 from pathlib import Path, PurePath
 from typing import Any, Mapping, Sequence
 
@@ -23,7 +22,7 @@ from api.for_human import plan_attributes_labels_to_key
 from db.connection import init_db
 from db.maintenance import has_matching_primary_key
 from db.models import PlanAttributes, PlanBenefits, PlanPrices, PlanRatingAreas, db
-from process.ext.archive import unzip
+from process.ext.archive import unzip as _safe_unzip
 from process.ext.utils import (
     download_it_and_save,
     ensure_database,
@@ -118,15 +117,6 @@ async def _prepare_attribute_tables(ctx):
         context["tables_prepared"] = True
         _TABLE_STATE_BY_KEY["is_prepared"] = True
         print("Preparing done")
-
-
-async def _safe_unzip(zip_path: str, destination: str) -> None:
-    try:
-        await unzip(zip_path, destination)
-    except (zipfile.BadZipFile, RuntimeError, ValueError) as exc:
-        print(f"Falling back to zipfile extraction for {zip_path}: {exc}")
-        with zipfile.ZipFile(zip_path, "r") as zip_ref:
-            zip_ref.extractall(destination)
 
 
 def _parse_flag(value, truthy: tuple[str, ...], falsy: tuple[str, ...]) -> bool | None:

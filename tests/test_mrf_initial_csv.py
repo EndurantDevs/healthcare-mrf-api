@@ -4,7 +4,6 @@ import csv
 import io
 import zipfile
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -59,7 +58,6 @@ async def test_federal_csv_preserves_identities_and_text_across_read_boundaries(
         destination.write_bytes(archive.getvalue())
 
     monkeypatch.setattr(initial, "download_it_and_save", download)
-    monkeypatch.setattr(initial, "unzip", AsyncMock(side_effect=OSError("use standard archive reader")))
     plans, issuers = {}, {}
 
     await initial._read_unknown_federal_attribute_file("https://data.example.invalid/catalog.zip", plans, issuers)
