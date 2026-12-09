@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
 from sqlalchemy import BigInteger, bindparam, select, text, union_all
@@ -28,6 +28,7 @@ from api.ptg2_code_scope import load_sealed_code_rows
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 
 NATIVE_ENTRY_IDS = "custom_import_native_entry_ids"
+_IMPORTED_LOCATION_NPI_CAP = 4096
 _PRICE_FILTERS = (
     "pos",
     "place_of_service",
@@ -181,10 +182,56 @@ def _candidate_query(scope, import_context, serving):
     return sql, parameters_by_name
 
 
+async def _narrow_scope_to_imported_npis(session, scope, import_context, serving):
+    """Push bounded required-match imported NPIs into location scans."""
+
+    if not import_context.require_match or type(scope.location_context) is not serving._MembershipLocationQuery:
+        return scope
+    parameters_by_name: dict[str, Any] = {
+        "shared_snapshot_key": serving._required_shared_snapshot_key(scope.serving_tables),
+        "imported_npi_cap": _IMPORTED_LOCATION_NPI_CAP + 1,
+    }
+    predicates = ["native.snapshot_key = :shared_snapshot_key"]
+    predicates.extend(serving._manifest_provider_predicates(scope.args, parameters_by_name, npi_sql="native.npi"))
+    if scope.args.get("npi") not in (None, "", "null"):
+        predicates.append("native.npi = :provider_npi")
+        parameters_by_name["provider_npi"] = int(scope.args["npi"])
+    query_result = await session.execute(
+        text(f"""
+            SELECT native.npi
+              FROM {serving._ptg2_npi_scope_table(scope.serving_tables)} native
+              JOIN pg_temp.{plan_sql.IMPORTED} imported ON imported.npi = native.npi
+             WHERE {" AND ".join(predicates)}
+             ORDER BY native.npi
+             LIMIT :imported_npi_cap
+        """),
+        parameters_by_name,
+    )
+    matched_npis = tuple(int(npi) for npi in query_result.scalars())
+    if not matched_npis:
+        return None
+    if len(matched_npis) > _IMPORTED_LOCATION_NPI_CAP:
+        return scope
+    bounded_location = await serving._membership_location_query(
+        session,
+        scope.serving_tables,
+        dict(scope.args),
+        candidate_npis=matched_npis,
+        limit=1,
+        offset=1,
+    )
+    if bounded_location is None:
+        raise PlanPricingProjectionUnavailable("the selected release has no exact address relation")
+    return replace(scope, location_context=bounded_location)
+
+
 async def _stage_scope(session, scope, code_rows, import_context, serving, needs_prices):
     """Stage factorized native inputs, with no provider or occurrence match cap."""
 
-    sql, parameters_by_name = _candidate_query(scope, import_context, serving)
+    narrowed_scope = await _narrow_scope_to_imported_npis(session, scope, import_context, serving)
+    if narrowed_scope is None:
+        return
+    sql, parameters_by_name = _candidate_query(narrowed_scope, import_context, serving)
     statement = text(f"""
         INSERT INTO pg_temp.{plan_sql.CANDIDATES}
             (binding_ordinal, npi, import_missing, import_rank, distance_miles, location_hash)
@@ -193,14 +240,14 @@ async def _stage_scope(session, scope, code_rows, import_context, serving, needs
     """)
     try:
         await session.execute(
-            statement, {**parameters_by_name, "native_binding_ordinal": scope.binding.binding_ordinal}
+            statement, {**parameters_by_name, "native_binding_ordinal": narrowed_scope.binding.binding_ordinal}
         )
     except IntegrityError:
         raise PTG2ManifestArtifactError("the native eligibility relation repeated an NPI") from None
-    await plan_staging.stage_native_memberships(session, scope, serving)
-    await plan_staging.stage_native_occurrences(session, scope, code_rows, serving)
+    await plan_staging.stage_native_memberships(session, narrowed_scope, serving)
+    await plan_staging.stage_native_occurrences(session, narrowed_scope, code_rows, serving)
     if needs_prices:
-        await plan_staging.stage_native_prices(session, scope, serving)
+        await plan_staging.stage_native_prices(session, narrowed_scope, serving)
 
 
 async def _select_native_entries(session, scopes, import_context, args, pagination, needs_prices):

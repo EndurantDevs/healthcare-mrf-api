@@ -8,8 +8,8 @@ from api.provider_specialty_filters import (
     SpecialtyResolutionCache,
     _normalize_specialty_key,
     _specialty_key_variants,
-    resolve_ptg_provider_specialty_filter,
     resolve_provider_specialty_filter,
+    resolve_ptg_provider_specialty_filter,
 )
 
 
@@ -35,20 +35,60 @@ class _FakeSession:
 
 
 NUCC_ROWS = [
-    {"code": "2085R0202X", "classification": "Radiology", "specialization": "Diagnostic Radiology", "display_name": "Diagnostic Radiology Physician"},
-    {"code": "2085N0700X", "classification": "Radiology", "specialization": "Neuroradiology", "display_name": "Neuroradiology Physician"},
-    {"code": "2084P0800X", "classification": "Psychiatry & Neurology", "specialization": "Psychiatry", "display_name": "Psychiatrist"},
-    {"code": "2084N0400X", "classification": "Psychiatry & Neurology", "specialization": "Neurology", "display_name": "Neurologist"},
-    {"code": "207K00000X", "classification": "Allergy & Immunology", "specialization": "", "display_name": "Allergy & Immunology Physician"},
+    {
+        "code": "2085R0202X",
+        "classification": "Radiology",
+        "specialization": "Diagnostic Radiology",
+        "display_name": "Diagnostic Radiology Physician",
+    },
+    {
+        "code": "2085N0700X",
+        "classification": "Radiology",
+        "specialization": "Neuroradiology",
+        "display_name": "Neuroradiology Physician",
+    },
+    {
+        "code": "2084P0800X",
+        "classification": "Psychiatry & Neurology",
+        "specialization": "Psychiatry",
+        "display_name": "Psychiatrist",
+    },
+    {
+        "code": "2084N0400X",
+        "classification": "Psychiatry & Neurology",
+        "specialization": "Neurology",
+        "display_name": "Neurologist",
+    },
+    {
+        "code": "207K00000X",
+        "classification": "Allergy & Immunology",
+        "specialization": "",
+        "display_name": "Allergy & Immunology Physician",
+    },
     {"code": "208800000X", "classification": "Urology", "specialization": "", "display_name": "Urologist"},
-    {"code": "2088P0231X", "classification": "Urology", "specialization": "Pediatric Urology", "display_name": "Pediatric Urology Physician"},
+    {
+        "code": "2088P0231X",
+        "classification": "Urology",
+        "specialization": "Pediatric Urology",
+        "display_name": "Pediatric Urology Physician",
+    },
     {"code": "207N00000X", "classification": "Dermatology", "specialization": "", "display_name": "Dermatologist"},
-    {"code": "207NS0135X", "classification": "Dermatology", "specialization": "MOHS-Micrographic Surgery", "display_name": "MOHS-Micrographic Surgery Physician"},
+    {
+        "code": "207NS0135X",
+        "classification": "Dermatology",
+        "specialization": "MOHS-Micrographic Surgery",
+        "display_name": "MOHS-Micrographic Surgery Physician",
+    },
 ]
 
 SYNONYM_ROWS = [
     {"synonym": "heart doctor", "target_system": "NUCC", "target_code": "207RC0000X", "metadata_json": None},
-    {"synonym": "Cardiology", "target_system": "PROVIDER_TYPE", "target_code": "Cardiology", "metadata_json": '{"nucc_code": "207RC0000X"}'},
+    {
+        "synonym": "Cardiology",
+        "target_system": "PROVIDER_TYPE",
+        "target_code": "Cardiology",
+        "metadata_json": '{"nucc_code": "207RC0000X"}',
+    },
 ]
 
 
@@ -101,9 +141,7 @@ def test_typo_gets_suggestions():
 
 
 def test_explicit_taxonomy_codes_win():
-    resolved = resolve_provider_specialty_filter(
-        {"specialty": "something unknown", "taxonomy_codes": "207V00000X"}
-    )
+    resolved = resolve_provider_specialty_filter({"specialty": "something unknown", "taxonomy_codes": "207V00000X"})
     assert resolved.taxonomy_codes == ("207V00000X",)
     assert resolved.unresolved_specialty is None
 
@@ -136,7 +174,12 @@ async def test_include_subspecialties_false_uses_family_base_codes():
 async def test_colliding_synonym_rows_union_deterministically():
     colliding_rows = [
         {"synonym": "Radiology", "target_system": "NUCC", "target_code": "2085N0700X", "metadata_json": None},
-        {"synonym": "radiology", "target_system": "PROVIDER_TYPE", "target_code": "Diagnostic Radiology", "metadata_json": '{"nucc_code": "2085R0202X"}'},
+        {
+            "synonym": "radiology",
+            "target_system": "PROVIDER_TYPE",
+            "target_code": "Diagnostic Radiology",
+            "metadata_json": '{"nucc_code": "2085R0202X"}',
+        },
     ]
     for ordering in (colliding_rows, list(reversed(colliding_rows))):
         cache = SpecialtyResolutionCache()
@@ -198,13 +241,15 @@ async def test_ptg_dynamic_resolution_uses_current_database_rows_not_global_cach
         async def execute(self, statement):
             self.statements.append(statement)
             if "terminology_synonym" in str(statement):
-                return _FakeResult([
-                    {
-                        "target_system": "NUCC",
-                        "target_code": "2085R0202X",
-                        "metadata_json": None,
-                    }
-                ])
+                return _FakeResult(
+                    [
+                        {
+                            "target_system": "NUCC",
+                            "target_code": "2085R0202X",
+                            "metadata_json": None,
+                        }
+                    ]
+                )
             raise AssertionError("the indexed synonym match should not need a NUCC lookup")
 
     stale_cache = SpecialtyResolutionCache()
@@ -253,9 +298,7 @@ def test_taxonomy_semijoin_sql_is_sargable_and_uncorrelated():
     from api.provider_specialty_filters import provider_specialty_taxonomy_semijoin_sql
 
     params_by_name = {}
-    resolved = resolve_provider_specialty_filter(
-        {"taxonomy_codes": "101YM0800X,103T00000X", "primary_only": "false"}
-    )
+    resolved = resolve_provider_specialty_filter({"taxonomy_codes": "101YM0800X,103T00000X", "primary_only": "false"})
     sql = provider_specialty_taxonomy_semijoin_sql(params_by_name, "loc_specialty", resolved, schema="mrf")
     assert sql.startswith("SELECT loc_specialty_nt.npi")
     assert "FROM mrf.npi_taxonomy loc_specialty_nt" in sql
@@ -263,7 +306,10 @@ def test_taxonomy_semijoin_sql_is_sargable_and_uncorrelated():
     assert "= loc_specialty_nt.npi" not in sql
     # Sargable: the code column is compared bare so the
     # (healthcare_provider_taxonomy_code, npi) index can drive the scan.
-    assert "loc_specialty_nt.healthcare_provider_taxonomy_code IN (:loc_specialty_taxonomy_code_0, :loc_specialty_taxonomy_code_1)" in sql
+    assert (
+        "loc_specialty_nt.healthcare_provider_taxonomy_code IN (:loc_specialty_taxonomy_code_0, :loc_specialty_taxonomy_code_1)"
+        in sql
+    )
     assert "UPPER(COALESCE(loc_specialty_nt.healthcare_provider_taxonomy_code" not in sql
     assert "healthcare_provider_primary_taxonomy_switch" not in sql
     assert params_by_name == {
@@ -279,7 +325,7 @@ def test_taxonomy_semijoin_sql_primary_only_and_classification_clauses():
     resolved = resolve_provider_specialty_filter({"specialty": "internal medicine", "include_subspecialties": "true"})
     assert resolved.classification == "Internal Medicine"
     sql = provider_specialty_taxonomy_semijoin_sql(params_by_name, "p", resolved, schema="mrf")
-    assert "UPPER(COALESCE(p_nt.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'" in sql
+    assert "p_nt.healthcare_provider_primary_taxonomy_switch IN ('Y', 'y')" in sql
     assert "JOIN mrf.nucc_taxonomy p_nucc ON p_nucc.code = p_nt.healthcare_provider_taxonomy_code" in sql
     assert "LOWER(COALESCE(p_nucc.classification, '')) = LOWER(:p_classification)" in sql
     assert params_by_name["p_classification"] == "Internal Medicine"
@@ -291,7 +337,12 @@ def test_taxonomy_semijoin_sql_inactive_filter_returns_empty():
     from api.provider_specialty_filters import provider_specialty_taxonomy_semijoin_sql
 
     params_by_name = {}
-    assert provider_specialty_taxonomy_semijoin_sql(params_by_name, "p", resolve_provider_specialty_filter({}), schema="mrf") == ""
+    assert (
+        provider_specialty_taxonomy_semijoin_sql(
+            params_by_name, "p", resolve_provider_specialty_filter({}), schema="mrf"
+        )
+        == ""
+    )
     assert params_by_name == {}
 
 

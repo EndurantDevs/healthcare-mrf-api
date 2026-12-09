@@ -381,7 +381,7 @@ def provider_specialty_taxonomy_semijoin_sql(
     joins = ""
 
     if specialty_filter.primary_only:
-        clauses.append(f"UPPER(COALESCE({nt}.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'")
+        clauses.append(f"{nt}.healthcare_provider_primary_taxonomy_switch IN ('Y', 'y')")
 
     if specialty_filter.taxonomy_codes:
         code_placeholders: list[str] = []
