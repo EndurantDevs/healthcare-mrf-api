@@ -19,6 +19,7 @@ from process.mrf_source_discovery import (
     _candidate_to_rows,
     _canonical_or_none,
     _clean_text,
+    _master_list_note_values,
     _merge_payer_candidate_row,
     _utc_now,
 )
@@ -26,15 +27,19 @@ from process.mrf_source_discovery import (
 SOURCE_IDENTITY_AMBIGUOUS = "mrf_discovery_source_identity_ambiguous"
 
 
+def _matching_sources_for_candidate(candidate, source_records_by_locator):
+    matched_by_id = {}
+    for locator in _candidate_continuity_locators(candidate):
+        for source_record in source_records_by_locator.get(locator, ()):
+            if is_candidate_bound_to_source(candidate, source_record):
+                matched_by_id.setdefault(source_record["source_id"], source_record)
+    return list(matched_by_id.values())
+
+
 def _partition_source_matches(candidates, source_records_by_locator, identity_errors):
     """Exclude ambiguous identities and their scoped reviewed-row siblings."""
     candidate_matches = [
-        [
-            source_record
-            for source_record in source_records_by_locator.get(_candidate_source_locator(candidate), [])
-            if is_candidate_bound_to_source(candidate, source_record)
-        ]
-        for candidate in candidates
+        _matching_sources_for_candidate(candidate, source_records_by_locator) for candidate in candidates
     ]
     pending_curated_row_keys = {
         row_key
@@ -122,13 +127,25 @@ async def persist_running_identity_errors(run_context: dict[str, Any], result: D
     from process import mrf_source_discovery
 
     await mrf_source_discovery.push_objects(
-        [mrf_source_discovery._discovery_crawl_run_row(
-            run_context, status="running", result=result, error_dicts=result.errors,
-        )],
+        [
+            mrf_source_discovery._discovery_crawl_run_row(
+                run_context,
+                status="running",
+                result=result,
+                error_dicts=result.errors,
+            )
+        ],
         MRFCrawlRun,
         rewrite=True,
         use_copy=False,
     )
+
+
+def _candidate_superseded_urls(candidate: SourceCandidate) -> tuple[str, ...]:
+    raw_metadata_by_key = candidate.raw_payload or {}
+    explicit_urls = raw_metadata_by_key.get("supersedes_urls") or ()
+    noted_urls = _master_list_note_values(str(raw_metadata_by_key.get("notes") or ""), r"supersedes[-_\s]*urls?")
+    return tuple(dict.fromkeys(_clean_text(url) for url in (*explicit_urls, *noted_urls) if _clean_text(url)))
 
 
 def _candidate_source_locator(candidate: SourceCandidate) -> tuple[str, str | None, str | None]:
@@ -137,6 +154,17 @@ def _candidate_source_locator(candidate: SourceCandidate) -> tuple[str, str | No
         _canonical_or_none(candidate.index_url or candidate.human_url),
         _candidate_target_payer_query(candidate),
     )
+
+
+def _candidate_continuity_locators(candidate: SourceCandidate) -> tuple[tuple[str, str | None, str | None], ...]:
+    query = _candidate_target_payer_query(candidate)
+    primary_locator = _candidate_source_locator(candidate)
+    superseded_locators = (
+        (candidate.provider, canonical_url, query)
+        for superseded_url in _candidate_superseded_urls(candidate)
+        if (canonical_url := _canonical_or_none(superseded_url))
+    )
+    return tuple(dict.fromkeys((primary_locator, *superseded_locators)))
 
 
 def _stored_source_locator(row: dict[str, Any]) -> tuple[str, str | None, str | None]:
@@ -152,7 +180,7 @@ def _stored_source_locator(row: dict[str, Any]) -> tuple[str, str | None, str | 
 
 def is_candidate_bound_to_source(candidate: SourceCandidate, row: dict[str, Any]) -> bool:
     """A shared URL or a shared name alone cannot bind two payer identities."""
-    if _candidate_source_locator(candidate) != _stored_source_locator(row):
+    if _stored_source_locator(row) not in _candidate_continuity_locators(candidate):
         return False
     known_names = {
         _clean_text(name).casefold() for name in (candidate.payer_name, *candidate.aliases) if _clean_text(name)
@@ -233,9 +261,18 @@ def _preserved_source_updates(
         existing.get("metadata_json"), candidate_row.get("metadata_json")
     )
     merged_metadata_by_key["source_tier"] = candidate_row["metadata_json"]["source_tier"]
-    updates_by_field = {
+    has_url_migration = _stored_source_locator(existing) != _stored_source_locator(candidate_row)
+    if has_url_migration and "raw" in candidate_row["metadata_json"]:
+        merged_metadata_by_key["raw"] = candidate_row["metadata_json"]["raw"]
+    updates_by_field: dict[str, Any] = {
         "metadata_json": merged_metadata_by_key,
     }
+    if has_url_migration:
+        for migrated_field in ("index_url", "human_url", "canonical_url", "domain", "hosting_platform"):
+            updates_by_field[migrated_field] = candidate_row[migrated_field]
+        for validator_field in ("etag", "last_modified", "content_version"):
+            if existing.get(validator_field) is not None:
+                updates_by_field[validator_field] = None
     if is_confirmed_rename:
         updates_by_field["display_name"] = candidate_row["display_name"]
     if not existing.get("payer_id"):
@@ -246,9 +283,16 @@ def _preserved_source_updates(
 async def _match_existing_sources(session, candidates, identity_errors=None):
     """Resolve only source continuity supported by scoped URL and name evidence."""
     canonical_urls = sorted(
-        {_candidate_source_locator(candidate)[1] for candidate in candidates if _candidate_source_locator(candidate)[1]}
+        {locator[1] for candidate in candidates for locator in _candidate_continuity_locators(candidate) if locator[1]}
     )
-    raw_urls = sorted({candidate.index_url or candidate.human_url for candidate in candidates})
+    raw_urls = sorted(
+        {
+            raw_url
+            for candidate in candidates
+            for raw_url in (candidate.index_url or candidate.human_url, *_candidate_superseded_urls(candidate))
+            if raw_url
+        }
+    )
     source_table = MRFSource.__table__
     source_records = [
         dict(source_record)

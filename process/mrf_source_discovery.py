@@ -1004,7 +1004,10 @@ def _is_static_non_tic_reference(
 
 def _is_explicit_tic_index_reference(file_name: str, path: str) -> bool:
     """Return whether a dated MRF index filename is explicitly TiC-shaped."""
-    return bool(re.match(r"^\d{4}-\d{2}-\d{2}[-_].*[-_]index\.json$", file_name) and re.search(r"/(?:mrf|mrfs)/", path))
+    return bool(
+        re.match(r"^\d{4}-\d{2}-\d{2}[-_].*[-_]index\.json(?:\.gz)?$", file_name)
+        and re.search(r"/(?:mrf|mrfs|toc)/", path)
+    )
 
 
 def _is_tic_table_of_contents_reference(
@@ -1390,17 +1393,7 @@ def classify_hosting_platform(url: str | None) -> str | None:
         or (host in {"www.bcbsm.com", "bcbsm.com"} and path.startswith("/mrf/index"))
         or (host in {"www.bcbsms.com", "bcbsms.com"} and "transparency-in-coverage" in path)
         or (
-            host
-            in {
-                "www.bcbsmt.com",
-                "bcbsmt.com",
-                "www.bcbsnm.com",
-                "bcbsnm.com",
-                "www.bcbsok.com",
-                "bcbsok.com",
-                "www.bcbstx.com",
-                "bcbstx.com",
-            }
+            host.removeprefix("www.") in {"bcbsil.com", "bcbsmt.com", "bcbsnm.com", "bcbsok.com", "bcbstx.com"}
             and "machine-readable-file" in path
         )
         or (
@@ -9001,6 +8994,8 @@ def _is_html_mrf_toc_url(url: str | None, label: str | None = None) -> bool:
     parsed = urlsplit(str(url or ""))
     host = parsed.netloc.lower()
     path = parsed.path.lower()
+    if path.rstrip("/").endswith("/asomrf"):
+        return False
     query = parsed.query.lower()
     text = f"{path} {query} {label or ''}".lower().replace("_", "-")
     if _is_non_tic_mrf_reference(url, label):
@@ -9079,6 +9074,8 @@ def _is_html_mrf_body_reference(url: str | None, label: str | None = None) -> bo
     parsed = urlsplit(str(url or ""))
     host = parsed.netloc.lower()
     path = parsed.path.lower()
+    if path.rstrip("/").endswith("/asomrf"):
+        return False
     if host == "github.com" and path.startswith("/cmsgov/price-transparency-guide"):
         return False
     if _is_non_tic_mrf_reference(url, label):
@@ -13251,6 +13248,8 @@ def _is_direct_toc_url(url: str | None) -> bool:
     parsed = urlsplit(str(url or ""))
     host = parsed.netloc.lower()
     path = parsed.path.lower()
+    if path.rstrip("/").endswith("/asomrf"):
+        return False
     query = parsed.query.lower()
     if host == "d3oz7y1cwsecds.cloudfront.net" and path == "/member-prod/bcbsal":
         return True
