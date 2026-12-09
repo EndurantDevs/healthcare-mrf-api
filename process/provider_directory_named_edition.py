@@ -18,6 +18,12 @@ _HEADER_BINDING_FIELDS = (
     "endpoint_id,dataset_id,status,is_current,published_at,superseded_at,acquisition_root_run_id,dataset_hash,"
     "resource_count,jsonb_build_object('source_ids',publication_metadata_json->'source_ids') AS publication_metadata_json"
 )
+_HEADER_BINDING_FIELDS_SUMMARY = (
+    "endpoint_id,dataset_id,status,is_current,published_at,superseded_at,acquisition_root_run_id,dataset_hash,"
+    "resource_count,jsonb_build_object('source_ids',"
+    "coalesce(nullif(publication_metadata_summary_json->'source_ids','null'::jsonb),"
+    "publication_metadata_json::jsonb->'source_ids')) AS publication_metadata_json"
+)
 PAYLOAD_TABLES = frozenset(
     (
         "provider_directory_dataset_resource",
@@ -75,10 +81,18 @@ async def find_current_edition(connection, catalog_schema, endpoint_id):
 _EDITION_HEADER_BATCH_SIZE = 64
 
 
-async def read_edition_header(connection, schema, dataset_id, *, include_full_header=True):
+def _has_metadata_summary(pointer_record) -> bool:
+    return bool(pointer_record["has_metadata_summary"]) if "has_metadata_summary" in pointer_record else False
+
+
+async def read_edition_header(connection, schema, dataset_id, *, include_full_header=True, has_metadata_summary=False):
     """Read one immutable edition without consulting database-local metadata."""
     header = storage_relation(schema, HEADER)
-    projection = "*" if include_full_header else _HEADER_BINDING_FIELDS
+    projection = (
+        "*"
+        if include_full_header
+        else (_HEADER_BINDING_FIELDS_SUMMARY if has_metadata_summary else _HEADER_BINDING_FIELDS)
+    )
     return await connection.fetchrow(
         f"SELECT {projection} FROM {header} WHERE dataset_id=$1 AND status='published' AND published_at IS NOT NULL",
         dataset_id,
@@ -108,8 +122,11 @@ async def _read_edition_headers_batch(connection, pointer_records):
         args = []
         for idx, pointer_record in enumerate(chunk):
             header = storage_relation(pointer_record["schema_name"], HEADER)
+            binding_fields = (
+                _HEADER_BINDING_FIELDS_SUMMARY if _has_metadata_summary(pointer_record) else _HEADER_BINDING_FIELDS
+            )
             branches.append(
-                f"SELECT {offset + idx} AS _edition_index,{_HEADER_BINDING_FIELDS} "
+                f"SELECT {offset + idx} AS _edition_index,{binding_fields} "
                 f"FROM {header} WHERE dataset_id=${idx + 1} AND status='published' AND published_at IS NOT NULL"
             )
             args.append(pointer_record["dataset_id"])
@@ -183,10 +200,20 @@ async def named_current_editions(connection, catalog_schema, source_ids=None, *,
     if await connection.fetchval("SELECT to_regclass($1)::text", pointer_table) is None:
         return ()
     source_table = storage_relation(catalog_schema, "provider_directory_source")
+    summary_column_sql = (
+        ""
+        if include_full_header
+        else (
+            ",EXISTS(SELECT 1 FROM pg_catalog.pg_attribute "
+            f"WHERE attrelid=to_regclass(format('%I.{HEADER}',p.schema_name)) "
+            "AND attname='publication_metadata_summary_json' AND attnum>0 AND NOT attisdropped) "
+            "AS has_metadata_summary"
+        )
+    )
     pointer_records = await connection.fetch(
         f"SELECT p.endpoint_id,p.dataset_id,p.schema_name,p.previous_dataset_id,p.previous_schema_name,"
         f"array_agg(s.source_id ORDER BY s.source_id) AS aliases,"
-        f"max(nullif(to_jsonb(s)->>'last_probed_at', '')::timestamp) AS last_probed_at "
+        f"max(nullif(to_jsonb(s)->>'last_probed_at', '')::timestamp) AS last_probed_at{summary_column_sql} "
         f"FROM {pointer_table} p JOIN {source_table} s "
         "ON s.endpoint_id=p.endpoint_id WHERE p.catalog_schema=$1 AND ($2::text[] IS NULL OR EXISTS("
         f"SELECT FROM {source_table} requested WHERE requested.endpoint_id=p.endpoint_id "
@@ -220,6 +247,7 @@ async def _read_named_edition(connection, catalog_schema, pointer_record, includ
         pointer_record["schema_name"],
         pointer_record["dataset_id"],
         include_full_header=include_full_header,
+        has_metadata_summary=_has_metadata_summary(pointer_record),
     )
     return _build_named_edition(catalog_schema, pointer_record, header_record)
 
