@@ -404,3 +404,50 @@ async def test_named_current_editions_batch_rejects_missing_or_duplicate_headers
     conn.fetch = AsyncMock(side_effect=dup_fetch)
     with pytest.raises(RuntimeError, match="provider_directory_named_edition_invalid"):
         await named.named_current_editions(conn, "mrf", include_full_header=False)
+
+
+@pytest.mark.asyncio
+async def test_named_current_editions_prefers_summary_json_per_schema():
+    """Use bounded publication_metadata_summary_json per schema without detoasting full JSON."""
+    pair_with_summary = _batch_pointer_and_header(0)
+    pair_legacy = _batch_pointer_and_header(1)
+    pair_with_summary[0]["has_metadata_summary"] = True
+    pair_legacy[0]["has_metadata_summary"] = False
+    pointers = [pair_with_summary[0], pair_legacy[0]]
+    headers_by_dataset = {
+        pair_with_summary[1]["dataset_id"]: (0, pair_with_summary[1]),
+        pair_legacy[1]["dataset_id"]: (1, pair_legacy[1]),
+    }
+    captured_queries = []
+
+    async def fake_fetch(sql, *args):
+        captured_queries.append(sql)
+        if 'FROM "provider_directory_editions"."current_edition"' in sql:
+            return pointers
+        return [
+            {"_edition_index": headers_by_dataset[dataset_id][0], **headers_by_dataset[dataset_id][1]}
+            for dataset_id in args
+        ]
+
+    conn = SimpleNamespace(
+        fetchval=AsyncMock(return_value="provider_directory_editions.current_edition"),
+        fetch=AsyncMock(side_effect=fake_fetch),
+        fetchrow=AsyncMock(side_effect=AssertionError("batched compact read must not call fetchrow")),
+    )
+    editions = await named.named_current_editions(conn, "mrf", include_full_header=False)
+    assert len(editions) == 2
+    pointer_sql, header_sql = captured_queries
+    assert "has_metadata_summary" in pointer_sql
+    assert "oid" not in pointer_sql.lower()
+    branch_summary, branch_legacy = header_sql.split(" UNION ALL ")
+    assert "publication_metadata_summary_json" in branch_summary
+    assert "publication_metadata_summary_json" not in branch_legacy
+
+    single_conn = SimpleNamespace(
+        fetchval=AsyncMock(return_value="provider_directory_editions.current_edition"),
+        fetch=AsyncMock(return_value=[pair_with_summary[0]]),
+        fetchrow=AsyncMock(return_value=pair_with_summary[1]),
+    )
+    single_editions = await named.named_current_editions(single_conn, "mrf", include_full_header=False)
+    assert len(single_editions) == 1
+    assert "publication_metadata_summary_json" in single_conn.fetchrow.await_args.args[0]
