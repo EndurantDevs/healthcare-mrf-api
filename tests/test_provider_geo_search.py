@@ -387,13 +387,17 @@ def test_projected_plan_scope_uses_full_join_count_and_hashed_page_probe():
     assert f"SELECT DISTINCT npi FROM ({member_sql}) AS _plan_scope WHERE npi IS NOT NULL" in count_sql
     assert "WHERE EXISTS (SELECT 1 FROM plan_members)" in count_sql
     assert "FULL JOIN plan_members" in count_sql and "OFFSET 0" in count_sql
-    # Location-level EXISTS stays on local_a; NPI-only EXISTS evaluates after the FULL JOIN.
-    assert count_sql.index(source_exists) < count_sql.index("FULL JOIN plan_members") < count_sql.index(proc_exists)
+    # Scalar local filters stay on local_a; NPI and location_key EXISTS evaluate after the FULL JOIN.
+    assert "local_a.location_key" in count_sql
+    assert count_sql.index("a.state_name = :state") < count_sql.index("FULL JOIN plan_members")
+    assert count_sql.index("FULL JOIN plan_members") < count_sql.index(source_exists)
+    assert count_sql.index("FULL JOIN plan_members") < count_sql.index(proc_exists)
 
     page_sql = build_native_nearby_sql(nearby, use_search_page=True)
     page_cte = page_sql.split("hydrated_geo AS")[0]
     assert "WITH plan_members AS MATERIALIZED (" in page_cte
     assert "(a.npi IN (SELECT npi FROM plan_members)) IS TRUE" in page_cte
+    assert page_cte.index("(a.npi IN (SELECT npi FROM plan_members)) IS TRUE") < page_cte.index(source_exists)
     assert page_cte.index("(a.npi IN (SELECT npi FROM plan_members)) IS TRUE") < page_cte.index(proc_exists)
 
     edge_sql = build_nearby_page_edge_sql(nearby)

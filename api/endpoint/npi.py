@@ -8934,7 +8934,8 @@ async def list_providers(
             page_order_sql = "ORDER BY b.npi"
         elif use_plan_first_page and network_page is None:
             tax_spec = (taxonomy_filter, taxonomy_code_placeholders, primary_only) if use_taxonomy_filter else None
-            eligible_npis_sql = provider_search_sql.build_plan_first_page_sql(
+            build_sql = provider_search_sql.plan_first_page_builder(ordered=not scope_native_query)
+            eligible_npis_sql = build_sql(
                 plan_member_sql, address_table_sql, provider_npi_sql, eligible_address_clauses, taxonomy_spec=tax_spec
             )
             hydration_source = f"{address_table_sql} as c"
@@ -11663,7 +11664,6 @@ async def read_npi_detail(request, npi, *, native_args=None):
             )
         is_response_cache_enabled = bool(
             not should_force_address_update
-            and plan_release_id is None
             and _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS > 0
             and _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS > 0
         )
@@ -11733,7 +11733,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
         if is_response_cache_enabled:
             cached_body = _npi_detail_response_cache_get(cache_key)
             if cached_body is not None:
-                return response.raw(cached_body, content_type="application/json")
+                return plan_member_read.detail_cache_hit_response(cached_body, plan_release_id)
         detail_build_map: dict[str, Any] = {
             # Bounded requests assemble provider identity without full address rows.
             # A lightweight complete candidate query ranks the combined set below,

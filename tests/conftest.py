@@ -82,6 +82,9 @@ def clear_geo_and_organization_caches():
         site_module = sys.modules.get("api.endpoint.site_intelligence")
         if site_module is not None and hasattr(site_module, "_ECONOMICS_STATE_CACHE"):
             site_module._ECONOMICS_STATE_CACHE.clear()
+        plan_member_module = sys.modules.get("api.plan_member_read")
+        if plan_member_module is not None and hasattr(plan_member_module, "clear_plan_member_count_cache"):
+            plan_member_module.clear_plan_member_count_cache()
 
     _clear_loaded()
     yield

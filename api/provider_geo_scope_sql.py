@@ -42,7 +42,7 @@ def strip_plan_membership_clause(extra_clause: str, plan_member_sql: str | None)
 
 
 def split_deferred_npi_exists(extra_clause: str) -> tuple[str, str]:
-    """Separate top-level NPI-only EXISTS predicates to evaluate after plan/name filtering."""
+    """Separate top-level NPI/location_key EXISTS predicates to evaluate after plan/name filtering."""
     separator = "\n          AND "
     if not extra_clause or not extra_clause.startswith(separator):
         return extra_clause, ""
@@ -50,12 +50,14 @@ def split_deferred_npi_exists(extra_clause: str) -> tuple[str, str]:
     deferred_clauses: list[str] = []
     for part in extra_clause[len(separator) :].split(separator):
         stripped = part.strip()
+        referenced_columns = {col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(stripped)}
         if (
             stripped.startswith("EXISTS (")
             and stripped.endswith(")")
             and not _PROVIDER_COLUMN.search(stripped)
             and _is_balanced_parentheses(stripped)
-            and {col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(stripped)} == {"npi"}
+            and bool(referenced_columns)
+            and referenced_columns <= {"npi", "location_key"}
         ):
             deferred_clauses.append(part)
         else:
@@ -63,6 +65,13 @@ def split_deferred_npi_exists(extra_clause: str) -> tuple[str, str]:
     kept_sql = separator + separator.join(kept_clauses) if kept_clauses else ""
     deferred_sql = separator + separator.join(deferred_clauses) if deferred_clauses else ""
     return kept_sql, deferred_sql
+
+
+def _needs_deferred_location_key(deferred_exists: str) -> bool:
+    """Return whether deferred post-join predicates reference a.location_key."""
+    return bool(deferred_exists) and "location_key" in {
+        col.lower() for col in _SEARCH_ADDRESS_COLUMN.findall(deferred_exists)
+    }
 
 
 def search_scope_cte(nearby: Any) -> tuple[str, str, str, str, bool]:
@@ -115,12 +124,23 @@ def projected_full_join_count_sql(
         plan_member_sql=None,
     )
     predicates = search_geo_predicates(scoped_nearby, taxonomy_where) + ("\n   " + bbox_clause if bbox_clause else "")
+    needs_location_key = _needs_deferred_location_key(deferred_exists)
+    local_cols = (
+        "local_a.npi, local_a.address_key, local_a.shares_identity, local_a.location_key"
+        if needs_location_key
+        else "local_a.npi, local_a.address_key, local_a.shares_identity"
+    )
+    inner_cols = (
+        "a.npi, a.address_key, a.shares_identity, a.location_key"
+        if needs_location_key
+        else "a.npi, a.address_key, a.shares_identity"
+    )
     return f"""WITH {scope_cte}
 SELECT {total_expr} AS total_count
   FROM (
-      SELECT local_a.npi, local_a.address_key, local_a.shares_identity, {scope_name}.npi AS _scope_npi
+      SELECT {local_cols}, {scope_name}.npi AS _scope_npi
         FROM (
-            SELECT a.npi, a.address_key, a.shares_identity
+            SELECT {inner_cols}
               FROM {nearby.search_table_sql} AS a{search_npi_source(scoped_nearby)[1]}
              WHERE EXISTS (SELECT 1 FROM {scope_name})
                AND {predicates}
