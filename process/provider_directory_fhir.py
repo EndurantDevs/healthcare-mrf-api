@@ -1466,11 +1466,7 @@ UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS = {
 SOURCE_RESOURCE_TIMEOUT_MIN_SECONDS = source_selection.resource_timeout_mins(sys.modules[__name__])
 PROVIDER_DIRECTORY_RESOURCE_PAGE_COUNT_CAPS = source_selection.resource_page_count_caps(sys.modules[__name__])
 PREFERRED_FULL_REFRESH_PAGE_COUNT_BY_BASE = source_selection.full_refresh_page_counts(sys.modules[__name__])
-SOURCE_REQUEST_INTERVAL_SECONDS_BY_BASE = {
-    HAP_PROVIDER_DIRECTORY_BASE: 20.0,
-    IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE: 1.0,
-    PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE: 1.0,
-}
+SOURCE_REQUEST_INTERVAL_SECONDS_BY_BASE = source_selection.request_interval_seconds_by_base(sys.modules[__name__])
 SOURCE_RETRY_AFTER_FIELD = "_healthporta_retry_after"
 SOURCE_FETCH_DIAGNOSTIC_FIELD = "_healthporta_source_fetch_diagnostic"
 SOURCE_QUOTA_EXHAUSTED_ERROR = "provider_directory_source_quota_exhausted"
@@ -40187,11 +40183,15 @@ def _rest_pagination_cooldown_delay_seconds(
     fhir_payload: dict[str, Any] | None,
     *,
     max_delay_seconds: float | None = 600.0,
+    source_record: dict[str, Any] | None = None,
 ) -> float:
-    retry_after_seconds = _source_retry_after_seconds(fhir_payload, max_delay_seconds=max_delay_seconds)
-    if retry_after_seconds is not None:
-        return retry_after_seconds
-    return SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS if status_code == 429 else REST_PAGINATION_COOLDOWN_FALLBACK_SECONDS
+    return source_selection.pagination_cooldown_delay_seconds(
+        sys.modules[__name__],
+        status_code,
+        fhir_payload,
+        max_delay_seconds=max_delay_seconds,
+        source_record=source_record,
+    )
 
 
 async def _retry_rest_pagination_after_cooldown(
@@ -40207,13 +40207,17 @@ async def _retry_rest_pagination_after_cooldown(
 
     def should_retry(response):
         """Check each retry response against the cursor's transport policy."""
-        if is_retryable is not None:
-            return is_retryable(response)
-        return _is_rest_pagination_cooldown_failure(response[0], response[2], source_record=source_record)
+        return (
+            is_retryable(response)
+            if is_retryable is not None
+            else _is_rest_pagination_cooldown_failure(response[0], response[2], source_record=source_record)
+        )
 
-    retries = 0
-    wait_seconds = 0.0
-    while retries < REST_PAGINATION_COOLDOWN_RETRY_CAP and should_retry(fetch_result):
+    retry_cap = source_selection.pagination_cooldown_retry_cap(
+        sys.modules[__name__], source_record, REST_PAGINATION_COOLDOWN_RETRY_CAP
+    )
+    retries, wait_seconds = 0, 0.0
+    while retries < retry_cap and should_retry(fetch_result):
         status_code, fhir_payload, _fetch_error, _elapsed_ms = fetch_result
         if source_selection.should_defer_census_retry(sys.modules[__name__], source_record, fhir_payload):
             break
@@ -40221,37 +40225,24 @@ async def _retry_rest_pagination_after_cooldown(
             status_code,
             fhir_payload,
             max_delay_seconds=source_selection.retry_after_limit(sys.modules[__name__], source_record),
+            source_record=source_record,
         )
         if deadline_at is not None and time.monotonic() + delay_seconds >= deadline_at:
-            return RestPaginationCooldownResult(
-                fetch_result=fetch_result,
-                retries=retries,
-                wait_seconds=wait_seconds,
-                deadline_blocked=True,
-            )
+            return RestPaginationCooldownResult(fetch_result, retries, wait_seconds, deadline_blocked=True)
         await asyncio.sleep(delay_seconds)
         wait_seconds += delay_seconds
         retries += 1
         fetch_result, is_deadline_blocked = await _fetch_cooldown_checkpoint_page(
-            source_record,
-            request_url,
-            fetch_result,
-            timeout=timeout,
-            deadline_at=deadline_at,
+            source_record, request_url, fetch_result, timeout=timeout, deadline_at=deadline_at
         )
         if is_deadline_blocked:
-            return RestPaginationCooldownResult(
-                fetch_result=fetch_result,
-                retries=retries,
-                wait_seconds=wait_seconds,
-                deadline_blocked=True,
-            )
+            return RestPaginationCooldownResult(fetch_result, retries, wait_seconds, deadline_blocked=True)
     return RestPaginationCooldownResult(
         fetch_result=fetch_result,
         retries=retries,
         wait_seconds=wait_seconds,
         recovered=(retries > 0 and fetch_result[0] == 200 and fetch_result[2] is None),
-        exhausted=(retries >= REST_PAGINATION_COOLDOWN_RETRY_CAP and should_retry(fetch_result)),
+        exhausted=(retries >= retry_cap and should_retry(fetch_result)),
     )
 
 
@@ -53587,7 +53578,9 @@ async def _import_linked_resource_rows(
         run_id,
         runtime_options,
     )
-    semaphore = asyncio.Semaphore(max(1, concurrency))
+    semaphore = asyncio.Semaphore(
+        source_selection.linked_resource_concurrency(sys.modules[__name__], source_record, concurrency)
+    )
     tasks = [
         asyncio.create_task(
             _fetch_linked_resource_reference(
@@ -65890,6 +65883,11 @@ async def _import_resources(
                     source_count_by_resource,
                     timeout=timeout,
                     run_id=run_id,
+                    completion_context={
+                        "stats_by_type": resource_stats_by_type,
+                        "completion_by_type": resource_completion,
+                        "source_ids": source_ids,
+                    },
                 )
         if linked_resource_limit > 0 and rows_by_resource:
             async with progress_lock:

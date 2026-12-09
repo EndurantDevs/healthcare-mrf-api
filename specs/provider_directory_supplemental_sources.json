@@ -6496,5 +6496,63 @@
       "provider_directory_manual_only": false,
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "healthpartners-provider-directory",
+    "org_name": "HealthPartners",
+    "plan_name": null,
+    "api_base": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir",
+    "source": "https://developerportal.healthpartners.com/provider-directory/",
+    "source_url": "https://developerportal.healthpartners.com/provider-directory/",
+    "source_detail": "official HealthPartners Provider Directory FHIR API",
+    "fhir_version": "4.0.1",
+    "auth_type": "OAuth2 Client Credentials",
+    "requires_registration": true,
+    "requires_api_key": false,
+    "last_validated_status": "auth_required",
+    "note": "HealthPartners Provider Directory FHIR R4 endpoint (OAuth2 client_credentials, system/*.rs). Crawls InsurancePlan, OrganizationAffiliation, and PractitionerRole with gzipped 1000-row _include=* pages, durable ct continuation checkpoints, burst-until-429 pacing (0.05s) with Retry-After / 60s probe cooldown recovery, and batched _id reference closure for Practitioner, Organization, and Location.",
+    "endpoint_insurance_plan": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir/InsurancePlan",
+    "endpoint_practitioner_role": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir/PractitionerRole",
+    "endpoint_practitioner": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir/Practitioner",
+    "endpoint_organization": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir/Organization",
+    "endpoint_location": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir/Location",
+    "endpoint_organization_affiliation": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir/OrganizationAffiliation",
+    "metadata_json": {
+      "provider_directory_confirmed_base": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir",
+      "provider_directory_confirmed_metadata_url": "https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir/metadata",
+      "provider_directory_confirmed_catalog_url": "https://developerportal.healthpartners.com/provider-directory/",
+      "provider_directory_confirmed_token_url": "https://auth.healthpartners.com/am/oauth2/realms/root/realms/alpha/access_token",
+      "provider_directory_supported_resources": [
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_fully_enumerable_resources": [
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_expected_nonempty_resources": [
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_resource_page_count_caps": {
+        "InsurancePlan": 1000,
+        "OrganizationAffiliation": 1000,
+        "PractitionerRole": 1000
+      },
+      "provider_directory_resource_fetch_order": [
+        "InsurancePlan",
+        "OrganizationAffiliation",
+        "PractitionerRole"
+      ],
+      "provider_directory_pagination_gzip": true,
+      "provider_directory_request_interval_seconds": 0.05,
+      "provider_directory_resource_scan_concurrency": 1,
+      "provider_directory_coverage_mode": "full",
+      "provider_directory_manual_only": false,
+      "provider_directory_acquisition_enabled": true
+    }
   }
 ]

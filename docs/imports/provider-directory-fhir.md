@@ -1884,6 +1884,17 @@ references to typed `plannet-Network` Organizations, and
 `participatingOrganization` so typed FHIR graph projection applies the
 primary-organization affiliation fallback.
 
+The HealthPartners (`healthpartners`, distinct from Health Partners Plans)
+Provider Directory FHIR R4 endpoint requires approved OAuth2 client-credentials
+tokens (`system/*.rs`). To minimize upstream requests across all plans and
+networks while using every allowed call immediately, acquisition crawls
+`InsurancePlan`, `OrganizationAffiliation`, and `PractitionerRole` sequentially
+with gzipped 1000-row `_include=*` pages at 0.05-second spacing until HTTP 429,
+resuming via `Retry-After` or 60-second probe cooldowns across hourly resets
+with durable `ct` continuation checkpoints and batched `_id` reference closure
+for referenced `Practitioner`, `Organization`, and `Location` nodes (`A6`)
+without per-ID fallback on confirmed-absent references.
+
 The public Blue Shield of California and Promise Health Plan Plan-Net FHIR R4
 directory (`blue-shield-ca`) covers all eight populated collections (`R8`) using
 gzipped 100-row pages over stateless `_getpages`/`_pageId` JWE continuation
