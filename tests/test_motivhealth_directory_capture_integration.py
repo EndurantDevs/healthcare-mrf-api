@@ -724,3 +724,163 @@ async def test_capture_rejects_empty_intermediate_page_when_more_records_remain(
         )
     store = MotivHealthCaptureStore(artifact_root, "empty-intermediate-page-root")
     assert not store.complete_path.exists()
+
+
+class _SearchWindowHTTP(_StubMotivHealthHTTP):
+    def __init__(
+        self,
+        *,
+        overflow_primary_specialty: bool = False,
+        overflow_primary_facility: bool = False,
+        overflow_child_term: str | None = None,
+    ):
+        super().__init__(page_size=2)
+        self._overflow_primary_specialty = overflow_primary_specialty
+        self._overflow_primary_facility = overflow_primary_facility
+        self._overflow_child_term = overflow_child_term
+        self.provider_requests: list[tuple[str, int]] = []
+        self._last_facility_page_num = 1
+
+    async def fetch_json_bytes(self, raw_url: str) -> bytes:
+        parts = urlsplit(raw_url)
+        if parts.path.endswith("/SearchFacilities/facilityResults"):
+            self._last_facility_page_num = int(parse_qs(parts.query)["page"][0])
+        return await super().fetch_json_bytes(raw_url)
+
+    def _provider_page_bytes(self, net_code: str, term: str, page_num: int) -> bytes:
+        self.provider_requests.append((term, page_num))
+        if page_num > 2:
+            return json.dumps(
+                {"totalRecords": -1, "totalPages": 0, "pageSize": 2, "pageNumber": page_num, "providers": []}
+            ).encode("utf-8")
+        addr = _stub_address_map("100 Medical Way", net_code, "8015550101", 40.76, -111.89)
+        if term == "Neurology" and self._overflow_primary_specialty:
+            total = 6
+        elif term == "m" or (self._overflow_child_term is not None and term == self._overflow_child_term):
+            total = 6
+        elif term == "m a":
+            extra = _stub_provider_map(
+                "1245319599",
+                "MARIA ADAMS, MD",
+                ("Internal Medicine", "207R00000X"),
+                f"{net_code} Subdivided Clinic",
+                addr,
+                "MD",
+            )
+            return json.dumps(
+                {"totalRecords": 1, "totalPages": 1, "pageSize": 2, "pageNumber": 1, "providers": [extra]}
+            ).encode("utf-8")
+        else:
+            return super()._provider_page_bytes(net_code, term, page_num)
+        start_idx = (page_num - 1) * 2
+        entries = [
+            _stub_provider_map(
+                f"NON-NPI-{term}-{idx}",
+                f"CLINICIAN{idx} {term.upper()}, MD",
+                ("Neurology", "2084N0400X"),
+                f"{net_code} Clinic {term}",
+                addr,
+                "MD",
+            )
+            for idx in range(start_idx, min(total, start_idx + 2))
+        ]
+        return json.dumps(
+            {
+                "totalRecords": total,
+                "totalPages": 3,
+                "pageSize": 2,
+                "pageNumber": page_num,
+                "providers": entries,
+            }
+        ).encode("utf-8")
+
+    def _facility_page_bytes(self, net_code: str, term: str) -> bytes:
+        if term == "Hospital" and self._overflow_primary_facility:
+            payload = json.loads(super()._facility_page_bytes(net_code, term))
+            payload["totalRecords"] = 6
+            payload["totalPages"] = 3
+            payload["pageNumber"] = self._last_facility_page_num
+            return json.dumps(payload).encode("utf-8")
+        return super()._facility_page_bytes(net_code, term)
+
+
+@pytest.mark.asyncio
+async def test_capture_subdivides_capped_supplemental_term_and_avoids_out_of_window_pages(monkeypatch, tmp_path):
+    monkeypatch.setattr(motivhealth_capture, "MAX_SEARCH_WINDOW_RECORDS", 4)
+    artifact_root = tmp_path / "artifacts"
+    window_http = _SearchWindowHTTP()
+
+    completed = await capture_motivhealth_directory(
+        root_run_id="window-subdivide-root",
+        options=MotivHealthCaptureOptions(
+            artifact_root=artifact_root,
+            http_client_factory=lambda *_a, **_kw: window_http,
+            network_specs=(NETWORK_SPECS_BY_CODE["TAC"],),
+            page_size=2,
+            alphabet_terms=("m",),
+        ),
+    )
+    assert completed.path.joinpath("complete.json").is_file()
+    assert all(page_num <= 2 for _term, page_num in window_http.provider_requests)
+    requested_terms = {term for term, _page_num in window_http.provider_requests}
+    assert {"m", "m a", "m s", "m z"}.issubset(requested_terms)
+    assert "m m" not in requested_terms
+    practitioners = [res for res in completed.iter_resources() if res["resourceType"] == "Practitioner"]
+    assert any(
+        any(ident.get("value") == "1245319599" for ident in practitioner.get("identifier", ()))
+        for practitioner in practitioners
+    )
+
+
+@pytest.mark.asyncio
+async def test_capture_fails_closed_when_subdivided_child_term_exceeds_search_window(monkeypatch, tmp_path):
+    monkeypatch.setattr(motivhealth_capture, "MAX_SEARCH_WINDOW_RECORDS", 4)
+    artifact_root = tmp_path / "artifacts"
+    window_http = _SearchWindowHTTP(overflow_child_term="m s")
+
+    with pytest.raises(MotivHealthDirectoryError, match="motivhealth_directory_search_window_exceeded"):
+        await capture_motivhealth_directory(
+            root_run_id="capped-child-window-root",
+            options=MotivHealthCaptureOptions(
+                artifact_root=artifact_root,
+                http_client_factory=lambda *_a, **_kw: window_http,
+                network_specs=(NETWORK_SPECS_BY_CODE["TAC"],),
+                page_size=2,
+                alphabet_terms=("m",),
+            ),
+        )
+    assert all(page_num <= 2 for _term, page_num in window_http.provider_requests)
+    assert not MotivHealthCaptureStore(artifact_root, "capped-child-window-root").complete_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_capture_fails_closed_when_primary_specialty_exceeds_search_window(monkeypatch, tmp_path):
+    monkeypatch.setattr(motivhealth_capture, "MAX_SEARCH_WINDOW_RECORDS", 4)
+    artifact_root = tmp_path / "artifacts"
+    single_network = (NETWORK_SPECS_BY_CODE["TAC"],)
+
+    with pytest.raises(MotivHealthDirectoryError, match="motivhealth_directory_search_window_exceeded"):
+        await capture_motivhealth_directory(
+            root_run_id="primary-provider-window-root",
+            options=MotivHealthCaptureOptions(
+                artifact_root=artifact_root,
+                http_client_factory=lambda *_a, **_kw: _SearchWindowHTTP(overflow_primary_specialty=True),
+                network_specs=single_network,
+                page_size=2,
+                alphabet_terms=("a",),
+            ),
+        )
+    assert not MotivHealthCaptureStore(artifact_root, "primary-provider-window-root").complete_path.exists()
+
+    with pytest.raises(MotivHealthDirectoryError, match="motivhealth_directory_search_window_exceeded"):
+        await capture_motivhealth_directory(
+            root_run_id="primary-facility-window-root",
+            options=MotivHealthCaptureOptions(
+                artifact_root=artifact_root,
+                http_client_factory=lambda *_a, **_kw: _SearchWindowHTTP(overflow_primary_facility=True),
+                network_specs=single_network,
+                page_size=2,
+                alphabet_terms=("a",),
+            ),
+        )
+    assert not MotivHealthCaptureStore(artifact_root, "primary-facility-window-root").complete_path.exists()

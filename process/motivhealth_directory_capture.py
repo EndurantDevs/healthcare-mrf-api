@@ -31,6 +31,7 @@ from process.motivhealth_directory_contract import (
     MAX_FETCH_ATTEMPTS,
     MAX_PAGES_PER_TERM,
     MAX_RESPONSE_BYTES,
+    MAX_SEARCH_WINDOW_RECORDS,
     MAX_SNAPSHOT_BYTES,
     NETWORK_SPECS,
     ORG_NAME,
@@ -556,21 +557,52 @@ def _merge_facility_entry(
     )
 
 
+@dataclass(frozen=True)
+class _SweepTerm:
+    term: str
+    can_subdivide: bool
+
+
 def _build_sweep_terms(
     specialty_names: tuple[str, ...],
     alphabet_terms: tuple[str, ...],
     max_specialty_terms: int | None,
-) -> tuple[str, ...]:
+) -> tuple[_SweepTerm, ...]:
     selected_specialties = specialty_names[:max_specialty_terms] if max_specialty_terms is not None else specialty_names
     seen_folded_terms: set[str] = set()
-    ordered_terms: list[str] = []
-    for raw_term in (*selected_specialties, *alphabet_terms):
+    ordered_terms: list[_SweepTerm] = []
+    for raw_term, is_supplemental in (
+        *((term, False) for term in selected_specialties),
+        *((term, True) for term in alphabet_terms),
+    ):
         cleaned = raw_term.strip()
         folded = cleaned.casefold()
         if cleaned and folded not in seen_folded_terms:
             seen_folded_terms.add(folded)
-            ordered_terms.append(cleaned)
+            ordered_terms.append(_SweepTerm(term=cleaned, can_subdivide=is_supplemental and len(cleaned) == 1))
     return tuple(ordered_terms)
+
+
+def _subdivision_terms(capped_terms: list[str], seen_folded_terms: set[str]) -> tuple[_SweepTerm, ...]:
+    expanded_terms: list[_SweepTerm] = []
+    for prefix in capped_terms:
+        if len(prefix) != 1:
+            continue
+        folded_prefix = prefix.casefold()
+        for suffix in ALPHABET_TERMS:
+            if suffix.casefold() == folded_prefix:
+                continue
+            candidate = f"{prefix} {suffix}"
+            folded = candidate.casefold()
+            if folded not in seen_folded_terms:
+                seen_folded_terms.add(folded)
+                expanded_terms.append(_SweepTerm(term=candidate, can_subdivide=False))
+    return tuple(expanded_terms)
+
+
+def _is_next_page_beyond_search_window(page_num: int, requested_size: int, page_size: int) -> bool:
+    effective_size = page_size if page_size > 0 else requested_size
+    return (page_num + 1) * effective_size > MAX_SEARCH_WINDOW_RECORDS
 
 
 def _validate_page_number(
@@ -636,7 +668,8 @@ async def _fetch_provider_term_pages(
     search_term: str,
     *,
     page_size: int,
-) -> list[MotivHealthProviderEntry]:
+    can_subdivide: bool = False,
+) -> tuple[list[MotivHealthProviderEntry], bool]:
     collected_entries: list[MotivHealthProviderEntry] = []
     for page_num in range(1, MAX_PAGES_PER_TERM + 1):
         request_url = provider_results_url(
@@ -660,7 +693,10 @@ async def _fetch_provider_term_pages(
             total_pages=page_parsed.total_pages,
         )
         if not has_more:
-            return collected_entries
+            return collected_entries, False
+        if _is_next_page_beyond_search_window(page_num, page_size, page_parsed.page_size):
+            require(can_subdivide, "motivhealth_directory_search_window_exceeded")
+            return collected_entries, True
     raise MotivHealthDirectoryError("motivhealth_directory_page_limit_exceeded")
 
 
@@ -670,7 +706,8 @@ async def _fetch_facility_term_pages(
     search_term: str,
     *,
     page_size: int,
-) -> list[MotivHealthFacilityEntry]:
+    can_subdivide: bool = False,
+) -> tuple[list[MotivHealthFacilityEntry], bool]:
     collected_entries: list[MotivHealthFacilityEntry] = []
     for page_num in range(1, MAX_PAGES_PER_TERM + 1):
         request_url = facility_results_url(
@@ -694,8 +731,78 @@ async def _fetch_facility_term_pages(
             total_pages=page_parsed.total_pages,
         )
         if not has_more:
-            return collected_entries
+            return collected_entries, False
+        if _is_next_page_beyond_search_window(page_num, page_size, page_parsed.page_size):
+            require(can_subdivide, "motivhealth_directory_search_window_exceeded")
+            return collected_entries, True
     raise MotivHealthDirectoryError("motivhealth_directory_page_limit_exceeded")
+
+
+async def _run_term_sweep(
+    terms: tuple[_SweepTerm, ...],
+    *,
+    batch_width: int,
+    check_cancel,
+    fetch_term,
+    merge_entries,
+) -> list[str]:
+    capped_terms: list[str] = []
+    for start_idx in range(0, len(terms), batch_width):
+        await check_cancel()
+        term_slice = terms[start_idx : start_idx + batch_width]
+        term_results = await _gather_fail_fast([fetch_term(sweep_term) for sweep_term in term_slice])
+        for sweep_term, (batch_entries, is_window_capped) in zip(term_slice, term_results, strict=True):
+            merge_entries(batch_entries)
+            if is_window_capped:
+                capped_terms.append(sweep_term.term)
+    return capped_terms
+
+
+async def _sweep_with_subdivision(
+    terms: tuple[_SweepTerm, ...],
+    *,
+    batch_width: int,
+    check_cancel,
+    fetch_term,
+    merge_entries,
+) -> None:
+    capped_terms = await _run_term_sweep(
+        terms,
+        batch_width=batch_width,
+        check_cancel=check_cancel,
+        fetch_term=fetch_term,
+        merge_entries=merge_entries,
+    )
+    if not capped_terms:
+        return
+    follow_up_terms = _subdivision_terms(capped_terms, {sweep_term.term.casefold() for sweep_term in terms})
+    require(bool(follow_up_terms), "motivhealth_directory_search_window_exceeded")
+    child_capped_terms = await _run_term_sweep(
+        follow_up_terms,
+        batch_width=batch_width,
+        check_cancel=check_cancel,
+        fetch_term=fetch_term,
+        merge_entries=merge_entries,
+    )
+    require(not child_capped_terms, "motivhealth_directory_search_window_exceeded")
+
+
+def _upsert_provider_batch(
+    providers_by_key: dict[str, MotivHealthProviderEntry], batch_entries: list[MotivHealthProviderEntry]
+) -> None:
+    for entry in batch_entries:
+        dedupe_key = provider_dedupe_key(entry)
+        existing = providers_by_key.get(dedupe_key)
+        providers_by_key[dedupe_key] = entry if existing is None else _merge_provider_entry(existing, entry)
+
+
+def _upsert_facility_batch(
+    facilities_by_key: dict[str, MotivHealthFacilityEntry], batch_entries: list[MotivHealthFacilityEntry]
+) -> None:
+    for entry in batch_entries:
+        dedupe_key = facility_dedupe_key(entry)
+        existing = facilities_by_key.get(dedupe_key)
+        facilities_by_key[dedupe_key] = entry if existing is None else _merge_facility_entry(existing, entry)
 
 
 async def _sweep_network(
@@ -705,6 +812,7 @@ async def _sweep_network(
     options: MotivHealthCaptureOptions,
     check_cancel,
 ) -> tuple[dict[str, MotivHealthProviderEntry], dict[str, MotivHealthFacilityEntry], int, int]:
+    """Enumerate all providers and facilities for one MotivHealth network with window subdivision."""
     await check_cancel()
     provider_spec_bytes, facility_spec_bytes = await _gather_fail_fast(
         [
@@ -717,35 +825,28 @@ async def _sweep_network(
 
     provider_terms = _build_sweep_terms(provider_specialties, options.alphabet_terms, options.max_specialty_terms)
     facility_terms = _build_sweep_terms(facility_specialties, options.alphabet_terms, options.max_specialty_terms)
-
     providers_by_key: dict[str, MotivHealthProviderEntry] = {}
     facilities_by_key: dict[str, MotivHealthFacilityEntry] = {}
     batch_width = max(1, options.max_concurrency * 2)
 
-    for start_idx in range(0, len(provider_terms), batch_width):
-        await check_cancel()
-        term_slice = provider_terms[start_idx : start_idx + batch_width]
-        term_batches = await _gather_fail_fast(
-            [_fetch_provider_term_pages(http_client, spec, term, page_size=options.page_size) for term in term_slice]
-        )
-        for batch_entries in term_batches:
-            for entry in batch_entries:
-                dedupe_key = provider_dedupe_key(entry)
-                existing = providers_by_key.get(dedupe_key)
-                providers_by_key[dedupe_key] = entry if existing is None else _merge_provider_entry(existing, entry)
-
-    for start_idx in range(0, len(facility_terms), batch_width):
-        await check_cancel()
-        term_slice = facility_terms[start_idx : start_idx + batch_width]
-        term_batches = await _gather_fail_fast(
-            [_fetch_facility_term_pages(http_client, spec, term, page_size=options.page_size) for term in term_slice]
-        )
-        for batch_entries in term_batches:
-            for entry in batch_entries:
-                dedupe_key = facility_dedupe_key(entry)
-                existing = facilities_by_key.get(dedupe_key)
-                facilities_by_key[dedupe_key] = entry if existing is None else _merge_facility_entry(existing, entry)
-
+    await _sweep_with_subdivision(
+        provider_terms,
+        batch_width=batch_width,
+        check_cancel=check_cancel,
+        fetch_term=lambda sweep_term: _fetch_provider_term_pages(
+            http_client, spec, sweep_term.term, page_size=options.page_size, can_subdivide=sweep_term.can_subdivide
+        ),
+        merge_entries=lambda entries: _upsert_provider_batch(providers_by_key, entries),
+    )
+    await _sweep_with_subdivision(
+        facility_terms,
+        batch_width=batch_width,
+        check_cancel=check_cancel,
+        fetch_term=lambda sweep_term: _fetch_facility_term_pages(
+            http_client, spec, sweep_term.term, page_size=options.page_size, can_subdivide=sweep_term.can_subdivide
+        ),
+        merge_entries=lambda entries: _upsert_facility_batch(facilities_by_key, entries),
+    )
     return providers_by_key, facilities_by_key, len(provider_specialties), len(facility_specialties)
 
 
