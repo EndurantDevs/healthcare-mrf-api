@@ -379,19 +379,26 @@ def test_projected_plan_scope_uses_full_join_count_and_hashed_page_probe():
         "EXISTS (SELECT 1 FROM mrf.entity_address_unified source_address "
         "WHERE source_address.location_key = a.location_key AND source_address.source_count >= 2)"
     )
+    extra_no_loc, _ = nearby_extra_clauses(["a.state_name = :state", proc_exists], member_sql, 2)
+    nearby_no_loc = replace(_nearby(extra_clause=extra_no_loc), plan_member_sql=member_sql)
+    count_no_loc_sql = build_native_nearby_count_sql(nearby_no_loc)
+    assert "WITH plan_members AS MATERIALIZED (" in count_no_loc_sql
+    assert "FULL JOIN plan_members" in count_no_loc_sql and "OFFSET 0" in count_no_loc_sql
+    assert "local_a.location_key" not in count_no_loc_sql
+
     extra_clause, _ = nearby_extra_clauses([source_exists, "a.state_name = :state", proc_exists], member_sql, 2)
     nearby = replace(_nearby(extra_clause=extra_clause), plan_member_sql=member_sql)
 
     count_sql = build_native_nearby_count_sql(nearby)
-    assert "WITH plan_members AS MATERIALIZED (" in count_sql
+    assert "WITH plan_members AS MATERIALIZED (" not in count_sql and "OFFSET 0" not in count_sql
     assert f"SELECT DISTINCT npi FROM ({member_sql}) AS _plan_scope WHERE npi IS NOT NULL" in count_sql
-    assert "WHERE EXISTS (SELECT 1 FROM plan_members)" in count_sql
-    assert "FULL JOIN plan_members" in count_sql and "OFFSET 0" in count_sql
-    # Scalar local filters stay on local_a; NPI and location_key EXISTS evaluate after the FULL JOIN.
+    assert f"WHERE EXISTS (SELECT 1 FROM ({member_sql}) AS _plan_probe WHERE _plan_probe.npi IS NOT NULL)" in count_sql
+    assert ") AS plan_members" in count_sql
+    # Scalar local filters stay on local_a; NPI and location_key EXISTS evaluate in parallel after the FULL JOIN.
     assert "local_a.location_key" in count_sql
-    assert count_sql.index("a.state_name = :state") < count_sql.index("FULL JOIN plan_members")
-    assert count_sql.index("FULL JOIN plan_members") < count_sql.index(source_exists)
-    assert count_sql.index("FULL JOIN plan_members") < count_sql.index(proc_exists)
+    assert count_sql.index("a.state_name = :state") < count_sql.index("FULL JOIN (")
+    assert count_sql.index(") AS plan_members") < count_sql.index(source_exists)
+    assert count_sql.index(") AS plan_members") < count_sql.index(proc_exists)
 
     page_sql = build_native_nearby_sql(nearby, use_search_page=True)
     page_cte = page_sql.split("hydrated_geo AS")[0]

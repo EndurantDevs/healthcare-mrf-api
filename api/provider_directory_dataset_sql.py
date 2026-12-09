@@ -507,3 +507,108 @@ def current_geo_evidence_sql(source_table, dataset_table, dataset_resource_table
         dataset_resource_table=dataset_resource_table,
         overlay_table=overlay_table,
     )
+
+
+def prune_editions_for_record_ids(editions, record_ids):
+    """Restrict named directory editions to source_ids referenced by PractitionerRole record IDs."""
+    edition_list = tuple(editions or ())
+    if len(edition_list) <= 1:
+        return edition_list
+    source_id_set = set()
+    for raw_record_id in record_ids:
+        parts = str(raw_record_id or "").strip().split(":")
+        if len(parts) >= 4 and parts[0] == "provider_directory_fhir" and parts[1] == "practitioner_role" and parts[2]:
+            source_id_set.add(parts[2])
+    if not source_id_set:
+        return edition_list
+    return tuple(
+        edition
+        for edition in edition_list
+        if any(source_id in source_id_set for source_id in getattr(edition, "source_ids", ()))
+    )
+
+
+def _overlay_source_ids_from_probe(probe_result) -> set[str]:
+    """Collect distinct non-empty source_id strings from an overlay probe result."""
+    present_sources: set[str] = set()
+    for probe_row in probe_result.all():
+        row_by_column = getattr(probe_row, "_mapping", probe_row)
+        raw_source_id = (
+            row_by_column["source_id"]
+            if isinstance(row_by_column, dict) or hasattr(row_by_column, "__getitem__")
+            else probe_row[0]
+        )
+        if raw_source_id:
+            present_sources.add(str(raw_source_id).strip())
+    return present_sources
+
+
+async def prune_editions_for_overlay_npis(
+    execute_stmt,
+    overlay_table_sql: str,
+    editions,
+    npis,
+    *,
+    session=None,
+    address_keys=None,
+):
+    """Probe overlay source_ids for requested NPIs before planning multi-edition UNION ALL queries."""
+    edition_list = tuple(editions or ())
+    if len(edition_list) <= 1 or session is None:
+        return edition_list
+    params_by_name = {"npis": list(npis)}
+    if address_keys is not None:
+        query_sql = (
+            f"SELECT DISTINCT overlay.source_id FROM unnest(CAST(:npis AS bigint[]), CAST(:address_keys AS uuid[])) "
+            f"AS requested(npi, address_key) JOIN {overlay_table_sql} AS overlay "
+            "ON overlay.npi = requested.npi AND overlay.address_key = requested.address_key "
+            "WHERE overlay.source_id IS NOT NULL"
+        )
+        params_by_name["address_keys"] = list(address_keys)
+    else:
+        query_sql = (
+            f"SELECT DISTINCT source_id FROM {overlay_table_sql} WHERE npi = ANY(:npis) AND source_id IS NOT NULL"
+        )
+    probe_result = await execute_stmt(text(query_sql), session=session, params=params_by_name)
+    present_sources = _overlay_source_ids_from_probe(probe_result)
+    if not present_sources:
+        return None
+    return tuple(
+        edition
+        for edition in edition_list
+        if any(source_id in present_sources for source_id in getattr(edition, "source_ids", ()))
+    )
+
+
+def extract_overlay_rows_by_npi(
+    overlay_result,
+    unique_npis,
+    *,
+    uhc_source_id: str,
+    uhc_address_status: str,
+    extract_source_ids,
+) -> dict[int, list[dict[str, object]]]:
+    """Group overlay address rows by integer NPI and normalize UHC provider-file status."""
+    overlay_addresses_by_npi: dict[int, list[dict[str, object]]] = {}
+    for overlay_row in overlay_result.all():
+        overlay_address_by_field = dict(getattr(overlay_row, "_mapping", overlay_row))
+        if uhc_source_id in extract_source_ids(overlay_address_by_field.get("source_record_ids")):
+            overlay_address_by_field["address_status"] = uhc_address_status
+        overlay_npi = overlay_address_by_field.get("npi")
+        if overlay_npi is None and len(unique_npis) == 1:
+            overlay_npi = unique_npis[0]
+        if overlay_npi is not None:
+            overlay_addresses_by_npi.setdefault(int(overlay_npi), []).append(overlay_address_by_field)
+    return overlay_addresses_by_npi
+
+
+def geo_evidence_by_candidate(evidence_result) -> dict[tuple[int, str], tuple[object, int]]:
+    """Index geo corroboration rows by (npi, address_key)."""
+    return {
+        (int(mapping["npi"]), str(mapping["address_key"])): (
+            mapping["source_record_ids"],
+            int(mapping.get("provider_directory_source_count") or 0),
+        )
+        for evidence_row in evidence_result.all()
+        for mapping in [getattr(evidence_row, "_mapping", evidence_row)]
+    }

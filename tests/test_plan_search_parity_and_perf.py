@@ -49,14 +49,18 @@ async def test_get_all_state_taxonomy_plan_release_stages_plan_first(monkeypatch
     )
 
     page_sql = next(sql for sql, _params in conn.sql_calls if "page_npis AS" in sql)
-    count_sql = next(sql for sql, _params in conn.sql_calls if "SELECT COUNT(*)" in sql)
+    count_sql = next(sql for sql, _params in conn.sql_calls if "SELECT COUNT(" in sql)
     assert "plan_members AS MATERIALIZED" in page_sql
     assert "FROM (SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm" in page_sql
     assert "FROM mrf.npi_taxonomy AS provider_taxonomy" in page_sql
     assert "provider_taxonomy.healthcare_provider_taxonomy_code IN (:page_provider_taxonomy_code_0)" in page_sql
     assert page_sql.count(plan_sql) == 1
-    assert "plan_members AS MATERIALIZED" in count_sql
+    assert "SELECT COUNT(DISTINCT provider_taxonomy.npi)" in count_sql
+    assert "AS MATERIALIZED" not in count_sql
     assert "provider_taxonomy.healthcare_provider_taxonomy_code IN (:count_provider_taxonomy_code_0)" in count_sql
+    assert "provider_taxonomy.healthcare_provider_primary_taxonomy_switch IN ('Y', 'y')" in count_sql
+    assert "WHERE _plan_scope.npi = provider_taxonomy.npi" in count_sql
+    assert count_sql.count(plan_sql) == 1
 
 
 @pytest.mark.asyncio
@@ -297,3 +301,86 @@ async def test_read_npi_detail_uses_response_cache_after_live_plan_membership_ch
     )
     assert reply.status == 200 and reply.body == b'{"npi":1000000004}'
     assert reply.headers["cache-control"] == "private, no-store"
+
+
+def test_taxonomy_plan_count_and_unordered_set_use_parallel_code_index():
+    """Drive unordered plan-scoped taxonomy counts/sets from npi_taxonomy without the (npi, code) partial index trap."""
+    from api import provider_search_sql
+
+    plan_sql = "SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    spec = ("", [":code_0"], True)
+    count_sql = provider_search_sql.build_plan_first_count_sql(
+        plan_sql,
+        "mrf.entity_address_unified",
+        "COALESCE(c.npi, c.inferred_npi)",
+        ["c.state_name = :state"],
+        taxonomy_spec=spec,
+    )
+    unordered_sql = provider_search_sql.build_plan_first_page_sql(
+        plan_sql,
+        "mrf.entity_address_unified",
+        "COALESCE(c.npi, c.inferred_npi)",
+        ["c.state_name = :state"],
+        taxonomy_spec=spec,
+        ordered=False,
+    )
+    ordered_sql = provider_search_sql.build_plan_first_page_sql(
+        plan_sql,
+        "mrf.entity_address_unified",
+        "COALESCE(c.npi, c.inferred_npi)",
+        ["c.state_name = :state"],
+        taxonomy_spec=spec,
+        ordered=True,
+    )
+    assert "WITH plan_members AS MATERIALIZED" not in count_sql
+    assert "SELECT COUNT(DISTINCT provider_taxonomy.npi)" in count_sql
+    assert "provider_taxonomy.healthcare_provider_primary_taxonomy_switch IN ('Y', 'y')" in count_sql
+    assert "WITH plan_members AS MATERIALIZED" not in unordered_sql
+    assert "SELECT DISTINCT provider_taxonomy.npi AS npi" in unordered_sql
+    assert "WITH plan_members AS MATERIALIZED" in ordered_sql
+
+
+@pytest.mark.asyncio
+async def test_prune_editions_for_overlay_and_record_ids():
+    """Prune multi-edition UNION ALL inputs to present source_ids and skip overlay SQL when empty."""
+    from api.provider_directory_dataset_sql import (
+        prune_editions_for_overlay_npis,
+        prune_editions_for_record_ids,
+    )
+
+    ed_a = SimpleNamespace(endpoint_id="ep_a", source_ids=("src_a", "src_a2"))
+    ed_b = SimpleNamespace(endpoint_id="ep_b", source_ids=("src_b",))
+    ed_c = SimpleNamespace(endpoint_id="ep_c", source_ids=("src_c",))
+    all_editions = (ed_a, ed_b, ed_c)
+
+    # Single edition never executes a pre-probe query.
+    no_exec = AsyncMock(side_effect=AssertionError("single edition must not probe overlay"))
+    assert await prune_editions_for_overlay_npis(no_exec, "mrf.overlay", (ed_a,), [1000000004], session=object()) == (
+        ed_a,
+    )
+
+    # Empty overlay returns None so callers skip planning a 100+ branch UNION ALL.
+    empty_exec = AsyncMock(return_value=SimpleNamespace(all=list))
+    assert (
+        await prune_editions_for_overlay_npis(empty_exec, "mrf.overlay", all_editions, [1000000004], session=object())
+        is None
+    )
+
+    # Matching source_ids prune down to only intersecting editions.
+    hit_exec = AsyncMock(return_value=SimpleNamespace(all=lambda: [{"source_id": "src_b"}]))
+    pruned = await prune_editions_for_overlay_npis(
+        hit_exec,
+        "mrf.overlay",
+        all_editions,
+        [1000000004],
+        session=object(),
+        address_keys=["00000000-0000-0000-0000-000000000001"],
+    )
+    assert pruned == (ed_b,)
+
+    # PractitionerRole record IDs prune in pure Python.
+    rec_pruned = prune_editions_for_record_ids(
+        all_editions,
+        ["provider_directory_fhir:practitioner_role:src_c:role-1"],
+    )
+    assert rec_pruned == (ed_c,)

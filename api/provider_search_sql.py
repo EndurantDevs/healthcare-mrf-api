@@ -264,6 +264,54 @@ def plan_first_count_sql(
     """
 
 
+def _taxonomy_parallel_plan_sql(
+    plan_member_sql: str,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    taxonomy_spec: tuple[str, Sequence[str], bool],
+    *,
+    select_expr: str,
+    prefix_cte: str | None = None,
+) -> str:
+    """Drive unordered plan-scoped taxonomy counts/sets from the code-leading taxonomy index in parallel."""
+    taxonomy_filter, code_placeholders, primary_only = taxonomy_spec
+    # Equivalent to UPPER(COALESCE(switch, '')) = 'Y' without tripping the (npi, code) partial index full scan.
+    primary_clause = (
+        "\n       AND provider_taxonomy.healthcare_provider_primary_taxonomy_switch IN ('Y', 'y')"
+        if primary_only
+        else ""
+    )
+    if code_placeholders:
+        from_sql = "mrf.npi_taxonomy AS provider_taxonomy"
+        tax_where = f"provider_taxonomy.healthcare_provider_taxonomy_code IN ({', '.join(code_placeholders)})"
+    else:
+        from_sql = (
+            "mrf.npi_taxonomy AS provider_taxonomy\n"
+            "      JOIN mrf.nucc_taxonomy AS nucc\n"
+            "        ON nucc.code = provider_taxonomy.healthcare_provider_taxonomy_code"
+        )
+        tax_where = f"({taxonomy_filter})"
+    address_filter = " AND ".join(address_clauses)
+    with_prefix = f"WITH {prefix_cte}\n    " if prefix_cte else ""
+    return f"""
+    {with_prefix}SELECT {select_expr}
+      FROM {from_sql}
+     WHERE {tax_where}{primary_clause}
+       AND EXISTS (
+           SELECT 1
+             FROM ({plan_member_sql}) AS _plan_scope
+            WHERE _plan_scope.npi = provider_taxonomy.npi
+       )
+       AND EXISTS (
+           SELECT 1
+             FROM {address_table_sql} AS c
+            WHERE {provider_npi_sql} = provider_taxonomy.npi
+              AND {address_filter}
+       )
+    """
+
+
 def build_plan_first_count_sql(
     plan_member_sql: str,
     address_table_sql: str,
@@ -276,13 +324,21 @@ def build_plan_first_count_sql(
     """Strip redundant plan/taxonomy predicates and build the plan-first count query."""
     plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})"
     clauses = strip_plan_first_clauses(address_clauses, plan_predicate, strip_taxonomy=taxonomy_spec is not None)
-    taxonomy_exists = plan_first_taxonomy_exists_sql(*taxonomy_spec) if taxonomy_spec is not None else ""
+    if taxonomy_spec is not None:
+        return _taxonomy_parallel_plan_sql(
+            plan_member_sql,
+            address_table_sql,
+            provider_npi_sql,
+            clauses,
+            taxonomy_spec,
+            select_expr="COUNT(DISTINCT provider_taxonomy.npi)",
+            prefix_cte=prefix_cte,
+        )
     return plan_first_count_sql(
         plan_member_sql,
         address_table_sql,
         provider_npi_sql,
         clauses,
-        taxonomy_exists_sql=taxonomy_exists,
         prefix_cte=prefix_cte,
     )
 
@@ -299,6 +355,15 @@ def build_plan_first_page_sql(
     """Strip redundant plan/taxonomy predicates and build the plan-first page query."""
     plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})"
     clauses = strip_plan_first_clauses(address_clauses, plan_predicate, strip_taxonomy=taxonomy_spec is not None)
+    if not ordered and taxonomy_spec is not None:
+        return _taxonomy_parallel_plan_sql(
+            plan_member_sql,
+            address_table_sql,
+            provider_npi_sql,
+            clauses,
+            taxonomy_spec,
+            select_expr="DISTINCT provider_taxonomy.npi AS npi",
+        )
     taxonomy_exists = plan_first_taxonomy_exists_sql(*taxonomy_spec) if taxonomy_spec is not None else ""
     return plan_first_page_npis_sql(
         plan_member_sql,

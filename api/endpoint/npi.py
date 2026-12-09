@@ -142,8 +142,12 @@ from api.provider_directory_dataset_sql import (
     current_geo_evidence_sql,
     directory_current_dataset_ctes_sql,
     directory_location_status_sql,
+    extract_overlay_rows_by_npi,
+    geo_evidence_by_candidate,
     location_status_query,
     named_source_data_sql,
+    prune_editions_for_overlay_npis,
+    prune_editions_for_record_ids,
 )
 from api.provider_directory_dataset_sql import (
     legacy_affiliation_candidates_sql as _legacy_affiliation_candidates_sql,
@@ -7266,29 +7270,27 @@ async def _attach_geo_candidate_record_ids(
     if not candidate_pairs:
         return
     schema = _runtime_db_schema()
+    candidate_npis = [npi for npi, _address_key in candidate_pairs]
+    candidate_keys = [address_key for _npi, address_key in candidate_pairs]
     editions = await _named_directory_editions(database_session, schema) if database_session is not None else ()
+    editions = await prune_editions_for_overlay_npis(
+        _execute_stmt,
+        _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
+        editions,
+        candidate_npis,
+        session=database_session,
+        address_keys=candidate_keys,
+    )
+    if editions is None:
+        return
     evidence_result = await _execute_stmt(
         text(named_source_data_sql(_current_provider_directory_geo_evidence_sql(), schema, editions)),
         session=database_session,
-        params={
-            "candidate_npis": [npi for npi, _address_key in candidate_pairs],
-            "candidate_address_keys": [address_key for _npi, address_key in candidate_pairs],
-        },
+        params={"candidate_npis": candidate_npis, "candidate_address_keys": candidate_keys},
     )
-    evidence_by_candidate = {
-        (int(mapping["npi"]), str(mapping["address_key"])): (
-            mapping["source_record_ids"],
-            int(mapping.get("provider_directory_source_count") or 0),
-        )
-        for evidence_row in evidence_result.all()
-        for mapping in [getattr(evidence_row, "_mapping", evidence_row)]
-    }
+    evidence_by_candidate = geo_evidence_by_candidate(evidence_result)
     for candidate_row in candidate_row_list:
-        candidate_key = (
-            int(candidate_row["npi"]),
-            str(candidate_row.get("address_key") or ""),
-        )
-        evidence = evidence_by_candidate.get(candidate_key)
+        evidence = evidence_by_candidate.get((int(candidate_row["npi"]), str(candidate_row.get("address_key") or "")))
         if evidence:
             record_ids, provider_directory_source_count = evidence
             candidate_row["source_record_ids"] = _merge_unique_list_values(
@@ -12992,54 +12994,45 @@ def _provider_directory_location_status_sql(payload_sql: str, *, resource_type_s
 
 
 async def _fetch_provider_directory_address_overlay_map(
-    npis: Sequence[int],
-    *,
-    address_key: str | None = None,
-    address_site_key: str | None = None,
-    session: Any = None,
+    npis: Sequence[int], *, address_key: str | None = None, address_site_key: str | None = None, session: Any = None
 ) -> dict[int, list[dict[str, Any]]]:
     """Fetch current FHIR address evidence for many NPIs in one query."""
     unique_npis = sorted({int(npi) for npi in npis})
-    if not unique_npis:
+    if not unique_npis or not await _is_table_available(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, session=session):
         return {}
-    if not await _is_table_available(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, session=session):
-        return {}
-    visibility_table_states = [
-        await _is_table_available(table_name, session=session) for table_name in PROVIDER_DIRECTORY_VISIBILITY_TABLES
-    ]
-    if not all(visibility_table_states):
+    if not all(
+        [await _is_table_available(table_name, session=session) for table_name in PROVIDER_DIRECTORY_VISIBILITY_TABLES]
+    ):
         return {}
     overlay_columns = await _table_columns(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, session=session)
     exclude_superseded_by_unified = await _should_exclude_superseded_overlay_datasets(session=session)
     editions = await _named_directory_editions(session, _runtime_db_schema()) if session is not None else ()
+    editions = await prune_editions_for_overlay_npis(
+        _execute_stmt,
+        _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
+        editions,
+        unique_npis,
+        session=session,
+    )
+    if editions is None:
+        return {}
     overlay_query = text(
         _provider_directory_overlay_query_sql(
-            overlay_columns,
-            editions=editions,
-            exclude_superseded_by_unified=exclude_superseded_by_unified,
+            overlay_columns, editions=editions, exclude_superseded_by_unified=exclude_superseded_by_unified
         )
     )
     overlay_result = await _execute_stmt(
         overlay_query,
         session=session,
-        params={
-            "npis": unique_npis,
-            "address_key": address_key,
-            "address_site_key": address_site_key,
-        },
+        params={"npis": unique_npis, "address_key": address_key, "address_site_key": address_site_key},
     )
-    overlay_addresses_by_npi: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for overlay_row in overlay_result.all():
-        overlay_mapping = getattr(overlay_row, "_mapping", overlay_row)
-        overlay_address_by_field = dict(overlay_mapping)
-        if UHC_PROVIDER_FILE_SOURCE_ID in _directory_source_ids(overlay_address_by_field.get("source_record_ids")):
-            overlay_address_by_field["address_status"] = UHC_PROVIDER_FILE_ADDRESS_STATUS
-        overlay_npi = overlay_address_by_field.get("npi")
-        if overlay_npi is None and len(unique_npis) == 1:
-            overlay_npi = unique_npis[0]
-        if overlay_npi is not None:
-            overlay_addresses_by_npi[int(overlay_npi)].append(overlay_address_by_field)
-    return dict(overlay_addresses_by_npi)
+    return extract_overlay_rows_by_npi(
+        overlay_result,
+        unique_npis,
+        uhc_source_id=UHC_PROVIDER_FILE_SOURCE_ID,
+        uhc_address_status=UHC_PROVIDER_FILE_ADDRESS_STATUS,
+        extract_source_ids=_directory_source_ids,
+    )
 
 
 async def _fetch_provider_directory_address_overlay(
@@ -13100,7 +13093,9 @@ async def _fetch_location_status_by_record_id(
             if use_passed_session or (getattr(status_session, "info", {}).get("api_reader_verified") is True)
             else contextlib.nullcontext(),
         ):
-            editions = await _named_directory_editions(status_session, _runtime_db_schema())
+            editions = prune_editions_for_record_ids(
+                await _named_directory_editions(status_session, _runtime_db_schema()), normalized_record_ids
+            )
             status_query = _location_status_query(_runtime_db_schema(), overlay_table_sql, editions=editions)
             query_result = await _execute_stmt(
                 status_query,
