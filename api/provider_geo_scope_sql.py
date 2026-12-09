@@ -106,6 +106,36 @@ def search_scope_cte(nearby: Any) -> tuple[str, str, str, str, bool]:
     return cte_sql, "plan_members", local_extra, deferred_exists, False
 
 
+def _inline_plan_full_join_count_sql(
+    *,
+    total_expr: str,
+    local_cols: str,
+    inner_cols: str,
+    search_table_sql: str,
+    join_sql: str,
+    plan_member_sql: str,
+    predicates: str,
+    deferred_exists: str,
+) -> str:
+    """Build parallel-safe inline plan FULL JOIN count SQL without CTE materialization barriers."""
+    return f"""SELECT {total_expr} AS total_count
+  FROM (
+      SELECT {local_cols}, plan_members.npi AS _scope_npi
+        FROM (
+            SELECT {inner_cols}
+              FROM {search_table_sql} AS a{join_sql}
+             WHERE EXISTS (SELECT 1 FROM ({plan_member_sql}) AS _plan_probe WHERE _plan_probe.npi IS NOT NULL)
+               AND {predicates}
+        ) AS local_a
+   FULL JOIN (
+        SELECT DISTINCT npi FROM ({plan_member_sql}) AS _plan_scope WHERE npi IS NOT NULL
+   ) AS plan_members
+          ON plan_members.npi = local_a.npi
+  ) AS a
+ WHERE a.npi IS NOT NULL
+   AND a._scope_npi IS NOT NULL{deferred_exists};"""
+
+
 def projected_full_join_count_sql(
     nearby: Any,
     *,
@@ -135,13 +165,25 @@ def projected_full_join_count_sql(
         if needs_location_key
         else "a.npi, a.address_key, a.shares_identity"
     )
+    join_sql = search_npi_source(scoped_nearby)[1]
+    if needs_location_key and scope_name == "plan_members" and nearby.plan_member_sql:
+        return _inline_plan_full_join_count_sql(
+            total_expr=total_expr,
+            local_cols=local_cols,
+            inner_cols=inner_cols,
+            search_table_sql=nearby.search_table_sql,
+            join_sql=join_sql,
+            plan_member_sql=nearby.plan_member_sql,
+            predicates=predicates,
+            deferred_exists=deferred_exists,
+        )
     return f"""WITH {scope_cte}
 SELECT {total_expr} AS total_count
   FROM (
       SELECT {local_cols}, {scope_name}.npi AS _scope_npi
         FROM (
             SELECT {inner_cols}
-              FROM {nearby.search_table_sql} AS a{search_npi_source(scoped_nearby)[1]}
+              FROM {nearby.search_table_sql} AS a{join_sql}
              WHERE EXISTS (SELECT 1 FROM {scope_name})
                AND {predicates}
         ) AS local_a

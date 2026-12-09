@@ -317,13 +317,21 @@ def _clean_coordinates(lat_value: Any, long_value: Any) -> tuple[float | None, f
     return lat_float, long_float
 
 
+def _hex64_location_key_sql(alias: str) -> str:
+    """Match exact 64-character lowercase hex location keys without per-row POSIX regex overhead."""
+    return (
+        f"{alias}.location_key IS NOT NULL "
+        f"AND char_length({alias}.location_key) = 64 "
+        f"AND translate({alias}.location_key, '0123456789abcdef', '') = ''"
+    )
+
+
 def _office_where_sql(query: PlanMemberQuery, *, alias: str = "c", include_spatial: bool = True) -> str:
     clauses = [
         f"{alias}.type IN {_SERVICE_TYPES_SQL}",
         f"{alias}.address_key IS NOT NULL",
         f"{alias}.address_key <> '{_ZERO_UUID}'::uuid",
-        f"{alias}.location_key IS NOT NULL",
-        f"{alias}.location_key ~ '^[0-9a-f]{{64}}$'",
+        _hex64_location_key_sql(alias),
     ]
     if query.location_id is not None:
         clauses.append(f"{alias}.address_key = CAST(:location_id AS uuid)")
@@ -372,18 +380,17 @@ def _spatial_page_npis_sql(
         and (query.min_address_score == 0 or geo_search.has_address_score)
     ):
         score_clause = "AND a.address_score >= :min_address_score" if query.min_address_score > 0 else ""
-        spatial_hits = f"""SELECT a.npi
+        spatial_hits = f"""SELECT DISTINCT a.npi
               FROM {geo_search.table_sql} AS a
              WHERE ST_DWithin(a.geo, {_GEO_CENTER}, {_GEO_RADIUS})
                AND a.address_key IS NOT NULL
                AND a.address_key <> '{_ZERO_UUID}'::uuid
-               AND a.location_key IS NOT NULL
-               AND a.location_key ~ '^[0-9a-f]{{64}}$'
+               AND {_hex64_location_key_sql("a")}
                {score_clause}
                AND EXISTS (SELECT 1 FROM plan_members)"""
     else:
         office_where = _office_where_sql(query, alias="c")
-        spatial_hits = f"""SELECT COALESCE(c.npi, c.inferred_npi) AS npi
+        spatial_hits = f"""SELECT DISTINCT COALESCE(c.npi, c.inferred_npi) AS npi
               FROM {address_table} AS c
              WHERE {office_where}
                AND EXISTS (SELECT 1 FROM plan_members)"""
@@ -413,13 +420,14 @@ def _page_npis_sql(
     geo_search: Any | None,
 ) -> str:
     """Choose the fastest exact count + page-NPI statement for the requested filters."""
+    is_unfiltered = _is_unfiltered_plan_page(query)
+    order_clause = "\n         ORDER BY npi" if is_unfiltered else ""
     plan_cte = f"""plan_members AS MATERIALIZED (
         SELECT DISTINCT npi
           FROM ({plan_member_sql}) AS _plan_scope
-         WHERE npi IS NOT NULL
-         ORDER BY npi
+         WHERE npi IS NOT NULL{order_clause}
     )"""
-    if _is_unfiltered_plan_page(query):
+    if is_unfiltered:
         return f"""
         WITH {plan_cte}
         SELECT (SELECT COUNT(*) FROM plan_members) AS total_count,
