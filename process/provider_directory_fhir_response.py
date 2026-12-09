@@ -706,6 +706,7 @@ def _request_slots_type(directory, source_record, url):
         or directory._is_url_within_api_base(url, directory.MOLINA_PROVIDER_DIRECTORY_BASE)
         or directory._is_url_within_api_base(url, directory.source_selection.bcbs_ma.API_BASE)
         or directory._is_url_within_api_base(url, directory.source_selection.blue_kc.API_BASE)
+        or directory._is_url_within_api_base(url, directory.pacificsource.API_BASE)
     ):
         return _ProxiedAimdRequestSlots
     return AdaptiveRequestSlots
@@ -717,12 +718,12 @@ def _source_response_slots(directory, source_record, url):
     if pacing_state is None:
         return pacing_state, request_slots, total_slots
     slot_map = SOURCE_HTTP_REQUEST_SLOTS.get()
-    session = directory._SOURCE_HTTP_SESSION.get()
-    if slot_map is not None and session is not None and session.connector is not None:
+    connector = getattr(directory._SOURCE_HTTP_SESSION.get(), "connector", None)
+    if slot_map is not None and connector is not None:
         if "total" not in slot_map:
-            slot_map["total"] = asyncio.Semaphore(max(1, session.connector.limit))
+            slot_map["total"] = asyncio.Semaphore(max(1, connector.limit))
         total_slots = slot_map["total"]
-    capacity = session.connector.limit_per_host if session is not None and session.connector is not None else 1
+    capacity = directory.pacificsource.slot_capacity(directory, url, connector.limit_per_host if connector else 1)
     parsed_url = urllib.parse.urlsplit(url)
     slot_key = (
         parsed_url.scheme,
