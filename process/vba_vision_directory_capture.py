@@ -207,6 +207,17 @@ async def _fetch_one_window(client, zip_code, radius_miles, min_radius, cancel_c
         return zip_code, radius_miles, (), b"", "", True
 
 
+async def _verify_origin_geocode(client, origin_point, entries, points_by_zip):
+    """Verify origin geocode consistency, using a wide liveness probe when narrow target centroids skew."""
+    if is_origin_distance_consistent(origin_point, entries, points_by_zip):
+        return
+    liveness_entries, _liveness_sha256 = await client.fetch_liveness_probe(origin_point.zip_code)
+    require(
+        bool(liveness_entries) and is_origin_distance_consistent(origin_point, liveness_entries, points_by_zip),
+        "vba_vision_origin_geocode_inconsistent",
+    )
+
+
 async def _handle_window_outcome(capture, client, planner, outcome_tuple, cancel_check):
     zip_code, radius_miles, entries, raw_bytes, sha256, is_timed_out = outcome_tuple
     min_radius = planner.min_covering_radius(zip_code)
@@ -241,10 +252,7 @@ async def _handle_window_outcome(capture, client, planner, outcome_tuple, cancel
             "vba_vision_origin_geocode_inconsistent",
         )
     else:
-        require(
-            is_origin_distance_consistent(origin_point, entries, planner.points_by_zip),
-            "vba_vision_origin_geocode_inconsistent",
-        )
+        await _verify_origin_geocode(client, origin_point, entries, planner.points_by_zip)
 
     capture.record_window(
         zip_code,

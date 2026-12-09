@@ -6,6 +6,7 @@ import sqlite3
 import ssl
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -263,3 +264,65 @@ async def test_prepare_capture_consumes_real_npi_resolver_tuples(monkeypatch):
     assert proof_by_field["resource_counts"]["Practitioner"] == 1
     assert proof_by_field["resource_counts"]["PractitionerRole"] == 1
     conn.close()
+
+
+@pytest.mark.asyncio
+async def test_narrow_target_centroid_skew_recovers_via_liveness_probe(tmp_path):
+    """Accept a valid origin when narrow results skew on one target centroid but wide liveness matches."""
+    points = (
+        ZipPoint("99734", 70.4226, -149.2997, 13.3),
+        ZipPoint("99735", 70.4100, -149.3000, 1.0),
+        ZipPoint("99701", 67.3758, -149.7280, 19.8),
+        ZipPoint("99503", 61.1872, -149.8936, 3.0),
+    )
+    plan = capture_mod.load_plan(root=tmp_path, points=points, max_concurrency=1, off_plan_sample_size=0)
+    fairbanks_row = ("Optical Shop, *", "100 Main St", "Fairbanks, AK 99701", "", "907-555-0100", "375.4")
+    anchorage_row = ("Anchorage Eye, *", "200 Oak Ave", "Anchorage, AK 99503", "", "907-555-0101", "623.0")
+    liveness_calls = []
+
+    def handler(url):
+        params = parse_qs(urlparse(url).query)
+        zip_code = params["Z"][0]
+        radius = int(params["D"][0])
+        if zip_code == "99734" and radius < LIVENESS_RADIUS:
+            return 200, _page_html([fairbanks_row]), {}
+        if zip_code == "99734" and radius == LIVENESS_RADIUS:
+            liveness_calls.append(zip_code)
+            return 200, _page_html([fairbanks_row, anchorage_row]), {}
+        local_row = ("Anchorage Eye, *", "200 Oak Ave", "Anchorage, AK 99503", "", "907-555-0101", "1.0")
+        return 200, _page_html([local_row]), {}
+
+    async with capture_mod.acquire_directory(
+        plan,
+        "root-ak-liveness",
+        _FakeProxyBinding(),
+        cancel_check=AsyncMock(),
+        progress=AsyncMock(),
+        pause=AsyncMock(),
+        http_session=_FakeSession(handler),
+    ) as (_capture, proof):
+        assert proof["uncovered_queryable_zips_count"] == 0
+        assert liveness_calls == ["99734"]
+
+
+@pytest.mark.asyncio
+async def test_inconsistent_origin_still_fails_closed_after_liveness_probe(tmp_path):
+    """Fail closed when both the narrow window and wide liveness probe disagree with the origin."""
+    points = (
+        ZipPoint("99734", 70.4226, -149.2997, 13.3),
+        ZipPoint("15219", 40.4406, -79.9959, 1.0),
+    )
+    plan = capture_mod.load_plan(root=tmp_path, points=points, max_concurrency=1, off_plan_sample_size=0)
+    wrong_row = ("Pittsburgh Eye, *", "100 Main St", "Pittsburgh, PA 15219", "", "412-555-0100", "0.5")
+
+    with pytest.raises(VbaVisionDirectoryError, match="vba_vision_origin_geocode_inconsistent"):
+        async with capture_mod.acquire_directory(
+            plan,
+            "root-wrong-origin",
+            _FakeProxyBinding(),
+            cancel_check=AsyncMock(),
+            progress=AsyncMock(),
+            pause=AsyncMock(),
+            http_session=_FakeSession(lambda _u: (200, _page_html([wrong_row]), {})),
+        ):
+            pytest.fail("expected_vba_vision_origin_geocode_inconsistent")
