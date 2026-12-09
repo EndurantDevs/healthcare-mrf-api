@@ -31,10 +31,11 @@ def _migration(revision=REVISION):
 
 def _assert_source_inventory_migration_head(script):
     """Require the inventory head and its refresh and catalog predecessors."""
-    head = "20261209140000_plain_serving_zip5_npi_index"
+    head = "20261209173000_refresh_serving_zip5_visibility"
     assert script.get_heads() == [head]
     for child, parent in (
-        (head, "20261208120000_replay_address_canon_v5_functions"),
+        (head, "20261209140000_plain_serving_zip5_npi_index"),
+        ("20261209140000_plain_serving_zip5_npi_index", "20261208120000_replay_address_canon_v5_functions"),
         ("20261208120000_replay_address_canon_v5_functions", "20261207150000_address_payer_corroboration_columns"),
         ("20261207150000_address_payer_corroboration_columns", "20261203230000_serving_lookup_indexes"),
         ("20261203230000_serving_lookup_indexes", "20261127120000_retire_reviewed_subset_source_guards"),
@@ -359,7 +360,7 @@ def test_native_fixture_head_checks_preserve_history_without_database_work():
     from tests.test_provider_directory_profile_capacity_adoption_postgres import _assert_registry_migration_lineage
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert _assert_registry_migration_lineage() == {"20261209140000_plain_serving_zip5_npi_index"}
+    assert _assert_registry_migration_lineage() == {"20261209173000_refresh_serving_zip5_visibility"}
     assert _assert_address_migration_chain(script) is None
 
 

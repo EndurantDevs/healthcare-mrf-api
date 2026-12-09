@@ -74,6 +74,7 @@ _NAMED_GENERATION_REVISIONS = (
     "20261207150000_address_payer_corroboration_columns",
     "20261208120000_replay_address_canon_v5_functions",
     "20261209140000_plain_serving_zip5_npi_index",
+    "20261209173000_refresh_serving_zip5_visibility",
 )
 
 
@@ -146,7 +147,7 @@ def test_projection_migration_extends_the_single_installed_head():
     script = ScriptDirectory.from_config(config)
     module = migration()
     assert module.down_revision == "20261013010000_registry_custom_history_events"
-    assert script.get_heads() == ["20261209140000_plain_serving_zip5_npi_index"]
+    assert script.get_heads() == ["20261209173000_refresh_serving_zip5_visibility"]
     assert (
         script.get_revision("20261119090000_cms_npd_typed_release").down_revision
         == "20261116090000_profile_capacity_logical_names"

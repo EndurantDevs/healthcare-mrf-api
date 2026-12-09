@@ -28,6 +28,95 @@ def resolve_zcta_relation_sql(
     return _reference_relation(schema_name, "zcta5")
 
 
+_ASSURED_JSONB_REWRITES = (
+    (
+        "), nppes_assured AS MATERIALIZED (\n    SELECT requested.npi, requested.address_key",
+        "), nppes_assured AS MATERIALIZED (\n    SELECT COALESCE(\n"
+        "        jsonb_object_agg(requested.npi::text || ':' || requested.address_key::text, true),\n"
+        "        '{}'::jsonb\n    ) AS keys",
+    ),
+    (
+        "    FROM located\n    LEFT JOIN nppes_assured nppes\n"
+        "      ON nppes.npi = located.npi\n     AND nppes.address_key = located.address_key\n    WHERE",
+        "    FROM located\n    CROSS JOIN nppes_assured nppes_map\n    WHERE",
+    ),
+    (
+        "), mrf_assured AS MATERIALIZED (\n    SELECT requested.npi, requested.address_key",
+        "), mrf_assured AS MATERIALIZED (\n    SELECT COALESCE(\n"
+        "        jsonb_object_agg(requested.npi::text || ':' || requested.address_key::text, true),\n"
+        "        '{}'::jsonb\n    ) AS keys",
+    ),
+    (
+        "    FROM located\n    LEFT JOIN nppes_assured nppes\n"
+        "      ON nppes.npi = located.npi\n     AND nppes.address_key = located.address_key\n"
+        "    LEFT JOIN mrf_assured mrf\n      ON mrf.npi = located.npi\n"
+        "     AND mrf.address_key = located.address_key\n    WHERE",
+        "    FROM located\n    CROSS JOIN nppes_assured nppes_map\n    CROSS JOIN mrf_assured mrf_map\n    WHERE",
+    ),
+    (
+        "OR nppes.npi IS NULL",
+        "OR NOT (nppes_map.keys ? (located.npi::text || ':' || located.address_key::text))",
+    ),
+    (
+        "AND mrf.npi IS NULL",
+        "AND NOT (mrf_map.keys ? (located.npi::text || ':' || located.address_key::text))",
+    ),
+    (
+        "), cms_assured AS MATERIALIZED (\n    SELECT requested.npi, requested.address_key, requested.premise_key",
+        "), cms_assured AS MATERIALIZED (\n    SELECT COALESCE(\n"
+        "        jsonb_object_agg(\n"
+        "            jsonb_build_array(requested.npi, requested.address_key, requested.premise_key)::text,\n"
+        "            true\n        ),\n        '{}'::jsonb\n    ) AS keys",
+    ),
+    (
+        "    FROM located\n"
+        "    LEFT JOIN nppes_assured nppes\n"
+        "      ON nppes.npi = located.npi\n"
+        "     AND nppes.address_key = located.address_key\n"
+        "    LEFT JOIN mrf_assured mrf\n"
+        "      ON mrf.npi = located.npi\n"
+        "     AND mrf.address_key = located.address_key\n"
+        "    LEFT JOIN cms_assured cms\n"
+        "      ON cms.npi = located.npi\n"
+        "     AND cms.address_key = located.address_key\n"
+        "     AND cms.premise_key = located.premise_key",
+        "    FROM located\n"
+        "    CROSS JOIN nppes_assured nppes_map\n"
+        "    CROSS JOIN mrf_assured mrf_map\n"
+        "    CROSS JOIN cms_assured cms_map\n"
+        "    LEFT JOIN LATERAL (\n"
+        "        SELECT located.npi AS npi\n"
+        "        WHERE located.npi IS NOT NULL\n"
+        "          AND located.address_key IS NOT NULL\n"
+        "          AND nppes_map.keys ? (located.npi::text || ':' || located.address_key::text)\n"
+        "    ) nppes ON TRUE\n"
+        "    LEFT JOIN LATERAL (\n"
+        "        SELECT located.npi AS npi\n"
+        "        WHERE located.npi IS NOT NULL\n"
+        "          AND located.address_key IS NOT NULL\n"
+        "          AND mrf_map.keys ? (located.npi::text || ':' || located.address_key::text)\n"
+        "    ) mrf ON TRUE\n"
+        "    LEFT JOIN LATERAL (\n"
+        "        SELECT located.npi AS npi\n"
+        "        WHERE located.npi IS NOT NULL\n"
+        "          AND located.address_key IS NOT NULL\n"
+        "          AND located.premise_key IS NOT NULL\n"
+        "          AND cms_map.keys ? jsonb_build_array(located.npi, located.address_key, located.premise_key)::text\n"
+        "    ) cms ON TRUE",
+    ),
+)
+
+
+def _rewrite_unpaged_assurance_to_jsonb_maps(prefix_sql: str) -> str:
+    """Replace 1-row-estimated assurance LEFT JOINs with jsonb keyset lookups on unpaged scans."""
+    rewritten = prefix_sql
+    for target_fragment, replacement_fragment in _ASSURED_JSONB_REWRITES:
+        if target_fragment not in rewritten:
+            return prefix_sql
+        rewritten = rewritten.replace(target_fragment, replacement_fragment)
+    return rewritten
+
+
 def trim_unpaged_assured_location_sql(
     unpaged_sql: str,
     *,
@@ -38,6 +127,7 @@ def trim_unpaged_assured_location_sql(
     if not uses_unified or _ASSURED_TAIL_MARKER not in unpaged_sql:
         return unpaged_sql
     prefix_sql, _ = unpaged_sql.split(_ASSURED_TAIL_MARKER, 1)
+    prefix_sql = _rewrite_unpaged_assurance_to_jsonb_maps(prefix_sql)
     return (
         f"{prefix_sql}\n)\n"
         "SELECT\n"
@@ -275,20 +365,21 @@ def _zcta_zip5_indexed_scan_sql(
     projection_sql = _located_projection_columns_sql(distance_expr_sql)
     return f"""
         WITH eligible_npis AS MATERIALIZED (
-            SELECT addr.npi
+            SELECT DISTINCT addr.npi
             FROM {query_context.npi_scope_table} addr
             WHERE addr.snapshot_key = :shared_snapshot_key
               AND ({provider_filter_sql})
         ), eligible_zips AS MATERIALIZED (
             {eligible_zips_sql}
-        ), zip_index_npis AS MATERIALIZED (
-            SELECT ez.zip5, addr.npi
-            FROM eligible_zips ez
-            JOIN {query_context.address_table} addr ON addr.zip5 = ez.zip5
-            WHERE addr.type IN ('practice', 'site', 'primary', 'secondary') AND addr.npi IS NOT NULL
         ), zip_npi_hits AS MATERIALIZED (
             SELECT DISTINCT zin.zip5, zin.npi
-            FROM zip_index_npis zin
+            FROM (
+                SELECT ez.zip5, addr.npi
+                FROM eligible_zips ez
+                JOIN {query_context.address_table} addr ON addr.zip5 = ez.zip5
+                WHERE addr.type IN ('practice', 'site', 'primary', 'secondary') AND addr.npi IS NOT NULL
+                OFFSET 0
+            ) zin
             JOIN eligible_npis en ON en.npi = zin.npi
         ), null_zip_npi_hits AS MATERIALIZED (
             SELECT DISTINCT addr.npi

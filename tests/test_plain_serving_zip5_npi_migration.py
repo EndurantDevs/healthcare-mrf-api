@@ -288,3 +288,106 @@ def test_invalid_original_without_valid_replacement_still_fails(monkeypatch):
         match="existing_schema_index_invalid:fixture.entity_address_unified_idx_serving_zip5_npi",
     ):
         migration.upgrade()
+
+
+VISIBILITY_MIGRATION_PATH = (
+    Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20261209173000_refresh_serving_zip5_visibility.py"
+)
+
+
+def _load_visibility_migration():
+    spec = importlib.util.spec_from_file_location("refresh_serving_zip5_visibility", VISIBILITY_MIGRATION_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_visibility_migration_refreshes_when_relallvisible_is_low(monkeypatch):
+    """Run non-blocking VACUUM (SKIP_LOCKED, TRUNCATE OFF, INDEX_CLEANUP OFF) when visibility is stale."""
+    from contextlib import contextmanager
+
+    vis = _load_visibility_migration()
+    driver_sqls: list[str] = []
+    restored_timeouts: list[str] = []
+
+    class FakeBind:
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if "to_regclass" in sql:
+                return SimpleNamespace(scalar=lambda: "fixture.entity_address_unified")
+            if "indisvalid" in sql:
+                return SimpleNamespace(scalar=lambda: True)
+            if "relallvisible" in sql:
+                return SimpleNamespace(
+                    mappings=lambda: SimpleNamespace(first=lambda: {"relpages": 1000, "relallvisible": 0})
+                )
+            if "current_setting('statement_timeout')" in sql:
+                return SimpleNamespace(scalar=lambda: "600s")
+            if "set_config('statement_timeout'" in sql:
+                restored_timeouts.append((params or {})["stmt"])
+                return SimpleNamespace()
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+        def exec_driver_sql(self, sql):
+            driver_sqls.append(sql)
+
+    @contextmanager
+    def fake_autocommit():
+        yield
+
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "fixture")
+    monkeypatch.setattr(vis, "_offline_context", lambda: None)
+    monkeypatch.setattr(vis.op, "get_bind", lambda: FakeBind())
+    monkeypatch.setattr(vis.op, "get_context", lambda: SimpleNamespace(autocommit_block=fake_autocommit))
+
+    vis.upgrade()
+    vis.downgrade()
+
+    assert driver_sqls == [
+        "SET statement_timeout = '0'",
+        'VACUUM (SKIP_LOCKED, TRUNCATE OFF, INDEX_CLEANUP OFF) "fixture"."entity_address_unified"',
+    ]
+    assert restored_timeouts == ["600s"]
+
+
+def test_visibility_migration_skips_when_already_all_visible_and_supports_offline(monkeypatch):
+    """Skip VACUUM when >=90% of heap pages are already all-visible, and emit VACUUM in offline mode."""
+    from contextlib import contextmanager
+
+    vis = _load_visibility_migration()
+
+    class AlreadyVisibleBind:
+        def execute(self, stmt, _params=None):
+            sql = str(stmt)
+            if "to_regclass" in sql:
+                return SimpleNamespace(scalar=lambda: "fixture.entity_address_unified")
+            if "indisvalid" in sql:
+                return SimpleNamespace(scalar=lambda: True)
+            if "relallvisible" in sql:
+                return SimpleNamespace(
+                    mappings=lambda: SimpleNamespace(first=lambda: {"relpages": 1000, "relallvisible": 950})
+                )
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+        def exec_driver_sql(self, _sql):
+            raise AssertionError("VACUUM must not run when visibility map is already populated")
+
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "fixture")
+    monkeypatch.setattr(vis, "_offline_context", lambda: None)
+    monkeypatch.setattr(vis.op, "get_bind", lambda: AlreadyVisibleBind())
+    vis.upgrade()
+
+    emitted_statements: list[str] = []
+
+    @contextmanager
+    def fake_autocommit():
+        yield
+
+    monkeypatch.setattr(vis, "_offline_context", lambda: SimpleNamespace(as_sql=True))
+    monkeypatch.setattr(vis.op, "get_context", lambda: SimpleNamespace(autocommit_block=fake_autocommit))
+    monkeypatch.setattr(vis.op, "execute", lambda sql: emitted_statements.append(str(sql)))
+    vis.upgrade()
+    assert emitted_statements == [
+        'VACUUM (SKIP_LOCKED, TRUNCATE OFF, INDEX_CLEANUP OFF) "fixture"."entity_address_unified"'
+    ]

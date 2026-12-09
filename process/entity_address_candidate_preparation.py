@@ -15,7 +15,10 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
 
-from db.models.entity_address_unified import ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX
+from db.models.entity_address_unified import (
+    ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX,
+    ENTITY_ADDRESS_SERVING_ZIP5_NPI_INDEX,
+)
 from process import entity_address_preparation_admission as admitted
 from process import entity_address_prepared_doctors as prepared_doctors
 from process import entity_address_source_preparation as source_preparation
@@ -611,16 +614,18 @@ async def _require_stage_indexes(db_schema: str, stage_cls) -> None:
 
 
 async def vacuum_address_covering_index(db_schema: str, table_name: str, *, context: dict, published: bool) -> None:
-    """Set heap visibility for the optional covering index."""
+    """Set heap visibility for covering serving indexes."""
     native = _native()
     relation = f"{db_schema}.{table_name}"
     index_name = native._stage_index_name(table_name, ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX)
+    serving_zip_index_name = native._stage_index_name(table_name, ENTITY_ADDRESS_SERVING_ZIP5_NPI_INDEX)
     has_covering_index = await admitted.read_scalar(
         native.db,
         "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indrelid=to_regclass(:relation) "
-        "AND indexrelid=to_regclass(:index) AND indisvalid)",
+        "AND indexrelid IN (to_regclass(:index), to_regclass(:serving_zip_index)) AND indisvalid)",
         relation=relation,
         index=f"{db_schema}.{index_name}",
+        serving_zip_index=f"{db_schema}.{serving_zip_index_name}",
     )
     if has_covering_index:
         started = time.monotonic()
