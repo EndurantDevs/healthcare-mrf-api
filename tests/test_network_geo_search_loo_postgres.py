@@ -322,3 +322,39 @@ async def test_resolve_loo_score_inputs_fallback_and_empty_credit_gates(search_d
     credit_table, networks_by_parent = resolved
     assert credit_table.endswith('."npi_building_payer_credit"')
     assert any(42 in ids for ids in networks_by_parent.values())
+
+
+def test_parent_nets_cte_skips_empty_groups_and_escapes_quotes():
+    """Verify parent-network CTE builder omits empty groups and escapes SQL quotes."""
+    parent_rows_sql, all_ids_sql = loo._parent_nets_cte_and_all_ids(
+        {"EMPTY_PARENT": (), "O'BRIEN_HEALTH": (20, 10, 20), "BETA_CARE": (5,)}
+    )
+    assert "EMPTY_PARENT" not in parent_rows_sql
+    assert "O''BRIEN_HEALTH" in parent_rows_sql
+    assert all_ids_sql == "ARRAY[5,10,20]::integer[]"
+
+
+@pytest.mark.asyncio
+async def test_prepare_geo_search_unknown_precision_zeroes_credited_network_score(search_db):
+    """Verify unknown precision zeroes credited LOO slots while preserving uncredited scores."""
+    conn, layout = search_db.connection, search_db.second_layout
+    base_schema, cand_schema = layout.base.schema_name, search_db.search_target.schema_name
+    control_schema = f"ctrl_unk_{cand_schema[-12:]}"
+
+    await _ensure_v5_columns(conn, search._qualified(layout.base))
+    row_first, row_second = await _seed_office_v5_rows(conn, layout, search_db.keys)
+    await _seed_control_schema_bindings(conn, base_schema, control_schema, row_first, row_second)
+    for target_rel in (search._qualified(layout.base), search._qualified(layout.custom)):
+        await conn.execute(
+            f"UPDATE {target_rel} SET address_precision = 'unknown' WHERE location_key = $1",
+            row_first["location_key"],
+        )
+
+    descriptor = await search.prepare_network_geo_search(
+        conn, search_db.search_target, layout, control_schema=control_schema
+    )
+    assert descriptor is not None
+    scores_by_key = await _fetch_geo_scores_by_key(conn, f'"{cand_schema}".{search.TABLE}')
+    nets_first, scores_first, max_first = scores_by_key[row_first["location_key"]]
+    expected_unknown_scores = [0 if nid == 7 else 80 for nid in nets_first]
+    assert scores_first == expected_unknown_scores and max_first == max(expected_unknown_scores)
