@@ -806,6 +806,7 @@ def _reference_closure_modules():
     from process import provider_directory_countycare as countycare
     from process import provider_directory_empower as empower
     from process import provider_directory_excellus as excellus
+    from process import provider_directory_healthpartners as healthpartners
     from process import provider_directory_hmsa as hmsa
     from process import provider_directory_kaiser as kaiser
     from process import provider_directory_mclaren as mclaren
@@ -823,6 +824,7 @@ def _reference_closure_modules():
 
     return (
         kaiser,
+        healthpartners,
         bcbs_mi,
         blue_shield_ca,
         centene,
@@ -851,10 +853,31 @@ def _reference_closure_modules():
     )
 
 
-async def close_references(directory, source_record, persist, diagnostics_by_type, count_by_type, *, timeout, run_id):
+async def close_references(
+    directory,
+    source_record,
+    persist,
+    diagnostics_by_type,
+    count_by_type,
+    *,
+    timeout,
+    run_id,
+    completion_context=None,
+):
     """Read by id every referenced Practitioner, Organization and Location the scans did not return."""
     for source_module in _reference_closure_modules():
         if source_module.is_source(directory, source_record):
+            if getattr(source_module, "ENTRY_ID", None) == "healthpartners":
+                return await source_module.close_references(
+                    directory,
+                    source_record,
+                    persist,
+                    diagnostics_by_type,
+                    count_by_type,
+                    timeout=timeout,
+                    run_id=run_id,
+                    completion_context=completion_context,
+                )
             return await source_module.close_references(
                 directory, source_record, persist, diagnostics_by_type, count_by_type, timeout=timeout, run_id=run_id
             )

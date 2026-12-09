@@ -55,6 +55,7 @@ from process import provider_directory_empower as empower
 from process import provider_directory_excellus as excellus
 from process import provider_directory_excellus_partition as excellus_partition
 from process import provider_directory_generic_source_policy as source_policy
+from process import provider_directory_healthpartners as healthpartners
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
 from process import provider_directory_mclaren as mclaren
@@ -150,6 +151,7 @@ BCBS_CHECKPOINT_API_BASES = (
     nhpri.API_BASE,
     patrius_health.API_BASE,
     providence_health_plan.API_BASE,
+    healthpartners.API_BASE,
     medmutual.API_BASE,
     upmc.API_BASE,
     premera.API_BASE,
@@ -193,6 +195,10 @@ async def page_entries(directory, source_record, resource_type, response_payload
     """Return one scan page's entries after any source-specific page reshaping."""
     if allcare.is_source(directory, source_record):
         return await allcare.page_entries(directory, source_record, response_payload, page_url)
+    if healthpartners.is_source(directory, source_record):
+        return await healthpartners.page_entries(
+            directory, source_record, resource_type, response_payload, page_url, persist, run_id
+        )
     return await directory.kaiser.page_entries(
         directory, source_record, resource_type, response_payload, page_url, persist, run_id
     )
@@ -239,6 +245,7 @@ def full_refresh_page_counts(directory):
         nhpri.API_BASE: nhpri.PAGE_COUNT,
         patrius_health.API_BASE: patrius_health.PAGE_COUNT,
         providence_health_plan.API_BASE: providence_health_plan.PAGE_COUNT,
+        healthpartners.API_BASE: healthpartners.PAGE_COUNT,
         medmutual.API_BASE: medmutual.PAGE_COUNT,
         upmc.API_BASE: upmc.PAGE_COUNT,
         premera.API_BASE: premera.PAGE_COUNT,
@@ -295,7 +302,7 @@ def resource_timeout_mins(directory):
             (directory.selecthealth.API_BASE, resource_type): directory.selecthealth.REQUEST_TIMEOUT_SECONDS
             for resource_type in directory.selecthealth.RESOURCES
         },
-        **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower),
+        **_module_timeout_mins(alliant, allcare, cascade, communitycare_ok, mclaren, empower, healthpartners),
         **_module_timeout_mins(
             summacare, sentara_avmed, paramount, blue_kc, patrius_health, bcbs_idaho, centene, providence_health_plan
         ),
@@ -342,6 +349,48 @@ def resource_timeout_mins(directory):
     }
 
 
+def request_interval_seconds_by_base(directory):
+    """Keep per-source pacing intervals beside source selection."""
+    return {
+        directory.HAP_PROVIDER_DIRECTORY_BASE: 20.0,
+        healthpartners.API_BASE: healthpartners.REQUEST_INTERVAL_SECONDS,
+        directory.IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE: 1.0,
+        directory.PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE: 1.0,
+    }
+
+
+def pagination_cooldown_retry_cap(directory, source_record, default_cap):
+    """Return the source-specific cooldown retry cap for REST pagination."""
+    return healthpartners.cooldown_retry_cap(directory, source_record, default_cap)
+
+
+def pagination_cooldown_delay_seconds(directory, status_code, fhir_payload, *, max_delay_seconds, source_record):
+    """Return the REST pagination cooldown delay after a terminal quick-retry failure."""
+    retry_after_seconds = directory._source_retry_after_seconds(fhir_payload, max_delay_seconds=max_delay_seconds)
+    if retry_after_seconds is not None:
+        return retry_after_seconds
+    if status_code == 429:
+        fallback = directory.SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS
+        return (
+            healthpartners.cooldown_429_fallback_seconds(directory, source_record, fallback)
+            if source_record is not None
+            else fallback
+        )
+    return directory.REST_PAGINATION_COOLDOWN_FALLBACK_SECONDS
+
+
+def linked_resource_concurrency(directory, source_record, requested_concurrency):
+    """Clamp linked-resource GET concurrency to explicit source scan caps."""
+    effective = max(1, int(requested_concurrency))
+    configured = directory._source_metadata(source_record).get("provider_directory_resource_scan_concurrency")
+    cap = (
+        directory._validated_resource_scan_concurrency(configured)
+        if configured is not None
+        else (healthpartners.RESOURCE_SCAN_CONCURRENCY if healthpartners.is_source(directory, source_record) else None)
+    )
+    return min(effective, cap) if cap is not None else effective
+
+
 def pagination_start_url(directory, source, url):
     """Apply position pagination only to the configured collection starts."""
     api_base = directory._canonical_base(source.get("canonical_api_base") or source.get("api_base"))
@@ -351,6 +400,8 @@ def pagination_start_url(directory, source, url):
         return blue_shield_ca.start_url(directory, url)
     if api_base == centene.API_BASE:
         return centene.start_url(directory, url)
+    if api_base == healthpartners.API_BASE:
+        return healthpartners.start_url(directory, url)
     position_pagination_bases = (
         directory.FHIR_OFFSET_PAGINATION_BASES
         | directory.FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
@@ -369,8 +420,10 @@ def pagination_start_url(directory, source, url):
 def is_credentialed_rest_source(directory, source_record):
     """Keep authenticated connection reuse limited to reviewed directories."""
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    return api_base in highmark.API_BASES or bool(
-        api_base and api_base == getattr(getattr(directory, "anthem", None), "API_BASE", None)
+    return (
+        api_base in highmark.API_BASES
+        or api_base == healthpartners.API_BASE
+        or bool(api_base and api_base == getattr(getattr(directory, "anthem", None), "API_BASE", None))
     )
 
 
@@ -505,9 +558,10 @@ def require_credentialed_rest_spec(directory, source_record, spec):
         raise ValueError("provider_directory_credential_query_parameters_forbidden")
     oauth = directory._oauth2_spec(spec)
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
+    approved_token_url = healthpartners.TOKEN_URL if api_base == healthpartners.API_BASE else directory.anthem.TOKEN_URL
     if oauth and (
         api_base in highmark.API_BASES
-        or directory._resolve_secret_text(oauth.get("token_url") or oauth.get("tokenUrl")) != directory.anthem.TOKEN_URL
+        or directory._resolve_secret_text(oauth.get("token_url") or oauth.get("tokenUrl")) != approved_token_url
     ):
         raise ValueError("provider_directory_credential_token_url_unapproved")
 
@@ -1718,8 +1772,10 @@ async def fetch_source_candidate(directory, source_record, candidate_url, *, tim
             return directory._source_fetch_result_with_elapsed(fetch_result, total_elapsed_ms), True, retry_count
         if not should_retry_fetch or attempt_index + 1 >= attempt_count:
             break
-        if fetch_error in {CENSUS_REQUEST_DEFERRED_ERROR, "anthem_cooldown_deferred"} or should_defer_census_retry(
-            directory, source_record, fhir_payload
+        if (
+            fetch_error in {CENSUS_REQUEST_DEFERRED_ERROR, "anthem_cooldown_deferred"}
+            or (status_code == 429 and healthpartners.is_source(directory, source_record))
+            or should_defer_census_retry(directory, source_record, fhir_payload)
         ):
             break
         retry_count += 1

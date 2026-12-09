@@ -20,11 +20,11 @@ Live catalog confirmation is not recorded in this public artifact. Configured so
 
 | Category | Count |
 | --- | ---: |
-| Acquisition-configured | 133 |
+| Acquisition-configured | 134 |
 | Externally supported | 0 |
 | Probe-only | 11 |
 | Known not importable | 3 |
-| Total tracked | 147 |
+| Total tracked | 148 |
 
 ### Credentialed Or Registered Access
 
@@ -43,6 +43,7 @@ Live catalog confirmation is not recorded in this public artifact. Configured so
 | Highmark New York Provider Directory (`highmark-hmny`) | Acquisition-configured | API key | Required |
 | Blue Cross Blue Shield Delaware Provider Directory (`highmark-bcbsde`) | Acquisition-configured | API key | Required |
 | Blue Cross Blue Shield of Wyoming Provider Directory (`highmark-bcbswy`) | Acquisition-configured | API key | Required |
+| HealthPartners (`healthpartners`) | Acquisition-configured | OAuth2 client credentials | Required |
 | First Medical Health Plan, Inc. (`provider-directory-blocked-first-medical-pr`) | Not supported | User token | Required |
 
 ## Configured Sources
@@ -193,6 +194,7 @@ Live catalog confirmation is not recorded in this public artifact. Configured so
 | Patrius Health (`patrius-health`) | Acquisition-configured | None | REST | InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, OrganizationAffiliation, Endpoint | https://api-patrius-prd.safhir.io/v1/api/provider-directory | pdfhir_e11f72c5884d9bfcb8c16a03 | Not required | 2026-12-08 | 2027-01-22 | The carrier-native public Patrius Health Plan-Net R4 directory supports eight anonymous collections (R8) with byte-preserved same-collection ct continuations, 500-row pages, durable checkpoints, shared 0.05-second pacing with 4-way collection scan concurrency, and pre/post _summary=count opaque-cursor census reconciliation. InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, and OrganizationAffiliation are populated while Endpoint returns an empty HTTP 200 search set; PractitionerRole, OrganizationAffiliation, and InsurancePlan carry native Plan-Net network references to a typed plannet-Network Organization. Complete acquisition, publication, and Profile/API readiness require separate verification. |
 | Blue Cross of Idaho (`bcbs-idaho`) | Acquisition-configured | None | REST | InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, OrganizationAffiliation | https://fhir.bcidaho.com | pdfhir_be2bddce7dec62cb494cd8e6 | Not required | 2026-12-08 | 2027-01-22 | The carrier-native public Blue Cross of Idaho Smile CDR FHIR R4 directory is rooted at / and exposes seven populated anonymous collections (InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService and OrganizationAffiliation; A7 profile) with gzipped 1000-row pages and durable checkpoints over server-issued root-path _getpages continuations; Endpoint returns HTTP 401 and is excluded. Plan-Net network-reference extensions on OrganizationAffiliation are promoted onto OrganizationAffiliation.network during parsing. Complete acquisition, publication and search readiness require separate verification. |
 | Providence Health Plan (`providence-health-plan`) | Acquisition-configured | None | REST | InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, OrganizationAffiliation, Endpoint | https://fhir.phtech.com/php/provider/v1/fhir | pdfhir_a34623fe8b4e8c49c0bb2029 | Not required | 2026-12-08 | 2027-01-22 | The public Providence Health Plan PH TECH HAPI FHIR R4 directory exposes all eight declared Plan-Net collections (R8: InsurancePlan, PractitionerRole, Practitioner, Organization, Location, HealthcareService, OrganizationAffiliation, and Endpoint) with gzipped 1000-row pages, durable checkpoints over server-issued root-path _getpages continuations, shared 0.05-second pacing, and 4-way collection scan concurrency; HealthcareService returns an empty HTTP 200 search set while the other seven collections are populated. PractitionerRole, OrganizationAffiliation, and InsurancePlan carry native Plan-Net network references to typed plannet-Network Organizations, and OrganizationAffiliation populates organization without participatingOrganization so typed FHIR graph projection applies the primary-organization affiliation fallback. Complete acquisition, publication, and Profile/API readiness require separate verification. |
+| HealthPartners (`healthpartners`) | Acquisition-configured | OAuth2 client credentials | REST | InsurancePlan, Location, Organization, OrganizationAffiliation, Practitioner, PractitionerRole | https://api-developerportal.healthpartners.com/interop/external/provider-directory/fhir | pdfhir_fb919d6a095fc5c3fd278328 | Required | 2026-12-09 | 2027-01-23 | HealthPartners (Minnesota/Midwest, distinct from Health Partners Plans) requires approved OAuth2 client_credentials tokens (scope system/*.rs) and enforces rate limits over its Azure Healthcare APIs FHIR R4 gateway. Bulk $export and batch bundles are not routed, and the gateway ignores _summary=count, _total=accurate, and _sort while honoring gzipped _count=1000 pages and _include=*. Acquisition crawls InsurancePlan, OrganizationAffiliation, and PractitionerRole sequentially at 0.05-second pacing until HTTP 429, resuming on Retry-After or 60-second probe cooldowns across hourly resets with durable ct continuation checkpoints and _include=* persistence for referenced Practitioner, Organization, and Location nodes (A6), followed by batched _id reference closure that records upstream-absent references without per-ID fallback and fails closed on missing InsurancePlan network Organizations or transport errors. Complete acquisition, publication, and Profile/API readiness require separate verification. |
 
 ## Current Published Dataset Audit
 
@@ -362,5 +364,6 @@ Verification environment: `not recorded`. Campaign: `provider-directory-canonica
 | Patrius Health (`patrius-health`) | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded |
 | Blue Cross of Idaho (`bcbs-idaho`) | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded |
 | Providence Health Plan (`providence-health-plan`) | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded |
+| HealthPartners (`healthpartners`) | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded | Not recorded |
 
 Generated by `scripts/generate_provider_directory_support_docs.py`; do not edit this file directly.
