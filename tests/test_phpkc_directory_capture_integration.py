@@ -102,19 +102,34 @@ class _FakeProxyPoolBinding:
 
 
 class _StubPhpkcTransport:
-    def __init__(self, *, fail_after_slices: int | None = None, oversize_key: str | None = None):
+    def __init__(
+        self,
+        *,
+        fail_after_slices: int | None = None,
+        oversize_key: str | None = None,
+        dense_slices: set[str] | None = None,
+    ):
         self.origin_requests = 0
         self.recommended_concurrency = 4
         self._fail_after_slices = fail_after_slices
         self._oversize_key = oversize_key
+        self._dense_slices = set(dense_slices or ())
         self._slice_calls = 0
         self.seen_slices: list[str] = []
+        self.seen_subdivide_flags: list[tuple[str, bool]] = []
 
     async def fetch_specialties(self, provider_type_id: str) -> bytes:
         self.origin_requests += 1
         if provider_type_id == "D":
             return json.dumps([{"SpecialtyID": "GD", "SpecialtyName": "General Dentistry"}]).encode("utf-8")
-        return json.dumps([{"SpecialtyID": "ARNP", "SpecialtyName": "Nurse - Advanced Practice"}]).encode("utf-8")
+        return json.dumps(
+            [
+                {"SpecialtyID": "ARNP", "SpecialtyName": "Nurse - Advanced Practice"},
+                {"SpecialtyID": "CARD", "SpecialtyName": "Cardiology"},
+                {"SpecialtyID": "FM", "SpecialtyName": "Family Medicine"},
+                {"SpecialtyID": "IM", "SpecialtyName": "Internal Medicine"},
+            ]
+        ).encode("utf-8")
 
     async def fetch_search_slice(
         self,
@@ -125,10 +140,12 @@ class _StubPhpkcTransport:
         last_or_facility_name: str,
         anchor,
         slice_key: str,
+        allow_timeout_subdivide: bool = True,
     ) -> bytes:
         self.origin_requests += 1
         self._slice_calls += 1
         self.seen_slices.append(slice_key)
+        self.seen_subdivide_flags.append((slice_key, allow_timeout_subdivide))
         if self._fail_after_slices is not None and self._slice_calls > self._fail_after_slices:
             raise PhpkcDirectoryError("phpkc_directory_transport_failed")
         if self._oversize_key and slice_key == self._oversize_key:
@@ -136,42 +153,42 @@ class _StubPhpkcTransport:
         if provider_type_id == "D":
             if last_or_facility_name not in {"", "D"}:
                 return b"[]"
-            return json.dumps(
-                [
-                    _sample_row(
-                        PracticeNameReport="Dental Group",
-                        NetworkName="Freedom Network Dental",
-                        SysProviderId=209001,
-                        clinic={
-                            "Sys_Address_ID": 200101,
-                            "Clinic_Name": "DENTAL GROUP",
-                            "Latitude": 37.6872,
-                            "Longitude": -97.3301,
-                            "City": "WICHITA",
-                            "State": "KS",
-                            "Zip": "67202",
-                        },
-                        providers=[
-                            {
-                                "Last_Name": "DENTAL",
-                                "First_Name": "BOB",
-                                "Middle_Initial": "J",
-                                "Suffix": None,
-                                "Gender": "M",
-                                "Phone": "3165550100",
-                                "Sys_Provider_ID": 209001,
-                                "PrimarySpecialtyID": "GD",
-                                "PrimarySpecialty": "GENERAL DENTISTRY",
-                                "NetworkName": "Freedom Network Dental",
-                                "Degree": "DDS",
-                            }
-                        ],
-                    )
-                ]
-            ).encode("utf-8")
+            dental_row = _sample_row(
+                PracticeNameReport="Dental Group",
+                NetworkName="Freedom Network Dental",
+                SysProviderId=209001,
+                clinic={
+                    "Sys_Address_ID": 200101,
+                    "Clinic_Name": "DENTAL GROUP",
+                    "Latitude": 37.6872,
+                    "Longitude": -97.3301,
+                    "City": "WICHITA",
+                    "State": "KS",
+                    "Zip": "67202",
+                },
+                providers=[
+                    {
+                        "Last_Name": "DENTAL",
+                        "First_Name": "BOB",
+                        "Middle_Initial": "J",
+                        "Suffix": None,
+                        "Gender": "M",
+                        "Phone": "3165550100",
+                        "Sys_Provider_ID": 209001,
+                        "PrimarySpecialtyID": "GD",
+                        "PrimarySpecialty": "GENERAL DENTISTRY",
+                        "NetworkName": "Freedom Network Dental",
+                        "Degree": "DDS",
+                    }
+                ],
+            )
+            dental_entries = [dental_row, dental_row] if slice_key in self._dense_slices else [dental_row]
+            return json.dumps(dental_entries).encode("utf-8")
         if last_or_facility_name not in {"", "P"}:
             return b"[]"
-        return json.dumps([_sample_row()]).encode("utf-8")
+        medical_row = _sample_row()
+        medical_entries = [medical_row, medical_row] if slice_key in self._dense_slices else [medical_row]
+        return json.dumps(medical_entries).encode("utf-8")
 
     def transport_snapshot(self):
         return {"origin_requests": self.origin_requests, "is_proxied": False}
@@ -444,11 +461,12 @@ async def test_http_transport_proxy_revalidates_after_pacing_and_releases_slot()
 
 @pytest.mark.asyncio
 async def test_capture_subdivision_and_mid_sweep_resume(tmp_path):
-    """Verify automatic slice subdivision on timeout and resumable SQLite mid-sweep continuation."""
+    """Verify default batched specialty bisection on timeout, single-specialty guard, and SQLite resume."""
+    assert PhpkcCaptureOptions().include_blank_specialty_fallback is False
     artifact_root = tmp_path / "artifacts"
     subset_specs = (NETWORK_SPECS[0], NETWORK_SPECS[4])
 
-    failing_transport = _StubPhpkcTransport(fail_after_slices=2, oversize_key="PHP|kc|ARNP|*")
+    failing_transport = _StubPhpkcTransport(fail_after_slices=2, oversize_key="PHP|kc|ARNP,CARD,FM,IM|*")
     with pytest.raises(PhpkcDirectoryError, match="phpkc_directory_transport_failed"):
         await capture_phpkc_directory(
             directory=SimpleNamespace(db=None),
@@ -457,12 +475,13 @@ async def test_capture_subdivision_and_mid_sweep_resume(tmp_path):
                 artifact_root=artifact_root,
                 transport_factory=lambda *_a, **_kw: failing_transport,
                 network_specs=subset_specs,
-                include_blank_specialty_fallback=False,
                 check_regional_anchors=False,
                 npi_resolver=_stub_npi_resolver,
             ),
         )
-    assert "PHP|kc|ARNP|*" in failing_transport.seen_slices
+    assert "PHP|kc|ARNP,CARD,FM,IM|*" in failing_transport.seen_slices
+    assert ("PHP|kc|ARNP,CARD,FM,IM|*", True) in failing_transport.seen_subdivide_flags
+    assert ("DNTL|kc|GD|*", False) in failing_transport.seen_subdivide_flags
 
     resuming_transport = _StubPhpkcTransport()
     completed = await capture_phpkc_directory(
@@ -473,15 +492,65 @@ async def test_capture_subdivision_and_mid_sweep_resume(tmp_path):
             artifact_root=artifact_root,
             transport_factory=lambda *_a, **_kw: resuming_transport,
             network_specs=subset_specs,
-            include_blank_specialty_fallback=False,
             check_regional_anchors=False,
             npi_resolver=_stub_npi_resolver,
         ),
     )
-    assert "PHP|kc|ARNP|*" not in resuming_transport.seen_slices
+    assert "PHP|kc|ARNP,CARD,FM,IM|*" not in resuming_transport.seen_slices
+    assert "PHP|kc|FM,IM|*" in resuming_transport.seen_slices
     assert completed.proof["slice_counts"]["subdivided"] == 1
     assert completed.resource_counts["Practitioner"] == 2
     assert len(list(completed.iter_resources())) == sum(completed.resource_counts.values())
+
+
+@pytest.mark.asyncio
+async def test_capture_batched_threshold_bisection_and_gentle_proxy_slots(tmp_path):
+    """Verify threshold bisection splits multi-specialty batches and proxy slots stay origin-safe."""
+    proxy_pool = _FakeProxyPoolBinding([f"egress-{idx:02d}" for idx in range(50)])
+    proxied = PhpkcHTTPTransport(_FakeSession([]), proxy_pool, overrides_by_key={"min_interval": 0.0})
+    assert proxied.recommended_concurrency == 6
+    assert proxied.slots.limit == 3
+
+    threshold_transport = _StubPhpkcTransport(
+        dense_slices={"PHP|kc|ARNP,CARD,FM,IM|*", "PHP|kc|ARNP,CARD|*", "PHP|kc|FM,IM|*"}
+    )
+    threshold_completed = await capture_phpkc_directory(
+        directory=SimpleNamespace(db=None),
+        root_run_id="root-phpkc-threshold",
+        options=PhpkcCaptureOptions(
+            artifact_root=tmp_path / "artifacts",
+            transport_factory=lambda *_a, **_kw: threshold_transport,
+            network_specs=(NETWORK_SPECS[0],),
+            check_regional_anchors=False,
+            subdivide_row_threshold=2,
+            npi_resolver=_stub_npi_resolver,
+        ),
+    )
+    assert threshold_completed.proof["slice_counts"]["subdivided"] == 3
+    assert threshold_completed.proof["slice_counts"]["done"] == 4
+    assert ("PHP|kc|ARNP|*", False) in threshold_transport.seen_subdivide_flags
+
+
+@pytest.mark.asyncio
+async def test_capture_single_specialty_over_threshold_prefix_subdivision(tmp_path):
+    """Verify a single-specialty slice at or above subdivide_threshold refines via name prefixes."""
+    transport = _StubPhpkcTransport(dense_slices={"DNTL|kc|GD|*"})
+    completed = await capture_phpkc_directory(
+        directory=SimpleNamespace(db=None),
+        root_run_id="root-phpkc-single-spec-threshold",
+        options=PhpkcCaptureOptions(
+            artifact_root=tmp_path / "artifacts",
+            transport_factory=lambda *_a, **_kw: transport,
+            network_specs=(NETWORK_SPECS[4],),
+            check_regional_anchors=False,
+            subdivide_row_threshold=2,
+            npi_resolver=_stub_npi_resolver,
+        ),
+    )
+    assert completed.proof["slice_counts"]["subdivided"] == 1
+    assert completed.proof["slice_counts"]["done"] == 36
+    assert "DNTL|kc|GD|D" in transport.seen_slices
+    assert completed.resource_counts["Practitioner"] == 1
 
 
 @pytest.mark.asyncio

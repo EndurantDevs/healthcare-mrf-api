@@ -31,12 +31,12 @@ from process.phpkc_directory_contract import (
 )
 from process.vsp_directory_http import retry_delay
 
-PROXY_MAX_CONCURRENCY = 50
-PROXY_INITIAL_CONCURRENCY = 25
-PROXY_MAX_RPS = 40.0
+PROXY_MAX_CONCURRENCY = 6
+PROXY_INITIAL_CONCURRENCY = 3
+PROXY_MAX_RPS = 4.0
 PROXY_RATE_PER_SLOT = 1.0
-DIRECT_MAX_CONCURRENCY = 4
-DIRECT_MAX_RPS = 4.0
+DIRECT_MAX_CONCURRENCY = 3
+DIRECT_MAX_RPS = 3.0
 PROXY_403_COOLDOWN_SECONDS = 300.0
 PROXY_429_COOLDOWN_SECONDS = 60.0
 
@@ -554,6 +554,7 @@ class PhpkcHTTPTransport:
         last_or_facility_name: str,
         anchor: Any,
         slice_key: str,
+        allow_timeout_subdivide: bool = True,
     ) -> bytes:
         """Fetch one Home/ProviderSearchX query slice."""
         body_by_field = build_search_request_body(
@@ -567,5 +568,5 @@ class PhpkcHTTPTransport:
             PROVIDER_SEARCH_URL,
             body_by_field,
             cursor_key=f"slice:{slice_key}",
-            allow_timeout_subdivide=True,
+            allow_timeout_subdivide=allow_timeout_subdivide,
         )

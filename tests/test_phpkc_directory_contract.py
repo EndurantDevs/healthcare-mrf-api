@@ -213,6 +213,10 @@ def test_parse_specialty_list_and_search_responses():
         ("GD", "General Dentistry")
     ]
 
+    comma_spec_bytes = json.dumps([{"SpecialtyID": "GD,ORTH", "SpecialtyName": "Invalid"}]).encode("utf-8")
+    with pytest.raises(PhpkcDirectoryError, match="phpkc_directory_specialty_entry_invalid"):
+        parse_specialty_list_response(comma_spec_bytes)
+
     nucc_row = _sample_row(clinic={"Address1": "363L00000X", "Address2": "", "Address3": ""})
     parsed = parse_search_entry(nucc_row, directory_id="PHP")
     assert parsed.clinic.street_1 == ""
