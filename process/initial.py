@@ -58,7 +58,7 @@ from process.ext.address_canon import (
     stamp_address_keys,
 )
 from process.ext.address_fast import canonicalize_batch as canonicalize_address_batch
-from process.ext.archive import unzip
+from process.ext.archive import unzip, unzip_plan_csv
 from process.ext.contact_canon import canonicalize_batch as canonicalize_contact_batch
 from process.ext.utils import (
     download_it_and_save,
@@ -2879,12 +2879,7 @@ async def _read_unknown_federal_attribute_file(source_url, plans_by_key, issuers
     with tempfile.TemporaryDirectory() as tmpdirname:
         archive_path = str(PurePath(str(tmpdirname), "attr.csv.zip"))
         await download_it_and_save(source_url, archive_path)
-        try:
-            await unzip(archive_path, tmpdirname)
-        except Exception as exc:
-            logger.debug("Fallback unzip for %s: %s", archive_path, exc)
-            with zipfile.ZipFile(archive_path, "r") as zip_ref:
-                zip_ref.extractall(tmpdirname)
+        await unzip_plan_csv(archive_path, tmpdirname)
         csv_path = glob.glob(f"{tmpdirname}/*.csv")[0]
         async with async_text_open(csv_path, "r", encoding="utf-8-sig", newline="") as stream:
             async for attribute_row in AsyncDictReader(stream, delimiter=","):
@@ -2968,12 +2963,7 @@ async def _read_unknown_state_attribute_file(source_url, plans_by_key, issuers_b
     with tempfile.TemporaryDirectory() as tmpdirname:
         archive_path = str(PurePath(str(tmpdirname), "attr.csv.zip"))
         await download_it_and_save(source_url, archive_path)
-        try:
-            await unzip(archive_path, tmpdirname)
-        except Exception as exc:
-            logger.debug("Fallback unzip for state attributes %s: %s", archive_path, exc)
-            with zipfile.ZipFile(archive_path, "r") as zip_ref:
-                zip_ref.extractall(tmpdirname)
+        await unzip_plan_csv(archive_path, tmpdirname, state=True)
         csv_files = glob.glob(f"{tmpdirname}/*Plans*.csv")
         csv_path = csv_files[0] if csv_files else glob.glob(f"{tmpdirname}/*.csv")[0]
         field_name_map = await _state_attribute_field_name_map(csv_path)
@@ -3138,12 +3128,7 @@ async def init_file(ctx, task=None):
             tmp_filename = _transparency_zip_path(tmpdirname, file_idx, file)
             await download_it_and_save(file["url"], tmp_filename)
 
-            try:
-                await unzip(tmp_filename, tmpdirname)
-            except Exception as exc:
-                logger.debug("Fallback unzip for transparency file %s: %s", tmp_filename, exc)
-                with zipfile.ZipFile(tmp_filename, "r") as zip_ref:
-                    zip_ref.extractall(tmpdirname)
+            await unzip(tmp_filename, tmpdirname)
 
             tmp_filename = glob.glob(f"{tmpdirname}/*.xlsx")[0]
             xls_file = read_mrf_workbook(tmp_filename)
@@ -3237,12 +3222,7 @@ async def init_file(ctx, task=None):
             zip_name = f"mrf_puf_{url_idx}.zip"
             zip_path = str(PurePath(str(tmpdirname), zip_name))
             await download_it_and_save(source_url, zip_path)
-            try:
-                await unzip(zip_path, tmpdirname)
-            except Exception as exc:
-                logger.debug("Fallback unzip for MRF file %s: %s", zip_path, exc)
-                with zipfile.ZipFile(zip_path, "r") as zip_ref:
-                    zip_ref.extractall(tmpdirname)
+            await unzip(zip_path, tmpdirname)
 
             extracted_files = glob.glob(f"{tmpdirname}/*.xlsx")
             if not extracted_files:

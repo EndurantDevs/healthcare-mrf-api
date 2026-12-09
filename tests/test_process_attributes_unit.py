@@ -1,12 +1,12 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-import json
-import importlib
 import datetime
-from contextlib import asynccontextmanager
+import importlib
+import json
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,15 +16,15 @@ process_attributes = importlib.import_module("process.attributes")
 from tests.process_attributes_unit_support import (
     _AsyncFileContext,
     _AsyncRows,
+    _benefit_row,
     _EmptyIndexAttributeModel,
     _IndexedAttributeModel,
-    _OtherPlainAttributeModel,
-    _PlainAttributeModel,
-    _benefit_row,
     _install_csv_rows,
     _install_download_pipeline,
     _install_shutdown_database_fakes,
     _install_shutdown_model_fakes,
+    _OtherPlainAttributeModel,
+    _PlainAttributeModel,
     _price_row,
 )
 
@@ -150,9 +150,7 @@ async def test_shutdown_skips_missing_import_tables(monkeypatch):
     }
     await process_attributes.shutdown(shutdown_context_map)
 
-    status_statements = [
-        call.args[0] for call in status_mock.await_args_list if call.args
-    ]
+    status_statements = [call.args[0] for call in status_mock.await_args_list if call.args]
     assert status_mock.await_count == 0
     assert all("CREATE INDEX" not in sql for sql in status_statements)
     assert ddl_mock.await_count == 0
@@ -198,33 +196,8 @@ async def test_inline_attribute_redis_dispatches_and_rejects_unknown(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_safe_unzip_uses_native_and_fallback_extractors(monkeypatch):
-    unzip_mock = AsyncMock()
-    monkeypatch.setattr(process_attributes, "unzip", unzip_mock)
-    await process_attributes._safe_unzip("good.zip", "/tmp/good")
-    unzip_mock.assert_awaited_once()
-
-    unzip_mock.reset_mock(side_effect=True)
-    unzip_mock.side_effect = ValueError("invalid archive")
-    archive = MagicMock()
-    archive_context = MagicMock()
-    archive_context.__enter__.return_value = archive
-    monkeypatch.setattr(
-        process_attributes.zipfile,
-        "ZipFile",
-        MagicMock(return_value=archive_context),
-    )
-
-    await process_attributes._safe_unzip("fallback.zip", "/tmp/fallback")
-
-    archive.extractall.assert_called_once_with("/tmp/fallback")
-
-
-@pytest.mark.asyncio
 async def test_prepare_attribute_tables_is_idempotent(monkeypatch):
-    monkeypatch.setitem(
-        process_attributes._TABLE_STATE_BY_KEY, "is_prepared", False
-    )
+    monkeypatch.setitem(process_attributes._TABLE_STATE_BY_KEY, "is_prepared", False)
     monkeypatch.setattr(process_attributes, "ensure_database", AsyncMock())
     monkeypatch.setattr(
         process_attributes,
@@ -255,13 +228,9 @@ async def test_prepare_attribute_tables_is_idempotent(monkeypatch):
         "context": {"test_mode": True},
     }
 
-    await process_attributes._prepare_attribute_tables(
-        preparation_context_map
-    )
+    await process_attributes._prepare_attribute_tables(preparation_context_map)
     first_status_count = status_mock.await_count
-    await process_attributes._prepare_attribute_tables(
-        preparation_context_map
-    )
+    await process_attributes._prepare_attribute_tables(preparation_context_map)
 
     assert preparation_context_map["context"]["tables_prepared"] is True
     assert create_mock.await_count == 4

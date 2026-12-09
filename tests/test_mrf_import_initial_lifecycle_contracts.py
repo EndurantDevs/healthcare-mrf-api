@@ -22,9 +22,9 @@ def _catalog_csv(rows):
     return "\ufeff" + stream.getvalue()
 
 
-def _catalog_zip(members):
+def _catalog_zip(members, *, compression=zipfile.ZIP_STORED):
     stream = io.BytesIO()
-    with zipfile.ZipFile(stream, "w") as archive:
+    with zipfile.ZipFile(stream, "w", compression=compression) as archive:
         for name, content in members.items():
             archive.writestr(name, content)
     return stream.getvalue()
@@ -547,9 +547,7 @@ async def test_chunk_handoff_skips_ineligible_or_unsplittable_files(
 
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.asyncio
-async def test_federal_attribute_archive_merges_identities_without_overwriting_duplicates(
-    monkeypatch, catalog_archives, fallback
-):
+async def test_federal_attribute_archive_merges_identities_without_overwriting_duplicates(catalog_archives, fallback):
     archive_by_url, downloads = catalog_archives
     url = "https://data.example.invalid/federal.zip"
     attribute_rows = [
@@ -561,9 +559,10 @@ async def test_federal_attribute_archive_merges_identities_without_overwriting_d
             StandardComponentId="34567CC0000001", IssuerId="34567", IssuerMarketPlaceMarketingName=" "
         ),
     ]
-    archive_by_url[url] = _catalog_zip({"attributes.csv": _catalog_csv(attribute_rows)})
-    if fallback:
-        monkeypatch.setattr(initial, "unzip", AsyncMock(side_effect=OSError("synthetic extraction failure")))
+    archive_by_url[url] = _catalog_zip(
+        {"attributes.csv": _catalog_csv(attribute_rows)},
+        compression=zipfile.ZIP_BZIP2 if fallback else zipfile.ZIP_STORED,
+    )
     plans, issuers = {}, {}
 
     await initial._read_unknown_federal_attribute_file(url, plans, issuers)
@@ -595,7 +594,7 @@ async def test_federal_attribute_archive_merges_identities_without_overwriting_d
 @pytest.mark.parametrize(("preferred_name", "row_limit"), [(True, None), (False, 2)])
 @pytest.mark.asyncio
 async def test_state_attribute_archive_selects_csv_and_counts_only_new_identities(
-    monkeypatch, catalog_archives, preferred_name, row_limit
+    catalog_archives, preferred_name, row_limit
 ):
     archive_by_url, downloads = catalog_archives
     url = "https://data.example.invalid/state.zip"
@@ -608,9 +607,9 @@ async def test_state_attribute_archive_selects_csv_and_counts_only_new_identitie
     content_by_name = {"StatePlans.csv" if preferred_name else "attributes.csv": _catalog_csv(attribute_rows)}
     if preferred_name:
         content_by_name["ignored.csv"] = "not,a,plan\n"
-    else:
-        monkeypatch.setattr(initial, "unzip", AsyncMock(side_effect=OSError("synthetic extraction failure")))
-    archive_by_url[url] = _catalog_zip(content_by_name)
+    archive_by_url[url] = _catalog_zip(
+        content_by_name, compression=zipfile.ZIP_STORED if preferred_name else zipfile.ZIP_BZIP2
+    )
     plans, issuers = {}, {}
 
     count = await initial._read_unknown_state_attribute_file(url, plans, issuers, 1, row_limit)
@@ -636,6 +635,17 @@ async def test_state_attribute_archive_selects_csv_and_counts_only_new_identitie
     if row_limit is None:
         assert issuers[34567]["issuer_name"] == "34567"
     assert all(not directory.exists() for _, directory in downloads)
+
+
+@pytest.mark.asyncio
+async def test_state_reader_propagates_archive_rejection(monkeypatch, catalog_archives):
+    archive_by_url, downloads = catalog_archives
+    url = "https://data.example.invalid/state.zip"
+    archive_by_url[url] = _catalog_zip({"Plans.csv": _catalog_csv([_state_attribute_row()])})
+    monkeypatch.setattr(initial, "unzip_plan_csv", AsyncMock(side_effect=ValueError("archive rejected")))
+    with pytest.raises(ValueError, match="archive rejected"):
+        await initial._read_unknown_state_attribute_file(url, {}, {}, 0, None)
+    assert not downloads[0][1].exists()
 
 
 @pytest.mark.parametrize("test_mode", [False, True])
