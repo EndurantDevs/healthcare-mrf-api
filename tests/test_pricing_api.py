@@ -1438,6 +1438,7 @@ async def test_group_plan_exact_zip_total_counts_local_members_without_paging(mo
     assert "SELECT DISTINCT addr.npi" in count_sql
     assert "CROSS JOIN LATERAL" in count_sql and "AND gm.npi = local.npi" in count_sql
     assert "COALESCE(addr.zip5, LEFT(COALESCE(addr.postal_code, ''), 5)) = ANY(:location_zips)" in count_sql
+    assert "AND (addr.zip5 = ANY(:location_zips) OR addr.zip5 IS NULL)" in count_sql
     assert params["location_zips"] == [zip5]
     assert "LIMIT 1" in count_sql and ":limit" not in count_sql
     assert ":cursor_npi" not in count_sql

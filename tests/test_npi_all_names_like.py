@@ -1478,6 +1478,7 @@ async def test_get_all_unified_pages_distinct_npis_and_uses_zip5(monkeypatch):
     assert "c.type IN" in page_sql
     assert all(f"'{location_type}'" in page_sql for location_type in ("primary", "secondary", "practice", "site"))
     assert "COALESCE(c.zip5, LEFT(COALESCE(c.postal_code, ''), 5)) = :zip_code" in page_sql
+    assert "AND (c.zip5 = :zip_code OR c.zip5 IS NULL)" in page_sql
     assert "phone_candidates AS MATERIALIZED" in page_sql
     assert "provider_directory_address_overlay AS overlay" in page_sql
     assert "provider_directory_endpoint_dataset AS dataset" in page_sql
@@ -1528,6 +1529,7 @@ async def test_get_all_compact_zip_exact_count_uses_indexed_office_scope(monkeyp
     count_sql, params = next((sql, params) for sql, params in conn.sql_calls if "SELECT COUNT(DISTINCT" in sql)
     assert indexed != ordinary and indexed in count_sql
     assert "COALESCE(c.zip5, LEFT(COALESCE(c.postal_code, ''), 5)) = :zip_code" in count_sql
+    assert "AND (c.zip5 = :zip_code OR c.zip5 IS NULL)" in count_sql
     assert params["_canonical_network_ids"] == [7, 42]
     assert params["zip_code"] == "60601"
     if not count_only:
