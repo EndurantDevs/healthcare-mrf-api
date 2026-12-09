@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime
 import importlib
 import json
@@ -818,9 +819,10 @@ async def test_centene_partition_runner_fails_1ms_burst_when_page_budget_exhaust
 
 
 @pytest.mark.asyncio
-async def test_centene_partition_runner_wide_single_attempt_and_distinct_observations():
+async def test_centene_partition_runner_wide_single_attempt_and_distinct_observations(monkeypatch):
     """Use single-attempt fetch for wide windows and preserve newer observations of committed IDs."""
     centene_partition.clear_runtimes()
+    monkeypatch.setattr(centene, "partition_concurrency", lambda: 1)
     window_start_ms = centene.parse_last_updated_ms("2026-12-01T00:00:00.000Z")
     assert window_start_ms is not None
     window_end_ms = window_start_ms + 120_000
@@ -848,8 +850,11 @@ async def test_centene_partition_runner_wide_single_attempt_and_distinct_observa
     checkpoint_records: list[dict[str, Any]] = []
     fake_dir = _make_fake_directory(_fake_retryable, checkpoint_records)
     fake_dir._fetch_source_json_once = _fake_once
-    request = _make_partition_request(
-        "Organization", directory.ProviderDirectoryOrganization, window_start_ms, window_end_ms, run_id="run-obs"
+    request = dataclasses.replace(
+        _make_partition_request(
+            "Organization", directory.ProviderDirectoryOrganization, window_start_ms, window_end_ms, run_id="run-obs"
+        ),
+        row_batch_size=1,
     )
     fetch_result = await centene_partition.CentenePartitionRunner(fake_dir, request).fetch_partitioned_rows()
     assert fetch_result.complete is True
@@ -1150,3 +1155,108 @@ def test_centene_route_accepts_dedicated_proxy_pool_binding():
         "example-centene-pool-secret",
     )
     assert "example-centene-pool-secret" in worker_routes._route_proxy_secrets(route_by_field)
+
+
+def _org_with_source(resource_id: str, last_updated: str, name: str, source_tag: str) -> dict[str, Any]:
+    return {
+        **_synthetic_org(resource_id, last_updated, name=name),
+        "meta": {"lastUpdated": last_updated, "source": source_tag},
+    }
+
+
+@pytest.mark.asyncio
+async def test_centene_coalesces_multi_feed_duplicate_resource_ids_within_flush_batch():
+    """Keep the newest observation per resource_id within one flush batch to avoid semantic payload conflicts."""
+    centene_partition.clear_runtimes()
+    window_start_ms = 1_767_999_600_000
+    window_end_ms = window_start_ms + 3_600_000
+    org_records = (
+        _org_with_source("10236", "2026-01-09T23:18:08.552+00:00", "Example Network", "FEED_A"),
+        _org_with_source("10237", "2026-01-09T23:20:00.000+00:00", "Second Network", "FEED_A"),
+        _org_with_source("10236", "2026-01-09T23:23:40.444+00:00", "Example Network", "FEED_B"),
+    )
+    persisted_batches: list[list[dict[str, Any]]] = []
+
+    async def _fetch_feed_dups(_src: Any, url: str, *, timeout: int):
+        del timeout
+        ge_ms, lt_ms = _parse_window_bounds(url)
+        matched_orgs = [
+            org
+            for org in org_records
+            if ge_ms <= (centene.parse_last_updated_ms(org["meta"]["lastUpdated"]) or -1) < lt_ms
+        ]
+        return 200, _bundle(url, matched_orgs), None, 5
+
+    async def _strict_batch_handler(model: type, batch_rows: list[dict[str, Any]]) -> int:
+        prepared_rows = directory._endpoint_dataset_resource_rows(
+            model,
+            batch_rows,
+            dataset_id="pdds_centene_batch_test",
+            resource_hash_contract=directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+        )
+        persisted_batches.append(prepared_rows)
+        return len(prepared_rows)
+
+    request = dataclasses.replace(
+        _make_partition_request(
+            "Organization",
+            directory.ProviderDirectoryOrganization,
+            window_start_ms,
+            window_end_ms,
+            run_id="run-multi-feed-coalesce",
+            row_batch_handler=_strict_batch_handler,
+        ),
+        retain_rows=False,
+    )
+    runner = centene_partition.CentenePartitionRunner(_make_fake_directory(_fetch_feed_dups, []), request)
+    coalesced_rows, _digests = runner._coalesce_batch_rows(
+        [
+            {"resource_id": "10236", "fhir_meta": {"lastUpdated": "2026-01-09T23:23:40.444+00:00", "source": "FEED_B"}},
+            {"resource_id": "10236", "fhir_meta": {"lastUpdated": "2026-01-09T23:18:08.552+00:00", "source": "FEED_A"}},
+        ]
+    )
+    assert len(coalesced_rows) == 1 and coalesced_rows[0]["fhir_meta"]["source"] == "FEED_B"
+
+    fetch_result = await runner.fetch_partitioned_rows()
+    assert fetch_result.complete is True and len(persisted_batches) == 1
+    payload_by_id = {entry["resource_id"]: entry["payload_json"] for entry in persisted_batches[0]}
+    assert sorted(payload_by_id) == ["10236", "10237"]
+    assert payload_by_id["10236"]["fhir_meta"] == {"lastUpdated": "2026-01-09T23:23:40.444+00:00", "source": "FEED_B"}
+
+
+@pytest.mark.asyncio
+async def test_centene_repair_round_deduplicates_repeated_missing_keys():
+    """Fetch and persist each (resource_type, resource_id) once even when repeated in missing_keys."""
+    fetched_urls: list[str] = []
+    persisted_ids: list[str] = []
+
+    async def _fake_fetch(_src: Any, url: str, *, timeout: int):
+        del timeout
+        fetched_urls.append(url)
+        return 200, _synthetic_org("org-dup", "2026-12-07T00:00:00.000Z"), None, 5
+
+    async def _persist(_model: Any, batch_rows: list[dict[str, Any]]) -> int:
+        persisted_ids.extend(row["resource_id"] for row in batch_rows)
+        return len(batch_rows)
+
+    fake_dir = SimpleNamespace(
+        _fetch_source_json=_fake_fetch,
+        _is_transient_source_fetch_failure=lambda *_a: False,
+        _rest_bundle_acquisition=directory._rest_bundle_acquisition,
+        parse_fhir_resource=directory.parse_fhir_resource,
+    )
+    counts_by_type = {"Organization": centene.Counter()}
+    failed_keys = await centene._run_repair_round(
+        fake_dir,
+        _centene_source_record(),
+        _persist,
+        [("Organization", "org-dup"), ("Organization", "org-dup")],
+        counts_by_type,
+        gate=centene._IsolatedConcurrencyGate(2),
+        timeout=30,
+        run_id="run-repair-dedup",
+    )
+    assert failed_keys == []
+    assert len(fetched_urls) == 1
+    assert persisted_ids == ["org-dup"]
+    assert counts_by_type["Organization"]["found"] == 1

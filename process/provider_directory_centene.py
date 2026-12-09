@@ -833,9 +833,12 @@ async def _run_repair_round(
     pending_by_model: dict[type, list[dict[str, Any]]] = {}
     flush_lock = asyncio.Lock()
     work_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+    seen_keys: set[tuple[str, str]] = set()
     for resource_type, resource_id in missing_keys:
-        if is_valid_id(resource_id):
-            work_queue.put_nowait((resource_type, resource_id))
+        key = (resource_type, resource_id)
+        if key not in seen_keys and is_valid_id(resource_id):
+            seen_keys.add(key)
+            work_queue.put_nowait(key)
 
     async def _flush_pending(*, is_forced: bool) -> None:
         for model, pending_rows in list(pending_by_model.items()):
