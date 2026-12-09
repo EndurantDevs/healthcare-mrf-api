@@ -159,7 +159,7 @@ async def _prepare_address_search(connection, copy_target, offices, slices, cont
         slice_ver,
         has_dict_network_ids=(slice_ver == 2),
     )
-    geo_search = await prepare_network_geo_search(connection, copy_target, layout)
+    geo_search = await prepare_network_geo_search(connection, copy_target, layout, control_schema=control_schema)
     network_stats = None
     if geo_search is not None and candidate is not None and is_independent_network_candidate(candidate):
         from process.network_stats import prepare_network_stats

@@ -15,9 +15,18 @@ from process.network_compact_layout import (
     replace_compact_layout_base,
     with_optional_address_county,
 )
+from process.network_geo_search_loo import (
+    copy_geo_search_with_loo_scores,
+)
+from process.network_geo_search_loo import (
+    network_loo_geo_insert_sql as network_loo_geo_insert_sql,
+)
+from process.network_geo_search_loo import (
+    network_loo_scores_update_sql as network_loo_scores_update_sql,
+)
 from process.network_index_catalog import index_catalog_statement
 from process.network_membership_copy import MembershipCopyTarget
-from process.network_phase_transactions import build_settings_scope, commit_phase, phase_savepoint, with_build_settings
+from process.network_phase_transactions import build_settings_scope, commit_phase, phase_savepoint
 
 TABLE = "network_geo_search"
 LEGACY_CONTRACT = "network_geo_search.postgres.v1"
@@ -488,7 +497,7 @@ async def _insert_single_artifact_projection(connection, target_schema, target_t
         await connection.execute(f"DROP TABLE IF EXISTS {net_agg}")
 
 
-async def _build_projection(connection, copy_target, layout, *, index_pool=None):
+async def _build_projection(connection, copy_target, layout, *, index_pool=None, control_schema=None):
     from process.registry_network_import_progress import network_publication_step
 
     await network_publication_step("Preparing geographic search")
@@ -512,20 +521,17 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None)
             inserted = await _insert_single_artifact_projection(connection, copy_target.schema_name, staged, layout)
         else:
             inserted = await _insert_projection(connection, staged, layout)
-    # The sort and index builds read no addresses; release the address locks first.
+    # Release long-held staged-insert address locks before the ordered copy and index builds.
     await commit_phase(connection)
-    # Store neighbouring offices on the same heap pages: a radius read then touches far fewer of them.
-    copied_status = await with_build_settings(
-        connection,
-        f"INSERT INTO {table} SELECT * FROM {staged} ORDER BY public.ST_GeoHash(geo::public.geometry),location_key",
-        extra_settings=(("work_mem", "2GB"),),
-    )
-    _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
-    await connection.execute(f"DROP TABLE {staged}")
     from process import network_phase_transactions as phases
 
     current_base = await phases.phase_address_heap(connection, layout.base)
-    await _apply_network_loo_scores(connection, table, current_base)
+    # Store neighbouring offices on the same heap pages and compute LOO scores inline to avoid heap bloat.
+    copied_status = await copy_geo_search_with_loo_scores(
+        connection, table, staged, current_base, control_schema=control_schema
+    )
+    _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
+    await connection.execute(f"DROP TABLE {staged}")
     if index_pool is None:
         await _build_geo_search_index(connection, table)
     else:
@@ -570,130 +576,6 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
     await network_publication_step("Building geographic search index", unit="index", done=5, total=5)
 
 
-def network_loo_scores_update_sql(
-    qualified_table: str,
-    base_address_table: str,
-    credit_table: str,
-    network_parent_map_cte: str,
-) -> str:
-    """Apply exact O(1) per-network leave-one-payer-out scores from persisted credits.
-
-    For each ``network_id`` in ``canonical_network_ids`` whose corporate parent has a
-    persisted ``pos_logit`` in ``npi_building_payer_credit``, subtracts that parent's
-    positive vote (plus ``-1.50`` when removing it leaves zero corroboration/anchors)
-    so no payer corroborates its own directory listings.
-    """
-    loo_score_sql = (
-        "FLOOR(100.0 / (1.0 + exp(-GREATEST(-15.0, LEAST(15.0, "
-        "a.global_logit - c.pos_logit "
-        "- CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1 "
-        "AND (COALESCE(a.address_source_mask, 0) & 4) = 0 "
-        "AND NOT (LOWER(COALESCE(a.type, '')) = 'primary' "
-        "AND (COALESCE(a.address_source_mask, 0) & 1) <> 0) "
-        "THEN 1.50 ELSE 0.0 END)))) + 0.5)::int"
-    )
-    return f"""
-    WITH {network_parent_map_cte},
-    per_row AS (
-        SELECT
-            g.location_key,
-            array_agg(
-                LEAST(100, GREATEST(0,
-                    CASE
-                        WHEN c.pos_logit IS NULL THEN COALESCE(g.confidence_score, 0)::int
-                        WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0
-                        WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' THEN LEAST(10, {loo_score_sql})
-                        ELSE {loo_score_sql}
-                    END
-                ))::smallint ORDER BY u.ord
-            ) AS scores
-          FROM {qualified_table} AS g
-          JOIN ONLY {base_address_table} AS a ON a.location_key = g.location_key
-          CROSS JOIN LATERAL unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)
-          LEFT JOIN network_parent_map AS npm ON npm.network_id = u.network_id
-          LEFT JOIN {credit_table} AS c
-            ON c.npi = COALESCE(a.npi, a.inferred_npi)
-           AND c.building_key = a.building_key
-           AND c.parent_key = npm.parent_key
-         WHERE a.global_logit IS NOT NULL
-           AND a.building_key IS NOT NULL
-         GROUP BY g.location_key
-    )
-    UPDATE {qualified_table} AS g
-       SET network_scores = p.scores,
-           max_network_score = (SELECT MAX(s) FROM unnest(p.scores) AS s)::smallint
-      FROM per_row AS p
-     WHERE g.location_key = p.location_key;
-    """
-
-
-async def _load_network_parent_map(connection, base_schema: str) -> dict[int, str]:
-    from process.address_corroboration_scoring import normalize_payer_parent_key
-
-    rows = await connection.fetch(
-        f"""
-        SELECT DISTINCT ON (b.network_id)
-            b.network_id,
-            b.source_id,
-            s.org_name,
-            s.api_base
-          FROM {base_schema}.registry_network_binding AS b
-          LEFT JOIN {base_schema}.provider_directory_source AS s ON s.source_id = b.source_id
-         WHERE NOT COALESCE(b.archived, false)
-           AND b.network_id IS NOT NULL
-         ORDER BY b.network_id, b.created_at DESC NULLS LAST, b.source_id
-        """
-    )
-    parent_by_network: dict[int, str] = {}
-    for row in rows:
-        parent_key = normalize_payer_parent_key(row["org_name"] or row["source_id"], row["api_base"], None)
-        if parent_key:
-            parent_by_network[int(row["network_id"])] = parent_key
-    return parent_by_network
-
-
-async def _apply_network_loo_scores(connection, qualified_table: str, base_relation: CompactAddressRelation) -> None:
-    """Apply per-network LOO score subtraction when V5 base columns and payer credits are present."""
-    base_qualified = _qualified(base_relation)
-    base_schema = compact_identifier(base_relation.schema_name)
-    credit_table = f"{base_schema}.npi_building_payer_credit"
-    has_loo_prerequisites = bool(
-        await connection.fetchval(
-            """
-            SELECT to_regclass($2::text) IS NOT NULL
-               AND to_regclass($3::text) IS NOT NULL
-               AND to_regclass($4::text) IS NOT NULL
-               AND (
-                   SELECT count(*) = 2
-                     FROM pg_attribute
-                    WHERE attrelid = to_regclass($1::text)
-                      AND attnum > 0
-                      AND NOT attisdropped
-                      AND attname IN ('global_logit', 'building_key')
-               )
-            """,
-            base_qualified,
-            credit_table,
-            f"{base_schema}.registry_network_binding",
-            f"{base_schema}.provider_directory_source",
-        )
-    )
-    if not has_loo_prerequisites or not bool(
-        await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {credit_table})")
-    ):
-        return
-    parent_by_network = await _load_network_parent_map(connection, base_schema)
-    if not parent_by_network:
-        return
-    values_sql = ", ".join(
-        f"({nid}::integer, '{pkey.replace(chr(39), chr(39) * 2)}'::text)"
-        for nid, pkey in sorted(parent_by_network.items())
-    )
-    cte_sql = f"network_parent_map(network_id, parent_key) AS (VALUES {values_sql})"
-    update_sql = network_loo_scores_update_sql(qualified_table, base_qualified, credit_table, cte_sql)
-    await with_build_settings(connection, update_sql, extra_settings=(("work_mem", "1GB"),))
-
-
 async def _has_v5_populated_scores(
     connection, qualified_table: str, base_relation: CompactAddressRelation, count: int
 ) -> bool:
@@ -718,7 +600,7 @@ async def _has_v5_populated_scores(
     )
 
 
-async def prepare_network_geo_search(connection, copy_target, layout, *, index_pool=None):
+async def prepare_network_geo_search(connection, copy_target, layout, *, index_pool=None, control_schema=None):
     """Build only inside the caller's frozen candidate transaction and original limits."""
     _require(type(copy_target) is MembershipCopyTarget and type(layout) is CompactNetworkLayout)
     _require(connection.is_in_transaction() and layout.ref_map.schema_name == copy_target.schema_name)
@@ -732,7 +614,9 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
         == {artifact.candidate_id for artifact in layout.artifacts}
     )
     async with phase_savepoint(connection):
-        count = await _build_projection(connection, copy_target, layout, index_pool=index_pool)
+        count = await _build_projection(
+            connection, copy_target, layout, index_pool=index_pool, control_schema=control_schema
+        )
         qualified_table = compact_identifier(copy_target.schema_name) + "." + TABLE
         indexes = await _index_records(connection, qualified_table)
         from process import network_phase_transactions as phases
