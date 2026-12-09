@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -27,7 +29,7 @@ from api.network_provider_read import (
 from api.plan_release_serving import normalize_plan_release_id
 from api.provider_geo_search import request_geo_search
 from api.provider_profile_snapshot import provider_directory_read_snapshot, provider_geo_read_snapshot
-from api.provider_search_sql import normalized_plan_release_id, plan_release_npi_scope
+from api.provider_search_sql import normalized_plan_release_id, plan_release_npi_scope, session_bind_cache_id
 from db.connection import has_reader_session
 
 _HEADERS = {"Cache-Control": "private, no-store"}
@@ -36,6 +38,73 @@ _SERVICE_TYPES_SQL = "('primary', 'secondary', 'practice', 'site')"
 _GEO_CENTER = "Geography(ST_MakePoint(CAST(:long AS double precision), CAST(:lat AS double precision)))"
 _GEO_RADIUS = "CAST(:radius_miles AS double precision) * 1609.34"
 _HEX64_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_SINGLE_SCOPE_PATTERN = re.compile(
+    r'^SELECT npi FROM ((?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)'
+    r'\.(?:"ptg2_v[34]_npi_scope"|ptg2_v[34]_npi_scope)) '
+    r"WHERE snapshot_key = ANY\(:plan_scope_snapshot_keys_0\)$"
+)
+_PLAN_MEMBER_COUNT_CACHE_TTL_SECONDS = 300.0
+_PLAN_MEMBER_COUNT_CACHE_MAX_ENTRIES = 512
+_PLAN_MEMBER_COUNT_CACHE: OrderedDict[tuple[int, str, int], tuple[float, int]] = OrderedDict()
+
+
+def clear_plan_member_count_cache() -> None:
+    """Clear the bounded in-process cache of immutable snapshot member counts."""
+    _PLAN_MEMBER_COUNT_CACHE.clear()
+
+
+def _single_snapshot_scope(plan_member_sql: str, plan_params: dict[str, Any]) -> tuple[str, int] | None:
+    """Return (table_sql, snapshot_key) when a release maps to one unique-indexed snapshot partition."""
+    match = _SINGLE_SCOPE_PATTERN.fullmatch(plan_member_sql.strip())
+    if match is None or set(plan_params) != {"plan_scope_snapshot_keys_0"}:
+        return None
+    keys = plan_params["plan_scope_snapshot_keys_0"]
+    if not isinstance(keys, (list, tuple)) or len(keys) != 1 or type(keys[0]) is not int:
+        return None
+    return match.group(1), keys[0]
+
+
+def _member_count_cache_get(bind_id: int | None, scope_table: str, snapshot_key: int) -> int | None:
+    if bind_id is None:
+        return None
+    key = (bind_id, scope_table, snapshot_key)
+    entry = _PLAN_MEMBER_COUNT_CACHE.get(key)
+    if entry is None:
+        return None
+    cached_at, count = entry
+    if (time.monotonic() - cached_at) > _PLAN_MEMBER_COUNT_CACHE_TTL_SECONDS:
+        _PLAN_MEMBER_COUNT_CACHE.pop(key, None)
+        return None
+    _PLAN_MEMBER_COUNT_CACHE.move_to_end(key)
+    return count
+
+
+def _member_count_cache_set(bind_id: int | None, scope_table: str, snapshot_key: int, count: int) -> None:
+    if bind_id is None:
+        return
+    key = (bind_id, scope_table, snapshot_key)
+    _PLAN_MEMBER_COUNT_CACHE[key] = (time.monotonic(), count)
+    _PLAN_MEMBER_COUNT_CACHE.move_to_end(key)
+    while len(_PLAN_MEMBER_COUNT_CACHE) > _PLAN_MEMBER_COUNT_CACHE_MAX_ENTRIES:
+        _PLAN_MEMBER_COUNT_CACHE.popitem(last=False)
+
+
+def detail_cache_hit_response(cached_body: bytes, plan_release_id: str | None):
+    """Return a cached provider detail response while preserving plan-scoped no-store headers."""
+    headers = dict(_HEADERS) if plan_release_id is not None else None
+    return response.raw(cached_body, content_type="application/json", headers=headers)
+
+
+def _is_unfiltered_plan_page(query: PlanMemberQuery) -> bool:
+    """Return whether a member page needs no office-level filter predicates."""
+    return query.membership_level == "provider" or (
+        query.location_id is None
+        and not query.is_spatial
+        and query.min_address_sources == 0
+        and query.min_address_score == 0
+    )
+
+
 _TEXT_LIMITS = {
     "display_name": 512,
     "first_line": 512,
@@ -350,12 +419,7 @@ def _page_npis_sql(
          WHERE npi IS NOT NULL
          ORDER BY npi
     )"""
-    if query.membership_level == "provider" or (
-        query.location_id is None
-        and not query.is_spatial
-        and query.min_address_sources == 0
-        and query.min_address_score == 0
-    ):
+    if _is_unfiltered_plan_page(query):
         return f"""
         WITH {plan_cte}
         SELECT (SELECT COUNT(*) FROM plan_members) AS total_count,
@@ -382,7 +446,7 @@ def _page_npis_sql(
     WITH {plan_cte},
     matched_npis AS MATERIALIZED (
         SELECT pm.npi
-          FROM (SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm
+          FROM plan_members AS pm
          WHERE EXISTS (
              SELECT 1
                FROM {address_table} AS c
@@ -495,6 +559,34 @@ async def _plan_member_snapshot(request: Any, *, is_spatial: bool):
         yield session, None
 
 
+async def _read_single_snapshot_page_summary(
+    session: Any,
+    query: PlanMemberQuery,
+    scope_table: str,
+    snapshot_key: int,
+) -> tuple[int, list[int]]:
+    """Use the unique (snapshot_key, npi) index for unfiltered single-snapshot paging."""
+    bind_id = session_bind_cache_id(session)
+    cached_count = _member_count_cache_get(bind_id, scope_table, snapshot_key)
+    params_by_name = {"single_snapshot_key": snapshot_key, "limit": query.limit, "offset": query.offset}
+    if cached_count is not None:
+        page_sql = (
+            f"SELECT ARRAY(SELECT npi FROM {scope_table} WHERE snapshot_key = :single_snapshot_key "
+            "ORDER BY npi LIMIT :limit OFFSET :offset) AS page_npis"
+        )
+        summary = (await session.execute(text(page_sql), params_by_name)).mappings().one()
+        return cached_count, [int(npi_value) for npi_value in (summary["page_npis"] or ())]
+    page_sql = (
+        f"SELECT (SELECT COUNT(*) FROM {scope_table} WHERE snapshot_key = :single_snapshot_key) AS total_count, "
+        f"ARRAY(SELECT npi FROM {scope_table} WHERE snapshot_key = :single_snapshot_key "
+        "ORDER BY npi LIMIT :limit OFFSET :offset) AS page_npis"
+    )
+    summary = (await session.execute(text(page_sql), params_by_name)).mappings().one()
+    total_count = int(summary["total_count"] or 0)
+    _member_count_cache_set(bind_id, scope_table, snapshot_key, total_count)
+    return total_count, [int(npi_value) for npi_value in (summary["page_npis"] or ())]
+
+
 async def read_plan_member_page(
     session: Any,
     query: PlanMemberQuery,
@@ -507,10 +599,16 @@ async def read_plan_member_page(
     if plan_member_sql is None:
         raise PlanMemberUnavailable("plan release scope is unavailable")
     params_by_name = _office_query_params(query, plan_params)
-    page_sql = _page_npis_sql(query, plan_member_sql, address_table, geo_search)
-    summary = (await session.execute(text(page_sql), params_by_name)).mappings().one()
-    total_count = int(summary["total_count"] or 0)
-    page_npis = [int(npi_value) for npi_value in (summary["page_npis"] or ())]
+    single_scope = _single_snapshot_scope(plan_member_sql, plan_params) if _is_unfiltered_plan_page(query) else None
+    if single_scope is not None:
+        total_count, page_npis = await _read_single_snapshot_page_summary(
+            session, query, single_scope[0], single_scope[1]
+        )
+    else:
+        page_sql = _page_npis_sql(query, plan_member_sql, address_table, geo_search)
+        summary = (await session.execute(text(page_sql), params_by_name)).mappings().one()
+        total_count = int(summary["total_count"] or 0)
+        page_npis = [int(npi_value) for npi_value in (summary["page_npis"] or ())]
     if query.membership_level == "provider":
         return {
             "membership_level": "provider",
@@ -566,12 +664,16 @@ async def read_plan_member_detail(
     plan_member_sql, plan_params = await plan_release_npi_scope(session, query.plan_release_id)
     if plan_member_sql is None:
         raise PlanMemberUnavailable("plan release scope is unavailable")
-    is_member = (
-        await session.execute(
-            text(f"SELECT EXISTS (SELECT 1 FROM ({plan_member_sql}) AS _plan_scope WHERE _plan_scope.npi = :npi)"),
-            {**plan_params, "npi": npi_value},
+    single_scope = _single_snapshot_scope(plan_member_sql, plan_params)
+    if single_scope is not None:
+        exists_sql = (
+            f"SELECT EXISTS (SELECT 1 FROM {single_scope[0]} WHERE snapshot_key = :single_snapshot_key AND npi = :npi)"
         )
-    ).scalar()
+        exists_params_by_name: dict[str, Any] = {"single_snapshot_key": single_scope[1], "npi": npi_value}
+    else:
+        exists_sql = f"SELECT EXISTS (SELECT 1 FROM ({plan_member_sql}) AS _plan_scope WHERE _plan_scope.npi = :npi)"
+        exists_params_by_name = {**plan_params, "npi": npi_value}
+    is_member = (await session.execute(text(exists_sql), exists_params_by_name)).scalar()
     if not bool(is_member):
         raise PlanMemberNotFound("plan_member_not_found")
     params_by_name = _office_query_params(query, plan_params)

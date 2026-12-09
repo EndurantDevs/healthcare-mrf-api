@@ -317,3 +317,90 @@ async def test_profile_lookup_uses_only_the_named_editions_selected_aliases(monk
     assert await named.current_profile_dataset_map(directory, source_id) == (
         {"dataset_id": DATASET_ID} if source_id == "source-a" else {}
     )
+
+
+def _batch_pointer_and_header(index: int) -> tuple[dict, dict]:
+    """Build one synthetic pointer and matching published header row."""
+    import datetime as dt
+
+    endpoint_id = f"ep_{index}"
+    dataset_id = f"pdds_{index:04d}"
+    schema_name = f"directory_edition_{index:032d}"
+    source_id = f"source_{index}"
+    pointer_by_field = {
+        "endpoint_id": endpoint_id,
+        "dataset_id": dataset_id,
+        "schema_name": schema_name,
+        "previous_dataset_id": None,
+        "previous_schema_name": None,
+        "aliases": [source_id],
+        "last_probed_at": None,
+    }
+    header_by_field = {
+        "endpoint_id": endpoint_id,
+        "dataset_id": dataset_id,
+        "status": "published",
+        "is_current": True,
+        "published_at": dt.datetime(2026, 1, 1),
+        "superseded_at": None,
+        "acquisition_root_run_id": f"run_{index}",
+        "dataset_hash": "a" * 64,
+        "resource_count": index,
+        "publication_metadata_json": {"source_ids": [source_id]},
+    }
+    return pointer_by_field, header_by_field
+
+
+@pytest.mark.asyncio
+async def test_named_current_editions_batches_compact_headers_in_chunks(monkeypatch):
+    """Fetch multiple compact published edition headers in chunked UNION ALL queries."""
+    monkeypatch.setattr(named, "_EDITION_HEADER_BATCH_SIZE", 2)
+    pairs = [_batch_pointer_and_header(index) for index in range(5)]
+    pointers = [pointer for pointer, _header in pairs]
+    headers_by_dataset = {header["dataset_id"]: (idx, header) for idx, (_p, header) in enumerate(pairs)}
+    fetch_calls = []
+
+    async def fake_fetch(sql, *args):
+        fetch_calls.append((sql, args))
+        if 'FROM "provider_directory_editions"."current_edition"' in sql:
+            return pointers
+        assert " UNION ALL " in sql or len(args) == 1
+        return [{"_edition_index": headers_by_dataset[ds][0], **headers_by_dataset[ds][1]} for ds in args]
+
+    conn = SimpleNamespace(
+        fetchval=AsyncMock(return_value="provider_directory_editions.current_edition"),
+        fetch=AsyncMock(side_effect=fake_fetch),
+        fetchrow=AsyncMock(side_effect=AssertionError("batched compact read must not call fetchrow")),
+    )
+    editions = await named.named_current_editions(conn, "mrf", include_full_header=False)
+    assert [edition.endpoint_id for edition in editions] == [f"ep_{index}" for index in range(5)]
+    assert len(fetch_calls) == 4  # 1 pointer query + 3 chunked header batches (2 + 2 + 1)
+    assert all("_edition_index" not in edition.header for edition in editions)
+
+
+@pytest.mark.asyncio
+async def test_named_current_editions_batch_rejects_missing_or_duplicate_headers():
+    """Fail closed when any batched edition header is missing or duplicated."""
+    pairs = [_batch_pointer_and_header(index) for index in range(2)]
+    pointers = [pointer for pointer, _header in pairs]
+
+    async def missing_fetch(sql, *args):
+        if "current_edition" in sql:
+            return pointers
+        return [{"_edition_index": 0, **pairs[0][1]}]
+
+    conn = SimpleNamespace(
+        fetchval=AsyncMock(return_value="provider_directory_editions.current_edition"),
+        fetch=AsyncMock(side_effect=missing_fetch),
+    )
+    with pytest.raises(RuntimeError, match="provider_directory_named_edition_invalid"):
+        await named.named_current_editions(conn, "mrf", include_full_header=False)
+
+    async def dup_fetch(sql, *args):
+        if "current_edition" in sql:
+            return pointers
+        return [{"_edition_index": 0, **pairs[0][1]}, {"_edition_index": 0, **pairs[0][1]}]
+
+    conn.fetch = AsyncMock(side_effect=dup_fetch)
+    with pytest.raises(RuntimeError, match="provider_directory_named_edition_invalid"):
+        await named.named_current_editions(conn, "mrf", include_full_header=False)

@@ -190,3 +190,110 @@ def test_custom_import_parsers_accept_min_and_strict_address_score():
     parsed = import_batch._parse_batch_request(raw_batch)
     assert parsed.native_batch["min_address_score"] == 0
     assert parsed.native_batch["strict_address_score"] is False
+
+
+@pytest.mark.asyncio
+async def test_plan_release_npi_scope_reuses_within_session_and_rechecks_across_sessions(monkeypatch):
+    """Reuse plan_release_npi_scope inside one snapshot session while revalidating each new session."""
+    from api import provider_search_sql
+
+    revisions = iter([801, 809])
+
+    async def resolve(_session, _release_id):
+        key = next(revisions)
+        serving = SimpleNamespace(shared_snapshot_key=key, npi_scope_table="mrf.ptg2_v4_npi_scope")
+        return SimpleNamespace(
+            in_network_bindings=[SimpleNamespace(snapshot_id=f"snap-{key}")],
+            network_tables_by_snapshot=lambda: {f"snap-{key}": serving},
+        )
+
+    resolver = AsyncMock(side_effect=resolve)
+    monkeypatch.setattr(provider_search_sql, "resolve_plan_release_serving", resolver)
+    monkeypatch.setattr(provider_search_sql, "_ptg2_npi_scope_table", lambda _t: "mrf.ptg2_v4_npi_scope")
+
+    session_a = SimpleNamespace(info={})
+    sql1, params1 = await provider_search_sql.plan_release_npi_scope(session_a, _RELEASE_ID)
+    params1["plan_scope_snapshot_keys_0"].append(999)
+    sql2, params2 = await provider_search_sql.plan_release_npi_scope(session_a, _RELEASE_ID)
+
+    assert resolver.await_count == 1
+    assert sql1 == sql2 and params2 == {"plan_scope_snapshot_keys_0": [801]}
+
+    # A new request session revalidates the current serving revision live.
+    _sql3, params3 = await provider_search_sql.plan_release_npi_scope(SimpleNamespace(info={}), _RELEASE_ID)
+    assert resolver.await_count == 2 and params3 == {"plan_scope_snapshot_keys_0": [809]}
+
+
+def test_plan_first_count_and_unordered_set_omit_offset_fence():
+    """Omit ORDER BY and OFFSET 0 on plan_first_count_sql and unordered set queries."""
+    from api import provider_search_sql
+
+    plan_sql = "SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    count_sql = provider_search_sql.build_plan_first_count_sql(
+        plan_sql, "mrf.entity_address_unified", "COALESCE(c.npi, c.inferred_npi)", ["c.state_name = :state"]
+    )
+    unordered_sql = provider_search_sql.build_plan_first_page_sql(
+        plan_sql,
+        "mrf.entity_address_unified",
+        "COALESCE(c.npi, c.inferred_npi)",
+        ["c.state_name = :state"],
+        ordered=False,
+    )
+    ordered_sql = provider_search_sql.build_plan_first_page_sql(
+        plan_sql,
+        "mrf.entity_address_unified",
+        "COALESCE(c.npi, c.inferred_npi)",
+        ["c.state_name = :state"],
+        ordered=True,
+    )
+    assert "OFFSET 0" not in count_sql and "FROM plan_members AS pm" in count_sql
+    assert "OFFSET 0" not in unordered_sql and "FROM plan_members AS pm" in unordered_sql
+    assert "FROM (SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm" in ordered_sql
+
+
+@pytest.mark.asyncio
+async def test_read_npi_detail_uses_response_cache_after_live_plan_membership_check(monkeypatch):
+    """Serve cached provider detail after live plan membership passes while still rejecting OON."""
+
+    @asynccontextmanager
+    async def snapshot(_database, _schema, *, include_detail=False):
+        yield SimpleNamespace(info={})
+
+    @asynccontextmanager
+    async def savepoint(_session):
+        yield
+
+    monkeypatch.setattr(npi_module, "provider_profile_read_snapshot", snapshot)
+    monkeypatch.setattr(npi_module, "provider_read_savepoint", savepoint)
+    monkeypatch.setattr(npi_module, "current_network_address_scope", lambda: None)
+    monkeypatch.setattr(npi_module, "_named_directory_editions", AsyncMock(return_value=()))
+    monkeypatch.setattr(npi_module, "_npi_canonical_publication_identity", AsyncMock(return_value="pub:1"))
+    monkeypatch.setattr(
+        npi_module, "_provider_directory_address_overlay_serving_identity", AsyncMock(return_value="ov:1")
+    )
+    monkeypatch.setattr(npi_module, "_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS", 300.0)
+    monkeypatch.setattr(npi_module, "_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS", 16)
+    monkeypatch.setattr(
+        npi_module,
+        "_plan_release_npi_scope",
+        AsyncMock(
+            return_value=(
+                "SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)",
+                {"plan_scope_snapshot_keys_0": [800]},
+            )
+        ),
+    )
+    monkeypatch.setattr(npi_module, "_execute_stmt", AsyncMock(return_value=SimpleNamespace(scalar=lambda: True)))
+    monkeypatch.setattr(npi_module, "_npi_detail_response_cache_get", lambda _k: b'{"npi":1000000004}')
+    monkeypatch.setattr(
+        npi_module,
+        "_build_npi_details",
+        AsyncMock(side_effect=AssertionError("cached detail must not rebuild provider")),
+    )
+
+    reply = await npi_module.read_npi_detail(
+        SimpleNamespace(args={"plan_release_id": _RELEASE_ID, "include_profile": "false"}),
+        "1000000004",
+    )
+    assert reply.status == 200 and reply.body == b'{"npi":1000000004}'
+    assert reply.headers["cache-control"] == "private, no-store"

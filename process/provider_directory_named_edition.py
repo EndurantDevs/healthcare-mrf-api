@@ -72,6 +72,9 @@ async def find_current_edition(connection, catalog_schema, endpoint_id):
     return await current_edition(connection, catalog_schema, endpoint_id)
 
 
+_EDITION_HEADER_BATCH_SIZE = 64
+
+
 async def read_edition_header(connection, schema, dataset_id, *, include_full_header=True):
     """Read one immutable edition without consulting database-local metadata."""
     header = storage_relation(schema, HEADER)
@@ -82,36 +85,8 @@ async def read_edition_header(connection, schema, dataset_id, *, include_full_he
     )
 
 
-async def named_current_editions(connection, catalog_schema, source_ids=None, *, include_full_header=True):
-    """Resolve logical headers once in the caller's read transaction."""
-    _require(
-        source_ids is None or not isinstance(source_ids, str) and all(_text(source_id, 96) for source_id in source_ids)
-    )
-    pointer_table = storage_relation(POINTER_SCHEMA, POINTER_TABLE)
-    if await connection.fetchval("SELECT to_regclass($1)::text", pointer_table) is None:
-        return ()
-    source_table = storage_relation(catalog_schema, "provider_directory_source")
-    pointer_records = await connection.fetch(
-        f"SELECT p.endpoint_id,p.dataset_id,p.schema_name,p.previous_dataset_id,p.previous_schema_name,"
-        f"array_agg(s.source_id ORDER BY s.source_id) AS aliases,"
-        f"max(nullif(to_jsonb(s)->>'last_probed_at', '')::timestamp) AS last_probed_at "
-        f"FROM {pointer_table} p JOIN {source_table} s "
-        "ON s.endpoint_id=p.endpoint_id WHERE p.catalog_schema=$1 AND ($2::text[] IS NULL OR EXISTS("
-        f"SELECT FROM {source_table} requested WHERE requested.endpoint_id=p.endpoint_id "
-        "AND requested.source_id=ANY($2::text[]))) GROUP BY p.endpoint_id,p.dataset_id,p.schema_name,"
-        "p.previous_dataset_id,p.previous_schema_name ORDER BY p.endpoint_id",
-        catalog_schema,
-        None if source_ids is None else sorted(set(source_ids)),
-    )
-    editions = []
-    for pointer_record in pointer_records:
-        editions.append(await _read_named_edition(connection, catalog_schema, pointer_record, include_full_header))
-    _require(len({edition.endpoint_id for edition in editions}) == len(editions))
-    return tuple(editions)
-
-
-async def _read_named_edition(connection, catalog_schema, pointer_record, include_full_header):
-    """Validate one logical pointer and its immutable published header."""
+def _validate_pointer_record(pointer_record):
+    """Validate logical pointer identifiers before querying immutable edition schemas."""
     endpoint_id = pointer_record["endpoint_id"]
     dataset_id = pointer_record["dataset_id"]
     schema_name = pointer_record["schema_name"]
@@ -122,10 +97,41 @@ async def _read_named_edition(connection, catalog_schema, pointer_record, includ
     if pointer_record["previous_schema_name"] is not None:
         _require(_text(pointer_record["previous_dataset_id"], 96))
         storage_identifier(pointer_record["previous_schema_name"])
-    header_record = await read_edition_header(
-        connection, schema_name, dataset_id, include_full_header=include_full_header
-    )
+
+
+async def _read_edition_headers_batch(connection, pointer_records):
+    """Fetch compact published edition headers across validated schemas in bounded UNION ALL batches."""
+    headers_by_index = {}
+    for offset in range(0, len(pointer_records), _EDITION_HEADER_BATCH_SIZE):
+        chunk = pointer_records[offset : offset + _EDITION_HEADER_BATCH_SIZE]
+        branches = []
+        args = []
+        for idx, pointer_record in enumerate(chunk):
+            header = storage_relation(pointer_record["schema_name"], HEADER)
+            branches.append(
+                f"SELECT {offset + idx} AS _edition_index,{_HEADER_BINDING_FIELDS} "
+                f"FROM {header} WHERE dataset_id=${idx + 1} AND status='published' AND published_at IS NOT NULL"
+            )
+            args.append(pointer_record["dataset_id"])
+        rows = await connection.fetch(" UNION ALL ".join(branches), *args)
+        for row in rows:
+            row_by_field = dict(row)
+            edition_index = row_by_field.pop("_edition_index", None)
+            _require(
+                type(edition_index) is int
+                and offset <= edition_index < offset + len(chunk)
+                and edition_index not in headers_by_index
+            )
+            headers_by_index[edition_index] = row_by_field
+    return headers_by_index
+
+
+def _build_named_edition(catalog_schema, pointer_record, header_record):
+    """Validate one immutable published header against its logical pointer record."""
     _require(header_record is not None)
+    endpoint_id = pointer_record["endpoint_id"]
+    dataset_id = pointer_record["dataset_id"]
+    schema_name = pointer_record["schema_name"]
     header_by_field = dict(header_record)
     publication_metadata = header_by_field.get("publication_metadata_json")
     if isinstance(publication_metadata, str):
@@ -155,6 +161,8 @@ async def _read_named_edition(connection, catalog_schema, pointer_record, includ
     )
     header_by_field["publication_metadata_json"] = publication_metadata
     last_probed_at = pointer_record["last_probed_at"] if "last_probed_at" in pointer_record else None
+    if not isinstance(header_source_ids, list):
+        raise RuntimeError("provider_directory_named_edition_invalid")
     return NamedDirectoryEdition(
         catalog_schema,
         endpoint_id,
@@ -164,6 +172,56 @@ async def _read_named_edition(connection, catalog_schema, pointer_record, includ
         header_by_field,
         last_probed_at=last_probed_at,
     )
+
+
+async def named_current_editions(connection, catalog_schema, source_ids=None, *, include_full_header=True):
+    """Resolve logical headers once in the caller's read transaction."""
+    _require(
+        source_ids is None or not isinstance(source_ids, str) and all(_text(source_id, 96) for source_id in source_ids)
+    )
+    pointer_table = storage_relation(POINTER_SCHEMA, POINTER_TABLE)
+    if await connection.fetchval("SELECT to_regclass($1)::text", pointer_table) is None:
+        return ()
+    source_table = storage_relation(catalog_schema, "provider_directory_source")
+    pointer_records = await connection.fetch(
+        f"SELECT p.endpoint_id,p.dataset_id,p.schema_name,p.previous_dataset_id,p.previous_schema_name,"
+        f"array_agg(s.source_id ORDER BY s.source_id) AS aliases,"
+        f"max(nullif(to_jsonb(s)->>'last_probed_at', '')::timestamp) AS last_probed_at "
+        f"FROM {pointer_table} p JOIN {source_table} s "
+        "ON s.endpoint_id=p.endpoint_id WHERE p.catalog_schema=$1 AND ($2::text[] IS NULL OR EXISTS("
+        f"SELECT FROM {source_table} requested WHERE requested.endpoint_id=p.endpoint_id "
+        "AND requested.source_id=ANY($2::text[]))) GROUP BY p.endpoint_id,p.dataset_id,p.schema_name,"
+        "p.previous_dataset_id,p.previous_schema_name ORDER BY p.endpoint_id",
+        catalog_schema,
+        None if source_ids is None else sorted(set(source_ids)),
+    )
+    for pointer_record in pointer_records:
+        _validate_pointer_record(pointer_record)
+    if len(pointer_records) > 1 and not include_full_header:
+        headers_by_index = await _read_edition_headers_batch(connection, pointer_records)
+        editions = [
+            _build_named_edition(catalog_schema, pointer_record, headers_by_index.get(index))
+            for index, pointer_record in enumerate(pointer_records)
+        ]
+    else:
+        editions = [
+            await _read_named_edition(connection, catalog_schema, pointer_record, include_full_header)
+            for pointer_record in pointer_records
+        ]
+    _require(len({edition.endpoint_id for edition in editions}) == len(editions))
+    return tuple(editions)
+
+
+async def _read_named_edition(connection, catalog_schema, pointer_record, include_full_header):
+    """Validate one logical pointer and its immutable published header."""
+    _validate_pointer_record(pointer_record)
+    header_record = await read_edition_header(
+        connection,
+        pointer_record["schema_name"],
+        pointer_record["dataset_id"],
+        include_full_header=include_full_header,
+    )
+    return _build_named_edition(catalog_schema, pointer_record, header_record)
 
 
 async def named_editions_for_session(session, catalog_schema, source_ids=None, *, include_full_header=True):

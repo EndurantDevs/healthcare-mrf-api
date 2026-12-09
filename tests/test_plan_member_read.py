@@ -317,3 +317,55 @@ async def test_serve_plan_member_page_maps_oversized_response_to_503(monkeypatch
     assert json.loads(reply.body) == {"error": {"code": "plan_member_unavailable"}}
     assert reply.headers["cache-control"] == "private, no-store"
     assert reply.headers["x-plan-release-id"] == _RELEASE_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope_table", ["mrf.ptg2_v4_npi_scope", '"ptg_payload_1"."ptg2_v4_npi_scope"'])
+async def test_single_snapshot_unfiltered_page_uses_index_order_and_caches_count(monkeypatch, scope_table):
+    """Single-snapshot ptg2_v4_npi_scope (quoted or unquoted) uses index-ordered paging and snapshot-keyed counts."""
+    plan_members.clear_plan_member_count_cache()
+    scope_sql = f"SELECT npi FROM {scope_table} WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    monkeypatch.setattr(
+        plan_members,
+        "plan_release_npi_scope",
+        AsyncMock(return_value=(scope_sql, {"plan_scope_snapshot_keys_0": [801]})),
+    )
+    engine = object()
+
+    class _BoundSession(_FakeSession):
+        bind = engine
+
+    session1 = _BoundSession([[{"total_count": 250, "page_npis": [1000000004, 1000000012]}]])
+    query = plan_members.PlanMemberQuery(plan_release_id=_RELEASE_ID, membership_level="provider", limit=2, offset=0)
+    page1 = await plan_members.read_plan_member_page(session1, query)
+    assert page1["total_count"] == 250 and page1["has_more"] is True and "DISTINCT" not in session1.calls[0][0]
+    assert (
+        f"FROM {scope_table} WHERE snapshot_key = :single_snapshot_key ORDER BY npi LIMIT :limit OFFSET :offset"
+        in (session1.calls[0][0])
+    )
+    assert session1.calls[0][1]["single_snapshot_key"] == 801
+
+    session2 = _BoundSession([[{"page_npis": [1000000020]}]])
+    page2 = await plan_members.read_plan_member_page(
+        session2,
+        plan_members.PlanMemberQuery(plan_release_id=_RELEASE_ID, membership_level="provider", limit=2, offset=2),
+    )
+    assert page2["total_count"] == 250 and [provider["npi"] for provider in page2["providers"]] == [1000000020]
+    assert "COUNT(*)" not in session2.calls[0][0]
+
+    monkeypatch.setattr(
+        plan_members,
+        "plan_release_npi_scope",
+        AsyncMock(return_value=(scope_sql, {"plan_scope_snapshot_keys_0": [809]})),
+    )
+    session3 = _BoundSession([[{"total_count": 260, "page_npis": [1000000004]}]])
+    page3 = await plan_members.read_plan_member_page(session3, query)
+    assert page3["total_count"] == 260 and "COUNT(*)" in session3.calls[0][0]
+
+    detail_session = _BoundSession([[True], []])
+    detail = await plan_members.read_plan_member_detail(
+        detail_session, query, provider_system="npi", provider_id="1000000004"
+    )
+    assert detail["provider"]["npi"] == 1000000004
+    assert f"FROM {scope_table} WHERE snapshot_key = :single_snapshot_key AND npi = :npi" in detail_session.calls[0][0]
+    assert detail_session.calls[0][1] == {"single_snapshot_key": 809, "npi": 1000000004}

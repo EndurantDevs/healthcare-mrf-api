@@ -217,20 +217,22 @@ def plan_first_page_npis_sql(
     address_clauses: Sequence[str],
     *,
     taxonomy_exists_sql: str = "",
+    ordered: bool = True,
 ) -> str:
-    """Build a streaming NPI-ordered page driven from sorted plan members."""
+    """Build a plan-driven provider NPI set, ordered for paged limits or unordered for set joins."""
     where_sql = _plan_first_where_sql(
         address_table_sql, provider_npi_sql, address_clauses, taxonomy_exists_sql=taxonomy_exists_sql
     )
+    order_clause = "\n         ORDER BY npi" if ordered else ""
+    from_clause = "(SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm" if ordered else "plan_members AS pm"
     return f"""
     WITH plan_members AS MATERIALIZED (
         SELECT DISTINCT npi
           FROM ({plan_member_sql}) AS _plan_scope
-         WHERE npi IS NOT NULL
-         ORDER BY npi
+         WHERE npi IS NOT NULL{order_clause}
     )
     SELECT pm.npi
-      FROM (SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm
+      FROM {from_clause}
      WHERE {where_sql}
     """
 
@@ -244,7 +246,7 @@ def plan_first_count_sql(
     taxonomy_exists_sql: str = "",
     prefix_cte: str | None = None,
 ) -> str:
-    """Build an exact provider count driven from sorted plan members."""
+    """Build an exact provider count driven from plan members without an OFFSET fence."""
     where_sql = _plan_first_where_sql(
         address_table_sql, provider_npi_sql, address_clauses, taxonomy_exists_sql=taxonomy_exists_sql
     )
@@ -252,13 +254,12 @@ def plan_first_count_sql(
         SELECT DISTINCT npi
           FROM ({plan_member_sql}) AS _plan_scope
          WHERE npi IS NOT NULL
-         ORDER BY npi
     )"""
     ctes = f"{prefix_cte},\n    {plan_cte}" if prefix_cte else plan_cte
     return f"""
     WITH {ctes}
     SELECT COUNT(*)
-      FROM (SELECT npi FROM plan_members ORDER BY npi OFFSET 0) AS pm
+      FROM plan_members AS pm
      WHERE {where_sql}
     """
 
@@ -293,6 +294,7 @@ def build_plan_first_page_sql(
     address_clauses: Sequence[str],
     *,
     taxonomy_spec: tuple[str, Sequence[str], bool] | None = None,
+    ordered: bool = True,
 ) -> str:
     """Strip redundant plan/taxonomy predicates and build the plan-first page query."""
     plan_predicate = f"{provider_npi_sql} IN ({plan_member_sql})"
@@ -304,7 +306,33 @@ def build_plan_first_page_sql(
         provider_npi_sql,
         clauses,
         taxonomy_exists_sql=taxonomy_exists,
+        ordered=ordered,
     )
+
+
+def plan_first_page_builder(*, ordered: bool):
+    """Return a plan-first page SQL builder configured for ordered paging or unordered sets."""
+    if ordered:
+        return build_plan_first_page_sql
+
+    def _unordered(
+        plan_member_sql: str,
+        address_table_sql: str,
+        provider_npi_sql: str,
+        address_clauses: Sequence[str],
+        *,
+        taxonomy_spec: tuple[str, Sequence[str], bool] | None = None,
+    ) -> str:
+        return build_plan_first_page_sql(
+            plan_member_sql,
+            address_table_sql,
+            provider_npi_sql,
+            address_clauses,
+            taxonomy_spec=taxonomy_spec,
+            ordered=False,
+        )
+
+    return _unordered
 
 
 class ProviderPageSource(NamedTuple):
@@ -576,6 +604,33 @@ def normalized_plan_release_id(raw_plan_release_id: Any) -> str | None:
     return plan_release_id
 
 
+def session_bind_cache_id(session: Any) -> int | None:
+    """Return an engine-level cache key when a real SQLAlchemy bind backs the session."""
+    bind = getattr(session, "bind", None)
+    if bind is None:
+        get_bind = getattr(session, "get_bind", None)
+        if callable(get_bind):
+            try:
+                bind = get_bind()
+            except Exception:
+                bind = None
+    if bind is None:
+        return None
+    engine = getattr(bind, "engine", bind)
+    return id(engine)
+
+
+def _session_scope_cache(session: Any) -> dict[str, tuple[str, dict[str, list[int]]]] | None:
+    session_info = getattr(session, "info", None)
+    if not isinstance(session_info, dict):
+        return None
+    scope_by_id = session_info.get("plan_release_npi_scope_by_id")
+    if scope_by_id is None:
+        scope_by_id = {}
+        session_info["plan_release_npi_scope_by_id"] = scope_by_id
+    return scope_by_id
+
+
 async def plan_release_npi_scope(
     session: Any,
     raw_plan_release_id: Any,
@@ -587,6 +642,13 @@ async def plan_release_npi_scope(
         return None, {}
     if session is None:
         raise RuntimeError("SQLAlchemy session not available on request context")
+
+    scope_by_id = _session_scope_cache(session)
+    if scope_by_id is not None and plan_release_id in scope_by_id:
+        cached_sql, cached_params_by_name = scope_by_id[plan_release_id]
+        return cached_sql, {
+            param_name: list(snapshot_keys) for param_name, snapshot_keys in cached_params_by_name.items()
+        }
 
     selection = await resolve_plan_release_serving(session, plan_release_id)
     if selection is None:
@@ -603,7 +665,13 @@ async def plan_release_npi_scope(
         snapshot_keys_by_table[_ptg2_npi_scope_table(serving_tables)].add(int(serving_tables.shared_snapshot_key))
     if not snapshot_keys_by_table:
         return "SELECT NULL::BIGINT AS npi WHERE FALSE", {}
-    return plan_scope_query(snapshot_keys_by_table)
+    scope_sql, params_by_name = plan_scope_query(snapshot_keys_by_table)
+    if scope_by_id is not None:
+        scope_by_id[plan_release_id] = (
+            scope_sql,
+            {param_name: list(snapshot_keys) for param_name, snapshot_keys in params_by_name.items()},
+        )
+    return scope_sql, params_by_name
 
 
 def plan_scope_query(
