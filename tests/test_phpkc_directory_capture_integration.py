@@ -554,6 +554,142 @@ async def test_capture_single_specialty_over_threshold_prefix_subdivision(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_http_transport_subdivides_on_repeated_disconnect_and_backs_off_proxies():
+    """Verify repeated disconnects trigger batch subdivision while non-subdividable slices retry cleanly."""
+    recorded_waits: list[float] = []
+
+    async def _record_wait(seconds: float):
+        recorded_waits.append(seconds)
+
+    proxy_pool = _FakeProxyPoolBinding([f"egress-{idx:02d}" for idx in range(10)])
+    disconnect_session = _FakeSession(
+        [aiohttp.ServerDisconnectedError("dropped"), aiohttp.ClientPayloadError("truncated")]
+    )
+    subdividing_transport = PhpkcHTTPTransport(
+        disconnect_session,
+        proxy_pool,
+        overrides_by_key={"wait": _record_wait, "min_interval": 0.0},
+    )
+    with pytest.raises(PhpkcSliceOversizedError, match="phpkc_directory_slice_timeout"):
+        await subdividing_transport.post_json(
+            PROVIDER_SEARCH_URL,
+            {"x": 1},
+            cursor_key="batch-drop",
+            allow_timeout_subdivide=True,
+        )
+    assert recorded_waits == [0.5]
+
+    recorded_waits.clear()
+    retry_session = _FakeSession(
+        [
+            aiohttp.ServerDisconnectedError("blip-1"),
+            aiohttp.ServerDisconnectedError("blip-2"),
+            _FakeResponse(200, b"[]"),
+        ]
+    )
+    single_slice_transport = PhpkcHTTPTransport(
+        retry_session,
+        proxy_pool,
+        overrides_by_key={"wait": _record_wait, "min_interval": 0.0},
+    )
+    assert (
+        await single_slice_transport.post_json(
+            PROVIDER_SEARCH_URL,
+            {"x": 1},
+            cursor_key="single-retry",
+            allow_timeout_subdivide=False,
+        )
+        == b"[]"
+    )
+    assert recorded_waits == [0.5, 0.75]
+
+
+@pytest.mark.asyncio
+async def test_http_transport_retries_connector_errors_without_subdividing():
+    """Verify repeated connector failures rotate proxies and retry instead of bisecting the slice."""
+    connector_waits: list[float] = []
+
+    async def _record_wait(seconds: float):
+        connector_waits.append(seconds)
+
+    proxy_pool = _FakeProxyPoolBinding([f"egress-{idx:02d}" for idx in range(10)])
+    conn_key = aiohttp.client_reqrep.ConnectionKey("findprovider.phpkc.com", 443, True, None, None, None, None)
+    connector_session = _FakeSession(
+        [
+            aiohttp.ClientConnectorError(conn_key, OSError("connect refused 1")),
+            aiohttp.ClientConnectorError(conn_key, OSError("connect refused 2")),
+            _FakeResponse(200, b"[]"),
+        ]
+    )
+    transport = PhpkcHTTPTransport(
+        connector_session,
+        proxy_pool,
+        overrides_by_key={"wait": _record_wait, "min_interval": 0.0},
+    )
+    assert (
+        await transport.post_json(
+            PROVIDER_SEARCH_URL,
+            {"x": 1},
+            cursor_key="batch-connect",
+            allow_timeout_subdivide=True,
+        )
+        == b"[]"
+    )
+    assert connector_waits == [0.5, 0.75]
+    assert len(proxy_pool.deferred) == 2
+
+
+@pytest.mark.asyncio
+async def test_http_transport_subdivides_on_peer_reset_and_retries_502():
+    """Verify non-connector ClientOSError resets subdivide while HTTP 502 retries without bisecting."""
+
+    async def _no_wait(_seconds: float):
+        return None
+
+    proxy_pool = _FakeProxyPoolBinding([f"egress-{idx:02d}" for idx in range(10)])
+    reset_session = _FakeSession(
+        [
+            aiohttp.ClientOSError(104, "Connection reset by peer"),
+            aiohttp.ClientOSError(104, "Connection reset by peer"),
+        ]
+    )
+    reset_transport = PhpkcHTTPTransport(
+        reset_session,
+        proxy_pool,
+        overrides_by_key={"wait": _no_wait, "min_interval": 0.0},
+    )
+    with pytest.raises(PhpkcSliceOversizedError, match="phpkc_directory_slice_timeout"):
+        await reset_transport.post_json(
+            PROVIDER_SEARCH_URL,
+            {"x": 1},
+            cursor_key="batch-reset",
+            allow_timeout_subdivide=True,
+        )
+
+    gateway_session = _FakeSession(
+        [
+            _FakeResponse(502, b"bad gateway", "text/plain"),
+            _FakeResponse(502, b"bad gateway", "text/plain"),
+            _FakeResponse(200, b"[]"),
+        ]
+    )
+    gateway_transport = PhpkcHTTPTransport(
+        gateway_session,
+        proxy_pool,
+        overrides_by_key={"wait": _no_wait, "min_interval": 0.0},
+    )
+    assert (
+        await gateway_transport.post_json(
+            PROVIDER_SEARCH_URL,
+            {"x": 1},
+            cursor_key="batch-502",
+            allow_timeout_subdivide=True,
+        )
+        == b"[]"
+    )
+
+
+@pytest.mark.asyncio
 async def test_capture_zero_fetch_complete_and_raw_retry(tmp_path):
     """Verify zero-fetch replay from complete.json and from sealed SQLite raw capture."""
     artifact_root = tmp_path / "artifacts"
