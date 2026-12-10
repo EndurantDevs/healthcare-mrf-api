@@ -41,11 +41,12 @@ class RetainedNativeSourceLayout:
 def _native_model(name, targets):
     """Recognize only the signed full native recipe's owned stage names."""
     for model in ENTITY_ADDRESS_RESULT_MODELS:
-        if model.__tablename__ in targets and re.fullmatch(
-            re.escape(model.__tablename__)
-            + r"_cms[0-9a-f]{20}(?:_raw|_evidence|_compact|_pcorrob|_hospbldg|_v5scores)?",
-            name,
-        ):
+        if model.__tablename__ not in targets:
+            continue
+        suffixes = "_raw|_evidence|_compact|_pcorrob|_hospbldg|_v5scores"
+        if model.__tablename__ == "entity_address_unified":
+            suffixes += "|_offalias"
+        if re.fullmatch(re.escape(model.__tablename__) + rf"_cms[0-9a-f]{{20}}(?:{suffixes})?", name):
             return model
     return None
 
@@ -101,7 +102,7 @@ def _declarations(name, model):
                 "index_elements": ("shard", "npi"),
             }
         }
-    if name.endswith(("_hospbldg", "_v5scores")):
+    if name.endswith(("_hospbldg", "_v5scores", "_offalias")):
         return {}
     declarations_by_name = {
         native._stage_index_name(name, declaration.get("name", "_".join(declaration["index_elements"]))): declaration
@@ -173,11 +174,33 @@ def _assert_index_physical(index, relation):
         _reject()
 
 
+def _assert_office_alias_columns(indexes, attributes, relation_oid):
+    """Only the scorer's three ordinary non-null fields and primary key belong to this scratch heap."""
+    columns = [attribute for attribute in attributes if attribute["relation_oid"] == relation_oid]
+    # PostgreSQL's built-in int8 and text types have stable identifiers.
+    if [(a["attname"], a["atttypid"]) for a in columns] != [("npi", 20), ("legacy_key", 25), ("building_key", 25)]:
+        _reject()
+    if any(not a["attnotnull"] or a["atthasdef"] or a["attgenerated"] or a["attidentity"] for a in columns):
+        _reject()
+    if not any(index["relation_oid"] == relation_oid and index["indisprimary"] for index in indexes):
+        _reject()
+
+
+def _primary_index_columns(relation_name, model):
+    if relation_name.endswith("_offalias"):
+        return ("npi", "legacy_key")
+    if relation_name.endswith("_hospbldg"):
+        return ("building_key",)
+    return tuple(column.name for column in model.__table__.primary_key)
+
+
 def _assert_indexes(indexes, attributes, relation, model, toast_oid, declarations_by_name=None):
     """Require exact native declarations; TOAST and primary keys remain native B-trees."""
     declarations_by_name = (
         _declarations(relation.relation, model) if declarations_by_name is None else declarations_by_name
     )
+    if relation.relation.endswith("_offalias"):
+        _assert_office_alias_columns(indexes, attributes, relation.oid)
     attributes_by_number = {
         attribute["attnum"]: attribute["attname"]
         for attribute in attributes
@@ -197,11 +220,7 @@ def _assert_indexes(indexes, attributes, relation, model, toast_oid, declaration
             ):
                 _reject()
         elif index["indisprimary"]:
-            expected_keys = (
-                ("building_key",)
-                if relation.relation.endswith("_hospbldg")
-                else tuple(column.name for column in model.__table__.primary_key)
-            )
+            expected_keys = _primary_index_columns(relation.relation, model)
             actual_keys = tuple(attributes_by_number.get(int(key)) for key in index["indkey"].split())
             if (
                 index["index_am"] != "btree"

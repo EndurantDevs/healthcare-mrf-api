@@ -136,7 +136,7 @@ _OFFICES_SQL = """WITH pairs AS MATERIALIZED (
 ), matched AS MATERIALIZED (
  SELECT e.*,a.location_key,a.entity_type,a.entity_id,a.address_precision,a.row_origin,
    a.type AS address_type,a.inferred_npi,to_jsonb(a) AS address,to_jsonb(e) AS evidence_json,
-   encode(sha256(convert_to(to_jsonb(a)::text,'UTF8')),'hex') AS address_row_sha256,
+   encode(sha256(convert_to(({address_payload})::text,'UTF8')),'hex') AS address_row_sha256,
    count(a.location_key) OVER(PARTITION BY e.evidence_checksum) AS matches
  FROM evidence e LEFT JOIN {address} a ON a.entity_type='npi' AND a.entity_id=e.npi::text
    AND a.npi=e.npi AND a.address_key=e.address_key
@@ -406,14 +406,24 @@ async def _is_inventory_pin_registered(connection, copy_target, candidate, batch
     )
 
 
-async def _office_records(connection, batch, address_source, *, address_relation=None, address_arguments=()):
+async def _office_records(
+    connection, batch, address_source, *, address_relation=None, address_arguments=(), carry_receipt=False
+):
     source_pin = aca_physical_source(batch.source) if type(batch.source) is PinnedACAMembershipSource else batch.source
     source_sql = _OFFICES_SQL
     if type(source_pin) is ACAGlobalEpochReadScope:
         source_sql = source_sql.replace("e.import_id=$2", "($2::text IS NULL OR e.import_id=$2)")
         source_sql = source_sql.replace("e.source_url=$5", "($5::text IS NULL OR e.source_url=$5)")
-    result = await connection.fetchrow(
+    # Reconstructed carry can have a nullable weight field absent from its original proof.
+    address_payload = "to_jsonb(a)"
+    if carry_receipt:
+        address_payload = (
+            "CASE WHEN to_jsonb(a)->'payer_positive_logits'='null'::jsonb "
+            "THEN to_jsonb(a)-'payer_positive_logits' ELSE to_jsonb(a) END"
+        )
+    office_summary = await connection.fetchrow(
         source_sql.format(
+            address_payload=address_payload,
             source=_identifier(source_pin.prepared.ownership.schema_name),
             canonical=_canonical_source(source_pin)[1],
             address=address_relation
@@ -427,9 +437,13 @@ async def _office_records(connection, batch, address_source, *, address_relation
         list(batch.accepted_evidence_checksums),
         *address_arguments,
     )
-    if result["invalid"] or result["pairs"] != result["covered_pairs"] or result["records_json"] is None:
+    if (
+        office_summary["invalid"]
+        or office_summary["pairs"] != office_summary["covered_pairs"]
+        or office_summary["records_json"] is None
+    ):
         raise InitialACAOfficeBindingError("initial_aca_office_unresolved")
-    return json.loads(result["records_json"])
+    return json.loads(office_summary["records_json"])
 
 
 _CANONICAL_BINDINGS_SQL = """WITH offices AS MATERIALIZED (

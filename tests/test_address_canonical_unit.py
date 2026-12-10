@@ -3110,10 +3110,15 @@ async def test_entity_address_unified_compacts_source_record_ids_by_metadata_res
 
 
 @pytest.mark.asyncio
-async def test_entity_address_unified_can_compact_source_record_ids_by_rewrite(monkeypatch):
+@pytest.mark.parametrize("with_logits", [False, True])
+async def test_entity_address_unified_can_compact_source_record_ids_by_rewrite(monkeypatch, with_logits):
     statements = []
 
     class FakeDB:
+        async def scalar(self, statement, **params):
+            assert params["column_name"] == "payer_positive_logits"
+            return with_logits
+
         async def status(self, statement):
             statements.append(statement)
             if "INSERT INTO mrf.entity_address_unified_stage_compact" in statement:
@@ -3128,6 +3133,7 @@ async def test_entity_address_unified_can_compact_source_record_ids_by_rewrite(m
         "entity_address_unified_stage",
     )
 
+    assert ("payer_positive_logits" in statements[2]) is with_logits
     assert compacted_row_count == 42
     assert statements[0] == "DROP TABLE IF EXISTS mrf.entity_address_unified_stage_compact;"
     assert (

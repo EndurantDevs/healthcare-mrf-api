@@ -37,11 +37,15 @@ from tests.test_network_compact_custom_publication_postgres import _approved_can
 
 
 @pytest.fixture
-async def compact_core_db(monkeypatch):
+async def compact_core_db(monkeypatch, request):
     original_source = publication._full_two_offices
 
     async def prepare_source(connection, roles, original):
         schema = await original_source(connection, roles, original)
+        if getattr(request, "param", False):
+            await connection.execute(f'ALTER TABLE "{schema}".entity_address_unified ADD payer_positive_logits jsonb')
+            await connection.execute(f"""UPDATE "{schema}".entity_address_unified
+                SET payer_positive_logits=jsonb_build_object('sample', 0.3)""")
         await connection.execute(f"""UPDATE "{schema}".entity_address_unified
             SET location_key=encode(sha256(convert_to(location_key,'UTF8')),'hex'),
                 entity_id='1234567893',npi=1234567893,entity_name='Example Provider'""")
@@ -64,6 +68,7 @@ async def compact_core_db(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("compact_core_db", [False, True], indirect=True)
 async def test_native_provider_catalog_adoption_and_bound_transport(compact_core_db):
     fixture = compact_core_db
     async with publication._reader(fixture) as (_connection, driver):
@@ -106,7 +111,14 @@ async def test_native_provider_catalog_adoption_and_bound_transport(compact_core
             )
             assert filtered["total_count"] == 0 and filtered["providers"] == []
     await _transport_scope(fixture, manifest)
-    await _copy_selected(fixture, receipt)
+    await _copy_selected(
+        fixture,
+        receipt,
+        with_weights=await fixture.connection.fetchval(
+            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass($1) AND attname='payer_positive_logits' AND NOT attisdropped)",
+            fixture.address.schema + ".entity_address_unified",
+        ),
+    )
     await _refuse_retired(fixture, manifest, receipt)
 
 
@@ -145,7 +157,29 @@ async def _transport_scope(fixture, manifest):
                 pytest.fail("Changed manifest hashes must not enter the provider scope")
 
 
-async def _copy_selected(fixture, receipt):
+async def _assert_copied_address(connection, schema, receipt, *, with_weights):
+    assert await connection.fetchval(f'SELECT count(*) FROM "{schema}".entity_address_unified') == 1
+    if with_weights:
+        assert (
+            float(
+                await connection.fetchval(
+                    f"""SELECT payer_positive_logits->>'sample' FROM "{schema}".entity_address_unified"""
+                )
+            )
+            == 0.3
+        )
+    assert await connection.fetchval(f'SELECT canonical_network_ids FROM "{schema}".entity_address_unified') == [42]
+    assert (
+        await connection.fetchval(
+            f"SELECT encode(sha256(convert_to((to_jsonb(address)-'payer_positive_logits')::text,'UTF8')),'hex') "
+            f'FROM "{schema}".entity_address_unified address'
+        )
+        == receipt.records[0].address_row_sha256
+    )
+
+
+async def _copy_selected(fixture, receipt, *, with_weights):
+    """Verify cancellation, selected-row copy, network reprojection and refusal of a changed receipt."""
     connection = fixture.connection
     schema = "site_copy_" + uuid4().hex
     await connection.execute(f'CREATE SCHEMA "{schema}"')
@@ -165,17 +199,7 @@ async def _copy_selected(fixture, receipt):
         async with connection.transaction(isolation="repeatable_read"):
             await _cancel_copy(connection, receipt, schema, fixture.control_schema)
             await copy_approved_site_rows(connection, (receipt,), schema, control_schema=fixture.control_schema)
-            assert await connection.fetchval(f'SELECT count(*) FROM "{schema}".entity_address_unified') == 1
-            assert await connection.fetchval(
-                f'SELECT canonical_network_ids FROM "{schema}".entity_address_unified'
-            ) == [42]
-            assert (
-                await connection.fetchval(
-                    f"SELECT encode(sha256(convert_to(to_jsonb(address)::text,'UTF8')),'hex') "
-                    f'FROM "{schema}".entity_address_unified address'
-                )
-                == receipt.records[0].address_row_sha256
-            )
+            await _assert_copied_address(connection, schema, receipt, with_weights=with_weights)
             await copy_approved_site_rows(
                 connection, (receipt,), schema, exact_rows=True, control_schema=fixture.control_schema
             )

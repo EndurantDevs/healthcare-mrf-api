@@ -112,22 +112,22 @@ async def verify_approved_site_sources(connection, *, approved_revision, control
     return tuple(receipts)
 
 
-def _address_overlap_sql(source_addresses, target_namespace, reproject_network_ids):
+def _address_overlap_sql(source_addresses, target_namespace, reproject_network_ids, *, compact=False):
     """Keep source rows exact while a PTG artifact awaits mandatory array projection."""
-    address_rows_sql = f"JOIN {target_namespace}.entity_address_unified address USING(location_key)"
-    address_conflict_sql = """(address.entity_type,address.entity_id) IS DISTINCT FROM (site.entity_type,site.entity_id)
-      OR encode(sha256(convert_to(to_jsonb(address)::text,'UTF8')),'hex') IS DISTINCT FROM site.address_row_sha256"""
-    if reproject_network_ids:
-        # This PTG path retains the original complete row proof. The pipeline
-        # rebuilds canonical_network_ids and validates its exact membership set.
-        address_rows_sql = f"""LEFT JOIN {source_addresses} retained USING(location_key)
-          LEFT JOIN {target_namespace}.entity_address_unified address USING(location_key)"""
-        address_conflict_sql = """retained.location_key IS NULL
-          OR (retained.entity_type,retained.entity_id) IS DISTINCT FROM (site.entity_type,site.entity_id)
-          OR encode(sha256(convert_to(to_jsonb(retained)::text,'UTF8')),'hex') IS DISTINCT FROM site.address_row_sha256
-          OR (address.location_key IS NOT NULL AND
-            (to_jsonb(address)-'canonical_network_ids') IS DISTINCT FROM
-            (to_jsonb(retained)-'canonical_network_ids'))"""
+    address_rows_sql = f"""LEFT JOIN {source_addresses} retained USING(location_key)
+        LEFT JOIN {target_namespace}.entity_address_unified address USING(location_key)"""
+    # A compact approval describes public office fields. The equality check
+    # below still compares all copied fields, including attached payer logits.
+    approved_json = "to_jsonb(retained)-'payer_positive_logits'" if compact else "to_jsonb(retained)"
+    excluded = "-'canonical_network_ids'" if reproject_network_ids else ""
+    target_json = """CASE WHEN NOT (to_jsonb(retained) ? 'payer_positive_logits')
+                           AND to_jsonb(address)->'payer_positive_logits' = 'null'::jsonb
+                      THEN to_jsonb(address)-'payer_positive_logits' ELSE to_jsonb(address) END"""
+    address_conflict_sql = f"""retained.location_key IS NULL
+      OR (retained.entity_type,retained.entity_id) IS DISTINCT FROM (site.entity_type,site.entity_id)
+      OR encode(sha256(convert_to(({approved_json})::text,'UTF8')),'hex') IS DISTINCT FROM site.address_row_sha256
+      OR (address.location_key IS NOT NULL AND
+          (({target_json}){excluded}) IS DISTINCT FROM (to_jsonb(retained){excluded}))"""
     return address_rows_sql, address_conflict_sql
 
 
@@ -137,6 +137,7 @@ async def _address_copy_columns(connection, source_namespace, target_namespace, 
 
     columns = await connection.fetch(
         """SELECT relation.position,attribute.attname,attribute.atttypid,attribute.atttypmod,
+          attribute.atttypid = 'pg_catalog.jsonb'::regtype AS is_jsonb,
           attribute.attcollation,attribute.attnotnull,
           attribute.attgenerated::text AS attgenerated,attribute.attidentity::text AS attidentity
         FROM unnest(ARRAY[to_regclass($1),to_regclass($2)]) WITH ORDINALITY relation(oid,position)
@@ -154,14 +155,21 @@ async def _address_copy_columns(connection, source_namespace, target_namespace, 
             column[field]
             for field in ("atttypid", "atttypmod", "attcollation", "attnotnull", "attgenerated", "attidentity")
         )
+        if column["attname"] == "payer_positive_logits" and not column["is_jsonb"]:
+            raise RetainedSiteAdoptionError("Retained address payer weights require jsonb")
         if column["attgenerated"] or column["attidentity"]:
             raise RetainedSiteAdoptionError("Retained address copy requires ordinary columns")
-    if not shapes[0] or shapes[0] != shapes[1]:
+    source_shape, target_shape = shapes
+    if "payer_positive_logits" not in source_shape:
+        # Legacy sources carry no weights. Leave the nullable destination field
+        # empty, as with a data-only restore of the same original row.
+        target_shape.pop("payer_positive_logits", None)
+    if not source_shape or source_shape != target_shape:
         raise RetainedSiteAdoptionError("Retained address copy columns or types differ")
     if source_relation is not None:
-        from db.models import EntityAddressUnified
+        from db.models.entity_address_unified import has_supported_address_storage_columns
 
-        if set(shapes[0]) != set(EntityAddressUnified.__table__.columns.keys()):
+        if not has_supported_address_storage_columns(shapes[0]):
             raise RetainedSiteAdoptionError("Compact retained address columns differ")
     return tuple(_identifier(name) for name in shapes[1])
 
@@ -195,16 +203,22 @@ async def _copy_source_context(connection, receipt, target_namespace, control_sc
     layout = manifest.compact_layout
     columns = await _address_copy_columns(connection, source_namespace, target_namespace, source_relation=layout.base)
     if layout.custom is not None:
-        await _address_copy_columns(connection, source_namespace, target_namespace, source_relation=layout.custom)
-    addresses, arguments = compact_address_native_sql(layout, first_parameter=2, visible_membership_sql="TRUE")
+        custom_columns = await _address_copy_columns(
+            connection, source_namespace, target_namespace, source_relation=layout.custom
+        )
+        if '"payer_positive_logits"' in custom_columns:
+            columns = custom_columns
+    addresses, arguments = compact_address_native_sql(
+        layout, first_parameter=2, visible_membership_sql="TRUE", columns=tuple(name[1:-1] for name in columns)
+    )
     return addresses, arguments, columns
 
 
 async def _check_address_overlap(
-    connection, source_addresses, target_namespace, selected, arguments, reproject_network_ids
+    connection, source_addresses, target_namespace, selected, arguments, reproject_network_ids, *, compact=False
 ):
     address_rows_sql, address_conflict_sql = _address_overlap_sql(
-        source_addresses, target_namespace, reproject_network_ids
+        source_addresses, target_namespace, reproject_network_ids, compact=compact
     )
     invalid = await connection.fetchval(
         f"""WITH selected AS MATERIALIZED ({selected}) SELECT
@@ -220,7 +234,7 @@ async def _check_address_overlap(
             ((binding.provider_system,binding.provider_id,binding.entity_type,binding.entity_id)
               IS DISTINCT FROM (site.provider_system,site.provider_id,site.entity_type,site.entity_id)
             OR (site.provider_system='manual' AND binding.location_id<>site.location_id))))""",
-        *(arguments if reproject_network_ids else arguments[:1]),
+        *arguments,
     )
     if invalid is not False:
         raise RetainedSiteAdoptionError("PTG retained address or binding conflicts with replacement")
@@ -288,6 +302,7 @@ async def copy_approved_site_rows(
                 selected,
                 (selection_json, *address_arguments),
                 reproject_network_ids,
+                compact=bool(receipt.compact_address_relations),
             )
         if columns is None:
             columns = await _address_copy_columns(connection, _identifier(receipt.schema_name), target_namespace)

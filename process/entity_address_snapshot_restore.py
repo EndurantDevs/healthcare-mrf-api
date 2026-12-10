@@ -198,6 +198,10 @@ async def _create_model_relations(
         if contract == CONTRACT:
             for constraint in table.constraints:
                 constraint.ddl_if(callable_=lambda *_args, **_kwargs: False)
+        if model is entity_address_unified.EntityAddressUnified:
+            from sqlalchemy import Column
+
+            table.append_column(Column("payer_positive_logits", postgresql.JSONB))
         statement = str(CreateTable(table).compile(dialect=postgresql.dialect()))
         await session.execute(text(statement))
         for index in () if contract == CONTRACT else getattr(model, "__my_additional_indexes__", ()) or ():
@@ -286,9 +290,40 @@ async def _actual_receipt(
 ) -> None:
     """Compare the restored local rows and schema to the portable archive receipt."""
 
+    main = entity_address_unified.EntityAddressUnified.__tablename__
+    expected_shape = next(table.schema_sha256 for table in expected.tables if table.table_name == main)
+    await _restore_legacy_score_layout(session, schema_name, expected_shape)
     actual = await capture_entity_address_archive_receipt(session, schema_name=schema_name, contract=expected.contract)
     if actual.as_dict() != expected.as_dict():
         raise EntityAddressSnapshotRestoreError("entity-address restore semantic receipt differs")
+
+
+async def _restore_legacy_score_layout(session, schema, expected_shape):
+    # Data-only archives omit columns missing in the source. Restore the exact
+    # historic shape only on the private receiver, before it can be published.
+    from process import entity_address_snapshot_receipt as receipt
+
+    main = entity_address_unified.EntityAddressUnified.__tablename__
+    await receipt._normalize_receipt_session(session, schema)
+    oid = await receipt._relation_oid(session, schema, main)
+    if not await session.scalar(
+        text(
+            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=:oid AND attname='payer_positive_logits' "
+            "AND attnum>0 AND NOT attisdropped)"
+        ),
+        {"oid": oid},
+    ):
+        return
+
+    if await receipt._schema_identity(session, oid, schema, main, omit_payer_logits=True) != expected_shape:
+        return
+    table = f"{_quoted(schema)}.{_quoted(main)}"
+    populated = await session.scalar(
+        text(f"SELECT EXISTS(SELECT FROM {table} WHERE payer_positive_logits IS NOT NULL)")
+    )
+    if populated:
+        raise EntityAddressSnapshotRestoreError("legacy address archive contains payer weights")
+    await session.execute(text(f"ALTER TABLE {table} DROP COLUMN payer_positive_logits"))
 
 
 async def _local_relation_handle(session, schema_name, relation_name):

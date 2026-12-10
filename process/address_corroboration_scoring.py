@@ -45,6 +45,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from process import address_corroboration_aliases as office_aliases
+from process.address_corroboration_aliases import AliasSqlConfig
+
 SCORING_VERSION = 5
 
 # Centered logit bias so address_score = 45 is the calibrated balanced default cutpoint.
@@ -414,6 +417,18 @@ class FhirCorroborationSqlConfig:
     has_overlay_premise_key: bool = True
     affected_group_table: str | None = None
     overlay_table: str = "provider_directory_address_overlay"
+    alias_table: str | None = None
+
+
+@dataclass(frozen=True)
+class MrfCorroborationSqlConfig:
+    """Select the marketplace rows and the optional confirmed office aliases."""
+
+    shards: int
+    has_registry_tables: bool = True
+    has_year_column: bool = True
+    affected_group_table: str | None = None
+    alias_table: str | None = None
 
 
 @dataclass(frozen=True)
@@ -427,6 +442,8 @@ class ShardCorroborationSqlConfig:
     has_global_logit_column: bool = True
     has_building_key_column: bool = True
     affected_group_table: str | None = None
+    alias_table: str | None = None
+    has_payer_logits_column: bool = False
 
 
 @dataclass(frozen=True)
@@ -510,10 +527,8 @@ def building_key_sql(
     dir_pattern = "|".join(_DIRECTIONAL_TOKENS)
     tail_no_dir = f"BTRIM(regexp_replace({tail}, '^(({dir_pattern})( +|$))+', ''))"
     raw_primary = f"split_part({tail_no_dir}, ' ', 1)"
-    word_cases = " ".join(
-        f"WHEN {raw_primary} = {_sql_literal(word)} THEN {_sql_literal(repl)}" for word, repl in _NUMBER_WORD_MAP
-    )
-    mapped_primary = f"CASE {word_cases} ELSE {raw_primary} END"
+    word_cases = " ".join(f"WHEN {_sql_literal(word)} THEN {_sql_literal(repl)}" for word, repl in _NUMBER_WORD_MAP)
+    mapped_primary = f"CASE {raw_primary} {word_cases} ELSE {raw_primary} END"
     fallback_text = f"NULLIF(BTRIM(LOWER(COALESCE(({fallback_uuid_expr})::text, ''))), '')"
     return (
         f"(CASE WHEN {house} ~ '^[0-9]+$' AND {raw_primary} <> '' AND {zip5} <> '' "
@@ -939,6 +954,32 @@ def payer_corroboration_table_name(stage_table: str) -> str:
     return f"{stage_table[: 63 - len(suffix)]}{suffix}"
 
 
+def corroboration_alias_table_name(stage_table: str) -> str:
+    """Candidate work table for confirmed spelling aliases."""
+    _validate_identifier(stage_table, "stage_table")
+    return f"{stage_table[:54]}_offalias"
+
+
+def score_aliases_sql(db_schema: str, stage_table: str, *, config: AliasSqlConfig) -> str:
+    """Select clinician-scoped, exact-office aliases before payer or anchor aggregation."""
+    for name in (db_schema, stage_table, config.archive_table, config.overlay_table, config.affected_group_table):
+        if name is not None:
+            _validate_identifier(name)
+    scope = _affected_npi_join_sql(db_schema, config.affected_group_table, "affected", "COALESCE(t.npi,t.inferred_npi)")
+    return office_aliases.select_aliases(
+        db_schema, stage_table, config, scope, building_key_sql("first_line", "postal_code")
+    )
+
+
+def _alias_lookup_sql(db_schema: str, alias_table: str | None, entity_npi: str) -> tuple[str, str]:
+    if not alias_table:
+        return "", "computed.building_key"
+    _validate_identifier(alias_table)
+    join = f"""LEFT JOIN {db_schema}.{alias_table} AS alias
+        ON alias.npi = {entity_npi} AND alias.legacy_key = computed.building_key"""
+    return join, "COALESCE(alias.building_key, computed.building_key)"
+
+
 def hospital_buildings_table_name(stage_table: str) -> str:
     """Derive the bounded work-table identifier for hospital building keys."""
     _validate_identifier(stage_table, "stage_table")
@@ -1214,6 +1255,9 @@ def prepare_score_load_table_sql(db_schema: str, load_table: str, *, unlogged: b
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(load_table, "load_table")
     mode = "UNLOGGED " if unlogged else ""
+    on_commit = ""
+    if db_schema == "pg_temp":
+        mode, on_commit = "TEMP ", " ON COMMIT DROP"
     return f"""
     CREATE {mode}TABLE {db_schema}.{load_table} (
         location_key text NOT NULL,
@@ -1227,16 +1271,29 @@ def prepare_score_load_table_sql(db_schema: str, load_table: str, *, unlogged: b
         min_payer_npi_location_count int,
         global_logit real NOT NULL,
         confidence_score smallint NOT NULL,
-        confidence_tier smallint NOT NULL
-    );
+        confidence_tier smallint NOT NULL,
+        payer_positive_logits jsonb NOT NULL
+    ){on_commit};
     """
 
 
-def apply_score_load_table_sql(db_schema: str, stage_table: str, load_table: str) -> str:
+def apply_score_load_table_sql(
+    db_schema: str,
+    stage_table: str,
+    load_table: str,
+    *,
+    has_payer_logits_column: bool = False,
+    load_schema: str | None = None,
+) -> str:
     """Apply loaded V5 corroboration scores onto changed stage rows."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(stage_table, "stage_table")
     _validate_identifier(load_table, "load_table")
+    load_schema = _validate_identifier(load_schema or db_schema, "load_schema")
+    logits_set = ", payer_positive_logits = s.payer_positive_logits" if has_payer_logits_column else ""
+    logits_diff = (
+        "OR t.payer_positive_logits IS DISTINCT FROM s.payer_positive_logits" if has_payer_logits_column else ""
+    )
     return f"""
     UPDATE {db_schema}.{stage_table} AS t
        SET building_key = s.building_key,
@@ -1249,8 +1306,8 @@ def apply_score_load_table_sql(db_schema: str, stage_table: str, load_table: str
            min_payer_npi_location_count = s.min_payer_npi_location_count,
            global_logit = s.global_logit,
            confidence_score = s.confidence_score,
-           confidence_tier = s.confidence_tier
-      FROM {db_schema}.{load_table} AS s
+           confidence_tier = s.confidence_tier{logits_set}
+      FROM {load_schema}.{load_table} AS s
      WHERE t.location_key = s.location_key
        AND (
             t.building_key IS DISTINCT FROM s.building_key
@@ -1264,6 +1321,7 @@ def apply_score_load_table_sql(db_schema: str, stage_table: str, load_table: str
             OR t.global_logit IS DISTINCT FROM s.global_logit
             OR t.confidence_score IS DISTINCT FROM s.confidence_score
             OR t.confidence_tier IS DISTINCT FROM s.confidence_tier
+            {logits_diff}
        );
     """
 
@@ -1344,18 +1402,20 @@ def load_fhir_payer_corroboration_sql(
         else "overlay.address_key"
     )
     bldg_expr = building_key_sql("overlay.first_line", "overlay.postal_code", fallback_uuid)
+    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, "overlay.npi")
     return f"""{src_cte}
     INSERT INTO {db_schema}.{corrob_table} (shard, npi, building_key, channel, parent_key)
     SELECT DISTINCT
         {_shard_expr("overlay.npi", config.shards)} AS shard,
         overlay.npi::bigint AS npi,
-        computed.building_key,
+        {key} AS building_key,
         'f'::char(1) AS channel,
         {parent_expr} AS parent_key
       FROM {db_schema}.{config.overlay_table} AS overlay
       {affected_join}
       {source_join}
       CROSS JOIN LATERAL (SELECT {bldg_expr} AS building_key) AS computed
+      {alias_join}
      WHERE overlay.npi IS NOT NULL
        AND computed.building_key IS NOT NULL{stale_endpoint_filter}{superseded_run_filter};
     """
@@ -1387,27 +1447,32 @@ def load_mrf_payer_corroboration_sql(
     archive_table: str = "address_archive_v2",
 ) -> str:
     """Seed distinct ``(npi, building_key, 'm', parent_key)`` rows using source_url & LEFT JOIN registry."""
+    _validate_identifier(archive_table, "archive_table")
+    config = MrfCorroborationSqlConfig(shards, has_registry_tables, has_year_column, affected_group_table)
+    return mrf_payer_evidence_insert_sql(db_schema, corrob_table, config)
+
+
+def mrf_payer_evidence_insert_sql(db_schema: str, corrob_table: str, config: MrfCorroborationSqlConfig) -> str:
+    """Assign each marketplace observation to its confirmed clinician and office before payer deduplication."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(corrob_table, "corrob_table")
-    _validate_identifier(archive_table, "archive_table")
-    del has_archive_table
-
     reg_cte, issuer_join, org_expr, group_expr = _mrf_registry_clauses_sql(
-        db_schema, has_registry_tables=has_registry_tables
+        db_schema, has_registry_tables=config.has_registry_tables
     )
-    year_cte, year_join, year_pred = _mrf_year_clauses_sql(db_schema, has_year_column=has_year_column)
+    year_cte, year_join, year_pred = _mrf_year_clauses_sql(db_schema, has_year_column=config.has_year_column)
     ctes = [cte for cte in (reg_cte, year_cte) if cte]
     cte_sql = ("WITH " + ", ".join(ctes)) if ctes else ""
     year_clause = f"\n      {year_pred}" if year_pred else ""
     bldg_expr = building_key_sql("m.first_line", "m.postal_code", "m.address_key")
     parent_expr = payer_parent_key_sql(org_expr, "COALESCE(m.source_url, '')", group_expr)
-    affected_join = _affected_npi_join_sql(db_schema, affected_group_table, "aff", "m.npi")
+    affected_join = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "m.npi")
+    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, "m.npi")
     return f"""{cte_sql}
     INSERT INTO {db_schema}.{corrob_table} (shard, npi, building_key, channel, parent_key)
     SELECT DISTINCT
-        {_shard_expr("m.npi", shards)} AS shard,
+        {_shard_expr("m.npi", config.shards)} AS shard,
         m.npi::bigint AS npi,
-        computed.building_key,
+        {key} AS building_key,
         'm'::char(1) AS channel,
         {parent_expr} AS parent_key
       FROM {db_schema}.mrf_address_evidence AS m
@@ -1415,6 +1480,7 @@ def load_mrf_payer_corroboration_sql(
       {issuer_join}
       {year_join}
       CROSS JOIN LATERAL (SELECT {bldg_expr} AS building_key) AS computed
+      {alias_join}
      WHERE m.npi IS NOT NULL
        AND computed.building_key IS NOT NULL
        AND COALESCE(LOWER(m.type), '') <> 'mail'{year_clause};
@@ -1566,12 +1632,13 @@ def _shard_stage_rows_cte_sql(db_schema: str, stage_table: str, config: ShardCor
     )
     state_expr = "NULLIF(UPPER(LEFT(BTRIM(COALESCE(NULLIF(t.state_code, ''), t.state_name, '')), 2)), '')"
     affected_filter = _shard_affected_filter_sql(db_schema, config.affected_group_table, entity_npi)
+    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, entity_npi)
     return f"""
     WITH stage_rows AS (
         SELECT
             t.location_key,
             {entity_npi}::bigint AS npi,
-            computed.building_key,
+            CASE WHEN LOWER(COALESCE(t.type, '')) = 'mail' THEN computed.building_key ELSE {key} END AS building_key,
             (COALESCE(LOWER(t.type), '') = 'mail') AS is_mail,
             t.type,
             t.address_source_mask,
@@ -1581,6 +1648,7 @@ def _shard_stage_rows_cte_sql(db_schema: str, stage_table: str, config: ShardCor
             t.long::double precision AS lon
           FROM {db_schema}.{stage_table} AS t
           CROSS JOIN LATERAL (SELECT {stage_bldg_expr} AS building_key) AS computed
+          {alias_join}
          WHERE t.entity_type = 'npi'
            AND {entity_npi} IS NOT NULL
            AND computed.building_key IS NOT NULL
@@ -1694,6 +1762,7 @@ def _shard_fhir_ctes_sql(
             building_key,
             COUNT(*)::int AS distinct_fhir_payer_count,
             LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS fhir_payer_credit,
+            jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
             SUM(pos_logit) AS f_pos_sum,
             SUM(neg_logit) AS f_neg_sum,
             MIN(n_locs)::int AS min_fhir_n_locs
@@ -1742,6 +1811,7 @@ def _shard_mrf_ctes_sql(
             building_key,
             COUNT(*)::int AS distinct_mrf_only_payer_count,
             LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS mrf_only_payer_credit,
+            jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
             SUM(pos_logit) AS m_pos_sum,
             SUM(neg_logit) AS m_neg_sum,
             MIN(n_locs)::int AS min_mrf_n_locs
@@ -1759,13 +1829,22 @@ def _shard_mrf_ctes_sql(
     ),"""
 
 
-def _shard_scored_ctes_sql(db_schema: str, hospital_table: str | None, clamped_logit: str) -> str:
+def _shard_scored_ctes_sql(db_schema: str, config: ShardCorroborationSqlConfig, clamped_logit: str) -> str:
+    hospital_table = config.hospital_table
     hospital_join = ""
     hospital_expr = "false"
     if hospital_table:
         _validate_identifier(hospital_table, "hospital_table")
         hospital_join = f"LEFT JOIN {db_schema}.{hospital_table} AS hosp ON hosp.building_key = sb.building_key"
         hospital_expr = "(hosp.building_key IS NOT NULL)"
+        if config.alias_table:
+            _validate_identifier(config.alias_table)
+            hospital_join += f"""
+            LEFT JOIN (SELECT DISTINCT a.npi, a.building_key
+                       FROM {db_schema}.{config.alias_table} AS a
+                       JOIN {db_schema}.{hospital_table} AS h ON h.building_key = a.legacy_key) AS alias_hospital
+            ON alias_hospital.npi = sb.npi AND alias_hospital.building_key = sb.building_key"""
+            hospital_expr = "(hosp.building_key IS NOT NULL OR alias_hospital.building_key IS NOT NULL)"
     return f"""
     bldg_scored AS (
         SELECT
@@ -1777,6 +1856,7 @@ def _shard_scored_ctes_sql(db_schema: str, hospital_table: str | None, clamped_l
             COALESCE(fa.fhir_payer_credit, 0::numeric)::numeric(6, 2) AS fhir_payer_credit,
             COALESCE(ma.mrf_only_payer_credit, 0::numeric)::numeric(6, 2) AS mrf_only_payer_credit,
             {hospital_expr} AS is_hospital_facility,
+            COALESCE(fa.payer_positive_logits, '{{}}'::jsonb) || COALESCE(ma.payer_positive_logits, '{{}}'::jsonb) AS payer_positive_logits,
             LEAST(fa.min_fhir_n_locs, ma.min_mrf_n_locs)::int AS min_payer_npi_location_count,
             ({clamped_logit}) AS v5_logit
           FROM stage_buildings AS sb
@@ -1792,6 +1872,7 @@ def _shard_scored_ctes_sql(db_schema: str, hospital_table: str | None, clamped_l
             sr.location_key,
             sr.building_key,
             sr.is_mail,
+            COALESCE(bs.payer_positive_logits, '{{}}'::jsonb) AS payer_positive_logits,
             CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_payer_count, 0) END AS distinct_payer_count,
             CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_fhir_payer_count, 0) END AS distinct_fhir_payer_count,
             CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_mrf_only_payer_count, 0) END AS distinct_mrf_only_payer_count,
@@ -1815,6 +1896,7 @@ def _shard_update_sql(
     *,
     has_building_key_column: bool,
     has_global_logit_column: bool,
+    has_payer_logits_column: bool,
 ) -> str:
     final_logit = (
         "CASE WHEN scored.is_mail OR LOWER(COALESCE(t.address_precision, '')) = 'unknown' "
@@ -1831,6 +1913,9 @@ def _shard_update_sql(
     if has_building_key_column:
         extra_set += "\n           building_key = scored.building_key,"
         extra_diff += "\n            OR t.building_key IS DISTINCT FROM scored.building_key"
+    if has_payer_logits_column:
+        extra_set += "\n           payer_positive_logits = scored.payer_positive_logits,"
+        extra_diff += "\n            OR t.payer_positive_logits IS DISTINCT FROM scored.payer_positive_logits"
     if has_global_logit_column:
         extra_set += f"\n           global_logit = {final_logit},"
         extra_diff += f"\n            OR t.global_logit IS DISTINCT FROM ({final_logit})"
@@ -1883,12 +1968,13 @@ def apply_payer_corroboration_shard_sql(
             _shard_anchor_ctes_sql(haversine_sql),
             _shard_fhir_ctes_sql(db_schema, corrob_table, shard_int, stats_sql_by_key),
             _shard_mrf_ctes_sql(db_schema, corrob_table, shard_int, stats_sql_by_key),
-            _shard_scored_ctes_sql(db_schema, config.hospital_table, clamped_logit),
+            _shard_scored_ctes_sql(db_schema, config, clamped_logit),
             _shard_update_sql(
                 db_schema,
                 stage_table,
                 has_building_key_column=config.has_building_key_column,
                 has_global_logit_column=config.has_global_logit_column,
+                has_payer_logits_column=config.has_payer_logits_column,
             ),
         )
     )

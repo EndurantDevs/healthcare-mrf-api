@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -53,6 +54,31 @@ def _catalog():
         }
     ]
     return catalog_by_table, sequence_by_field
+
+
+def test_scored_office_layout_roundtrips_with_legacy_witness_compatibility():
+    catalog, sequence = _catalog()
+    main = catalog["entity_address_unified"]["columns"]
+    legacy, old_ordinals = equivalence._normalized_catalog(catalog, sequence)
+    weights_column_by_field = dict(
+        main[-1],
+        attnum=len(main) + 1,
+        attname="payer_positive_logits",
+        type="jsonb",
+        attnotnull=False,
+        default_expression=None,
+    )
+    main.append(weights_column_by_field)
+    scored, new_ordinals = equivalence._normalized_catalog(catalog, sequence)
+    old = equivalence._decode_ordinals(json.loads(json.dumps(old_ordinals)))
+    new = equivalence._decode_ordinals(json.loads(json.dumps(new_ordinals)))
+    assert old["entity_address_unified"] == new["entity_address_unified"][:-1]
+    assert new["entity_address_unified"][-1][0] == "payer_positive_logits"
+    assert scored != legacy
+    for change in ({"type": "json"}, {"attnotnull": True}, {"default_expression": "'{}'::jsonb"}):
+        main[-1] = {**weights_column_by_field, **change}
+        with pytest.raises(equivalence.RegistryCMSAddressEquivalenceError):
+            equivalence._normalized_catalog(catalog, sequence)
 
 
 def test_only_active_ordinals_and_verified_owned_sequence_names_normalize():

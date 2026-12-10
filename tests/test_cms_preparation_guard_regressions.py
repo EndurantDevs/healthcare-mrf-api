@@ -19,6 +19,7 @@ from process import provider_directory_cms_native_inputs as native_inputs
 from process import provider_directory_cms_native_layout as layout
 from process import provider_directory_cms_preparation as preparation
 from process import provider_directory_generic_source_policy as source_policy
+from process.address_corroboration_scoring import corroboration_alias_table_name
 from tests.test_entity_address_candidate_preparation_postgres import _inputs as _address_inputs
 from tests.test_provider_directory_cms_address import (
     _admission as _address_admission,
@@ -758,7 +759,10 @@ async def test_empty_native_stage_inventory_gets_a_fresh_owned_context(monkeypat
     monkeypatch.setattr(native.db, "scalar", AsyncMock(return_value=None))
     context = await address._new_context("run_" + "2" * 32, "test_schema")
     assert context["import_date"].startswith("cms") and context["import_date"] != "shared"
-    assert native.db.scalar.await_count == len(native.SUPPORT_TABLE_MODELS) + 7
+    stage = native.make_class(native.EntityAddressUnified, context["import_date"]).__tablename__
+    probes = [call.kwargs["relation"] for call in native.db.scalar.await_args_list]
+    assert f"test_schema.{corroboration_alias_table_name(stage)}" in probes
+    assert len(probes) == len(set(probes)) == len(native.SUPPORT_TABLE_MODELS) + 8
 
 
 @pytest.mark.parametrize("failure", ["version", "relations", "geo", "authority", "facility"])

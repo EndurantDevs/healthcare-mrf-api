@@ -307,3 +307,31 @@ async def test_native_cutover_retains_family_locks_after_original_owner_disconne
             is_body_complete = True
     assert is_body_complete
     assert disconnected.value.connection_invalidated
+
+
+@pytest.mark.asyncio
+async def test_data_only_restore_keeps_historic_shape_and_refuses_unexpected_weights():
+    from process import entity_address_snapshot_receipt as receipt
+    from process import entity_address_snapshot_restore as restore
+
+    engine = create_async_engine(_dsn())
+    schema = "address_restore_weights_" + uuid4().hex
+    main = f'"{schema}".entity_address_unified'
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await conn.execute(text(f"CREATE TABLE {main}(location_key text PRIMARY KEY)"))
+            await conn.execute(text(f"INSERT INTO {main} VALUES ('office')"))
+            oid = await receipt._relation_oid(conn, schema, "entity_address_unified")
+            expected = await receipt._schema_identity(conn, oid, schema, "entity_address_unified")
+            await conn.execute(text(f"ALTER TABLE {main} ADD payer_positive_logits jsonb"))
+            await conn.execute(text(f"UPDATE {main} SET payer_positive_logits=jsonb_build_object('sample', 0.3)"))
+            with pytest.raises(restore.EntityAddressSnapshotRestoreError, match="contains payer weights"):
+                await restore._restore_legacy_score_layout(conn, schema, expected)
+            await conn.execute(text(f"UPDATE {main} SET payer_positive_logits=NULL"))
+            await restore._restore_legacy_score_layout(conn, schema, expected)
+            assert await receipt._schema_identity(conn, oid, schema, "entity_address_unified") == expected
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()

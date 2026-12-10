@@ -157,11 +157,22 @@ async def _check_full_native_composition(fixture, publisher, arguments_by_name, 
     async with publisher.transaction(isolation="repeatable_read", readonly=True):
         assert await composition.verify_custom_address_source(publisher, receipt) == receipt
         assert await composition.prepare_custom_address_source(publisher, fixture.base, **arguments_by_name) == receipt
-        assert await composition._source_columns(publisher, receipt.address_source, address=True) == shape
+        assert await composition._source_columns(publisher, receipt.address_source, address=True) == (
+            *shape,
+            {
+                "attname": "payer_positive_logits",
+                "type": "jsonb",
+                "atttypmod": -1,
+                "attnotnull": False,
+                "default_expr": None,
+                "attgenerated": "",
+                "attidentity": "",
+            },
+        )
         assert await publisher.fetch(f"SELECT * FROM {source_table} ORDER BY location_key") == before
         addresses = await publisher.fetch(f"SELECT * FROM {namespace}.entity_address_unified")
         assert len(addresses) == len(before) + receipt.custom_pair_count == len(before) + 1
-        assert all(address in addresses for address in before)
+        assert all((*address, None) in addresses for address in before)
 
 
 async def test_native_base_full_composition_keeps_descriptor_and_shape_separate(compact_custom_db):

@@ -142,6 +142,32 @@ async def test_real_native_family_accepts_declared_gin_gist_and_logging(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_cms_office_alias_scratch_accepts_only_its_declared_key(monkeypatch):
+    async with _delta_database(monkeypatch) as (database, schema):
+        monkeypatch.setattr(fhir, "db", database)
+        name = "entity_address_unified_cms" + uuid4().hex[:20] + "_offalias"
+        targets = ("entity_address_unified",)
+        assert layout.is_native_relation(name, targets)
+        assert not layout.is_native_relation(name, ("entity_address_evidence",))
+        assert not layout.is_native_relation(name.replace("unified", "evidence"), (*targets, "entity_address_evidence"))
+        await database.status(
+            f"CREATE UNLOGGED TABLE {schema}.{name} (npi bigint NOT NULL,legacy_key text NOT NULL,"
+            "building_key text NOT NULL, PRIMARY KEY (npi,legacy_key))"
+        )
+        relation = await _owned(database, schema, name)
+        await layout.capture_native_layout(fhir, relation, targets)
+        await database.status(f"ALTER TABLE {schema}.{name} ADD COLUMN unexpected text")
+        with pytest.raises(RuntimeError, match="storage_shape_unsupported"):
+            await layout.capture_native_layout(fhir, relation, targets)
+        await database.status(f"ALTER TABLE {schema}.{name} DROP COLUMN unexpected, DROP CONSTRAINT {name}_pkey")
+        with pytest.raises(RuntimeError, match="storage_shape_unsupported"):
+            await layout.capture_native_layout(fhir, relation, targets)
+        await database.status(f"ALTER TABLE {schema}.{name} ADD PRIMARY KEY (npi,building_key)")
+        with pytest.raises(RuntimeError, match="storage_shape_unsupported"):
+            await layout.capture_native_layout(fhir, relation, targets)
+
+
+@pytest.mark.asyncio
 async def test_raw_index_free_heap_and_exact_identity(monkeypatch):
     """Raw heap creation is valid; rename, persistence mismatch and added trigger fail closed."""
     async with _delta_database(monkeypatch) as (database, schema):

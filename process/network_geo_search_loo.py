@@ -5,12 +5,41 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from process.network_compact_layout import CompactAddressRelation, compact_identifier
+from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
 from process.network_phase_transactions import with_build_settings
 
 
 def _qualified(relation: CompactAddressRelation) -> str:
     return compact_identifier(relation.schema_name) + "." + compact_identifier(relation.table_name)
+
+
+def score_address_rows(layout: CompactNetworkLayout) -> str:
+    """Prefer a custom office's fitted weights. Legacy offices retain their base credit lookup."""
+    from process.network_compact_layout import with_optional_address_columns
+
+    base = _qualified(layout.base)
+    if layout.custom is None:
+        return f"ONLY {base}"
+    columns = (
+        "location_key",
+        "npi",
+        "inferred_npi",
+        "type",
+        "address_source_mask",
+        "global_logit",
+        "building_key",
+        "distinct_payer_count",
+        "payer_positive_logits",
+    )
+    fields = ",".join(columns)
+    base_rows = with_optional_address_columns(f"SELECT {fields} FROM ONLY {base}", columns)
+    custom_rows = with_optional_address_columns(
+        f"SELECT {fields} FROM ONLY {_qualified(layout.custom)} WHERE payer_positive_logits IS NOT NULL", columns
+    )
+    return f"""(WITH weighted_custom AS NOT MATERIALIZED ({custom_rows})
+        SELECT * FROM weighted_custom
+        UNION ALL SELECT b.* FROM ({base_rows}) b
+        WHERE NOT EXISTS(SELECT FROM weighted_custom c WHERE c.location_key=b.location_key))"""
 
 
 def _sql_text_literal(value: str) -> str:
@@ -29,8 +58,18 @@ def _loo_score_expr(credit_alias: str = "c") -> str:
     )
 
 
-def _loo_lateral_subquery_sql(credit_table: str) -> str:
+def _loo_lateral_subquery_sql(credit_table: str | None, *, has_inline_logits: bool = False) -> str:
     loo_score_sql = _loo_score_expr("c")
+    arms = []
+    if has_inline_logits:
+        arms.append("SELECT key AS parent_key, value::real AS pos_logit FROM jsonb_each_text(a.payer_positive_logits)")
+    if credit_table:
+        legacy_only = " AND a.payer_positive_logits IS NULL" if has_inline_logits else ""
+        arms.append(
+            f"SELECT parent_key, pos_logit FROM {credit_table} legacy "
+            "WHERE legacy.npi = COALESCE(a.npi, a.inferred_npi) AND legacy.building_key = a.building_key" + legacy_only
+        )
+    credit_rows_sql = " UNION ALL ".join(arms)
     return f"""(
         WITH matched AS MATERIALIZED (
             SELECT
@@ -42,11 +81,9 @@ def _loo_lateral_subquery_sql(credit_table: str) -> str:
                         ELSE {loo_score_sql}
                     END
                 ))::smallint AS loo_score
-              FROM {credit_table} AS c
+              FROM ({credit_rows_sql}) AS c
               JOIN parent_nets AS pn ON pn.parent_key = c.parent_key
-             WHERE c.npi = COALESCE(a.npi, a.inferred_npi)
-               AND c.building_key = a.building_key
-               AND g.canonical_network_ids && pn.net_ids
+             WHERE g.canonical_network_ids && pn.net_ids
         )
         SELECT
             array_agg(sc.score ORDER BY u.ord) AS scores,
@@ -79,8 +116,11 @@ def _parent_nets_cte_and_all_ids(networks_by_parent: Mapping[str, Sequence[int]]
 def network_loo_scores_update_sql(
     qualified_table: str,
     base_address_table: str,
-    credit_table: str,
+    credit_table: str | None,
     network_parent_map_cte: str,
+    *,
+    has_inline_logits: bool = False,
+    address_rows: str | None = None,
 ) -> str:
     """Apply exact O(1) per-network leave-one-payer-out scores from persisted credits.
 
@@ -89,7 +129,7 @@ def network_loo_scores_update_sql(
     positive vote (plus ``-1.50`` when removing it leaves zero corroboration/anchors)
     so no payer corroborates its own directory listings.
     """
-    lateral_sql = _loo_lateral_subquery_sql(credit_table)
+    lateral_sql = _loo_lateral_subquery_sql(credit_table, has_inline_logits=has_inline_logits)
     return f"""
     WITH {network_parent_map_cte},
     parent_nets AS MATERIALIZED (
@@ -105,7 +145,7 @@ def network_loo_scores_update_sql(
         SELECT g.location_key, loo.scores, loo.max_score
           FROM {qualified_table} AS g
           CROSS JOIN all_mapped AS am
-          JOIN ONLY {base_address_table} AS a ON a.location_key = g.location_key
+          JOIN {address_rows or f"ONLY {base_address_table}"} AS a ON a.location_key = g.location_key
           CROSS JOIN LATERAL {lateral_sql} AS loo
          WHERE g.canonical_network_ids && am.all_ids
            AND a.global_logit IS NOT NULL
@@ -123,9 +163,12 @@ def network_loo_geo_insert_sql(
     target_table: str,
     staged_table: str,
     base_address_table: str,
-    credit_table: str,
+    credit_table: str | None,
     columns: Sequence[str],
     networks_by_parent: Mapping[str, Sequence[int]],
+    *,
+    has_inline_logits: bool = False,
+    address_rows: str | None = None,
 ) -> str:
     """Build GeoHash-ordered INSERT into ``network_geo_search`` with inline LOO scores.
 
@@ -134,7 +177,7 @@ def network_loo_geo_insert_sql(
     global unnest/sort and a full-table post-copy ``UPDATE`` rewrite.
     """
     parent_values_sql, all_ids_sql = _parent_nets_cte_and_all_ids(networks_by_parent)
-    lateral_sql = _loo_lateral_subquery_sql(credit_table)
+    lateral_sql = _loo_lateral_subquery_sql(credit_table, has_inline_logits=has_inline_logits)
     col_list = ",".join(compact_identifier(col) for col in columns)
     select_exprs: list[str] = []
     for col in columns:
@@ -154,7 +197,7 @@ def network_loo_geo_insert_sql(
     SELECT
         {select_list}
       FROM {staged_table} AS g
-      LEFT JOIN ONLY {base_address_table} AS a
+      LEFT JOIN {address_rows or f"ONLY {base_address_table}"} AS a
         ON a.location_key = g.location_key
        AND a.global_logit IS NOT NULL
        AND a.building_key IS NOT NULL
@@ -225,33 +268,32 @@ async def resolve_loo_score_inputs(
     connection,
     base_relation: CompactAddressRelation,
     *,
+    custom_relation: CompactAddressRelation | None = None,
     control_schema: str | None = None,
-) -> tuple[str, dict[str, tuple[int, ...]]] | None:
+) -> tuple[str | None, dict[str, tuple[int, ...]], bool] | None:
     """Resolve selectable credit and binding inputs for inline LOO scoring."""
-    base_qualified = _qualified(base_relation)
-    has_v5_columns = bool(
-        await connection.fetchval(
-            """
-            SELECT count(*) = 2
-              FROM pg_attribute
-             WHERE attrelid = to_regclass($1::text)
-               AND attnum > 0
-               AND NOT attisdropped
-               AND attname IN ('global_logit', 'building_key')
-            """,
-            base_qualified,
-        )
+    relations = [_qualified(heap) for heap in (base_relation, custom_relation) if heap is not None]
+    shape = await connection.fetchrow(
+        """SELECT bool_or(has_scores) AS scored, bool_or(has_logits) AS inline
+           FROM (
+             SELECT count(*) FILTER (WHERE attname IN ('global_logit', 'building_key'))=2 AS has_scores,
+                    bool_or(attname='payer_positive_logits' AND atttypid='jsonb'::regtype) AS has_logits
+             FROM pg_attribute WHERE attrelid IN (SELECT to_regclass(name) FROM unnest($1::text[]) AS names(name))
+               AND attnum>0 AND NOT attisdropped GROUP BY attrelid
+           ) heaps""",
+        relations,
     )
-    if not has_v5_columns:
+    if not shape["scored"]:
         return None
+    has_inline_logits = shape["inline"]
     base_candidates = _unique_schemas(base_relation.schema_name, "mrf")
     binding_candidates = _unique_schemas(control_schema, "registry", base_relation.schema_name)
     credit_table = await _resolve_selectable_relation(connection, base_candidates, "npi_building_payer_credit")
     source_table = await _resolve_selectable_relation(connection, base_candidates, "provider_directory_source")
     binding_table = await _resolve_selectable_relation(connection, binding_candidates, "registry_network_binding")
-    if not (credit_table and source_table and binding_table):
+    if not (source_table and binding_table and (has_inline_logits or credit_table)):
         return None
-    if not bool(await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {credit_table})")):
+    if not has_inline_logits and not await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {credit_table})"):
         return None
     parent_by_network = await _load_network_parent_map(connection, binding_table, source_table)
     if not parent_by_network:
@@ -262,19 +304,21 @@ async def resolve_loo_score_inputs(
     networks_by_parent = {
         parent_key: tuple(sorted(set(ids))) for parent_key, ids in sorted(network_ids_by_parent.items()) if ids
     }
-    return (credit_table, networks_by_parent) if networks_by_parent else None
+    return (credit_table, networks_by_parent, has_inline_logits) if networks_by_parent else None
 
 
 async def copy_geo_search_with_loo_scores(
     connection,
     target_table: str,
     staged_table: str,
-    base_relation: CompactAddressRelation,
+    layout: CompactNetworkLayout,
     *,
     control_schema: str | None = None,
 ) -> str:
     """Copy staged geo-search rows in GeoHash order, computing LOO scores inline when available."""
-    loo_credit_plan = await resolve_loo_score_inputs(connection, base_relation, control_schema=control_schema)
+    loo_credit_plan = await resolve_loo_score_inputs(
+        connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
+    )
     if loo_credit_plan is None:
         return await with_build_settings(
             connection,
@@ -282,7 +326,7 @@ async def copy_geo_search_with_loo_scores(
             "ORDER BY public.ST_GeoHash(geo::public.geometry),location_key",
             extra_settings=(("work_mem", "2GB"),),
         )
-    credit_table, networks_by_parent = loo_credit_plan
+    credit_table, networks_by_parent, has_inline_logits = loo_credit_plan
     attribute_rows = await connection.fetch(
         """
         SELECT attname
@@ -298,9 +342,11 @@ async def copy_geo_search_with_loo_scores(
     insert_sql = network_loo_geo_insert_sql(
         target_table,
         staged_table,
-        _qualified(base_relation),
+        _qualified(layout.base),
         credit_table,
         staged_columns,
         networks_by_parent,
+        has_inline_logits=has_inline_logits,
+        address_rows=score_address_rows(layout),
     )
     return await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "2GB"),))

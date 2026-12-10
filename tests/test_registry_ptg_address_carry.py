@@ -120,7 +120,7 @@ def _legacy_artifact_document(
 
 def test_named_receipt_roundtrips_and_binds_complete_logical_recipe():
     receipt = _artifact()
-    assert receipt.as_dict()["revision"] == 7
+    assert receipt.as_dict()["revision"] == 8
     assert custom._from_document(json.dumps(receipt.as_dict())) == receipt
     assert not set(receipt.as_dict()) & custom._LEGACY_PHYSICAL_FIELDS
     assert custom._generation(receipt) == receipt.generation_sha256
@@ -141,7 +141,7 @@ def test_current_carry_changes_logical_generation_and_recipe():
     changed = replace(
         changed, generation_sha256=generation, address_source=replace(changed.address_source, generation_id=generation)
     )
-    assert changed.as_dict()["revision"] == 7
+    assert changed.as_dict()["revision"] == 8
     assert custom._from_document(json.dumps(changed.as_dict())) == changed
     assert custom._generation(original) != custom._generation(changed)
     assert custom._recipe_identity(original) != custom._recipe_identity(changed)
@@ -407,9 +407,11 @@ async def test_network_array_reprojection_keeps_full_retained_proof_and_immutabl
     sql = connection.fetchval.await_args_list[0].args[0]
     assert 'LEFT JOIN "retained_fixture".entity_address_unified retained' in sql
     assert "retained.location_key IS NULL" in sql
-    assert "to_jsonb(retained)::text" in sql
-    assert "(to_jsonb(address)-'canonical_network_ids') IS DISTINCT FROM" in sql
-    assert "(to_jsonb(retained)-'canonical_network_ids')" in sql
+    assert "sha256(convert_to((to_jsonb(retained))::text" in sql
+    assert "NOT (to_jsonb(retained) ? 'payer_positive_logits')" in sql
+    assert "to_jsonb(address)->'payer_positive_logits' = 'null'::jsonb" in sql
+    assert "THEN to_jsonb(address)-'payer_positive_logits' ELSE to_jsonb(address) END" in sql
+    assert "-'canonical_network_ids') IS DISTINCT FROM (to_jsonb(retained)-'canonical_network_ids')" in sql
     assert "binding.location_key=site.location_key" in sql
     assert connection.execute.await_count == 2
 

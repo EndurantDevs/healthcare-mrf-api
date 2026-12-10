@@ -24,6 +24,9 @@ from process.network_phase_transactions import optional_build_settings_scope, ph
 from process.network_provider_only_projection import COLUMNS as PO_COLUMNS
 from process.network_provider_only_projection import TABLE_NAME as PO_TABLE
 from process.network_stats_contract import SUMMARY_TABLE as STATS_SUMMARY_TABLE
+from process.registry_network_preservation_addresses import (
+    fill_network_preservation_addresses as fill_network_preservation_addresses,
+)
 from process.registry_network_preservation_policy import (
     SUMMARY_KEY,
     CarriedNetworkDecision,
@@ -1039,86 +1042,6 @@ async def drop_network_preservation_stage(connection, source_stage) -> None:
         return
     if _is_valid_carry_po_relation(preservation.provider_only_table):
         await connection.execute(f"DROP TABLE IF EXISTS {preservation.provider_only_table}")
-
-
-def _predecessor_address_relations(predecessor) -> list[str]:
-    """Return ordered predecessor address relations (custom carrier first, then base)."""
-    if predecessor.compact_layout is None:
-        return [
-            _identifier(predecessor.address_relation.schema_name)
-            + "."
-            + _identifier(predecessor.address_relation.table_name)
-        ]
-    address_relations: list[str] = []
-    if predecessor.compact_layout.custom is not None:
-        address_relations.append(
-            _identifier(predecessor.compact_layout.custom.schema_name)
-            + "."
-            + _identifier(predecessor.compact_layout.custom.table_name)
-        )
-    address_relations.append(
-        _identifier(predecessor.compact_layout.base.schema_name)
-        + "."
-        + _identifier(predecessor.compact_layout.base.table_name)
-    )
-    return address_relations
-
-
-async def fill_network_preservation_addresses(
-    connection,
-    copy_target,
-    physical_base,
-    *,
-    control_schema: str,
-) -> int:
-    """Copy carried non-base address rows into pg_temp carrier staging when base address edition changed."""
-    control_ns = _identifier(control_schema)
-    candidate_row = await connection.fetchrow(
-        f"SELECT validation_json, source_generations FROM {control_ns}.network_membership_candidate WHERE candidate_id = $1",
-        UUID(copy_target.candidate_id),
-    )
-    if candidate_row is None:
-        return 0
-    receipt_doc = verify_network_preservation_receipt(dict(candidate_row))
-    if receipt_doc is None or receipt_doc["carried_address_rows"] == 0:
-        return 0
-    from process.network_serving_read import resolve_network_serving_manifest
-
-    predecessor = await resolve_network_serving_manifest(
-        connection,
-        generation_id=receipt_doc["predecessor_generation"],
-        control_schema=control_schema,
-    )
-    cand_ns = _identifier(copy_target.schema_name)
-    base_rel = _identifier(physical_base.schema_name) + "." + _identifier(physical_base.table_name)
-    missing_keys = await connection.fetch(
-        f"""SELECT DISTINCT b.location_key
-        FROM ONLY {cand_ns}.provider_location_binding b
-        LEFT JOIN {base_rel} base USING (location_key)
-        WHERE base.location_key IS NULL"""
-    )
-    if not missing_keys:
-        return 0
-    missing_key_list = [entry["location_key"] for entry in missing_keys]
-    copied_total = 0
-    for priority_rel in _predecessor_address_relations(predecessor):
-        status = await connection.execute(
-            f"""INSERT INTO pg_temp.entity_address_unified
-            SELECT a.* FROM {priority_rel} a
-            WHERE a.location_key = ANY($1::varchar[])
-            ON CONFLICT (location_key) DO NOTHING""",
-            missing_key_list,
-        )
-        copied_total += int(status.rsplit(" ", 1)[-1])
-    await connection.execute(
-        f"""INSERT INTO pg_temp.provider_location_binding
-        SELECT b.provider_system, b.provider_id, b.location_id, b.location_key, b.entity_type, b.entity_id
-        FROM ONLY {cand_ns}.provider_location_binding b
-        WHERE b.location_key = ANY($1::varchar[])
-        ON CONFLICT (provider_system, provider_id, location_id) DO NOTHING""",
-        missing_key_list,
-    )
-    return copied_total
 
 
 async def _find_disappeared_catalog_network_ids(

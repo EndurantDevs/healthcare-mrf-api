@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import asyncpg
 import pytest
 
+from db.models import EntityAddressUnified
 from process import network_custom_address_source as custom
 from process import network_serving_read as serving
 from process.network_address_projection import PinnedAddressSource
@@ -96,8 +97,16 @@ async def test_retained_address_rejects_invalid_control_scope_before_native_acce
 
 def native_columns():
     return [
-        {"attname": name, "type": "text", "atttypmod": -1, "attnotnull": False, "default_expr": None}
-        for name in custom.EntityAddressUnified.__table__.columns.keys()
+        {
+            "attname": name,
+            "type": "text",
+            "atttypmod": -1,
+            "attnotnull": False,
+            "default_expr": None,
+            "attgenerated": "",
+            "attidentity": "",
+        }
+        for name in EntityAddressUnified.__table__.columns.keys()
     ]
 
 
@@ -114,6 +123,20 @@ async def test_named_source_columns_keep_compacted_native_order(monkeypatch):
     compacted = await custom._source_columns(connection, source, address=True)
     assert compacted == tuple(columns) and compacted != original
     assert projection.await_args.args == (connection, '"retained_addresses"."entity_address_unified"')
+
+
+@pytest.mark.parametrize("kind", ["jsonb", "text"])
+async def test_retained_payer_logits_require_jsonb(monkeypatch, kind):
+    columns = native_columns()
+    columns.append({**columns[0], "attname": "payer_positive_logits", "type": kind})
+    connection = SimpleNamespace(fetch=AsyncMock(return_value=columns))
+    source = PinnedAddressSource("retained_addresses", "entity_address_unified", "edition-a")
+    monkeypatch.setattr(custom, "_projection_columns", AsyncMock())
+    if kind == "jsonb":
+        assert await custom._source_columns(connection, source, address=True) == tuple(columns)
+    else:
+        with pytest.raises(custom.NetworkCustomAddressSourceError, match="shape differs"):
+            await custom._source_columns(connection, source, address=True)
 
 
 @pytest.mark.parametrize("damage", ["missing", "extra", "duplicate", "renamed"])
@@ -173,7 +196,7 @@ def composition_verification(monkeypatch):
 async def test_composition_refuses_changed_column_attribute(composition_verification, monkeypatch, field, changed):
     connection, receipt = composition_verification
     columns = native_columns()
-    output_columns = copy.deepcopy(columns)
+    output_columns = [*copy.deepcopy(columns), custom._PAYER_COLUMN]
     output_columns[0][field] = changed
     monkeypatch.setattr(custom, "_source_columns", AsyncMock(side_effect=[tuple(columns), tuple(output_columns)]))
     with pytest.raises(custom.NetworkCustomAddressSourceError, match="address shape differs"):
@@ -186,7 +209,8 @@ async def test_composition_keeps_named_recipe_and_current_or_retained_approval(
     composition_verification, monkeypatch, retained
 ):
     connection, receipt = composition_verification
-    columns = AsyncMock(return_value=tuple(native_columns()))
+    base_columns = tuple(native_columns())
+    columns = AsyncMock(side_effect=[base_columns, (*base_columns, custom._PAYER_COLUMN)])
     monkeypatch.setattr(custom, "_source_columns", columns)
     verify = custom.verify_retained_custom_address_source if retained else custom.verify_custom_address_source
     assert await verify(connection, receipt) == receipt

@@ -92,10 +92,26 @@ async def _addresses(fixture, source, *, custom_only=False):
     ]
 
 
+def _with_weight_column(addresses):
+    """Project legacy rows into the complete named layout while preserving every populated field."""
+    return [{"payer_positive_logits": None, **address} for address in addresses]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("system", ["manual", "npi"])
-async def test_direct_rows_match_complete_composition(office_rows_db, system):
+@pytest.mark.parametrize(
+    ("system", "weighted_base"),
+    [
+        pytest.param("manual", False, id="manual"),
+        pytest.param("npi", False, id="npi"),
+        pytest.param("npi", True, id="scored-npi"),
+    ],
+)
+async def test_direct_rows_match_complete_composition(office_rows_db, system, weighted_base):
     fixture = office_rows_db
+    if weighted_base:
+        base_table = f'"{fixture.source_schema}".entity_address_unified'
+        await fixture.connection.execute(f"ALTER TABLE {base_table} ADD COLUMN payer_positive_logits jsonb")
+        await fixture.connection.execute(f"""UPDATE {base_table} SET payer_positive_logits='{{"test":2.5}}'::jsonb""")
     seed = await _seed(fixture, system=system)
     complete = await _compose(fixture, seed.revision)
     copy_target = await _candidate(fixture, seed.revision)
@@ -109,8 +125,18 @@ async def test_direct_rows_match_complete_composition(office_rows_db, system):
     finally:
         fixture.connection.remove_query_logger(statements.append)
     contribution = await _addresses(fixture, copy_target.schema_name)
-    assert contribution == await _addresses(fixture, complete.address_source.schema_name, custom_only=True)
     assert len(contribution) == receipt.custom_pair_count == 1
+    assert ("payer_positive_logits" in contribution[0]) == weighted_base
+    assert contribution[0].get("payer_positive_logits") is None
+    assert _with_weight_column(contribution) == await _addresses(
+        fixture, complete.address_source.schema_name, custom_only=True
+    )
+    if weighted_base:
+        stored = await fixture.connection.fetchval(
+            f'SELECT payer_positive_logits FROM "{complete.address_source.schema_name}".entity_address_unified WHERE location_key=$1',
+            "a" * 64,
+        )
+        assert json.loads(stored) == {"test": 2.5}
     assert receipt.approved_records_sha256 == complete.approved_records_sha256
     assert receipt.base_source == complete.base_source and receipt.npi_source == complete.npi_source
     custom_binding = await fixture.connection.fetch(
@@ -195,7 +221,8 @@ async def test_remove_commands_never_promote_another_office(office_rows_db):
     target = await _candidate(fixture, seed.revision)
     receipt = await _prepare_rows(fixture, target, seed.revision)
     assert receipt.custom_pair_count == 1
-    assert await _addresses(fixture, target.schema_name) == await _addresses(
+    contribution = await _addresses(fixture, target.schema_name)
+    assert _with_weight_column(contribution) == await _addresses(
         fixture, complete.address_source.schema_name, custom_only=True
     )
     bindings = await fixture.connection.fetch(

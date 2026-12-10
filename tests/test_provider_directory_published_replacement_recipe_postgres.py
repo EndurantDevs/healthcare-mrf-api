@@ -348,7 +348,9 @@ async def _assert_addresses(case, unrelated, *, archive_complete):
     offices = [address_row for address_row in serving_rows if address_row["npi"] == 1234567893]
     assert len(serving_rows) == 4 and len(offices) == 3
     assert {address_row["second_line"] for address_row in offices} == {"Suite 2", "Suite 3", "Suite 4"}
-    assert next(address_row for address_row in serving_rows if address_row["npi"] == 1000000004) == unrelated
+    retained = next(address_row for address_row in serving_rows if address_row["npi"] == 1000000004)
+    expected = {"payer_positive_logits": None, **unrelated} if "payer_positive_logits" in retained else unrelated
+    assert retained == expected
     assert all(address_row["formatted_address"] for address_row in offices)
     if archive_complete:
         assert all(address_row["address_key"] for address_row in offices)

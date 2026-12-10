@@ -51,6 +51,9 @@ _MODULES = (
     "process.provider_directory_cms_archive",
     "process.provider_directory_cms_desired_fence",
     "process.entity_address_unified",
+    "process.address_corroboration_phase",
+    "process.address_corroboration_scoring",
+    "process.address_corroboration_aliases",
     "process.entity_address_batch",
     "process.entity_address_aggregation_batch",
     "process.entity_address_source_sharding",
@@ -504,6 +507,7 @@ async def _new_context(run_id: str, schema: str) -> dict[str, Any]:
             native._evidence_stage_table_name,
             native._compact_stage_table_name,
             payer_corroboration.payer_corroboration_table_name,
+            payer_corroboration.corroboration_alias_table_name,
             payer_corroboration.hospital_buildings_table_name,
             payer_corroboration.score_load_table_name,
         )

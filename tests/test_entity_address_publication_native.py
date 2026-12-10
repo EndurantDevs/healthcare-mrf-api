@@ -298,10 +298,21 @@ async def test_native_ordinary_address_publication_preserves_transaction_and_pay
         incumbent_rows = await _canonical_rows(resources)
         context = _attempt_context()
         await _create_attempt_stage(context, invalid_payload=outcome == "invalid_payload")
+        if outcome == "published":
+            stage = publication._stage_names(SCHEMA, context["import_date"])["entity_address_unified"]
+            await resources.admin.execute(f'ALTER TABLE mrf."{stage}" ADD payer_positive_logits text')
+            with pytest.raises(RuntimeError, match="model constraints differ"):
+                await _handoff(context)
+            await resources.admin.execute(
+                f'ALTER TABLE mrf."{stage}" ALTER payer_positive_logits TYPE jsonb USING NULL::jsonb'
+            )
+            await resources.admin.execute(
+                f"""UPDATE mrf."{stage}" SET payer_positive_logits=jsonb_build_object('sample', 0.3)"""
+            )
         handoff = await _handoff(context)
         cover_query = (
             "SELECT count(*) FROM pg_indexes WHERE schemaname='mrf' AND tablename=$1 "
-            "AND indexdef LIKE '%(state_name, location_key) INCLUDE (type, npi, inferred_npi, row_origin)%'"
+            "AND indexdef LIKE '%(state_name, location_key) INCLUDE (type, npi, inferred_npi, row_origin, confidence_score)%'"
         )
         staged_main = next(
             relation["stage_name"]

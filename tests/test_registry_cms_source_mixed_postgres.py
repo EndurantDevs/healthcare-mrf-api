@@ -193,8 +193,9 @@ async def _assert_mixed(fixture, current, pair, ptg_recipes, site, source_row, m
             site["location_key"],
         )
     )
-    # Projection intentionally recomputes only this array; every other field is exact.
-    expected_by_field = dict(source_row, canonical_network_ids=actual["canonical_network_ids"])
+    # Legacy offices may predate the optional fitted payer contributions.
+    carried_by_field = {"payer_positive_logits": None, **source_row}
+    expected_by_field = dict(carried_by_field, canonical_network_ids=actual["canonical_network_ids"])
     assert actual == expected_by_field and actual["canonical_network_ids"]
     assert await fixture.connection.fetchval(
         f"SELECT EXISTS(SELECT 1 FROM {namespace}.network_membership "
@@ -215,10 +216,10 @@ async def _assert_mixed(fixture, current, pair, ptg_recipes, site, source_row, m
     assert await fixture.connection.fetchval(
         f"SELECT bool_and(pg_typeof(canonical_network_ids)::text='integer[]') FROM {namespace}.entity_address_unified"
     )
-    await _assert_carried_hash(fixture, current, site)
+    await _assert_carried_address(fixture, current, site["location_key"], carried_by_field)
 
 
-async def _assert_carried_hash(fixture, current, site):
+async def _assert_carried_address(fixture, current, location_key, expected_address):
     candidate = await fixture.connection.fetchrow(
         f'SELECT validation_json FROM "{fixture.control_schema}".network_membership_candidate WHERE candidate_id=$1',
         UUID(current.candidate_id),
@@ -229,12 +230,14 @@ async def _assert_carried_hash(fixture, current, site):
     address_schema = "network_composition_" + uuid5(attempt, "address:" + approved_generation).hex
     # This is the copied address artifact before canonical-network projection.
     assert (
-        await fixture.connection.fetchval(
-            "SELECT encode(sha256(convert_to(to_jsonb(address)::text,'UTF8')),'hex') "
-            f'FROM "{address_schema}".entity_address_unified address WHERE location_key=$1',
-            site["location_key"],
+        json.loads(
+            await fixture.connection.fetchval(
+                "SELECT to_jsonb(address)::text "
+                f'FROM "{address_schema}".entity_address_unified address WHERE location_key=$1',
+                location_key,
+            )
         )
-        == site["address_row_sha256"]
+        == expected_address
     )
     receipt = json.loads(
         await fixture.connection.fetchval(
@@ -242,7 +245,7 @@ async def _assert_carried_hash(fixture, current, site):
             address_schema,
         )
     )
-    assert receipt["revision"] == 7 and receipt["source_aliases"] is False
+    assert receipt["revision"] == 8 and receipt["source_aliases"] is False
     assert all(len(receipt[name]) == 64 for name in ("ptg_carry_sha256", "fhir_carry_sha256"))
 
 

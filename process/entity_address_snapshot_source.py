@@ -21,9 +21,11 @@ from types import SimpleNamespace
 from typing import Any, Mapping
 from uuid import UUID
 
-from sqlalchemy import MetaData, select, text
+from sqlalchemy import Column, MetaData, select, text
+from sqlalchemy.dialects.postgresql import JSONB
 
 from db.models import AddressAliasV1
+from db.models.entity_address_unified import has_supported_address_storage_columns
 from process import entity_address_snapshot_alias as alias_authority
 from process import reference_family_archive as family_archive
 from process.entity_address_snapshot_alias import (
@@ -418,6 +420,28 @@ _LEGACY_SOURCE_CATALOG_SQL = text(
 )
 
 
+def _copy_model(model, has_payer_logits):
+    if not has_payer_logits:
+        return model
+    table = model.__table__.to_metadata(MetaData())
+    table.append_column(Column("payer_positive_logits", JSONB))
+    return SimpleNamespace(__table__=table, __tablename__=model.__tablename__)
+
+
+async def _has_source_payer_logits(session, source_ref):
+    is_ordinary_jsonb = await session.scalar(
+        text(
+            "SELECT a.atttypid='pg_catalog.jsonb'::regtype AND a.attgenerated='' AND a.attidentity='' "
+            "FROM pg_attribute a WHERE a.attrelid=to_regclass(:relation) AND a.attnum>0 AND NOT a.attisdropped "
+            "AND a.attname='payer_positive_logits'"
+        ),
+        {"relation": source_ref},
+    )
+    if is_ordinary_jsonb is False:
+        raise RuntimeError("entity-address source payer weights require ordinary jsonb")
+    return is_ordinary_jsonb is True
+
+
 async def _legacy_source_catalog(session, capture):
     """Admit only the fixed native model family before cloning executable structure."""
     from process.entity_address_native_publication import _require_named_execution_catalog
@@ -440,11 +464,20 @@ async def _legacy_source_catalog(session, capture):
             relation_record is None
             or type(relation_record["relation_oid"]) is not int
             or relation_record["relation_oid"] <= 0
-            or set(relation_record["columns"]) != set(model.__table__.columns.keys())
-            or len(relation_record["columns"]) != len(model.__table__.columns)
+            or not (
+                has_supported_address_storage_columns(relation_record["columns"])
+                if model is entity_address_unified.EntityAddressUnified
+                else set(relation_record["columns"]) == set(model.__table__.columns.keys())
+                and len(relation_record["columns"]) == len(model.__table__.columns)
+            )
         ):
             raise RuntimeError("entity-address source native relation_records differs")
-        relation_records.append({"model": model, "source_ref": source_ref, **dict(relation_record)})
+        has_payer_logits = "payer_positive_logits" in relation_record["columns"]
+        if has_payer_logits and not await _has_source_payer_logits(session, source_ref):
+            raise RuntimeError("entity-address source payer weights are unavailable")
+        relation_records.append(
+            {"model": _copy_model(model, has_payer_logits), "source_ref": source_ref, **dict(relation_record)}
+        )
     await _require_named_execution_catalog(
         session, tuple((capture.schema_name, model.__tablename__) for model in models)
     )
@@ -590,11 +623,15 @@ def _source_index_statements(index_by_field, *, schema, table, source_stage=None
     return _legacy_index_statements(index_by_field, schema=schema, table=table)
 
 
-async def _require_legacy_target_layout(session, capture, schema):
+async def _require_legacy_target_layout(session, capture, schema, *, source_catalog=None):
     """Validate the named empty clone after the caller's precreation callback."""
     from dataclasses import replace
 
-    await _legacy_source_catalog(session, replace(capture, schema_name=schema))
+    target = await _legacy_source_catalog(session, replace(capture, schema_name=schema))
+    if source_catalog is not None and [entry["columns"] for entry in source_catalog] != [
+        entry["columns"] for entry in target
+    ]:
+        raise RuntimeError("entity-address source and target columns differ")
 
 
 async def _close_clone_grants(connection, schema, table_names):
@@ -633,7 +670,7 @@ async def _clone_legacy_source(session, capture, schema, source_copy, deadline, 
         )
     await _clone_entity_address_evidence_sequence(session, stage_schema=schema)
     await on_precreated(session)
-    await _require_legacy_target_layout(session, capture, schema)
+    await _require_legacy_target_layout(session, capture, schema, source_catalog=catalog)
     connection = await family_archive._native_model_copy_driver(session, ("fetch", "fetchval", "execute"))
     await _close_clone_grants(connection, schema, (entry["model"].__tablename__ for entry in catalog))
     remaining = source_copy.max_bytes
@@ -750,6 +787,20 @@ async def _precreate_source_heaps(session, schema, models):
     await _clone_entity_address_evidence_sequence(session, stage_schema=schema)
 
 
+async def _prepare_score_copy_models(session, models, source_schema, schema):
+    """Match the candidate heap and copy projection to its pinned source layout."""
+    source_ref = f'{_quoted_identifier(source_schema)}."entity_address_unified"'
+    has_payer_logits = await _has_source_payer_logits(session, source_ref)
+    if has_payer_logits:
+        await session.execute(
+            text(
+                f'ALTER TABLE {_quoted_identifier(schema)}."entity_address_unified" '
+                "ADD COLUMN payer_positive_logits jsonb"
+            )
+        )
+    return (_copy_model(models[0], has_payer_logits), *models[1:])
+
+
 async def _clone_set_validated_source(session, capture, schema, *, source_copy, copy_deadline, on_precreated):
     """Load heaps, complete installed indexes, then compare the exact pinned sets."""
     models = (
@@ -757,9 +808,10 @@ async def _clone_set_validated_source(session, capture, schema, *, source_copy, 
         *entity_address_unified.SUPPORT_TABLE_MODELS,
     )
     await _precreate_source_heaps(session, schema, models)
+    copy_models = await _prepare_score_copy_models(session, models, capture.schema_name, schema)
     await on_precreated(session)
     max_copy_bytes = source_copy.max_bytes
-    for model in models:
+    for model in copy_models:
         max_copy_bytes = await _copy_pinned_model_rows(
             session,
             model,
@@ -791,7 +843,7 @@ async def _clone_set_validated_source(session, capture, schema, *, source_copy, 
     for table in metadata.tables.values():
         await family_archive._create_table_constraints(session, table, backing_indexes=False)
     await family_archive._validate_model_foreign_keys(session, metadata)
-    for model in models:
+    for model in copy_models:
         if not await family_archive._is_model_table_equal(
             session,
             model,

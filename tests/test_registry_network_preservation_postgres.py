@@ -610,6 +610,7 @@ async def _verify_rotated_address_overlay(
     bindings_stage: str,
     receipt_doc: dict,
     rotated_key: str,
+    weighted: bool,
 ) -> None:
     control_schema, prev_schema, cand_schema = schemas
     cur_cand_id = uuid4()
@@ -626,7 +627,7 @@ async def _verify_rotated_address_overlay(
     )
     await connection.execute(
         "CREATE TEMP TABLE entity_address_unified(location_key varchar(64) PRIMARY KEY,"
-        "entity_type text NOT NULL, entity_id text NOT NULL, postal_address text) ON COMMIT DROP"
+        "postal_address text, entity_id text NOT NULL, entity_type text NOT NULL) ON COMMIT DROP"
     )
     await connection.execute(
         "CREATE TEMP TABLE provider_location_binding(provider_system text NOT NULL, provider_id text NOT NULL,"
@@ -642,6 +643,12 @@ async def _verify_rotated_address_overlay(
         return fake_predecessor
 
     monkeypatch.setattr(serving_read, "resolve_network_serving_manifest", _fake_resolve)
+    if weighted:
+        await connection.execute(f'ALTER TABLE "{prev_schema}".prev_addresses ADD COLUMN payer_positive_logits jsonb')
+        await connection.execute(
+            f'UPDATE "{prev_schema}".prev_addresses SET payer_positive_logits=$1::jsonb',
+            json.dumps({"f:TEST": 1.5}),
+        )
     copied_addresses = await fill_network_preservation_addresses(
         connection,
         SimpleNamespace(candidate_id=str(cur_cand_id), schema_name=cand_schema),
@@ -649,11 +656,17 @@ async def _verify_rotated_address_overlay(
         control_schema=control_schema,
     )
     assert copied_addresses == 1
-    assert (
-        await connection.fetchval(
-            "SELECT postal_address FROM pg_temp.entity_address_unified WHERE location_key = $1", rotated_key
-        )
-        == "Old Rotated St"
+    await _assert_rotated_office(connection, rotated_key, weighted)
+
+
+async def _assert_rotated_office(connection, rotated_key, weighted):
+    row = await connection.fetchrow(
+        "SELECT entity_type,entity_id,postal_address,payer_positive_logits FROM pg_temp.entity_address_unified WHERE location_key=$1",
+        rotated_key,
+    )
+    assert (row["entity_type"], row["entity_id"], row["postal_address"]) == ("npi", "1", "Old Rotated St")
+    assert (json.loads(row["payer_positive_logits"]) if row["payer_positive_logits"] else None) == (
+        {"f:TEST": 1.5} if weighted else None
     )
     assert (
         await connection.fetchval(
@@ -702,7 +715,8 @@ async def _stage_broken_flat_net(connection, address_source: PinnedAddressSource
 
 
 @pytest.mark.asyncio
-async def test_flat_predecessor_fallback_and_address_edition_rotation(monkeypatch):
+@pytest.mark.parametrize("weighted", [False, True])
+async def test_flat_predecessor_fallback_and_address_edition_rotation(monkeypatch, weighted):
     suffix = uuid4().hex[:10]
     control_schema, prev_schema, cand_schema = (
         f"pres_flat_ctrl_{suffix}",
@@ -749,6 +763,7 @@ async def test_flat_predecessor_fallback_and_address_edition_rotation(monkeypatc
                 bindings_stage,
                 updated.network_preservation.receipt,
                 rotated_key,
+                weighted,
             )
     finally:
         await connection.execute(f'DROP SCHEMA IF EXISTS "{cand_schema}", "{prev_schema}", "{control_schema}" CASCADE')

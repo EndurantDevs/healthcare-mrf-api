@@ -264,11 +264,12 @@ async def test_prepare_geo_search_uses_control_schema_binding_when_base_view_den
     _assert_expected_loo_scores(scores_by_key, row_first, row_second)
 
     parent_values = f"(7::integer, '{parent_alpha}'::text), (99::integer, '{parent_beta}'::text)"
+    parent_map_sql = f"network_parent_map(network_id, parent_key) AS (VALUES {parent_values})"
     update_sql = search.network_loo_scores_update_sql(
         geo_table,
         search._qualified(layout.base),
         f'"{base_schema}".npi_building_payer_credit',
-        f"network_parent_map(network_id, parent_key) AS (VALUES {parent_values})",
+        parent_map_sql,
     )
     await conn.execute(
         f"UPDATE {geo_table} SET network_scores = array_fill(COALESCE(confidence_score, 0)::smallint, "
@@ -277,6 +278,40 @@ async def test_prepare_geo_search_uses_control_schema_binding_when_base_view_den
     await conn.execute(update_sql)
     assert await _fetch_geo_scores_by_key(conn, geo_table) == scores_by_key
     await conn.execute("RESET ROLE")
+
+    await _assert_mixed_score_weights(
+        search_db, row_first["location_key"], parent_alpha, parent_map_sql, control_schema, scores_by_key
+    )
+
+
+async def _assert_mixed_score_weights(
+    search_db, first_location_key, parent_alpha, parent_map_sql, control_schema, expected_scores_by_key
+):
+    """Compare a row with pinned payer weights to a row that still uses the legacy rollup."""
+    conn, layout = search_db.connection, search_db.second_layout
+    geo_table = f'"{search_db.search_target.schema_name}".{search.TABLE}'
+    base = search._qualified(layout.base)
+    await conn.execute(f"ALTER TABLE {base} ADD COLUMN payer_positive_logits jsonb")
+    await conn.execute(
+        f"UPDATE {base} SET payer_positive_logits=jsonb_build_object($2::text,1.8) WHERE location_key=$1",
+        first_location_key,
+        parent_alpha,
+    )
+    await conn.execute(
+        f'UPDATE "{layout.base.schema_name}".npi_building_payer_credit SET pos_logit=5 WHERE parent_key=$1',
+        parent_alpha,
+    )
+    inline_plan = await loo.resolve_loo_score_inputs(conn, layout.base, control_schema=control_schema)
+    assert inline_plan and inline_plan[2]
+    mixed_update = search.network_loo_scores_update_sql(
+        geo_table,
+        base,
+        inline_plan[0],
+        parent_map_sql,
+        has_inline_logits=True,
+    )
+    await conn.execute(mixed_update)
+    assert await _fetch_geo_scores_by_key(conn, geo_table) == expected_scores_by_key
 
 
 @pytest.mark.asyncio
@@ -319,7 +354,8 @@ async def test_resolve_loo_score_inputs_fallback_and_empty_credit_gates(search_d
     resolved = await loo.resolve_loo_score_inputs(conn, layout.base, control_schema=unreadable_schema)
     await conn.execute("RESET ROLE")
     assert resolved is not None
-    credit_table, networks_by_parent = resolved
+    credit_table, networks_by_parent, has_inline_logits = resolved
+    assert not has_inline_logits
     assert credit_table.endswith('."npi_building_payer_credit"')
     assert any(42 in ids for ids in networks_by_parent.values())
 
@@ -358,3 +394,51 @@ async def test_prepare_geo_search_unknown_precision_zeroes_credited_network_scor
     nets_first, scores_first, max_first = scores_by_key[row_first["location_key"]]
     expected_unknown_scores = [0 if nid == 7 else 80 for nid in nets_first]
     assert scores_first == expected_unknown_scores and max_first == max(expected_unknown_scores)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_overlap", [True, False])
+async def test_custom_office_uses_its_own_fitted_payer_weights(search_db, base_overlap):
+    conn, layout = search_db.connection, search_db.second_layout
+    base, custom = search._qualified(layout.base), search._qualified(layout.custom)
+    schema = layout.base.schema_name
+    control = f"binding_{schema[-10:]}"
+    await _ensure_v5_columns(conn, base)
+    first, carried = await _seed_office_v5_rows(conn, layout, search_db.keys)
+    _, parent = await _seed_control_schema_bindings(conn, schema, control, first, carried)
+    await conn.execute(f'DROP TABLE "{schema}".npi_building_payer_credit')
+    await _ensure_v5_columns(conn, custom)
+    await conn.execute(f"ALTER TABLE {custom} ADD COLUMN payer_positive_logits jsonb")
+    await conn.execute(
+        f"UPDATE {custom} SET global_logit=1.0, building_key='carried', address_precision='street', "
+        "distinct_payer_count=2, payer_positive_logits=jsonb_build_object($2::text,2.0) WHERE location_key=$1",
+        carried["location_key"],
+        parent,
+    )
+    if base_overlap:
+        await conn.execute(f"UPDATE {base} SET global_logit=6.0 WHERE location_key=$1", carried["location_key"])
+    else:
+        await conn.execute(f"DELETE FROM {base} WHERE location_key=$1", carried["location_key"])
+    await conn.execute(f"UPDATE {base} SET global_logit=NULL WHERE location_key<>$1", carried["location_key"])
+    descriptor = await search.prepare_network_geo_search(conn, search_db.search_target, layout, control_schema=control)
+    assert descriptor is not None and descriptor.get("scores_populated", True)
+    score_table = f'"{search_db.search_target.schema_name}".{search.TABLE}'
+    scores_by_location = await _fetch_geo_scores_by_key(conn, score_table)
+    networks, scores, maximum = scores_by_location[carried["location_key"]]
+    assert 99 in networks and scores == [27 if network == 99 else 75 for network in networks]
+    assert maximum == max(scores)
+
+    await conn.execute(
+        f"UPDATE {score_table} SET network_scores=ARRAY[]::smallint[], max_network_score=0 WHERE location_key=$1",
+        carried["location_key"],
+    )
+    update = loo.network_loo_scores_update_sql(
+        score_table,
+        base,
+        None,
+        "network_parent_map AS (SELECT 99 AS network_id, $1::text AS parent_key)",
+        has_inline_logits=True,
+        address_rows=loo.score_address_rows(layout),
+    )
+    await conn.execute(update, parent)
+    assert (await _fetch_geo_scores_by_key(conn, score_table))[carried["location_key"]] == (networks, scores, maximum)

@@ -10,7 +10,7 @@ from uuid import UUID
 
 import asyncpg
 
-from db.models.entity_address_unified import EntityAddressUnified
+from db.models.entity_address_unified import has_supported_address_storage_columns
 from db.registry_schema import registry_schema
 from process.network_address_projection import (
     NetworkAddressProjectionError,
@@ -45,10 +45,10 @@ class CustomAddressSourceReceipt:
     aca_carry_sha256: str | None = None
     source_aliases: bool = False
     fhir_carry_sha256: str | None = None
-    revision: int = 7
+    revision: int = 8
 
     def __post_init__(self):
-        if type(self.revision) is not int or self.revision not in {2, 3, 4, 5, 6, 7}:
+        if type(self.revision) is not int or self.revision not in {2, 3, 4, 5, 6, 7, 8}:
             raise NetworkCustomAddressSourceError("Composition receipt revision is invalid")
         if type(self.source_aliases) is not bool:
             raise NetworkCustomAddressSourceError("Source alias layout is invalid")
@@ -202,6 +202,9 @@ async def _build_heaps(connection, recipe, schema_name, control, office_inputs):
         schema_name,
         f"SELECT a.* FROM (SELECT * FROM {base_table} WHERE row_origin<>'network_custom') a",
     )
+    # The base copy used its original binary layout. The isolated candidate can now
+    # retain fitted contributions carried by another edition, even for an older base.
+    await connection.execute(f"ALTER TABLE {address_table} ADD COLUMN IF NOT EXISTS payer_positive_logits jsonb")
     await connection.execute(f"""CREATE TABLE {namespace}.provider_location_binding(
       provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,
       location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL,
@@ -284,18 +287,31 @@ async def _create_artifact_schema(connection, schema_name):
     await connection.execute(f"CREATE SCHEMA {_identifier(schema_name)}")
 
 
+_PAYER_COLUMN = {
+    "attname": "payer_positive_logits",
+    "type": "jsonb",
+    "atttypmod": -1,
+    "attnotnull": False,
+    "default_expr": None,
+    "attgenerated": "",
+    "attidentity": "",
+}
+
+
 async def _source_columns(connection, source, *, address):
     """Check the named source's actual columns and required data types."""
     relation = _identifier(source.schema_name) + "." + _identifier(source.table_name)
     columns = await connection.fetch(
         "SELECT attname,atttypid::regtype::text AS type,atttypmod,attnotnull,"
-        "pg_get_expr(d.adbin,d.adrelid) AS default_expr FROM pg_attribute a "
+        "pg_get_expr(d.adbin,d.adrelid) AS default_expr,attgenerated::text,attidentity::text FROM pg_attribute a "
         "LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum "
         "WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped ORDER BY attnum",
         relation,
     )
     if address:
-        if sorted(column["attname"] for column in columns) != sorted(EntityAddressUnified.__table__.columns.keys()):
+        if not has_supported_address_storage_columns(column["attname"] for column in columns) or any(
+            column["attname"] == "payer_positive_logits" and dict(column) != _PAYER_COLUMN for column in columns
+        ):
             raise NetworkCustomAddressSourceError("Retained unified address shape differs")
         await _projection_columns(connection, relation)
     elif not any(column["attname"] == "npi" and column["type"] == "bigint" for column in columns):
@@ -390,6 +406,7 @@ async def _verify_custom_rows(connection, receipt):
         ) AND NOT EXISTS(
             SELECT FROM expected_addresses expected LEFT JOIN {namespace}.entity_address_unified address USING(location_key)
             WHERE address.location_key IS NULL OR ({actual_values}) IS DISTINCT FROM ({expected_values})
+              OR to_jsonb(address)->>'payer_positive_logits' IS NOT NULL
         )""",
         receipt.approved_revision,
     )
@@ -654,7 +671,7 @@ def _named_receipt(parsed_by_field, revision):
             raise ValueError
     if receipt.address_source != PinnedAddressSource(schema_name, "entity_address_unified", receipt.generation_sha256):
         raise ValueError
-    if revision == 7 and _generation(receipt) != receipt.generation_sha256:
+    if revision >= 7 and _generation(receipt) != receipt.generation_sha256:
         raise ValueError
     return receipt
 
@@ -667,9 +684,9 @@ def _from_document(document):
         if type(parsed_by_field) is not dict or parsed_by_field.pop("component") != "network_custom_address_source":
             raise ValueError
         revision = parsed_by_field.pop("revision")
-        if type(revision) is not int or revision not in {2, 3, 4, 5, 6, 7}:
+        if type(revision) is not int or revision not in {2, 3, 4, 5, 6, 7, 8}:
             raise ValueError
-        if revision == 7:
+        if revision >= 7:
             if set(parsed_by_field) != _LOGICAL_RECEIPT_FIELDS:
                 raise ValueError
         elif set(parsed_by_field) != _LOGICAL_RECEIPT_FIELDS:
@@ -713,7 +730,7 @@ async def _verify_custom_address_source(connection, receipt, *, retained=False):
     await _require_transaction(connection)
     if (
         receipt.address_source != PinnedAddressSource(schema_name, "entity_address_unified", receipt.generation_sha256)
-        or receipt.revision == 7
+        or receipt.revision >= 7
         and _generation(receipt) != receipt.generation_sha256
     ):
         raise NetworkCustomAddressSourceError("Composition receipt digest differs")
@@ -735,7 +752,10 @@ async def _verify_custom_address_source(connection, receipt, *, retained=False):
         raise NetworkCustomAddressSourceError("Approved composition records differ")
     base_columns = await _source_columns(connection, receipt.base_source, address=True)
     artifact_columns = await _source_columns(connection, receipt.address_source, address=True)
-    if base_columns != artifact_columns:
+    expected_columns = base_columns
+    if receipt.revision >= 8 and _PAYER_COLUMN not in base_columns:
+        expected_columns = (*base_columns, _PAYER_COLUMN)
+    if artifact_columns != expected_columns:
         raise NetworkCustomAddressSourceError("Composition address shape differs")
     if receipt.npi_source is not None:
         await _source_columns(connection, receipt.npi_source, address=False)

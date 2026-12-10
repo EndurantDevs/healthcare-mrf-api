@@ -68,6 +68,15 @@ ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES = {
 }
 
 
+def has_supported_address_storage_columns(names) -> bool:
+    """A scored snapshot can carry build-only weights alongside the public address columns."""
+    columns = tuple(names)
+    expected_columns = set(EntityAddressUnified.__table__.columns.keys())
+    if "payer_positive_logits" in columns:
+        expected_columns.add("payer_positive_logits")
+    return len(columns) == len(expected_columns) and set(columns) == expected_columns
+
+
 class EntityAddressUnified(Base, JSONOutputMixin):
     __tablename__ = "entity_address_unified"
     __main_table__ = __tablename__

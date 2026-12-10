@@ -178,7 +178,8 @@ def _projection_column_names(columns):
         return model_names
     if type(columns) is not tuple or not columns:
         raise ValueError("Compact address projection is invalid")
-    if any(type(name) is not str or name not in model_names for name in columns) or len(set(columns)) != len(columns):
+    allowed_names = {*model_names, "payer_positive_logits"}
+    if any(type(name) is not str or name not in allowed_names for name in columns) or len(set(columns)) != len(columns):
         raise ValueError("Compact address projection is invalid")
     return columns
 

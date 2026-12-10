@@ -38,7 +38,7 @@ def test_named_alias_layout_preserves_carry_contracts(ptg, aca):
     receipt = replace(
         receipt, generation_sha256=generation, address_source=replace(receipt.address_source, generation_id=generation)
     )
-    assert receipt.as_dict()["revision"] == 7 and receipt.source_aliases
+    assert receipt.as_dict()["revision"] == 8 and receipt.source_aliases
     assert custom._from_document(json.dumps(receipt.as_dict())) == receipt
     assert custom._generation(original) != custom._generation(receipt)
     assert custom._recipe_identity(original) != custom._recipe_identity(receipt)

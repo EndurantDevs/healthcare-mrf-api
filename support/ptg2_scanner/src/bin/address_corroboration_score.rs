@@ -7,7 +7,7 @@
 //! files for unified address scores and compact `(npi, building_key, parent_key)`
 //! LOO credits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -25,6 +25,8 @@ use ptg2_scanner::address_corroboration::{
     normalize_payer_parent_key, per_npi_fanout_credit, BuildingScoreInput, EmBuildingSample,
     EmModel, EmNpiSample, SourceReliability, SCORING_VERSION,
 };
+
+const COPY_PROTOCOL: &str = "address-corroboration/2";
 
 const FLAG_IS_MAIL: u8 = 1 << 0;
 const FLAG_IS_PRIMARY: u8 = 1 << 1;
@@ -44,6 +46,7 @@ struct Args {
     mrf: Option<PathBuf>,
     issuer_parents: Option<PathBuf>,
     hospitals: Option<PathBuf>,
+    office_aliases: Option<PathBuf>,
     work_dir: PathBuf,
     scores_out: PathBuf,
     credits_out: Option<PathBuf>,
@@ -85,6 +88,7 @@ fn parse_args() -> Result<Args, String> {
     let mut mrf = None;
     let mut issuer_parents = None;
     let mut hospitals = None;
+    let mut office_aliases = None;
     let mut work_dir = None;
     let mut scores_out = None;
     let mut credits_out = None;
@@ -107,6 +111,7 @@ fn parse_args() -> Result<Args, String> {
             "--mrf" => mrf = Some(PathBuf::from(next_val()?)),
             "--issuer-parents" => issuer_parents = Some(PathBuf::from(next_val()?)),
             "--hospitals" => hospitals = Some(PathBuf::from(next_val()?)),
+            "--office-aliases" => office_aliases = Some(PathBuf::from(next_val()?)),
             "--work-dir" => work_dir = Some(PathBuf::from(next_val()?)),
             "--scores-out" => scores_out = Some(PathBuf::from(next_val()?)),
             "--credits-out" => credits_out = Some(PathBuf::from(next_val()?)),
@@ -143,7 +148,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--keep-work" => keep_work = true,
             "--help" | "-h" => {
-                return Err("Usage: address_corroboration_score --stage PATH --work-dir DIR --scores-out PATH [--fhir PATH] [--fhir-sources PATH] [--mrf PATH] [--issuer-parents PATH] [--hospitals PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 4] [--threads 8]".to_owned());
+                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH --work-dir DIR --scores-out PATH [--fhir PATH] [--fhir-sources PATH] [--mrf PATH] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--credits-out PATH] [--stats-out PATH] [--recent-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 4] [--threads 8]".to_owned());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -156,6 +161,7 @@ fn parse_args() -> Result<Args, String> {
         mrf,
         issuer_parents,
         hospitals,
+        office_aliases,
         work_dir: work_dir.ok_or("--work-dir is required")?,
         scores_out: scores_out.ok_or("--scores-out is required")?,
         credits_out,
@@ -513,6 +519,55 @@ fn load_hospitals(path: &Path) -> io::Result<HashSet<u64>> {
     Ok(set)
 }
 
+#[derive(Default)]
+struct OfficeAliases {
+    by_npi: HashMap<u64, HashMap<String, String>>,
+    hospital_buildings: HashSet<(u64, u64)>,
+}
+
+impl OfficeAliases {
+    fn load(path: &Path, hospital_hashes: &HashSet<u64>) -> io::Result<Self> {
+        let mut aliases = Self::default();
+        for row in BufReader::new(File::open(path)?).lines() {
+            let row = row?;
+            let mut columns = row.split('\t');
+            let npi = columns.next().and_then(|value| value.parse::<u64>().ok());
+            let legacy = columns.next().and_then(pg_unescape);
+            let representative = columns.next().and_then(pg_unescape);
+            let (Some(npi), Some(legacy), Some(representative)) = (npi, legacy, representative)
+            else {
+                return Err(io::Error::other("invalid office alias fields"));
+            };
+            if columns.next().is_some() || legacy <= representative {
+                return Err(io::Error::other("invalid office alias representative"));
+            }
+            if hospital_hashes.contains(&xxh3_64(legacy.as_bytes())) {
+                aliases
+                    .hospital_buildings
+                    .insert((npi, xxh3_64(representative.as_bytes())));
+            }
+            if aliases
+                .by_npi
+                .entry(npi)
+                .or_default()
+                .insert(legacy, representative)
+                .is_some()
+            {
+                return Err(io::Error::other("duplicate office alias"));
+            }
+        }
+        Ok(aliases)
+    }
+
+    fn key<'a>(&'a self, npi: u64, legacy: &'a str) -> &'a str {
+        self.by_npi
+            .get(&npi)
+            .and_then(|aliases| aliases.get(legacy))
+            .map(String::as_str)
+            .unwrap_or(legacy)
+    }
+}
+
 #[derive(Serialize)]
 struct SourceStatOut {
     channel: String,
@@ -545,6 +600,7 @@ struct HighRhoOut {
 #[derive(Serialize)]
 struct StatsReport {
     scoring_version: u32,
+    building_identity_version: u32,
     total_stage_rows: u64,
     total_credit_rows: u64,
     total_fhir_rows_in: u64,
@@ -567,6 +623,10 @@ fn shard_path(work_dir: &Path, prefix: &str, shard: usize) -> PathBuf {
 }
 
 fn main() {
+    if env::args_os().skip(1).eq(["--protocol-version"]) {
+        println!("{COPY_PROTOCOL}");
+        return;
+    }
     if let Err(err) = run() {
         eprintln!("address_corroboration_score error: {err}");
         std::process::exit(1);
@@ -597,6 +657,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         load_hospitals(p)?
     } else {
         HashSet::new()
+    };
+
+    let aliases = match &args.office_aliases {
+        Some(path) => OfficeAliases::load(path, &hospital_hashes)?,
+        None => OfficeAliases::default(),
     };
 
     // 1. Partition stage rows into K binary shards & capture anchor flags for the NPI sample.
@@ -649,8 +714,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 continue;
             };
-            let bldg_hash = xxh3_64(bk.as_bytes());
             let typ = pg_field_fast(cols[6]).unwrap_or("");
+            let is_mail = typ.eq_ignore_ascii_case("mail");
+            let bk = if is_mail {
+                bk.as_str()
+            } else {
+                aliases.key(npi, &bk)
+            };
+            let bldg_hash = xxh3_64(bk.as_bytes());
             let mask = pg_field_fast(cols[7])
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
@@ -670,7 +741,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let prec = pg_field_fast(cols[12]).unwrap_or("");
 
-            let is_mail = typ.eq_ignore_ascii_case("mail");
             let is_nppes = (mask & NPPES_SOURCE_BIT) != 0;
             let is_primary = !is_mail && typ.eq_ignore_ascii_case("primary") && is_nppes;
             let is_recent_pri = is_primary && !date_added.is_empty() && date_added >= cutoff;
@@ -709,7 +779,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     lat,
                     lon,
                     location_key: &location_key,
-                    building_key: &bk,
+                    building_key: bk,
                 },
             )?;
             total_stage_rows += 1;
@@ -750,7 +820,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut total_fhir_rows_in = 0u64;
     let mut total_mrf_rows_in = 0u64;
 
-    // Expected FHIR TSV (6): npi, first_line, postal_code, premise_key, address_key, source_id
+    // Expected FHIR TSV: npi, first_line, postal_code, premise_key, address_key, source_id
     if let Some(ref fhir_path) = args.fhir {
         let mut r = BufReader::with_capacity(1024 * 1024, File::open(fhir_path)?);
         let mut line = String::with_capacity(256);
@@ -787,6 +857,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 continue;
             };
+            let bk = aliases.key(npi, &bk);
             let pid = if let Some(&id) = fhir_src_map.get(source_id) {
                 id
             } else if let Some(&id) = fallback_src_cache.get(source_id) {
@@ -820,7 +891,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Expected MRF TSV (7): npi, first_line, postal_code, address_key, issuer_id, issuer_name, source_url
+    // Expected MRF TSV: npi, line 1, ZIP, address key, issuer ID, name, URL.
     // (Caller filters to latest active plan year per issuer and type <> 'mail' in COPY SELECT.)
     if let Some(ref mrf_path) = args.mrf {
         let mut r = BufReader::with_capacity(1024 * 1024, File::open(mrf_path)?);
@@ -852,6 +923,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 continue;
             };
+            let bk = aliases.key(npi, &bk);
             let issuer_id = pg_field_fast(cols[4]).unwrap_or("");
             let issuer_name = pg_unescape(cols[5]).unwrap_or_default();
             let source_url = pg_unescape(cols[6]).unwrap_or_default();
@@ -1288,6 +1360,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut baggs = vec![BldgPayerAgg::default(); bmetas.len()];
 
+                let mut payer_logits = vec![BTreeMap::new(); bmetas.len()];
                 for p in npi_payer {
                     if p.channel == b'm' && fhir_nlocs.contains_key(&p.parent_id) {
                         continue;
@@ -1296,66 +1369,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     };
                     let agg = &mut baggs[bidx];
-                    if p.channel == b'f' {
+                    let (nl, pos) = if p.channel == b'f' {
                         let nl = fhir_nlocs[&p.parent_id];
-                        let rel = em
-                            .fhir
-                            .get(&p.parent_id)
-                            .copied()
+                        let rel = em.fhir.get(&p.parent_id).copied()
                             .unwrap_or_else(SourceReliability::default_fhir);
                         let pos = rel.pos_logit(b'f', nl);
                         agg.f_cnt += 1;
                         agg.f_cred += per_npi_fanout_credit(nl);
                         agg.f_pos += pos;
                         agg.f_neg += rel.neg_logit(b'f');
-                        agg.min_nlocs = if agg.min_nlocs == 0 {
-                            nl
-                        } else {
-                            agg.min_nlocs.min(nl)
-                        };
-                        if credits_file.is_some() {
-                            let pname = parent_names
-                                .get(p.parent_id as usize)
-                                .map(String::as_str)
-                                .unwrap_or("ORG:UNKNOWN");
-                            let _ = write!(&mut out_credits, "{npi}\t");
-                            let _ = write_pg_escaped(&mut out_credits, bmetas[bidx].bk);
-                            let _ = out_credits.write_all(b"\t");
-                            let _ = write_pg_escaped(&mut out_credits, pname);
-                            let _ = writeln!(&mut out_credits, "\tf\t{pos:.5}");
-                            credit_rows += 1;
-                        }
+                        (nl, pos)
                     } else {
                         let nl = mrf_nlocs[&p.parent_id];
-                        let rel = em
-                            .mrf
-                            .get(&p.parent_id)
-                            .copied()
+                        let rel = em.mrf.get(&p.parent_id).copied()
                             .unwrap_or_else(SourceReliability::default_mrf);
                         let pos = rel.pos_logit(b'm', nl);
                         agg.m_cnt += 1;
                         agg.m_cred += per_npi_fanout_credit(nl);
                         agg.m_pos += pos;
                         agg.m_neg += rel.neg_logit(b'm');
-                        agg.min_nlocs = if agg.min_nlocs == 0 {
-                            nl
-                        } else {
-                            agg.min_nlocs.min(nl)
-                        };
-                        if credits_file.is_some() {
-                            let pname = parent_names
-                                .get(p.parent_id as usize)
-                                .map(String::as_str)
-                                .unwrap_or("ORG:UNKNOWN");
-                            let _ = write!(&mut out_credits, "{npi}\t");
-                            let _ = write_pg_escaped(&mut out_credits, bmetas[bidx].bk);
-                            let _ = out_credits.write_all(b"\t");
-                            let _ = write_pg_escaped(&mut out_credits, pname);
-                            let _ = writeln!(&mut out_credits, "\tm\t{pos:.5}");
-                            credit_rows += 1;
-                        }
+                        (nl, pos)
+                    };
+                    agg.min_nlocs = if agg.min_nlocs == 0 { nl } else { agg.min_nlocs.min(nl) };
+                    let pname = &parent_names[p.parent_id as usize];
+                    let credit = (pos * 100_000.0).round_ties_even() / 100_000.0;
+                    payer_logits[bidx].insert(pname.as_str(), credit);
+                    if credits_file.is_some() {
+                        write!(&mut out_credits, "{npi}\t")?;
+                        write_pg_escaped(&mut out_credits, bmetas[bidx].bk)?;
+                        out_credits.write_all(b"\t")?;
+                        write_pg_escaped(&mut out_credits, pname)?;
+                        writeln!(&mut out_credits, "\t{}\t{credit:.5}", char::from(p.channel))?;
+                        credit_rows += 1;
                     }
                 }
+                let payer_logits: Vec<_> = payer_logits.into_iter()
+                    .map(|credits| {
+                        if credits.is_empty() {
+                            Ok(None)
+                        } else {
+                            serde_json::to_string(&credits).map(Some)
+                        }
+                    })
+                    .collect::<Result<_, _>>()?;
 
                 let use_pri_anchor = !pri_geos.is_empty();
                 let anchor_geos = if use_pri_anchor {
@@ -1411,9 +1467,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // Emit one COPY TSV line per stage row (including explicit reset on type='mail').
                 for r in npi_stage {
                     let is_mail = (r.flags & FLAG_IS_MAIL) != 0;
-                    let is_hosp = !is_mail && hospital_hashes.contains(&r.bldg_hash);
-                    let (d_tot, d_f, d_m, fc, mc, min_nl, logit_val, score, tier) = if is_mail {
-                        (0u32, 0u32, 0u32, 0.0, 0.0, 0u32, -15.0_f64, 0i16, 1i16)
+                    let is_hosp = !is_mail && (hospital_hashes.contains(&r.bldg_hash)
+                        || aliases.hospital_buildings.contains(&(npi, r.bldg_hash)));
+                    let (d_tot, d_f, d_m, fc, mc, min_nl, logit_val, score, tier, logits) = if is_mail {
+                        (0u32, 0u32, 0u32, 0.0, 0.0, 0u32, -15.0_f64, 0i16, 1i16, "{}")
                     } else {
                         let bidx = bmetas
                             .binary_search_by_key(&r.bldg_hash, |m| m.bh)
@@ -1435,6 +1492,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             gl,
                             sc,
                             tr,
+                            payer_logits[bidx].as_deref().unwrap_or("{}"),
                         )
                     };
                     if !is_mail {
@@ -1449,16 +1507,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     write_pg_escaped(&mut out_scores, &r.building_key)?;
                     let hosp_s = if is_hosp { "t" } else { "f" };
                     if min_nl > 0 {
-                        writeln!(
+                        write!(
                             &mut out_scores,
-                            "\t{d_tot}\t{d_f}\t{d_m}\t{fc:.2}\t{mc:.2}\t{hosp_s}\t{min_nl}\t{logit_val:.5}\t{score}\t{tier}"
+                            "\t{d_tot}\t{d_f}\t{d_m}\t{fc:.2}\t{mc:.2}\t{hosp_s}\t{min_nl}\t{logit_val:.5}\t{score}\t{tier}\t"
                         )?;
                     } else {
-                        writeln!(
+                        write!(
                             &mut out_scores,
-                            "\t{d_tot}\t{d_f}\t{d_m}\t{fc:.2}\t{mc:.2}\t{hosp_s}\t\\N\t{logit_val:.5}\t{score}\t{tier}"
+                            "\t{d_tot}\t{d_f}\t{d_m}\t{fc:.2}\t{mc:.2}\t{hosp_s}\t\\N\t{logit_val:.5}\t{score}\t{tier}\t"
                         )?;
                     }
+                    write_pg_escaped(&mut out_scores, logits)?;
+                    out_scores.write_all(b"\n")?;
                 }
 
                 if out_scores.len() >= 1024 * 1024 {
@@ -1580,6 +1640,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let report = StatsReport {
             scoring_version: SCORING_VERSION,
+            building_identity_version: 2,
             total_stage_rows,
             total_credit_rows: credit_rows,
             total_fhir_rows_in,

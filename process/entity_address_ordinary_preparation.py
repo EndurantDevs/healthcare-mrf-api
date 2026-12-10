@@ -41,6 +41,7 @@ def declared_names(native, import_date):
             native._affected_live_location_table,
             native._provider_directory_replacement_stage_table_name,
             payer_corroboration.payer_corroboration_table_name,
+            payer_corroboration.corroboration_alias_table_name,
             payer_corroboration.hospital_buildings_table_name,
             payer_corroboration.score_load_table_name,
         )

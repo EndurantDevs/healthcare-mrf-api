@@ -203,7 +203,7 @@ async def _assert_adopted_alias_copy(context, manifest, receipt):
 async def test_old_sealed_receipt_still_refuses_removal_of_its_native_unique_guard(custom_db):
     fixture = custom_db
     receipt = await _prepare(fixture, (await _seed(fixture)).revision)
-    assert receipt.as_dict()["revision"] == 7 and not receipt.source_aliases
+    assert receipt.as_dict()["revision"] == 8 and not receipt.source_aliases
     transaction = fixture.connection.transaction(isolation="repeatable_read")
     await transaction.start()
     try:
@@ -490,7 +490,7 @@ async def test_v5_recipe_preserves_both_aliases_and_one_office(alias_sources_db)
     network_id, revision = await _approve_retained_aliases(context, manifest)
     arguments = _arguments(fixture, revision, owner_role=fixture.writer_roles["owner_role"])
     receipt = await _prepare_alias_artifact(context, arguments)
-    assert receipt.as_dict()["revision"] == 7 and receipt.source_aliases
+    assert receipt.as_dict()["revision"] == 8 and receipt.source_aliases
     assert await _verify_alias_artifact(context, receipt) == receipt
     assert await _prepare_alias_artifact(context, arguments) == receipt
     namespace = '"' + receipt.address_source.schema_name + '"'

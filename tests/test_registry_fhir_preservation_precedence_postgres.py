@@ -100,6 +100,61 @@ async def test_approved_projection_preserves_history_and_rejects_payload_or_bind
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_source_weights", [False, True])
+async def test_address_carry_projects_legacy_and_fitted_rows_with_exact_weights(serving_schema, has_source_weights):
+    connection, _schema, _engine = serving_schema
+    async with connection.transaction():
+        await _projection_rows(connection)
+        await connection.execute("TRUNCATE entity_address_unified, provider_location_binding")
+        await connection.execute("ALTER TABLE entity_address_unified ADD COLUMN payer_positive_logits jsonb")
+        fields = "label, canonical_network_ids, entity_id, entity_type, location_key"
+        if has_source_weights:
+            await connection.execute("ALTER TABLE historical_address ADD COLUMN payer_positive_logits jsonb")
+            await connection.execute("""UPDATE historical_address SET payer_positive_logits='{"payer": 2.5}'::jsonb""")
+            fields = "payer_positive_logits," + fields
+        proof = SimpleNamespace(
+            address_query=f"SELECT {fields} FROM pg_temp.historical_address WHERE $1::int=1",
+            binding_query="SELECT * FROM pg_temp.historical_binding",
+            address_arguments=(1,),
+            receipt=receipt(),
+        )
+        expected = preservation.fhir_serving_preservation_sha256(proof.receipt)
+        assert (
+            await preservation.carry_fhir_preservation_addresses(connection, proof, "pg_temp", writing=True) == expected
+        )
+        scores = await connection.fetch(
+            "SELECT payer_positive_logits FROM entity_address_unified ORDER BY location_key"
+        )
+        assert [json.loads(score[0]) if score[0] is not None else None for score in scores] == [
+            {"payer": 2.5} if has_source_weights else None
+        ] * 3
+        await connection.execute("""UPDATE entity_address_unified SET payer_positive_logits='{"other": 1}'::jsonb""")
+        with pytest.raises(preservation.FHIRServingPreservationError, match="address_version_conflict"):
+            await preservation.carry_fhir_preservation_addresses(connection, proof, "pg_temp")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", ["unexpected text", "payer_positive_logits jsonb", "payer_positive_logits text"])
+async def test_carry_rejects_unrepresentable_columns_before_copy(serving_schema, extra):
+    connection, _schema, _engine = serving_schema
+    async with connection.transaction():
+        await _projection_rows(connection)
+        await connection.execute("TRUNCATE entity_address_unified, provider_location_binding")
+        await connection.execute(f"ALTER TABLE historical_address ADD COLUMN {extra}")
+        if extra.endswith("logits text"):
+            await connection.execute("ALTER TABLE entity_address_unified ADD COLUMN payer_positive_logits jsonb")
+        proof = SimpleNamespace(
+            address_query="SELECT * FROM historical_address",
+            binding_query="SELECT * FROM historical_binding",
+            address_arguments=(),
+            receipt=receipt(),
+        )
+        with pytest.raises(preservation.FHIRServingPreservationError, match="address_shape"):
+            await preservation.carry_fhir_preservation_addresses(connection, proof, "pg_temp", writing=True)
+        assert await connection.fetchval("SELECT count(*) FROM entity_address_unified") == 0
+
+
+@pytest.mark.asyncio
 async def test_coverage_digest_pages_preserve_order_and_empty_carry(serving_schema):
     import hashlib
 

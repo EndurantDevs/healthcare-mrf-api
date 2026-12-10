@@ -17,6 +17,7 @@ from process.network_compact_layout import (
 )
 from process.network_geo_search_loo import (
     copy_geo_search_with_loo_scores,
+    score_address_rows,
 )
 from process.network_geo_search_loo import (
     network_loo_geo_insert_sql as network_loo_geo_insert_sql,
@@ -528,7 +529,7 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     current_base = await phases.phase_address_heap(connection, layout.base)
     # Store neighbouring offices on the same heap pages and compute LOO scores inline to avoid heap bloat.
     copied_status = await copy_geo_search_with_loo_scores(
-        connection, table, staged, current_base, control_schema=control_schema
+        connection, table, staged, replace_compact_layout_base(layout, current_base), control_schema=control_schema
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
     await connection.execute(f"DROP TABLE {staged}")
@@ -576,25 +577,19 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
     await network_publication_step("Building geographic search index", unit="index", done=5, total=5)
 
 
-async def _has_v5_populated_scores(
-    connection, qualified_table: str, base_relation: CompactAddressRelation, count: int
-) -> bool:
+async def _has_v5_populated_scores(connection, qualified_table: str, layout: CompactNetworkLayout, count: int) -> bool:
     if count == 0:
         return True
-    base_qualified = _qualified(base_relation)
-    has_global_logit = bool(
-        await connection.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1::text) "
-            "AND attname = 'global_logit' AND attnum > 0 AND NOT attisdropped)",
-            base_qualified,
-        )
-    )
-    if not has_global_logit:
+    heaps = [_qualified(heap) for heap in (layout.base, layout.custom) if heap is not None]
+    if not await connection.fetchval(
+        "SELECT EXISTS(SELECT FROM pg_attribute WHERE attname='global_logit' AND attnum>0 AND NOT attisdropped "
+        "AND attrelid IN (SELECT to_regclass(name) FROM unnest($1::text[]) AS names(name)))",
+        heaps,
+    ):
         return False
     return bool(
         await connection.fetchval(
-            f"SELECT EXISTS (SELECT 1 FROM ONLY {qualified_table} g "
-            f"JOIN ONLY {base_qualified} a ON a.location_key = g.location_key "
+            f"SELECT EXISTS(SELECT FROM ONLY {qualified_table} g JOIN {score_address_rows(layout)} a USING(location_key) "
             "WHERE a.global_logit IS NOT NULL AND g.confidence_score IS NOT NULL)"
         )
     )
@@ -622,7 +617,9 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
         from process import network_phase_transactions as phases
 
         current_base = await phases.phase_address_heap(connection, layout.base)
-        has_populated_scores = await _has_v5_populated_scores(connection, qualified_table, current_base, count)
+        has_populated_scores = await _has_v5_populated_scores(
+            connection, qualified_table, replace_compact_layout_base(layout, current_base), count
+        )
         descriptor_by_field = {
             "contract": CONTRACT,
             "scope": {field: getattr(copy_target, field) for field in _SCOPE_FIELDS},

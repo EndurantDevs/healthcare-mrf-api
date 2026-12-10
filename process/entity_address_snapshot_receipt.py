@@ -338,8 +338,11 @@ async def _schema_identity(
     table_name: str,
     *,
     names_by_stage: Mapping[str, str] | None = None,
+    omit_payer_logits: bool = False,
 ) -> str:
     columns = await _catalog_columns(session, relation_oid)
+    if omit_payer_logits:
+        columns = [column for column in columns if column["attname"] != "payer_positive_logits"]
     constraints = await _catalog_constraints(session, relation_oid, schema_name)
     indexes = await _catalog_indexes(session, relation_oid)
     if not columns:

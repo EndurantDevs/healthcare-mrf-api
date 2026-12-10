@@ -24,6 +24,10 @@ def _configure_database_harness(monkeypatch, sql_events):
     async def record_create_table(_table, **_kwargs):
         sql_events.append("CREATE_STAGE")
 
+    @asynccontextmanager
+    async def acquire():
+        yield entity_address.db
+
     async def scalar(statement, **_params):
         statement_text = str(statement)
         sql_events.append(statement_text)
@@ -62,6 +66,7 @@ def _configure_database_harness(monkeypatch, sql_events):
     monkeypatch.setattr(entity_address, "_address_alias_generation", AsyncMock(return_value=0))
     monkeypatch.setattr(entity_address, "_validate_raw_alias_integrity", AsyncMock())
     monkeypatch.setattr(entity_address.db, "status", record_status)
+    monkeypatch.setattr(entity_address.db, "acquire", acquire)
     monkeypatch.setattr(entity_address.db, "create_table", record_create_table)
     monkeypatch.setattr(entity_address.db, "scalar", scalar)
     monkeypatch.setattr(entity_address.db, "first", first)
@@ -149,6 +154,8 @@ def _configure_materialization_harness(monkeypatch):
     sql_events = []
     progress_events = []
     environment_flag_by_name = {
+        # The harness records SQL against simulated stage tables.
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST": False,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE": True,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_CHUNKED_LOAD": True,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_INLINE_SOURCE_EVIDENCE": True,
