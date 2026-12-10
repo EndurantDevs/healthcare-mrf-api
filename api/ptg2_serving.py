@@ -13950,7 +13950,9 @@ async def _exact_provider_set_keys_by_id(
             raise PTG2ManifestArtifactError("PTG2 exact billing association references an unknown provider set")
         if provider_set_id not in provider_set_ids:
             provider_set_ids.append(provider_set_id)
-    if not provider_set_ids or len(provider_set_ids) > _PTG2_EXACT_BILLING_MAX_PROVIDER_GROUPS:
+    if not provider_set_ids:
+        raise PTG2ManifestArtifactError("PTG2 exact billing association has no provider set")
+    if len(provider_set_ids) > _PTG2_EXACT_BILLING_MAX_PROVIDER_GROUPS:
         raise PTG2ManifestArtifactError("PTG2 exact billing association scope exceeds its provider-set limit")
     provider_set_keys_by_id = await _provider_set_keys_for_ids(
         session,
@@ -14018,26 +14020,14 @@ async def _exact_npi_billing_associations_by_set(
 ) -> dict[str, tuple[dict[str, Any], ...]]:
     """Resolve one bounded exact-NPI group and billing map for all options."""
 
-    provider_set_keys_by_id = await _exact_provider_set_keys_by_id(
+    from api.ptg2_billing_exact_reader import exact_billing_groups_for_npi
+
+    provider_set_keys_by_id = await _exact_provider_set_keys_by_id(session, serving_tables, serving_rows)
+    group_ids_by_set = await exact_billing_groups_for_npi(
         session,
         serving_tables,
-        serving_rows,
-    )
-    group_keys_by_id = await _exact_group_keys_by_id(
-        session,
-        serving_tables,
-        npi,
-    )
-    group_keys_by_set = await _v4_exact_groups_by_set(
-        session,
-        serving_tables,
-        provider_set_keys=provider_set_keys_by_id.values(),
-        exact_group_keys=group_keys_by_id.values(),
-    )
-    group_ids_by_set = _exact_group_ids_by_set(
-        provider_set_keys_by_id,
-        group_keys_by_id,
-        group_keys_by_set,
+        npi=npi,
+        provider_set_keys_by_id=provider_set_keys_by_id,
     )
     association_by_group = await load_provider_group_billing_associations(
         session,
@@ -14063,12 +14053,19 @@ async def _billing_associations_for_exact_npi_request(
 
     if not include_providers or explicit_npi_scope is None or not serving_tables.uses_v4_graph:
         return {}
-    return await _exact_npi_billing_associations_by_set(
-        session,
-        serving_tables,
-        npi=explicit_npi_scope.npi,
-        serving_rows=serving_rows,
-    )
+    try:
+        return await _exact_npi_billing_associations_by_set(
+            session,
+            serving_tables,
+            npi=explicit_npi_scope.npi,
+            serving_rows=serving_rows,
+        )
+    except (PTG2SharedBlockError, PTG2ManifestArtifactError) as exc:
+        from api.ptg2_billing_exact_reader import is_exact_billing_capacity_error
+
+        if not is_exact_billing_capacity_error(exc):
+            raise
+        raise PTG2OnlineWorkBudgetExceeded("retained_memberships") from exc
 
 
 @dataclass(frozen=True)

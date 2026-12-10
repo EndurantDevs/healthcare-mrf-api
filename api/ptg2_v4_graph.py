@@ -2502,6 +2502,11 @@ async def _load_v4_regular_locators(
     total_members: int,
 ) -> tuple[dict[int, tuple[int, int]], set[int], int]:
     locator_page_keys = _v4_locator_page_keys(lookup)
+    _charge_v4_hot_npi_work(
+        lookup.relation,
+        locator_page_count=len(locator_page_keys),
+        byte_count=len(locator_page_keys) * lookup.manifest.locator_page_bytes,
+    )
     coordinates = await _load_map_coordinates(
         session,
         schema_name=lookup.schema_name,
@@ -2577,9 +2582,8 @@ def _charge_v4_regular_lookup(
     _charge_v4_hot_npi_work(
         lookup.relation,
         member_count=member_count,
-        locator_page_count=len(locator_page_keys),
         member_page_count=len(member_page_keys),
-        byte_count=byte_count,
+        byte_count=len(member_page_keys) * lookup.manifest.member_page_bytes,
     )
 
 
