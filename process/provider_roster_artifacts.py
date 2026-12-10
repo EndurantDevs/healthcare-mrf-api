@@ -1,0 +1,176 @@
+# Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Prepare verified operator input for an isolated provider roster acquisition."""
+
+import argparse
+import csv
+import hashlib
+import json
+from contextlib import ExitStack
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from process.alliance_directory_roster import iter_alliance_roster
+from process.provider_roster_directory_integration import (
+    MANIFEST_NAME,
+    ROSTER_ADAPTERS,
+    ROSTER_NAME,
+    _read_manifest,
+    iter_roster_csv,
+)
+from process.provider_roster_directory_normalization import normalize_roster
+from process.sentara_medicare_roster import iter_memberships, iter_reconciled_memberships
+from process.vsp_directory_http import strict_json
+
+_ROSTER_FIELDS = (
+    "network_id",
+    "provider_type",
+    "npi",
+    "site_id",
+    "first_name",
+    "last_name",
+    "organization_name",
+    "address_line1",
+    "address_line2",
+    "city",
+    "state",
+    "postal_code",
+    "effective_start",
+    "effective_end",
+)
+
+
+def prepare_roster_artifact(memberships, *, source_id, networks, snapshot_date, output):
+    """Publish the local manifest and CSV as a unit after the complete roster validates."""
+    adapter = next(adapter for adapter in ROSTER_ADAPTERS if adapter.SOURCE_ID == source_id)
+    day = date.fromisoformat(snapshot_date)
+    if day.isoformat() != snapshot_date or output.exists():
+        raise ValueError("provider_roster_artifact_destination_invalid")
+    with TemporaryDirectory(prefix="roster-artifact-", dir=output.parent) as temp:
+        candidate = Path(temp) / "candidate"
+        candidate.mkdir(mode=0o700)
+        roster = candidate / ROSTER_NAME
+        with roster.open("x", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=_ROSTER_FIELDS)
+            writer.writeheader()
+
+            def copied_memberships():
+                """Emit each row to the CSV and the validator in the same pass."""
+                for membership in memberships:
+                    writer.writerow(membership)
+                    yield membership
+
+            with normalize_roster(copied_memberships(), networks, adapter.ORG_NAME, temp) as capture:
+                network_counts = capture.network_counts
+                provider_site_count = capture.provider_site_count
+        with roster.open("rb") as stream:
+            roster_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        manifest_by_field = {
+            "version": 1,
+            "source_id": source_id,
+            "snapshot_date": snapshot_date,
+            "roster_sha256": roster_sha256,
+            "row_count": sum(network_counts.values()),
+            "provider_site_count": provider_site_count,
+            "networks": {key: {"name": networks[key], "row_count": count} for key, count in network_counts.items()},
+        }
+        manifest_bytes = (json.dumps(manifest_by_field, sort_keys=True) + "\n").encode("utf-8")
+        _read_manifest(manifest_bytes, source_id)
+        manifest_path = candidate / MANIFEST_NAME
+        manifest_path.write_bytes(manifest_bytes)
+        roster.chmod(0o600)
+        manifest_path.chmod(0o600)
+        candidate.rename(output)
+    return manifest_by_field
+
+
+def _named_networks(entries):
+    names_by_network = dict(entries)
+    if len(names_by_network) != len(entries):
+        raise ValueError("provider_roster_duplicate_network_scope")
+    return names_by_network
+
+
+def _sentara_rows(plans, year, review_path, scratch_dir):
+    review = None
+    if review_path is not None:
+        review = strict_json(review_path.read_bytes())
+        if (
+            not isinstance(review, dict)
+            or set(review) != {"identities", "plans"}
+            or not isinstance(review["plans"], dict)
+            or set(review["plans"]) != {plan_id for _, plan_id, _ in plans}
+        ):
+            raise ValueError("provider_roster_review_scope_invalid")
+    for roster_path, plan_id, _ in plans:
+        with Path(roster_path).open("rb") as roster:
+            if review is None:
+                yield from iter_memberships(roster, plan_id=plan_id, plan_year=year)
+            else:
+                plan = review["plans"][plan_id]
+                if (
+                    not isinstance(plan, dict)
+                    or set(plan) != {"sha256", "exclusions"}
+                    or hashlib.file_digest(roster, "sha256").hexdigest() != plan["sha256"]
+                ):
+                    raise ValueError("provider_roster_reviewed_file_changed")
+                roster.seek(0)
+                yield from iter_reconciled_memberships(
+                    roster,
+                    plan_id=plan_id,
+                    plan_year=year,
+                    reviewed_identities=review["identities"],
+                    expected_rejections=plan["exclusions"],
+                    scratch_dir=scratch_dir,
+                )
+
+
+def prepare_roster_from_args(argv=None):
+    """Prepare one complete, explicitly scoped and repeatable import artifact."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot-date", required=True, help="publisher snapshot date in YYYY-MM-DD format")
+    parser.add_argument("--output", type=Path, required=True, help="new output directory")
+    kinds = parser.add_subparsers(dest="kind", required=True)
+    sentara = kinds.add_parser("sentara-medicare")
+    sentara.add_argument("--plan-year", type=int, required=True)
+    sentara.add_argument("--plan", nargs=3, action="append", metavar=("FILE", "ID", "NAME"), required=True)
+    sentara.add_argument(
+        "--review", type=Path, help="private reviewed identity and exclusion evidence for this release"
+    )
+    alliance = kinds.add_parser("alliance")
+    alliance.add_argument("demographics", type=Path)
+    alliance.add_argument("approvals", type=Path)
+    csv_parser = kinds.add_parser("authorized-csv")
+    csv_parser.add_argument("roster", type=Path)
+    csv_parser.add_argument("--source-id", choices=[adapter.SOURCE_ID for adapter in ROSTER_ADAPTERS], required=True)
+    for scoped in (alliance, csv_parser):
+        scoped.add_argument("--network", nargs=2, action="append", metavar=("ID", "NAME"), required=True)
+    args = parser.parse_args(argv)
+    with ExitStack() as stack:
+        if args.kind == "sentara-medicare":
+            source_id = "sentara-roster-directory"
+            networks = _named_networks([(plan_id, name) for _, plan_id, name in args.plan])
+            memberships = _sentara_rows(args.plan, args.plan_year, args.review, args.output.parent)
+        else:
+            networks = _named_networks(args.network)
+            if args.kind == "alliance":
+                source_id = "wps-alliance-roster-directory"
+                demographics = stack.enter_context(args.demographics.open(newline="", encoding="utf-8"))
+                approvals = stack.enter_context(args.approvals.open(newline="", encoding="utf-8"))
+                memberships = iter_alliance_roster(
+                    demographics, approvals, as_of=date.fromisoformat(args.snapshot_date)
+                )
+            else:
+                source_id = args.source_id
+                roster = stack.enter_context(args.roster.open(newline="", encoding="utf-8"))
+                memberships = iter_roster_csv(roster)
+        manifest = prepare_roster_artifact(
+            memberships, source_id=source_id, networks=networks, snapshot_date=args.snapshot_date, output=args.output
+        )
+    print(
+        json.dumps({key: manifest[key] for key in ("source_id", "snapshot_date", "row_count", "provider_site_count")})
+    )
+
+
+if __name__ == "__main__":
+    prepare_roster_from_args()

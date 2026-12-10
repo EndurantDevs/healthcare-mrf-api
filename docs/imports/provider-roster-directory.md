@@ -1,0 +1,47 @@
+# Provider roster directory imports
+
+Each source accepts a complete, authorized release with one row per provider,
+service location, and network. The source must identify the exact site and plan
+or network. Retain the publisher's evidence for the release, scope, effective
+dates, exclusions, and totals in the operator's private records.
+
+The roster preparation command supports plan-scoped Medicare Plan Finder JSON,
+Alliance demographics with an approved same-release site and provider crosswalk,
+and already mapped CSV from a roster publisher. Run
+`python -m process.provider_roster_artifacts --help` for the working commands.
+The command writes `manifest.json` and `roster.csv` to a new directory only after
+checking the complete roster. Every declared network must have a positive row
+count. Missing site or network evidence requires correction at the source.
+
+For a Medicare release with reviewed data exceptions, the private `--review`
+file pairs each exact plan ID with its raw file SHA-256 and expected exclusion
+counts. The reviewed NPI identities can supply canonical display names or
+confirm the entity type. The parser compares actual exclusions with the review
+before it emits memberships and preserves the plan's original site scope.
+
+The CSV requires `network_id`, `provider_type`, `npi`, `site_id`,
+`address_line1`, `city`, `state`, and `postal_code`. Practitioners need
+`first_name` and `last_name`, and facilities need `organization_name`.
+`address_line2` is optional. When the publisher defines a validity interval,
+provide both `effective_start` and `effective_end` as ISO calendar dates.
+
+Mount the completed artifact under `HLTHPRT_PROVIDER_ROSTER_INPUT_ROOT` in the
+directory named for the source ID. Restrict write access to the authorized
+operator and scope read access to the data's approved use. In trusted worker
+configuration, set `HLTHPRT_PROVIDER_ROSTER_RELEASES_JSON` to an object mapping
+source IDs to lists of authorized manifest SHA-256 values. The first digest
+is the current release. Any later digests allow retries of retained captures.
+Select the single source's
+ordinary deferred M5 acquisition route. Its worker verifies the manifest and
+complete CSV, uses bounded COPY into the isolated candidate, and retains the
+verified input for retries of that acquisition. A new release uses a new
+acquisition root.
+
+After candidate validation, use the named directory edition publisher. Enroll
+the published edition through the approved FHIR network catalog and generation
+flow. Bind exact publisher network identifiers and compare accepted site and
+membership counts before promotion. Before authorizing a replacement digest,
+compare its network scope with the current edition and account for any omitted
+network. Before promoting a generation that uses
+future-dated memberships, verify the generation's effective date and provider
+search behavior. Keep the current generation serving if any gate fails.

@@ -6698,8 +6698,9 @@ async def test_delete_stale_provider_directory_source_catalog_prunes_dependent_r
     assert cleanup["deleted"]["provider_directory_source"] == 1
     assert cleanup["protected_source_ids_missing"] == []
     assert status_mock.await_count == len(importer.SOURCE_CATALOG_STALE_TABLE_MODELS) + 1
+    roster_source_ids = {adapter.SOURCE_ID for adapter in importer.source_selection.ROSTER_ADAPTERS}
     for call in status_mock.await_args_list:
-        assert call.kwargs["source_ids"] == ["source_a", "source_b"]
+        assert call.kwargs["source_ids"] == sorted(roster_source_ids | {"source_a", "source_b"})
         assert "NOT (source_id = ANY(CAST(:source_ids AS varchar[])))" in call.args[0]
     assert '"mrf"."provider_directory_source"' in status_mock.await_args_list[-1].args[0]
 
@@ -6720,8 +6721,9 @@ async def test_source_catalog_cleanup_retains_manifest_pinned_hap_alias(monkeypa
 
     assert cleanup == {"deleted": {}, "protected_source_ids_missing": []}
     assert all_mock.await_args.kwargs["source_ids"] == [pinned_source_id]
+    roster_source_ids = {adapter.SOURCE_ID for adapter in importer.source_selection.ROSTER_ADAPTERS}
     for call in status_mock.await_args_list:
-        assert call.kwargs["source_ids"] == [pinned_source_id, sibling_source_id]
+        assert call.kwargs["source_ids"] == sorted(roster_source_ids | {pinned_source_id, sibling_source_id})
 
 
 @pytest.mark.asyncio

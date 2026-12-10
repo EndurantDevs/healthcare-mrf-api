@@ -55373,7 +55373,7 @@ async def _delete_source_catalog_rows_except(
     retained_source_ids: list[str],
 ) -> dict[str, int]:
     """Delete source-catalog rows not owned by the retained aliases."""
-    query_params_by_name = {"source_ids": retained_source_ids}
+    query_params_by_name = {"source_ids": sorted(source_selection.ROSTER_SOURCE_IDS.union(retained_source_ids))}
     deleted_row_counts_by_table: dict[str, int] = {}
     predicate = "NOT (source_id = ANY(CAST(:source_ids AS varchar[])))"
     for model in SOURCE_CATALOG_STALE_TABLE_MODELS:
