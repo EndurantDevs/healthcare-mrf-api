@@ -61490,23 +61490,17 @@ def _affiliation_org_source_ctes(
     """
 
 
-def _affiliation_org_edge_ctes(
-    organization_reference_pattern: str,
-) -> str:
+def _affiliation_org_edge_ctes(organization_reference_pattern: str) -> str:
+    from process.provider_directory_profile_reference_sql import affiliation_organization_reference_sql
+
+    resolved_id_sql = affiliation_organization_reference_sql(organization_reference_pattern)
     return f"""
         , resolved_affiliations AS MATERIALIZED (
             SELECT affiliation_resource_id,
                    NULLIF(reference_text, substring(reference_text FROM '(?i)^Organization/$')) AS reference_text,
                    empty_reference OR COALESCE(reference_text ~* '^Organization/$', false) AS empty_reference,
                    malformed_reference,
-                   CASE
-                       WHEN reference_text ~ '^[A-Za-z0-9.-]{{1,64}}$'
-                       THEN reference_text
-                       ELSE substring(
-                           reference_text
-                           FROM '{organization_reference_pattern}'
-                       )
-                   END AS participating_organization_resource_id
+                   {resolved_id_sql} AS participating_organization_resource_id
               FROM normalized_affiliations
         ), expected_edges AS MATERIALIZED (
             SELECT DISTINCT affiliation_resource_id,
