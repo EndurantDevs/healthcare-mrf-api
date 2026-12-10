@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-import orjson
+import meteorjson as orjson
 
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
 from api.plan_pricing_projection_v3_provider_cells import (
@@ -37,11 +37,23 @@ class _BindingScope:
 
 _PROVIDER_REQUIRED_FIELDS = frozenset(
     {
-        "npi", "provider_name", "entity_type_code", "credential",
-        "provider_sex_code", "taxonomy_codes", "specialties",
-        "primary_specialty", "classifications", "specializations",
-        "primary_specialization", "state", "city", "zip5",
-        "location_hash", "location_source", "location_confidence_code",
+        "npi",
+        "provider_name",
+        "entity_type_code",
+        "credential",
+        "provider_sex_code",
+        "taxonomy_codes",
+        "specialties",
+        "primary_specialty",
+        "classifications",
+        "specializations",
+        "primary_specialization",
+        "state",
+        "city",
+        "zip5",
+        "location_hash",
+        "location_source",
+        "location_confidence_code",
         "address_payload",
     }
 )
@@ -68,29 +80,20 @@ def _positive_source_id(value: Any) -> int | None:
 
 def _state_code(value: Any) -> str | None:
     state = str(value or "")
-    if (
-        len(state) == 2
-        and state.isascii()
-        and state.isalpha()
-        and state == state.upper()
-    ):
+    if len(state) == 2 and state.isascii() and state.isalpha() and state == state.upper():
         return state
     return None
 
 
 def _is_string_list(value: Any) -> bool:
-    return isinstance(value, list) and all(
-        isinstance(item, str) and bool(item.strip()) for item in value
-    )
+    return isinstance(value, list) and all(isinstance(item, str) and bool(item.strip()) for item in value)
 
 
 def _address_provenance(
     address: Mapping[str, Any],
     serving: Any,
 ) -> tuple[list[Mapping[str, Any]], int | None]:
-    source_id = _EVIDENCE_SOURCE_ID.get(
-        str(address.get("geo_evidence_level") or "")
-    )
+    source_id = _EVIDENCE_SOURCE_ID.get(str(address.get("geo_evidence_level") or ""))
     provenance = address.get("address_provenance")
     if (
         source_id is None
@@ -139,17 +142,10 @@ def _validated_address(
     address = provider.get("address_payload")
     if not isinstance(address, dict) or not _has_valid_state_address_shape(address):
         raise PTG2ManifestArtifactError("pricing state scan provider address is incomplete")
-    postal_code = "".join(
-        character
-        for character in str(address.get("postal_code") or "")
-        if character.isdigit()
-    )[:5]
+    postal_code = "".join(character for character in str(address.get("postal_code") or "") if character.isdigit())[:5]
     location_key = str(address.get("location_key") or "")
     provenance, source_id = _address_provenance(address, serving)
-    has_admitted_provenance = any(
-        _positive_source_id(entry.get("source_id")) == source_id
-        for entry in provenance
-    )
+    has_admitted_provenance = any(_positive_source_id(entry.get("source_id")) == source_id for entry in provenance)
     if (
         type(address.get("npi")) is not int
         or address.get("npi") != expected_npi
@@ -205,9 +201,7 @@ def _validated_provider_context(
     ):
         raise PTG2ManifestArtifactError("pricing state scan provider witness is inconsistent")
     provider_by_field = dict(provider)
-    address_by_field = _validated_address(
-        provider_by_field, expected_npi, expected_state, serving
-    )
+    address_by_field = _validated_address(provider_by_field, expected_npi, expected_state, serving)
     for field_name in (
         "npi",
         "type",
@@ -266,8 +260,7 @@ def eligible_provider_npis(
         if type(provider_by_field.get("entity_type_code")) is int
         and provider_by_field["entity_type_code"] == 1
         and any(
-            str(taxonomy_code).strip().upper() in allowed_codes
-            for taxonomy_code in provider_by_field["taxonomy_codes"]
+            str(taxonomy_code).strip().upper() in allowed_codes for taxonomy_code in provider_by_field["taxonomy_codes"]
         )
     )
 
@@ -388,9 +381,7 @@ def _response_items(
     response_items: list[dict[str, Any]] = []
     for occurrence_by_field, serving_data_by_field in zip(scope.occurrences, serving_rows, strict=True):
         npi = int(occurrence_by_field["npi"])
-        provider_context = _provider_payload_for_npi(
-            providers_by_npi, npi, serving
-        )
+        provider_context = _provider_payload_for_npi(providers_by_npi, npi, serving)
         provenance_by_field = source_provenance.get(int(occurrence_by_field["source_artifact_key"]))
         if provenance_by_field is not None:
             serving_data_by_field.update(serving._item_source_provenance(provenance_by_field))
@@ -452,9 +443,7 @@ async def hydrate_selected_groups(
 
     hydrated_items: list[dict[str, Any]] = []
     retained_price_atom_count = 0
-    providers_by_npi = _validated_providers_by_npi(
-        provider_fragments, args, serving
-    )
+    providers_by_npi = _validated_providers_by_npi(provider_fragments, args, serving)
     occurrence_npis = {int(occurrence_by_field["npi"]) for occurrence_by_field in occurrence_rows}
     if not occurrence_npis.issubset(providers_by_npi):
         raise PTG2ManifestArtifactError("pricing state scan provider witness is incomplete")
@@ -469,9 +458,7 @@ async def hydrate_selected_groups(
             STATE_SCAN_PRICE_ATOM_LIMIT - retained_price_atom_count,
             serving,
         )
-        binding_items = serving._merge_provider_rates_for_request(
-            binding_items, {}
-        )
+        binding_items = serving._merge_provider_rates_for_request(binding_items, {})
         if is_multi_binding and scope.binding.source_key:
             for binding_item in binding_items:
                 binding_item.setdefault("network", scope.binding.source_key)

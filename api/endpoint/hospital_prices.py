@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
 

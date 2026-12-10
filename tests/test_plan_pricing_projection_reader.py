@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import plan_pricing_projection as projection
@@ -19,10 +19,7 @@ from .test_plan_pricing_projection import PROJECTION_ID, _selection, _Session
 
 def _projection_migration():
     migration_path = (
-        Path(__file__).resolve().parents[1]
-        / "alembic"
-        / "versions"
-        / "20260825150000_plan_pricing_card_projection.py"
+        Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20260825150000_plan_pricing_card_projection.py"
     )
     module_spec = importlib.util.spec_from_file_location(
         "plan_pricing_card_projection_migration",
@@ -69,11 +66,14 @@ async def test_zip_radius_resolves_its_centroid_inside_the_projection_query():
     assert params["zip5"] == "62401"
     assert "latitude" not in params
 
-    assert await projection._geo_cells(
-        _Session([]),
-        {"zip5": "62401", "zip_radius_miles": 25},
-        result_type="provider_cards",
-    ) == []
+    assert (
+        await projection._geo_cells(
+            _Session([]),
+            {"zip5": "62401", "zip_radius_miles": 25},
+            result_type="provider_cards",
+        )
+        == []
+    )
 
 
 @pytest.mark.asyncio
@@ -133,23 +133,13 @@ async def test_projection_reader_embeds_pre_rendered_fragments(
 
     assert wire_response["result_type"] == expected_result_type
     assert wire_response["items"] == [orjson.loads(fragment)]
-    assert wire_response["query"]["projection_contract"] == (
-        projection.LEGACY_PROJECTION_CONTRACT
-    )
-    assert wire_response["query"]["include_providers"] is (
-        expected_result_type == "provider_cards"
-    )
-    assert wire_response["query"]["view"] == str(
-        args.get("view") or "full"
-    )
+    assert wire_response["query"]["projection_contract"] == (projection.LEGACY_PROJECTION_CONTRACT)
+    assert wire_response["query"]["include_providers"] is (expected_result_type == "provider_cards")
+    assert wire_response["query"]["view"] == str(args.get("view") or "full")
     selection = _selection()
     assert wire_response["plan_version_id"] == selection.plan_version_id
-    assert wire_response["serving_revision_id"] == (
-        selection.serving_revision_id
-    )
-    assert wire_response["serving_revision_published_at"] == (
-        selection.serving_revision_published_at
-    )
+    assert wire_response["serving_revision_id"] == (selection.serving_revision_id)
+    assert wire_response["serving_revision_published_at"] == (selection.serving_revision_published_at)
     assert PROJECTION_ID in session.statements[0][1].values()
     if expected_result_type == "provider_cards":
         assert "PARTITION BY item.npi" in session.statements[0][0]
@@ -250,9 +240,7 @@ async def test_projection_reader_reads_hcpcs_card_fragment():
         SimpleNamespace(limit=25, offset=0, page=1),
     )
 
-    assert orjson.loads(orjson.dumps(response))["items"] == [
-        {"npi": 1234567890, "minimum_negotiated_rate": 44}
-    ]
+    assert orjson.loads(orjson.dumps(response))["items"] == [{"npi": 1234567890, "minimum_negotiated_rate": 44}]
     params = session.statements[0][1]
     assert params["code_system"] == "HCPCS"
     assert params["code"] == "G0439"
@@ -301,23 +289,24 @@ async def test_card_aggregate_uses_full_fallback_for_unprojected_filters():
 
 
 def test_projection_ignores_explicit_false_diagnostic_flags():
-    assert projection._unsupported_projection_fields(
-        {
-            "include_sources": "false",
-            "include_evidence": "0",
-            "include_details": False,
-            "include_debug": "off",
-        }
-    ) == ()
+    assert (
+        projection._unsupported_projection_fields(
+            {
+                "include_sources": "false",
+                "include_evidence": "0",
+                "include_details": False,
+                "include_debug": "off",
+            }
+        )
+        == ()
+    )
 
 
 def test_projection_rejects_unverified_locations_and_non_cost_ordering():
-    assert projection._unsupported_projection_fields(
-        {"include_unverified_addresses": "true"}
-    ) == ("include_unverified_addresses",)
-    assert projection._unsupported_projection_fields(
-        {"order_by": "distance"}
-    ) == ("order_by",)
+    assert projection._unsupported_projection_fields({"include_unverified_addresses": "true"}) == (
+        "include_unverified_addresses",
+    )
+    assert projection._unsupported_projection_fields({"order_by": "distance"}) == ("order_by",)
 
 
 @pytest.mark.asyncio
@@ -382,9 +371,7 @@ def test_projection_migration_keeps_fragments_and_aggregates_in_one_build(
     monkeypatch.setattr(
         migration.op,
         "create_index",
-        lambda *positional, **keyword: created_indexes.append(
-            (positional, keyword)
-        ),
+        lambda *positional, **keyword: created_indexes.append((positional, keyword)),
     )
 
     migration.upgrade()
@@ -439,9 +426,7 @@ def test_projection_migration_skips_zip_index_without_required_columns(
     monkeypatch.setattr(
         migration.op,
         "create_index",
-        lambda *positional, **keyword: created_indexes.append(
-            (positional, keyword)
-        ),
+        lambda *positional, **keyword: created_indexes.append((positional, keyword)),
     )
 
     migration.upgrade()

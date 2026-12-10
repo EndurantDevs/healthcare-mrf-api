@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from types import SimpleNamespace
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import control_imports, control_workers

@@ -8,7 +8,7 @@ from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sanic.exceptions import InvalidUsage
 
@@ -16,10 +16,9 @@ from api import ptg2_audit_occurrences as audit_api
 from api.endpoint import pricing
 from api.ptg2_types import PTG2ServingTables
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
-from process.ptg_parts.ptg2_shared_reuse import shared_source_set_metadata
 from process.ptg_parts.ptg2_serving_binary_v3_types import PTG2V3PriceAtomRecord
+from process.ptg_parts.ptg2_shared_reuse import shared_source_set_metadata
 from scripts.validation import ptg2_v3_source_api_audit as source_audit
-
 
 SNAPSHOT_ID = "ptg3:test:snapshot"
 PLAN_ID = "12-3456789"
@@ -58,11 +57,7 @@ class RecordingSession:
     def __init__(self, rows, *, digest_rows=None):
         self.rows = rows
         total = int(rows[0].get("total") or 0) if rows else 0
-        self.digest_rows = (
-            list(digest_rows)
-            if digest_rows is not None
-            else _audit_digest_rows(total)
-        )
+        self.digest_rows = list(digest_rows) if digest_rows is not None else _audit_digest_rows(total)
         self.calls = []
 
     async def execute(self, statement, params):
@@ -106,10 +101,7 @@ def _serving_tables(*, sample_count=2, sample_digest=None) -> PTG2ServingTables:
             "sample_count": sample_count,
             "maximum_rows": 2560,
             "complete_population": False,
-            "sample_digest": sample_digest
-            or audit_api.persisted_audit_sample_digest(
-                _audit_digest_rows(sample_count)
-            ),
+            "sample_digest": sample_digest or audit_api.persisted_audit_sample_digest(_audit_digest_rows(sample_count)),
             "source_count": 2,
             "occurrence_identity": "sha256_candidate_ordinal_source_key_v2",
             "serving_multiplicity_semantics": "source_multiset_v1",
@@ -186,9 +178,7 @@ def _patch_resolution(monkeypatch, *, atoms=None, sample_count=2):
         "snapshot_serving_tables",
         AsyncMock(return_value=_serving_tables(sample_count=sample_count)),
     )
-    atom_lookup = AsyncMock(
-        return_value=atoms if atoms is not None else {9: _price_atom()}
-    )
+    atom_lookup = AsyncMock(return_value=atoms if atoms is not None else {9: _price_atom()})
     monkeypatch.setattr(audit_api, "lookup_shared_price_atoms_from_db", atom_lookup)
     monkeypatch.setattr(
         audit_api,
@@ -220,10 +210,10 @@ def _serving_tables_for_digest_rows(digest_rows):
 
 
 def _assert_exact_audit_items(decoded):
-    assert [
-        occurrence_by_field["occurrence_id"]
-        for occurrence_by_field in decoded["items"]
-    ] == [OCCURRENCE_ONE.hex(), OCCURRENCE_TWO.hex()]
+    assert [occurrence_by_field["occurrence_id"] for occurrence_by_field in decoded["items"]] == [
+        OCCURRENCE_ONE.hex(),
+        OCCURRENCE_TWO.hex(),
+    ]
     expected_tuple_by_field = {
         "code_system": "CPT",
         "code": "99213",
@@ -274,8 +264,7 @@ def _assert_exact_audit_metadata(decoded):
         "source_artifact_key": 1,
     }
     assert {
-        source_field_name: decoded["items"][0][source_field_name]
-        for source_field_name in expected_source_by_field
+        source_field_name: decoded["items"][0][source_field_name] for source_field_name in expected_source_by_field
     } == expected_source_by_field
     assert decoded["pagination"] == {
         "total": 2,
@@ -290,9 +279,7 @@ def _assert_exact_audit_metadata(decoded):
         "method": "publish_time_stratified_v1",
         "sample_count": 2,
         "maximum_rows": 2560,
-        "sample_digest": audit_api.persisted_audit_sample_digest(
-            _audit_digest_rows(2)
-        ),
+        "sample_digest": audit_api.persisted_audit_sample_digest(_audit_digest_rows(2)),
         "source_count": 2,
         "occurrence_identity": "sha256_candidate_ordinal_source_key_v2",
         "complete_population": False,

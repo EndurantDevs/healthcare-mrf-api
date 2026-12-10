@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 
 from process import provider_directory_bulk_grouping as grouping
 from process import provider_directory_bulk_parallel as bulk_parallel

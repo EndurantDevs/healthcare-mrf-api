@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api.billing_search_endpoint_access import (
@@ -128,9 +128,7 @@ def _matched_provider(
     """Build one provider whose rate and address witnesses share identity."""
 
     release_binding = selected_release.in_network_bindings[0]
-    serving_tables = selected_release.serving_tables_for_snapshot(
-        release_binding.snapshot_id
-    )
+    serving_tables = selected_release.serving_tables_for_snapshot(release_binding.snapshot_id)
     assert serving_tables is not None
     selected_address = address(npi)
     selected_geo_witness = geo_witness(
@@ -191,11 +189,7 @@ def _empty_result(
             endpoint_digest,
         )
     selected_release = selection()
-    states = (
-        (BILLING_SELECTOR_NO_MATCH,)
-        if state == BILLING_SEARCH_RESULT_NO_MATCHING_TAX_IDENTITY
-        else None
-    )
+    states = (BILLING_SELECTOR_NO_MATCH,) if state == BILLING_SEARCH_RESULT_NO_MATCHING_TAX_IDENTITY else None
     return BillingSearchServiceResult(
         state,
         (),
@@ -209,17 +203,9 @@ def _empty_result(
 
 def _all_keys(value: object) -> set[str]:
     if type(value) is dict:
-        return set(value) | {
-            nested_key
-            for nested_value in value.values()
-            for nested_key in _all_keys(nested_value)
-        }
+        return set(value) | {nested_key for nested_value in value.values() for nested_key in _all_keys(nested_value)}
     if type(value) in {list, tuple}:
-        return {
-            nested_key
-            for nested_value in value
-            for nested_key in _all_keys(nested_value)
-        }
+        return {nested_key for nested_value in value for nested_key in _all_keys(nested_value)}
     return set()
 
 
@@ -314,12 +300,7 @@ def test_arbitrary_tic_additional_information_is_never_forwarded() -> None:
         trusted_now=TRUSTED_NOW,
     )
 
-    assert (
-        payload["items"][0]["rate_occurrences"][0]["prices"][0][
-            "additional_information"
-        ]
-        is None
-    )
+    assert payload["items"][0]["rate_occurrences"][0]["prices"][0]["additional_information"] is None
     assert private_source_text.encode() not in orjson.dumps(payload)
 
 

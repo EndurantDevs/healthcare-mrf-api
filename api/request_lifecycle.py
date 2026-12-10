@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 from sanic import Sanic
 from sanic.response import types as sanic_response_types
 

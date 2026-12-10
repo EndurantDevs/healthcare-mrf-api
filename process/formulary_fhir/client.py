@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import aiohttp
-import orjson
+import meteorjson as orjson
 
 from process.formulary_fhir.continuation import (
     FHIRContinuation,
@@ -34,7 +34,6 @@ from process.formulary_fhir.types import (
     FormularySourceConfig,
 )
 
-
 TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 FHIR_JSON_MEDIA_TYPES = frozenset({"application/fhir+json", "application/json"})
 MAX_RETRY_AFTER_SECONDS = 30.0
@@ -52,13 +51,11 @@ def _retry_after_seconds(raw_header: object) -> float:
     except ValueError:
         try:
             retry_at = email.utils.parsedate_to_datetime(header_text)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return 0.0
         if retry_at.tzinfo is None:
             retry_at = retry_at.replace(tzinfo=dt.UTC)
-        seconds_until_retry = (
-            retry_at - dt.datetime.now(dt.UTC)
-        ).total_seconds()
+        seconds_until_retry = (retry_at - dt.datetime.now(dt.UTC)).total_seconds()
         return max(0.0, min(seconds_until_retry, MAX_RETRY_AFTER_SECONDS))
 
 
@@ -219,9 +216,7 @@ class FHIRFormularyClient:
                 raise FHIRTransportError(
                     "FHIR endpoint returned a transient status",
                     is_transient=True,
-                    retry_after_seconds=_retry_after_seconds(
-                        response.headers.get("Retry-After")
-                    ),
+                    retry_after_seconds=_retry_after_seconds(response.headers.get("Retry-After")),
                 )
             if response.status != 200:
                 raise FHIRTransportError("FHIR endpoint returned a terminal status")
@@ -241,7 +236,7 @@ class FHIRFormularyClient:
                         request_url,
                         query_pairs=query_pairs,
                     )
-                except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
+                except aiohttp.ClientError, asyncio.TimeoutError, TimeoutError:
                     transport_error = FHIRTransportError(
                         "FHIR transport failed",
                         is_transient=True,

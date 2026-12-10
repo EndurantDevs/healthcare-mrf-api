@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 
 from process.provider_directory_role_merge import NATIVE_ROLES, RoleObservationUnion, finish_merged_roles
 

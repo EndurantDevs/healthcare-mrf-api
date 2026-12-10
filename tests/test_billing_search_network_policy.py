@@ -6,7 +6,7 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sanic.request import RequestParameters
 

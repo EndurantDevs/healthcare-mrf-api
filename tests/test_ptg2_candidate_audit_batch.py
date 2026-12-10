@@ -6,7 +6,7 @@ from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sanic.exceptions import Forbidden, InvalidUsage
 
@@ -22,10 +22,10 @@ from api.ptg2_candidate_audit_capacity import (
 )
 from api.ptg2_response import _response_wire_value
 from process.ptg_parts.ptg2_candidate_audit_batch_contract import (
+    PTG2_AUDIT_BATCH_RESPONSE_CONTRACT,
     AuditBatchChallenge,
     AuditBatchRequest,
     AuditBatchWitnessBinding,
-    PTG2_AUDIT_BATCH_RESPONSE_CONTRACT,
     build_audit_batch_request,
     matched_audit_batch_digest,
 )
@@ -148,11 +148,7 @@ def _audit_data(
         challenges=(selected_challenge,),
         witness_io={"payload_reads": 1},
         network_digest_sets_by_condition={
-            condition_key: (
-                frozenset(
-                    canonical_network_name_digests(("Alpha Network", "Other"))
-                ),
-            )
+            condition_key: (frozenset(canonical_network_name_digests(("Alpha Network", "Other"))),)
         },
         candidate_processing_io={"candidate_projection_builds": 1},
     )
@@ -291,14 +287,9 @@ async def test_batch_audit_uses_one_read_only_transaction_and_matches_multiplici
 
     assert audit_result.matched_challenge_count == 2
     assert audit_result.unique_challenge_count == 1
-    assert session.calls == [
-        ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY", {})
-    ]
+    assert session.calls == [("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY", {})]
     load_data.assert_awaited_once()
-    assert (
-        load_data.await_args.args[3].maximum_bytes
-        == PTG2_CANDIDATE_AUDIT_MAX_RETAINED_DECODED_BYTES
-    )
+    assert load_data.await_args.args[3].maximum_bytes == PTG2_CANDIDATE_AUDIT_MAX_RETAINED_DECODED_BYTES
 
 
 @pytest.mark.asyncio

@@ -10,8 +10,8 @@ import json
 import logging
 import os
 import queue
-import signal
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Mapping, NamedTuple
 
 try:
-    import orjson
+    import meteorjson as orjson
 except ImportError:  # pragma: no cover - optional acceleration
     orjson = None
 
@@ -45,11 +45,11 @@ from process.ptg_parts.live_progress import (
     write_live_progress,
 )
 from process.ptg_parts.progress import _scale_stage_progress_pct
-from process.ptg_parts.ptg2_shared_blocks import PTG2_V3_SHARED_GENERATION
 from process.ptg_parts.ptg2_invalid_price_exclusion import (
     invalid_price_exclusion_source_evidence,
     validate_invalid_price_exclusion_source_evidence,
 )
+from process.ptg_parts.ptg2_shared_blocks import PTG2_V3_SHARED_GENERATION
 from process.ptg_parts.ptg2_shared_graph import (
     MembershipArtifact,
     SharedGraphConversionResult,
@@ -95,12 +95,8 @@ _SCANNER_PROGRESS_WORK_FIELDS = {
 _SCANNER_METRIC_RECORD_KINDS = {"scanner_config", "scanner_summary"}
 _PROVIDER_GRAPH_V4_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4"
 _PROVIDER_GRAPH_V4_FACTORS_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4_FACTORS"
-_V4_EMPTY_NPI_NORMALIZATION_CONTRACT = (
-    "ptg2_v4_empty_npi_tin_only_normalization_v1"
-)
-_V4_EMPTY_NPI_NORMALIZATION_HASH_DOMAIN = (
-    b"PTG2_V4_EMPTY_NPI_TIN_ONLY_NORMALIZATION_V1\0"
-)
+_V4_EMPTY_NPI_NORMALIZATION_CONTRACT = "ptg2_v4_empty_npi_tin_only_normalization_v1"
+_V4_EMPTY_NPI_NORMALIZATION_HASH_DOMAIN = b"PTG2_V4_EMPTY_NPI_TIN_ONLY_NORMALIZATION_V1\0"
 _V4_EMPTY_NPI_NORMALIZATION_FIELDS = frozenset(
     {
         "contract",
@@ -178,11 +174,10 @@ def _subprocess_session_options(spawn: Any | None = None) -> dict[str, bool]:
     if spawn is not None:
         try:
             parameters = inspect.signature(spawn).parameters.values()
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             parameters = ()
         if parameters and not any(
-            parameter.name == "start_new_session"
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            parameter.name == "start_new_session" or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in parameters
         ):
             return {}
@@ -215,11 +210,9 @@ def _validated_source_witness_scratch_owner(path: Path) -> int | None:
         if marker_path.is_symlink() or not marker_path.is_file():
             return None
         marker = json.loads(marker_path.read_text(encoding="ascii"))
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+    except OSError, UnicodeError, ValueError, json.JSONDecodeError:
         return None
-    if not isinstance(marker, dict) or marker.get("contract") != (
-        "healthporta_ptg2_source_witness_scratch_v1"
-    ):
+    if not isinstance(marker, dict) or marker.get("contract") != ("healthporta_ptg2_source_witness_scratch_v1"):
         return None
     process_id = marker.get("pid")
     return process_id if type(process_id) is int and process_id > 0 else None
@@ -245,12 +238,8 @@ def _prepare_source_witness_scratch_directory(run_directory: Path) -> Path:
         try:
             _is_source_witness_scratch_removed(candidate, require_orphan=True)
         except OSError:
-            logger.warning(
-                "Unable to remove orphaned PTG2 source-witness scratch directory"
-            )
-    scratch_path = Path(
-        tempfile.mkdtemp(prefix=_SOURCE_WITNESS_SCRATCH_PREFIX, dir=run_directory)
-    )
+            logger.warning("Unable to remove orphaned PTG2 source-witness scratch directory")
+    scratch_path = Path(tempfile.mkdtemp(prefix=_SOURCE_WITNESS_SCRATCH_PREFIX, dir=run_directory))
     try:
         scratch_path.chmod(0o700)
         marker_payload = json.dumps(
@@ -305,9 +294,7 @@ def _signal_process_group(process: Any, signal_number: int) -> None:
         return
 
 
-def _wait_for_subprocess_group_exit(
-    process: subprocess.Popen[Any], timeout: float
-) -> int:
+def _wait_for_subprocess_group_exit(process: subprocess.Popen[Any], timeout: float) -> int:
     deadline = time.monotonic() + timeout
     while True:
         return_code = process.poll()
@@ -326,15 +313,11 @@ def _terminate_subprocess_group(process: subprocess.Popen[Any]) -> int:
         return int(process.wait())
     _signal_process_group(process, signal.SIGTERM)
     try:
-        return _wait_for_subprocess_group_exit(
-            process, _PROCESS_GROUP_TERM_TIMEOUT_SECONDS
-        )
+        return _wait_for_subprocess_group_exit(process, _PROCESS_GROUP_TERM_TIMEOUT_SECONDS)
     except TimeoutError:
         _signal_process_group(process, signal.SIGKILL)
     try:
-        return _wait_for_subprocess_group_exit(
-            process, _PROCESS_GROUP_KILL_TIMEOUT_SECONDS
-        )
+        return _wait_for_subprocess_group_exit(process, _PROCESS_GROUP_KILL_TIMEOUT_SECONDS)
     except TimeoutError as exc:
         if process.poll() is None:
             process.kill()
@@ -342,9 +325,7 @@ def _terminate_subprocess_group(process: subprocess.Popen[Any]) -> int:
         raise RuntimeError("PTG2 Rust process group did not exit after SIGKILL") from exc
 
 
-async def _wait_for_asyncio_subprocess_group_exit(
-    process: asyncio.subprocess.Process, timeout: float
-) -> int:
+async def _wait_for_asyncio_subprocess_group_exit(process: asyncio.subprocess.Process, timeout: float) -> int:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while True:
@@ -367,15 +348,11 @@ async def _terminate_asyncio_subprocess_group(
         return int(await process.wait())
     _signal_process_group(process, signal.SIGTERM)
     try:
-        return await _wait_for_asyncio_subprocess_group_exit(
-            process, _PROCESS_GROUP_TERM_TIMEOUT_SECONDS
-        )
+        return await _wait_for_asyncio_subprocess_group_exit(process, _PROCESS_GROUP_TERM_TIMEOUT_SECONDS)
     except TimeoutError:
         _signal_process_group(process, signal.SIGKILL)
     try:
-        return await _wait_for_asyncio_subprocess_group_exit(
-            process, _PROCESS_GROUP_KILL_TIMEOUT_SECONDS
-        )
+        return await _wait_for_asyncio_subprocess_group_exit(process, _PROCESS_GROUP_KILL_TIMEOUT_SECONDS)
     except TimeoutError as exc:
         if process.returncode is None:
             process.kill()
@@ -418,13 +395,8 @@ async def _cleanup_failed_shared_graph_conversion(
             process = None
     try:
         process_id = getattr(process, "pid", None)
-        is_process_group_alive = bool(
-            process_id is not None
-            and _is_process_group_alive(int(process_id))
-        )
-        if process is not None and (
-            process.returncode is None or is_process_group_alive
-        ):
+        is_process_group_alive = bool(process_id is not None and _is_process_group_alive(int(process_id)))
+        if process is not None and (process.returncode is None or is_process_group_alive):
             await _terminate_asyncio_subprocess_group(process)
     finally:
         shutil.rmtree(output_directory, ignore_errors=True)
@@ -517,22 +489,16 @@ def _shared_graph_strict_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise RuntimeError(f"strict V3 shared-graph summary has invalid {field_name}")
     if value < 0 or value > 2**63 - 1:
-        raise RuntimeError(
-            f"strict V3 shared-graph summary has out-of-range {field_name}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph summary has out-of-range {field_name}")
     return value
 
 
-def _shared_graph_manifest_int(
-    metadata: Mapping[str, Any], field_name: str, *, required: bool = True
-) -> int | None:
+def _shared_graph_manifest_int(metadata: Mapping[str, Any], field_name: str, *, required: bool = True) -> int | None:
     value = metadata.get(field_name)
     if value is None and not required:
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise RuntimeError(
-            f"strict V3 graph artifact metadata has invalid {field_name}"
-        )
+        raise RuntimeError(f"strict V3 graph artifact metadata has invalid {field_name}")
     return value
 
 
@@ -550,18 +516,14 @@ def _shared_graph_artifact_manifest(
         raise RuntimeError(f"strict V3 graph artifact is unavailable: {path}")
     record_format = metadata.get("record_format")
     if not isinstance(record_format, str) or not record_format:
-        raise RuntimeError(
-            "strict V3 graph artifact metadata has invalid record_format"
-        )
+        raise RuntimeError("strict V3 graph artifact metadata has invalid record_format")
     digest = _shared_graph_artifact_digest(metadata)
     byte_count = _shared_graph_manifest_int(metadata, "byte_count")
     owner_count = _shared_graph_manifest_int(metadata, "owner_count")
     member_count = _shared_graph_manifest_int(metadata, "member_count")
     assert byte_count is not None and owner_count is not None and member_count is not None
     if byte_count <= 0 or path.stat().st_size != byte_count:
-        raise RuntimeError(
-            f"strict V3 graph artifact byte count does not match {path}"
-        )
+        raise RuntimeError(f"strict V3 graph artifact byte count does not match {path}")
     metadata_by_name: dict[str, Any] = {
         "record_format": record_format,
         "sha256": digest.hex(),
@@ -569,9 +531,7 @@ def _shared_graph_artifact_manifest(
         "owner_count": owner_count,
         "member_count": member_count,
     }
-    member_global_count = _shared_graph_manifest_int(
-        metadata, "member_global_count", required=False
-    )
+    member_global_count = _shared_graph_manifest_int(metadata, "member_global_count", required=False)
     if member_global_count is not None:
         metadata_by_name["member_global_count"] = member_global_count
     for field_name in ("name", "source_shard_id", "shard_id"):
@@ -579,9 +539,7 @@ def _shared_graph_artifact_manifest(
         if metadata_value is None:
             continue
         if not isinstance(metadata_value, str):
-            raise RuntimeError(
-                f"strict V3 graph artifact metadata has invalid {field_name}"
-            )
+            raise RuntimeError(f"strict V3 graph artifact metadata has invalid {field_name}")
         metadata_by_name[field_name] = metadata_value
     return (
         {"path": str(path), "metadata": metadata_by_name},
@@ -599,9 +557,7 @@ def _shared_graph_artifact_digest(metadata: Mapping[str, Any]) -> bytes:
     try:
         digest = bytes.fromhex(digest_text)
     except ValueError as exc:
-        raise RuntimeError(
-            "strict V3 graph artifact metadata has invalid sha256"
-        ) from exc
+        raise RuntimeError("strict V3 graph artifact metadata has invalid sha256") from exc
     if len(digest) != 32:
         raise RuntimeError("strict V3 graph artifact metadata has invalid sha256")
     return digest
@@ -626,9 +582,7 @@ def _shared_graph_manifest(
             raise RuntimeError("strict V3 shared-graph conversion has an invalid shard")
         shard_id = str(shard.shard_id or "").strip()
         if not shard_id or shard_id in shard_ids:
-            raise RuntimeError(
-                "strict V3 shared-graph conversion requires unique shard ids"
-            )
+            raise RuntimeError("strict V3 shared-graph conversion requires unique shard ids")
         shard_ids.add(shard_id)
         shard_manifest_map: dict[str, Any] = {"shard_id": shard_id}
         for field_name in (
@@ -637,9 +591,7 @@ def _shared_graph_manifest(
             "group_provider_set",
             "provider_set_group",
         ):
-            artifact_payload, artifact_bytes, member_count = (
-                _shared_graph_artifact_manifest(getattr(shard, field_name))
-            )
+            artifact_payload, artifact_bytes, member_count = _shared_graph_artifact_manifest(getattr(shard, field_name))
             shard_manifest_map[field_name] = artifact_payload
             input_byte_count += artifact_bytes
             if field_name == "group_npi":
@@ -657,9 +609,7 @@ def _shared_graph_manifest(
             shard_count=len(manifest_shards),
             input_byte_count=input_byte_count,
             group_npi_input_edge_count=group_npi_input_edge_count,
-            group_provider_set_input_edge_count=(
-                group_provider_set_input_edge_count
-            ),
+            group_provider_set_input_edge_count=(group_provider_set_input_edge_count),
         ),
     )
 
@@ -672,38 +622,27 @@ def _shared_graph_summary_path(
 ) -> Path:
     raw_path = summary.get(field_name)
     if not isinstance(raw_path, str) or not raw_path:
-        raise RuntimeError(
-            f"strict V3 shared-graph summary has invalid {field_name}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph summary has invalid {field_name}")
     path = Path(raw_path)
     if not path.is_absolute() or path.is_symlink() or path.resolve() != expected_path:
-        raise RuntimeError(
-            f"strict V3 shared-graph summary has unexpected {field_name}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph summary has unexpected {field_name}")
     if not expected_path.is_file():
-        raise RuntimeError(
-            f"strict V3 shared-graph output is unavailable: {expected_path}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph output is unavailable: {expected_path}")
     return expected_path
 
 
-def _shared_graph_metric_object(
-    value: Any, *, field_name: str, expected_fields: frozenset[str]
-) -> dict[str, Any]:
+def _shared_graph_metric_object(value: Any, *, field_name: str, expected_fields: frozenset[str]) -> dict[str, Any]:
     if not isinstance(value, dict) or frozenset(value) != expected_fields:
-        raise RuntimeError(
-            f"strict V3 shared-graph summary has invalid {field_name}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph summary has invalid {field_name}")
     return value
 
 
 def _shared_graph_output_paths(
-    summary_fields: Any, expected_output_directory: Path,
+    summary_fields: Any,
+    expected_output_directory: Path,
 ) -> tuple[Path, dict[str, Path]]:
     """Validate summary identity and its exact filesystem output set."""
-    if not isinstance(summary_fields, dict) or frozenset(summary_fields) != (
-        _V3_SHARED_GRAPH_SUMMARY_FIELDS
-    ):
+    if not isinstance(summary_fields, dict) or frozenset(summary_fields) != (_V3_SHARED_GRAPH_SUMMARY_FIELDS):
         raise RuntimeError("strict V3 shared-graph summary has incompatible fields")
     if summary_fields.get("format") != _V3_SHARED_GRAPH_SUMMARY_FORMAT:
         raise RuntimeError("strict V3 shared-graph summary has incompatible format")
@@ -715,9 +654,7 @@ def _shared_graph_output_paths(
             or not Path(raw_path).is_absolute()
             or Path(raw_path).resolve() != output_directory
         ):
-            raise RuntimeError(
-                f"strict V3 shared-graph summary has unexpected {field_name}"
-            )
+            raise RuntimeError(f"strict V3 shared-graph summary has unexpected {field_name}")
     if not output_directory.is_dir() or output_directory.is_symlink():
         raise RuntimeError("strict V3 shared-graph output directory is unavailable")
     observed_names = {path.name for path in output_directory.iterdir()}
@@ -736,25 +673,16 @@ def _shared_graph_output_paths(
 
 
 def _shared_graph_summary_counts(
-    summary_fields: Mapping[str, Any], expected: _SharedGraphExpected,
+    summary_fields: Mapping[str, Any],
+    expected: _SharedGraphExpected,
 ) -> dict[str, int]:
     """Validate scalar counts before reading graph metrics."""
-    block_count = _shared_graph_strict_int(
-        summary_fields.get("block_count"), "block_count"
-    )
-    owner_count = _shared_graph_strict_int(
-        summary_fields.get("owner_count"), "owner_count"
-    )
-    provider_group_count = _shared_graph_strict_int(
-        summary_fields.get("provider_group_count"), "provider_group_count"
-    )
+    block_count = _shared_graph_strict_int(summary_fields.get("block_count"), "block_count")
+    owner_count = _shared_graph_strict_int(summary_fields.get("owner_count"), "owner_count")
+    provider_group_count = _shared_graph_strict_int(summary_fields.get("provider_group_count"), "provider_group_count")
     npi_count = _shared_graph_strict_int(summary_fields.get("npi_count"), "npi_count")
-    input_byte_count = _shared_graph_strict_int(
-        summary_fields.get("input_byte_count"), "input_byte_count"
-    )
-    raw_block_byte_count = _shared_graph_strict_int(
-        summary_fields.get("raw_block_byte_count"), "raw_block_byte_count"
-    )
+    input_byte_count = _shared_graph_strict_int(summary_fields.get("input_byte_count"), "input_byte_count")
+    raw_block_byte_count = _shared_graph_strict_int(summary_fields.get("raw_block_byte_count"), "raw_block_byte_count")
     stored_block_byte_count = _shared_graph_strict_int(
         summary_fields.get("stored_block_byte_count"), "stored_block_byte_count"
     )
@@ -782,9 +710,7 @@ def _shared_graph_support_digest(summary_fields: Mapping[str, Any]) -> bytes:
     try:
         support_digest = bytes.fromhex(digest_text)
     except ValueError as exc:
-        raise RuntimeError(
-            "strict V3 shared-graph summary has invalid support_digest"
-        ) from exc
+        raise RuntimeError("strict V3 shared-graph summary has invalid support_digest") from exc
     if len(support_digest) != 32:
         raise RuntimeError("strict V3 shared-graph summary has invalid support_digest")
 
@@ -792,7 +718,9 @@ def _shared_graph_support_digest(summary_fields: Mapping[str, Any]) -> bytes:
 
 
 def _shared_graph_direction_entry(
-    raw_metric: Any, seen_directions: set[int], direction_fields: frozenset[str],
+    raw_metric: Any,
+    seen_directions: set[int],
+    direction_fields: frozenset[str],
 ) -> SharedGraphDirectionMetrics:
     """Validate one direction and retain duplicate-detection order."""
     metric = _shared_graph_metric_object(
@@ -803,42 +731,19 @@ def _shared_graph_direction_entry(
     direction = _shared_graph_strict_int(metric.get("direction"), "direction")
     expected_direction = _V3_SHARED_GRAPH_DIRECTIONS.get(direction)
     if expected_direction is None or direction in seen_directions:
-        raise RuntimeError(
-            "strict V3 shared-graph summary has invalid graph directions"
-        )
+        raise RuntimeError("strict V3 shared-graph summary has invalid graph directions")
     seen_directions.add(direction)
     object_kind, expected_member_width = expected_direction
-    member_width = _shared_graph_strict_int(
-        metric.get("member_width"), "member_width"
-    )
-    if metric.get("object_kind") != object_kind or member_width != (
-        expected_member_width
-    ):
-        raise RuntimeError(
-            "strict V3 shared-graph summary has incompatible graph direction"
-        )
-    metric_owner_count = _shared_graph_strict_int(
-        metric.get("owner_count"), "direction owner_count"
-    )
-    member_count = _shared_graph_strict_int(
-        metric.get("member_count"), "direction member_count"
-    )
-    empty_owner_count = _shared_graph_strict_int(
-        metric.get("empty_owner_count"), "empty_owner_count"
-    )
-    metric_block_count = _shared_graph_strict_int(
-        metric.get("block_count"), "direction block_count"
-    )
-    metric_raw_byte_count = _shared_graph_strict_int(
-        metric.get("raw_byte_count"), "direction raw_byte_count"
-    )
-    if (
-        empty_owner_count > metric_owner_count
-        or member_count * member_width != metric_raw_byte_count
-    ):
-        raise RuntimeError(
-            "strict V3 shared-graph summary has inconsistent direction metrics"
-        )
+    member_width = _shared_graph_strict_int(metric.get("member_width"), "member_width")
+    if metric.get("object_kind") != object_kind or member_width != (expected_member_width):
+        raise RuntimeError("strict V3 shared-graph summary has incompatible graph direction")
+    metric_owner_count = _shared_graph_strict_int(metric.get("owner_count"), "direction owner_count")
+    member_count = _shared_graph_strict_int(metric.get("member_count"), "direction member_count")
+    empty_owner_count = _shared_graph_strict_int(metric.get("empty_owner_count"), "empty_owner_count")
+    metric_block_count = _shared_graph_strict_int(metric.get("block_count"), "direction block_count")
+    metric_raw_byte_count = _shared_graph_strict_int(metric.get("raw_byte_count"), "direction raw_byte_count")
+    if empty_owner_count > metric_owner_count or member_count * member_width != metric_raw_byte_count:
+        raise RuntimeError("strict V3 shared-graph summary has inconsistent direction metrics")
     return SharedGraphDirectionMetrics(
         direction=direction,
         object_kind=object_kind,
@@ -852,7 +757,8 @@ def _shared_graph_direction_entry(
 
 
 def _shared_graph_direction_metrics(
-    summary_fields: Mapping[str, Any], count_by_name: Mapping[str, int],
+    summary_fields: Mapping[str, Any],
+    count_by_name: Mapping[str, int],
 ) -> tuple[SharedGraphDirectionMetrics, ...]:
     """Validate all directions and reconcile their totals."""
     raw_direction_metrics = summary_fields.get("direction_metrics")
@@ -873,9 +779,7 @@ def _shared_graph_direction_metrics(
     direction_metrics: list[SharedGraphDirectionMetrics] = []
     seen_directions: set[int] = set()
     for raw_metric in raw_direction_metrics:
-        direction_metrics.append(
-            _shared_graph_direction_entry(raw_metric, seen_directions, direction_fields)
-        )
+        direction_metrics.append(_shared_graph_direction_entry(raw_metric, seen_directions, direction_fields))
     direction_metrics.sort(key=lambda metric: metric.direction)
     if seen_directions != set(_V3_SHARED_GRAPH_DIRECTIONS):
         raise RuntimeError("strict V3 shared-graph summary omits graph directions")
@@ -883,17 +787,17 @@ def _shared_graph_direction_metrics(
         raise RuntimeError("strict V3 shared-graph summary block counts disagree")
     if count_by_name["owner_count"] != sum(metric.owner_count for metric in direction_metrics):
         raise RuntimeError("strict V3 shared-graph summary owner counts disagree")
-    if count_by_name["raw_block_byte_count"] != sum(
-        metric.raw_byte_count for metric in direction_metrics
-    ):
+    if count_by_name["raw_block_byte_count"] != sum(metric.raw_byte_count for metric in direction_metrics):
         raise RuntimeError("strict V3 shared-graph summary block bytes disagree")
 
     return tuple(direction_metrics)
 
 
 def _shared_graph_edge_entry(
-    raw_metric: Any, expected_edge_count_by_kind: Mapping[str, int],
-    seen_edge_kinds: set[str], edge_fields: frozenset[str],
+    raw_metric: Any,
+    expected_edge_count_by_kind: Mapping[str, int],
+    seen_edge_kinds: set[str],
+    edge_fields: frozenset[str],
 ) -> SharedGraphEdgeMetrics:
     """Validate one edge family before reconciling graph integrity."""
     metric = _shared_graph_metric_object(
@@ -907,15 +811,9 @@ def _shared_graph_edge_entry(
     if edge_kind in seen_edge_kinds:
         raise RuntimeError("strict V3 shared-graph summary repeats an edge kind")
     seen_edge_kinds.add(edge_kind)
-    metric_input_count = _shared_graph_strict_int(
-        metric.get("input_edge_count"), "edge input_edge_count"
-    )
-    unique_edge_count = _shared_graph_strict_int(
-        metric.get("unique_edge_count"), "edge unique_edge_count"
-    )
-    duplicate_edge_count = _shared_graph_strict_int(
-        metric.get("duplicate_edge_count"), "edge duplicate_edge_count"
-    )
+    metric_input_count = _shared_graph_strict_int(metric.get("input_edge_count"), "edge input_edge_count")
+    unique_edge_count = _shared_graph_strict_int(metric.get("unique_edge_count"), "edge unique_edge_count")
+    duplicate_edge_count = _shared_graph_strict_int(metric.get("duplicate_edge_count"), "edge duplicate_edge_count")
     if (
         metric_input_count != expected_edge_count_by_kind[edge_kind]
         or metric_input_count != unique_edge_count + duplicate_edge_count
@@ -930,7 +828,8 @@ def _shared_graph_edge_entry(
 
 
 def _shared_graph_edge_metrics(
-    summary_fields: Mapping[str, Any], expected: _SharedGraphExpected,
+    summary_fields: Mapping[str, Any],
+    expected: _SharedGraphExpected,
 ) -> tuple[SharedGraphEdgeMetrics, ...]:
     """Validate both expected edge families in scanner order."""
     raw_edge_metrics = summary_fields.get("edge_metrics")
@@ -952,9 +851,7 @@ def _shared_graph_edge_metrics(
     seen_edge_kinds: set[str] = set()
     for raw_metric in raw_edge_metrics:
         edge_metrics.append(
-            _shared_graph_edge_entry(
-                raw_metric, expected_edge_count_by_kind, seen_edge_kinds, edge_fields
-            )
+            _shared_graph_edge_entry(raw_metric, expected_edge_count_by_kind, seen_edge_kinds, edge_fields)
         )
     edge_metrics.sort(key=lambda metric: metric.edge_kind)
     if seen_edge_kinds != set(expected_edge_count_by_kind):
@@ -964,7 +861,8 @@ def _shared_graph_edge_metrics(
 
 
 def _shared_graph_integrity_counts(
-    summary_fields: Mapping[str, Any], expected: _SharedGraphExpected,
+    summary_fields: Mapping[str, Any],
+    expected: _SharedGraphExpected,
     edge_metrics: tuple[SharedGraphEdgeMetrics, ...],
 ) -> dict[str, int]:
     """Reconcile scanner integrity against inputs and validated edges."""
@@ -986,9 +884,7 @@ def _shared_graph_integrity_counts(
         expected_fields=integrity_fields,
     )
     integrity_value_by_name = {
-        field_name: _shared_graph_strict_int(
-            raw_integrity.get(field_name), f"integrity {field_name}"
-        )
+        field_name: _shared_graph_strict_int(raw_integrity.get(field_name), f"integrity {field_name}")
         for field_name in integrity_fields
     }
     edge_input_count = sum(metric.input_edge_count for metric in edge_metrics)
@@ -1011,7 +907,8 @@ def _shared_graph_integrity_counts(
 
 
 def _validate_shared_graph_file_sizes(
-    output_path_by_name: Mapping[str, Path], count_by_name: Mapping[str, int],
+    output_path_by_name: Mapping[str, Path],
+    count_by_name: Mapping[str, int],
 ) -> None:
     """Validate output sizes after all summary metrics are accepted."""
     fixed_file_size_by_name = {
@@ -1021,9 +918,7 @@ def _validate_shared_graph_file_sizes(
     }
     for field_name, expected_size in fixed_file_size_by_name.items():
         if output_path_by_name[field_name].stat().st_size != expected_size:
-            raise RuntimeError(
-                f"strict V3 shared-graph output has invalid {field_name} size"
-            )
+            raise RuntimeError(f"strict V3 shared-graph output has invalid {field_name} size")
     for field_name in (
         "block_copy_path",
         "owner_copy_path",
@@ -1031,9 +926,7 @@ def _validate_shared_graph_file_sizes(
         "npi_copy_path",
     ):
         if output_path_by_name[field_name].stat().st_size < 21:
-            raise RuntimeError(
-                f"strict V3 shared-graph output has invalid {field_name} size"
-            )
+            raise RuntimeError(f"strict V3 shared-graph output has invalid {field_name} size")
     if count_by_name["block_count"] and output_path_by_name["block_spool_path"].stat().st_size <= 0:
         raise RuntimeError("strict V3 shared-graph block spool is empty")
 
@@ -1045,16 +938,12 @@ def _shared_graph_result_from_summary(
     expected: _SharedGraphExpected,
 ) -> SharedGraphConversionResult:
     """Validate strict V3 graph outputs and build their conversion result."""
-    output_directory, output_path_by_name = _shared_graph_output_paths(
-        summary_fields, expected_output_directory
-    )
+    output_directory, output_path_by_name = _shared_graph_output_paths(summary_fields, expected_output_directory)
     count_by_name = _shared_graph_summary_counts(summary_fields, expected)
     support_digest = _shared_graph_support_digest(summary_fields)
     direction_metrics = _shared_graph_direction_metrics(summary_fields, count_by_name)
     edge_metrics = _shared_graph_edge_metrics(summary_fields, expected)
-    integrity_value_by_name = _shared_graph_integrity_counts(
-        summary_fields, expected, edge_metrics
-    )
+    integrity_value_by_name = _shared_graph_integrity_counts(summary_fields, expected, edge_metrics)
     _validate_shared_graph_file_sizes(output_path_by_name, count_by_name)
 
     return SharedGraphConversionResult(
@@ -1093,24 +982,16 @@ def _parse_shared_graph_summary_frame(
     try:
         frame_name, raw_length = header.split(b"\t", 1)
     except ValueError as exc:
-        raise RuntimeError(
-            "strict V3 shared-graph converter emitted an invalid frame header"
-        ) from exc
+        raise RuntimeError("strict V3 shared-graph converter emitted an invalid frame header") from exc
     if frame_name != _V3_SHARED_GRAPH_SUMMARY_FRAME:
         raise RuntimeError("strict V3 shared-graph converter emitted an unknown frame")
     if not raw_length or not raw_length.isdigit():
-        raise RuntimeError(
-            "strict V3 shared-graph converter emitted an invalid frame length"
-        )
+        raise RuntimeError("strict V3 shared-graph converter emitted an invalid frame length")
     payload_length = int(raw_length)
     if payload_length <= 0 or payload_length > _V3_SHARED_GRAPH_SUMMARY_MAX_BYTES:
-        raise RuntimeError(
-            "strict V3 shared-graph converter emitted an out-of-range frame length"
-        )
+        raise RuntimeError("strict V3 shared-graph converter emitted an out-of-range frame length")
     if len(framed_payload) != payload_length + 1 or not framed_payload.endswith(b"\n"):
-        raise RuntimeError(
-            "strict V3 shared-graph converter emitted a truncated or trailing frame"
-        )
+        raise RuntimeError("strict V3 shared-graph converter emitted a truncated or trailing frame")
     return _shared_graph_result_from_summary(
         _shared_graph_json_loads(framed_payload[:-1]),
         expected_output_directory=expected_output_directory,
@@ -1124,9 +1005,7 @@ def _strict_non_negative_int(value: Any, field_name: str) -> int:
     try:
         normalized = int(value)
     except (TypeError, ValueError) as exc:
-        raise RuntimeError(
-            f"strict V3 scanner emitted invalid {field_name}"
-        ) from exc
+        raise RuntimeError(f"strict V3 scanner emitted invalid {field_name}") from exc
     if normalized < 0:
         raise RuntimeError(f"strict V3 scanner emitted negative {field_name}")
     return normalized
@@ -1152,36 +1031,22 @@ def _validated_v3_file_frame(
 ) -> dict[str, Any]:
     if not isinstance(frame_fields, dict):
         raise RuntimeError(f"strict V3 scanner emitted invalid {label} frame")
-    field_by_name = {
-        field_name: frame_fields.get(field_name) for field_name in fields
-    }
+    field_by_name = {field_name: frame_fields.get(field_name) for field_name in fields}
     raw_path = str(field_by_name.get("path") or "").strip()
     if not raw_path:
         raise RuntimeError(f"strict V3 scanner emitted {label} without a path")
     if str(field_by_name.get("format") or "") != expected_format:
         raise RuntimeError(f"strict V3 scanner emitted incompatible {label} format")
-    if _strict_non_negative_int(
-        field_by_name.get("version"), f"{label} version"
-    ) != int(expected_version):
+    if _strict_non_negative_int(field_by_name.get("version"), f"{label} version") != int(expected_version):
         raise RuntimeError(f"strict V3 scanner emitted incompatible {label} version")
-    row_count = _strict_non_negative_int(
-        field_by_name.get("row_count"), f"{label} row_count"
-    )
-    byte_count = _strict_non_negative_int(
-        field_by_name.get("bytes"), f"{label} bytes"
-    )
+    row_count = _strict_non_negative_int(field_by_name.get("row_count"), f"{label} row_count")
+    byte_count = _strict_non_negative_int(field_by_name.get("bytes"), f"{label} bytes")
     if row_count <= 0 or byte_count <= 0:
         raise RuntimeError(f"strict V3 scanner emitted empty {label} metadata")
-    field_by_name["sha256"] = _strict_sha256(
-        field_by_name.get("sha256"), f"{label} sha256"
-    )
+    field_by_name["sha256"] = _strict_sha256(field_by_name.get("sha256"), f"{label} sha256")
     if "partition" in field_by_name:
-        partition = _strict_non_negative_int(
-            field_by_name.get("partition"), f"{label} partition"
-        )
-        partition_count = _strict_non_negative_int(
-            field_by_name.get("partition_count"), f"{label} partition_count"
-        )
+        partition = _strict_non_negative_int(field_by_name.get("partition"), f"{label} partition")
+        partition_count = _strict_non_negative_int(field_by_name.get("partition_count"), f"{label} partition_count")
         if partition_count <= 0 or partition >= partition_count:
             raise RuntimeError(f"strict V3 scanner emitted invalid {label} partition")
     return field_by_name
@@ -1202,22 +1067,20 @@ def _validate_v3_scanner_config(
     }
     for field_name, expected in required_value_by_name.items():
         if str(scanner_config_by_field.get(field_name) or "") != expected:
-            raise RuntimeError(
-                f"strict V3 scanner_config has incompatible {field_name}"
-            )
-    if _strict_non_negative_int(
-        scanner_config_by_field.get("serving_run_version"),
-        "serving_run_version",
-    ) != _V3_SERVING_RUN_VERSION:
+            raise RuntimeError(f"strict V3 scanner_config has incompatible {field_name}")
+    if (
+        _strict_non_negative_int(
+            scanner_config_by_field.get("serving_run_version"),
+            "serving_run_version",
+        )
+        != _V3_SERVING_RUN_VERSION
+    ):
         raise RuntimeError("strict V3 scanner_config has incompatible serving_run_version")
     if expect_factor_mode and (
         scanner_config_by_field.get("factor_mode") is not True
-        or scanner_config_by_field.get("provider_graph_v4_factor_mode")
-        is not True
+        or scanner_config_by_field.get("provider_graph_v4_factor_mode") is not True
     ):
-        raise RuntimeError(
-            "strict V3 scanner_config did not activate required V4 factor mode"
-        )
+        raise RuntimeError("strict V3 scanner_config did not activate required V4 factor mode")
     return scanner_config_by_field
 
 
@@ -1259,17 +1122,12 @@ def _verify_v4_tin_only_audit(
 ) -> int:
     """Authenticate one scanner's V4-only empty-NPI normalization evidence."""
 
-    if not isinstance(normalization_audit, Mapping) or set(normalization_audit) != (
-        _V4_EMPTY_NPI_NORMALIZATION_FIELDS
-    ):
-        raise RuntimeError(
-            "PTG V4 scanner omitted empty-NPI normalization evidence"
-        )
+    if not isinstance(normalization_audit, Mapping) or set(normalization_audit) != (_V4_EMPTY_NPI_NORMALIZATION_FIELDS):
+        raise RuntimeError("PTG V4 scanner omitted empty-NPI normalization evidence")
     occurrence_count = normalization_audit.get("occurrence_count")
     emitted_edge_count = normalization_audit.get("emitted_npi_edge_count")
     if (
-        normalization_audit.get("contract")
-        != _V4_EMPTY_NPI_NORMALIZATION_CONTRACT
+        normalization_audit.get("contract") != _V4_EMPTY_NPI_NORMALIZATION_CONTRACT
         or normalization_audit.get("source_shape") != "empty_array"
         or normalization_audit.get("canonical_equivalent") != "zero_marker"
         or type(occurrence_count) is not int
@@ -1277,16 +1135,12 @@ def _verify_v4_tin_only_audit(
         or type(emitted_edge_count) is not int
         or emitted_edge_count != 0
     ):
-        raise RuntimeError(
-            "PTG V4 scanner empty-NPI normalization evidence is invalid"
-        )
+        raise RuntimeError("PTG V4 scanner empty-NPI normalization evidence is invalid")
     digest = hashlib.sha256()
     digest.update(_V4_EMPTY_NPI_NORMALIZATION_HASH_DOMAIN)
     digest.update(occurrence_count.to_bytes(8, "big"))
     if normalization_audit.get("sha256") != digest.hexdigest():
-        raise RuntimeError(
-            "PTG V4 scanner empty-NPI normalization digest changed"
-        )
+        raise RuntimeError("PTG V4 scanner empty-NPI normalization digest changed")
     return occurrence_count
 
 
@@ -1303,21 +1157,16 @@ def _use_v4_provider_factors(
     has_tax_identity_path = provider_group_tax_identity_path is not None
     if has_set_component_path != has_component_group_path:
         raise RuntimeError(
-            "V4 provider factor outputs require both set-to-component and "
-            "component-to-group sidecar paths"
+            "V4 provider factor outputs require both set-to-component and component-to-group sidecar paths"
         )
     expect_factor_mode = _env_bool(_PROVIDER_GRAPH_V4_ENV, False)
-    if expect_factor_mode and (
-        not has_set_component_path or not has_tax_identity_path
-    ):
+    if expect_factor_mode and (not has_set_component_path or not has_tax_identity_path):
         raise RuntimeError(
             f"{_PROVIDER_GRAPH_V4_ENV} requires both V4 provider factor "
             "sidecar paths and the provider-group tax identity sidecar path"
         )
     if not expect_factor_mode and has_tax_identity_path:
-        raise RuntimeError(
-            "provider-group tax identity output requires V4 provider factor mode"
-        )
+        raise RuntimeError("provider-group tax identity output requires V4 provider factor mode")
     scanner_environment_map.pop(_PROVIDER_GRAPH_V4_FACTORS_ENV, None)
     if expect_factor_mode:
         scanner_environment_map[_PROVIDER_GRAPH_V4_ENV] = "true"
@@ -1388,24 +1237,16 @@ def _prepare_shared_graph_conversion(
         )
     binary = Path(binary).resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise RuntimeError(
-            f"strict V3 shared-graph scanner binary is unavailable: {binary}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph scanner binary is unavailable: {binary}")
     _log_ptg2_rust_scanner_binary(binary)
     provider_map = Path(provider_set_key_map_path).resolve()
     if not provider_map.is_file() or provider_map.stat().st_size <= 0:
-        raise RuntimeError(
-            "strict V3 shared-graph conversion requires a provider-set key map"
-        )
+        raise RuntimeError("strict V3 shared-graph conversion requires a provider-set key map")
     output = Path(output_directory).resolve()
     if output.exists():
-        raise RuntimeError(
-            f"strict V3 shared-graph output directory already exists: {output}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph output directory already exists: {output}")
     if not output.parent.is_dir():
-        raise RuntimeError(
-            "strict V3 shared-graph output parent directory is unavailable"
-        )
+        raise RuntimeError("strict V3 shared-graph output parent directory is unavailable")
     manifest, expected = _shared_graph_manifest(
         shards=shards,
         provider_set_key_map_path=provider_map,
@@ -1413,9 +1254,7 @@ def _prepare_shared_graph_conversion(
     )
     manifest_path = output.parent / f"{output.name}.manifest.json"
     if manifest_path.exists():
-        raise RuntimeError(
-            f"strict V3 shared-graph manifest already exists: {manifest_path}"
-        )
+        raise RuntimeError(f"strict V3 shared-graph manifest already exists: {manifest_path}")
     manifest_bytes = json.dumps(
         manifest,
         ensure_ascii=True,
@@ -1507,8 +1346,8 @@ def _scanner_failure_exception(
         if marker_index < 0:
             continue
         try:
-            payload = json.loads(line[marker_index + len(_SCANNER_ERROR_PREFIX):])
-        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = json.loads(line[marker_index + len(_SCANNER_ERROR_PREFIX) :])
+        except TypeError, ValueError, json.JSONDecodeError:
             continue
         if not isinstance(payload, dict):
             continue
@@ -1522,7 +1361,7 @@ def _scanner_progress_fields(line: str) -> dict[str, str] | None:
     if not line.startswith(_SCANNER_PROGRESS_PREFIX):
         return None
     field_by_name: dict[str, str] = {}
-    for part in line[len(_SCANNER_PROGRESS_PREFIX):].split("\t"):
+    for part in line[len(_SCANNER_PROGRESS_PREFIX) :].split("\t"):
         if "=" not in part:
             continue
         key, value = part.split("=", 1)
@@ -1535,21 +1374,21 @@ def _scanner_progress_fields(line: str) -> dict[str, str] | None:
 def _coerce_progress_int(value: Any) -> int | None:
     try:
         return int(str(value))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
 def _coerce_progress_float(value: Any) -> float | None:
     try:
         return float(str(value))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
 def _format_progress_mib(value: int | None) -> str:
     if value is None:
         return "unknown"
-    return f"{value / (1024 ** 2):,.1f} MiB"
+    return f"{value / (1024**2):,.1f} MiB"
 
 
 def _format_progress_duration(value: float | None) -> str | None:
@@ -1592,8 +1431,7 @@ def _parse_scanner_progress(fields: dict[str, str]) -> _ScannerProgress:
     scanner_object_count_by_kind = {
         key: count
         for key, field_value in fields.items()
-        if key not in _SCANNER_PROGRESS_BASE_KEYS
-        and (count := _coerce_progress_int(field_value)) is not None
+        if key not in _SCANNER_PROGRESS_BASE_KEYS and (count := _coerce_progress_int(field_value)) is not None
     }
     compressed_bytes = _coerce_progress_int(fields.get("compressed_bytes"))
     total_bytes = _coerce_progress_int(fields.get("total_bytes"))
@@ -1655,11 +1493,7 @@ def _scanner_object_progress_message(
         message_parts.append(f"code groups={in_network:,}")
     if not any((negotiated_rates, provider_references, in_network)):
         message_parts.append(f"objects={object_count:,}")
-    object_rate = (
-        object_count / elapsed_seconds
-        if elapsed_seconds is not None and elapsed_seconds > 0
-        else None
-    )
+    object_rate = object_count / elapsed_seconds if elapsed_seconds is not None and elapsed_seconds > 0 else None
     formatted_rate = _format_object_rate(object_rate)
     if formatted_rate:
         message_parts.append(f"throughput={formatted_rate}")
@@ -1675,34 +1509,22 @@ def _scanner_bounded_progress_message(
     phase: str,
     progress: _ScannerProgress,
 ) -> tuple[str, float | None]:
-    message_parts = [
-        f"{phase} {progress.percent:.2f}%"
-        if progress.percent is not None
-        else phase
-    ]
+    message_parts = [f"{phase} {progress.percent:.2f}%" if progress.percent is not None else phase]
     if progress.work_done is not None:
         work_label = progress.progress_basis.replace("_", " ")
         if progress.work_total is not None:
-            message_parts.append(
-                f"{work_label}={progress.work_done:,}/{progress.work_total:,}"
-            )
+            message_parts.append(f"{work_label}={progress.work_done:,}/{progress.work_total:,}")
         else:
             message_parts.append(f"{work_label}={progress.work_done:,}")
     if progress.object_count is not None:
         message_parts.append(f"objects={progress.object_count:,}")
-    for counter_name, counter_value in sorted(
-        progress.scanner_object_count_by_kind.items()
-    ):
-        message_parts.append(
-            f"{counter_name.replace('_', ' ')}={counter_value:,}"
-        )
+    for counter_name, counter_value in sorted(progress.scanner_object_count_by_kind.items()):
+        message_parts.append(f"{counter_name.replace('_', ' ')}={counter_value:,}")
     if progress.compressed_mib_s is not None:
         message_parts.append(f"{progress.compressed_mib_s:.2f} MiB/s")
     work_rate = (
         progress.work_done / progress.elapsed_seconds
-        if progress.work_done is not None
-        and progress.elapsed_seconds is not None
-        and progress.elapsed_seconds > 0
+        if progress.work_done is not None and progress.elapsed_seconds is not None and progress.elapsed_seconds > 0
         else None
     )
     formatted_elapsed = _format_progress_duration(progress.elapsed_seconds)
@@ -2107,141 +1929,99 @@ def _iter_compact_serving_records_rust(
         scanner_environment_map,
         provider_set_component_path=manifest_provider_set_component_sidecar_path,
         provider_component_group_path=manifest_provider_component_group_sidecar_path,
-        provider_group_tax_identity_path=(
-            manifest_provider_group_tax_identity_sidecar_path
-        ),
+        provider_group_tax_identity_path=(manifest_provider_group_tax_identity_sidecar_path),
     )
     scanner_environment_map.pop("HLTHPRT_PTG2_SOURCE_NETWORK_NAMES_JSON", None)
     if compact_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_COMPACT_SERVING_COPY_PATH"] = str(
-            compact_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_COMPACT_SERVING_COPY_PATH"] = str(compact_copy_path)
     if procedure_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROCEDURE_COPY_PATH"] = str(
-            procedure_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PROCEDURE_COPY_PATH"] = str(procedure_copy_path)
     if price_code_set_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PRICE_CODE_SET_COPY_PATH"] = str(
-            price_code_set_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PRICE_CODE_SET_COPY_PATH"] = str(price_code_set_copy_path)
     if price_atom_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PRICE_ATOM_COPY_PATH"] = str(
-            price_atom_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PRICE_ATOM_COPY_PATH"] = str(price_atom_copy_path)
     if price_set_entry_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PRICE_SET_ENTRY_COPY_PATH"] = str(
-            price_set_entry_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PRICE_SET_ENTRY_COPY_PATH"] = str(price_set_entry_copy_path)
     if provider_set_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_COPY_PATH"] = str(
-            provider_set_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_COPY_PATH"] = str(provider_set_copy_path)
     if provider_group_member_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_GROUP_MEMBER_COPY_PATH"] = str(
-            provider_group_member_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_GROUP_MEMBER_COPY_PATH"] = str(provider_group_member_copy_path)
     if provider_set_component_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_COMPONENT_COPY_PATH"] = str(
-            provider_set_component_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_COMPONENT_COPY_PATH"] = str(provider_set_component_copy_path)
     if provider_set_entry_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_ENTRY_COPY_PATH"] = str(
-            provider_set_entry_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_ENTRY_COPY_PATH"] = str(provider_set_entry_copy_path)
     if provider_entry_component_copy_path is not None:
         scanner_environment_map["HLTHPRT_PTG2_PROVIDER_ENTRY_COMPONENT_COPY_PATH"] = str(
             provider_entry_component_copy_path
         )
     if manifest_serving_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_SERVING_COPY_PATH"] = str(
-            manifest_serving_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_SERVING_COPY_PATH"] = str(manifest_serving_copy_path)
     if manifest_lean_serving_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_LEAN_SERVING_COPY_PATH"] = str(
-            manifest_lean_serving_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_LEAN_SERVING_COPY_PATH"] = str(manifest_lean_serving_copy_path)
     if v3_serving_run_directory is None:
         raise RuntimeError("strict V3 scanner requires an explicit serving-run directory")
     serving_run_path = Path(v3_serving_run_directory)
     scanner_environment_map["HLTHPRT_PTG2_V3_SERVING_RUN_DIR"] = str(serving_run_path)
-    scanner_environment_map["HLTHPRT_PTG2_MANIFEST_SPILL_DIR"] = str(
-        serving_run_path
-    )
+    scanner_environment_map["HLTHPRT_PTG2_MANIFEST_SPILL_DIR"] = str(serving_run_path)
     if manifest_provider_forward_sidecar_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PROVIDER_FORWARD_SIDECAR_PATH"
-        ] = str(manifest_provider_forward_sidecar_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_FORWARD_SIDECAR_PATH"] = str(
+            manifest_provider_forward_sidecar_path
+        )
     if manifest_provider_inverted_sidecar_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PROVIDER_INVERTED_SIDECAR_PATH"
-        ] = str(manifest_provider_inverted_sidecar_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_INVERTED_SIDECAR_PATH"] = str(
+            manifest_provider_inverted_sidecar_path
+        )
     if manifest_provider_set_component_sidecar_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH"
-        ] = str(manifest_provider_set_component_sidecar_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH"] = str(
+            manifest_provider_set_component_sidecar_path
+        )
     if manifest_provider_component_group_sidecar_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PROVIDER_COMPONENT_GROUP_SIDECAR_PATH"
-        ] = str(manifest_provider_component_group_sidecar_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_COMPONENT_GROUP_SIDECAR_PATH"] = str(
+            manifest_provider_component_group_sidecar_path
+        )
     if manifest_provider_group_tax_identity_sidecar_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_SIDECAR_PATH"
-        ] = str(manifest_provider_group_tax_identity_sidecar_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_SIDECAR_PATH"] = str(
+            manifest_provider_group_tax_identity_sidecar_path
+        )
     if manifest_provider_npi_sidecar_path is not None:
         scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_NPI_SIDECAR_PATH"] = str(
             manifest_provider_npi_sidecar_path
         )
     if manifest_price_forward_sidecar_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PRICE_FORWARD_SIDECAR_PATH"
-        ] = str(manifest_price_forward_sidecar_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_FORWARD_SIDECAR_PATH"] = str(
+            manifest_price_forward_sidecar_path
+        )
     if manifest_price_atom_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_ATOM_COPY_PATH"] = str(
-            manifest_price_atom_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_ATOM_COPY_PATH"] = str(manifest_price_atom_copy_path)
     if manifest_price_set_atom_copy_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PRICE_SET_ATOM_COPY_PATH"
-        ] = str(manifest_price_set_atom_copy_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_SET_ATOM_COPY_PATH"] = str(
+            manifest_price_set_atom_copy_path
+        )
     if manifest_price_set_summary_copy_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PRICE_SET_SUMMARY_COPY_PATH"
-        ] = str(manifest_price_set_summary_copy_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_SET_SUMMARY_COPY_PATH"] = str(
+            manifest_price_set_summary_copy_path
+        )
     if manifest_provider_group_member_copy_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_MEMBER_COPY_PATH"
-        ] = str(manifest_provider_group_member_copy_path)
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_MEMBER_COPY_PATH"] = str(
+            manifest_provider_group_member_copy_path
+        )
     if manifest_code_count_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_CODE_COUNT_COPY_PATH"] = str(
-            manifest_code_count_copy_path
-        )
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_CODE_COUNT_COPY_PATH"] = str(manifest_code_count_copy_path)
     if manifest_provider_set_dictionary_copy_path is not None:
-        scanner_environment_map[
-            "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_DICTIONARY_COPY_PATH"
-        ] = str(manifest_provider_set_dictionary_copy_path)
-    if manifest_only is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_ONLY"] = (
-            "true" if manifest_only else "false"
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_DICTIONARY_COPY_PATH"] = str(
+            manifest_provider_set_dictionary_copy_path
         )
-    scanner_environment_map.setdefault(
-        PTG2_RUST_WORKERS_ENV, str(PTG2_DEFAULT_RUST_WORKERS)
-    )
-    scanner_environment_map.setdefault(
-        PTG2_RUST_WORK_QUEUE_ENV, str(PTG2_DEFAULT_RUST_WORK_QUEUE)
-    )
-    scanner_environment_map.setdefault(
-        PTG2_RUST_EVENT_QUEUE_ENV, str(PTG2_DEFAULT_RUST_EVENT_QUEUE)
-    )
+    if manifest_only is not None:
+        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_ONLY"] = "true" if manifest_only else "false"
+    scanner_environment_map.setdefault(PTG2_RUST_WORKERS_ENV, str(PTG2_DEFAULT_RUST_WORKERS))
+    scanner_environment_map.setdefault(PTG2_RUST_WORK_QUEUE_ENV, str(PTG2_DEFAULT_RUST_WORK_QUEUE))
+    scanner_environment_map.setdefault(PTG2_RUST_EVENT_QUEUE_ENV, str(PTG2_DEFAULT_RUST_EVENT_QUEUE))
     scanner_environment_map.setdefault(
         PTG2_RUST_SPLIT_NEGOTIATED_RATES_ENV,
         str(PTG2_DEFAULT_RUST_SPLIT_NEGOTIATED_RATES),
     )
-    source_witness_scratch_path = _prepare_source_witness_scratch_directory(
-        serving_run_path
-    )
-    scanner_environment_map[_SOURCE_WITNESS_SCRATCH_DIR_ENV] = str(
-        source_witness_scratch_path
-    )
+    source_witness_scratch_path = _prepare_source_witness_scratch_directory(serving_run_path)
+    scanner_environment_map[_SOURCE_WITNESS_SCRATCH_DIR_ENV] = str(source_witness_scratch_path)
     process_control = _process_control or _ScannerProcessControl()
     try:
         process = subprocess.Popen(
@@ -2258,9 +2038,7 @@ def _iter_compact_serving_records_rust(
                 require_orphan=False,
             )
         except OSError:
-            logger.warning(
-                "Unable to remove PTG2 source-witness scratch directory after spawn failure"
-            )
+            logger.warning("Unable to remove PTG2 source-witness scratch directory after spawn failure")
         raise
     stderr_lines: list[str] = []
     stderr_thread: threading.Thread | None = None
@@ -2322,9 +2100,7 @@ def _iter_compact_serving_records_rust(
                     require_orphan=False,
                 )
             except OSError:
-                logger.warning(
-                    "Unable to remove PTG2 source-witness scratch directory after setup failure"
-                )
+                logger.warning("Unable to remove PTG2 source-witness scratch directory after setup failure")
         raise
     is_terminated_by_consumer = False
     has_frame_stream_failure = False
@@ -2411,9 +2187,7 @@ def _iter_compact_serving_records_rust(
                 frame_field_map = {
                     **frame_field_map,
                     "serving_run_partition_files": list(serving_run_partition_files),
-                    "serving_run_code_dictionary_files": list(
-                        serving_run_code_dictionary_files
-                    ),
+                    "serving_run_code_dictionary_files": list(serving_run_code_dictionary_files),
                 }
             if record_kind == "scanner_config":
                 frame_field_map = _validate_v3_scanner_config(
@@ -2423,9 +2197,7 @@ def _iter_compact_serving_records_rust(
                 has_scanner_config = True
             if record_kind in {"dedupe_summary", "scanner_summary"}:
                 has_stdout_terminal_summary = True
-            if record_kind in _SCANNER_METRIC_RECORD_KINDS and isinstance(
-                frame_field_map, dict
-            ):
+            if record_kind in _SCANNER_METRIC_RECORD_KINDS and isinstance(frame_field_map, dict):
                 _emit_scanner_metric_progress(
                     record_kind,
                     frame_field_map,
@@ -2434,14 +2206,10 @@ def _iter_compact_serving_records_rust(
                 )
             yield record_kind, frame_field_map
         if not has_scanner_config or not has_scanner_summary:
-            raise RuntimeError(
-                "strict V3 scanner completed without its required config and summary frames"
-            )
+            raise RuntimeError("strict V3 scanner completed without its required config and summary frames")
     finally:
         try:
-            is_terminated_by_consumer = (
-                is_terminated_by_consumer or process_control.is_termination_requested
-            )
+            is_terminated_by_consumer = is_terminated_by_consumer or process_control.is_termination_requested
             if process.poll() is None:
                 is_terminated_by_consumer = True
                 process_control.terminate()
@@ -2455,9 +2223,7 @@ def _iter_compact_serving_records_rust(
                     require_orphan=False,
                 )
             except OSError:
-                logger.warning(
-                    "Unable to remove PTG2 source-witness scratch directory"
-                )
+                logger.warning("Unable to remove PTG2 source-witness scratch directory")
         if (
             return_code != 0
             and not is_terminated_by_consumer
@@ -2545,9 +2311,7 @@ async def _aiter_compact_serving_records_rust(
         manifest_provider_inverted_sidecar_path=manifest_provider_inverted_sidecar_path,
         manifest_provider_set_component_sidecar_path=manifest_provider_set_component_sidecar_path,
         manifest_provider_component_group_sidecar_path=manifest_provider_component_group_sidecar_path,
-        manifest_provider_group_tax_identity_sidecar_path=(
-            manifest_provider_group_tax_identity_sidecar_path
-        ),
+        manifest_provider_group_tax_identity_sidecar_path=(manifest_provider_group_tax_identity_sidecar_path),
         manifest_provider_npi_sidecar_path=manifest_provider_npi_sidecar_path,
         manifest_price_forward_sidecar_path=manifest_price_forward_sidecar_path,
         manifest_price_atom_copy_path=manifest_price_atom_copy_path,
@@ -2686,6 +2450,4 @@ def _is_scanner_sigterm_after_dedupe(
     )
 
 
-convert_v3_provider_membership_shards_to_shared_graph_rust = (
-    convert_membership_shards_to_shared_graph_rust
-)
+convert_v3_provider_membership_shards_to_shared_graph_rust = convert_membership_shards_to_shared_graph_rust

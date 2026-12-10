@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sanic import Blueprint, Sanic, response
 from sanic.compat import Header

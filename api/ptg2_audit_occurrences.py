@@ -6,7 +6,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
-import orjson
+import meteorjson as orjson
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import text
 

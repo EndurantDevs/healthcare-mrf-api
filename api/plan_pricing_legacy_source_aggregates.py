@@ -3,7 +3,7 @@
 
 from collections import defaultdict
 
-import orjson
+import meteorjson as orjson
 from sqlalchemy import text
 
 from api.address_source_filter import parse_min_address_sources

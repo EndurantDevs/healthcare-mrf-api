@@ -8,7 +8,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 
 from api.code_systems import canonical_catalog_code, normalize_code_system
 
@@ -40,9 +40,7 @@ PTG2_ITEM_SOURCE_DETAIL_FIELDS = {
     "source_procedure_name",
     "source_procedure_description",
 }
-PTG2_ITEM_SOURCE_FIELDS = (
-    PTG2_ITEM_SOURCE_SUMMARY_FIELDS | PTG2_ITEM_SOURCE_DETAIL_FIELDS
-)
+PTG2_ITEM_SOURCE_FIELDS = PTG2_ITEM_SOURCE_SUMMARY_FIELDS | PTG2_ITEM_SOURCE_DETAIL_FIELDS
 PTG2_ITEM_DIAGNOSTIC_FIELDS = {
     "billing_code",
     "billing_code_type",
@@ -73,6 +71,8 @@ PTG2_QUERY_DIAGNOSTIC_FIELDS = {
     "route_item_table",
     "snapshot_id",
 }
+
+
 def _is_request_flag_enabled(value: Any, default: bool = False) -> bool:
     if value is None:
         return default
@@ -95,7 +95,7 @@ def _optional_float(value: Any) -> float | None:
         return None
     try:
         return float(str(value).strip())
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -104,20 +104,16 @@ def _optional_decimal(value: Any) -> Decimal | None:
         return None
     try:
         return Decimal(str(value).strip())
-    except (InvalidOperation, TypeError, ValueError):
+    except InvalidOperation, TypeError, ValueError:
         return None
 
 
 def _include_ptg2_details(args: dict[str, Any]) -> bool:
-    return _is_request_flag_enabled(
-        args.get("include_details")
-    ) or _is_request_flag_enabled(args.get("include_debug"))
+    return _is_request_flag_enabled(args.get("include_details")) or _is_request_flag_enabled(args.get("include_debug"))
 
 
 def _include_ptg2_sources(args: dict[str, Any]) -> bool:
-    return _include_ptg2_details(args) or _is_request_flag_enabled(
-        args.get("include_sources")
-    )
+    return _include_ptg2_details(args) or _is_request_flag_enabled(args.get("include_sources"))
 
 
 def _shape_ptg2_response(payload: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -277,14 +273,22 @@ def _normalize_string_list(value: Any) -> list[str]:
 
 def _canonical_price_row(row: dict[str, Any]) -> dict[str, Any]:
     normalized_price_by_field = dict(row)
-    normalized_price_by_field["negotiated_rate"] = _coerce_numeric_rate(normalized_price_by_field.get("negotiated_rate"))
+    normalized_price_by_field["negotiated_rate"] = _coerce_numeric_rate(
+        normalized_price_by_field.get("negotiated_rate")
+    )
     if "service_code" in normalized_price_by_field:
         normalized_price_by_field["service_code"] = sorted(
-            {_canonical_catalog_code("POS", code) for code in _normalize_string_list(normalized_price_by_field.get("service_code"))}
+            {
+                _canonical_catalog_code("POS", code)
+                for code in _normalize_string_list(normalized_price_by_field.get("service_code"))
+            }
         )
     if "billing_code_modifier" in normalized_price_by_field:
         normalized_price_by_field["billing_code_modifier"] = sorted(
-            {modifier.upper() for modifier in _normalize_string_list(normalized_price_by_field.get("billing_code_modifier"))}
+            {
+                modifier.upper()
+                for modifier in _normalize_string_list(normalized_price_by_field.get("billing_code_modifier"))
+            }
         )
     return normalized_price_by_field
 
@@ -335,8 +339,12 @@ def _price_component(modifiers: list[str]) -> str:
 def _summarize_normalized_price_payload(normalized_prices: list[dict[str, Any]]) -> list[dict[str, Any]]:
     summaries_by_group: dict[tuple[Any, ...], dict[str, Any]] = {}
     for price in normalized_prices:
-        modifiers = sorted({modifier.upper() for modifier in _normalize_string_list(price.get("billing_code_modifier"))})
-        service_codes = sorted({_canonical_catalog_code("POS", code) for code in _normalize_string_list(price.get("service_code"))})
+        modifiers = sorted(
+            {modifier.upper() for modifier in _normalize_string_list(price.get("billing_code_modifier"))}
+        )
+        service_codes = sorted(
+            {_canonical_catalog_code("POS", code) for code in _normalize_string_list(price.get("service_code"))}
+        )
         rate = _coerce_numeric_rate(price.get("negotiated_rate"))
         key = (
             _price_component(modifiers),

@@ -4,7 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import ptg2_code_scope as code_scope

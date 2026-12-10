@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from uuid import uuid4
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sanic import Sanic
 

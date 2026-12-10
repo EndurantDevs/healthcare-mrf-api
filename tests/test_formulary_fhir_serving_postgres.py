@@ -4,36 +4,33 @@
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
-import uuid
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api import formulary_fhir_serving as serving
 from api.endpoint import formulary_fhir as endpoint
-from db.models import FHIRFormularyDataset
-from db.models import db
-from process.formulary_fhir.synthetic_canary_contract import CANARY_SOURCE_ID
-from process.formulary_fhir.synthetic_canary_contract import expected_evidence
+from db.models import FHIRFormularyDataset, db
+from process.formulary_fhir.synthetic_canary_contract import CANARY_SOURCE_ID, expected_evidence
 from process.formulary_fhir.synthetic_seed_publisher import publish_synthetic_seed
+from tests.formulary_fhir_twin_admission_pg_support import ADMISSION_PATH, ATTEMPT_PATH, load_migration
 from tests.test_formulary_fhir_repository_postgres import _configure_database
-from tests.test_formulary_fhir_storage_postgres import _connect
-from tests.test_formulary_fhir_storage_postgres import _database_url
-from tests.test_formulary_fhir_storage_postgres import _drop_schema
-from tests.test_formulary_fhir_storage_postgres import _load_migration
-from tests.test_formulary_fhir_storage_postgres import _quoted
-from tests.test_formulary_fhir_storage_postgres import _run_migration_action
-from tests.test_formulary_fhir_storage_postgres import TABLE_NAMES
+from tests.test_formulary_fhir_storage_postgres import (
+    TABLE_NAMES,
+    _connect,
+    _database_url,
+    _drop_schema,
+    _load_migration,
+    _quoted,
+    _run_migration_action,
+)
 from tests.test_formulary_fhir_synthetic_seed_publisher_postgres import (
     _prepare_schema as _prepare_seed_schema,
 )
-from tests.formulary_fhir_twin_admission_pg_support import ADMISSION_PATH
-from tests.formulary_fhir_twin_admission_pg_support import ATTEMPT_PATH
-from tests.formulary_fhir_twin_admission_pg_support import load_migration
-
 
 SOURCE_A = "source-alpha"
 SOURCE_B = "source-beta"
@@ -118,8 +115,7 @@ DATASET_ROWS = (
 
 async def _upgrade_dependent_schema(engine) -> None:
     migrations = tuple(
-        load_migration(path, f"fhir_serving_{index}")
-        for index, path in enumerate(DEPENDENT_MIGRATION_PATHS)
+        load_migration(path, f"fhir_serving_{index}") for index, path in enumerate(DEPENDENT_MIGRATION_PATHS)
     )
     for migration in migrations:
         await _run_migration_action(engine, migration, "upgrade")
@@ -127,9 +123,7 @@ async def _upgrade_dependent_schema(engine) -> None:
 
 async def _create_migrated_schema(engine, schema_name: str) -> None:
     async with engine.begin() as engine_connection:
-        await engine_connection.exec_driver_sql(
-            f"CREATE SCHEMA {_quoted(schema_name)}"
-        )
+        await engine_connection.exec_driver_sql(f"CREATE SCHEMA {_quoted(schema_name)}")
     await _run_migration_action(engine, _load_migration(), "upgrade")
     await _upgrade_dependent_schema(engine)
 
@@ -341,9 +335,7 @@ async def test_verified_seed_publication_serves_with_source_disabled(monkeypatch
 
     database_url = _database_url()
     schema_name = f"fhir_formulary_test_{uuid.uuid4().hex}"
-    migration_engine = create_async_engine(
-        database_url.set(drivername="postgresql+asyncpg")
-    )
+    migration_engine = create_async_engine(database_url.set(drivername="postgresql+asyncpg"))
     model_schema = FHIRFormularyDataset.__table__.schema
     serving_engine = create_async_engine(
         database_url.set(drivername="postgresql+asyncpg"),
@@ -352,12 +344,7 @@ async def test_verified_seed_publication_serves_with_source_disabled(monkeypatch
     session_factory = async_sessionmaker(serving_engine, expire_on_commit=False)
     connection = None
     try:
-        await _prepare_seed_schema(
-            monkeypatch,
-            database_url,
-            schema_name,
-            migration_engine,
-        )
+        await _prepare_seed_schema(monkeypatch, database_url, schema_name, migration_engine)
         await _upgrade_dependent_schema(migration_engine)
         publication = await publish_synthetic_seed()
         monkeypatch.setenv(serving.FHIR_FORMULARY_SERVING_ENABLED_ENV, "true")
@@ -378,15 +365,14 @@ async def test_verified_seed_publication_serves_with_source_disabled(monkeypatch
             "coverage": None,
         }
         assert publication.dataset_id == expected_evidence()["dataset_id"]
-        assert await connection.fetchval(
-            f"SELECT enabled FROM {_quoted(schema_name)}.fhir_formulary_source "
-            "WHERE source_id = $1",
-            CANARY_SOURCE_ID,
-        ) is False
-        assert await _table_fingerprints(
-            connection,
-            schema_name,
-        ) == baseline_fingerprints
+        assert (
+            await connection.fetchval(
+                f"SELECT enabled FROM {_quoted(schema_name)}.fhir_formulary_source WHERE source_id = $1",
+                CANARY_SOURCE_ID,
+            )
+            is False
+        )
+        assert await _table_fingerprints(connection, schema_name) == baseline_fingerprints
     finally:
         await db.disconnect()
         if connection is not None:
@@ -404,9 +390,7 @@ async def test_serving_postgres_current_isolation_and_read_only(
 
     database_url = _database_url()
     schema_name = f"fhir_formulary_test_{uuid.uuid4().hex}"
-    migration_engine = create_async_engine(
-        database_url.set(drivername="postgresql+asyncpg")
-    )
+    migration_engine = create_async_engine(database_url.set(drivername="postgresql+asyncpg"))
     model_schema = FHIRFormularyDataset.__table__.schema
     serving_engine = create_async_engine(
         database_url.set(drivername="postgresql+asyncpg"),
@@ -422,21 +406,26 @@ async def test_serving_postgres_current_isolation_and_read_only(
         await _create_migrated_schema(migration_engine, schema_name)
         connection = await _connect(database_url)
         await _seed_serving_graph(connection, schema_name)
-        assert await connection.fetchval(
-            f"SELECT enabled FROM {_quoted(schema_name)}.fhir_formulary_source "
-            "WHERE source_id = $1",
-            SOURCE_A,
-        ) is False
+        assert (
+            await connection.fetchval(
+                f"SELECT enabled FROM {_quoted(schema_name)}.fhir_formulary_source WHERE source_id = $1",
+                SOURCE_A,
+            )
+            is False
+        )
         baseline_fingerprints = await _table_fingerprints(connection, schema_name)
 
         current_response = await _assert_current_detail(session_factory)
         await _assert_independent_source(session_factory, current_response)
         await _assert_hidden_plans(session_factory)
 
-        assert await _table_fingerprints(
-            connection,
-            schema_name,
-        ) == baseline_fingerprints
+        assert (
+            await _table_fingerprints(
+                connection,
+                schema_name,
+            )
+            == baseline_fingerprints
+        )
     finally:
         if connection is not None:
             await connection.close()

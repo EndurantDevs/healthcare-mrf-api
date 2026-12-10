@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
-import orjson
+import meteorjson as orjson
 import pytest
 import pytest_asyncio
 from multidict import CIMultiDict

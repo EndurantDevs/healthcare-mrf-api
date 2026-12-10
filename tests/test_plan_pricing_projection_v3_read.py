@@ -8,11 +8,11 @@ from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 
-import orjson
+import meteorjson as orjson
 import pytest
 
-from api import plan_pricing_projection_read as projection_read
 from api import plan_pricing_projection_aggregate_read as aggregate_read
+from api import plan_pricing_projection_read as projection_read
 from api.plan_pricing_aggregate_pack import (
     AggregateCodeIdentity,
     AggregatePack,
@@ -164,11 +164,7 @@ async def test_packed_reader_bounds_zip_prefixes_before_query() -> None:
         "27447",
     )
     pagination = SimpleNamespace(limit=3, offset=0, page=1)
-    sixteen_prefix_cells = [
-        f"{prefix:02d}{suffix:03d}"
-        for prefix in range(16)
-        for suffix in range(32)
-    ]
+    sixteen_prefix_cells = [f"{prefix:02d}{suffix:03d}" for prefix in range(16) for suffix in range(32)]
     session = _Session()
     assert await aggregate_read.read_aggregate_pack_page(
         session,

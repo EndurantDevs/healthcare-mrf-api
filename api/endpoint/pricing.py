@@ -15,7 +15,7 @@ from copy import deepcopy
 from functools import lru_cache
 from typing import Any, Iterable, Mapping, NamedTuple
 
-import orjson
+import meteorjson as orjson
 import sanic.exceptions
 from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage

@@ -8,7 +8,7 @@ from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sanic.exceptions import InvalidUsage
 
@@ -16,10 +16,9 @@ from api import ptg2_audit_occurrences as audit_api
 from api.endpoint import pricing
 from api.ptg2_types import PTG2ServingTables
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
-from process.ptg_parts.ptg2_shared_reuse import shared_source_set_metadata
 from process.ptg_parts.ptg2_serving_binary_v3_types import PTG2V3PriceAtomRecord
+from process.ptg_parts.ptg2_shared_reuse import shared_source_set_metadata
 from scripts.validation import ptg2_v3_source_api_audit as source_audit
-
 
 SNAPSHOT_ID = "ptg3:test:snapshot"
 PLAN_ID = "12-3456789"
@@ -60,6 +59,7 @@ from tests.ptg2_v3_audit_occurrences_support import (
     _serving_tables,
     _serving_tables_for_digest_rows,
 )
+
 
 @pytest.mark.asyncio
 async def test_audit_page_is_exact_ordered_and_preserves_duplicate_occurrences(
@@ -186,21 +186,15 @@ def test_audit_occurrence_low_level_contract_edges():
         audit_api._numeric_json_fragment("1e131072")
 
     with pytest.raises(PTG2ManifestArtifactError, match="invalid code identity"):
-        audit_api._canonical_identity(
-            {"reported_code_system": "", "reported_code": ""}
-        )
+        audit_api._canonical_identity({"reported_code_system": "", "reported_code": ""})
     assert audit_api._optional_exact_text({}, "name") is None
     with pytest.raises(PTG2ManifestArtifactError, match="invalid name metadata"):
         audit_api._optional_exact_text({"name": 1}, "name")
     for invalid_network_names in ({}, ["network", 1]):
         with pytest.raises(PTG2ManifestArtifactError, match="network metadata"):
-            audit_api._exact_network_names(
-                {"network_names": invalid_network_names}
-            )
+            audit_api._exact_network_names({"network_names": invalid_network_names})
     assert audit_api._exact_scalar_or_text_array(None, field_name="codes") == []
-    assert audit_api._exact_scalar_or_text_array("01", field_name="codes") == [
-        "01"
-    ]
+    assert audit_api._exact_scalar_or_text_array("01", field_name="codes") == ["01"]
 
 
 @pytest.mark.parametrize("provenance_source_key", (True, None, 2))

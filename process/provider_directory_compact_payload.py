@@ -15,7 +15,7 @@ from decimal import Decimal
 from uuid import UUID
 
 try:
-    import orjson
+    import meteorjson as orjson
 except ImportError:
     orjson = None
 

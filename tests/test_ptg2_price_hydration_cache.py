@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import ptg2_price_hydration_cache as price_cache
@@ -82,15 +82,9 @@ async def test_price_hydration_cache_batches_only_misses_and_preserves_wire_payl
 
     monkeypatch.setattr(ptg2_serving, "_version_three_price_hydration", hydrate)
     tables = _serving_tables()
-    miss_rows = await ptg2_serving._version_three_prices_by_key(
-        object(), tables, [2, 1, 2]
-    )
-    partial_rows = await ptg2_serving._version_three_prices_by_key(
-        object(), tables, [3, 2]
-    )
-    hit_rows = await ptg2_serving._version_three_prices_by_key(
-        object(), tables, [3, 2, 1]
-    )
+    miss_rows = await ptg2_serving._version_three_prices_by_key(object(), tables, [2, 1, 2])
+    partial_rows = await ptg2_serving._version_three_prices_by_key(object(), tables, [3, 2])
+    hit_rows = await ptg2_serving._version_three_prices_by_key(object(), tables, [3, 2, 1])
 
     assert hydrate_calls == [(1, 2), (3,)]
     assert tuple(miss_rows) == (1, 2)
@@ -112,12 +106,7 @@ async def test_bounded_price_hydration_rejects_all_cache_overflow_without_decode
     layout = ptg2_serving._version_three_price_cache_layout(tables)
     isolated_cache.admit_many(
         layout,
-        {
-            1: [
-                {"negotiated_rate": str(atom_ordinal)}
-                for atom_ordinal in range(257)
-            ]
-        },
+        {1: [{"negotiated_rate": str(atom_ordinal)} for atom_ordinal in range(257)]},
     )
     decode_missing = AsyncMock()
     monkeypatch.setattr(
@@ -147,12 +136,7 @@ async def test_bounded_price_hydration_rejects_mixed_overflow_before_decode_or_a
     layout = ptg2_serving._version_three_price_cache_layout(tables)
     isolated_cache.admit_many(
         layout,
-        {
-            1: [
-                {"negotiated_rate": str(atom_ordinal)}
-                for atom_ordinal in range(200)
-            ]
-        },
+        {1: [{"negotiated_rate": str(atom_ordinal)} for atom_ordinal in range(200)]},
     )
     membership_reader = AsyncMock(return_value={2: tuple(range(57))})
     atom_reader = AsyncMock(return_value={})
@@ -176,10 +160,7 @@ async def test_bounded_price_hydration_rejects_mixed_overflow_before_decode_or_a
         )
 
     membership_reader.assert_awaited_once()
-    assert (
-        membership_reader.await_args.kwargs["maximum_selected_atom_count"]
-        == 56
-    )
+    assert membership_reader.await_args.kwargs["maximum_selected_atom_count"] == 56
     atom_reader.assert_not_awaited()
     cached_rows, missing_keys = isolated_cache.get_many(layout, (1, 2))
     assert tuple(cached_rows) == (1,)
@@ -200,18 +181,12 @@ async def test_price_hydration_cache_returns_mutation_isolated_native_rows(
 
     monkeypatch.setattr(ptg2_serving, "_version_three_price_hydration", hydrate)
     tables = _serving_tables()
-    miss_rows = await ptg2_serving._version_three_prices_by_key(
-        object(), tables, [7]
-    )
+    miss_rows = await ptg2_serving._version_three_prices_by_key(object(), tables, [7])
     miss_rows[7][0]["service_code"].append("mutated")
     miss_rows[7].append({"negotiated_rate": "999.00"})
-    first_hit = await ptg2_serving._version_three_prices_by_key(
-        object(), tables, [7]
-    )
+    first_hit = await ptg2_serving._version_three_prices_by_key(object(), tables, [7])
     first_hit[7][0]["additional_information"]["kind"] = "changed"
-    second_hit = await ptg2_serving._version_three_prices_by_key(
-        object(), tables, [7]
-    )
+    second_hit = await ptg2_serving._version_three_prices_by_key(object(), tables, [7])
 
     assert hydrated_key_batches == [(7,)]
     assert second_hit == {7: _rows(7)}
@@ -246,9 +221,7 @@ async def test_price_hydration_cache_separates_snapshot_and_layout_coordinates(
         ),
     )
     for tables in table_variants:
-        assert await ptg2_serving._version_three_prices_by_key(
-            object(), tables, [5]
-        ) == {5: _rows(5)}
+        assert await ptg2_serving._version_three_prices_by_key(object(), tables, [5]) == {5: _rows(5)}
 
     assert len(hydrate_calls) == len(table_variants)
     assert isolated_cache.metrics().entries == len(table_variants)
@@ -265,9 +238,7 @@ async def test_price_hydration_cache_rejects_invalid_layout_before_hit(
         return _hydration(tuple(price_keys))
 
     monkeypatch.setattr(ptg2_serving, "_version_three_price_hydration", hydrate)
-    await ptg2_serving._version_three_prices_by_key(
-        object(), _serving_tables(), [5]
-    )
+    await ptg2_serving._version_three_prices_by_key(object(), _serving_tables(), [5])
 
     with pytest.raises(ptg2_serving.PTG2ManifestArtifactError, match="block_span"):
         await ptg2_serving._version_three_prices_by_key(
@@ -294,14 +265,10 @@ async def test_failed_or_cancelled_hydration_never_enters_cache(
 
     monkeypatch.setattr(ptg2_serving, "_version_three_price_hydration", hydrate)
     with pytest.raises(type(failure)):
-        await ptg2_serving._version_three_prices_by_key(
-            object(), _serving_tables(), [9]
-        )
+        await ptg2_serving._version_three_prices_by_key(object(), _serving_tables(), [9])
     assert isolated_cache.metrics().entries == 0
 
-    assert await ptg2_serving._version_three_prices_by_key(
-        object(), _serving_tables(), [9]
-    ) == {9: _rows(9)}
+    assert await ptg2_serving._version_three_prices_by_key(object(), _serving_tables(), [9]) == {9: _rows(9)}
     assert hydrated_key_batches == [(9,), (9,)]
 
 

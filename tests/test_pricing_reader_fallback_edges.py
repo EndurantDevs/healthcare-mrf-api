@@ -5,7 +5,7 @@ import hashlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import plan_pricing_code_read as code_read

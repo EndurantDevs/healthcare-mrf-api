@@ -6,8 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-import orjson
-
+import meteorjson as orjson
 
 MAX_HOSPITAL_PRICE_PUBLIC_BYTES = 2 << 20
 HOSPITAL_PRICE_PUBLIC_DATA_BYTES = MAX_HOSPITAL_PRICE_PUBLIC_BYTES - (64 << 10)
@@ -33,10 +32,8 @@ def _is_invalid_selector_layout(
             or decoded_page_by_field.get("row_count") != 1
             or lower_digest != key_sha256
             or not found
-            or decoded_page_by_field.get("ref_count")
-            != decoded_page_by_field.get("page_ref_count")
-            or decoded_page_by_field.get("first_ref")
-            != selector_record.get("secondary_first")
+            or decoded_page_by_field.get("ref_count") != decoded_page_by_field.get("page_ref_count")
+            or decoded_page_by_field.get("first_ref") != selector_record.get("secondary_first")
         )
     if format_version != 2:
         return True
@@ -51,18 +48,20 @@ def _is_invalid_selector_layout(
         or not lower_digest <= key_sha256 <= upper_digest
         or (
             logical_count > 1
-            and (lower_digest == upper_digest
-                 or selector_record.get("page_index") != 0
-                 or selector_record.get("page_count") != 1)
+            and (
+                lower_digest == upper_digest
+                or selector_record.get("page_index") != 0
+                or selector_record.get("page_count") != 1
+            )
         )
         or (
             logical_count == 1
-            and (lower_digest != upper_digest
-                 or not found
-                 or decoded_page_by_field.get("ref_count")
-                 != decoded_page_by_field.get("page_ref_count")
-                 or decoded_page_by_field.get("first_ref")
-                 != selector_record.get("secondary_first"))
+            and (
+                lower_digest != upper_digest
+                or not found
+                or decoded_page_by_field.get("ref_count") != decoded_page_by_field.get("page_ref_count")
+                or decoded_page_by_field.get("first_ref") != selector_record.get("secondary_first")
+            )
         )
     )
 
@@ -75,14 +74,10 @@ def _validated_selector_page(
     """Return one authenticated selector page or fail closed."""
 
     if type(decoded_page_by_field) is not dict:
-        raise HospitalPriceServingUnavailableError(
-            "hospital price selector metadata is invalid"
-        )
+        raise HospitalPriceServingUnavailableError("hospital price selector metadata is invalid")
     refs = decoded_page_by_field.get("refs")
     if type(refs) not in (list, tuple):
-        raise HospitalPriceServingUnavailableError(
-            "hospital price selector metadata is invalid"
-        )
+        raise HospitalPriceServingUnavailableError("hospital price selector metadata is invalid")
     selected_refs = list(refs)
     page_index = decoded_page_by_field.get("page_index")
     page_count = decoded_page_by_field.get("page_count")
@@ -91,27 +86,27 @@ def _validated_selector_page(
     ref_count = decoded_page_by_field.get("ref_count")
     first_ref = decoded_page_by_field.get("first_ref")
     if (
-        type(page_index) is not int or page_index < 0
-        or type(page_count) is not int or page_count <= page_index
+        type(page_index) is not int
+        or page_index < 0
+        or type(page_count) is not int
+        or page_count <= page_index
         or page_index != selector_record.get("page_index")
         or page_count != selector_record.get("page_count")
         or type(decoded_page_by_field.get("row_count")) is not int
         or decoded_page_by_field["row_count"] < 1
-        or type(page_ref_count) is not int or page_ref_count < 1
+        or type(page_ref_count) is not int
+        or page_ref_count < 1
         or page_ref_count != selector_record.get("secondary_count")
         or type(found) is not bool
-        or type(ref_count) is not int or ref_count < 0
+        or type(ref_count) is not int
+        or ref_count < 0
         or (found and (ref_count < 1 or type(first_ref) is not int or first_ref < 0))
         or (not found and (ref_count != 0 or first_ref is not None or selected_refs))
         or type(decoded_page_by_field.get("truncated")) is not bool
         or any(type(reference) is not int or reference < 0 for reference in selected_refs)
-        or _is_invalid_selector_layout(
-            selector_record, decoded_page_by_field, key_sha256
-        )
+        or _is_invalid_selector_layout(selector_record, decoded_page_by_field, key_sha256)
     ):
-        raise HospitalPriceServingUnavailableError(
-            "hospital price selector metadata is invalid"
-        )
+        raise HospitalPriceServingUnavailableError("hospital price selector metadata is invalid")
     return selected_refs, page_index, page_count, decoded_page_by_field["truncated"]
 
 
@@ -123,13 +118,9 @@ def consume_public_bytes(byte_budget: list[int] | None, value: object) -> None:
     try:
         byte_budget[0] -= len(orjson.dumps(value))
     except TypeError:
-        raise HospitalPriceServingUnavailableError(
-            "hospital price public payload is invalid"
-        ) from None
+        raise HospitalPriceServingUnavailableError("hospital price public payload is invalid") from None
     if byte_budget[0] < 0:
-        raise HospitalPriceServingUnavailableError(
-            "hospital price public payload exceeds its bound"
-        )
+        raise HospitalPriceServingUnavailableError("hospital price public payload exceeds its bound")
 
 
 def validate_payer_page_coverage(
@@ -140,51 +131,30 @@ def validate_payer_page_coverage(
     """Require a contiguous stored selector-page segment for each fact range."""
 
     if len(selector_records) != len(page_indexes):
-        raise HospitalPriceServingUnavailableError(
-            "hospital price payer selector pages are incomplete"
-        )
+        raise HospitalPriceServingUnavailableError("hospital price payer selector pages are incomplete")
     if selector_records:
-        key_page_counts = {
-            selector_record.get("key_page_count")
-            for selector_record in selector_records
-        }
+        key_page_counts = {selector_record.get("key_page_count") for selector_record in selector_records}
         if (
             len(key_page_counts) != 1
             or type(next(iter(key_page_counts))) is not int
             or next(iter(key_page_counts)) <= 0
             or 0 not in page_indexes
-            or any(
-                selector_record.get("page_count") not in key_page_counts
-                for selector_record in selector_records
-            )
+            or any(selector_record.get("page_count") not in key_page_counts for selector_record in selector_records)
         ):
-            raise HospitalPriceServingUnavailableError(
-                "hospital price payer selector pages are incomplete"
-            )
+            raise HospitalPriceServingUnavailableError("hospital price payer selector pages are incomplete")
     range_pages = [[] for _index in range(range_count)]
     for selector_record, page_index in zip(selector_records, page_indexes, strict=True):
         range_indexes = selector_record.get("range_indexes")
         if (
             type(range_indexes) not in (list, tuple)
             or list(range_indexes) != sorted(set(range_indexes))
-            or any(
-                type(range_index) is not int
-                or not 0 <= range_index < range_count
-                for range_index in range_indexes
-            )
+            or any(type(range_index) is not int or not 0 <= range_index < range_count for range_index in range_indexes)
         ):
-            raise HospitalPriceServingUnavailableError(
-                "hospital price payer selector coverage is invalid"
-            )
+            raise HospitalPriceServingUnavailableError("hospital price payer selector coverage is invalid")
         for range_index in range_indexes:
             range_pages[range_index].append(page_index)
-    if any(
-        pages != list(range(pages[0], pages[-1] + 1))
-        for pages in range_pages if pages
-    ):
-        raise HospitalPriceServingUnavailableError(
-            "hospital price payer selector pages are incomplete"
-        )
+    if any(pages != list(range(pages[0], pages[-1] + 1)) for pages in range_pages if pages):
+        raise HospitalPriceServingUnavailableError("hospital price payer selector pages are incomplete")
 
 
 def public_hospital_price_item(
@@ -196,16 +166,19 @@ def public_hospital_price_item(
 
     return {
         "service": {
-            field: service.get(field)
-            for field in (
-                "service_ordinal", "description", "drug_unit", "drug_type", "codes"
-            )
+            field: service.get(field) for field in ("service_ordinal", "description", "drug_unit", "drug_type", "codes")
         },
         "charge": {
             field: charge.get(field)
             for field in (
-                "charge_ordinal", "setting", "billing_class", "modifier_codes",
-                "gross_charge", "discounted_cash", "minimum", "maximum",
+                "charge_ordinal",
+                "setting",
+                "billing_class",
+                "modifier_codes",
+                "gross_charge",
+                "discounted_cash",
+                "minimum",
+                "maximum",
                 "additional_generic_notes",
             )
         },

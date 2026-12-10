@@ -24,7 +24,7 @@ from db.connection import ConnectionProxy
 from process.provider_directory_stage2_progress import elapsed_seconds, emit_stage2_progress
 
 try:
-    import orjson
+    import meteorjson as orjson
 except ImportError:
     orjson = None
 

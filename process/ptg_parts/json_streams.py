@@ -11,7 +11,7 @@ import ijson
 from ijson.common import ObjectBuilder
 
 try:
-    import orjson
+    import meteorjson as orjson
 except ImportError:  # pragma: no cover - optional acceleration
     orjson = None
 
@@ -69,9 +69,7 @@ class _RawObjectByteScanner:
     """Track top-level arrays and capture their complete object values."""
 
     def __init__(self, array_names: set[str]) -> None:
-        self.target_name_by_token = {
-            name.encode("utf-8"): name for name in array_names
-        }
+        self.target_name_by_token = {name.encode("utf-8"): name for name in array_names}
         self.depth = 0
         self.active_name: str | None = None
         self.active_array_depth = 0
@@ -99,11 +97,7 @@ class _RawObjectByteScanner:
     def _begin_string(self) -> None:
         self.is_inside_string = True
         self.is_escape_pending = False
-        if (
-            self.depth == 1
-            and self.active_name is None
-            and self.capture_depth == 0
-        ):
+        if self.depth == 1 and self.active_name is None and self.capture_depth == 0:
             self.string_buffer = bytearray()
         else:
             self.string_buffer = None
@@ -123,11 +117,7 @@ class _RawObjectByteScanner:
             return False
         if char in _JSON_WHITESPACE_BYTES:
             return True
-        if (
-            char == 0x5B
-            and self.pending_key in self.target_name_by_token
-            and self.depth == 1
-        ):
+        if char == 0x5B and self.pending_key in self.target_name_by_token and self.depth == 1:
             self.depth += 1
             self.active_name = self.target_name_by_token[self.pending_key]
             self.active_array_depth = self.depth
@@ -175,11 +165,7 @@ class _RawObjectByteScanner:
                 self.capture = bytearray()
                 self.depth -= 1
                 return self.active_name, captured_object
-        if (
-            self.active_name is not None
-            and char == 0x5D
-            and self.depth == self.active_array_depth
-        ):
+        if self.active_name is not None and char == 0x5D and self.depth == self.active_array_depth:
             self.active_name = None
             self.active_array_depth = 0
         self.depth = max(self.depth - 1, 0)
@@ -200,10 +186,7 @@ def _iter_top_level_object_bytes(
     bytes_since_progress = 0
     while chunk := file_obj.read(read_size):
         bytes_since_progress += len(chunk)
-        if (
-            progress_callback is not None
-            and bytes_since_progress >= 64 * 1024 * 1024
-        ):
+        if progress_callback is not None and bytes_since_progress >= 64 * 1024 * 1024:
             progress_callback()
             bytes_since_progress = 0
         for byte in chunk:
@@ -247,10 +230,7 @@ class _JSONTextStream:
             self.is_eof = True
             return False
         self.bytes_since_progress += len(chunk)
-        if (
-            self.progress_callback is not None
-            and self.bytes_since_progress >= 64 * 1024 * 1024
-        ):
+        if self.progress_callback is not None and self.bytes_since_progress >= 64 * 1024 * 1024:
             self.progress_callback()
             self.bytes_since_progress = 0
         self.buffer += self.utf8_decoder.decode(chunk, final=False)
@@ -345,9 +325,7 @@ def _decoder_array_maps(
         for name, item_prefix in item_prefixes.items()
         if item_prefix.endswith(".item")
     }
-    key_token_by_array = {
-        array_name: f'"{array_name}"' for array_name in object_name_by_array
-    }
+    key_token_by_array = {array_name: f'"{array_name}"' for array_name in object_name_by_array}
     max_key_len = max(
         (len(token) for token in key_token_by_array.values()),
         default=0,
@@ -379,9 +357,7 @@ def _iter_top_level_objects_jsondecoder(
     """Stream selected top-level array objects with JSONDecoder.raw_decode."""
 
     read_size = chunk_size or _stream_buffer_bytes()
-    object_name_by_array, key_token_by_array, max_key_len = (
-        _decoder_array_maps(item_prefixes)
-    )
+    object_name_by_array, key_token_by_array, max_key_len = _decoder_array_maps(item_prefixes)
     if not object_name_by_array:
         return
     stream = _JSONTextStream(file_obj, read_size, progress_callback)
@@ -445,14 +421,9 @@ def _iter_top_level_objects_fast(
         )
         return
     array_names = {
-        item_prefix.removesuffix(".item")
-        for item_prefix in item_prefixes.values()
-        if item_prefix.endswith(".item")
+        item_prefix.removesuffix(".item") for item_prefix in item_prefixes.values() if item_prefix.endswith(".item")
     }
-    object_name_by_prefix = {
-        item_prefix.removesuffix(".item"): name
-        for name, item_prefix in item_prefixes.items()
-    }
+    object_name_by_prefix = {item_prefix.removesuffix(".item"): name for name, item_prefix in item_prefixes.items()}
     for array_name, raw_object in _iter_top_level_object_bytes(
         file_obj,
         array_names,
