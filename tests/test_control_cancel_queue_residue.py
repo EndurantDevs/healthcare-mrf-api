@@ -568,3 +568,46 @@ async def test_active_cancel_checks_exact_stop_proof_when_kubernetes_sweep_is_em
 )
 def test_active_worker_stop_proof_rejects_incomplete_or_conflicting_signals(cancel_signal):
     assert not control_imports._has_terminalized_active_worker_cancel_signal(cancel_signal)
+
+
+def test_every_single_job_adapter_defines_unique_job_prefix():
+    prefix_list = [
+        str(adapter_map.get("job_prefix") or "").strip()
+        for adapter_map in control_imports._SINGLE_JOB_ADAPTERS.values()
+    ]
+    assert all(prefix_list)
+    assert len(prefix_list) == len(set(prefix_list))
+    assert control_imports._SINGLE_JOB_ADAPTERS["geo"]["job_prefix"] == "geo_start"
+    assert control_imports._SINGLE_JOB_ADAPTERS["cms-doctors"]["job_prefix"] == "cms_doctors_start"
+    assert control_imports._SINGLE_JOB_ADAPTERS["mrf-source-discovery"]["job_prefix"] == "mrf_source_discovery_start"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("importer", ("geo", "cms-doctors"))
+async def test_default_prefixed_adapter_cancels_expired_residue(monkeypatch, importer):
+    adapter_map = control_imports._SINGLE_JOB_ADAPTERS[importer]
+    queue = str(adapter_map["queue"])
+    job_id = f"{adapter_map['job_prefix']}_{RUN_ID}"
+    run_map = {
+        "run_id": RUN_ID,
+        "importer": importer,
+        "status": "canceling",
+        "params": {},
+        "progress": {"pct": 0},
+        "metrics": {
+            "enqueue_adapter": "arq_single_job",
+            "queue": queue,
+            "job_id": job_id,
+            "cancel_signal": {"cancel_flag": {"redis": True}},
+        },
+    }
+    _, _, pipeline = _install_dependencies(monkeypatch, run_map, queue_score=1.0)
+    pipeline.get = AsyncMock(return_value=None)
+    signal_map = await control_imports._remove_queued_job(run_map)
+    assert signal_map == {
+        "redis": True,
+        "queue": queue,
+        "job_id": job_id,
+        "removed": True,
+        "payload_absent": True,
+    }

@@ -610,6 +610,12 @@ _SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
         "job_prefix": "hospital_prices_start",
     },
 }
+for _importer_name, _adapter_spec in list(_SINGLE_JOB_ADAPTERS.items()):
+    if not _adapter_spec.get("job_prefix"):
+        _SINGLE_JOB_ADAPTERS[_importer_name] = {
+            **_adapter_spec,
+            "job_prefix": f"{_importer_name.replace('-', '_')}_start",
+        }
 
 _PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS = {
     "legacy": "arq:PTG",

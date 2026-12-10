@@ -42,6 +42,7 @@ def test_catalog_cli_and_worker_register_only_complete_nypp_source():
         "payload": "control_wrapped",
         "target_module": "process.new_york_profile",
         "target_function": "import_profiles",
+        "job_prefix": "new_york_nypp_profile_start",
     }
     spec = next(spec for spec in control_workers._WORKERS if profile.IMPORTER in spec.importers)
     assert spec.queue == adapter["queue"] == process.NewYorkNYPPProfile.queue_name
