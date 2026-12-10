@@ -13,7 +13,12 @@ from db.models import Plan, PlanAttributes, PlanBenefits, PlanPrices, PlanSearch
 from db.plan_release_storage import storage_identifier
 from process.ext.utils import ensure_database
 from process.mrf_address_publication import lock_publication_family
-from process.mrf_publication_receipt import capture_summary_inputs, complete_publication, qualified
+from process.mrf_publication_receipt import (
+    capture_summary_inputs,
+    complete_publication,
+    qualified,
+    retry_mrf_publication_lock,
+)
 from process.native_publication_read_access import preserve_publication_reads
 
 logger = logging.getLogger(__name__)
@@ -321,8 +326,15 @@ async def _ensure_summary_columns() -> None:
         f"ALTER TABLE {qualifiers} ADD COLUMN IF NOT EXISTS metal_level VARCHAR",
         f"ALTER TABLE {qualifiers} ADD COLUMN IF NOT EXISTS csr_variation VARCHAR",
     ]
-    for stmt in statements:
-        await db.status(stmt)
+
+    async def add_columns():
+        """Upgrade the legacy summary with short catalog lock waits."""
+        async with db.transaction() as session:
+            await session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            for statement in statements:
+                await session.execute(text(statement))
+
+    await retry_mrf_publication_lock(add_columns)
 
 
 async def _preserve_summary_reads(session, schema, stage_name):
@@ -332,6 +344,22 @@ async def _preserve_summary_reads(session, schema, stage_name):
     await preserve_publication_reads(
         driver, schema=str(schema), live_table=str(summary_table.name), stage_table=stage_name
     )
+
+
+async def _swap_summary_tables(session, schema, stage_name):
+    """Switch the prepared summary in the transaction that validated its inputs."""
+    live_name = summary_table.name
+    backup_name = f"{live_name}_old"
+    stage = qualified(schema, stage_name)
+    live = qualified(schema, live_name)
+    backup = qualified(schema, backup_name)
+
+    await session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+    await session.execute(text(f"DROP TABLE IF EXISTS {backup}"))
+    await session.execute(text(f'ALTER TABLE IF EXISTS {live} RENAME TO "{backup_name}"'))
+    await session.execute(text(f'ALTER TABLE {stage} RENAME TO "{live_name}"'))
+    await session.execute(text(f"DROP TABLE IF EXISTS {backup}"))
+    await _publish_summary_index_names(session, schema, stage_name)
 
 
 async def rebuild_plan_search_summary(test_mode: bool = False, *, publication=None) -> int:
@@ -352,9 +380,7 @@ async def rebuild_plan_search_summary(test_mode: bool = False, *, publication=No
     temp_table.schema = schema
     temp_table.primary_key.name = f"{temp_name}_candidate_pkey"
 
-    qualified_temp = f'"{schema}"."{temp_name}"'
-    qualified_base = f'"{schema}"."{summary_table.name}"'
-    qualified_backup = f'"{schema}"."{summary_table.name}_old"'
+    qualified_temp = qualified(schema, temp_name)
 
     async with db.session() as session:
         await session.execute(text(f"DROP TABLE IF EXISTS {qualified_temp};"))
@@ -438,33 +464,32 @@ async def rebuild_plan_search_summary(test_mode: bool = False, *, publication=No
 
     insert_stmt = pg_insert(temp_table).from_select(insert_columns, data_stmt)
 
-    async with db.transaction() as session:
-        if publication:
-            await lock_publication_family(session, schema, qualified)
-        summary_inputs = await capture_summary_inputs(session, schema) if publication else None
-        await session.execute(insert_stmt)
-        count_result = await session.execute(select(func.count()).select_from(temp_table))
-        rowcount = count_result.scalar() or 0
+    async def publish_summary():
+        """Release every input lock before backing off and rebuilding from current inputs."""
+        async with db.transaction() as session:
+            if publication:
+                await lock_publication_family(session, schema, qualified)
+            summary_inputs = await capture_summary_inputs(session, schema) if publication else None
+            await session.execute(insert_stmt)
+            count_result = await session.execute(select(func.count()).select_from(temp_table))
+            rowcount = count_result.scalar() or 0
 
-        await _ensure_summary_indexes(session, schema, temp_name)
-        if publication:
-            attempt, generation, address_resolution_performed = publication
-            await complete_publication(
-                session,
-                schema,
-                attempt,
-                generation,
-                summary_inputs,
-                address_resolution_performed,
-                refresh_summary=True,
-            )
-        await _preserve_summary_reads(session, schema, temp_name)
-        await session.execute(text(f"DROP TABLE IF EXISTS {qualified_backup};"))
-        await session.execute(text(f'ALTER TABLE IF EXISTS {qualified_base} RENAME TO "{summary_table.name}_old";'))
-        await session.execute(text(f'ALTER TABLE {qualified_temp} RENAME TO "{summary_table.name}"'))
-        await session.execute(text(f"DROP TABLE IF EXISTS {qualified_backup};"))
+            await _ensure_summary_indexes(session, schema, temp_name)
+            if publication:
+                attempt, generation, address_resolution_performed = publication
+                await complete_publication(
+                    session,
+                    schema,
+                    attempt,
+                    generation,
+                    summary_inputs,
+                    address_resolution_performed,
+                    refresh_summary=True,
+                )
+            await _preserve_summary_reads(session, schema, temp_name)
+            await _swap_summary_tables(session, schema, temp_name)
+        return rowcount
 
-        await _publish_summary_index_names(session, schema, temp_name)
-
+    rowcount = await retry_mrf_publication_lock(publish_summary)
     logger.info("Rebuilt plan_search_summary with %s rows", rowcount)
     return int(rowcount)

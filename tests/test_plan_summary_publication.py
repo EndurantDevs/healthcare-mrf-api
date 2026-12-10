@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from asyncpg.exceptions import LockNotAvailableError
 
 from process import native_publication_read_access as access
 from process import plan_summary as summary
@@ -269,3 +270,30 @@ async def test_two_successive_stages_keep_private_indexes_and_canonical_names(
             "plan_search_summary_updated_at_idx": "plan_search_summary",
         }
         assert names.tables == {"plan_search_summary"}
+
+
+@pytest.mark.asyncio
+async def test_summary_lock_contention_releases_input_locks_before_retry(publication_boundary, monkeypatch):
+    context = publication_boundary
+    original = context.session.execute.side_effect
+    attempted_timeouts = []
+
+    async def execute(statement):
+        sql = str(statement)
+        if sql.startswith("SET LOCAL lock_timeout"):
+            attempted_timeouts.append(sql)
+        if sql.startswith("ALTER TABLE IF EXISTS") and len(attempted_timeouts) == 1:
+            raise LockNotAvailableError("reader still holds the live summary")
+        return await original(statement)
+
+    context.session.execute.side_effect = execute
+    monkeypatch.setattr(summary, "preserve_publication_reads", AsyncMock())
+    publication = ("synthetic-attempt", object(), False)
+    assert await summary.rebuild_plan_search_summary(publication=publication) == 3
+
+    assert attempted_timeouts == ["SET LOCAL lock_timeout = '100ms'"] * 2
+    assert sum(sql.startswith("INSERT INTO") for sql in context.statements) == 2
+    assert sum(sql.startswith("ANALYZE") for sql in context.statements) == 2
+    assert summary.capture_summary_inputs.await_count == 2
+    assert summary.complete_publication.await_count == 2
+    assert context.events == ["begin", "rollback", "begin", "commit"]

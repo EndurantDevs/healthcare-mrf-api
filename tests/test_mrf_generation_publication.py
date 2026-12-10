@@ -88,6 +88,7 @@ async def test_mrf_finalizer_records_exact_family_generation_in_rotation_transac
     prepared.assert_awaited_once()
     assert observed_scopes == [("mrf", "mrf_test"), ("mrf-address", "mrf_test")]
     assert database.exit_exception is None
+    assert database.statements[0] == "SET LOCAL lock_timeout = '100ms'"
     for table_name in (model.__tablename__ for model in initial._MRF_PUBLICATION_MODELS):
         assert f"ALTER TABLE IF EXISTS mrf_test.{table_name}_stage RENAME TO {table_name};" in database.statements
 
