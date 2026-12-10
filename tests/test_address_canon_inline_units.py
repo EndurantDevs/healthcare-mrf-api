@@ -94,4 +94,4 @@ def test_non_mile_cardinal_words_stay_untouched():
     assert canon.street_norm("100 TWO RIVERS DR", None) == "100tworiversdr"
     assert canon.street_norm("100 FOUR SEASONS BLVD", None) == "100fourseasonsblvd"
     assert canon.street_norm("100 SEVEN HILLS RD", None) == "100sevenhlsrd"
-    assert canon.CURRENT_ADDRESS_CANON_RULESET_VERSION == 5
+    assert canon.CURRENT_ADDRESS_CANON_RULESET_VERSION == 6

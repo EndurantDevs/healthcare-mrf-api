@@ -27,9 +27,9 @@ jobs:
   hosted:
     name: Hosted validation
     if: github.repository == 'EndurantDevs/healthcare-mrf-api' && github.ref == 'refs/heads/dev' && github.ref_protected
-    uses: EndurantDevs/endurant-ci/.github/workflows/healthcare.yml@48918361e0fced92f92cb55b1701ad88eb9f5cc4
+    uses: EndurantDevs/endurant-ci/.github/workflows/healthcare.yml@a8f41c8ec981c8fe2f207d3a7c114c1bb1d7c74b
     with:
-      ci_revision: 48918361e0fced92f92cb55b1701ad88eb9f5cc4
+      ci_revision: a8f41c8ec981c8fe2f207d3a7c114c1bb1d7c74b
       reviewed_source_sha: ${{ inputs.source_sha }}
       reviewed_base_sha: ${{ inputs.base_sha }}
       reviewed_source_tree: ${{ inputs.source_tree }}
@@ -41,7 +41,7 @@ jobs:
     permissions:
       contents: read
     env:
-      CI_REVISION: 48918361e0fced92f92cb55b1701ad88eb9f5cc4
+      CI_REVISION: a8f41c8ec981c8fe2f207d3a7c114c1bb1d7c74b
       CI_ROOT: ${{ github.workspace }}/ci
       SOURCE_ROOT: ${{ github.workspace }}/source
       REVIEWED_SOURCE_SHA: ${{ inputs.source_sha }}

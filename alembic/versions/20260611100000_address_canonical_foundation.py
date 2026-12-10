@@ -137,18 +137,251 @@ def _floor_value_regex() -> str:
     return "(" + "|".join([r"[0-9]+(st|nd|rd|th)?", *words]) + ")"
 
 
+# Sets ``inline_tail_at`` to where an unlabelled trailing unit starts in ``__PARTS__``, else NULL.
+_INLINE_UNIT_TAIL_SQL = r"""
+        <<inline_tail>>
+        DECLARE
+            parts text[] := __PARTS__;
+            part_count integer := cardinality(parts);
+            suffix_at integer;
+            tail_at integer;
+            t0 text;
+            t1 text;
+        BEGIN
+            inline_tail_at := NULL;
+            EXIT inline_tail WHEN part_count < 4 OR parts[1] !~ '^[0-9]+[a-z]?$';
+            FOR part_at IN REVERSE part_count..3 LOOP
+                IF parts[part_at] IN (__INLINE_SUFFIXES__) THEN
+                    suffix_at := part_at;
+                    EXIT;
+                END IF;
+            END LOOP;
+            EXIT inline_tail WHEN suffix_at IS NULL
+                OR suffix_at = part_count
+                OR parts[suffix_at - 1] IN (__ROUTE_PREFIXES__);
+            tail_at := suffix_at + 1;
+            IF parts[tail_at] IN (__DIRECTIONALS__) AND tail_at < part_count THEN
+                tail_at := tail_at + 1;
+            END IF;
+            t0 := parts[tail_at];
+            t1 := parts[tail_at + 1];
+            EXIT inline_tail WHEN part_count - tail_at > 1
+                OR t0 IN (__UNITS_AND_SUFFIXES__)
+                OR COALESCE(t1 IN (__UNITS_AND_SUFFIXES__), false);
+            IF (
+                t1 IS NULL
+                AND t0 !~ '^0*[1-9][0-9]*(st|nd|rd|th|h)$'
+                AND (
+                    (t0 ~ '^[a-z]$' AND NOT (t0 IN (__COMPASS__)))
+                    OR t0 ~ '^([0-9]{1,5}[a-z]?|[a-z][0-9]{1,5}[a-z]?)$'
+                )
+            ) OR (
+                t1 IS NOT NULL
+                AND (
+                    (t0 ~ '^[0-9]{1,5}$' AND t1 ~ '^[a-z]$')
+                    OR (t0 ~ '^[a-z]$' AND NOT (t0 IN (__COMPASS__)) AND t1 ~ '^[0-9]{1,5}$')
+                )
+            ) THEN
+                inline_tail_at := tail_at;
+            END IF;
+        END;
+"""
+
+# Rewrites ``line1`` and ``line2`` so a name on either line never becomes part of the street.
+_LINE_PAIR_SQL = r"""
+    <<line_pair>>
+    DECLARE
+        p1 text := lower(line1);
+        p2 text := lower(line2);
+        t1 text[];
+        t2 text[];
+        phrase_parts text[];
+        kept text[] := ARRAY[]::text[];
+        dropped text[] := ARRAY[]::text[];
+        bare text := '';
+        phrase_at integer := 1;
+        value_end integer;
+        unit_value text;
+        tok text;
+        nxt text;
+        pfx text;
+        floor_line text := '^\s*__FLOOR_VALUE__\s+(floor|fl)\.?[.,;:]*\s*$';
+        unit_line text := '^\s*__UNIT__\.?\s*(#\s*)?(([a-z0-9][a-z0-9-]*)(\s+[a-z0-9])?)?[.,;:]*\s*$';
+        inline_tail_at integer;
+    BEGIN
+        EXIT line_pair WHEN p2 !~ '[a-z0-9]';
+        EXIT line_pair WHEN COALESCE(__SCHEMA__.addr_floor_value_norm_v1((regexp_match(p2, floor_line))[1]), '') <> ''
+            OR p2 ~ unit_line
+            OR p1 = p2
+            OR right(p1, length(p2) + 1) = ' ' || p2;
+        t1 := array_remove(regexp_split_to_array(p1, '[^a-z0-9]+'), '');
+        t2 := array_remove(regexp_split_to_array(p2, '[^a-z0-9]+'), '');
+        -- Line 1 is only a name and line 2 is the street address.
+        IF cardinality(t1) > 0
+           AND t1[1] !~ '^[0-9]+[a-z]?$'
+           AND NOT (t1[1] IN (__CARDINALS__))
+           AND cardinality(t2) >= 3
+           AND t2[1] ~ '^[0-9]+[a-z]?$'
+           AND t2[2:] && ARRAY[__SUFFIXES__]
+        THEN
+            -- A unit-only line 1 stays as the unit (``SUITE 5`` / ``123 MAIN ST``).
+            p2 := CASE
+                WHEN COALESCE(__SCHEMA__.addr_floor_value_norm_v1((regexp_match(p1, floor_line))[1]), '') <> ''
+                     OR p1 ~ unit_line THEN line1
+                ELSE ''
+            END;
+            line1 := line2;
+            line2 := p2;
+            EXIT line_pair;
+        END IF;
+        -- Without a street type, line 2 may continue the street (``123 MARTIN`` / ``LUTHER KING JR``).
+        EXIT line_pair WHEN cardinality(t1) < 2 OR t1[1] !~ '^[0-9]+[a-z]?$'
+            OR NOT (t1[2:] && ARRAY[__SUFFIXES__]);
+        -- ``A`` or ``105 C`` is an unlabelled unit, not a name.
+__INLINE_TAIL_OF_BOTH_LINES__
+        EXIT line_pair WHEN inline_tail_at IS NOT NULL;
+        -- A leading hyphen marks a word joined to the one before (``200-AB``); it must touch both words.
+        phrase_parts := ARRAY(
+            SELECT found.part[1]
+              FROM regexp_matches(p2, '(#|(?<=[a-z0-9])-[a-z0-9]+|[a-z0-9]+)', 'g')
+                   WITH ORDINALITY AS found(part, at)
+             ORDER BY found.at
+        );
+        -- The number sign belongs to the label before it (``APT #5``, ``PMB #204``).
+        phrase_parts := ARRAY(
+            SELECT found.part
+              FROM unnest(phrase_parts) WITH ORDINALITY AS found(part, at)
+             WHERE found.part <> '#' OR found.at = 1
+                OR (__SCHEMA__.addr_unit_prefix_v1(ltrim(phrase_parts[found.at::integer - 1], '-')) IS NULL
+                    AND NOT (ltrim(phrase_parts[found.at::integer - 1], '-') IN ('box', 'pmb')))
+             ORDER BY found.at
+        );
+        WHILE phrase_at <= cardinality(phrase_parts) LOOP
+            tok := ltrim(phrase_parts[phrase_at], '-');
+            nxt := ltrim(COALESCE(phrase_parts[phrase_at + 1], ''), '-');
+            pfx := __SCHEMA__.addr_unit_prefix_v1(tok);
+            -- The rest of a hyphenated value belongs to the unit (``SUITE 200-AB``, ``BLDG AB-12``).
+            unit_value := nxt;
+            value_end := phrase_at + 2;
+            WHILE COALESCE(phrase_parts[value_end], '') ~ '^-' LOOP
+                unit_value := unit_value || phrase_parts[value_end];
+                value_end := value_end + 1;
+            END LOOP;
+            IF nxt IN ('floor', 'fl', 'flr')
+               AND COALESCE(__SCHEMA__.addr_floor_value_norm_v1(tok), '') <> '' THEN
+                kept := kept || ARRAY[tok, 'floor'];
+                phrase_at := phrase_at + 2;
+            ELSIF pfx = 'fl' AND COALESCE(__SCHEMA__.addr_floor_value_norm_v1(nxt), '') <> '' THEN
+                kept := kept || ARRAY[nxt, 'floor'];
+                phrase_at := phrase_at + 2;
+            ELSIF pfx IS NOT NULL
+               AND (unit_value ~ '[0-9]' OR (pfx IN (__SINGLE_LETTER_PREFIXES__) AND nxt ~ '^[a-z]$')) THEN
+                kept := kept || ARRAY[pfx, unit_value];
+                phrase_at := value_end;
+                -- So does one spaced character (``SUITE 200 A``), unless it starts a floor (``SUITE 5 2 FLOOR``).
+                IF COALESCE(phrase_parts[phrase_at], '') ~ '^[a-z0-9]$'
+                   AND NOT (ltrim(COALESCE(phrase_parts[phrase_at + 1], ''), '-') IN ('floor', 'fl', 'flr')
+                            AND COALESCE(__SCHEMA__.addr_floor_value_norm_v1(phrase_parts[phrase_at]), '') <> '')
+                THEN
+                    kept[cardinality(kept)] := kept[cardinality(kept)] || '-' || phrase_parts[phrase_at];
+                    phrase_at := phrase_at + 1;
+                END IF;
+            ELSIF phrase_at = 1 AND tok ~ '^([0-9]{1,5}[a-z]?|[a-z][0-9]{1,5}[a-z]?)$' THEN
+                bare := tok;
+                phrase_at := phrase_at + 1;
+            ELSIF tok IN ('box', 'pmb') AND nxt ~ '^[0-9]+$' THEN
+                -- A mail box number is not a place.
+                dropped := dropped || tok;
+                phrase_at := phrase_at + 2;
+            ELSE
+                -- Unit text this rule cannot read (``STUDIO 3``, ``BLDG C``) is not a name.
+                EXIT line_pair WHEN tok ~ '[0-9]' OR (pfx IS NOT NULL AND nxt ~ '^[a-z]$');
+                dropped := dropped || tok;
+                phrase_at := phrase_at + 1;
+            END IF;
+        END LOOP;
+        -- Street words stay (``100 MAIN ST`` / ``NORTH``); so do lone letters (``B``).
+        EXIT line_pair WHEN cardinality(dropped) = 0
+            OR array_to_string(dropped, ' ') !~ '[a-z0-9]{2}'
+            OR dropped <@ ARRAY[__STREET_WORDS__]
+            -- ``100 LAKE`` / ``MICHIGAN DRIVE NW``: the first street word is a name, line 2 continues it.
+            OR (dropped[cardinality(dropped) - (dropped[cardinality(dropped)] IN (__DIRECTIONALS__))::integer]
+                    IN (__SUFFIXES__)
+                AND NOT __LINE1_HAS_NAMED_STREET_TYPE__);
+        IF bare = '' THEN
+            line2 := array_to_string(kept, ' ');
+            EXIT line_pair;
+        END IF;
+        -- A number before another unit continues the street (``RANCH RD`` / ``2222 SUITE 100``).
+        EXIT line_pair WHEN cardinality(kept) > 0;
+__INLINE_TAIL_OF_BARE_VALUE__
+        IF inline_tail_at IS NOT NULL THEN
+            line2 := bare;
+        END IF;
+    END;
+"""
+
+
+def _fill_sql(template: str, text_by_marker: dict[str, str]) -> str:
+    for marker, text in text_by_marker.items():
+        template = template.replace(marker, text)
+    return template
+
+
+def _inline_unit_tail_sql(parts_sql: str) -> str:
+    inline_suffixes = {
+        key for key, mapped in PUB28_STREET_SUFFIX_MAP.items() if mapped not in INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES
+    }
+    return _fill_sql(
+        _INLINE_UNIT_TAIL_SQL,
+        {
+            "__PARTS__": parts_sql,
+            "__INLINE_SUFFIXES__": _sql_in(inline_suffixes),
+            "__ROUTE_PREFIXES__": _sql_in(set(INLINE_UNIT_ROUTE_PREFIX_TOKENS)),
+            "__DIRECTIONALS__": _sql_in(set(DIRECTIONAL_TOKENS)),
+            "__UNITS_AND_SUFFIXES__": _sql_in(set(PUB28_UNIT_DESIGNATOR_MAP) | set(STREET_SUFFIX_TOKENS)),
+            "__COMPASS__": _sql_in(set(INLINE_UNIT_COMPASS_LETTERS)),
+        },
+    )
+
+
+def _named_street_type_sql(parts: str) -> str:
+    """Find a street type after the street name (MAIN ST) or before a number (HIGHWAY 6)."""
+    return f"""EXISTS (
+                SELECT 1 FROM generate_subscripts({parts}, 1) AS type_at
+                 WHERE type_at >= 2 AND {parts}[type_at] IN (__SUFFIXES__)
+                   AND (COALESCE({parts}[type_at + 1], '') ~ '[0-9]' OR EXISTS (
+                        SELECT 1 FROM generate_subscripts({parts}, 1) AS name_at
+                         WHERE name_at >= 2 AND name_at < type_at
+                           AND NOT ({parts}[name_at] IN (__DIRECTIONALS__)))))"""
+
+
+def _line_pair_sql(qschema: str) -> str:
+    return _fill_sql(
+        _LINE_PAIR_SQL,
+        {
+            "__LINE1_HAS_NAMED_STREET_TYPE__": _named_street_type_sql("t1"),
+            "__DIRECTIONALS__": _sql_in(set(DIRECTIONAL_TOKENS)),
+            "__INLINE_TAIL_OF_BOTH_LINES__": _inline_unit_tail_sql("t1 || t2"),
+            "__INLINE_TAIL_OF_BARE_VALUE__": _inline_unit_tail_sql("t1 || bare"),
+            "__SCHEMA__": qschema,
+            "__FLOOR_VALUE__": _floor_value_regex(),
+            "__UNIT__": _unit_regex(),
+            "__CARDINALS__": _sql_in(set(CARDINAL_WORD_MAP)),
+            "__SUFFIXES__": _sql_in(set(STREET_SUFFIX_TOKENS)),
+            "__STREET_WORDS__": _sql_in(set(STREET_SUFFIX_TOKENS) | set(DIRECTIONAL_TOKENS)),
+            "__SINGLE_LETTER_PREFIXES__": _sql_in(EXPLICIT_SINGLE_LETTER_UNIT_PREFIXES),
+        },
+    )
+
+
 def _create_functions_sql(schema: str) -> str:
     qschema = _quote_ident(schema)
     street_token_case = _case_pairs({**PUB28_STREET_SUFFIX_MAP, **PUB28_DIRECTIONAL_MAP}, indent="            ")
     ordinal_word_case = _case_pairs(ORDINAL_WORD_MAP, indent="            ")
     mile_word_case = _case_pairs({**ORDINAL_WORD_MAP, **CARDINAL_WORD_MAP}, indent="            ")
-    inline_suffix_tokens = _sql_in(
-        {key for key, mapped in PUB28_STREET_SUFFIX_MAP.items() if mapped not in INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES}
-    )
-    inline_route_tokens = _sql_in(set(INLINE_UNIT_ROUTE_PREFIX_TOKENS))
-    inline_dir_tokens = _sql_in(set(DIRECTIONAL_TOKENS))
-    inline_unit_or_suffix_tokens = _sql_in(set(PUB28_UNIT_DESIGNATOR_MAP) | set(STREET_SUFFIX_TOKENS))
-    inline_compass_tokens = _sql_in(set(INLINE_UNIT_COMPASS_LETTERS))
+    line_pair_sql = _line_pair_sql(qschema)
+    premise_inline_tail_sql = _inline_unit_tail_sql("tokens")
     suffix_token_case = _case_pairs({key: "1" for key in PUB28_STREET_SUFFIX_MAP}, indent="            ")
     directional_token_case = _case_pairs({key: "1" for key in PUB28_DIRECTIONAL_MAP}, indent="            ")
     state_case = _case_pairs(PUB28_STATE_MAP)
@@ -432,6 +665,7 @@ DECLARE
 BEGIN
     line1 := {qschema}.addr_space_norm_v1(line1);
     line2 := {qschema}.addr_space_norm_v1(line2);
+{line_pair_sql}
     repeated_line2_suffix := line2 <> '' AND (
         line1 = line2
         OR right(line1, length(line2) + 1) = ' ' || line2
@@ -623,8 +857,8 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$
 DECLARE
-    l1 text := lower({qschema}.addr_space_norm_v1(line1));
-    l2 text := lower({qschema}.addr_space_norm_v1(line2));
+    l1 text;
+    l2 text;
     raw text;
     m text[];
     prefix text;
@@ -633,6 +867,11 @@ DECLARE
     has_spaced_suffix boolean;
     line2_unit_matched boolean := false;
 BEGIN
+    line1 := {qschema}.addr_space_norm_v1(line1);
+    line2 := {qschema}.addr_space_norm_v1(line2);
+{line_pair_sql}
+    l1 := lower(line1);
+    l2 := lower(line2);
     m := regexp_match(l2,
         '^\s*{floor_value_regex}\s+(floor|fl)\.?[.,;:]*\s*$');
     IF m IS NOT NULL THEN
@@ -1086,14 +1325,7 @@ AS $$
 DECLARE
     raw_street text := {qschema}.addr_street_text_v1(first_line, second_line);
     tokens text[];
-    token_count integer;
-    suffix_idx integer;
-    tail_start integer;
-    tail_len integer;
-    t0 text;
-    t1 text;
-    idx integer;
-    strip_inline boolean := false;
+    inline_tail_at integer;
     street_norm text;
     state_code text := {qschema}.addr_state_code_v1(state);
     zip5 text := {qschema}.addr_zip5_norm_v1(zip);
@@ -1103,49 +1335,10 @@ BEGIN
       INTO tokens
       FROM regexp_split_to_table(lower(COALESCE(raw_street, '')), '[^a-z0-9]+') WITH ORDINALITY AS raw(part, ord)
      WHERE part <> '';
-    token_count := COALESCE(array_length(tokens, 1), 0);
-    IF COALESCE({qschema}.addr_unit_norm_v1(first_line, second_line), '') = ''
-       AND token_count >= 4
-       AND tokens[1] ~ '^[0-9]+[a-z]?$' THEN
-        FOR idx IN REVERSE token_count..3 LOOP
-            IF tokens[idx] IN ({inline_suffix_tokens}) THEN
-                suffix_idx := idx;
-                EXIT;
-            END IF;
-        END LOOP;
-        IF suffix_idx IS NOT NULL AND NOT (tokens[suffix_idx - 1] IN ({inline_route_tokens})) THEN
-            tail_start := suffix_idx + 1;
-            IF tail_start <= token_count THEN
-                IF tokens[tail_start] IN ({inline_dir_tokens}) AND tail_start + 1 <= token_count THEN
-                    tail_start := tail_start + 1;
-                END IF;
-                tail_len := token_count - tail_start + 1;
-                IF tail_len = 1 THEN
-                    t0 := tokens[tail_start];
-                    IF NOT (t0 IN ({inline_unit_or_suffix_tokens}))
-                       AND NOT (t0 ~ '^0*[1-9][0-9]*(st|nd|rd|th)$' OR t0 ~ '^0*[1-9][0-9]*h$')
-                       AND (
-                           (t0 ~ '^[a-z]$' AND NOT (t0 IN ({inline_compass_tokens})))
-                           OR t0 ~ '^([0-9]{{1,5}}[a-z]?|[a-z][0-9]{{1,5}}[a-z]?)$'
-                       ) THEN
-                        strip_inline := true;
-                    END IF;
-                ELSIF tail_len = 2 THEN
-                    t0 := tokens[tail_start];
-                    t1 := tokens[tail_start + 1];
-                    IF NOT (t0 IN ({inline_unit_or_suffix_tokens}))
-                       AND NOT (t1 IN ({inline_unit_or_suffix_tokens}))
-                       AND (
-                           (t0 ~ '^[0-9]{{1,5}}$' AND t1 ~ '^[a-z]$')
-                           OR (t0 ~ '^[a-z]$' AND NOT (t0 IN ({inline_compass_tokens})) AND t1 ~ '^[0-9]{{1,5}}$')
-                       ) THEN
-                        strip_inline := true;
-                    END IF;
-                END IF;
-                IF strip_inline THEN
-                    tokens := tokens[1 : tail_start - 1];
-                END IF;
-            END IF;
+    IF COALESCE({qschema}.addr_unit_norm_v1(first_line, second_line), '') = '' THEN
+{premise_inline_tail_sql}
+        IF inline_tail_at IS NOT NULL THEN
+            tokens := tokens[1 : inline_tail_at - 1];
         END IF;
     END IF;
     WITH parts AS (

@@ -15,7 +15,7 @@ pub mod display;
 const PUB28_SOURCE: &str = include_str!("../../../process/ext/address_pub28.py");
 pub const ADDRESS_IDENTITY_VERSION: u8 = 2;
 pub const ADDRESS_IDENTITY_PREFIX: &str = "v2";
-pub const ADDRESS_CANON_RULESET_VERSION: u8 = 5;
+pub const ADDRESS_CANON_RULESET_VERSION: u8 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CanonicalAddress {
@@ -861,9 +861,252 @@ fn inline_trailing_unit_decision(joined: &str) -> Option<UnitDecision> {
     })
 }
 
+fn ascii_tokens(value: &str) -> Vec<&str> {
+    value
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn has_street_suffix(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .skip(1)
+        .any(|token| street_token_is_suffix(token))
+}
+
+/// Find a street type after the street name (`MAIN ST`) or before a number (`HIGHWAY 6`).
+fn has_named_street_type(tokens: &[&str]) -> bool {
+    let mut named = false;
+    for (index, token) in tokens.iter().enumerate().skip(1) {
+        let numbered = tokens
+            .get(index + 1)
+            .is_some_and(|next| next.bytes().any(|byte| byte.is_ascii_digit()));
+        if street_token_is_suffix(token) && (named || numbered) {
+            return true;
+        }
+        named = named || !address_evidence_token_is_directional(token);
+    }
+    false
+}
+
+fn is_street_word(token: &str) -> bool {
+    street_token_is_suffix(token) || address_evidence_token_is_directional(token)
+}
+
+/// Tell whether line 1 is only a name and line 2 is the street address.
+fn is_swapped_street_line(line1_tokens: &[&str], line2_tokens: &[&str]) -> bool {
+    let Some(first) = line1_tokens.first() else {
+        return false;
+    };
+    if house_number_token(first) || cardinal_word_value(first).is_some() {
+        return false;
+    }
+    line2_tokens.len() >= 3
+        && house_number_token(line2_tokens[0])
+        && has_street_suffix(line2_tokens)
+}
+
+fn is_unit_line(line: &str) -> bool {
+    let floor = parse_full_floor_unit(line);
+    (floor.matched && !floor.unit.is_empty()) || parse_full_unit(line).matched
+}
+
+fn is_line2_label(token: &str) -> bool {
+    let word = token.trim_start_matches('-');
+    unit_prefix(word).is_some() || matches!(word, "box" | "pmb")
+}
+
+/// Split line 2 into words; a leading hyphen marks a word joined to the one before (`200-AB`).
+///
+/// The hyphen must touch both words: `200 -RADIOLOGY` is a unit and a name.
+fn line2_unit_tokens(l2: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut previous = ' ';
+    let mut joined = false;
+    let mut after_label = false;
+    for ch in l2.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if current.is_empty() && joined {
+                current.push('-');
+            }
+            current.push(ch);
+        } else {
+            joined = ch == '-' && previous.is_ascii_alphanumeric();
+            if !current.is_empty() {
+                after_label = is_line2_label(&current);
+                tokens.push(std::mem::take(&mut current));
+            }
+            if ch == '#' {
+                // The number sign belongs to the label before it (`APT #5`, `PMB #204`).
+                if !after_label {
+                    tokens.push("#".to_string());
+                }
+                after_label = true;
+            }
+        }
+        joined = joined && !ch.is_ascii_alphanumeric();
+        previous = ch;
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+#[derive(Default)]
+struct Line2Phrases {
+    kept: Vec<String>,
+    dropped: Vec<String>,
+    bare: String,
+}
+
+/// Split line 2 into unit phrases, other words and a leading bare unit value.
+///
+/// `None` means line 2 holds unit text this rule cannot read (`STUDIO 3`, `BLDG C`).
+fn line2_unit_phrases(tokens: &[String]) -> Option<Line2Phrases> {
+    let mut phrases = Line2Phrases::default();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].trim_start_matches('-');
+        let following = tokens
+            .get(index + 1)
+            .map_or("", |next| next.trim_start_matches('-'));
+        let prefix = unit_prefix(token);
+        let has_prefix = prefix.is_some();
+        // The rest of a hyphenated value belongs to the unit (`SUITE 200-AB`, `BLDG AB-12`).
+        let mut value = following.to_string();
+        let mut value_end = index + 2;
+        while let Some(joined) = tokens.get(value_end).filter(|next| next.starts_with('-')) {
+            value.push_str(joined);
+            value_end += 1;
+        }
+        if matches!(following, "floor" | "fl" | "flr") && floor_value_norm(token).is_some() {
+            phrases
+                .kept
+                .extend([token.to_string(), "floor".to_string()]);
+            index += 2;
+        } else if prefix.as_deref() == Some("fl") && floor_value_norm(following).is_some() {
+            phrases
+                .kept
+                .extend([following.to_string(), "floor".to_string()]);
+            index += 2;
+        } else if let Some(prefix) = prefix.filter(|prefix| {
+            value.bytes().any(|byte| byte.is_ascii_digit())
+                || (single_letter_unit_prefix_allowed(prefix)
+                    && is_inline_unit_single_alpha(following))
+        }) {
+            index = value_end;
+            // So does one spaced character (`SUITE 200 A`), unless it starts a floor (`SUITE 5 2 FLOOR`).
+            let starts_floor = tokens
+                .get(index + 1)
+                .is_some_and(|word| matches!(word.trim_start_matches('-'), "floor" | "fl" | "flr"))
+                && floor_value_norm(&tokens[index]).is_some();
+            if let Some(extra) = tokens.get(index).filter(|extra| {
+                !starts_floor && extra.len() == 1 && extra.as_bytes()[0].is_ascii_alphanumeric()
+            }) {
+                value = format!("{value}-{extra}");
+                index += 1;
+            }
+            phrases.kept.extend([prefix, value]);
+        } else if index == 0 && is_inline_unit_alnum(token) {
+            phrases.bare = token.to_string();
+            index += 1;
+        } else if matches!(token, "box" | "pmb")
+            && !following.is_empty()
+            && following.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            phrases.dropped.push(token.to_string()); // a mail box number is not a place
+            index += 2;
+        } else if token.bytes().any(|byte| byte.is_ascii_digit())
+            || (has_prefix && is_inline_unit_single_alpha(following))
+        {
+            return None;
+        } else {
+            phrases.dropped.push(token.to_string());
+            index += 1;
+        }
+    }
+    Some(phrases)
+}
+
+/// Reduce an annotated line 2 to its unit phrases; `None` keeps line 2 as written.
+///
+/// A practice, building or department name on line 2 is not part of the street.
+/// Without a street type on line 1, line 2 may continue the street (`123 MARTIN` / `LUTHER KING JR`).
+fn line2_units_only(l1: &str, l2: &str, line1_tokens: &[&str]) -> Option<String> {
+    if line1_tokens.len() < 2 || !house_number_token(line1_tokens[0]) {
+        return None;
+    }
+    if !has_street_suffix(line1_tokens) {
+        return None;
+    }
+    if inline_trailing_unit_decision(&format!(" {l1} {l2} ")).is_some() {
+        return None; // `A` or `105 C` is an unlabelled unit, not a name
+    }
+    let phrases = line2_unit_phrases(&line2_unit_tokens(l2))?;
+    if phrases.dropped.iter().all(|token| token.len() == 1) {
+        return None; // no leftover word, or only single letters (`B`)
+    }
+    if phrases.dropped.iter().all(|token| is_street_word(token)) {
+        return None;
+    }
+    // `100 LAKE` / `MICHIGAN DRIVE NW`: the first street word is a name, line 2 continues it.
+    let after_type = phrases
+        .dropped
+        .last()
+        .is_some_and(|last| address_evidence_token_is_directional(last));
+    let ends_in_type = phrases
+        .dropped
+        .iter()
+        .rev()
+        .nth(usize::from(after_type))
+        .is_some_and(|word| street_token_is_suffix(word));
+    if ends_in_type && !has_named_street_type(line1_tokens) {
+        return None;
+    }
+    if !phrases.bare.is_empty() {
+        // A number before another unit continues the street (`RANCH RD` / `2222 SUITE 100`).
+        // Alone it stays an unlabelled inline unit: joined for the office key, stripped for the premise key.
+        if !phrases.kept.is_empty()
+            || inline_trailing_unit_decision(&format!(" {l1} {} ", phrases.bare)).is_none()
+        {
+            return None;
+        }
+        return Some(phrases.bare);
+    }
+    Some(phrases.kept.join(" "))
+}
+
+/// Remove names from a two-line address before unit and street parsing.
+fn line_pair(l1: String, l2: String) -> (String, String) {
+    let line2_tokens = ascii_tokens(&l2);
+    if line2_tokens.is_empty() || is_unit_line(&l2) {
+        return (l1, l2);
+    }
+    let l1_clean = collapse_spaces_lower(&l1);
+    let l2_clean = collapse_spaces_lower(&l2);
+    if l1_clean == l2_clean || l1_clean.ends_with(&format!(" {l2_clean}")) {
+        return (l1, l2);
+    }
+    let line1_tokens = ascii_tokens(&l1);
+    if is_swapped_street_line(&line1_tokens, &line2_tokens) {
+        // A unit-only line 1 stays as the unit (`SUITE 5` / `123 MAIN ST`).
+        let unit_line = if is_unit_line(&l1) { l1 } else { String::new() };
+        return (l2, unit_line);
+    }
+    match line2_units_only(&l1, &l2, &line1_tokens) {
+        Some(units_only) => (l1, units_only),
+        None => (l1, l2),
+    }
+}
+
 fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
-    let l1 = line1.unwrap_or("").to_lowercase();
-    let l2 = line2.unwrap_or("").to_lowercase();
+    let (l1, l2) = line_pair(
+        line1.unwrap_or("").to_lowercase(),
+        line2.unwrap_or("").to_lowercase(),
+    );
     let line2_floor_match = parse_full_floor_unit(&l2);
     if line2_floor_match.matched && !line2_floor_match.unit.is_empty() {
         let unit = line2_floor_match.unit;
@@ -1710,11 +1953,7 @@ mod tests {
         );
         assert_eq!(
             result.identity_key.as_deref(),
-            Some("v2|519srosellerd2|floorpulmanary||IL|60193|US|street")
-        );
-        assert_eq!(
-            result.address_key.as_deref(),
-            Some("241ff8cf-88c7-48b8-746f-031f75d8de8c")
+            Some("v2|519srosellerd|fl2||IL|60193|US|street")
         );
     }
 

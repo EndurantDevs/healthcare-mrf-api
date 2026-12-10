@@ -135,6 +135,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261210020000_ptg_code_dict_and_storage_external",
     "20261210030000_pricing_membership_bound",
     "20261210040000_catalog_writer_generation",
+    "20261211090000_replay_address_canon_v6_functions",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

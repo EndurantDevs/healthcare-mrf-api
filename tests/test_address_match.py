@@ -10,7 +10,6 @@ import pytest
 from process.ext import address_canon, address_match
 from process.ext.address_match import AddressRecord, match_address_candidates
 
-
 NPI = "1234567893"
 
 
@@ -56,9 +55,7 @@ def test_internal_match_guards_fail_closed():
 
     assert address_match._street_relation("", "", target.first_line, target.second_line) is None
     assert address_match._is_route_number_removed(["10"], 0) is False
-    assert address_match.compare_address_pair(
-        source, replace(target, is_healthporta_visible=False)
-    ) is None
+    assert address_match.compare_address_pair(source, replace(target, is_healthporta_visible=False)) is None
     assert address_match._select_parser_match(source, [], {}, []) is None
 
 
@@ -258,11 +255,12 @@ def test_candidate_confirmed_spaced_unit_allows_safe_suffix_omission():
 
 
 def test_serving_formatted_address_can_prove_descriptor_is_non_address_metadata():
-    source = record("2241 Geary Blvd")
+    # Line 1 has no street type, so the canonicalizer keeps "Health Center" in the street.
+    source = record("2241 Geary")
     target = record(
-        "2241 GEARY BLVD",
-        "HEALTH EDUCATION DEPT",
-        formatted_address="2241 Geary Boulevard, Austin, TX 78701",
+        "2241 GEARY",
+        "HEALTH CENTER",
+        formatted_address="2241 Geary, Austin, TX 78701",
         visible=True,
     )
     unproven = replace(target, formatted_address="")
@@ -321,14 +319,20 @@ def test_mandatory_npi_zip_state_country_and_visibility_gates():
     assert match_address_candidates(source, [replace(target, zip_code="78702")]) is None
     assert match_address_candidates(source, [replace(target, state="CA")]) is None
     assert match_address_candidates(source, [replace(target, country="CA")]) is None
-    assert match_address_candidates(
-        source,
-        [replace(target, address_key="00000000-0000-0000-0000-000000000001")],
-    ) is None
-    assert match_address_candidates(
-        source,
-        [replace(target, premise_key="00000000-0000-0000-0000-000000000001")],
-    ) is None
+    assert (
+        match_address_candidates(
+            source,
+            [replace(target, address_key="00000000-0000-0000-0000-000000000001")],
+        )
+        is None
+    )
+    assert (
+        match_address_candidates(
+            source,
+            [replace(target, premise_key="00000000-0000-0000-0000-000000000001")],
+        )
+        is None
+    )
     assert match_address_candidates(source, [replace(target, is_healthporta_visible=False)]) is None
     assert match_address_candidates(replace(source, npi="123"), [target]) is None
     assert match_address_candidates(replace(source, npi="9999999995"), [replace(target, npi="9999999995")]) is None

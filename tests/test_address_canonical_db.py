@@ -209,9 +209,8 @@ async def test_address_sql_pub28_street_normalization():
         await db.scalar(f"SELECT {schema}.addr_street_norm_v1('123 Main St Ste 200', 'Suite');")
         == "123mainstste200suite"
     )
-    assert await db.scalar(
-        f"SELECT {schema}.addr_street_norm_v1('123 Main St Ste 200', 'West Wing');"
-    ) == await db.scalar(f"SELECT {schema}.addr_street_norm_v1('123 Main St Ste 200 West Wing', '');")
+    assert await db.scalar(f"SELECT {schema}.addr_street_norm_v1('123 Main St Ste 200', 'West Wing');") == "123mainst"
+    assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St Ste 200', 'West Wing');") == "ste200"
     assert await db.scalar(f"SELECT {schema}.addr_street_norm_v1('123 Main St Suite 100', 'Suite 100');") == "123mainst"
     assert await db.scalar(f"SELECT {schema}.addr_unit_norm_v1('123 Main St Suite 100', 'Suite 100');") == "ste100"
     assert await db.scalar(f"SELECT {schema}.addr_repeated_bare_line2_unit_v1('2227 HALTOM RD STE F', 'F');") == "stef"
