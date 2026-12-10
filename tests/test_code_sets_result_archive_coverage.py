@@ -10,7 +10,7 @@ import pytest
 
 from db.models import CodeCatalog
 from process import code_sets_result_archive as archive
-from process import reference_family_archive
+from process import reference_family_archive, scoped_catalog_named_generation
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +25,7 @@ def named_handle_boundary(monkeypatch):
             raise archive.CodeSetsArchiveError("code-set stage logical name differs")
         return stage
 
+    monkeypatch.setattr(scoped_catalog_named_generation, "read_generations", AsyncMock())
     monkeypatch.setattr(archive, "_named_stage", resolve)
     monkeypatch.setattr(reference_family_archive, "_relation_oid", AsyncMock(return_value=13))
 
@@ -41,14 +42,19 @@ def _native_publication_boundary(monkeypatch, expected):
     monkeypatch.setattr(
         publication,
         "compose_catalog_family",
-        AsyncMock(return_value=SimpleNamespace(generations={"code-sets": expected})),
+        AsyncMock(
+            return_value=SimpleNamespace(
+                generations={"code-sets": expected},
+                ownership=SimpleNamespace(schema_name="composed_stage"),
+            )
+        ),
     )
 
-    async def activate(_session, _prepared, callback):
+    async def activate(_session, _prepared, callback, *, retain_previous):
         return await callback(), {"retained": True}
 
     monkeypatch.setattr(publication, "activate_catalog_family", activate)
-    monkeypatch.setattr(reference_family_archive, "cleanup_model_family_stage", AsyncMock())
+    monkeypatch.setattr(publication, "cleanup_catalog_input", AsyncMock())
 
 
 class _Result:

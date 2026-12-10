@@ -427,6 +427,13 @@ async def _assert_archive_roundtrip(monkeypatch, actors, settings, importer):
         }
         for name, setting in values_by_name.items():
             environment.setenv(PREFIX + name, setting)
+        table_receipts = storage.table_receipts
+
+        async def check_reader_during_receipts(*arguments):
+            await _reader_count(actors, destination)
+            return await table_receipts(*arguments)
+
+        environment.setattr(storage, "table_receipts", check_reader_during_receipts)
         if importer == "code-sets":
             await _codes_archive_roundtrip(actors, settings.schema, destination)
         else:
@@ -478,6 +485,161 @@ async def _old_handoff(actors, candidate):
             {"handoff": json.dumps(old), "run": old["run_id"]},
         )
     return old
+
+
+async def _reader_count(actors, schema):
+    async with actors.builder.begin() as reader:
+        await reader.execute(text("SET LOCAL statement_timeout='500ms'"))
+        return await reader.scalar(text(f'SELECT count(*) FROM "{schema}".code_catalog'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
+async def test_cutover_retries_pinned_reader_without_blocking_new_reads(monkeypatch, restore):
+    async with _resources(monkeypatch) as (actors, settings):
+        prepared = await _prepare(actors, settings.schema, "code-sets")
+        candidate = prepared[handoff.METRIC]
+        receipt = None
+        if restore:
+            await run_publisher(settings, _attempt(candidate))
+            async with actors.publisher.begin() as session:
+                receipt = await handoff.read_catalog_handoff_outcome(session, candidate)
+
+        async def change_generation():
+            if receipt is None:
+                await run_publisher(settings, _attempt(candidate))
+            else:
+                async with actors.publisher.begin() as session:
+                    await rollback(session, receipt, settings)
+
+        real_retry = storage.wait_for_publication_lock
+        real_receipts = storage.table_receipts
+        retried = asyncio.Event()
+        expected = 4 if restore else 1
+
+        async def observed_retry(error, attempt, **options):
+            await real_retry(error, attempt, **options)
+            retried.set()
+
+        async def read_during_hash(*arguments):
+            assert await _reader_count(actors, settings.schema) == expected
+            return await real_receipts(*arguments)
+
+        monkeypatch.setattr(storage, "wait_for_publication_lock", observed_retry)
+        monkeypatch.setattr(storage, "table_receipts", read_during_hash)
+        pending = None
+        try:
+            async with actors.builder.begin() as pinned:
+                await pinned.execute(text(f'SELECT * FROM "{settings.schema}".code_synonym'))
+                pending = asyncio.create_task(change_generation())
+                await asyncio.wait_for(retried.wait(), timeout=10)
+                assert await _reader_count(actors, settings.schema) == expected
+                if receipt is not None:
+                    assert await _reader_count(actors, receipt["retained"]["schema_name"]) == 1
+            await pending
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+        assert await _reader_count(actors, settings.schema) == (1 if restore else 4)
+
+
+async def _assert_archive_writers_busy(actors, schema):
+    from process import code_sets_result_archive as codes
+    from process import ms_drg_result_archive as drg
+    from process.entity_address_cutover_contract import postgres_sqlstate
+
+    for archive in (codes, drg):
+        with pytest.raises(DBAPIError) as busy:
+            async with actors.publisher.begin() as writer:
+                await archive._lock_live(writer, schema)
+        assert postgres_sqlstate(busy.value) == "55P03"
+
+
+@pytest.mark.asyncio
+async def test_competing_catalog_publisher_releases_reader_fence_and_refuses_stale_handoff(monkeypatch):
+    from process.entity_address_cutover_contract import postgres_sqlstate
+
+    async with _resources(monkeypatch) as (actors, settings):
+        first = (await _prepare(actors, settings.schema, "code-sets"))[handoff.METRIC]
+        second = (await _prepare(actors, settings.schema, "ms-drg"))[handoff.METRIC]
+        entered, release = asyncio.Event(), asyncio.Event()
+        real_receipt = generations.capture_generation_receipt
+
+        async def hold_candidate(session, schema, importer):
+            if importer == "code-sets":
+                entered.set()
+                await release.wait()
+            return await real_receipt(session, schema, importer)
+
+        monkeypatch.setattr(generations, "capture_generation_receipt", hold_candidate)
+        winner = asyncio.create_task(run_publisher(settings, _attempt(first)))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            async with asyncio.timeout(2):
+                with pytest.raises(DBAPIError) as busy:
+                    await run_publisher(settings, _attempt(second))
+                assert postgres_sqlstate(busy.value) == "55P03"
+                await _assert_archive_writers_busy(actors, settings.schema)
+                assert await _reader_count(actors, settings.schema) == 1
+        finally:
+            release.set()
+            await winner
+        with pytest.raises(RuntimeError, match="generation vector changed"):
+            await run_publisher(settings, _attempt(second))
+        assert await _reader_count(actors, settings.schema) == 4
+
+
+@pytest.mark.asyncio
+async def test_implicit_ddl_contention_releases_completed_exchange_before_retry(monkeypatch):
+    async with _resources(monkeypatch) as (actors, settings):
+        prepared = await _prepare(actors, settings.schema, "code-sets")
+        schema = native._quoted(settings.schema)
+        async with actors.publisher.begin() as writer:
+            await writer.execute(text(f"CREATE TABLE {schema}.cutover_neighbor (k integer)"))
+            await writer.execute(
+                text(f'GRANT UPDATE (display_name) ON {schema}.code_catalog TO "{actors.roles["builder"]}"')
+            )
+        real_move = storage.swap_tables
+        real_retry = storage.wait_for_publication_lock
+        rolled_back, released = asyncio.Event(), asyncio.Event()
+        moves = []
+
+        async def contended_move(session, *args):
+            await real_move(session, *args)
+            moves.append(await session.scalar(text("SHOW lock_timeout")))
+            await session.execute(text(f"ALTER TABLE {schema}.cutover_neighbor ADD COLUMN v text"))
+
+        async def check_rollback(error, attempt, **options):
+            await real_retry(error, attempt, **options)
+            assert await _reader_count(actors, settings.schema) == 1
+            rolled_back.set()
+            await released.wait()
+
+        monkeypatch.setattr(storage, "swap_tables", contended_move)
+        monkeypatch.setattr(storage, "wait_for_publication_lock", check_rollback)
+        pending = None
+        try:
+            async with actors.publisher.begin() as pinned:
+                await pinned.execute(text(f"SELECT k FROM {schema}.cutover_neighbor"))
+                pending = asyncio.create_task(run_publisher(settings, _attempt(prepared[handoff.METRIC])))
+                await asyncio.wait_for(rolled_back.wait(), timeout=10)
+            released.set()
+            await pending
+        finally:
+            released.set()
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+        assert moves == ["75ms", "75ms"]
+        assert await _reader_count(actors, settings.schema) == 4
+        async with actors.publisher.begin() as writer:
+            outcome = await handoff.read_catalog_handoff_outcome(writer, prepared[handoff.METRIC])
+            previous = storage.qualified(outcome["retained"]["schema_name"], "code_catalog")
+            assert not await writer.scalar(
+                text("SELECT has_column_privilege(:role,:relation,'display_name','UPDATE')"),
+                {"role": actors.roles["builder"], "relation": previous},
+            )
 
 
 @pytest.mark.asyncio

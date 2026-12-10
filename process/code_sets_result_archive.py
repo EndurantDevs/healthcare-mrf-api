@@ -234,7 +234,7 @@ async def read_generation(session, schema: str, *, lock: bool = False) -> CodeSe
                 text(
                     f"SELECT local_lineage_id,local_generation,origin_lineage_id,origin_generation,"
                     f"published_at,code_catalog_oid,row_count,row_sha256 FROM {qualified}.{TABLE} "
-                    f"WHERE id=1{' FOR UPDATE' if lock else ''}"
+                    f"WHERE id=1{' FOR UPDATE NOWAIT' if lock else ''}"
                 )
             )
         )
@@ -604,7 +604,15 @@ async def _has_collision(
 
 
 async def _publish_source_slice(
-    session, destination, candidate, candidate_table, *, origin, expected, source_copy, publication_policy=None
+    session,
+    destination,
+    candidate,
+    candidate_table,
+    *,
+    origin,
+    expected,
+    source_copy,
+    publication_policy=None,
 ):
     """Replace an authenticated source contribution through complete-family composition."""
     from process import scoped_catalog_publication as publication
@@ -624,13 +632,16 @@ async def _publish_source_slice(
     if not _same_generation(composed.generations["code-sets"], expected):
         raise CodeSetsArchiveError("code-set publication generation changed")
 
+    count, digest, _ = await _slice_identity(
+        session, composed.ownership.schema_name, complete=origin.origin_generation is not None
+    )
+    if origin.origin_generation is None:
+        if count:
+            raise CodeSetsArchiveError("code-set rollback result differs")
+    elif (count, digest) != (origin.row_count, origin.row_sha256):
+        raise CodeSetsArchiveError("code-set activation result differs")
+
     async def _publish_generation():
-        count, digest, oid = await _slice_identity(session, destination, complete=origin.origin_generation is not None)
-        if origin.origin_generation is None:
-            if count:
-                raise CodeSetsArchiveError("code-set rollback result differs")
-        elif (count, digest) != (origin.row_count, origin.row_sha256):
-            raise CodeSetsArchiveError("code-set activation result differs")
         adopted = CodeSetsGeneration(
             expected.local_lineage_id,
             expected.local_generation + 1,
@@ -646,9 +657,10 @@ async def _publish_source_slice(
             raise CodeSetsArchiveError("code-set activation authority differs")
         return current
 
-    current, retained = await publication.activate_catalog_family(session, composed, _publish_generation)
     await publication.cleanup_catalog_input(session, incoming)
-    return current, retained
+    return await publication.activate_catalog_family(
+        session, composed, _publish_generation, retain_previous=candidate_table != PREDECESSOR_TABLE
+    )
 
 
 async def _set_generation(
@@ -681,6 +693,16 @@ async def _set_generation(
     return _generation(row)
 
 
+async def _lock_live(session, destination):
+    """Serialize catalog writers by logical generation before fencing the source heap."""
+    from process.scoped_catalog_named_generation import read_generations
+
+    await read_generations(session, destination, lock=True, importer="code-sets")
+    await session.execute(
+        text(f"LOCK TABLE {_schema(destination)}.{CodeCatalog.__tablename__} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+    )
+
+
 async def prepare_predecessor(
     session,
     *,
@@ -696,9 +718,7 @@ async def prepare_predecessor(
         precreated_predecessor_oid = await native._relation_oid(session, stage.schema_name, PREDECESSOR_TABLE)
     _transaction(session)
     _require_copy(source_copy)
-    await session.execute(
-        text(f"LOCK TABLE {_schema(destination)}.{CodeCatalog.__tablename__} IN SHARE ROW EXCLUSIVE MODE")
-    )
+    await _lock_live(session, destination)
     prior = await read_generation(session, destination, lock=True)
     if not _same_generation(prior, expected) or prior.local_generation >= _MAX_GENERATION:
         raise CodeSetsArchiveError("code-set destination generation changed")
@@ -775,9 +795,7 @@ async def activate_stage(
     _transaction(session)
     _require_copy(source_copy)
     stage, expected = await _named_stage(session, prepared.stage), prepared.expected
-    await session.execute(
-        text(f"LOCK TABLE {_schema(destination)}.{CodeCatalog.__tablename__} IN SHARE ROW EXCLUSIVE MODE")
-    )
+    await _lock_live(session, destination)
     prior = await read_generation(session, destination, lock=True)
     if not _same_generation(prior, expected) or prior.local_generation >= _MAX_GENERATION:
         raise CodeSetsArchiveError("code-set destination generation changed")
@@ -835,9 +853,7 @@ async def rollback_activation(
         activation.dataset_id
     ):
         raise CodeSetsArchiveError("code-set rollback authority is invalid")
-    await session.execute(
-        text(f"LOCK TABLE {_schema(destination)}.{CodeCatalog.__tablename__} IN SHARE ROW EXCLUSIVE MODE")
-    )
+    await _lock_live(session, destination)
     current = await read_generation(session, destination, lock=True)
     if not _same_generation(current, activation.current) or current.local_generation >= _MAX_GENERATION:
         raise CodeSetsArchiveError("code-set rollback generation changed")
@@ -865,7 +881,7 @@ async def rollback_activation(
         activation.predecessor_row_sha256,
     ) or await _has_collision(session, destination, activation.predecessor_schema, PREDECESSOR_TABLE):
         raise CodeSetsArchiveError("code-set rollback predecessor differs")
-    restored, retained = await _publish_source_slice(
+    restored, _ = await _publish_source_slice(
         session,
         destination,
         activation.predecessor_schema,
@@ -875,9 +891,6 @@ async def rollback_activation(
         source_copy=source_copy,
         publication_policy=publication_policy,
     )
-    from process.scoped_catalog_retention import cleanup_retained_catalog
-
-    await cleanup_retained_catalog(session, retained)
     return restored
 
 

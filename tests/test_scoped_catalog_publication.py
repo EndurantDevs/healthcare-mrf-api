@@ -107,12 +107,17 @@ async def test_candidate_protection_keeps_its_owner_while_revoking_public_access
     session = _session()
     session.execute.return_value = SimpleNamespace(scalars=lambda: ["code"])
     monkeypatch.setattr(native, "_lock_family", AsyncMock())
-    monkeypatch.setattr(storage, "_acl_grantees", AsyncMock(side_effect=[["catalog_owner"], []]))
-    settings = SimpleNamespace(owner_role="catalog_owner", reader_roles=())
+    grantees = ["catalog_owner", "writer_one", "writer_two"]
+    monkeypatch.setattr(storage, "_acl_grantees", AsyncMock(side_effect=[grantees, grantees]))
+    settings = SimpleNamespace(owner_role="catalog_owner", reader_roles=("reader_one", "reader_two"))
     await storage.protect_tables(session, "candidate", (CodeCatalog,), settings, candidate=True, nowait=False)
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     assert 'ALTER SCHEMA "candidate" OWNER TO "catalog_owner"' in statements
-    assert 'REVOKE ALL ON SCHEMA "candidate" FROM PUBLIC' in statements
+    revoked = 'FROM PUBLIC, "writer_one", "writer_two"'
+    relation = '"candidate"."code_catalog"'
+    assert f'REVOKE ALL ON SCHEMA "candidate" {revoked}' in statements
+    assert f"REVOKE ALL ON TABLE {relation} {revoked}" in statements
+    assert f'GRANT SELECT ON TABLE {relation} TO "reader_one", "reader_two"' in statements
     assert not any(statement.startswith("REVOKE") and statement.endswith('"catalog_owner"') for statement in statements)
     native._lock_family.assert_awaited_once_with(
         session, "candidate", ("code_catalog",), "ACCESS EXCLUSIVE", nowait=False
@@ -143,7 +148,7 @@ async def test_rollback_refuses_exhausted_revision_before_update(importer):
 
 @pytest.mark.asyncio
 async def test_rollback_refuses_different_destination_before_locking(monkeypatch):
-    monkeypatch.setattr(retention, "require_retained", AsyncMock(return_value={"live_schema": "other"}))
+    monkeypatch.setattr(retention, "logical_receipt", lambda _: {"live_schema": "other"})
     family = AsyncMock()
     monkeypatch.setattr(storage, "require_tables", family)
     with pytest.raises(RuntimeError, match="rollback destination differs"):
@@ -361,26 +366,35 @@ async def test_cutover_checks_complete_generation_and_content(monkeypatch, chang
     observed_by_importer = {name: dict(generation) for name, generation in generations_by_importer.items()}
     if change == "companion":
         observed_by_importer["ms-drg"]["local_generation"] += 1
-    lock = AsyncMock()
-    monkeypatch.setattr(storage, "require_tables", lock)
+    lock_modes = []
+
+    async def record_lock(_session, _schema, _models, *, lock="ACCESS SHARE"):
+        lock_modes.append(lock)
+
+    monkeypatch.setattr(storage, "require_tables", AsyncMock(side_effect=record_lock))
     monkeypatch.setattr(generations, "read_generations", AsyncMock(return_value=observed_by_importer))
-    monkeypatch.setattr(
-        generations,
-        "validate_published_content",
-        AsyncMock(side_effect=RuntimeError("semantic drift") if change == "semantic" else None),
-    )
-    monkeypatch.setattr(
-        storage, "table_receipts", AsyncMock(return_value=["changed" if change == "data" else "unchanged"])
-    )
+
+    async def validate_under_share(*_args):
+        assert lock_modes == ["SHARE"]
+        if change == "semantic":
+            raise RuntimeError("semantic drift")
+
+    async def receipts_under_share(*_args):
+        assert lock_modes == ["SHARE"]
+        return ["changed" if change == "data" else "unchanged"]
+
+    monkeypatch.setattr(generations, "validate_published_content", AsyncMock(side_effect=validate_under_share))
+    monkeypatch.setattr(storage, "table_receipts", AsyncMock(side_effect=receipts_under_share))
     if change:
         with pytest.raises(RuntimeError, match="changed|drift"):
-            await cutover._require_current(_session(), handoff_by_field, storage.MODELS, lock=True)
+            await cutover._require_current(_session(), handoff_by_field, storage.MODELS)
+        assert lock_modes == ["SHARE"]
     else:
-        assert await cutover._require_current(_session(), handoff_by_field, storage.MODELS, lock=True) == (
+        assert await cutover._require_current(_session(), handoff_by_field, storage.MODELS) == (
             generations_by_importer,
             ["unchanged"],
         )
-    assert lock.await_args.kwargs == {"lock": "ACCESS EXCLUSIVE"}
+        assert lock_modes == ["SHARE"]
 
 
 @pytest.mark.asyncio
@@ -407,24 +421,154 @@ async def test_atomic_exchange_preserves_generation_order_and_propagates_failure
 
         return AsyncMock(side_effect=perform)
 
+    require_tables = AsyncMock(return_value=(("code_catalog", 10),))
     monkeypatch.setattr(cutover, "_require_current", operation("current", (generations_by_importer, [])))
-    monkeypatch.setattr(storage, "require_tables", AsyncMock(return_value=(("code_catalog", 10),)))
+    monkeypatch.setattr(storage, "require_tables", require_tables)
     monkeypatch.setattr(native, "_schema_oid", AsyncMock(return_value=9))
-    monkeypatch.setattr(native, "_rotate_family_relations", operation("rotate", "retained"))
+    monkeypatch.setattr(native, "create_model_family_predecessor_schema", operation("create"))
+
+    async def run_cutover(_session, _families, exchange):
+        events.append("upgrade")
+        await exchange()
+
+    monkeypatch.setattr(storage, "run_cutover", AsyncMock(side_effect=run_cutover))
+    monkeypatch.setattr(storage, "swap_tables", operation("rotate"))
     monkeypatch.setattr(retention, "copy_generations", operation("copy"))
     monkeypatch.setattr(generations, "read_generations", AsyncMock(return_value=generations_by_importer))
     monkeypatch.setattr(retention, "record_retained", operation("record"))
-    monkeypatch.setattr(storage, "protect_tables", operation("grants"))
+    monkeypatch.setattr(storage, "grant_read_access", operation("grants"))
     advance = operation("publish", "current")
     arguments = (session, handoff_by_field, (identifier, "candidate", spec), SimpleNamespace(schema="serving"), advance)
     if failure:
         with pytest.raises(RuntimeError, match="refused"):
             await cutover.activate_prepared(*arguments)
         assert events[-1] == failure
-        session.execute.assert_not_awaited()
     else:
         current, receipt = await cutover.activate_prepared(*arguments)
         assert current == "current" and receipt["previous_generations"] == generations_by_importer
-        assert events == ["current", "rotate", "copy", "publish", "record", "grants"]
+        assert events == ["current", "create", "copy", "publish", "record", "upgrade", "grants", "rotate"]
+        assert storage.run_cutover.await_args.args[:2] == (
+            session,
+            (("serving", ("code_catalog", "code_sets_result_generation")),),
+        )
+        assert require_tables.await_args_list[-1].args[1] == "candidate"
+        assert require_tables.await_args_list[-1].kwargs == {}
         assert str(session.execute.await_args.args[0]) == 'DROP SCHEMA "candidate" RESTRICT'
     assert not hasattr(session, "commit")
+
+
+@pytest.mark.asyncio
+async def test_publish_captures_candidate_receipt_before_exclusive_cutover(monkeypatch):
+    """Capture the candidate generation receipt privately before upgrading live tables to exclusive."""
+    from process import scoped_catalog_named_publication as named_pub
+
+    steps = []
+    generation_map = {"code-sets": _generation()}
+    contract_map = {
+        "importer": "code-sets",
+        "params": {},
+        "options": {"include_relationships": True, "test_mode": False},
+        "metrics": {},
+    }
+    handoff_map = {
+        "schema_name": "serving",
+        "importer_id": "code-sets",
+        "include_relationships": True,
+        "metrics": {},
+        "expected_generations": generation_map,
+        "input": {"schema_name": "incoming"},
+        "source_contract_sha256": named_pub.digest(contract_map),
+    }
+    spec = publication.input_spec("code-sets")
+
+    async def fake_current(_session, _handoff, _models, *, lock=False):
+        steps.append(("current", lock))
+        return generation_map, []
+
+    async def fake_capture(_session, schema, importer):
+        steps.append(("capture", schema, importer))
+        return 3, "a" * 64
+
+    async def fake_publish_gen(_session, schema, importer, *, include_relationships, prepared_receipt):
+        steps.append(("publish_gen", schema, importer, include_relationships, prepared_receipt))
+        return generation_map
+
+    async def fake_activate(_session, _handoff, candidate, _settings, advance, *, verified_current=None):
+        steps.append(("activate", candidate[1], verified_current))
+        return await advance(), {"schema_name": "predecessor"}
+
+    monkeypatch.setattr(cutover, "_require_input", AsyncMock())
+    monkeypatch.setattr(storage, "current_models", AsyncMock(return_value=spec.model_types))
+    monkeypatch.setattr(cutover, "_require_current", AsyncMock(side_effect=fake_current))
+    monkeypatch.setattr(cutover, "_compose", AsyncMock(return_value=(uuid4(), "stage_candidate", spec)))
+    monkeypatch.setattr(storage, "protect_tables", AsyncMock())
+    monkeypatch.setattr(generations, "capture_generation_receipt", AsyncMock(side_effect=fake_capture))
+    monkeypatch.setattr(generations, "publish_generation", AsyncMock(side_effect=fake_publish_gen))
+    monkeypatch.setattr(cutover, "activate_prepared", AsyncMock(side_effect=fake_activate))
+    monkeypatch.setattr(cutover, "_drop_input", AsyncMock())
+    monkeypatch.setattr(cutover, "_finish", AsyncMock())
+    run_map = {"importer": "code-sets", "params": {}}
+    published = await cutover.publish(
+        _session(), run_map, handoff_map, SimpleNamespace(schema="serving"), source_copy=None
+    )
+    assert published == generation_map
+    assert steps == [
+        ("current", False),
+        ("capture", "stage_candidate", "code-sets"),
+        ("activate", "stage_candidate", (generation_map, [])),
+        ("publish_gen", "serving", "code-sets", True, (3, "a" * 64)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rollback_validates_and_reads_predecessor_before_exclusive_live_lock(monkeypatch):
+    steps = []
+    origin_map = {
+        "origin_lineage_id": "00000000-0000-0000-0000-000000000008",
+        "published_at": "2026-01-01T00:00:00+00:00",
+    }
+    previous_map = {"code-sets": {**_generation(), **origin_map, "local_generation": 1, "origin_generation": 1}}
+    published_map = {"code-sets": {**_generation(), **origin_map, "local_generation": 2, "origin_generation": 2}}
+    logical_map = {
+        "importer": "code-sets",
+        "live_schema": "serving",
+        "schema_name": "retained_prev",
+        "tables": [{"table": "code_catalog"}],
+        "previous_generations": previous_map,
+        "published_generations": published_map,
+    }
+    session = _session()
+    session.execute = AsyncMock(side_effect=lambda sql, *_args: steps.append(("sql", str(sql).split()[0])))
+
+    async def fake_lock(_session, schema, _models, *, lock="ACCESS SHARE"):
+        steps.append(("lock", schema, lock))
+
+    async def fake_validate(_session, schema, _current):
+        steps.append(("validate", schema))
+
+    async def fake_slice(_session, schema, *, complete):
+        steps.append(("slice", schema, complete))
+        return 4, "b" * 64, 12
+
+    monkeypatch.setattr(retention, "logical_receipt", lambda _receipt: logical_map)
+    monkeypatch.setattr(retention, "require_retained", AsyncMock(return_value=logical_map))
+    monkeypatch.setattr(native, "_lock_family", AsyncMock())
+
+    async def run_cutover(_session, _families, exchange):
+        steps.append(("upgrade",))
+        await exchange()
+
+    monkeypatch.setattr(storage, "run_cutover", run_cutover)
+    monkeypatch.setattr(storage, "require_tables", AsyncMock(side_effect=fake_lock))
+    monkeypatch.setattr(generations, "read_generations", AsyncMock(return_value=published_map))
+    monkeypatch.setattr(generations, "validate_published_content", AsyncMock(side_effect=fake_validate))
+    monkeypatch.setattr(retention, "retained_generation_names", lambda _retained: ("code-sets",))
+    monkeypatch.setattr(generations.codes, "_slice_identity", AsyncMock(side_effect=fake_slice))
+    await cutover.rollback(session, {"retained": {"contract": retention.CONTRACT}}, SimpleNamespace(schema="serving"))
+    exclusive_index = steps.index(("upgrade",))
+    assert steps[:exclusive_index] == [
+        ("lock", "serving", "SHARE"),
+        ("validate", "serving"),
+        ("slice", "retained_prev", True),
+        ("sql", "UPDATE"),
+    ]

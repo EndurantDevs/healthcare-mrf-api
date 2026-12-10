@@ -105,6 +105,9 @@ async def test_code_set_clone_copies_complete_model_scope_before_all_indexes(tar
 @pytest.mark.asyncio
 @pytest.mark.parametrize("predecessors", [False, True])
 async def test_ms_drg_copies_entire_family_with_one_budget_and_deadline(monkeypatch, predecessors):
+    from process import scoped_catalog_named_generation
+
+    monkeypatch.setattr(scoped_catalog_named_generation, "read_generations", AsyncMock())
     events, copies, deadlines = [], [], []
     session = _session(events)
     manifest = _manifest()

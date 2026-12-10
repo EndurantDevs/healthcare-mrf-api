@@ -312,7 +312,9 @@ async def compose_catalog_family(session, schema, importer, incoming, rules, sou
     )
 
 
-async def activate_catalog_family(session, prepared, publish_generation, *, publication_handoff_sha256=None):
+async def activate_catalog_family(
+    session, prepared, publish_generation, *, publication_handoff_sha256=None, retain_previous=True
+):
     """Exchange the complete family and retain logical rollback data in one transaction."""
     from process.scoped_catalog_named_cutover import activate_prepared
 
@@ -323,6 +325,7 @@ async def activate_catalog_family(session, prepared, publish_generation, *, publ
         (prepared.ownership.dataset_id, prepared.ownership.schema_name, prepared.spec),
         prepared.settings,
         publish_generation,
+        retain_previous=retain_previous,
     )
 
 
