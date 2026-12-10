@@ -1315,3 +1315,18 @@ async def test_prepared_manifest_refuses_incomplete_or_foreign_layout(monkeypatc
         async with _manifest_boundary(fixture):
             pytest.fail("incomplete layout reached publication")
     assert capsys.readouterr().out == ""
+
+
+def test_stage_is_unlogged_only_under_admitted_preparation():
+    """Ordinary builds start LOGGED so the conversion before cutover copies nothing."""
+    profile_admission = contextvars.ContextVar("profile_admission", default=None)
+    fhir = SimpleNamespace(_PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION=profile_admission)
+    assert preparation.stage_table_storage(fhir) == ""
+    token = preparation._ACTIVE.set(object())
+    try:
+        assert preparation.stage_table_storage(fhir) == "UNLOGGED "
+        profile_token = profile_admission.set(object())
+        assert preparation.stage_table_storage(fhir) == ""
+        profile_admission.reset(profile_token)
+    finally:
+        preparation._ACTIVE.reset(token)

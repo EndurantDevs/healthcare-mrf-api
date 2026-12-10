@@ -638,6 +638,13 @@ async def check_stage_logging(fhir: Any, schema: str, stage_table: str) -> None:
         await admission.before_logging(fhir, schema, stage_table)
 
 
+def stage_table_storage(fhir: Any) -> str:
+    """Build unlogged only where admitted preparation reserves the later conversion to LOGGED."""
+    # Elsewhere that conversion would write the heap and every index a second time.
+    is_admitted = _ACTIVE.get() is not None and fhir._PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.get() is None
+    return "UNLOGGED " if is_admitted else ""
+
+
 async def capture_nonprofile_stage(fhir: Any, schema: str, stage_table: str) -> None:
     """Capture the CREATE's original OID while its bounded transaction still owns it."""
     admission = _ACTIVE.get()

@@ -70507,14 +70507,12 @@ async def _build_provider_directory_address_overlay_stage(
     orphan_stage_cleanup = await _cleanup_orphan_address_overlay_stages(schema, current_stage_table=stage_table)
     is_stage_created = False
     try:
-        from process.provider_directory_cms_preparation import (
-            active_nonprofile_sql_transaction,
-            capture_nonprofile_stage,
-        )
+        from process import provider_directory_cms_preparation as preparation
 
-        async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-            await db.status(f"CREATE UNLOGGED TABLE {stage_ref} (LIKE {target_ref} INCLUDING DEFAULTS);")
-            await capture_nonprofile_stage(sys.modules[__name__], schema, stage_table)
+        async with preparation.active_nonprofile_sql_transaction(sys.modules[__name__]):
+            storage = preparation.stage_table_storage(sys.modules[__name__])
+            await db.status(f"CREATE {storage}TABLE {stage_ref} (LIKE {target_ref} INCLUDING DEFAULTS);")
+            await preparation.capture_nonprofile_stage(sys.modules[__name__], schema, stage_table)
             is_stage_created = True
         stage_metrics = await _populate_address_overlay_stage(
             schema,
