@@ -1260,3 +1260,48 @@ async def test_centene_repair_round_deduplicates_repeated_missing_keys():
     assert len(fetched_urls) == 1
     assert persisted_ids == ["org-dup"]
     assert counts_by_type["Organization"]["found"] == 1
+
+
+@pytest.mark.asyncio
+async def test_centene_close_references_skips_repair_when_candidate_already_prepared(monkeypatch):
+    """Skip HTTP reference repair and candidate writes when resuming a sealed prepared candidate."""
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    released_keys: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(centene_partition, "release_runtime", lambda sid, rid: released_keys.append((sid, rid)))
+    monkeypatch.setattr(uhc_scan, "_is_scan_complete", lambda _d, _diag: True)
+    monkeypatch.setattr(centene, "_is_candidate_prepared", lambda _d, _ds: _async_val(True))
+    monkeypatch.setattr(
+        uhc_scan,
+        "stored_resource_counts",
+        lambda _d, _ds, rts: _async_val({rt: 7 for rt in rts}),
+    )
+
+    async def _unexpected(*_args: Any, **_kwargs: Any):
+        raise AssertionError("Prepared candidate must not invoke reference repair or persist")
+
+    monkeypatch.setattr(centene, "_repair_missing_references", _unexpected)
+    fake_dir = SimpleNamespace(
+        _clean_text=directory._clean_text,
+        is_source_storage_required=lambda: True,
+    )
+    diagnostics_by_type = {rt: {"complete": True} for rt in centene.FETCH_ORDER}
+    counts_by_type = {rt: 0 for rt in centene.FETCH_ORDER}
+    await centene.close_references(
+        fake_dir,
+        _centene_source_record(),
+        _unexpected,
+        diagnostics_by_type,
+        counts_by_type,
+        timeout=30,
+        run_id="run-prepared-resume",
+    )
+    assert released_keys == [(centene.SOURCE_ID, "run-prepared-resume")]
+    assert counts_by_type["Organization"] == 7
+    assert counts_by_type["Practitioner"] == 7
+    assert counts_by_type["Location"] == 7
+    acq = diagnostics_by_type["Organization"]["centene_acquisition"]
+    assert acq["supplemental_phase_status"] == "prepared_reused"
+    assert acq["unresolved_references"] == 0
+    assert acq["confirmed_not_found"] == 0
+    assert "error" not in diagnostics_by_type["Organization"]

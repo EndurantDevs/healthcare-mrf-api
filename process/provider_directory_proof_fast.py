@@ -73,6 +73,56 @@ def precomputed_stored_proof_scope(precomputed: PrecomputedStoredProof | None):
         _PRECOMPUTED_PROOF.reset(token)
 
 
+def _escape_identity_component(raw: bytes) -> bytes:
+    """Apply a prefix-free, order-preserving byte escape avoiding NUL (0x00) and LF (0x0A)."""
+    if b"\x00" not in raw and b"\x01" not in raw and b"\n" not in raw and b"\x0b" not in raw:
+        return raw
+    return (
+        raw.replace(b"\x01", b"\x01\x02")
+        .replace(b"\x00", b"\x01\x01")
+        .replace(b"\x0b", b"\x0b\x02")
+        .replace(b"\n", b"\x0b\x01")
+    )
+
+
+def _extract_simple_identity_bytes(line: bytes) -> tuple[bytes, bytes] | None:
+    """Extract unescaped UTF-8 (resource_type, resource_id) bytes from a JSON proof line when safe."""
+    if not line.startswith(b'["'):
+        return None
+    sep1 = line.find(b'","', 2)
+    if sep1 <= 2:
+        return None
+    sep2 = line.find(b'","', sep1 + 3)
+    if sep2 <= sep1 + 3:
+        return None
+    rt_raw = line[2:sep1]
+    rid_raw = line[sep1 + 3 : sep2]
+    if b"\\" in rt_raw or b'"' in rt_raw or b"\\" in rid_raw or b'"' in rid_raw:
+        return None
+    return rt_raw, rid_raw
+
+
+def frame_identity_record_line(line: bytes) -> bytes:
+    """Prefix a JSON proof line with an order-preserving (resource_type, resource_id) sort key."""
+    simple = _extract_simple_identity_bytes(line)
+    if simple is not None:
+        rt_bytes, rid_bytes = simple
+    else:
+        fields = load_json_bytes(line)
+        rt_bytes = str(fields[0]).encode("utf-8")
+        rid_bytes = str(fields[1]).encode("utf-8")
+    return _escape_identity_component(rt_bytes) + b"\x00" + _escape_identity_component(rid_bytes) + b"\x00" + line
+
+
+def unframe_identity_record_line(proof_store: Any, framed: bytes) -> bytes:
+    """Strip the order-preserving identity sort-key prefix from a framed proof spool line."""
+    first_sep = framed.find(b"\x00")
+    second_sep = framed.find(b"\x00", first_sep + 1) if first_sep >= 0 else -1
+    if second_sep < 0:
+        raise proof_store.ProviderDirectoryProofStoreError("provider directory proof spool framing changed")
+    return framed[second_sep + 1 :]
+
+
 def load_json_bytes(raw_bytes: bytes) -> Any:
     """Decode UTF-8 JSON bytes using orjson with stdlib fallback for edge integers."""
     if orjson is not None:
@@ -652,12 +702,14 @@ def complete_spools_verified_sync(
             streams.callback(reader.close)
             readers.append(reader)
         prev_line: bytes | None = None
-        for row_count, record_line in enumerate(heapq.merge(*readers), 1):
+        should_unframe = bool(getattr(record_spool, "sort_by_identity", False))
+        for row_count, raw_line in enumerate(heapq.merge(*readers), 1):
             if row_count % _CANCEL_CHECK_ROWS == 0 and cancel_event.is_set():
                 raise asyncio.CancelledError()
-            if record_line == prev_line:
+            if raw_line == prev_line:
                 continue
-            prev_line = record_line
+            prev_line = raw_line
+            record_line = unframe_identity_record_line(proof_store, raw_line) if should_unframe else raw_line
             parsed_fields = (
                 load_json_bytes(record_line) if is_digest_verified else proof_store._decoded_record(record_line)
             )

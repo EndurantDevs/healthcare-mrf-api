@@ -1043,6 +1043,60 @@ def _record_closure_diagnostics(
             diagnostic["error"] = REFERENCE_REPAIR_ERROR
 
 
+async def _is_candidate_prepared(directory: Any, dataset_id: str) -> bool:
+    """Return True when candidate storage is already sealed in prepared phase."""
+    from db.plan_release_storage import storage_relation
+    from process import provider_directory_generic_source_policy as policy_scope
+    from process import provider_directory_generic_source_storage as storage
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    if not uhc_scan._can_use_fast_stored_query(directory):
+        return False
+    async with policy_scope.source_transaction(directory.db):
+        async with policy_scope.source_owner_transaction(directory.db) as publisher:
+            storage.require_storage_schema(publisher, directory._schema())
+            row = await publisher.connection.fetchrow(
+                f"SELECT candidate_storage_json FROM {storage_relation(publisher.policy.schema, storage.HEADER)} "
+                "WHERE dataset_id=$1 FOR KEY SHARE",
+                dataset_id,
+            )
+            binding = (
+                storage._binding_json(row["candidate_storage_json"], publisher.policy.schema)
+                if row is not None
+                else None
+            )
+            return isinstance(binding, dict) and binding.get("phase") == "prepared"
+
+
+async def _load_stored_counts(directory: Any, dataset_id: str) -> dict[str, int]:
+    from process import provider_directory_uhc_scan as uhc_scan
+
+    if _stored_count is _DEFAULT_STORED_COUNT:
+        return await uhc_scan.stored_resource_counts(directory, dataset_id, RESOURCES)
+    return {rt: await _stored_count(directory, dataset_id, rt) for rt in RESOURCES}
+
+
+async def _run_reference_closure(
+    directory: Any,
+    source_record: dict[str, Any],
+    persist: Any,
+    dataset_id: str,
+    *,
+    timeout: int,
+    run_id: str | None,
+) -> tuple[dict[str, dict[str, int]], list[tuple[str, str]], dict[str, int], str]:
+    """Skip HTTP reference repair when resuming a candidate already sealed in prepared phase."""
+    if await _is_candidate_prepared(directory, dataset_id):
+        empty_counts_by_type: dict[str, dict[str, int]] = {
+            rt: {} for rt in ("Organization", "Practitioner", "Location")
+        }
+        empty_orphans_by_type: dict[str, int] = {}
+        return empty_counts_by_type, [], empty_orphans_by_type, "prepared_reused"
+    return await _repair_missing_references(
+        directory, source_record, persist, dataset_id, timeout=timeout, run_id=run_id
+    )
+
+
 async def close_references(
     directory: Any,
     source_record: dict[str, Any],
@@ -1069,34 +1123,33 @@ async def close_references(
     checkpoint_ctx = source_record.get("_pagination_checkpoint_context")
     runtime_run_id = getattr(checkpoint_ctx, "acquisition_root_run_id", None) or run_id
     try:
-        repair_counts, unresolved_keys, skipped_bulk_orphans, supplemental_status = await _repair_missing_references(
-            directory, source_record, persist, dataset_id, timeout=timeout, run_id=run_id
-        )
-        stored_by_type = (
-            await uhc_scan.stored_resource_counts(directory, dataset_id, RESOURCES)
-            if _stored_count is _DEFAULT_STORED_COUNT
-            else {rt: await _stored_count(directory, dataset_id, rt) for rt in RESOURCES}
-        )
+        (
+            repair_counts_by_type,
+            unresolved_keys,
+            skipped_orphans_by_type,
+            supplemental_status,
+        ) = await _run_reference_closure(directory, source_record, persist, dataset_id, timeout=timeout, run_id=run_id)
+        stored_by_type = await _load_stored_counts(directory, dataset_id)
     finally:
         centene_partition.release_runtime(source_record["source_id"], runtime_run_id)
-    confirmed_not_found = sum(counts.get("not_found", 0) for counts in repair_counts.values())
+    confirmed_not_found = sum(counts.get("not_found", 0) for counts in repair_counts_by_type.values())
     for target_type in ("Organization", "Practitioner", "Location"):
         count_by_type[target_type] = stored_by_type[target_type]
     _LOGGER.info(
         "Centene reference closure finished: stored=%s repair=%s not_found=%s supp_status=%s skipped=%s unresolved=%s",
         stored_by_type,
-        repair_counts,
+        repair_counts_by_type,
         confirmed_not_found,
         supplemental_status,
-        skipped_bulk_orphans,
+        skipped_orphans_by_type,
         len(unresolved_keys),
     )
     _record_closure_diagnostics(
         crawled_diagnostics,
         stored_by_type,
-        repair_counts,
+        repair_counts_by_type,
         confirmed_not_found=confirmed_not_found,
         supplemental_status=supplemental_status,
-        skipped_bulk_orphans=skipped_bulk_orphans,
+        skipped_bulk_orphans=skipped_orphans_by_type,
         unresolved_count=len(unresolved_keys),
     )

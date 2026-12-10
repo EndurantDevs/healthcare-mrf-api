@@ -902,9 +902,16 @@ async def _drain_proof_steps_async(steps: Generator[None, None, Any]) -> Any:
 
 
 class _RecordSpool:
-    def __init__(self, directory: Path, *, should_deduplicate: bool = False) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        should_deduplicate: bool = False,
+        sort_by_identity: bool = False,
+    ) -> None:
         self.directory = directory
         self.should_deduplicate = should_deduplicate
+        self.sort_by_identity = sort_by_identity
         self.buffer: list[bytes] = []
         self.paths: list[Path] = []
         self.file_digests: dict[Path, str] = {}
@@ -912,9 +919,17 @@ class _RecordSpool:
     def add(self, line: bytes) -> None:
         """Buffer one framed proof record and spill at the row bound."""
 
-        self.buffer.append(line)
+        framed = _proof_fast.frame_identity_record_line(line) if self.sort_by_identity else line
+        self.buffer.append(framed)
         if len(self.buffer) == _SPOOL_ROWS:
             self.flush()
+
+    def unframe(self, line: bytes) -> bytes:
+        """Strip any identity sort-key prefix added when sort_by_identity is enabled."""
+
+        if not self.sort_by_identity:
+            return line
+        return _proof_fast.unframe_identity_record_line(sys.modules[__name__], line)
 
     def flush(self) -> None:
         """Write the buffered proof records as one sorted, deduplicated run."""
@@ -1402,7 +1417,12 @@ def _merged_spool_lines(
             if close is not None:
                 streams.callback(close)
             readers.append(reader)
-        yield heapq.merge(*readers)
+        merged_lines = heapq.merge(*readers)
+        yield (
+            (spool.unframe(line) for line in merged_lines)
+            if getattr(spool, "sort_by_identity", False)
+            else merged_lines
+        )
 
 
 def _merged_resource_proof_summary(
@@ -1698,7 +1718,7 @@ async def _merge_spooled_dataset_shards(
     started_monotonic = time.monotonic()
     module = sys.modules[__name__]
     table_ref = _proof_relation(schema) if proof_table is None else storage_relation(schema, proof_table)
-    record_spool = _RecordSpool(directory / "records", should_deduplicate=True)
+    record_spool = _RecordSpool(directory / "records", should_deduplicate=True, sort_by_identity=True)
     npi_spool = _RecordSpool(directory / "npis", should_deduplicate=True)
     record_spool.directory.mkdir()
     npi_spool.directory.mkdir()
