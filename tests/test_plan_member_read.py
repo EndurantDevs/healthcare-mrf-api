@@ -369,3 +369,112 @@ async def test_single_snapshot_unfiltered_page_uses_index_order_and_caches_count
     assert detail["provider"]["npi"] == 1000000004
     assert f"FROM {scope_table} WHERE snapshot_key = :single_snapshot_key AND npi = :npi" in detail_session.calls[0][0]
     assert detail_session.calls[0][1] == {"single_snapshot_key": 809, "npi": 1000000004}
+
+
+def _mock_network_provider_plan_delegation(monkeypatch, release_b: str):
+    from api.endpoint import network_providers
+
+    monkeypatch.setattr(
+        plan_members,
+        "plan_release_npi_scope",
+        AsyncMock(
+            return_value=(
+                "SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)",
+                {"plan_scope_snapshot_keys_0": [801, 802]},
+            )
+        ),
+    )
+    monkeypatch.setattr(network_providers, "require_registry_auth", lambda _req: None)
+    return network_providers, release_b
+
+
+@pytest.mark.asyncio
+async def test_multi_plan_member_delegation_and_single_plan_compat(monkeypatch):
+    """Multi-plan healthporta_plan_ids resolve releases, union NPIs, and delegate from network_providers."""
+    plan_a = "hpplan_" + "A" * 26
+    plan_b = "hpplan_" + "B" * 26
+    network_providers, release_b = _mock_network_provider_plan_delegation(monkeypatch, "hprelease_" + "2" * 26)
+    sessions = iter(
+        [
+            _FakeSession(
+                [
+                    [
+                        {"healthporta_plan_id": plan_a, "plan_release_id": _RELEASE_ID},
+                        {"healthporta_plan_id": plan_b, "plan_release_id": release_b},
+                    ],
+                    [{"total_count": 2, "page_npis": [1000000004, 1000000012]}],
+                ]
+            ),
+            _FakeSession(
+                [
+                    [{"healthporta_plan_id": plan_a, "plan_release_id": _RELEASE_ID}],
+                    [{"total_count": 1, "page_npis": [1000000004]}],
+                ]
+            ),
+        ]
+    )
+
+    @asynccontextmanager
+    async def fake_snapshot(_request, *, is_spatial):
+        assert is_spatial is False
+        yield next(sessions), None
+
+    monkeypatch.setattr(plan_members, "_plan_member_snapshot", fake_snapshot)
+    repeated_query = f"healthporta_plan_ids={plan_b}&healthporta_plan_ids={plan_a}&membership_level=provider&limit=5"
+    delegated_reply = await network_providers.network_provider_page(_request(repeated_query))
+    delegated_json = json.loads(delegated_reply.body)
+    assert (
+        delegated_reply.status == 200 and delegated_reply.headers["x-plan-release-id"] == f"{_RELEASE_ID},{release_b}"
+    )
+    assert delegated_json["plan_release_ids"] == [_RELEASE_ID, release_b]
+    assert [entry["npi"] for entry in delegated_json["providers"]] == [1000000004, 1000000012]
+
+    single_reply = await network_providers.network_provider_page(
+        _request(f"healthporta_plan_ids={plan_a}&membership_level=provider")
+    )
+    single_json = json.loads(single_reply.body)
+    assert (
+        single_reply.status == 200
+        and single_json["plan_release_id"] == _RELEASE_ID
+        and "plan_release_ids" not in single_json
+    )
+
+    fifty_plans = [f"hpplan_{index:026d}" for index in range(50)]
+    fifty_query = "&".join(f"healthporta_plan_ids={plan_id}" for plan_id in fifty_plans) + "&membership_level=provider"
+    parsed_fifty = plan_members._parse_query(_request(fifty_query), is_detail=False)
+    assert len(parsed_fifty.healthporta_plan_ids) == 50 and network_providers._uses_plan_member_scope(
+        _request(fifty_query)
+    )
+
+
+@pytest.mark.asyncio
+async def test_multi_plan_member_not_found_and_conflict_rejection(monkeypatch):
+    """Missing logical plans return 404 and conflicting or duplicate plan selectors return 400."""
+    from api.endpoint import network_providers
+
+    plan_a = "hpplan_" + "A" * 26
+    plan_b = "hpplan_" + "B" * 26
+    fake_session_missing = _FakeSession([[{"healthporta_plan_id": plan_a, "plan_release_id": _RELEASE_ID}]])
+
+    @asynccontextmanager
+    async def fake_missing_snapshot(_request, *, is_spatial):
+        assert is_spatial is False
+        yield fake_session_missing, None
+
+    monkeypatch.setattr(plan_members, "_plan_member_snapshot", fake_missing_snapshot)
+    monkeypatch.setattr(network_providers, "require_registry_auth", lambda _req: None)
+    missing_reply = await plan_members.serve_plan_member_page(
+        _request(f"healthporta_plan_ids={plan_a},{plan_b}&membership_level=provider")
+    )
+    assert missing_reply.status == 404
+    assert json.loads(missing_reply.body) == {"error": {"code": "plan_member_not_found"}}
+
+    for invalid_query in (
+        f"network_ids=7&healthporta_plan_ids={plan_a}",
+        f"plan_release_id={_RELEASE_ID}&healthporta_plan_ids={plan_a}",
+        f"healthporta_plan_id={plan_a}&healthporta_plan_ids={plan_b}",
+        f"healthporta_plan_ids={plan_a},{plan_a}",
+        f"healthporta_plan_ids={plan_a}&healthporta_plan_ids={plan_a}",
+    ):
+        conflict_reply = await network_providers.network_provider_page(_request(invalid_query))
+        assert conflict_reply.status == 400, invalid_query

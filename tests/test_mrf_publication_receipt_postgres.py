@@ -385,7 +385,7 @@ async def _rebuild_summary_with_input_fence(
                 text("SELECT count(*) FROM pg_index WHERE indrelid=to_regclass(:stage) AND indisvalid AND indisready"),
                 {"stage": f'"{schema_name}"."{stage_name}"'},
             )
-            == 3
+            == 4
         )
         assert not await session.scalar(
             text(

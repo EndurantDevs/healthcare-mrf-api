@@ -67,7 +67,11 @@ def _geo_session_bind_id(session) -> int | None:
         bind = session.get_bind()
     except Exception:
         return None
-    return id(bind) if bind is not None else None
+    if bind is None:
+        return None
+    engine = getattr(bind, "sync_engine", None) or getattr(bind, "engine", None) or bind
+    resolved_bind = getattr(engine, "sync_engine", None) or engine
+    return id(resolved_bind)
 
 
 async def _geo_cache_prefix(session, ttl_seconds: float) -> tuple[int, str] | None:

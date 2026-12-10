@@ -53,7 +53,11 @@ def _session_bind_id(session: Any) -> int | None:
         bind = get_bind()
     except Exception:
         return None
-    return id(bind) if bind is not None else None
+    if bind is None:
+        return None
+    engine = getattr(bind, "sync_engine", None) or getattr(bind, "engine", None) or bind
+    resolved_bind = getattr(engine, "sync_engine", None) or engine
+    return id(resolved_bind)
 
 
 def pg_attribute_columns_query(*, filtered: bool = False):

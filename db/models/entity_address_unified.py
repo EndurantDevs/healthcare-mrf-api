@@ -37,6 +37,7 @@ ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES = {
     "npi",
     "primary_npi",
     "coalesced_npi",
+    "service_coalesced_npi",
     "primary_state_city_npi",
     "primary_zip5_npi",
     ENTITY_ADDRESS_SERVING_ZIP5_NPI_INDEX,
@@ -80,6 +81,13 @@ class EntityAddressUnified(Base, JSONOutputMixin):
         {"index_elements": ("npi",), "name": "primary_npi", "where": "type='primary'"},
         {"index_elements": ("inferred_npi",), "name": "inferred_npi", "where": "inferred_npi IS NOT NULL"},
         {"index_elements": ("coalesce(npi, inferred_npi)",), "name": "coalesced_npi"},
+        {
+            "index_elements": ("coalesce(npi, inferred_npi)", "type", "address_key", "location_key"),
+            "name": "service_coalesced_npi",
+            "where": (
+                "type IN ('primary', 'secondary', 'practice', 'site') AND COALESCE(npi, inferred_npi) IS NOT NULL"
+            ),
+        },
         {"index_elements": ("entity_type", "coalesce(npi, inferred_npi)"), "name": "entity_type_coalesced_npi"},
         {
             "index_elements": ("state_name", "city_name", "npi"),

@@ -437,7 +437,7 @@ async def test_source_fixture_indexes_match_completed_model_without_extra_indexe
     ]
     assert sorted(source_indexes) == sorted(stage_indexes)
     if importer == "mrf":
-        assert len(source_indexes) == 20
+        assert len(source_indexes) == 21
         assert sum('ON "synthetic"."mrf_address" (checksum)' in statement for statement in source_indexes) == 1
         for table in ("plan", "plan_drug_raw", "plan_npi_raw", "plan_networktier"):
             assert not any(f'ON "synthetic"."{table}" ' in statement for statement in source_indexes)

@@ -184,6 +184,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261208120000_replay_address_canon_v5_functions",
     "20261209140000_plain_serving_zip5_npi_index",
     "20261209173000_refresh_serving_zip5_visibility",
+    "20261210010000_serving_read_path_concurrent_indexes",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",

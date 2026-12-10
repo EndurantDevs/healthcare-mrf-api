@@ -8,9 +8,10 @@ from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 import sanic.exceptions
 
-from api.plan_release_serving import (
-    normalize_plan_release_id,
-    resolve_plan_release_serving,
+from api.plan_release_serving import resolve_plan_release_serving
+from api.plan_scope_selection import (
+    parse_mixed_plan_scope_tokens,
+    resolve_current_plan_release_ids,
 )
 from api.ptg2_serving import _ptg2_npi_scope_table
 
@@ -656,17 +657,14 @@ def taxonomy_classification_subquery(conditions: str) -> str:
 
 
 def normalized_plan_release_id(raw_plan_release_id: Any) -> str | None:
-    """Validate and normalize an optional immutable plan release identifier."""
+    """Validate and normalize one or more immutable release or logical plan IDs."""
 
-    requested_plan_release_id = str(raw_plan_release_id or "").strip()
-    if not requested_plan_release_id:
-        return None
-    plan_release_id = normalize_plan_release_id(requested_plan_release_id)
-    if plan_release_id is None:
-        raise sanic.exceptions.InvalidUsage(
-            "plan_release_id must be hprelease_ followed by 26 uppercase Crockford base32 characters"
-        )
-    return plan_release_id
+    release_ids, plan_ids = parse_mixed_plan_scope_tokens(raw_plan_release_id)
+    if release_ids:
+        return ",".join(release_ids)
+    if plan_ids:
+        return ",".join(plan_ids)
+    return None
 
 
 def session_bind_cache_id(session: Any) -> int | None:
@@ -696,46 +694,61 @@ def _session_scope_cache(session: Any) -> dict[str, tuple[str, dict[str, list[in
     return scope_by_id
 
 
+async def _collect_release_snapshot_keys(
+    session: Any,
+    release_ids: Sequence[str],
+) -> dict[str, set[int]]:
+    snapshot_keys_by_table: dict[str, set[int]] = defaultdict(set)
+    for release_id in release_ids:
+        selection = await resolve_plan_release_serving(session, release_id)
+        if selection is None:
+            continue
+        tables_by_snapshot = selection.network_tables_by_snapshot()
+        if tables_by_snapshot is None:
+            raise RuntimeError("published plan release has incomplete network bindings")
+        for binding in selection.in_network_bindings:
+            serving_tables = tables_by_snapshot[binding.snapshot_id]
+            if serving_tables.shared_snapshot_key is None:
+                raise RuntimeError("published plan snapshot is not bound to strict shared-block storage")
+            snapshot_keys_by_table[_ptg2_npi_scope_table(serving_tables)].add(int(serving_tables.shared_snapshot_key))
+    return snapshot_keys_by_table
+
+
 async def plan_release_npi_scope(
     session: Any,
     raw_plan_release_id: Any,
 ) -> tuple[str | None, dict[str, list[int]]]:
-    """Return an exact immutable provider-membership subquery for a plan release."""
+    """Return an exact immutable provider-membership subquery for one or more plan releases."""
 
-    plan_release_id = normalized_plan_release_id(raw_plan_release_id)
-    if plan_release_id is None:
+    release_ids, plan_ids = parse_mixed_plan_scope_tokens(raw_plan_release_id)
+    if not release_ids and not plan_ids:
         return None, {}
     if session is None:
         raise RuntimeError("SQLAlchemy session not available on request context")
 
+    cache_key = ",".join(release_ids) if release_ids else ",".join(plan_ids)
     scope_by_id = _session_scope_cache(session)
-    if scope_by_id is not None and plan_release_id in scope_by_id:
-        cached_sql, cached_params_by_name = scope_by_id[plan_release_id]
+    if scope_by_id is not None and cache_key in scope_by_id:
+        cached_sql, cached_params_by_name = scope_by_id[cache_key]
         return cached_sql, {
             param_name: list(snapshot_keys) for param_name, snapshot_keys in cached_params_by_name.items()
         }
 
-    selection = await resolve_plan_release_serving(session, plan_release_id)
-    if selection is None:
+    effective_release_ids = (
+        await resolve_current_plan_release_ids(session, plan_ids, strict_not_found=False) if plan_ids else release_ids
+    )
+    if not effective_release_ids:
         return "SELECT NULL::BIGINT AS npi WHERE FALSE", {}
-    tables_by_snapshot = selection.network_tables_by_snapshot()
-    if tables_by_snapshot is None:
-        raise RuntimeError("published plan release has incomplete network bindings")
 
-    snapshot_keys_by_table: dict[str, set[int]] = defaultdict(set)
-    for binding in selection.in_network_bindings:
-        serving_tables = tables_by_snapshot[binding.snapshot_id]
-        if serving_tables.shared_snapshot_key is None:
-            raise RuntimeError("published plan snapshot is not bound to strict shared-block storage")
-        snapshot_keys_by_table[_ptg2_npi_scope_table(serving_tables)].add(int(serving_tables.shared_snapshot_key))
+    snapshot_keys_by_table = await _collect_release_snapshot_keys(session, effective_release_ids)
     if not snapshot_keys_by_table:
         return "SELECT NULL::BIGINT AS npi WHERE FALSE", {}
     scope_sql, params_by_name = plan_scope_query(snapshot_keys_by_table)
     if scope_by_id is not None:
-        scope_by_id[plan_release_id] = (
-            scope_sql,
-            {param_name: list(snapshot_keys) for param_name, snapshot_keys in params_by_name.items()},
-        )
+        copied_params_by_name = {
+            param_name: list(snapshot_keys) for param_name, snapshot_keys in params_by_name.items()
+        }
+        scope_by_id[cache_key] = (scope_sql, copied_params_by_name)
     return scope_sql, params_by_name
 
 

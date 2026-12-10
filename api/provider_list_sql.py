@@ -206,6 +206,67 @@ def _phone_address_qualifier_sql(
     return " AND ".join(parts)
 
 
+def _split_unified_phone_candidate_rows_sql(
+    address_table_sql: str,
+    service_types: str,
+    qualifier_sql: str,
+    overlay_exists_sql: str,
+) -> str:
+    """Use separate phone_number and telephone_number digit indexes via disjoint UNION ALL arms."""
+    qualifier_clause = f"\n       AND {qualifier_sql}" if qualifier_sql else ""
+    return f"""
+phone_candidate_rows AS MATERIALIZED (
+    SELECT DISTINCT
+           COALESCE(phone_address.npi, phone_address.inferred_npi)::bigint AS provider_npi,
+           phone_address.address_key,
+           false AS provider_directory_matched,
+           NULL::varchar AS source_id,
+           NULL::varchar AS source_record_id,
+           phone_address.source_count::integer AS source_count
+      FROM {address_table_sql} AS phone_address
+     WHERE phone_address.type IN ({service_types})
+       AND phone_address.address_key IS NOT NULL
+       AND COALESCE(phone_address.npi, phone_address.inferred_npi) IS NOT NULL
+       AND phone_address.phone_number = :phone_digits{qualifier_clause}
+    UNION ALL
+    SELECT DISTINCT
+           COALESCE(phone_address.npi, phone_address.inferred_npi)::bigint AS provider_npi,
+           phone_address.address_key,
+           false AS provider_directory_matched,
+           NULL::varchar AS source_id,
+           NULL::varchar AS source_record_id,
+           phone_address.source_count::integer AS source_count
+      FROM (
+          SELECT * FROM {address_table_sql} AS phone_digits_row
+           WHERE phone_digits_row.type IN ({service_types})
+             AND phone_digits_row.telephone_number IS NOT NULL
+             AND phone_digits_row.telephone_number <> ''
+             AND regexp_replace(COALESCE(phone_digits_row.telephone_number, ''), '[^0-9]', '', 'g') = :phone_digits
+          OFFSET 0
+      ) AS phone_address
+     WHERE phone_address.address_key IS NOT NULL
+       AND COALESCE(phone_address.npi, phone_address.inferred_npi) IS NOT NULL
+       AND (phone_address.phone_number IS NULL OR phone_address.phone_number = ''){qualifier_clause}
+    UNION ALL
+    SELECT DISTINCT
+           overlay.npi::bigint AS provider_npi,
+           overlay.address_key,
+           true AS provider_directory_matched,
+           overlay.source_id::varchar,
+           overlay.source_record_id::varchar,
+           NULL::integer AS source_count
+      FROM matching_provider_directory_phone_rows AS overlay
+      JOIN current_provider_directory_runs AS current_run
+        ON current_run.source_id = overlay.source_id
+       AND current_run.run_id = overlay.last_seen_run_id
+      JOIN mrf.provider_directory_dataset_resource AS dataset_resource
+        ON dataset_resource.dataset_id = current_run.dataset_id
+       AND dataset_resource.resource_type = overlay.resource_type
+       AND dataset_resource.resource_id = overlay.resource_id{overlay_exists_sql}
+)
+"""
+
+
 def _address_phone_candidates_cte(
     address_table_sql: str,
     *,
@@ -219,31 +280,28 @@ def _address_phone_candidates_cte(
 
     if not _is_unified_address_table(address_table_sql) or is_scoped_address_relation(address_table_sql):
         return None
-    direct_phone = _address_phone_digits_filter("phone_address", address_table_sql)
     direct_qualifier = _phone_address_qualifier_sql(
         "phone_address", min_address_sources, min_address_score, min_address_score_explicit
     )
-    if direct_qualifier:
-        direct_phone += f" AND {direct_qualifier}"
     service_types = ", ".join(f"'{location_type}'" for location_type in GEO_SERVICE_LOCATION_TYPES)
-    phone_candidate_rows_cte = _PHONE_CANDIDATE_ROWS_CTE.format(
-        address_table_sql=address_table_sql,
-        service_types=service_types,
-        direct_phone=direct_phone,
-    )
     qualifying_sql = _phone_address_qualifier_sql(
         "qualifying_address", min_address_sources, min_address_score, min_address_score_explicit
     )
-    if qualifying_sql:
-        phone_candidate_rows_cte = phone_candidate_rows_cte.replace(
-            "AND dataset_resource.resource_id = overlay.resource_id",
-            "AND dataset_resource.resource_id = overlay.resource_id "
-            f"AND EXISTS (SELECT 1 FROM {address_table_sql} qualifying_address "
-            f"WHERE qualifying_address.type IN ({service_types}) "
-            "AND COALESCE(qualifying_address.npi, qualifying_address.inferred_npi) = overlay.npi "
-            "AND qualifying_address.address_key = overlay.address_key "
-            f"AND {qualifying_sql})",
-        )
+    overlay_exists_sql = (
+        f" AND EXISTS (SELECT 1 FROM {address_table_sql} qualifying_address "
+        f"WHERE qualifying_address.type IN ({service_types}) "
+        "AND COALESCE(qualifying_address.npi, qualifying_address.inferred_npi) = overlay.npi "
+        "AND qualifying_address.address_key = overlay.address_key "
+        f"AND {qualifying_sql})"
+        if qualifying_sql
+        else ""
+    )
+    phone_candidate_rows_cte = _split_unified_phone_candidate_rows_sql(
+        address_table_sql,
+        service_types,
+        direct_qualifier,
+        overlay_exists_sql,
+    )
     candidate_limit_clause = "LIMIT :candidate_limit" if is_bounded else ""
     return named_source_data_sql(
         ",\n".join(

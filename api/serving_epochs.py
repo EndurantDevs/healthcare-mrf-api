@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -86,8 +87,53 @@ _TRACKED_IMPORTERS = tuple(
 
 _DEFAULT_PRESENCE_TTL_SECONDS = 60.0
 _DEGRADED_PRESENCE_TTL_SECONDS = 15.0
-_EPOCH_CACHE: OrderedDict[tuple[int, str, str, str | None], tuple[float, dict[str, str]]] = OrderedDict()
-_PRESENCE_CACHE: OrderedDict[tuple[int, str, str, str | None], tuple[float, frozenset[str]]] = OrderedDict()
+_DOMAIN_CACHE_MAX_ENTRIES = _CACHE_MAX_ENTRIES * len(SERVING_EPOCH_DOMAINS)
+_CacheKey = tuple[int, str, str, str | None]
+_EPOCH_CACHE: OrderedDict[_CacheKey, tuple[float, dict[str, str]]] = OrderedDict()
+_DOMAIN_EPOCH_CACHE: OrderedDict[tuple[_CacheKey, str], tuple[float, str]] = OrderedDict()
+_PRESENCE_CACHE: OrderedDict[_CacheKey, tuple[float, frozenset[str], frozenset[str]]] = OrderedDict()
+_INFLIGHT_LOCKS_BY_KEY: OrderedDict[tuple[Any, ...], asyncio.Lock] = OrderedDict()
+
+_REQUIRED_KEYS_BY_DOMAIN: Mapping[str, frozenset[str]] = {
+    "npi": frozenset({"npi_gen"}),
+    "address": frozenset({"addr_gen", "addr_alias"}),
+    "provider_directory": frozenset({"pd_editions", "pd_profile_gen", "cms_npd_release", "ref_family"}),
+    "network_catalog": frozenset({"net_control", "net_manifest", "reg_rev"}),
+    "plans": frozenset({"ref_family", "plan_summary", "import_run"}),
+    "pricing_claims": frozenset(
+        {"proc_tax_signal", "tax_pub_state", "ptg2_snapshot", "ptg2_source", "ptg2_plan_source", "import_run"}
+    ),
+    "drug_claims": frozenset({"rx_rollup", "import_run"}),
+    "quality": frozenset({"ref_family", "import_run"}),
+    "fhir_formulary": frozenset({"fhir_formulary"}),
+    "hospital_prices": frozenset({"hospital_prices", "hospital_price_attempts"}),
+    "codes": frozenset({"code_sets_gen", "ms_drg_gen", "clinical_area", "ref_family", "import_run"}),
+    "geo": frozenset({"addr_gen", "addr_alias", "ref_family"}),
+    "pharmacies": frozenset({"partd_snapshot", "license_snapshot", "ref_family", "addr_gen", "addr_alias"}),
+    "site_intelligence": frozenset(
+        {
+            "addr_gen",
+            "addr_alias",
+            "ref_family",
+            "partd_snapshot",
+            "license_snapshot",
+            "proc_tax_signal",
+            "tax_pub_state",
+            "ptg2_snapshot",
+            "ptg2_source",
+            "ptg2_plan_source",
+            "import_run",
+        }
+    ),
+}
+_IMPORTERS_BY_DOMAIN: Mapping[str, tuple[str, ...]] = {
+    "plans": _PLANS_IMPORTERS,
+    "pricing_claims": _PRICING_IMPORTERS,
+    "drug_claims": _DRUG_IMPORTERS,
+    "quality": _QUALITY_IMPORTERS,
+    "codes": _CODES_IMPORTERS,
+    "site_intelligence": _PRICING_IMPORTERS,
+}
 
 
 def _quote(identifier: str) -> str:
@@ -129,14 +175,34 @@ def _session_bind_id(session: Any) -> int | None:
         bind = get_bind()
     except Exception:
         return None
-    return id(bind) if bind is not None else None
+    if bind is None:
+        return None
+    engine = getattr(bind, "sync_engine", None) or getattr(bind, "engine", None) or bind
+    resolved_bind = getattr(engine, "sync_engine", None) or engine
+    return id(resolved_bind)
 
 
-def _lru_put(cache: OrderedDict, key: Any, value: Any) -> None:
-    cache[key] = value
+def _lru_put(cache: OrderedDict, key: Any, cached_entry: Any, *, max_entries: int = _CACHE_MAX_ENTRIES) -> None:
+    cache[key] = cached_entry
     cache.move_to_end(key)
-    while len(cache) > _CACHE_MAX_ENTRIES:
+    while len(cache) > max_entries:
         cache.popitem(last=False)
+
+
+def _inflight_lock(lock_key: tuple[Any, ...]) -> asyncio.Lock:
+    loop_key = (id(asyncio.get_running_loop()), *lock_key)
+    existing = _INFLIGHT_LOCKS_BY_KEY.get(loop_key)
+    if existing is not None:
+        _INFLIGHT_LOCKS_BY_KEY.move_to_end(loop_key)
+        return existing
+    created = asyncio.Lock()
+    _INFLIGHT_LOCKS_BY_KEY[loop_key] = created
+    while len(_INFLIGHT_LOCKS_BY_KEY) > _DOMAIN_CACHE_MAX_ENTRIES:
+        oldest_key, oldest_lock = next(iter(_INFLIGHT_LOCKS_BY_KEY.items()))
+        if oldest_lock.locked():
+            break
+        _INFLIGHT_LOCKS_BY_KEY.pop(oldest_key, None)
+    return created
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -299,11 +365,14 @@ _SUBQUERY_TEMPLATES: Mapping[str, str] = {
     "import_run": (
         "SELECT coalesce(jsonb_object_agg(latest.importer, jsonb_build_array("
         f"latest.run_id, {_naive_ts('latest.finished_at')}"
-        ")), '{{}}'::jsonb)::text FROM ("
-        "SELECT DISTINCT ON (importer) importer, run_id, finished_at "
+        ")), '{{}}'::jsonb)::text "
+        "FROM unnest(CAST(:tracked_importers AS text[])) AS tracked(importer) "
+        "CROSS JOIN LATERAL ("
+        "SELECT importer, run_id, finished_at "
         "FROM {rel} "
-        "WHERE status = 'succeeded' AND importer = ANY(CAST(:tracked_importers AS text[])) "
-        "ORDER BY importer, finished_at DESC NULLS LAST, run_id DESC"
+        "WHERE status = 'succeeded' AND importer = tracked.importer "
+        "ORDER BY finished_at DESC NULLS LAST, run_id DESC "
+        "LIMIT 1"
         ") latest"
     ),
 }
@@ -363,12 +432,16 @@ async def _probe_relation_presence(
     return frozenset(present_key_set)
 
 
-def _query_params_for_keys(keys: Mapping[str, str] | tuple[str, ...], db_schema: str) -> dict[str, Any]:
+def _query_params_for_keys(
+    keys: Mapping[str, str] | tuple[str, ...],
+    db_schema: str,
+    tracked_importers: tuple[str, ...] = _TRACKED_IMPORTERS,
+) -> dict[str, Any]:
     param_by_name: dict[str, Any] = {}
     if "pd_editions" in keys:
         param_by_name["db_schema"] = db_schema
     if "import_run" in keys:
-        param_by_name["tracked_importers"] = list(_TRACKED_IMPORTERS)
+        param_by_name["tracked_importers"] = list(tracked_importers)
     return param_by_name
 
 
@@ -377,6 +450,7 @@ async def _fetch_raw_inputs_individually(
     sql_by_key: Mapping[str, str],
     present_keys: frozenset[str],
     db_schema: str,
+    tracked_importers: tuple[str, ...] = _TRACKED_IMPORTERS,
 ) -> tuple[dict[str, Any], frozenset[str]]:
     raw_by_key: dict[str, Any] = {}
     accessible_key_set = set(present_keys)
@@ -384,7 +458,10 @@ async def _fetch_raw_inputs_individually(
         try:
             async with session.begin_nested():
                 raw_by_key[key] = (
-                    await session.execute(text(f"SELECT ({sql})"), _query_params_for_keys((key,), db_schema))
+                    await session.execute(
+                        text(f"SELECT ({sql})"),
+                        _query_params_for_keys((key,), db_schema, tracked_importers),
+                    )
                 ).scalar()
         except SQLAlchemyError as exc:
             if _sqlstate(exc) not in {"42501", "42P01"}:
@@ -402,6 +479,7 @@ async def _fetch_raw_inputs(
     present_keys: frozenset[str],
     relation_by_key: Mapping[str, str],
     db_schema: str,
+    tracked_importers: tuple[str, ...] = _TRACKED_IMPORTERS,
 ) -> tuple[dict[str, Any], frozenset[str]]:
     sql_by_key = _subquery_by_key(present_keys, relation_by_key)
     if not sql_by_key:
@@ -411,7 +489,12 @@ async def _fetch_raw_inputs(
     try:
         async with session.begin_nested() if has_savepoint else contextlib.nullcontext():
             result_row = (
-                (await session.execute(text(f"SELECT {projection}"), _query_params_for_keys(sql_by_key, db_schema)))
+                (
+                    await session.execute(
+                        text(f"SELECT {projection}"),
+                        _query_params_for_keys(sql_by_key, db_schema, tracked_importers),
+                    )
+                )
                 .mappings()
                 .one()
             )
@@ -419,7 +502,13 @@ async def _fetch_raw_inputs(
     except SQLAlchemyError as exc:
         if _sqlstate(exc) not in {"42501", "42P01"} or not has_savepoint:
             raise
-    return await _fetch_raw_inputs_individually(session, sql_by_key, present_keys, db_schema)
+    return await _fetch_raw_inputs_individually(
+        session,
+        sql_by_key,
+        present_keys,
+        db_schema,
+        tracked_importers,
+    )
 
 
 def _decode_json_cell(raw: Any) -> Any:
@@ -541,9 +630,9 @@ def compute_domain_epochs(raw_inputs: Mapping[str, Any]) -> dict[str, str]:
     return {domain: epoch_by_domain[domain] for domain in SERVING_EPOCH_DOMAINS}
 
 
-async def get_serving_epochs(session: Any) -> dict[str, str]:
-    """Return micro-cached portable serving-epoch digests for all read domains."""
-
+def _epoch_cache_context(
+    session: Any,
+) -> tuple[str, str, str | None, _CacheKey | None, float]:
     db_schema = _db_schema()
     reg_schema = registry_schema()
     taxonomy_pub_schema = procedure_taxonomy_publication_schema()
@@ -552,42 +641,162 @@ async def get_serving_epochs(session: Any) -> dict[str, str]:
     )
     bind_id = _session_bind_id(session)
     cache_key = (bind_id, db_schema, reg_schema, taxonomy_control_schema) if bind_id is not None else None
-    ttl = _cache_ttl_seconds()
-    if cache_key is not None and ttl > 0:
-        entry = _EPOCH_CACHE.get(cache_key)
-        if entry is not None:
-            expires_at, cached_epochs = entry
-            if time.monotonic() < expires_at:
-                _EPOCH_CACHE.move_to_end(cache_key)
-                return dict(cached_epochs)
-            _EPOCH_CACHE.pop(cache_key, None)
+    return db_schema, reg_schema, taxonomy_control_schema, cache_key, _cache_ttl_seconds()
 
+
+def _cached_full_epochs(cache_key: _CacheKey | None, ttl: float) -> dict[str, str] | None:
+    if cache_key is None or ttl <= 0:
+        return None
+    entry = _EPOCH_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    expires_at, cached_by_domain = entry
+    if time.monotonic() < expires_at:
+        _EPOCH_CACHE.move_to_end(cache_key)
+        return dict(cached_by_domain)
+    _EPOCH_CACHE.pop(cache_key, None)
+    return None
+
+
+def _cached_domain_epoch(cache_key: _CacheKey | None, domain: str, ttl: float) -> str | None:
+    full_by_domain = _cached_full_epochs(cache_key, ttl)
+    if full_by_domain is not None:
+        return full_by_domain[domain]
+    if cache_key is None or ttl <= 0:
+        return None
+    domain_key = (cache_key, domain)
+    entry = _DOMAIN_EPOCH_CACHE.get(domain_key)
+    if entry is None:
+        return None
+    expires_at, cached_digest = entry
+    if time.monotonic() < expires_at:
+        _DOMAIN_EPOCH_CACHE.move_to_end(domain_key)
+        return cached_digest
+    _DOMAIN_EPOCH_CACHE.pop(domain_key, None)
+    return None
+
+
+async def _resolve_present_relations(
+    session: Any,
+    cache_key: _CacheKey | None,
+    scoped_relations_by_key: Mapping[str, str],
+) -> frozenset[str]:
+    needed_keys = frozenset(scoped_relations_by_key)
+    if not needed_keys:
+        return frozenset()
     now = time.monotonic()
-    relations = _candidate_relations(db_schema, reg_schema, taxonomy_control_schema)
-    present_entry = _PRESENCE_CACHE.get(cache_key) if cache_key is not None else None
-    present: frozenset[str] | None = None
-    if present_entry is not None:
-        if now < present_entry[0]:
+    probed_keys: frozenset[str] = frozenset()
+    present_keys: frozenset[str] = frozenset()
+    cached_entry = _PRESENCE_CACHE.get(cache_key) if cache_key is not None else None
+    if cached_entry is not None:
+        if now < cached_entry[0]:
             _PRESENCE_CACHE.move_to_end(cache_key)
-            present = present_entry[1]
+            probed_keys, present_keys = cached_entry[1], cached_entry[2]
         else:
             _PRESENCE_CACHE.pop(cache_key, None)
-    if present is None:
-        present = await _probe_relation_presence(session, relations)
+    missing_probe_by_key = {
+        key: rel_name for key, rel_name in scoped_relations_by_key.items() if key not in probed_keys
+    }
+    if missing_probe_by_key:
+        newly_present = await _probe_relation_presence(session, missing_probe_by_key)
+        probed_keys = probed_keys | frozenset(missing_probe_by_key)
+        present_keys = present_keys | newly_present
         if cache_key is not None:
-            presence_ttl = (
-                _DEFAULT_PRESENCE_TTL_SECONDS if len(present) == len(relations) else _DEGRADED_PRESENCE_TTL_SECONDS
-            )
-            _lru_put(_PRESENCE_CACHE, cache_key, (now + presence_ttl, present))
+            is_complete = len(present_keys) == len(probed_keys)
+            presence_ttl = _DEFAULT_PRESENCE_TTL_SECONDS if is_complete else _DEGRADED_PRESENCE_TTL_SECONDS
+            _lru_put(_PRESENCE_CACHE, cache_key, (now + presence_ttl, probed_keys, present_keys))
+    return present_keys & needed_keys
 
-    raw_inputs, accessible = await _fetch_raw_inputs(session, present, relations, db_schema)
-    if cache_key is not None and accessible != present:
-        _lru_put(_PRESENCE_CACHE, cache_key, (now + _DEGRADED_PRESENCE_TTL_SECONDS, accessible))
 
-    epochs = compute_domain_epochs(raw_inputs)
+def _record_inaccessible_relations(
+    cache_key: _CacheKey | None,
+    probed_hint: frozenset[str],
+    present_hint: frozenset[str],
+    dropped_keys: frozenset[str],
+) -> None:
+    if cache_key is None or not dropped_keys:
+        return
+    cached_entry = _PRESENCE_CACHE.get(cache_key)
+    probed_keys = cached_entry[1] if cached_entry is not None else probed_hint
+    present_keys = cached_entry[2] if cached_entry is not None else present_hint
+    _lru_put(
+        _PRESENCE_CACHE,
+        cache_key,
+        (time.monotonic() + _DEGRADED_PRESENCE_TTL_SECONDS, probed_keys, present_keys - dropped_keys),
+    )
+
+
+async def _load_full_serving_epochs(
+    session: Any,
+    db_schema: str,
+    relation_by_key: Mapping[str, str],
+    cache_key: _CacheKey | None,
+    ttl: float,
+) -> dict[str, str]:
+    present = await _resolve_present_relations(session, cache_key, relation_by_key)
+    raw_by_key, accessible = await _fetch_raw_inputs(session, present, relation_by_key, db_schema)
+    if accessible != present:
+        _record_inaccessible_relations(cache_key, frozenset(relation_by_key), present, present - accessible)
+    epoch_by_domain = compute_domain_epochs(raw_by_key)
     if cache_key is not None and ttl > 0:
-        _lru_put(_EPOCH_CACHE, cache_key, (time.monotonic() + ttl, dict(epochs)))
-    return epochs
+        expires_at = time.monotonic() + ttl
+        _lru_put(_EPOCH_CACHE, cache_key, (expires_at, dict(epoch_by_domain)))
+        for domain, digest in epoch_by_domain.items():
+            _lru_put(
+                _DOMAIN_EPOCH_CACHE,
+                (cache_key, domain),
+                (expires_at, digest),
+                max_entries=_DOMAIN_CACHE_MAX_ENTRIES,
+            )
+    return epoch_by_domain
+
+
+async def get_serving_epochs(session: Any) -> dict[str, str]:
+    """Return micro-cached portable serving-epoch digests for all read domains."""
+
+    db_schema, reg_schema, taxonomy_control_schema, cache_key, ttl = _epoch_cache_context(session)
+    cached_by_domain = _cached_full_epochs(cache_key, ttl)
+    if cached_by_domain is not None:
+        return cached_by_domain
+    relation_by_key = _candidate_relations(db_schema, reg_schema, taxonomy_control_schema)
+    if cache_key is None or ttl <= 0:
+        return await _load_full_serving_epochs(session, db_schema, relation_by_key, cache_key, ttl)
+    async with _inflight_lock(("full", cache_key)):
+        cached_by_domain = _cached_full_epochs(cache_key, ttl)
+        if cached_by_domain is not None:
+            return cached_by_domain
+        return await _load_full_serving_epochs(session, db_schema, relation_by_key, cache_key, ttl)
+
+
+async def _load_domain_serving_epoch(
+    session: Any,
+    domain: str,
+    db_schema: str,
+    relation_by_key: Mapping[str, str],
+    cache_key: _CacheKey | None,
+    ttl: float,
+) -> str:
+    required_keys = _REQUIRED_KEYS_BY_DOMAIN[domain]
+    scoped_relations_by_key = {key: rel_name for key, rel_name in relation_by_key.items() if key in required_keys}
+    present = await _resolve_present_relations(session, cache_key, scoped_relations_by_key)
+    raw_by_key, accessible = await _fetch_raw_inputs(
+        session,
+        present,
+        scoped_relations_by_key,
+        db_schema,
+        tracked_importers=_IMPORTERS_BY_DOMAIN.get(domain, ()),
+    )
+    if accessible != present:
+        _record_inaccessible_relations(cache_key, frozenset(scoped_relations_by_key), present, present - accessible)
+    digest = compute_domain_epochs(raw_by_key)[domain]
+    if cache_key is not None and ttl > 0:
+        _lru_put(
+            _DOMAIN_EPOCH_CACHE,
+            (cache_key, domain),
+            (time.monotonic() + ttl, digest),
+            max_entries=_DOMAIN_CACHE_MAX_ENTRIES,
+        )
+    return digest
 
 
 async def get_domain_serving_epoch(session: Any, domain: str) -> str:
@@ -595,8 +804,18 @@ async def get_domain_serving_epoch(session: Any, domain: str) -> str:
 
     if domain not in SERVING_EPOCH_DOMAINS:
         raise ValueError(f"Unknown serving epoch domain: {domain!r}")
-    epoch_by_domain = await get_serving_epochs(session)
-    return epoch_by_domain[domain]
+    db_schema, reg_schema, taxonomy_control_schema, cache_key, ttl = _epoch_cache_context(session)
+    cached_digest = _cached_domain_epoch(cache_key, domain, ttl)
+    if cached_digest is not None:
+        return cached_digest
+    relation_by_key = _candidate_relations(db_schema, reg_schema, taxonomy_control_schema)
+    if cache_key is None or ttl <= 0:
+        return await _load_domain_serving_epoch(session, domain, db_schema, relation_by_key, cache_key, ttl)
+    async with _inflight_lock(("domain", cache_key, domain)):
+        cached_digest = _cached_domain_epoch(cache_key, domain, ttl)
+        if cached_digest is not None:
+            return cached_digest
+        return await _load_domain_serving_epoch(session, domain, db_schema, relation_by_key, cache_key, ttl)
 
 
 def serving_epochs_payload(epochs: Mapping[str, str]) -> dict[str, Any]:
@@ -612,4 +831,6 @@ def clear_serving_epochs_cache() -> None:
     """Clear in-process serving-epoch and relation-presence caches."""
 
     _EPOCH_CACHE.clear()
+    _DOMAIN_EPOCH_CACHE.clear()
     _PRESENCE_CACHE.clear()
+    _INFLIGHT_LOCKS_BY_KEY.clear()

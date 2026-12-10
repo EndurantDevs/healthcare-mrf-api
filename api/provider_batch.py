@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sanic import response
-from sanic.exceptions import InvalidUsage
+from sanic.exceptions import Forbidden, InvalidUsage
 from sanic.request.parameters import RequestParameters
 from sqlalchemy import String, column, select, text, values
 
@@ -21,6 +21,15 @@ from api.address_score_filter import (
 from api.address_source_filter import filter_address_source_rows, parse_min_address_sources
 from api.endpoint import npi
 from api.endpoint.pagination import parse_pagination
+from api.plan_release_read_boundary import PLAN_RELEASE_READ_BOUNDARY_HEADER
+from api.plan_scope_selection import (
+    ALL_PLAN_SCOPE_PARAM_NAMES,
+    MAX_MEMBER_PLAN_IDS,
+    PLAN_RELEASE_PARAM_NAMES,
+    canonical_plan_scope_arg,
+    canonical_plan_scope_key,
+    extract_batch_plan_scope,
+)
 from api.provider_profile_snapshot import provider_directory_snapshot_read
 from process.custom_import.read_contracts import CustomImportReadUnavailableError
 
@@ -255,15 +264,31 @@ def parse_native_batch_query(document):
 
     if type(document) is not dict:
         raise InvalidUsage("native_query must be an object")
-    shape_by_field = {name: value for name, value in document.items() if name in {"extra_info", "address_grouping"}}
-    if any(type(value) is not str or len(value) > 2048 for value in shape_by_field.values()):
+    shape_by_field = {
+        field_name: field_val
+        for field_name, field_val in document.items()
+        if field_name in {"extra_info", "address_grouping"}
+    }
+    if any(type(field_val) is not str or len(field_val) > 2048 for field_val in shape_by_field.values()):
         raise InvalidUsage("native shape options must be strings")
-    list_query_by_field = {name: value for name, value in document.items() if name not in shape_by_field}
+    plan_selectors_by_field = {
+        field_name: field_val for field_name, field_val in document.items() if field_name in ALL_PLAN_SCOPE_PARAM_NAMES
+    }
+    canonical_plan_scope = (
+        canonical_plan_scope_arg(plan_selectors_by_field, max_items=MAX_MEMBER_PLAN_IDS)
+        if plan_selectors_by_field
+        else None
+    )
+    list_query_by_field = {
+        field_name: field_val
+        for field_name, field_val in document.items()
+        if field_name not in shape_by_field and field_name not in ALL_PLAN_SCOPE_PARAM_NAMES
+    }
     if list_query_by_field.get("view") == "full":
         list_query_by_field["view"] = ""
     args = _parse_native_query(list_query_by_field)
-    for name, value in shape_by_field.items():
-        args[name] = [value]
+    for field_name, field_val in shape_by_field.items():
+        args[field_name] = [field_val]
     for name in ("address_key", "address_site_key"):
         if name in args:
             args[name] = [npi._normalize_uuid_key(args.get(name), name) or ""]
@@ -274,6 +299,8 @@ def parse_native_batch_query(document):
         raise InvalidUsage("address_grouping must be flat or premise")
     if grouping == npi.ADDRESS_GROUPING_PREMISE and any(args.get(name) for name in ("address_key", "address_site_key")):
         raise InvalidUsage("address selectors are not supported with premise grouping")
+    if canonical_plan_scope is not None:
+        args[canonical_plan_scope_key(canonical_plan_scope)] = [canonical_plan_scope]
     return args
 
 
@@ -505,7 +532,7 @@ def _batch_eligibility_args(native_args, requested_count):
 
 def _uses_plan_batch_fast_path(remaining_keys, native_args, import_context, native_scope_preparer, session):
     return (
-        remaining_keys == {"plan_release_id"}
+        remaining_keys in ({"plan_release_id"}, {"healthporta_plan_id"})
         and import_context is None
         and native_scope_preparer is None
         and npi.current_network_address_scope() is None
@@ -553,7 +580,8 @@ async def _batch_eligible_npis(
     )
     remaining_keys = set(native_args) - local_keys - {"npi"}
     if _uses_plan_batch_fast_path(remaining_keys, native_args, import_context, native_scope_preparer, session):
-        selected_npis = await _plan_release_batch_npis(session, found_npis, native_args.get("plan_release_id"))
+        plan_selector = native_args.get("plan_release_id") or native_args.get("healthporta_plan_id")
+        selected_npis = await _plan_release_batch_npis(session, found_npis, plan_selector)
     elif remaining_keys:
         args = _batch_eligibility_args(native_args, len(requested))
         reply = await npi.list_providers(
@@ -857,31 +885,56 @@ async def build_native_batch_payload(
     }
 
 
+def _strip_batch_body_selectors(raw_body: Any) -> Any:
+    if not isinstance(raw_body, Mapping):
+        return raw_body
+    excluded_keys = {"native_query"} | set(ALL_PLAN_SCOPE_PARAM_NAMES)
+    return {name: value for name, value in raw_body.items() if name not in excluded_keys}
+
+
+def _require_internal_batch_release_boundary(request: Any, raw_body: Any, native_query: Any) -> None:
+    has_raw_release = any(
+        isinstance(container, Mapping) and any(key in container for key in PLAN_RELEASE_PARAM_NAMES)
+        for container in (raw_body, native_query)
+    )
+    if not has_raw_release:
+        return
+    headers = getattr(request, "headers", None)
+    getall_fn = getattr(headers, "getall", None)
+    if callable(getall_fn) and getall_fn(PLAN_RELEASE_READ_BOUNDARY_HEADER, []) != ["internal"]:
+        raise Forbidden("raw plan release selectors require the internal read listener")
+
+
 @provider_directory_snapshot_read
 async def serve_native_batch(request, *, session=None):
     """Return up to 100 provider summaries from one bounded database pipeline."""
     started = time.monotonic()
     request_body = request.json
-    native_query = request_body.get("native_query") if isinstance(request_body, Mapping) else None
-    if isinstance(request_body, Mapping) and "native_query" in request_body:
-        batch_params = npi._normalize_npi_batch_request(
-            {name: value for name, value in request_body.items() if name != "native_query"}
-        )
-        payload = await read_native_batch(
-            request,
-            batch_params,
-            native_args=parse_native_batch_query(native_query),
-            session=session,
-        )
+    has_native_query = isinstance(request_body, Mapping) and "native_query" in request_body
+    native_query = request_body.get("native_query") if has_native_query else None
+    _require_internal_batch_release_boundary(request, request_body, native_query)
+    plan_scope = extract_batch_plan_scope(getattr(request, "args", None), request_body, native_query)
+    if plan_scope is not None and npi.current_network_address_scope() is not None:
+        raise InvalidUsage("plan_release_id cannot be combined with network_ids")
+    batch_params = npi._normalize_npi_batch_request(_strip_batch_body_selectors(request_body))
+    if has_native_query or plan_scope is not None:
+        native_args = parse_native_batch_query(native_query) if has_native_query else RequestParameters()
+        if plan_scope is not None:
+            for selector_key in ALL_PLAN_SCOPE_PARAM_NAMES:
+                native_args.pop(selector_key, None)
+            native_args[canonical_plan_scope_key(plan_scope)] = [plan_scope]
+        batch_payload = await read_native_batch(request, batch_params, native_args=native_args, session=session)
+        if not has_native_query:
+            batch_payload.pop("pagination", None)
     else:
-        batch_params = npi._normalize_npi_batch_request(request_body)
-        payload = await npi._build_npi_batch_payload(batch_params, session=session)
-    payload["meta"] = {
+        batch_payload = await npi._build_npi_batch_payload(batch_params, session=session)
+    batch_payload["meta"] = {
         "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
         "max_batch_size": npi.NPI_BATCH_MAX_SIZE,
         "view": "summary",
     }
-    return response.json(payload, default=str)
+    headers_by_name = {"Cache-Control": "private, no-store"} if plan_scope is not None else None
+    return response.json(batch_payload, default=str, headers=headers_by_name)
 
 
 def native_batch_dba_names(

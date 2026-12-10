@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sanic.exceptions import InvalidUsage, NotFound
+from sanic.exceptions import Forbidden, InvalidUsage, NotFound
 
 from api import custom_import_provider_batch as import_batch
 from api import custom_import_provider_geo as import_geo
@@ -812,3 +813,163 @@ async def test_optional_match_location_prestages_candidates_once(monkeypatch):
     assert any("UPDATE pg_temp.custom_import_plan_candidates" in sql for sql in executed_statements)
     imported._stage_scope_occurrences_and_prices.assert_awaited_once()
     imported._stage_scope.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_multi_plan_scope_snapshot_union_and_batch_arrays(monkeypatch):
+    """Multi-plan selectors union snapshot keys, bind geo cursors, and extract batch JSON arrays."""
+    from sanic.request.parameters import RequestParameters
+
+    from api import plan_scope_selection, provider_search_sql
+
+    plan_a = "hpplan_" + "A" * 26
+    plan_b = "hpplan_" + "B" * 26
+    release_a = "hprelease_" + "1" * 26
+    release_b = "hprelease_" + "2" * 26
+    key_by_release = {release_a: 801, release_b: 809}
+
+    async def fake_resolve(_session, release_id):
+        key = key_by_release[release_id]
+        serving = SimpleNamespace(shared_snapshot_key=key, npi_scope_table="mrf.ptg2_v4_npi_scope")
+        return SimpleNamespace(
+            in_network_bindings=[SimpleNamespace(snapshot_id=f"snap-{key}")],
+            network_tables_by_snapshot=lambda: {f"snap-{key}": serving},
+        )
+
+    monkeypatch.setattr(provider_search_sql, "resolve_plan_release_serving", fake_resolve)
+    monkeypatch.setattr(provider_search_sql, "_ptg2_npi_scope_table", lambda _t: "mrf.ptg2_v4_npi_scope")
+    monkeypatch.setattr(
+        provider_search_sql,
+        "resolve_current_plan_release_ids",
+        AsyncMock(return_value=(release_a, release_b)),
+    )
+
+    scope_sql, scope_params = await provider_search_sql.plan_release_npi_scope(
+        SimpleNamespace(info={}), f"{plan_b},{plan_a}"
+    )
+    assert scope_sql == "SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    assert scope_params == {"plan_scope_snapshot_keys_0": [801, 809]}
+
+    monkeypatch.setattr(npi_module, "current_network_address_scope", lambda: None)
+    cursor_one = npi_module._nearby_cursor_scope(RequestParameters({"healthporta_plan_ids": [plan_a]}))
+    cursor_two = npi_module._nearby_cursor_scope(RequestParameters({"healthporta_plan_ids": [plan_a, plan_b]}))
+    assert cursor_one != cursor_two
+
+    extracted_scope = plan_scope_selection.extract_batch_plan_scope(
+        RequestParameters(),
+        {"npis": ["1000000004"], "healthporta_plan_ids": [plan_b, plan_a]},
+        None,
+    )
+    assert extracted_scope == f"{plan_a},{plan_b}"
+    with pytest.raises(InvalidUsage, match="conflicting"):
+        plan_scope_selection.extract_batch_plan_scope(
+            RequestParameters({"healthporta_plan_id": [plan_a]}),
+            {"npis": ["1000000004"], "healthporta_plan_ids": [plan_b]},
+            None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_batch_logical_plan_handoff_and_strict_release_validation(monkeypatch):
+    """Preserve hpplan_ kind across batch eligibility, enforce internal release boundary, and reject malformed IDs."""
+    from multidict import CIMultiDict
+    from sanic.request.parameters import RequestParameters
+
+    from api import plan_scope_selection
+
+    plan_a, plan_b = "hpplan_" + "A" * 26, "hpplan_" + "B" * 26
+    batch_args = provider_batch.parse_native_batch_query({"healthporta_plan_ids": [plan_b, plan_a], "state": "NY"})
+    assert batch_args.get("healthporta_plan_id") == f"{plan_a},{plan_b}" and "plan_release_id" not in batch_args
+
+    list_calls: list[str | None] = []
+
+    async def fake_list_providers(_req, *, native_args=None, **_kwargs):
+        list_calls.append(native_args.get("healthporta_plan_id"))
+        payload = {"rows": [{"npi": 1000000004}], "total": 1, "total_source": "computed"}
+        return SimpleNamespace(status=200, body=json.dumps(payload).encode())
+
+    monkeypatch.setattr(npi_module, "list_providers", fake_list_providers)
+    eligible = await provider_batch._batch_eligible_npis(
+        SimpleNamespace(), batch_args, None, [1000000004, 1000000012], [1000000004, 1000000012], SimpleNamespace()
+    )
+    assert eligible == [1000000004] and list_calls == [f"{plan_a},{plan_b}"]
+
+    ext_req = SimpleNamespace(headers=CIMultiDict())
+    with pytest.raises(Forbidden):
+        provider_batch._require_internal_batch_release_boundary(ext_req, {"plan_release_ids": [_RELEASE_ID]}, None)
+    provider_batch._require_internal_batch_release_boundary(ext_req, {"healthporta_plan_ids": [plan_a]}, None)
+
+    monkeypatch.setattr(npi_module, "_plan_release_npi_scope", AsyncMock(return_value=(None, {})))
+    with pytest.raises(InvalidUsage):
+        plan_scope_selection.canonical_plan_scope_arg(RequestParameters({"plan_release_id": ["fixture-release"]}))
+
+
+def _setup_scoped_plans_by_npi_mocks(monkeypatch, plan_a: str, plan_b: str, release_a: str, release_b: str) -> None:
+    from api import plan_scope_selection
+
+    key_by_release = {release_a: 801, release_b: 809}
+
+    async def fake_resolve(_session, release_id):
+        key = key_by_release[release_id]
+        serving = SimpleNamespace(shared_snapshot_key=key, npi_scope_table="mrf.ptg2_v4_npi_scope")
+        return SimpleNamespace(
+            plan_release_id=release_id,
+            healthporta_plan_id=plan_a if release_id == release_a else plan_b,
+            plan_version_id="hpplanv_" + ("1" if release_id == release_a else "2") * 26,
+            release_month="2026-07" if release_id == release_a else "2025-12",
+            release_status="published",
+            in_network_bindings=[SimpleNamespace(snapshot_id=f"snap-{key}")],
+            network_tables_by_snapshot=lambda: {f"snap-{key}": serving},
+        )
+
+    class _PlansSession:
+        async def execute(self, statement, params=None):
+            sql = str(statement)
+            if "FROM mrf.npi" in sql:
+                return SimpleNamespace(scalar=lambda: params["npi"] == 1000000004)
+            if "FROM mrf.plan_release_serving_revision" in sql:
+                revisions = [
+                    {"healthporta_plan_id": plan_a, "plan_release_id": release_a},
+                    {"healthporta_plan_id": plan_b, "plan_release_id": release_b},
+                ]
+                return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: revisions))
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [801, 809]))
+
+    @asynccontextmanager
+    async def fake_dir_snapshot(_db, _schema):
+        yield _PlansSession()
+
+    monkeypatch.setattr(plan_scope_selection, "resolve_plan_release_serving", fake_resolve)
+    monkeypatch.setattr(plan_scope_selection, "_ptg2_npi_scope_table", lambda _t: "mrf.ptg2_v4_npi_scope")
+    monkeypatch.setattr("api.provider_profile_snapshot.provider_directory_read_snapshot", fake_dir_snapshot)
+    monkeypatch.setattr("db.connection.has_reader_session", lambda _req: False)
+
+
+@pytest.mark.asyncio
+async def test_scoped_plans_by_npi_returns_matched_releases(monkeypatch):
+    """Scoped /npi/plans_by_npi/<npi> returns matched published hpplan_... entries and filters by year."""
+    import json
+
+    from sanic.request.parameters import RequestParameters
+
+    plan_a, plan_b = "hpplan_" + "A" * 26, "hpplan_" + "B" * 26
+    _setup_scoped_plans_by_npi_mocks(monkeypatch, plan_a, plan_b, "hprelease_" + "1" * 26, "hprelease_" + "2" * 26)
+
+    plans_reply = await npi_module.get_plans_by_npi(
+        SimpleNamespace(args=RequestParameters({"healthporta_plan_ids": [plan_a, plan_b]})),
+        "1000000004",
+    )
+    assert plans_reply.status == 200 and plans_reply.headers["cache-control"] == "private, no-store"
+    assert [entry["healthporta_plan_id"] for entry in json.loads(plans_reply.body)["plan_data"]] == [plan_a, plan_b]
+
+    year_reply = await npi_module.get_plans_by_npi(
+        SimpleNamespace(args=RequestParameters({"healthporta_plan_ids": [plan_a, plan_b], "year": ["2026"]})),
+        "1000000004",
+    )
+    assert [entry["healthporta_plan_id"] for entry in json.loads(year_reply.body)["plan_data"]] == [plan_a]
+
+    with pytest.raises(NotFound):
+        await npi_module.get_plans_by_npi(
+            SimpleNamespace(args=RequestParameters({"healthporta_plan_ids": [plan_a]})),
+            "1000000099",
+        )
