@@ -31,6 +31,7 @@ from sqlalchemy import and_, cast, insert, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 
+from api import plan_pricing_build_admission as factor_admission
 from api import provider_directory_cms_registry_stop as cms_registry_stop
 from api.cigna_collection_worker import (
     _locked_ptg_source_replay,
@@ -57,6 +58,8 @@ from api.control_workers import (
     _request_nucc_cancel,
     exact_worker_presence,
 )
+from api.plan_pricing_projection_completion import has_durable_factor_phase, settle_pending_pricing_run
+from api.plan_pricing_worker_policy import projection_registry_entry
 from api.scoped_catalog_publisher_worker import request_cancel as request_catalog_stop
 from db.models import ImportRun, PTG2ImportRun, PTG2Snapshot, db
 from process import mrf_discovery_acquisition_guard as mrf_acquisition
@@ -805,54 +808,6 @@ def _json_safe_default(value: Any) -> Any:
     return None
 
 
-def _plan_pricing_projection_registry_entry() -> dict[str, Any]:
-    return {
-        "name": "plan-pricing-projection",
-        "engine": ENGINE_NAME,
-        "family": "mrf",
-        "kind": "control",
-        "lifecycle": "single",
-        "schedulable": False,
-        "cancelable": False,
-        "retryable": True,
-        "enqueue_adapter": "arq_single_job",
-        "queue": "arq:PTGCandidateAudit",
-        "depends_on": [],
-        "params_schema": [
-            {
-                "name": "projection_contract",
-                "opts": ["--projection-contract"],
-                "required": True,
-                "multiple": False,
-                "is_flag": False,
-                "type": "string",
-                "default": None,
-                "help": "Exact plan-pricing projection contract.",
-            },
-            {
-                "name": "binding_manifest_digest",
-                "opts": ["--binding-manifest-digest"],
-                "required": True,
-                "multiple": False,
-                "is_flag": False,
-                "type": "string",
-                "default": None,
-                "help": "Exact release binding-manifest digest.",
-            },
-            {
-                "name": "bindings",
-                "opts": ["--bindings"],
-                "required": True,
-                "multiple": False,
-                "is_flag": False,
-                "type": "array",
-                "default": None,
-                "help": "Exact release binding array.",
-            },
-        ],
-    }
-
-
 _PLAN_PRICING_PREWARM_PARAM_NAMES = frozenset({"plan_release_id", "serving_revision_id", "projection_id"})
 
 
@@ -1032,7 +987,7 @@ def importer_registry() -> list[dict[str, Any]]:
         )
     importers.extend(
         (
-            _plan_pricing_projection_registry_entry(),
+            projection_registry_entry(ENGINE_NAME),
             _plan_pricing_prewarm_registry_entry(),
             _plan_pricing_em_distance_registry_entry(),
             _membership_projection_registry_entry(),
@@ -1556,7 +1511,7 @@ def _ptg_full_rebuild_scope_digest(raw_token: Any, *, run_id: str) -> str:
 
 
 def _overlay_live_progress(data: dict[str, Any]) -> dict[str, Any]:
-    if data.get("status") not in ACTIVE_STATUSES:
+    if data.get("status") not in ACTIVE_STATUSES or has_durable_factor_phase(data):
         return data
     live = read_live_progress(str(data.get("run_id") or ""))
     if not live:
@@ -1731,6 +1686,8 @@ async def get_import_run(run_id: str) -> dict[str, Any] | None:
     if not (durable_run := await _read_control_run(run_id)):
         return None
     public_run = normalize_run(durable_run)
+    if (reconciled := await settle_pending_pricing_run(public_run)) is not None:
+        return reconciled
     if public_run.get("importer") not in STALE_WORKER_RECONCILIATION_IMPORTERS and public_run.get("importer") != "nucc":
         public_run = await _sync_terminal_worker_failure(public_run)
     blank_metrics_by_name = await _allowed_amount_blank_terminal_metrics(durable_run, public_run)
@@ -2617,7 +2574,10 @@ async def find_importer_run_by_idempotency_key(
         .limit(1)
     )
     row = result.scalar_one_or_none()
-    return normalize_run(row) if row else None
+    if row is None:
+        return None
+    run = normalize_run(row)
+    return await settle_pending_pricing_run(run) or run
 
 
 async def _idempotent_import_run(
@@ -3180,6 +3140,9 @@ def _is_parallel_active_importer_run_allowed(
     payload: dict[str, Any],
     idempotency_key: str | None,
 ) -> bool:
+    if factor_admission.is_factor_build(importer, payload.get("params")):
+        # The final serializable transaction checks the release slot.
+        return True
     if importer == "ptg-candidate-audit":
         return is_parallel_ptg_candidate_audit_allowed(payload, idempotency_key)
     if importer != "ptg":
@@ -3524,8 +3487,18 @@ async def _admit_import_row(
     if importer == "massachusetts-borim-profile":
         return await _admit_massachusetts_import_run(import_run_values_by_name)
     pricing_admission.require_pricing_admission(import_run_values_by_name)
+    if importer == "plan-pricing-projection":
+        return await factor_admission.admit_projection_build(import_run_values_by_name, ACTIVE_STATUSES)
     await db.execute(insert(ImportRun).values(**import_run_values_by_name))
     return None
+
+
+async def _import_replay_response(run, request):
+    """Only an exact pricing replay may deliver a pending release's job."""
+    current = normalize_run(run)
+    if request.get("idempotency_key") and request["idempotency_key"] == current.get("idempotency_key"):
+        return await factor_admission.deliver_pending_factor_run(current), False
+    return current, False
 
 
 async def create_import_run(
@@ -3652,6 +3625,7 @@ async def create_import_run(
         "retry_of_run_id": str(request_payload_map.get("retry_of_run_id") or "").strip() or None,
     }
     await admit_pricing_request(pricing_request_by_field)
+    factor_admission.require_factor_release(pricing_request_by_field)
     if (
         idempotency_key
         and importer not in {"provider-directory-fhir", "hospital-prices"}
@@ -3662,7 +3636,7 @@ async def create_import_run(
             require_pricing_replay(replayed_run, pricing_request_by_field)
             pricing_admission.require_pricing_admission(replayed_run)
             _validate_massachusetts_request(importer, normalized_params_by_name, replayed_run)
-            return normalize_run(replayed_run), False
+            return await _import_replay_response(replayed_run, pricing_request_by_field)
     if (
         importer not in {"provider-directory-fhir", "hospital-prices"}
         and not is_ptg_source_file_admission
@@ -3678,7 +3652,7 @@ async def create_import_run(
             await recheck_collection_replay(normalized_params_by_name, active_importer)
             _validate_massachusetts_request(importer, normalized_params_by_name, active_importer)
             _validate_registry_cms_source_params(importer, normalized_params_by_name, active_importer)
-            return normalize_run(active_importer), False
+            return await _import_replay_response(active_importer, pricing_request_by_field)
 
     now = utc_now()
     retry_of_run_id = str(request_payload_map.get("retry_of_run_id") or "").strip() or None
@@ -3741,8 +3715,7 @@ async def create_import_run(
             is_ptg_source_file_admission=is_ptg_source_file_admission,
         )
         if blocking_run:
-            require_pricing_replay(blocking_run, pricing_request_by_field)
-            return normalize_run(blocking_run), False
+            return await _import_replay_response(blocking_run, pricing_request_by_field)
     except IntegrityError:
         if idempotency_key:
             replayed_run = await _idempotent_import_run(
@@ -3759,8 +3732,10 @@ async def create_import_run(
                 ):
                     raise ValueError("hospital-price idempotency key belongs to a different import request")
                 pricing_admission.require_pricing_admission(replayed_run)
-                return normalize_run(replayed_run), False
+                return await _import_replay_response(replayed_run, pricing_request_by_field)
         raise
+    if factor_admission.is_factor_build(importer, normalized_params_by_name):
+        return await factor_admission.deliver_pending_factor_run(import_run_values_by_name), True
     if importer == "nucc":
         return await _enqueue_nucc_run(import_run_values_by_name, param_views.enqueue_by_name), True
     enqueue_result = await _enqueue_import_start(
@@ -4092,7 +4067,9 @@ def _safe_enqueued_job_id(
     if any(name in params_by_name for name in ephemeral_param_names):
         return str(requested_job_id or "")
     explicit_job_id = getattr(job, "job_id", None)
-    if importer in {"nucc", "code-sets"} and requested_job_id:
+    if (
+        importer in {"nucc", "code-sets"} or factor_admission.is_factor_build(importer, params_by_name)
+    ) and requested_job_id:
         if job is not None and explicit_job_id != requested_job_id:
             raise RuntimeError(f"{importer.upper()} enqueue acknowledgement identity changed")
         return str(requested_job_id)
@@ -4265,6 +4242,10 @@ async def request_cancel(run_id: str) -> dict[str, Any] | None:
     current = await get_import_run(run_id)
     if not current:
         return None
+    from api.plan_pricing_projection_cancel import is_active_factor_run, request_factor_cancel
+
+    if is_active_factor_run(current):
+        return await request_factor_cancel(current)
     if current.get("importer") == "nucc":
         return await _request_nucc_cancel(run_id)
     if (
@@ -4894,7 +4875,9 @@ async def _reconcile_cancel_queue_residue(
             ):
                 return refusal
         else:
-            if not _is_queued_arq_cancel(run, metrics):
+            from api.plan_pricing_projection_cancel import has_factor_cancel_fence
+
+            if not (_is_queued_arq_cancel(run, metrics) or has_factor_cancel_fence(run)):
                 return refusal
             _run_id, _importer, expected_queue, expected_job_id = _reconciliation_arq_identity(run)
             persisted_queue = str(metrics.get("queue") or "").strip()

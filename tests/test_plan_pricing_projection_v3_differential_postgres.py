@@ -24,6 +24,105 @@ from api.plan_pricing_aggregate_pack import AggregateZipRecord
 from api.plan_pricing_projection_contract import table
 from api.plan_pricing_projection_v3_types import _BuildState
 from tests.address_source_prepared_postgres_support import check_threshold_specific_prepared_candidates
+from tests.plan_pricing_cancellation_postgres_cases import (
+    factor_control_database as factor_control_database,
+)
+from tests.plan_pricing_cancellation_postgres_cases import (
+    test_factor_cancel_publishes_committed_queued_intent_once as test_factor_cancel_publishes_committed_queued_intent_once,
+)
+from tests.plan_pricing_cancellation_postgres_cases import (
+    test_factor_cancel_retries_a_busy_signal_record as test_factor_cancel_retries_a_busy_signal_record,
+)
+from tests.plan_pricing_cancellation_postgres_cases import (
+    test_factor_cancel_retries_keep_proven_queue_cleanup as test_factor_cancel_retries_keep_proven_queue_cleanup,
+)
+from tests.plan_pricing_cancellation_postgres_cases import (
+    test_factor_cancellation_orders_concurrent_launch as test_factor_cancellation_orders_concurrent_launch,
+)
+from tests.plan_pricing_cancellation_postgres_cases import (
+    test_factor_publication_and_operator_cancel_have_one_outcome as test_factor_publication_and_operator_cancel_have_one_outcome,
+)
+from tests.plan_pricing_cancellation_postgres_cases import (
+    test_factor_publication_connects_to_the_selected_primary as test_factor_publication_connects_to_the_selected_primary,
+)
+from tests.plan_pricing_cancellation_postgres_cases import (
+    test_factor_tag_is_visible_before_the_first_provider_lock as test_factor_tag_is_visible_before_the_first_provider_lock,
+)
+from tests.plan_pricing_dense_dictionary_postgres_cases import (
+    test_dense_code_build_preserves_aliases_empty_sets_and_source_counts as test_dense_code_build_preserves_aliases_empty_sets_and_source_counts,
+)
+from tests.plan_pricing_dense_dictionary_postgres_cases import (
+    test_dense_dictionary_bounds_atom_pages_and_rolls_back_excess_work as test_dense_dictionary_bounds_atom_pages_and_rolls_back_excess_work,
+)
+from tests.plan_pricing_dense_dictionary_postgres_cases import (
+    test_dense_dictionary_matches_warm_and_cold_prices as test_dense_dictionary_matches_warm_and_cold_prices,
+)
+from tests.plan_pricing_dense_dictionary_postgres_cases import (
+    test_dense_dictionary_refuses_damaged_source as test_dense_dictionary_refuses_damaged_source,
+)
+from tests.plan_pricing_dense_reader_postgres_cases import (
+    dense_connection as dense_connection,
+)
+from tests.plan_pricing_dense_reader_postgres_cases import (
+    test_dense_request_shares_expansion_budget_across_bindings as test_dense_request_shares_expansion_budget_across_bindings,
+)
+from tests.plan_pricing_dense_reader_postgres_cases import (
+    test_invalid_dense_packets_fail_closed as test_invalid_dense_packets_fail_closed,
+)
+from tests.plan_pricing_dense_reader_postgres_cases import (
+    test_invalid_dense_price_dictionaries_fail_closed as test_invalid_dense_price_dictionaries_fail_closed,
+)
+from tests.plan_pricing_dense_reader_postgres_cases import (
+    test_selected_dense_rates_and_source_occurrences as test_selected_dense_rates_and_source_occurrences,
+)
+from tests.plan_pricing_dense_reader_postgres_cases import (
+    test_unpriced_source_code_preserves_source_count as test_unpriced_source_code_preserves_source_count,
+)
+from tests.plan_pricing_factor_build_postgres_cases import (
+    test_active_factor_mask_shares_the_two_binding_graph_budget as test_active_factor_mask_shares_the_two_binding_graph_budget,
+)
+from tests.plan_pricing_factor_build_postgres_cases import (
+    test_complete_pricing_generation_reuses_only_an_authenticated_manifest as test_complete_pricing_generation_reuses_only_an_authenticated_manifest,
+)
+from tests.plan_pricing_factor_page_cases import (
+    test_dense_state_page_keeps_global_ordinals as test_dense_state_page_keeps_global_ordinals,
+)
+from tests.plan_pricing_factor_page_cases import (
+    test_large_sparse_profile_round_trips as test_large_sparse_profile_round_trips,
+)
+from tests.plan_pricing_factor_page_cases import (
+    test_legacy_arrays_charge_all_retained_bytes as test_legacy_arrays_charge_all_retained_bytes,
+)
+from tests.plan_pricing_factor_publication_cases import (
+    test_competing_named_candidate_rolls_back_without_blocking_serving as test_competing_named_candidate_rolls_back_without_blocking_serving,
+)
+from tests.plan_pricing_factor_publication_cases import (
+    test_completed_source_batches_release_portals_and_preserve_snapshot as test_completed_source_batches_release_portals_and_preserve_snapshot,
+)
+from tests.plan_pricing_factor_publication_cases import (
+    test_factor_transaction_limits_respect_database_settings as test_factor_transaction_limits_respect_database_settings,
+)
+from tests.plan_pricing_factor_publication_cases import (
+    test_registry_replay_checks_constraints_on_the_existing_name as test_registry_replay_checks_constraints_on_the_existing_name,
+)
+from tests.plan_pricing_factor_publication_cases import (
+    test_storage_reconciles_every_retained_price_and_atom as test_storage_reconciles_every_retained_price_and_atom,
+)
+from tests.plan_pricing_geographic_factors_postgres_cases import (
+    test_factor_geography_matches_cards_and_attributed_aggregates as test_factor_geography_matches_cards_and_attributed_aggregates,
+)
+from tests.plan_pricing_geographic_factors_postgres_cases import (
+    test_named_prewarm_shapes_keep_rank as test_named_prewarm_shapes_keep_rank,
+)
+from tests.plan_pricing_legacy_factors_postgres_cases import (
+    test_factor_copy_bounds_correlated_and_empty_owners as test_factor_copy_bounds_correlated_and_empty_owners,
+)
+from tests.plan_pricing_legacy_factors_postgres_cases import (
+    test_sparse_legacy_memberships_round_trip_with_overlap_and_empty_set as test_sparse_legacy_memberships_round_trip_with_overlap_and_empty_set,
+)
+from tests.plan_pricing_state_scan_factors_postgres_cases import (
+    test_factorized_state_scan_matches_pages_and_respects_admitted_work as test_factorized_state_scan_matches_pages_and_respects_admitted_work,
+)
 from tests.test_plan_pricing_projection_postgres import (
     POSTGRES_DSN_ENV,
     TEST_DATABASE_PATTERN,

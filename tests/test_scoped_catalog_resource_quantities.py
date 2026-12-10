@@ -9,6 +9,7 @@ import pytest
 
 from api import control_workers as workers
 from api import scoped_catalog_publisher_worker as launcher
+from api.worker_job_matching import has_matching_worker_resources
 from tests.test_scoped_catalog_publisher import _request, _spec
 from tests.test_scoped_catalog_worker_repair import _run
 
@@ -18,7 +19,9 @@ from tests.test_scoped_catalog_worker_repair import _run
     [("0.5", "500m"), ("1.5Gi", "1536Mi"), ("1e3", "1k"), ("1E6", "1M"), ("1.0", 1), ("1u", "1000n")],
 )
 def test_equivalent_quantities_have_exact_numeric_equality(submitted, canonical):
-    assert launcher._resource_quantity(submitted) == launcher._resource_quantity(canonical)
+    assert has_matching_worker_resources(
+        {"resources": {"requests": {"cpu": submitted}}}, {"resources": {"requests": {"cpu": canonical}}}
+    )
 
 
 @pytest.mark.parametrize("quantity", ["NaN", "Infinity", "0.5junk", "1K", "", True, 0.5, None])

@@ -235,6 +235,22 @@ async def _verify_rollback(actors, settings, run_id, monkeypatch):
         assert await reader.scalar(text(f'SELECT count(*) FROM "{schema}".code_catalog')) == 1
 
 
+async def _writer_epochs(actors, importer):
+    """Read the advertised and domain-specific keys through the ordinary reader."""
+    from api.serving_epochs import get_domain_serving_epoch, get_serving_epochs
+
+    domains = {"codes"}
+    if importer in {"claims-pricing", "claims-procedures"}:
+        domains.update(("pricing_claims", "site_intelligence"))
+    elif importer == "drug-claims":
+        domains.add("drug_claims")
+    async with actors.builder.begin() as reader:
+        full = await get_serving_epochs(reader)
+        digest_by_domain = {domain: await get_domain_serving_epoch(reader, domain) for domain in domains}
+    assert digest_by_domain == {domain: full[domain] for domain in domains}
+    return digest_by_domain
+
+
 class TestCatalogWriters:
     """Exercise all protected writers using the code catalog PostgreSQL test database."""
 
@@ -250,25 +266,29 @@ class TestCatalogWriters:
             suffix = uuid4().hex[:8]
             run_id = "run_" + uuid4().hex
             # The alias exercises completion of a split started before private loads were enabled.
-            source = schema if importer == "claims-procedures" else stage.working_schema(importer, run_id)
-            if source != schema:
+            source_schema = schema if importer == "claims-procedures" else stage.working_schema(importer, run_id)
+            if source_schema != schema:
                 async with actors.builder.begin() as writer:
-                    await writer.execute(text(f'CREATE SCHEMA "{source}"'))
-            stages_by_model = {model: make_class(model, suffix, schema_override=source) for model in models}
+                    await writer.execute(text(f'CREATE SCHEMA "{source_schema}"'))
+            stages_by_model = {model: make_class(model, suffix, schema_override=source_schema) for model in models}
             await _install_slot(actors, schema)
-            await _seed_input(actors, importer, source, stages_by_model)
+            await _seed_input(actors, importer, source_schema, stages_by_model)
             await _create_run(actors, schema, run_id, importer)
             monkeypatch.setenv("HLTHPRT_SHARED_CATALOG_INPUT_OWNER", actors.roles["input_owner"])
-            handoff = await _prepare(actors, schema, run_id, importer, stages_by_model, source)
-            if source != schema:
+            handoff = await _prepare(actors, schema, run_id, importer, stages_by_model, source_schema)
+            if source_schema != schema:
                 async with actors.builder.begin() as reader:
-                    assert await reader.scalar(text("SELECT to_regnamespace(:name) IS NULL"), {"name": source})
+                    assert await reader.scalar(text("SELECT to_regnamespace(:name) IS NULL"), {"name": source_schema})
             await _replay_source_finalizer(monkeypatch, actors, importer, handoff)
             attempt = _attempt(handoff)
             assert (await run_publisher(settings, attempt))["status"] == "succeeded"
             assert (await run_publisher(settings, attempt))["replayed"]
             await _assert_published(actors, schema, groups, handoff)
+            monkeypatch.setenv("HLTHPRT_SERVING_EPOCHS_CACHE_TTL_SECONDS", "0")
+            published = await _writer_epochs(actors, importer)
             await _verify_rollback(actors, settings, run_id, monkeypatch)
+            restored = await _writer_epochs(actors, importer)
+            assert all(restored[domain] != digest for domain, digest in published.items())
 
     @pytest.mark.asyncio
     async def test_partial_split_cannot_publish_shared_tables(self, monkeypatch):

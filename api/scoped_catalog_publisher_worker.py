@@ -8,10 +8,10 @@ import hashlib
 import json
 import re
 from dataclasses import replace
-from decimal import Decimal, DecimalException, localcontext
 
 from sqlalchemy import text
 
+from api.worker_job_matching import has_matching_worker_resources
 from process import scoped_catalog_named_generation as generations
 from process import scoped_catalog_named_publication as publication
 from process import shared_catalog_writer_handoff as writers
@@ -241,44 +241,6 @@ def manifest(spec, request, image):
     }
 
 
-def _resource_quantity(value):
-    """Compare exact quantities despite Kubernetes canonical suffix changes."""
-    if type(value) not in {str, int}:
-        raise ValueError("invalid resource quantity")
-    value = str(value)
-    match = re.fullmatch(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?", value)
-    if match is None:
-        raise ValueError("invalid resource quantity")
-    number, suffix = match.groups()
-    if suffix and len(suffix) > 1 and suffix[0] in "eE" and suffix[-1] != "i":
-        return Decimal(number + suffix)
-    with localcontext() as context:
-        context.prec = len(value) + 20
-        if suffix and suffix.endswith("i"):
-            return Decimal(number) * (1024 ** ("KMGTPE".index(suffix[0]) + 1))
-        exponent_by_suffix = {"n": -9, "u": -6, "m": -3, "": 0, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
-        return Decimal(number).scaleb(exponent_by_suffix[suffix or ""])
-
-
-def _normalized_resources(resources):
-    """Keep every resource key while normalizing only its numeric quantity."""
-    if not isinstance(resources, dict) or set(resources) - {"requests", "limits"}:
-        raise ValueError("invalid resource map")
-    if any(not isinstance(values, dict) for values in resources.values()):
-        raise ValueError("invalid resource section")
-    normalized_by_section = {
-        section: {name: _resource_quantity(value) for name, value in values.items()}
-        for section, values in resources.items()
-        if values
-    }
-    if normalized_by_section.get("limits"):
-        normalized_by_section["requests"] = {
-            **normalized_by_section["limits"],
-            **normalized_by_section.get("requests", {}),
-        }
-    return normalized_by_section
-
-
 def _matches(actual, expected):
     try:
         pod = actual["spec"]["template"]["spec"]
@@ -308,14 +270,13 @@ def _matches(actual, expected):
         container = pod["containers"][0]
         return (
             not container.get("envFrom")
-            and _normalized_resources(container.get("resources", {}))
-            == _normalized_resources(wanted["containers"][0].get("resources", {}))
+            and has_matching_worker_resources(container, wanted["containers"][0])
             and all(
                 container.get(key) == wanted["containers"][0][key]
                 for key in ("image", "command", "args", "env", "workingDir", "securityContext")
             )
         )
-    except KeyError, TypeError, ValueError, DecimalException:
+    except KeyError, TypeError, ValueError:
         return False
 
 

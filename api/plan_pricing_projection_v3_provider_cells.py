@@ -304,30 +304,25 @@ def _materialized_provider_cell(
     npi: int,
     provider_by_field: Mapping[str, Any],
     state_witnesses: set[tuple[int, str]],
+    *,
+    cell_limit: int,
+    byte_limit: int,
 ) -> tuple[dict[str, Any], str | None]:
+    """Build one frozen ZIP/provider result and account for its state fragment."""
     state_code = _state_code(provider_by_field.get("state"))
     taxonomy_codes = _normalized_taxonomy_codes(provider_by_field)
     fragment = _provider_fragment(provider_by_field, taxonomy_codes)
     state_fragment = _state_fragment(provider_by_field, taxonomy_codes)
     geo_cell = str(provider_by_field["zip5"])
-    semantic_fragment = orjson.dumps(
-        (
-            fragment.decode("utf-8"),
-            provider_by_field.get("entity_type_code"),
-            taxonomy_codes,
-        )
-    )
+    semantic_fields = (fragment.decode("utf-8"), provider_by_field.get("entity_type_code"), taxonomy_codes)
     fragment_bytes = len(fragment) + len(state_fragment or b"")
-    if (
-        state.provider_cell_count >= MAX_PROJECTION_PROVIDER_CELLS
-        or state.provider_fragment_byte_count + fragment_bytes > MAX_PROJECTION_PROVIDER_FRAGMENT_BYTES
-    ):
+    if state.provider_cell_count >= cell_limit or state.provider_fragment_byte_count + fragment_bytes > byte_limit:
         raise ValueError("pricing projection provider-cell bound exceeded")
     digest_row(
         state.content_digest,
         "provider-cell",
         (npi, geo_cell),
-        semantic_fragment,
+        orjson.dumps(semantic_fields),
     )
     if state_fragment is not None:
         state_key = (npi, state_code or "")
@@ -362,7 +357,12 @@ def _provider_cell_rows(
     state: _BuildState,
     npi_batch: list[int],
     providers_by_npi: Mapping[int, Iterable[Mapping[str, Any]]],
+    *,
+    cell_limit: int | None = None,
+    byte_limit: int | None = None,
 ) -> list[dict[str, Any]]:
+    cell_limit = MAX_PROJECTION_PROVIDER_CELLS if cell_limit is None else cell_limit
+    byte_limit = MAX_PROJECTION_PROVIDER_FRAGMENT_BYTES if byte_limit is None else byte_limit
     if (
         set(providers_by_npi) - set(npi_batch)
         or sum(map(len, providers_by_npi.values())) > MAX_PROVIDER_CELLS_PER_BATCH
@@ -379,6 +379,8 @@ def _provider_cell_rows(
                 npi,
                 provider_by_field,
                 state_witnesses,
+                cell_limit=cell_limit,
+                byte_limit=byte_limit,
             )
             if state_code is not None:
                 expected_state_witnesses.add((npi, state_code))

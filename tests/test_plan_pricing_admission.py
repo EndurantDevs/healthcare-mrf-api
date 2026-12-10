@@ -10,12 +10,14 @@ from uuid import uuid4
 
 import pytest
 from sanic import Sanic
+from sqlalchemy.sql.dml import Insert
 
 from api import control, control_imports
 from db.models import db
 from process import plan_pricing_admission as admission
 from process.plan_pricing_control import pricing_control_digest
 from process.plan_pricing_control_transaction import pricing_worker_claim_transaction
+from tests.test_plan_pricing_free_space import _projection_connection
 from tests.test_plan_pricing_idempotency import _durable_import_request
 
 UNCONFIGURED = "pricing control schema is unavailable or invalid"
@@ -140,14 +142,14 @@ async def test_reserved_run_is_refused_before_initial_target(reserved_run, monke
 async def test_ordinary_run_inserts_without_a_control_transaction(monkeypatch):
     run_by_field = _durable_import_request("plan-pricing-projection", "ordinary-run")
     events = _database(monkeypatch, run_by_field)
-    monkeypatch.setattr(db, "execute", AsyncMock())
+    slot = _projection_connection(monkeypatch)
     assert (
         await control_imports._admit_import_row(
             "plan-pricing-projection", run_by_field, is_ptg_source_file_admission=False
         )
         is None
     )
-    db.execute.assert_awaited_once()
+    assert isinstance(slot.status.await_args_list[-1].args[0], Insert)
     assert events == []
 
 
@@ -229,9 +231,9 @@ async def test_calibrated_release_admits_insert_replay_and_claim(monkeypatch, ca
 
     run = calibrated_release
     events = _database(monkeypatch, run)
-    monkeypatch.setattr(db, "execute", AsyncMock())
+    slot = _projection_connection(monkeypatch)
     await control_imports._admit_import_row("plan-pricing-projection", run, is_ptg_source_file_admission=False)
-    db.execute.assert_awaited_once()
+    assert isinstance(slot.status.await_args_list[-1].args[0], Insert)
     monkeypatch.setattr(control_imports, "find_importer_run_by_idempotency_key", AsyncMock(return_value=run))
     replay, created = await control_imports.create_import_run(run)
     assert not created and replay["run_id"] == run["run_id"]

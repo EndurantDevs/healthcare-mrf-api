@@ -154,6 +154,10 @@ def test_projection_build_uses_existing_durable_single_job_worker():
     )
 
     assert contract["cancelable"] is False
+    assert contract["active_cancel_when"] == {
+        "triggered_by": "release",
+        "params": {"projection_contract": "plan_pricing_factorized_v5"},
+    }
     assert contract["queue"] == "arq:PTGCandidateAudit"
     assert [field["type"] for field in contract["params_schema"]] == [
         "string",

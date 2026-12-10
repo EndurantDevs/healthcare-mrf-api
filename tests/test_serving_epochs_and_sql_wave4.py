@@ -246,6 +246,25 @@ def test_compute_domain_epochs_deterministic_and_propagates():
         assert mutated[domain] != first[domain]
 
 
+@pytest.mark.parametrize(
+    ("family", "affected"),
+    [
+        ("claims-pricing", {"pricing_claims", "site_intelligence", "codes"}),
+        ("drug-claims", {"drug_claims", "codes"}),
+        ("clinical-reference", {"codes"}),
+    ],
+)
+def test_writer_generation_changes_only_its_serving_domains(family, affected):
+    raw = _baseline_raw_inputs()
+    original = serving_epochs.compute_domain_epochs(raw)
+    assert serving_epochs.compute_domain_epochs({**raw, "writer_generations": None}) == original
+    previous_by_family = {"claims-pricing": _UUID_A, "drug-claims": _UUID_A, "clinical-reference": _UUID_A}
+    restored = serving_epochs.compute_domain_epochs({**raw, "writer_generations": previous_by_family})
+    next_by_family = {**previous_by_family, family: _UUID_B}
+    published = serving_epochs.compute_domain_epochs({**raw, "writer_generations": next_by_family})
+    assert {domain for domain in restored if published[domain] != restored[domain]} == affected
+
+
 @pytest.mark.asyncio
 async def test_serving_epochs_sql_caches_and_handles_missing(monkeypatch):
     serving_epochs.clear_serving_epochs_cache()

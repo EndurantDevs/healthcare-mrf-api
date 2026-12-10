@@ -75,6 +75,7 @@ class _AdmittedWorkerRequest(dict[str, Any]):
     ordinary_fhir_profile_lease: object | None = None
     npi_source_launch: object | None = None
     scoped_catalog_admission: bool = False
+    factor_publication_job: tuple[str, str, str, str, str] | None = None
 
 
 _PROVIDER_DIRECTORY_WORKER_CLASS = "process.ProviderDirectoryFHIR"
@@ -539,7 +540,9 @@ async def _guarded_ptg_family_ensure(
         if any("plan-pricing-projection" in spec.importers for spec in selected_specs):
             from api.plan_pricing_worker_policy import admit_pricing_worker
 
-            await admit_pricing_worker(connection.raw_connection.driver_connection, run_id)
+            worker_payload.factor_publication_job = await admit_pricing_worker(
+                connection.raw_connection.driver_connection, run_id
+            )
         launch_task = asyncio.create_task(asyncio.to_thread(ensure_worker, worker_payload))
         return await _await_worker_launch(launch_task)
 
@@ -720,6 +723,7 @@ def _finish_spec_after_completed_start(importer: str, payload: dict[str, Any]) -
 
 
 def _ensure_spec(spec: WorkerSpec, launch_request: dict[str, Any]) -> dict[str, Any]:
+    """Start or reuse a worker on its admitted launcher."""
     from api.provider_directory_cms_registry_worker import authorized_cms_registry_worker_launch
 
     reference_launch = reference_source_worker.authorized_reference_source_worker_launch(spec, launch_request)
@@ -745,14 +749,11 @@ def _ensure_spec(spec: WorkerSpec, launch_request: dict[str, Any]) -> dict[str, 
         return {"status": "failed", "message": "ACA source worker requires exact admitted job"}
     if spec.worker_class == "process.Geo" and reference_launch is None:
         return {"status": "failed", "message": "Reference source worker requires exact admitted job"}
-    if (
-        cms_launch is not None
-        or fhir_launch is not None
-        or ordinary_job_id is not None
-        or npi_launch is not None
-        or reference_launch is not None
-        or aca_launch is not None
-    ) and _launcher_mode() != "kubernetes":
+    isolated_launches = (cms_launch, fhir_launch, ordinary_job_id, npi_launch, reference_launch, aca_launch)
+    if _launcher_mode() != "kubernetes" and (
+        any(launch is not None for launch in isolated_launches)
+        or plan_pricing_worker_policy.is_factor_publication(spec, launch_request)
+    ):
         return {"status": "failed", "message": "Source worker requires the configured isolated launcher"}
     state = _worker_state(spec, launch_request)
     if state.get("job_status") == "purpose_mismatch":
@@ -785,6 +786,7 @@ def _start_process(spec: WorkerSpec, payload: dict[str, Any]) -> int:
         directory.mkdir(parents=True, exist_ok=True)
     cmd = _worker_command(sys.executable, spec)
     env = os.environ.copy()
+    env.pop(plan_pricing_worker_policy.FACTOR_DSN_ENV, None)
     env["HLTHPRT_ACTIVE_WORKER_CLASS"] = spec.worker_class
     env["HLTHPRT_ACTIVE_WORKER_QUEUE"] = spec.queue
     import_id = _worker_import_id(spec, payload)
@@ -916,6 +918,15 @@ def _ensure_kubernetes_job(
     except _KubernetesApiError as exc:
         if exc.status != 409:
             return {**state, "status": "failed", "message": str(exc)}
+        if plan_pricing_worker_policy.is_factor_publication(spec, launch_request):
+            try:
+                existing = _kubernetes_request(
+                    "GET", f"/apis/batch/v1/namespaces/{namespace}/jobs/{job['metadata']['name']}"
+                )
+            except _KubernetesApiError:
+                return {**state, "status": "failed", "message": "Existing pricing worker is unavailable"}
+            if not plan_pricing_worker_policy.release_worker_job_set_matches(spec, launch_request, [existing]):
+                return {**state, "status": "failed", "message": "Existing pricing worker differs from admission"}
         status = "exists"
     refreshed = _worker_state(spec, launch_request)
     if refreshed.get("job_status") == "purpose_mismatch":
@@ -1097,7 +1108,7 @@ def _kubernetes_worker_base(spec: WorkerSpec) -> dict[str, Any]:
     }
 
 
-def _is_scoped_job_set_matching(spec, request, jobs):
+def _is_scoped_job_set_matching(spec, request, jobs, *, registry_read=False):
     """Recheck admitted execution before reusing or deleting listed Jobs."""
     from api.provider_directory_cms_registry_worker import (
         authorized_cms_registry_worker_launch,
@@ -1123,7 +1134,7 @@ def _is_scoped_job_set_matching(spec, request, jobs):
     if not (
         provider_directory_source_worker.is_fhir_job_set_matching(spec, request, jobs)
         and cigna_collection_worker.collection_job_set_matches(spec, request, jobs)
-        and plan_pricing_worker_policy.release_worker_job_set_matches(spec, request, jobs)
+        and (registry_read or plan_pricing_worker_policy.release_worker_job_set_matches(spec, request, jobs))
     ):
         return False
     npi_launch = npi_source_worker.authorized_npi_source_worker_launch(spec, request)
@@ -1159,7 +1170,7 @@ def _kubernetes_worker_state(spec: WorkerSpec, launch_request: dict[str, Any] | 
 
     raw_job_records = body.get("items") if isinstance(body, dict) else []
     jobs = [job_record for job_record in raw_job_records if isinstance(job_record, dict)]
-    if not _is_scoped_job_set_matching(spec, launch_request, jobs):
+    if not _is_scoped_job_set_matching(spec, launch_request, jobs, registry_read=launch_request is None):
         return {**state_base_dict, "job_status": "purpose_mismatch"}
     state_map = _kubernetes_job_state(state_base_dict, jobs, spec, launch_request or {})
     if state_map["job_status"] == "failed":
@@ -1335,11 +1346,10 @@ def _worker_job_environment(
         env_list.append({"name": "HLTHPRT_CONTROL_RUN_ID", "value": run_id})
     if (
         _uses_named_nucc_worker(spec)
+        or plan_pricing_worker_policy.is_factor_publication(spec, launch_request)
         or set(spec.importers).intersection(_SOURCE_PROFILE_IMPORTERS_BY_MODULE.values())
-        or (
-            provider_directory_source_worker.authorized_fhir_source_worker_launch(spec, launch_request) is not None
-            or npi_source_worker.authorized_npi_source_worker_launch(spec, launch_request) is not None
-        )
+        or provider_directory_source_worker.authorized_fhir_source_worker_launch(spec, launch_request) is not None
+        or npi_source_worker.authorized_npi_source_worker_launch(spec, launch_request) is not None
     ):
         policy_setting = "HLTHPRT_SOURCE_PROFILE_ROLE_POLICY_FILE"
         if policy_path := os.environ.get(policy_setting):
@@ -1574,6 +1584,7 @@ def _worker_job_manifest(
         spec, launch_request, labels_by_key, job_spec_dict["template"]["spec"]
     )
     reference_source_worker.apply_reference_source_worker_spec(spec, launch_request, labels_by_key, job_spec_dict)
+    plan_pricing_worker_policy.configure_factor_job(spec, launch_request, labels_by_key, job_spec_dict, volumes)
 
     registry_aca_source_worker.apply_aca_source_worker_spec(
         spec, launch_request, labels_by_key, job_spec_dict["template"]["spec"]
@@ -1586,6 +1597,8 @@ def _worker_job_manifest(
         "healthporta.com/importers": ",".join(spec.importers),
         "healthporta.com/run-id": run_id,
     }
+    if labels_by_key.get("healthporta.com/worker-purpose") == plan_pricing_worker_policy.FACTOR_PURPOSE:
+        annotations_by_key["healthporta.com/importers"] = launch_request.admitted_job[1]
     if fhir_launch is not None and fhir_launch.retry_of_run_id:
         annotations_by_key["healthporta.com/source-root-run-id"] = fhir_launch.root_run_id
     annotations_by_key.update(provider_directory_source_worker.fresh_route_annotations(spec, launch_request))
@@ -1752,6 +1765,12 @@ def _is_admitted_importer_selected(selection_spec, worker_class, launch_request)
 
     from api.provider_directory_cms_registry_worker import is_cms_registry_secret_selected
 
+    if (
+        pricing_selection := plan_pricing_worker_policy.factor_environment_selection(
+            selection_spec, worker_class, launch_request
+        )
+    ) is not None:
+        return pricing_selection
     if selection_spec.get("purposes") == [
         provider_directory_source_worker.PURPOSE
     ] or provider_directory_source_worker.requires_source_proxy_admission(selection_spec):
@@ -1767,6 +1786,10 @@ def _is_admitted_importer_selected(selection_spec, worker_class, launch_request)
     if not is_cms_registry_secret_selected(selection_spec, worker_class, launch_request):
         return False
 
+    return _is_recorded_importer_selected(selection_spec, worker_class, launch_request)
+
+
+def _is_recorded_importer_selected(selection_spec, worker_class, launch_request):
     if "importers" not in selection_spec:
         return True
     selected = selection_spec["importers"]
@@ -2007,6 +2030,26 @@ def _worker_job_secret_source(
     return secret_source_by_field
 
 
+def _is_secret_mount_selected(mount_spec, spec, launch_request, fhir_source_launch, is_pricing_publisher):
+    if not _is_worker_class_selected(mount_spec, spec.worker_class):
+        return False
+    if plan_pricing_worker_policy.is_factor_selector(mount_spec):
+        return plan_pricing_worker_policy.is_factor_reference_selected(
+            mount_spec, spec.worker_class, launch_request, volume=True
+        )
+    if is_pricing_publisher:
+        return False
+    if (
+        "purposes" not in mount_spec
+        and "importers" in mount_spec
+        and not _is_admitted_importer_selected(mount_spec, spec.worker_class, launch_request)
+    ):
+        return False
+    return provider_directory_source_worker.is_worker_secret_volume_allowed(
+        mount_spec, spec.worker_class, fhir_source_launch
+    )
+
+
 def _worker_job_secret_volumes(
     spec: WorkerSpec, fhir_source_launch=None, *, launch_request=None
 ) -> list[dict[str, Any]]:
@@ -2024,20 +2067,11 @@ def _worker_job_secret_volumes(
 
     volumes: list[dict[str, Any]] = []
     used_names: set[str] = set()
+    is_pricing_publisher = plan_pricing_worker_policy.is_factor_publication(spec, launch_request)
     for index, mount_spec in enumerate(mount_specs):
         if not isinstance(mount_spec, dict):
             continue
-        if not _is_worker_class_selected(mount_spec, spec.worker_class):
-            continue
-        if (
-            "purposes" not in mount_spec
-            and "importers" in mount_spec
-            and not _is_admitted_importer_selected(mount_spec, spec.worker_class, launch_request)
-        ):
-            continue
-        if not provider_directory_source_worker.is_worker_secret_volume_allowed(
-            mount_spec, spec.worker_class, fhir_source_launch
-        ):
+        if not _is_secret_mount_selected(mount_spec, spec, launch_request, fhir_source_launch, is_pricing_publisher):
             continue
         secret_name = str(mount_spec.get("secretName") or mount_spec.get("secret_name") or "").strip()
         mount_path = str(mount_spec.get("mountPath") or mount_spec.get("mount_path") or "").strip()
@@ -2132,7 +2166,10 @@ def _single_job_worker_target(
     )
     if source_job_id is not None:
         return source_job_id
-    if plan_pricing_worker_policy.configured_release_worker_image(spec, launch_payload) is not None:
+    if (
+        plan_pricing_worker_policy.is_factor_publication(spec, launch_payload)
+        or plan_pricing_worker_policy.configured_release_worker_image(spec, launch_payload) is not None
+    ):
         return launch_payload.admitted_job[4]
     if _uses_named_nucc_worker(spec):
         identity = getattr(launch_payload, "admitted_job", None)

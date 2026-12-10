@@ -1,19 +1,17 @@
 # Plan pricing card projection
 
-Release-scoped pricing uses the immutable `plan_pricing_factorized_v4`
-projection. It stores provider membership and provider geography once, plus
-exact ZIP aggregates in bounded ZIP2 packs. `view=card` joins only the bounded
-cost prefix needed for the requested page to those frozen dimensions; it does
-not pre-render every code-by-ZIP-by-NPI card. With `view=card`,
-`include_providers=false` reads the packed aggregates. An omitted `view` with
-explicit `include_providers=false` prefers the same aggregate contract and
-falls back to the existing PTG reader when no supported ready projection is
-attached. Explicit `view=full` always retains the existing PTG serving path and
-response shape; only explicit `view=card` requires a supported ready
-projection.
+Release-scoped card and aggregate queries report `plan_pricing_factorized_v4`
+for both the v4 and v5 storage formats. V4 stores provider membership,
+geography and bounded ZIP2 aggregate packs. V5 stores provider and set
+membership factors, frozen geography and exact price and occurrence records.
+It intersects those factors for the authorized bindings and requested geography.
+Both formats preserve duplicate-sensitive rates, provider counts and ordering.
 
-New candidates use v4. Readers also recognize the existing
-`plan_pricing_factorized_v3` and `plan_pricing_card_v2` formats.
+An omitted `view` with explicit `include_providers=false` prefers the same
+aggregate contract and falls back to the existing PTG reader when no supported
+ready projection is attached. Explicit `view=full` uses the full PTG reader.
+Explicit `view=card` requires a supported ready projection. Readers also
+recognize `plan_pricing_factorized_v3` and `plan_pricing_card_v2` attachments.
 
 ## Release contract
 
@@ -24,7 +22,17 @@ exact physical binding manifest and its digest. The candidate identity binds
 that digest to the locked provider relation generation. A retry reuses the
 active run or the ready candidate. The publisher waits at most 840 seconds;
 if the build is still running, the release stays unpublished and the error
-retains the run ID for a later replay.
+retains the run ID for a later replay. An authenticated operator can look up
+one admission or retry across all statuses with `GET /control/v1/imports`,
+`importer=plan-pricing-projection` and the exact `idempotency_key`. The reply
+contains at most one run and echoes both applied filters.
+
+For an admitted v5 run with a pending initial delivery, the exact-key lookup,
+`GET /control/v1/imports/<run_id>`, or an exact request replay can complete
+that delivery using the original run ID and ARQ job ID. A concurrent observer
+sees the committed run while another controller is delivering or canceling it.
+Ordinary status listings and lookups of earlier projection contracts only
+report the existing delivery state.
 
 Release-triggered builds require `HLTHPRT_PLAN_PRICING_WORK_LIMITS` on the
 control service and its projection worker. Supply one JSON object with four
@@ -35,12 +43,51 @@ provider-and-ZIP rows before taxonomy filtering. Each per-code limit must fit
 within its corresponding total. Use measured limits for the target workload.
 An absent setting keeps release-triggered admission disabled.
 
+To build a named v5 generation, the producer requests
+`projection_contract=plan_pricing_factorized_v5`. The admitted single-job
+worker requires its pricing publication connection and
+`HLTHPRT_PLAN_PRICING_FACTOR_LIMITS`. Set each field below to a positive integer.
+
+| Field | Work measured |
+| --- | --- |
+| `source_occurrences` | Logical rate occurrences across every selected billing code and binding, including aliases. |
+| `factor_edges` | Entries in the provider and set membership representations across bindings. |
+| `candidate_bytes` | Candidate storage and bounded working allocations, in bytes. |
+| `prewarm_edges` | Membership entries and geographic rows visited while ranking prewarm shapes. |
+
+The control service also requires `HLTHPRT_PLAN_PRICING_MIN_FREE_BYTES`
+before admitting a new v5 build or retry. Set it to the site's measured
+peak working space plus operating reserve. The control process's temporary
+directory must report free space for the filesystem used by the build and
+database. When available bytes reach or fall below the threshold, the API
+returns HTTP 503 with `Retry-After` before inserting a run or enqueuing a
+worker. Competing builds use the same pricing slot. Previously admitted
+requests still return their original run. The dedicated publisher connects to
+the control primary endpoint and database with its own login. It uses TLS
+options from the publisher DSN. For each option set on both connections, the
+control primary DSN takes precedence.
+
+The importer registry exposes `active_cancel_when` for release-triggered v5
+runs. Clients can offer active cancellation when the run's `triggered_by` and
+`params.projection_contract` match those fields. Queued runs continue to use
+the existing cancellation endpoint.
+
+Calibrate these limits against complete release builds, the worker resources
+and the job deadline. All four apply to the release. A v5 build writes into
+its own schema, verifies stored counts and packet checksums, and publishes the
+read-only tables and ready receipt in one transaction. A canceled build rolls
+back that transaction. A retry authenticates the binding scope before reusing
+the generation. The dedicated transaction disables parallel query scans and
+allows at most two parallel maintenance workers. It caps `work_mem` at 12 MiB
+and `maintenance_work_mem` at 64 MiB while respecting stricter database
+settings. Deploy compatible readers before attaching v5 receipts.
+
 The builder uses a repeatable-read transaction and holds access-share locks on
 the provider, taxonomy, address, ZIP, and geo-assurance relations. It requires
 the active geo-assurance signature, reads only sealed in-network bindings, and
 normalizes inferred taxonomy eligibility with trimmed uppercase codes, matching
-the full reader while retaining original provider fragments. It writes in one
-database transaction:
+the full reader while retaining original provider fragments. The v4 builder
+writes the following records in one database transaction.
 
 - one durable provider-set membership dimension;
 - one frozen provider fragment per assured NPI and ZIP cell;

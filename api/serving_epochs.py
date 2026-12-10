@@ -101,13 +101,23 @@ _REQUIRED_KEYS_BY_DOMAIN: Mapping[str, frozenset[str]] = {
     "network_catalog": frozenset({"net_control", "net_manifest", "reg_rev"}),
     "plans": frozenset({"ref_family", "plan_summary", "import_run"}),
     "pricing_claims": frozenset(
-        {"proc_tax_signal", "tax_pub_state", "ptg2_snapshot", "ptg2_source", "ptg2_plan_source", "import_run"}
+        {
+            "writer_generations",
+            "proc_tax_signal",
+            "tax_pub_state",
+            "ptg2_snapshot",
+            "ptg2_source",
+            "ptg2_plan_source",
+            "import_run",
+        }
     ),
-    "drug_claims": frozenset({"rx_rollup", "import_run"}),
+    "drug_claims": frozenset({"writer_generations", "rx_rollup", "import_run"}),
     "quality": frozenset({"ref_family", "import_run"}),
     "fhir_formulary": frozenset({"fhir_formulary"}),
     "hospital_prices": frozenset({"hospital_prices", "hospital_price_attempts"}),
-    "codes": frozenset({"code_sets_gen", "ms_drg_gen", "clinical_area", "ref_family", "import_run"}),
+    "codes": frozenset(
+        {"writer_generations", "code_sets_gen", "ms_drg_gen", "clinical_area", "ref_family", "import_run"}
+    ),
     "geo": frozenset({"addr_gen", "addr_alias", "ref_family"}),
     "pharmacies": frozenset({"partd_snapshot", "license_snapshot", "ref_family", "addr_gen", "addr_alias"}),
     "site_intelligence": frozenset(
@@ -117,6 +127,7 @@ _REQUIRED_KEYS_BY_DOMAIN: Mapping[str, frozenset[str]] = {
             "ref_family",
             "partd_snapshot",
             "license_snapshot",
+            "writer_generations",
             "proc_tax_signal",
             "tax_pub_state",
             "ptg2_snapshot",
@@ -242,6 +253,7 @@ def _candidate_relations(
         "ms_drg_gen": _qualified(db_schema, "ms_drg_result_generation"),
         "clinical_area": _qualified(db_schema, "clinical_area"),
         "import_run": _qualified(db_schema, "import_run"),
+        "writer_generations": _qualified(db_schema, "catalog_writer_generation"),
     }
     if taxonomy_control_schema is not None:
         relation_by_key["tax_pub_state"] = _qualified(taxonomy_control_schema, TAXONOMY_PUBLICATION_STATE)
@@ -257,6 +269,10 @@ def _naive_ts(column: str) -> str:
 
 
 _SUBQUERY_TEMPLATES: Mapping[str, str] = {
+    "writer_generations": (
+        "SELECT jsonb_object_agg(importer, generation)::text FROM {rel} "
+        "WHERE generation IS NOT NULL AND importer IN ('claims-pricing', 'drug-claims', 'clinical-reference')"
+    ),
     "npi_gen": (
         "SELECT jsonb_build_array("
         "origin_lineage_id::text, origin_generation, "
@@ -534,11 +550,8 @@ def _digest(domain: str, payload: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-def _base_domain_epochs(
-    decoded_by_key: Mapping[str, Any],
-    ref_families: Any,
-    import_runs: Any,
-) -> dict[str, str]:
+def _base_domain_epochs(decoded_by_key: Mapping[str, Any], ref_families: Any, import_runs: Any) -> dict[str, str]:
+    """Hash each base read domain with its independently swappable source generations."""
     payload_by_domain = {
         "npi": {"generation": decoded_by_key.get("npi_gen")},
         "address": {"generation": decoded_by_key.get("addr_gen"), "alias_state": decoded_by_key.get("addr_alias")},
@@ -586,6 +599,13 @@ def _base_domain_epochs(
             "import_run": _subset(import_runs, _CODES_IMPORTERS),
         },
     }
+    writers = decoded_by_key.get("writer_generations")
+    if writers:
+        # All three writers contribute to the shared code dictionary.
+        payload_by_domain["codes"]["writer_generations"] = writers
+        for importer, domain in (("claims-pricing", "pricing_claims"), ("drug-claims", "drug_claims")):
+            if importer in writers:
+                payload_by_domain[domain]["writer_generation"] = writers[importer]
     return {domain: _digest(domain, domain_inputs) for domain, domain_inputs in payload_by_domain.items()}
 
 

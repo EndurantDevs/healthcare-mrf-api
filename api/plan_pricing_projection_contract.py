@@ -27,11 +27,17 @@ from api.ptg2_candidate_audit import PTG2CandidateAuditAccess
 LEGACY_PROJECTION_CONTRACT = "plan_pricing_card_v2"
 FACTORIZED_V3_PROJECTION_CONTRACT = "plan_pricing_factorized_v3"
 PROJECTION_CONTRACT = "plan_pricing_factorized_v4"
+FACTOR_CONTRACT = "plan_pricing_factorized_v5"
 PROJECTION_BUILD_REVISION = "logical-provider-generations-v3"
 _PROVIDER_SIGNATURE_CONTRACT = "plan-pricing-provider-inputs.v2"
 _PROVIDER_GENERATIONS = ("address", "geo", "npi", "nucc")
-FACTORIZED_PROJECTION_CONTRACTS = frozenset({FACTORIZED_V3_PROJECTION_CONTRACT, PROJECTION_CONTRACT})
+FACTORIZED_PROJECTION_CONTRACTS = frozenset({FACTORIZED_V3_PROJECTION_CONTRACT, PROJECTION_CONTRACT, FACTOR_CONTRACT})
 _CODE_RELATIONS = ContextVar("plan_pricing_code_relations", default=None)
+
+
+def wire_projection_contract(contract):
+    """Keep the established card and aggregate wire semantics for compact storage."""
+    return PROJECTION_CONTRACT if contract == FACTOR_CONTRACT else contract
 
 
 def current_code_projection():
@@ -560,10 +566,14 @@ def address_provenance_sql(template: str, schema: str, candidate_inputs=None) ->
     return Template(template).safe_substitute(relations_by_placeholder)
 
 
-async def lock_provider_generation(session: Any) -> None:
+async def lock_provider_generation(session: Any, *, factor_run_id: str | None = None) -> None:
     """Hold stable provider relations for the projection transaction."""
 
     await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    if factor_run_id is not None:
+        from api.plan_pricing_projection_factor_publisher import tag_factor_transaction
+
+        await tag_factor_transaction(session, factor_run_id)
     await _lock_provider_relations(session)
 
 

@@ -48,13 +48,15 @@ from api.plan_pricing_projection import (
     search_plan_pricing_projection,
 )
 from api.plan_pricing_projection_contract import (
+    FACTOR_CONTRACT,
+    address_provenance_sql,
+    wire_projection_contract,
+)
+from api.plan_pricing_projection_contract import (
     FACTORIZED_PROJECTION_CONTRACTS as PLAN_PRICING_FACTORIZED_CONTRACTS,
 )
 from api.plan_pricing_projection_contract import (
     LEGACY_PROJECTION_CONTRACT as LEGACY_PLAN_PRICING_PROJECTION_CONTRACT,
-)
-from api.plan_pricing_projection_contract import (
-    address_provenance_sql,
 )
 from api.plan_pricing_projection_contract import (
     projection_code_identity as _plan_pricing_projection_code_identity,
@@ -20481,7 +20483,7 @@ def _factorized_card_response(
     query_by_field.update(
         view="card",
         include_providers=True,
-        projection_contract=release_selection.pricing_projection_contract,
+        projection_contract=wire_projection_contract(release_selection.pricing_projection_contract),
         source="plan_pricing_projection",
         status=("matched" if candidate_selection.minimum_rate_by_npi else "no_match"),
     )
@@ -20539,30 +20541,16 @@ async def _search_factorized_plan_release_cards(
         int(getattr(pagination, "offset", 0) or 0) + int(getattr(pagination, "limit", 25) or 25) + 1,
         1,
     )
-    candidate_selection = await _factorized_card_candidates(
-        session,
-        projection_id,
-        code_identity,
-        selected_geo_cells,
-        args,
-        target_count,
-        **binding_options,
-    )
-    ordered_npi_list = sorted(
-        candidate_selection.minimum_rate_by_npi,
-        key=lambda npi: (candidate_selection.minimum_rate_by_npi[npi], npi),
-    )
-    selected_npis = tuple(ordered_npi_list[:target_count])
-    card_items = await _factorized_card_complete_selected_npis(
-        session,
-        projection_id,
-        code_identity,
-        selected_geo_cells,
-        args,
-        selected_npis,
-        candidate_selection.minimum_rate_by_npi,
-        **binding_options,
-    )
+    from api.plan_pricing_geographic_cards import geographic_cards, legacy_factorized_cards
+
+    if release_selection.pricing_projection_contract == FACTOR_CONTRACT:
+        candidate_selection, card_items = await geographic_cards(
+            session, release_selection, code_identity, selected_geo_cells, binding_ordinals, args, target_count
+        )
+    else:
+        candidate_selection, card_items = await legacy_factorized_cards(
+            session, projection_id, code_identity, selected_geo_cells, args, target_count, binding_options
+        )
     return _factorized_card_response(
         release_selection,
         args,

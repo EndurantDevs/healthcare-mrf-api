@@ -7,13 +7,23 @@ from api.address_source_filter import parse_min_address_sources
 from api.plan_pricing_projection_contract import table
 
 
-def state_scan_provider_page_sql(binding_ordinals=None, minimum_sources=0) -> str:
+def state_scan_provider_page_sql(binding_ordinals=None, minimum_sources=0, *, factor_projection=None) -> str:
     """Return the bounded provider-state witness keyset query."""
 
     minimum_sources = parse_min_address_sources({"min_address_sources": minimum_sources})
     admission = ""
     relation = table("plan_pricing_provider_state")
-    if binding_ordinals is not None:
+    if factor_projection is not None:
+        from api.plan_pricing_projection_factor_storage import factor_schema
+
+        schema = factor_schema(factor_projection)
+        relation = f'"{schema}".plan_pricing_provider_state provider_state'
+        admission = f"""AND EXISTS (
+            SELECT 1 FROM "{schema}".plan_pricing_factor_provider permitted
+             WHERE permitted.npi = provider_state.npi
+               AND permitted.binding_ordinal = ANY(CAST(:admitted_binding_ordinals AS integer[]))
+        )"""
+    elif binding_ordinals is not None:
         relation += " provider_state"
         admission = f"""AND EXISTS (
             SELECT 1 FROM {table("plan_pricing_provider_membership")} permitted
@@ -25,7 +35,7 @@ def state_scan_provider_page_sql(binding_ordinals=None, minimum_sources=0) -> st
     if minimum_sources:
         from api.plan_pricing_state_scan_sources import state_source_count_sql
 
-        if binding_ordinals is None:
+        if binding_ordinals is None and factor_projection is None:
             relation += " provider_state"
         source_count_sql = state_source_count_sql(minimum_sources)
     return f"""

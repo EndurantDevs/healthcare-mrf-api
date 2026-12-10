@@ -15,7 +15,6 @@ from api.plan_pricing_projection_v4_provider import (
     persist_provider_projection as _persist_provider_projection,
 )
 
-
 PROVIDER_SET_BATCH_SIZE = 10
 MAX_PROVIDER_NPIS_PER_SET = 49_152
 MAX_PROJECTION_PROVIDER_SETS = 200_000
@@ -249,9 +248,8 @@ def _validate_provider_set_memberships(
         provider_npis = npis_by_set[provider_set_id]
         if len(provider_npis) != metadata.provider_count:
             raise ValueError("pricing projection provider membership is incomplete")
-        if (
-            any(type(npi) is not int or npi <= 0 for npi in provider_npis)
-            or len(set(provider_npis)) != len(provider_npis)
+        if any(type(npi) is not int or npi <= 0 for npi in provider_npis) or len(set(provider_npis)) != len(
+            provider_npis
         ):
             raise ValueError("pricing projection provider membership exceeds its bound")
 
@@ -263,13 +261,9 @@ def _validated_declared_membership_count(
     """Validate authoritative counts before allocating provider memberships."""
 
     expected_key_by_id = {
-        str(provider_set["provider_set_id"]): int(provider_set["provider_set_key"])
-        for provider_set in provider_sets
+        str(provider_set["provider_set_id"]): int(provider_set["provider_set_key"]) for provider_set in provider_sets
     }
-    if (
-        len(expected_key_by_id) != len(provider_sets)
-        or set(metadata_by_id) != set(expected_key_by_id)
-    ):
+    if len(expected_key_by_id) != len(provider_sets) or set(metadata_by_id) != set(expected_key_by_id):
         raise ValueError("pricing projection provider membership is incomplete")
     declared_membership_count = 0
     for provider_set_id, provider_set_key in expected_key_by_id.items():
@@ -301,8 +295,7 @@ def _provider_membership_batches(
         candidate_limit = max(pending_limit, provider_count + 1)
         if pending_ids and (
             pending_count + provider_count > MAX_PROVIDER_NPIS_PER_SET
-            or (len(pending_ids) + 1) * candidate_limit
-            > MAX_PROVIDER_NPIS_PER_SET + 1
+            or (len(pending_ids) + 1) * candidate_limit > MAX_PROVIDER_NPIS_PER_SET + 1
         ):
             yield tuple(pending_ids)
             pending_ids = []
@@ -367,6 +360,8 @@ async def _bounded_provider_memberships(
     binding: BindingProjection,
     provider_sets: list[dict[str, Any]],
     state: _BuildState,
+    *,
+    max_batch_memberships: int | None = None,
 ) -> tuple[int, Mapping[str, tuple[int, ...]]]:
     """Resolve complete memberships while enforcing the release-wide bound."""
 
@@ -383,10 +378,9 @@ async def _bounded_provider_memberships(
         provider_sets,
         metadata_by_id,
     )
-    if (
-        state.provider_membership_count + declared_membership_count
-        > MAX_PROJECTION_PROVIDER_MEMBERSHIPS
-    ):
+    if max_batch_memberships is not None and declared_membership_count > max_batch_memberships:
+        raise ValueError("pricing projection factor workload exceeds its calibrated bound")
+    if state.provider_membership_count + declared_membership_count > MAX_PROJECTION_PROVIDER_MEMBERSHIPS:
         raise ValueError("pricing projection membership bound exceeded")
     npis_by_set: dict[str, tuple[int, ...]] = {}
     for provider_set_id_batch in _provider_membership_batches(
@@ -394,8 +388,7 @@ async def _bounded_provider_memberships(
         metadata_by_id,
     ):
         maximum_declared_count = max(
-            int(metadata_by_id[provider_set_id].provider_count)
-            for provider_set_id in provider_set_id_batch
+            int(metadata_by_id[provider_set_id].provider_count) for provider_set_id in provider_set_id_batch
         )
         batch_npis_by_set = await serving._provider_npis_for_sets(
             session,

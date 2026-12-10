@@ -95,16 +95,55 @@ def _cancel_attempt_pair(
     return None
 
 
+def _where_control_attempt(
+    stmt: Any,
+    *,
+    attempt_id: str,
+    attempt_started_at: str,
+) -> Any:
+    """Fence a control-plane write to one immutable execution attempt."""
+
+    from db.models import ImportRun
+
+    return stmt.where(
+        ImportRun.progress["attempt_id"].as_string() == attempt_id,
+        ImportRun.progress["attempt_started_at"].as_string() == attempt_started_at,
+    )
+
+
+def _where_newer_control_attempt_claim(
+    stmt: Any,
+    *,
+    attempt_id: str,
+    attempt_started_at: str,
+) -> Any:
+    """Claim a run only when no newer immutable attempt already owns it."""
+
+    from sqlalchemy import and_, or_
+
+    from db.models import ImportRun
+
+    stored_attempt_id = ImportRun.progress["attempt_id"].as_string()
+    stored_started_at = ImportRun.progress["attempt_started_at"].as_string()
+    return stmt.where(
+        or_(
+            stored_started_at.is_(None),
+            stored_started_at < attempt_started_at,
+            and_(
+                stored_started_at == attempt_started_at,
+                stored_attempt_id == attempt_id,
+            ),
+        )
+    )
+
+
 def cancel_attempt_statement(statement, current_run, progress):
     """Preserve an exact cancel attempt and reject a stale unclaimed CodeSets read."""
     from db.models import ImportRun
 
     attempt_pair = _cancel_attempt_pair(progress)
     if attempt_pair is not None:
-        return statement.where(
-            ImportRun.progress["attempt_id"].as_string() == attempt_pair[0],
-            ImportRun.progress["attempt_started_at"].as_string() == attempt_pair[1],
-        )
+        return _where_control_attempt(statement, attempt_id=attempt_pair[0], attempt_started_at=attempt_pair[1])
     if current_run.get("importer") == "code-sets":
         return statement.where(
             ImportRun.status == current_run["status"],

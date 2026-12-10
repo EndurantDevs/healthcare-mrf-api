@@ -4,11 +4,21 @@
 import hashlib
 import json
 
-from sqlalchemy import and_, case, cast, func, literal
+from sqlalchemy import and_, case, cast, func, literal, or_
 from sqlalchemy.dialects.postgresql import JSONB
 
 PRICING_IMPORTERS = frozenset({"plan-pricing-projection", "plan-pricing-prewarm", "plan-pricing-em-distance"})
 DELIVERY_FIELD = "plan_pricing_enqueue_delivery"
+CANCEL_FIELD = "plan_pricing_cancel_run_id"
+PUBLISH_FIELD = "plan_pricing_committing_projection_id"
+
+
+def where_pricing_worker_can_write(statement, model, status):
+    """Keep normal task interruption from reversing a durable operator decision."""
+    can_write = model.metrics[CANCEL_FIELD].as_string().is_distinct_from(model.run_id)
+    if status != "succeeded":
+        can_write = and_(can_write, model.metrics[PUBLISH_FIELD].as_string().is_(None))
+    return statement.where(or_(model.importer != "plan-pricing-projection", can_write))
 
 
 def pricing_control_digest(payload, *, domain=None):
@@ -43,7 +53,9 @@ def initial_delivery(run_id):
 
 def _producer_state(current):
     fields = (DELIVERY_FIELD, "enqueue_adapter", "queue", "function", "job_id")
-    return func.jsonb_build_object(*(value for name in fields for value in (name, current[name])))
+    producer = func.jsonb_build_object(*(value for name in fields for value in (name, current[name])))
+    cancel = func.jsonb_strip_nulls(func.jsonb_build_object(CANCEL_FIELD, current[CANCEL_FIELD]))
+    return producer.op("||")(cancel)
 
 
 def preserve_delivery(model, metrics):
