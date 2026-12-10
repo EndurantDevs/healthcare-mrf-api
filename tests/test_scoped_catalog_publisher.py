@@ -532,8 +532,11 @@ def test_publisher_requires_admission_and_isolated_launcher_before_api(monkeypat
 
 @pytest.mark.parametrize("resources", [[], {"other": {}}, {"limits": []}])
 def test_publisher_refuses_malformed_resource_sections(resources):
-    with pytest.raises(ValueError, match="invalid resource"):
-        launcher._normalized_resources(resources)
+    request = _request()
+    expected = launcher.manifest(_spec(request), request, "example/image@sha256:" + "a" * 64)
+    actual = deepcopy(expected)
+    actual["spec"]["template"]["spec"]["containers"][0]["resources"] = resources
+    assert not launcher._matches(actual, expected)
 
 
 def test_publisher_refuses_invalid_selectors_and_mutable_image():

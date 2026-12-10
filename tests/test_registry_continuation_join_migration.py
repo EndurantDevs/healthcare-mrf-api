@@ -29,7 +29,7 @@ COMPANY_JOIN = "20261025020000_company_affiliation_join"
 CATALOG_HEAD = "20261028010000_registry_fhir_catalog"
 REFRESH_HEAD = "20261028020000_registry_membership_refresh"
 INVENTORY_HEAD = "20261029010000_registry_source_inventory"
-LIFECYCLE_HEAD = "20261211090000_replay_address_canon_v6_functions"
+LIFECYCLE_HEAD = "20261210220000_pricing_factor_graph"
 PTG_MEMBERSHIP = "20261021110000_ptg_membership_import_idempotency"
 
 

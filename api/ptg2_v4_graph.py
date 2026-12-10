@@ -2421,12 +2421,16 @@ def _initial_v4_member_count(lookup: _V4RelationLookup) -> int:
     )
 
 
+class V4GraphMemberLimitExceeded(PTG2SharedBlockError):
+    """The selected complete owner vectors exceed the caller's member budget."""
+
+
 def _enforce_v4_member_limit(
     lookup: _V4RelationLookup,
     total_members: int,
 ) -> None:
     if lookup.max_members is not None and total_members > lookup.max_members:
-        raise PTG2SharedBlockError("PTG V4 graph selection exceeds max_members")
+        raise V4GraphMemberLimitExceeded("PTG V4 graph selection exceeds max_members")
 
 
 async def _load_v4_lookup_heavy_members(

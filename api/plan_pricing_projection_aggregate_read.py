@@ -427,3 +427,29 @@ async def _partial_aggregate_records(
     except DBAPIError:
         raise PlanPricingProjectionUnavailable("aggregate native read is unavailable") from None
     return _partial_aggregate_rows(aggregate_result, frozenset(geo_cells))
+
+
+async def read_geographic_aggregate_page(
+    session, request, selected_geo_cells, args, pagination, selection, contributing_bindings, binding_ordinals
+):
+    """Read ZIP totals from the compact graph using the release contributor policy."""
+    from api.plan_pricing_geographic_factors import geographic_prices
+
+    if len({cell[:2] for cell in selected_geo_cells}) > MAX_AGGREGATE_REQUEST_PREFIXES:
+        raise PlanPricingProjectionUnsupported("aggregate projection spans too many ZIP prefixes")
+    bindings = selection.in_network_bindings if contributing_bindings is None else contributing_bindings
+    ordinals = tuple(binding.binding_ordinal for binding in bindings)
+    # A full pack applies the code's inferred taxonomy. The attributed V4
+    # reader qualifies offices and uses all priced profiles of its admitted bindings.
+    filter_values_by_name = {"min_address_sources": parse_min_address_sources(args)}
+    if binding_ordinals is None and not filter_values_by_name["min_address_sources"]:
+        filter_values_by_name.update(code_system=request.code_system, code=request.code)
+    prices = await geographic_prices(
+        session,
+        request.projection_id,
+        (request.code_system, request.code),
+        selected_geo_cells,
+        ordinals,
+        filter_values_by_name,
+    )
+    return _aggregate_page(prices.aggregates(), args, pagination)

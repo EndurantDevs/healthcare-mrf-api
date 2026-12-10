@@ -190,6 +190,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261210030000_pricing_membership_bound",
     "20261210040000_catalog_writer_generation",
     "20261211090000_replay_address_canon_v6_functions",
+    "20261210220000_pricing_factor_graph",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",

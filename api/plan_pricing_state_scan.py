@@ -7,6 +7,7 @@ import hashlib
 import os
 import time
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Mapping
 
@@ -28,6 +29,7 @@ from api.billing_search_cursor_keys import (
 from api.billing_search_transport_contract import BILLING_SEARCH_TRANSPORT_PATH
 from api.network_address_scope import current_network_address_scope, scoped_address_parameters
 from api.plan_pricing_projection_contract import (
+    FACTOR_CONTRACT,
     PROJECTION_CONTRACT,
     PlanPricingProjectionUnavailable,
     PlanPricingProjectionUnsupported,
@@ -257,6 +259,7 @@ async def _read_state_npis(
     *,
     binding_ordinals=None,
     min_address_sources=0,
+    factor_projection=None,
 ) -> tuple[tuple[int, ...], dict[int, Any], bool]:
     parameters_by_name = {
         "after_npi": after_npi,
@@ -268,14 +271,8 @@ async def _read_state_npis(
         parameters_by_name["admitted_binding_ordinals"] = list(binding_ordinals)
     if min_address_sources:
         parameters_by_name.update(scoped_address_parameters({"min_address_sources": min_address_sources}))
-    state_result = await session.execute(
-        text(
-            _provider_page_sql(binding_ordinals, min_address_sources)
-            if min_address_sources
-            else _provider_page_sql(binding_ordinals)
-        ),
-        parameters_by_name,
-    )
+    statement = _provider_page_sql(binding_ordinals, min_address_sources, factor_projection=factor_projection)
+    state_result = await session.execute(text(statement), parameters_by_name)
     state_rows = [row_mapping(state_row) for state_row in state_result.mappings().all()]
     has_more = len(state_rows) > limit
     selected_rows = state_rows[:limit]
@@ -353,7 +350,7 @@ def _validate_search_request(
         selection is None
         or not selection.pricing_projection_id
         or (
-            selection.pricing_projection_contract != PROJECTION_CONTRACT
+            selection.pricing_projection_contract not in (PROJECTION_CONTRACT, FACTOR_CONTRACT)
             and not (
                 current_code_projection() is not None
                 and "scope" not in current_code_projection().identity
@@ -428,16 +425,41 @@ def _search_cursor_context(
     )
 
 
-async def _prefix_pricing_items(
-    session, selection, args, code_identity, provider_fragments, eligible_npis, contributing_bindings
-):
+@dataclass(frozen=True)
+class _StateScanReadScope:
+    contributing_bindings: tuple | None
+    provider_options: dict
+    factor_reader: Any
+
+
+async def _prepare_read_scope(session, selection, code_identity, minimum_sources):
+    contributing_bindings = None
+    provider_options = {"min_address_sources": minimum_sources} if minimum_sources else {}
+    if current_network_address_scope() is not None:
+        contributing_bindings = await admitted_plan_release_bindings(session, selection)
+        selection = await prepare_plan_release_bindings(session, selection, contributing_bindings)
+        provider_options["binding_ordinals"] = tuple(binding.binding_ordinal for binding in contributing_bindings)
+    factor_reader = None
+    if selection.pricing_projection_contract == FACTOR_CONTRACT:
+        from api.plan_pricing_state_scan_factors import StateScanFactorReader
+
+        bindings = selection.in_network_bindings if contributing_bindings is None else contributing_bindings
+        ordinals = tuple(binding.binding_ordinal for binding in bindings)
+        factor_reader = StateScanFactorReader(session, selection.pricing_projection_id, ordinals, code_identity)
+        provider_options.update(binding_ordinals=ordinals, factor_projection=selection.pricing_projection_id)
+    return selection, _StateScanReadScope(contributing_bindings, provider_options, factor_reader)
+
+
+async def _prefix_pricing_items(session, selection, args, code_identity, provider_fragments, eligible_npis, read_scope):
     """Read only admitted occurrences before hydrating one complete provider prefix."""
     occurrence_rows = []
-    if eligible_npis:
+    if eligible_npis and read_scope.factor_reader is not None:
+        occurrence_rows = _validated_occurrences(await read_scope.factor_reader.read_occurrences(eligible_npis))
+    elif eligible_npis:
         options_by_name = (
             {}
-            if contributing_bindings is None
-            else {"binding_ordinals": tuple(binding.binding_ordinal for binding in contributing_bindings)}
+            if read_scope.contributing_bindings is None
+            else {"binding_ordinals": tuple(binding.binding_ordinal for binding in read_scope.contributing_bindings)}
         )
         occurrence_rows = _validated_occurrences(
             await _read_projected_occurrences(
@@ -475,11 +497,10 @@ async def _prefix_response(
 ) -> dict[str, Any]:
     """Build one complete bounded prefix response."""
 
-    candidate_npis, provider_fragments, state_has_more, eligible_candidates = provider_page[:4]
-    contributing_bindings = provider_page[4] if len(provider_page) > 4 else None
+    candidate_npis, provider_fragments, state_has_more, eligible_candidates, read_scope = provider_page
     eligible_npis = tuple(npi for npi in selected_npis if npi in eligible_candidates)
     response_items = await _prefix_pricing_items(
-        session, selection, args, code_identity, provider_fragments, eligible_npis, contributing_bindings
+        session, selection, args, code_identity, provider_fragments, eligible_npis, read_scope
     )
     scanned_after = cursor_context[4] + len(selected_npis)
     emitted_after = cursor_context[5] + len(response_items)
@@ -510,7 +531,7 @@ async def _prefix_response(
         _query_metadata(*code_identity),
         args,
         byte_limit=STATE_SCAN_RESPONSE_BYTE_LIMIT,
-        contributing_bindings=contributing_bindings,
+        contributing_bindings=read_scope.contributing_bindings,
     )
 
 
@@ -523,7 +544,7 @@ async def _adaptive_page_response(
     cursor_context: tuple[Any, ...],
     requested_limit: int,
     *,
-    contributing_bindings=None,
+    read_scope: _StateScanReadScope,
 ) -> dict[str, Any]:
     """Return the largest attempted complete NPI prefix or refuse one NPI."""
 
@@ -533,7 +554,7 @@ async def _adaptive_page_response(
         provider_fragments,
         state_has_more,
         frozenset(_eligible_provider_npis(provider_fragments, args)),
-        contributing_bindings,
+        read_scope,
     )
     selected_npis = candidate_npis
     while True:
@@ -560,7 +581,7 @@ async def search_plan_pricing_state_scan(
     args: Mapping[str, Any],
     pagination: Any,
 ) -> dict[str, Any]:
-    """Return one fixed-work NPI keyset page from an exact v4 release."""
+    """Return one bounded NPI keyset page from the selected release."""
 
     if selection is not None and not selection.pricing_projection_id:
         from api.plan_pricing_code_read import resolve_code_pricing
@@ -581,12 +602,8 @@ async def search_plan_pricing_state_scan(
         requested_limit,
         cursor,
     )
-    contributing_bindings = None
-    options_by_name = {"min_address_sources": minimum_sources} if minimum_sources else {}
-    if current_network_address_scope() is not None:
-        contributing_bindings = await admitted_plan_release_bindings(session, selection)
-        selection = await prepare_plan_release_bindings(session, selection, contributing_bindings)
-        options_by_name["binding_ordinals"] = tuple(binding.binding_ordinal for binding in contributing_bindings)
+    selection, read_scope = await _prepare_read_scope(session, selection, (code_system, code), minimum_sources)
+    contributing_bindings = read_scope.contributing_bindings
     scope = current_code_projection()
     with code_projection_scope(scope.contributors(contributing_bindings)) if scope is not None else nullcontext():
         provider_page = (
@@ -596,7 +613,7 @@ async def search_plan_pricing_state_scan(
                 state,
                 cursor_context[3],
                 requested_limit,
-                **options_by_name,
+                **read_scope.provider_options,
             )
             if contributing_bindings != ()
             else ((), {}, False)
@@ -609,7 +626,7 @@ async def search_plan_pricing_state_scan(
             provider_page,
             cursor_context,
             requested_limit,
-            contributing_bindings=contributing_bindings,
+            read_scope=read_scope,
         )
 
 

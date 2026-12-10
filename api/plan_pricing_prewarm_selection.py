@@ -17,7 +17,7 @@ from api.plan_pricing_projection_contract import (
     row_mapping,
     table,
 )
-
+from api.plan_pricing_projection_factor_storage import FACTOR_CONTRACT, factor_schema
 
 MAX_PREWARM_SHAPES = 768
 _BROAD_EM_CODE = re.compile(r"^992(?:0[2-9]|1[0-5])$")
@@ -34,9 +34,7 @@ class PrewarmShape:
 def is_broad_em_shape(shape: PrewarmShape) -> bool:
     """Return whether a shape needs a directory scope not represented here."""
 
-    return shape.code_system in {"CPT", "HCPCS"} and bool(
-        _BROAD_EM_CODE.fullmatch(shape.code)
-    )
+    return shape.code_system in {"CPT", "HCPCS"} and bool(_BROAD_EM_CODE.fullmatch(shape.code))
 
 
 def _shape_source(contract: str) -> tuple[str, str, str, str]:
@@ -77,10 +75,7 @@ def _validated_shape(
         or not ZIP5.fullmatch(geo_cell)
         or type(provider_count) is not int
         or provider_count <= 0
-        or (
-            contract in FACTORIZED_PROJECTION_CONTRACTS
-            and shape_row_by_field.get("shape_rank") != expected_rank
-        )
+        or (contract in FACTORIZED_PROJECTION_CONTRACTS and shape_row_by_field.get("shape_rank") != expected_rank)
     ):
         raise ValueError("plan-pricing prewarm aggregate row is invalid")
     return PrewarmShape(*code_identity, geo_cell, provider_count)
@@ -94,12 +89,13 @@ async def select_shapes(
     """Read the exact ranked shapes for a known projection contract."""
 
     table_name, rank_select_sql, filter_sql, order_sql = _shape_source(contract)
+    relation = f'"{factor_schema(projection_id)}".{table_name}' if contract == FACTOR_CONTRACT else table(table_name)
     shape_result = await session.execute(
         text(
             f"""
             SELECT projection_id, code_system, code, geo_cell, provider_count
                    {rank_select_sql}
-              FROM {table(table_name)}
+              FROM {relation}
              WHERE projection_id = :projection_id {filter_sql}
           ORDER BY {order_sql}
              LIMIT {MAX_PREWARM_SHAPES}
@@ -114,10 +110,6 @@ async def select_shapes(
             contract=contract,
             expected_rank=expected_rank,
         )
-        for expected_rank, raw_shape_row in enumerate(
-            shape_result.mappings().all()[:MAX_PREWARM_SHAPES], start=1
-        )
+        for expected_rank, raw_shape_row in enumerate(shape_result.mappings().all()[:MAX_PREWARM_SHAPES], start=1)
     )
-    return tuple(
-        shape for shape in selected_shapes if not is_broad_em_shape(shape)
-    )
+    return tuple(shape for shape in selected_shapes if not is_broad_em_shape(shape))

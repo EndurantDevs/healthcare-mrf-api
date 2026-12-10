@@ -179,16 +179,7 @@ async def _binding_sources(session, binding_manifest, *, candidate_inputs=None):
     ]
 
 
-async def _materialize_all_codes(
-    session: Any,
-    candidate_id: str,
-    binding_manifest: list[dict[str, Any]],
-    *,
-    candidate_inputs=None,
-    binding_sources=None,
-) -> tuple[Any, ProjectionV3Counts]:
-    if binding_sources is None:
-        binding_sources = await _binding_sources(session, binding_manifest, candidate_inputs=candidate_inputs)
+async def _load_binding_projections(session, binding_sources, *, candidate_inputs=None):
     remaining_code_rows = MAX_PROJECTION_CODE_ROWS
     binding_projections = []
     seen_reads: set[tuple[Any, ...]] = set()
@@ -214,6 +205,20 @@ async def _materialize_all_codes(
             raise ValueError("pricing projection code-row bound exceeded")
         remaining_code_rows -= code_row_count
         binding_projections.append(binding)
+    return binding_projections
+
+
+async def _materialize_all_codes(
+    session: Any,
+    candidate_id: str,
+    binding_manifest: list[dict[str, Any]],
+    *,
+    candidate_inputs=None,
+    binding_sources=None,
+) -> tuple[Any, ProjectionV3Counts]:
+    if binding_sources is None:
+        binding_sources = await _binding_sources(session, binding_manifest, candidate_inputs=candidate_inputs)
+    binding_projections = await _load_binding_projections(session, binding_sources, candidate_inputs=candidate_inputs)
     content_digest = hashlib.sha256()
     counts = await materialize_factorized_projection(
         session,
@@ -275,6 +280,18 @@ async def _seal_candidate(
     return receipt(ready_result.mappings().one())
 
 
+def _validated_binding_manifest(binding_manifest_digest, bindings, candidate_inputs):
+    if not HEX_DIGEST.fullmatch(binding_manifest_digest):
+        raise ValueError("pricing projection binding digest is invalid")
+    binding_manifest = normalized_bindings(bindings)
+    if candidate_inputs is not None:
+        if type(candidate_inputs) is not ProjectionCandidateInputs:
+            raise ValueError("pricing projection candidate inputs are invalid")
+        for binding in binding_manifest:
+            candidate_inputs.access_for(binding)
+    return binding_manifest
+
+
 async def build_in_session(
     session: Any,
     *,
@@ -285,19 +302,24 @@ async def build_in_session(
 ) -> dict[str, Any]:
     """Build or reuse one candidate inside the caller's transaction."""
 
-    if projection_contract != PROJECTION_CONTRACT:
+    from api.plan_pricing_projection_contract import FACTOR_CONTRACT
+
+    if projection_contract not in {PROJECTION_CONTRACT, FACTOR_CONTRACT}:
         raise ValueError("pricing projection contract is unsupported")
-    if not HEX_DIGEST.fullmatch(binding_manifest_digest):
-        raise ValueError("pricing projection binding digest is invalid")
-    binding_manifest = normalized_bindings(bindings)
-    if candidate_inputs is not None:
-        if type(candidate_inputs) is not ProjectionCandidateInputs:
-            raise ValueError("pricing projection candidate inputs are invalid")
-        for binding in binding_manifest:
-            candidate_inputs.access_for(binding)
+    binding_manifest = _validated_binding_manifest(binding_manifest_digest, bindings, candidate_inputs)
     provider_generation_signature = await provider_signature(
         session, **({} if candidate_inputs is None else {"candidate_inputs": candidate_inputs})
     )
+    if projection_contract == FACTOR_CONTRACT:
+        from api.plan_pricing_projection_factor_build import build_factor_generation
+
+        return await build_factor_generation(
+            session,
+            binding_manifest,
+            binding_manifest_digest,
+            provider_generation_signature,
+            candidate_inputs=candidate_inputs,
+        )
     binding_sources = (
         None
         if candidate_inputs is None
@@ -379,14 +401,26 @@ async def build_plan_pricing_projection(
     binding_manifest_digest: str,
     bindings: Any,
     projection_contract: str = PROJECTION_CONTRACT,
+    _control_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build or reuse one complete invisible candidate atomically."""
 
-    async with db.transaction() as session:
-        await lock_provider_generation(session)
-        return await build_in_session(
+    from api.plan_pricing_projection_completion import prepare_factor_commit
+    from api.plan_pricing_projection_contract import FACTOR_CONTRACT
+    from api.plan_pricing_projection_factor_publisher import publication_transaction
+
+    transaction = publication_transaction() if projection_contract == FACTOR_CONTRACT else db.transaction()
+    async with transaction as session:
+        factor_run_id = (
+            ((_control_context or {}).get("control_run_id") or "") if projection_contract == FACTOR_CONTRACT else None
+        )
+        await lock_provider_generation(session, factor_run_id=factor_run_id)
+        result = await build_in_session(
             session,
             binding_manifest_digest=binding_manifest_digest,
             bindings=bindings,
             projection_contract=projection_contract,
         )
+        if projection_contract == FACTOR_CONTRACT:
+            await prepare_factor_commit(_control_context, result)
+        return result

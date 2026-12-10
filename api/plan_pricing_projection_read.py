@@ -18,6 +18,7 @@ from api.network_address_scope import current_network_address_scope, scoped_addr
 from api.plan_pricing_projection_aggregate_read import read_aggregate_pack_page
 from api.plan_pricing_projection_contract import (
     COST_ORDER_FIELDS,
+    FACTOR_CONTRACT,
     FACTORIZED_PROJECTION_CONTRACTS,
     LEGACY_PROJECTION_CONTRACT,
     MAX_GEO_CELLS,
@@ -29,6 +30,7 @@ from api.plan_pricing_projection_contract import (
     current_code_projection,
     projection_code_identity,
     table,
+    wire_projection_contract,
 )
 from api.plan_pricing_projection_materialize import rate_fragment
 from api.plan_release_serving import (
@@ -261,7 +263,7 @@ def _projection_query(
         "city": args.get("city") or None,
         "view": str(args.get("view") or "full").strip().lower(),
         "include_providers": result_type == "provider_cards",
-        "projection_contract": contract,
+        "projection_contract": wire_projection_contract(contract),
         "source": "plan_pricing_projection",
     }
 
@@ -435,6 +437,12 @@ async def _read_source_filtered_page(
     binding_ordinals,
 ):
     """Keep aggregate rates exact after filtering the complete office population."""
+    if request.contract == FACTOR_CONTRACT:
+        from api.plan_pricing_projection_aggregate_read import read_geographic_aggregate_page
+
+        return await read_geographic_aggregate_page(
+            session, request, selected_geo_cells, args, pagination, selection, contributing_bindings, binding_ordinals
+        )
     if parse_min_address_sources(args) and request.result_type == "rate_aggregates":
         if request.contract == LEGACY_PROJECTION_CONTRACT:
             from api.plan_pricing_legacy_source_aggregates import read_legacy_source_aggregate_page

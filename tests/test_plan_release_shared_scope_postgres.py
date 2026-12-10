@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Native PostgreSQL proof for a logical plan in a shared snapshot."""
 
+import json
 import os
 import re
 
@@ -9,11 +10,16 @@ from sqlalchemy import text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from api.plan_release_pricing_projection import plan_release_serving_sql
+from api.plan_pricing_projection_contract import FACTOR_CONTRACT, PROJECTION_CONTRACT
+from api.plan_release_pricing_projection import (
+    PricingProjectionStorage,
+    has_pricing_projection_relation,
+    plan_release_serving_sql,
+)
 
 
-@pytest.mark.asyncio
-async def test_release_query_requires_exact_logical_snapshot_scope():
+@pytest.fixture
+async def shared_release_connection():
     database_name = os.getenv("HLTHPRT_DB_DATABASE", "")
     if not re.search(r"(?:^|[_-])test(?:[_-]|$)", database_name, re.I):
         pytest.skip("PostgreSQL proof requires an explicit test database")
@@ -44,27 +50,83 @@ async def test_release_query_requires_exact_logical_snapshot_scope():
                     "INSERT INTO ptg2_snapshot_pin VALUES ('plan_release_serving_revision', 'revision', 'snapshot')",
                 ):
                     await connection.execute(text(statement))
-                query = text(plan_release_serving_sql("pg_temp", include_pricing_projection=False))
-                query_parameters_by_name = {
-                    "plan_release_id": "release",
-                    "pin_owner_type": "plan_release_serving_revision",
-                }
-
-                async def scope_present():
-                    row = (await connection.execute(query, query_parameters_by_name)).mappings().one()
-                    assert row["is_pinned"] is True
-                    return row["logical_scope_present"]
-
-                assert await scope_present() is False
-                await connection.execute(
-                    text("INSERT INTO ptg2_v3_snapshot_plan_scope VALUES ('snapshot', 'logical-plan', 'individual')")
-                )
-                assert await scope_present() is False
-                await connection.execute(
-                    text("INSERT INTO ptg2_v3_snapshot_plan_scope VALUES ('snapshot', 'logical-plan', 'group')")
-                )
-                assert await scope_present() is True
+                yield connection
             finally:
                 await transaction.rollback()
     finally:
         await engine.dispose()
+
+
+_RELEASE_PARAMETERS = {"plan_release_id": "release", "pin_owner_type": "plan_release_serving_revision"}
+
+
+@pytest.mark.asyncio
+async def test_release_query_requires_exact_logical_snapshot_scope(shared_release_connection):
+    connection = shared_release_connection
+    query = text(plan_release_serving_sql("pg_temp", include_pricing_projection=False))
+
+    async def scope_present():
+        row = (await connection.execute(query, _RELEASE_PARAMETERS)).mappings().one()
+        assert row["is_pinned"] is True
+        return row["logical_scope_present"]
+
+    assert await scope_present() is False
+    await connection.execute(
+        text("INSERT INTO ptg2_v3_snapshot_plan_scope VALUES ('snapshot', 'logical-plan', 'individual')")
+    )
+    assert await scope_present() is False
+    await connection.execute(
+        text("INSERT INTO ptg2_v3_snapshot_plan_scope VALUES ('snapshot', 'logical-plan', 'group')")
+    )
+    assert await scope_present() is True
+
+
+@pytest.mark.asyncio
+async def test_release_selects_only_its_matching_published_pricing_generation(shared_release_connection):
+    connection = shared_release_connection
+
+    async def resolve(expected_storage):
+        storage = await has_pricing_projection_relation(connection, "pg_temp")
+        assert storage is expected_storage
+        query = text(plan_release_serving_sql("pg_temp", include_pricing_projection=storage))
+        row = (await connection.execute(query, _RELEASE_PARAMETERS)).mappings().one()
+        return row["pricing_projection_id"], row["pricing_projection_contract"]
+
+    assert await resolve(PricingProjectionStorage.ABSENT) == (None, None)
+    await connection.exec_driver_sql("ALTER TABLE pg_temp.plan_release_serving_revision ADD source_manifest jsonb")
+    await connection.exec_driver_sql(
+        "CREATE TEMP TABLE plan_pricing_projection_candidate (projection_id text, contract_version text, state text, "
+        "binding_manifest_digest text, provider_signature text, content_digest text)"
+    )
+
+    async def publish_revision(contract, content="rates"):
+        projection_by_field = dict(
+            projection_id="candidate",
+            contract=contract,
+            binding_manifest_digest="digest",
+            provider_signature="providers",
+            content_digest=content,
+        )
+        await connection.exec_driver_sql(
+            "UPDATE pg_temp.plan_release_serving_revision SET source_manifest=$1::jsonb",
+            (json.dumps({"pricing_projection": projection_by_field}),),
+        )
+
+    await connection.exec_driver_sql(
+        "INSERT INTO pg_temp.plan_pricing_projection_candidate VALUES ('candidate',$1,'ready','digest','providers','rates')",
+        (PROJECTION_CONTRACT,),
+    )
+    await publish_revision(PROJECTION_CONTRACT)
+    assert await resolve(PricingProjectionStorage.LEGACY) == ("candidate", PROJECTION_CONTRACT)
+    await connection.exec_driver_sql(
+        "CREATE TEMP TABLE plan_pricing_factor_generation (LIKE pg_temp.plan_pricing_projection_candidate)"
+    )
+    await connection.exec_driver_sql(
+        "INSERT INTO pg_temp.plan_pricing_factor_generation VALUES ('candidate',$1,'ready','digest','providers','rates')",
+        (FACTOR_CONTRACT,),
+    )
+    assert await resolve(PricingProjectionStorage.WITH_FACTORS) == ("candidate", PROJECTION_CONTRACT)
+    await publish_revision(FACTOR_CONTRACT)
+    assert await resolve(PricingProjectionStorage.WITH_FACTORS) == ("candidate", FACTOR_CONTRACT)
+    await publish_revision(FACTOR_CONTRACT, "different")
+    assert await resolve(PricingProjectionStorage.WITH_FACTORS) == (None, None)

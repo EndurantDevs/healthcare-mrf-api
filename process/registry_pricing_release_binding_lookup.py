@@ -8,7 +8,12 @@ from dataclasses import asdict
 
 import asyncpg
 
-from api.plan_release_pricing_projection import plan_release_binding_set_sql, pricing_projection_relation
+from api.plan_release_pricing_projection import (
+    PricingProjectionStorage,
+    factor_generation_relation,
+    plan_release_binding_set_sql,
+    pricing_projection_relation,
+)
 from api.plan_release_read_storage import is_retained_binding_read
 from api.plan_release_serving import (
     PLAN_RELEASE_PIN_OWNER_TYPE,
@@ -70,7 +75,10 @@ def _resolved_network_ids(report):
 async def _fetch_release_binding_rows(connection, release_ids, max_report_bytes):
     required_names = {f"{PTG2_SCHEMA}.{name}" for name in _REQUIRED_RELATIONS}
     projection_name = pricing_projection_relation(PTG2_SCHEMA)
-    availability_rows = await connection.fetch(_AVAILABILITY_SQL, sorted(required_names | {projection_name}))
+    factor_name = factor_generation_relation(PTG2_SCHEMA)
+    availability_rows = await connection.fetch(
+        _AVAILABILITY_SQL, sorted(required_names | {projection_name, factor_name})
+    )
     available_names = {
         binding_row["relation_name"] for binding_row in availability_rows if binding_row["available"] is True
     }
@@ -85,7 +93,11 @@ async def _fetch_release_binding_rows(connection, release_ids, max_report_bytes)
         max_report_bytes,
         admissions,
         retained=retained,
-        has_projection=projection_name in available_names,
+        has_projection=(
+            PricingProjectionStorage.WITH_FACTORS
+            if {projection_name, factor_name} <= available_names
+            else projection_name in available_names
+        ),
     )
 
 

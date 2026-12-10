@@ -66,3 +66,23 @@ async def test_changed_request_never_replays_or_enqueues_even_after_unique_race(
     with pytest.raises(ValueError, match="different request"):
         await control_imports.create_import_run(request)
     enqueue.assert_not_awaited()
+
+
+def test_pending_factor_commit_keeps_durable_phase_over_worker_progress(monkeypatch):
+    from api.plan_pricing_projection_contract import FACTOR_CONTRACT
+    from process.plan_pricing_control import PUBLISH_FIELD
+
+    run_by_field = {
+        "run_id": "run_" + "a" * 32,
+        "importer": "plan-pricing-projection",
+        "triggered_by": "release",
+        "status": "running",
+        "params": {"projection_contract": FACTOR_CONTRACT},
+    }
+    monkeypatch.setattr(control_imports, "read_live_progress", lambda _run: {"phase": "building", "done": 9})
+    assert control_imports.normalize_run(run_by_field)["phase_detail"] == "building"
+    run_by_field.update(
+        status="finalizing", phase_detail="committing pricing generation", metrics={PUBLISH_FIELD: "b" * 64}
+    )
+    observed = control_imports.normalize_run(run_by_field)
+    assert observed["phase_detail"] == "committing pricing generation" and "progress" not in observed

@@ -181,6 +181,8 @@ async def test_plan_pricing_integrity_race_replays_terminal_owner(
         execute=AsyncMock(side_effect=IntegrityError("insert", {}, Exception("duplicate")))
     )
     monkeypatch.setattr(control_imports, "db", failing_database)
+    if importer == "plan-pricing-projection":
+        monkeypatch.setattr(control_imports.factor_admission, "admit_projection_build", failing_database.execute)
     monkeypatch.setattr(
         control_imports,
         "find_importer_run_by_idempotency_key",

@@ -13,8 +13,8 @@ from api import plan_pricing_projection_v3 as projection
 from api import plan_pricing_projection_v3_provider as provider_stage
 from api import ptg2_serving as serving
 from tests.test_plan_pricing_projection_v3 import (
-    _ExecuteSession,
     _binding,
+    _ExecuteSession,
     _provider_metadata,
 )
 
@@ -70,10 +70,7 @@ async def test_provider_set_membership_keeps_complete_set_semantics(
         3,
     )
 
-    assert [
-        provider_set_by_field["membership_count"]
-        for provider_set_by_field in inserted_rows[0][1]
-    ] == [2, 1]
+    assert [provider_set_by_field["membership_count"] for provider_set_by_field in inserted_rows[0][1]] == [2, 1]
     assert inserted_rows[1][1] == [
         {"binding_ordinal": 3, "provider_set_key": 7, "npi": 11},
         {"binding_ordinal": 3, "provider_set_key": 7, "npi": 12},
@@ -97,10 +94,7 @@ async def test_provider_set_membership_keeps_complete_set_semantics(
         "use_hot_prefixes": False,
     }
     assert "plan_pricing_provider_npi_pending_stage" in session.calls[0][0]
-    assert all(
-        "plan_pricing_provider_membership" not in statement
-        for statement, _parameters in session.calls
-    )
+    assert all("plan_pricing_provider_membership" not in statement for statement, _parameters in session.calls)
 
 
 @pytest.mark.asyncio
@@ -126,13 +120,8 @@ async def test_declared_empty_provider_set_contributes_no_memberships(
         0,
     )
 
-    assert [
-        provider_set_by_field["membership_count"]
-        for provider_set_by_field in inserted_rows[0][1]
-    ] == [0, 1]
-    assert inserted_rows[1][1] == [
-        {"binding_ordinal": 0, "provider_set_key": 8, "npi": 11}
-    ]
+    assert [provider_set_by_field["membership_count"] for provider_set_by_field in inserted_rows[0][1]] == [0, 1]
+    assert inserted_rows[1][1] == [{"binding_ordinal": 0, "provider_set_key": 8, "npi": 11}]
     assert state.provider_membership_count == 1
 
 
@@ -176,6 +165,24 @@ def test_provider_membership_rejects_invalid_npis() -> None:
         )
 
 
+@pytest.mark.asyncio
+async def test_remaining_factor_allowance_checked_before_reading_members(monkeypatch):
+    ref = "1" * 32
+    metadata = AsyncMock(return_value=_provider_metadata((ref, 7, 2)))
+    members = AsyncMock()
+    monkeypatch.setattr(serving, "_provider_set_metadata_for_ids", metadata)
+    monkeypatch.setattr(serving, "_provider_npis_for_sets", members)
+    with pytest.raises(ValueError, match="calibrated bound"):
+        await provider_stage._bounded_provider_memberships(
+            _ExecuteSession(),
+            _binding(0),
+            [{"provider_set_key": 7, "provider_set_id": ref}],
+            projection._BuildState(hashlib.sha256()),
+            max_batch_memberships=1,
+        )
+    members.assert_not_awaited()
+
+
 def test_provider_membership_accepts_large_complete_set_within_bound() -> None:
     provider_set_id = "1" * 32
     provider_count = provider_stage.MAX_PROVIDER_NPIS_PER_SET
@@ -193,12 +200,8 @@ async def test_projection_membership_hydrates_observed_large_set(
 ) -> None:
     provider_set_id = "1" * 32
     provider_count = 40_000
-    metadata_reader = AsyncMock(
-        return_value=_provider_metadata((provider_set_id, 7, provider_count))
-    )
-    membership_reader = AsyncMock(
-        return_value={provider_set_id: tuple(range(1, provider_count + 1))}
-    )
+    metadata_reader = AsyncMock(return_value=_provider_metadata((provider_set_id, 7, provider_count)))
+    membership_reader = AsyncMock(return_value={provider_set_id: tuple(range(1, provider_count + 1))})
     monkeypatch.setattr(serving, "_provider_set_metadata_for_ids", metadata_reader)
     monkeypatch.setattr(serving, "_provider_npis_for_sets", membership_reader)
 
@@ -210,9 +213,7 @@ async def test_projection_membership_hydrates_observed_large_set(
     )
 
     assert ordinal == 3
-    assert memberships == {
-        provider_set_id: tuple(range(1, provider_count + 1))
-    }
+    assert memberships == {provider_set_id: tuple(range(1, provider_count + 1))}
     assert membership_reader.await_args.kwargs == {
         "limit_per_set": provider_count + 1,
         "use_prefix_cache": False,
@@ -253,11 +254,7 @@ async def test_provider_set_stage_preserves_all_sets_across_smaller_batches(
 
     batches = [call.args[2] for call in stage_batch.await_args_list]
     assert list(map(len, batches)) == [10, 1]
-    assert [
-        provider_set["provider_set_key"]
-        for batch in batches
-        for provider_set in batch
-    ] == list(range(1, 12))
+    assert [provider_set["provider_set_key"] for batch in batches for provider_set in batch] == list(range(1, 12))
 
 
 @pytest.mark.asyncio
@@ -265,16 +262,12 @@ async def test_projection_membership_rejects_cumulative_count_before_hydration(
     monkeypatch,
 ) -> None:
     provider_set_id = "1" * 32
-    metadata_reader = AsyncMock(
-        return_value=_provider_metadata((provider_set_id, 7, 2))
-    )
+    metadata_reader = AsyncMock(return_value=_provider_metadata((provider_set_id, 7, 2)))
     membership_reader = AsyncMock()
     monkeypatch.setattr(serving, "_provider_set_metadata_for_ids", metadata_reader)
     monkeypatch.setattr(serving, "_provider_npis_for_sets", membership_reader)
     state = projection._BuildState(hashlib.sha256())
-    state.provider_membership_count = (
-        provider_stage.MAX_PROJECTION_PROVIDER_MEMBERSHIPS - 1
-    )
+    state.provider_membership_count = provider_stage.MAX_PROJECTION_PROVIDER_MEMBERSHIPS - 1
 
     with pytest.raises(ValueError, match="membership bound exceeded"):
         await provider_stage._bounded_provider_memberships(
@@ -385,9 +378,7 @@ async def test_projection_membership_batches_by_declared_count(monkeypatch) -> N
             )
         ),
     )
-    membership_reader = AsyncMock(
-        side_effect=[{first_id: (11, 12)}, {second_id: (13, 14)}]
-    )
+    membership_reader = AsyncMock(side_effect=[{first_id: (11, 12)}, {second_id: (13, 14)}])
     monkeypatch.setattr(serving, "_provider_npis_for_sets", membership_reader)
 
     _ordinal, memberships = await provider_stage._bounded_provider_memberships(
@@ -436,8 +427,5 @@ def test_projection_membership_batches_bound_heterogeneous_read_capacity(
 
     assert batches == [provider_set_ids[:2], provider_set_ids[2:]]
     for batch in batches:
-        maximum_limit = max(
-            metadata_by_id[provider_set_id].provider_count + 1
-            for provider_set_id in batch
-        )
+        maximum_limit = max(metadata_by_id[provider_set_id].provider_count + 1 for provider_set_id in batch)
         assert len(batch) * maximum_limit <= 11

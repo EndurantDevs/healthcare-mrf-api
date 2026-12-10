@@ -19,10 +19,10 @@ from typing import Any, AsyncIterator
 import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
-from sqlalchemy import and_, func, or_, text, update
+from sqlalchemy import func, or_, text, update
 
 from db.models import ImportRun, db
-from process.control_cancel import ImportCancelledError
+from process.control_cancel import ImportCancelledError, _where_control_attempt, _where_newer_control_attempt_claim
 from process.import_status_events import (
     bind_status_event_loop,
     flush_terminal_status_event,
@@ -37,6 +37,7 @@ from process.live_progress import (
     set_live_progress_context,
     write_live_progress,
 )
+from process.plan_pricing_control import where_pricing_worker_can_write
 from process.ptg_parts.frozen_rate_privacy import (
     project_frozen_status_event,
 )
@@ -585,7 +586,7 @@ async def _is_control_run_heartbeat_persisted(
     )
     blocked_statuses = sorted(_TERMINAL_STATUSES | {"canceling"})
     stmt = update(ImportRun).where(ImportRun.run_id == run_id).where(ImportRun.status.notin_(blocked_statuses))
-    stmt = _where_no_places_handoff(stmt)
+    stmt = where_pricing_worker_can_write(_where_no_places_handoff(stmt), ImportRun, "running")
     if attempt_id and attempt_started_at:
         stmt = _where_control_attempt(
             stmt,
@@ -1071,6 +1072,7 @@ async def mark_control_run(
         )
     ):
         stmt = _where_no_places_handoff(update(ImportRun).where(ImportRun.run_id == run_id))
+        stmt = where_pricing_worker_can_write(stmt, ImportRun, status)
         if expected_state is not None:
             stmt = stmt.where(
                 ImportRun.importer == expected_state[0],
@@ -1288,42 +1290,6 @@ def _control_run_db_throttle_client() -> redis.Redis:
         socket_connect_timeout=1.0,
         socket_timeout=1.0,
         retry=Retry(NoBackoff(), 0),
-    )
-
-
-def _where_control_attempt(
-    stmt: Any,
-    *,
-    attempt_id: str,
-    attempt_started_at: str,
-) -> Any:
-    """Fence a control-plane write to one immutable execution attempt."""
-
-    return stmt.where(
-        ImportRun.progress["attempt_id"].as_string() == attempt_id,
-        ImportRun.progress["attempt_started_at"].as_string() == attempt_started_at,
-    )
-
-
-def _where_newer_control_attempt_claim(
-    stmt: Any,
-    *,
-    attempt_id: str,
-    attempt_started_at: str,
-) -> Any:
-    """Claim a run only when no newer immutable attempt already owns it."""
-
-    stored_attempt_id = ImportRun.progress["attempt_id"].as_string()
-    stored_started_at = ImportRun.progress["attempt_started_at"].as_string()
-    return stmt.where(
-        or_(
-            stored_started_at.is_(None),
-            stored_started_at < attempt_started_at,
-            and_(
-                stored_started_at == attempt_started_at,
-                stored_attempt_id == attempt_id,
-            ),
-        )
     )
 
 

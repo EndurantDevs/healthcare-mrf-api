@@ -3,11 +3,24 @@
 
 from __future__ import annotations
 
+from enum import IntEnum
 from typing import Any
 
 from sqlalchemy import text
 
 from api.plan_release_source_bindings import SOURCE_BINDING_STORAGE, canonical_binding_relation
+
+
+class PricingProjectionStorage(IntEnum):
+    ABSENT = 0
+    LEGACY = 1
+    WITH_FACTORS = 2
+
+
+def factor_generation_relation(schema):
+    """Return the append-only registry for published factor snapshots."""
+    return f"{schema}.plan_pricing_factor_generation"
+
 
 _PRICING_PROJECTION_SQL_TEMPLATE = """
        CASE
@@ -102,7 +115,7 @@ def pricing_projection_relation(schema: str) -> str:
 def _plan_release_serving_sql(
     schema: str,
     *,
-    include_pricing_projection: bool,
+    include_pricing_projection: bool | PricingProjectionStorage,
     release_predicate: str,
     pin_owner_parameter: str,
     retained: bool = False,
@@ -114,12 +127,22 @@ def _plan_release_serving_sql(
     if retained and source_bindings:
         raise ValueError("plan_release_binding_route_conflict")
     relation_name = pricing_projection_relation(schema)
+    factor_contract_join = ""
+    if include_pricing_projection == PricingProjectionStorage.WITH_FACTORS:
+        columns = "projection_id, contract_version, state, binding_manifest_digest, provider_signature, content_digest"
+        relation_name = (
+            f"(SELECT {columns} FROM {relation_name} UNION ALL "
+            f"SELECT {columns} FROM {factor_generation_relation(schema)})"
+        )
+        factor_contract_join = (
+            " AND pricing_projection.contract_version = revision.source_manifest -> 'pricing_projection' ->> 'contract'"
+        )
     projection_join_sql = (
         "  LEFT JOIN "
         f"{relation_name} pricing_projection\n"
         "    ON pricing_projection.projection_id =\n"
         "       revision.source_manifest -> 'pricing_projection' "
-        "->> 'projection_id'"
+        "->> 'projection_id'" + factor_contract_join
         if include_pricing_projection
         else ""
     )
@@ -149,7 +172,9 @@ def _plan_release_serving_sql(
     )
 
 
-def plan_release_serving_sql(schema: str, *, include_pricing_projection: bool, retained: bool = False) -> str:
+def plan_release_serving_sql(
+    schema: str, *, include_pricing_projection: bool | PricingProjectionStorage, retained: bool = False
+) -> str:
     """Build the original singleton query without changing its predicates."""
     return _plan_release_serving_sql(
         schema,
@@ -163,7 +188,7 @@ def plan_release_serving_sql(schema: str, *, include_pricing_projection: bool, r
 def plan_release_binding_set_sql(
     schema: str,
     *,
-    include_pricing_projection: bool,
+    include_pricing_projection: bool | PricingProjectionStorage,
     retained: bool = False,
     source_bindings: bool = False,
     binding_storage: str = SOURCE_BINDING_STORAGE,
@@ -192,18 +217,24 @@ def plan_release_serving_queries(schema: str) -> tuple[str, str]:
     )
 
 
-async def has_pricing_projection_relation(session: Any, schema: str) -> bool:
+async def has_pricing_projection_relation(session: Any, schema: str) -> PricingProjectionStorage:
     """Return whether code may safely reference the additive relation."""
 
     relation_result = await session.execute(
-        text("SELECT to_regclass(:relation_name) IS NOT NULL"),
-        {"relation_name": pricing_projection_relation(schema)},
+        text(
+            "SELECT CASE WHEN to_regclass(:relation_name) IS NULL THEN 0 "
+            "WHEN to_regclass(:factor_relation) IS NOT NULL THEN 2 ELSE 1 END"
+        ),
+        {"relation_name": pricing_projection_relation(schema), "factor_relation": factor_generation_relation(schema)},
     )
-    return bool(relation_result.scalar_one())
+    return PricingProjectionStorage(relation_result.scalar_one())
 
 
 def source_plan_release_serving_sql(
-    schema: str, *, include_pricing_projection: bool, binding_storage: str = SOURCE_BINDING_STORAGE
+    schema: str,
+    *,
+    include_pricing_projection: bool | PricingProjectionStorage,
+    binding_storage: str = SOURCE_BINDING_STORAGE,
 ) -> str:
     """Load exact Source coordinates through the existing request Reader snapshot."""
     from api.plan_release_source_bindings import source_release_predicate

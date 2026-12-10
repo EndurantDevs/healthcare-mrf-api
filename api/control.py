@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 from sanic import Blueprint, response
 from sanic.exceptions import BadRequest, NotFound, SanicException
@@ -19,6 +20,7 @@ from api.control_imports import (
     create_import_run,
     ensure_import_run_table,
     finalize_import_run,
+    find_importer_run_by_idempotency_key,
     get_import_run,
     importer_registry,
     list_import_runs_page,
@@ -45,6 +47,7 @@ from api.mrf_discovery_catalog import (
     list_discovery_sources_page,
     page_limit,
 )
+from api.plan_pricing_build_admission import deliver_pending_factor_run
 from api.provider_directory_control_catalog import (
     _OptionalCatalogProjectionError,
     provider_directory_control_catalog,
@@ -359,6 +362,27 @@ async def control_create_import(request):
     return response.json(run, status=status, default=str)
 
 
+async def _exact_pricing_import(args):
+    """Return the durable all-status run for one pricing admission or retry."""
+    importer = args.get("importer")
+    key = args.get("idempotency_key")
+    if (
+        any(len(args.getlist(name)) != 1 for name in args)
+        or importer != "plan-pricing-projection"
+        or not isinstance(key, str)
+        or not re.fullmatch(r"plan-pricing-projection(?:-retry)?:[0-9a-f]{64}", key)
+        or set(args) - {"importer", "idempotency_key", "limit"}
+        or args.get("limit") not in (None, "1")
+    ):
+        raise ValueError("exact pricing lookup requires one importer and admission or retry key")
+    run = await find_importer_run_by_idempotency_key(importer, key)
+    return {
+        "items": [await deliver_pending_factor_run(run)] if run is not None else [],
+        "next_cursor": None,
+        "applied_filters": {"importer": importer, "idempotency_key": key},
+    }
+
+
 @blueprint.get("/imports")
 async def control_list_imports(request):
     """Return one filtered cursor page of import runs."""
@@ -366,6 +390,8 @@ async def control_list_imports(request):
     _require_control_auth(request)
     args = request.args
     try:
+        if "idempotency_key" in args:
+            return response.json(await _exact_pricing_import(args), default=str)
         page = await list_import_runs_page(
             status=args.get("status"),
             importer=args.get("importer"),
@@ -391,7 +417,7 @@ async def control_get_import(request, run_id: str):
     run = await get_import_run(run_id)
     if not run:
         raise NotFound("import run not found")
-    return response.json(run, default=str)
+    return response.json(await deliver_pending_factor_run(run), default=str)
 
 
 @blueprint.post("/imports/<run_id>/cancel")

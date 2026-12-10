@@ -11,6 +11,7 @@ from typing import Any, Iterable, Mapping
 from sqlalchemy import text
 
 from api.plan_release_pricing_projection import (
+    PricingProjectionStorage,
     has_pricing_projection_relation,
     plan_release_serving_queries,
     plan_release_serving_sql,
@@ -345,8 +346,8 @@ async def _legacy_plan_release_rows(session, plan_release_id, include_projection
     """Keep the original retained/native storage decision and predicates intact."""
     await lock_binding_storage(session, PTG2_SCHEMA, retained=retained)
     release_sql = (
-        plan_release_serving_sql(PTG2_SCHEMA, include_pricing_projection=include_projection, retained=True)
-        if retained
+        plan_release_serving_sql(PTG2_SCHEMA, include_pricing_projection=include_projection, retained=retained)
+        if retained or include_projection == PricingProjectionStorage.WITH_FACTORS
         else _PLAN_RELEASE_SERVING_SQL
         if include_projection
         else _PLAN_RELEASE_SERVING_WITHOUT_PROJECTION_SQL
