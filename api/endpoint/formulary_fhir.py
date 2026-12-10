@@ -8,26 +8,30 @@ import logging
 import re
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 from sanic import Blueprint, response
 
-from api.formulary_fhir_catalog import public_fhir_formulary_alias_page_payload
-from api.formulary_fhir_catalog import public_fhir_formulary_page_payload
-from api.formulary_fhir_catalog import read_current_fhir_formularies
-from api.formulary_fhir_catalog import read_current_fhir_formulary_aliases
-from api.formulary_fhir_drug_values import FHIRFormularyDrugFilters
-from api.formulary_fhir_drug_values import public_fhir_formulary_drug_page_payload
-from api.formulary_fhir_drug_values import public_fhir_formulary_drug_payload
-from api.formulary_fhir_drugs import read_current_fhir_formulary_drug
-from api.formulary_fhir_drugs import read_current_fhir_formulary_drug_page
-from api.formulary_fhir_serving import FHIR_FORMULARY_CACHE_CONTROL
-from api.formulary_fhir_serving import FHIRFormularyCursorConflictError
-from api.formulary_fhir_serving import FHIRFormularyInvalidRequestError
-from api.formulary_fhir_serving import FHIRFormularyNotFoundError
-from api.formulary_fhir_serving import FHIRFormularyServingUnavailableError
-from api.formulary_fhir_serving import public_fhir_formulary_payload
-from api.formulary_fhir_serving import read_current_fhir_formulary
-
+from api.formulary_fhir_catalog import (
+    public_fhir_formulary_alias_page_payload,
+    public_fhir_formulary_page_payload,
+    read_current_fhir_formularies,
+    read_current_fhir_formulary_aliases,
+)
+from api.formulary_fhir_drug_values import (
+    FHIRFormularyDrugFilters,
+    public_fhir_formulary_drug_page_payload,
+    public_fhir_formulary_drug_payload,
+)
+from api.formulary_fhir_drugs import read_current_fhir_formulary_drug, read_current_fhir_formulary_drug_page
+from api.formulary_fhir_serving import (
+    FHIR_FORMULARY_CACHE_CONTROL,
+    FHIRFormularyCursorConflictError,
+    FHIRFormularyInvalidRequestError,
+    FHIRFormularyNotFoundError,
+    FHIRFormularyServingUnavailableError,
+    public_fhir_formulary_payload,
+    read_current_fhir_formulary,
+)
 
 blueprint = Blueprint(
     "formulary_fhir",
@@ -73,9 +77,7 @@ _DRUG_QUERY_FIELDS = frozenset(
 def _get_session(request: Any) -> Any:
     session = getattr(request.ctx, "sa_session", None)
     if session is None:
-        raise FHIRFormularyServingUnavailableError(
-            "SQLAlchemy session is unavailable"
-        )
+        raise FHIRFormularyServingUnavailableError("SQLAlchemy session is unavailable")
     return session
 
 
@@ -88,14 +90,10 @@ def _query_values(
         return {}
     try:
         supplied_fields = set(args.keys())
-    except (AttributeError, TypeError):
-        raise FHIRFormularyInvalidRequestError(
-            "FHIR formulary query is invalid"
-        ) from None
+    except AttributeError, TypeError:
+        raise FHIRFormularyInvalidRequestError("FHIR formulary query is invalid") from None
     if not supplied_fields.issubset(allowed_fields):
-        raise FHIRFormularyInvalidRequestError(
-            "FHIR formulary query is invalid"
-        )
+        raise FHIRFormularyInvalidRequestError("FHIR formulary query is invalid")
     values_by_field: dict[str, str] = {}
     for field_name in sorted(supplied_fields):
         if hasattr(args, "getlist"):
@@ -103,9 +101,7 @@ def _query_values(
         else:
             raw_values = [args.get(field_name)]
         if len(raw_values) != 1 or type(raw_values[0]) is not str:
-            raise FHIRFormularyInvalidRequestError(
-                "FHIR formulary query is invalid"
-            )
+            raise FHIRFormularyInvalidRequestError("FHIR formulary query is invalid")
         values_by_field[field_name] = raw_values[0]
     return values_by_field
 
@@ -115,14 +111,10 @@ def _limit(values_by_field: dict[str, str]) -> int:
     if raw_limit is None:
         return _DEFAULT_LIMIT
     if _LIMIT_PATTERN.fullmatch(raw_limit) is None:
-        raise FHIRFormularyInvalidRequestError(
-            "FHIR formulary limit is invalid"
-        )
+        raise FHIRFormularyInvalidRequestError("FHIR formulary limit is invalid")
     limit = int(raw_limit)
     if limit > 100:
-        raise FHIRFormularyInvalidRequestError(
-            "FHIR formulary limit is invalid"
-        )
+        raise FHIRFormularyInvalidRequestError("FHIR formulary limit is invalid")
     return limit
 
 
@@ -134,9 +126,7 @@ def _optional_boolean(values_by_field: dict[str, str], field_name: str):
         return True
     if raw_value == "false":
         return False
-    raise FHIRFormularyInvalidRequestError(
-        "FHIR formulary policy filter is invalid"
-    )
+    raise FHIRFormularyInvalidRequestError("FHIR formulary policy filter is invalid")
 
 
 def _drug_filters(values_by_field: dict[str, str]) -> FHIRFormularyDrugFilters:

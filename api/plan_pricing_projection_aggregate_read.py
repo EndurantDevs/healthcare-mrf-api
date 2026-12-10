@@ -9,7 +9,7 @@ import re
 from decimal import Decimal
 from typing import Any, Mapping
 
-import orjson
+import meteorjson as orjson
 from sqlalchemy import Integer, bindparam, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import DBAPIError

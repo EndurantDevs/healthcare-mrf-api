@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import plan_pricing_code_build as build

@@ -3,7 +3,7 @@
 
 import hmac
 
-import orjson
+import meteorjson as orjson
 
 from api import billing_search_http as billing_http
 from api.billing_search_endpoint_access import BillingSearchEndpointAccessError, authorize_billing_search_endpoint

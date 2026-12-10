@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 from sanic import response
 from sqlalchemy import text
 

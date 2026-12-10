@@ -6,7 +6,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import Integer
 from sqlalchemy.dialects.postgresql import ARRAY

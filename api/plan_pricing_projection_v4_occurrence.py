@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any, Iterable, Mapping
 
-import orjson
+import meteorjson as orjson
 from sqlalchemy import text
 
 from api.plan_pricing_projection_contract import row_mapping, table
@@ -14,7 +14,6 @@ from api.plan_pricing_projection_materialize import digest_row
 from api.plan_pricing_projection_source import BindingProjection
 from api.plan_pricing_projection_v3_provider import _binding_ordinal
 from api.plan_pricing_projection_v3_types import _BuildState, _insert_batches
-
 
 _RATE_OCCURRENCE_GROUP_FIELDS = (
     "plan_id",
@@ -28,7 +27,7 @@ _RATE_OCCURRENCE_GROUP_FIELDS = (
     "network_names",
 )
 _STORE_OCCURRENCES_SQL = f"""
-    INSERT INTO {table('plan_pricing_rate_occurrence')} (
+    INSERT INTO {table("plan_pricing_rate_occurrence")} (
         projection_id, code_system, code, binding_ordinal,
         occurrence_ordinal, provider_set_key, provider_set_ref,
         price_key, price_set_ref, rate_pack_ref,
@@ -58,7 +57,7 @@ _READ_OCCURRENCES_SQL = f"""
            provider_set_ref, price_key, price_set_ref, rate_pack_ref,
            source_artifact_key, provider_count, group_fragment,
            occurrence_multiplicity
-      FROM {table('plan_pricing_rate_occurrence')}
+      FROM {table("plan_pricing_rate_occurrence")}
      WHERE projection_id = :projection_id
        AND code_system = :code_system AND code = :code
      ORDER BY binding_ordinal, occurrence_ordinal

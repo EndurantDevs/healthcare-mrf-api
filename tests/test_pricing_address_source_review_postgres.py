@@ -5,7 +5,7 @@ import json
 from decimal import Decimal
 from types import SimpleNamespace
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import text
 

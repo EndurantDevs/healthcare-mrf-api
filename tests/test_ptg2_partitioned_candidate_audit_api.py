@@ -6,7 +6,7 @@ import types
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import ptg2_candidate_audit_batch as candidate_batch
@@ -16,16 +16,16 @@ from api.ptg2_candidate_audit import (
     PTG2_CANDIDATE_AUDIT_HEADER,
     PTG2CandidateAuditAccess,
 )
-from api.ptg2_shared_blocks import PTG2SharedBlockError
 from api.ptg2_candidate_audit_capacity import (
     PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES,
     CandidateAuditProcessAdmission,
 )
-from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
+from api.ptg2_shared_blocks import PTG2SharedBlockError
 from process.ptg_parts import ptg2_partitioned_candidate_audit_contract as contract
 from process.ptg_parts.ptg2_candidate_audit_evidence import (
     canonical_network_name_digests,
 )
+from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 
 
 def _access():
@@ -128,9 +128,7 @@ def _candidate_io():
 async def test_partition_resolver_receives_only_explicit_coordinates(monkeypatch, network_count, missing_last_network):
     audit_request = _request(network_count=network_count)
     session = _Session()
-    monkeypatch.setattr(
-        candidate_batch, "snapshot_serving_tables", AsyncMock(return_value=object())
-    )
+    monkeypatch.setattr(candidate_batch, "snapshot_serving_tables", AsyncMock(return_value=object()))
     binding_validator = AsyncMock()
     monkeypatch.setattr(candidate_partition, "_validate_partition_binding", binding_validator)
     challenge = audit_request.source_challenges[0]
@@ -143,18 +141,13 @@ async def test_partition_resolver_receives_only_explicit_coordinates(monkeypatch
     )
     data_loader = AsyncMock(
         return_value=candidate_batch._CandidateAuditData(
-            challenges=candidate_partition._partition_challenges(
-                audit_request
-            ),
+            challenges=candidate_partition._partition_challenges(audit_request),
             witness_io={},
             network_digest_sets_by_condition={
                 condition_key: (
-                    frozenset(
-                        canonical_network_name_digests(("ignored",))
-                    )
+                    frozenset(canonical_network_name_digests(("ignored",)))
                     | frozenset(
-                        challenge.network_name_digests[:-1]
-                        if missing_last_network else challenge.network_name_digests
+                        challenge.network_name_digests[:-1] if missing_last_network else challenge.network_name_digests
                     ),
                 )
             },
@@ -180,9 +173,7 @@ async def test_partition_resolver_receives_only_explicit_coordinates(monkeypatch
     assert len(kwargs["challenges"]) == 1
     assert kwargs["challenges"][0].network_name_digests == challenge.network_name_digests
     assert len(kwargs["persisted_audit_occurrences"]) == 1
-    assert kwargs["retention_budget"].maximum_bytes == (
-        PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES
-    )
+    assert kwargs["retention_budget"].maximum_bytes == (PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES)
     binding_validator.assert_awaited_once()
 
 
@@ -309,9 +300,7 @@ async def test_partition_route_cancellation_releases_process_weight_once(
         ctx=types.SimpleNamespace(sa_session=object()),
     )
     raw_limit = 100
-    admission = CandidateAuditProcessAdmission(
-        pricing._candidate_audit_partition_weight(raw_limit)
-    )
+    admission = CandidateAuditProcessAdmission(pricing._candidate_audit_partition_weight(raw_limit))
     monkeypatch.setattr(
         pricing,
         "_candidate_audit_batch_raw_limit",
@@ -445,27 +434,19 @@ async def test_partition_binding_rejects_source_scope_drift(
     audit_request = _request()
     serving_tables = _serving_tables(audit_request)
     monkeypatch.setattr(candidate_batch, "_required_source_count", lambda _tables: 1)
-    observed_source_set = (
-        "other-source-set" if scope_drift == "source_set" else serving_tables.source_set
-    )
+    observed_source_set = "other-source-set" if scope_drift == "source_set" else serving_tables.source_set
     observed_ordinal_digest = (
-        "0" * 64
-        if scope_drift == "ordinal"
-        else audit_request.binding.ordered_source_ordinal_digest
+        "0" * 64 if scope_drift == "ordinal" else audit_request.binding.ordered_source_ordinal_digest
     )
     monkeypatch.setattr(
         candidate_partition,
         "fetch_snapshot_source_set_identity",
-        AsyncMock(
-            return_value=(observed_source_set, observed_ordinal_digest, ("a" * 64,))
-        ),
+        AsyncMock(return_value=(observed_source_set, observed_ordinal_digest, ("a" * 64,))),
     )
     if scope_drift == "source_key":
         audit_request = replace(
             audit_request,
-            source_challenges=(
-                replace(audit_request.source_challenges[0], source_artifact_key=1),
-            ),
+            source_challenges=(replace(audit_request.source_challenges[0], source_artifact_key=1),),
         )
 
     with pytest.raises(PTG2ManifestArtifactError, match="source scope"):

@@ -5,48 +5,49 @@
 from __future__ import annotations
 
 import base64
-from copy import deepcopy
 import datetime as dt
-from pathlib import Path
 import uuid
+from copy import deepcopy
+from pathlib import Path
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from api.formulary_fhir_catalog import public_fhir_formulary_alias_page_payload
-from api.formulary_fhir_catalog import public_fhir_formulary_page_payload
-from api.formulary_fhir_catalog import read_current_fhir_formularies
-from api.formulary_fhir_catalog import read_current_fhir_formulary_aliases
-from api.formulary_fhir_drugs import read_current_fhir_formulary_drug
-from api.formulary_fhir_drugs import read_current_fhir_formulary_drug_page
-from api.formulary_fhir_drug_values import FHIRFormularyDrugFilters
-from api.formulary_fhir_drug_values import public_fhir_formulary_drug_page_payload
-from api.formulary_fhir_drug_values import public_fhir_formulary_drug_payload
+from api.formulary_fhir_catalog import (
+    public_fhir_formulary_alias_page_payload,
+    public_fhir_formulary_page_payload,
+    read_current_fhir_formularies,
+    read_current_fhir_formulary_aliases,
+)
+from api.formulary_fhir_drug_values import (
+    FHIRFormularyDrugFilters,
+    public_fhir_formulary_drug_page_payload,
+    public_fhir_formulary_drug_payload,
+)
+from api.formulary_fhir_drugs import read_current_fhir_formulary_drug, read_current_fhir_formulary_drug_page
 from api.formulary_fhir_serving import FHIRFormularyNotFoundError
-from db.models import db, FHIRFormularyDataset
+from db.models import FHIRFormularyDataset, db
 from process.formulary_fhir.continuation import coverage_plan_search_contract
 from process.formulary_fhir.reviewed_acquisition import acquire_reviewed_twins
-from process.formulary_fhir.reviewed_operation import ACQUISITION_ENABLED_ENV
-from process.formulary_fhir.reviewed_operation import PUBLICATION_ENABLED_ENV
+from process.formulary_fhir.reviewed_operation import ACQUISITION_ENABLED_ENV, PUBLICATION_ENABLED_ENV
 from process.formulary_fhir.reviewed_publication import publish_reviewed_candidate
 from process.formulary_fhir.types import CurrentVersionCensus
 from tests.formulary_fhir_twin_admission_pg_support import load_migration
 from tests.test_formulary_fhir_reviewed_source_postgres import (
     _ReviewedCensusClient,
 )
-from tests.test_formulary_fhir_storage_postgres import _connect
-from tests.test_formulary_fhir_storage_postgres import _database_url
-from tests.test_formulary_fhir_storage_postgres import _drop_schema
-from tests.test_formulary_fhir_storage_postgres import _quoted
-from tests.test_formulary_fhir_storage_postgres import _run_migration_action
+from tests.test_formulary_fhir_storage_postgres import (
+    _connect,
+    _database_url,
+    _drop_schema,
+    _quoted,
+    _run_migration_action,
+)
 from tests.test_formulary_fhir_twin_repository_postgres import _prepare_schema
 
-
 ROOT = Path(__file__).resolve().parents[1]
-SERVING_INDEX_PATH = ROOT / "alembic" / "versions" / (
-    "20260808160000_fhir_formulary_serving_index.py"
-)
+SERVING_INDEX_PATH = ROOT / "alembic" / "versions" / ("20260808160000_fhir_formulary_serving_index.py")
 COVERAGE_MIGRATION_PATHS = tuple(
     ROOT / "alembic" / "versions" / migration_name
     for migration_name in (
@@ -64,9 +65,7 @@ PLAN_ALIASES = (
 )
 SERVING_ENV = {
     "HLTHPRT_FHIR_FORMULARY_SERVING_ENABLED": "true",
-    "HLTHPRT_FHIR_FORMULARY_CURSOR_KEY": base64.urlsafe_b64encode(
-        b"synthetic-formulary-cursor-key-1"
-    )
+    "HLTHPRT_FHIR_FORMULARY_CURSOR_KEY": base64.urlsafe_b64encode(b"synthetic-formulary-cursor-key-1")
     .decode("ascii")
     .rstrip("="),
 }
@@ -99,10 +98,7 @@ class _CatalogCensusClient(_ReviewedCensusClient):
                 for extension in base_plan["extension"]
                 if "PlanID-extension" in str(extension.get("url"))
             )
-            plan["extension"] = retained_extensions + [
-                {"url": plan_id_url, "valueString": alias}
-                for alias in aliases
-            ]
+            plan["extension"] = retained_extensions + [{"url": plan_id_url, "valueString": alias} for alias in aliases]
             plans.append(plan)
         return CurrentVersionCensus(
             "List",
@@ -124,9 +120,7 @@ class _CatalogCensusClient(_ReviewedCensusClient):
             if "DrugAlternatives-extension" in str(extension.get("url"))
         )
         unresolved = deepcopy(alternative)
-        unresolved["valueReference"]["reference"] = (
-            f"MedicationKnowledge/missing-{alias.lower()}"
-        )
+        unresolved["valueReference"]["reference"] = f"MedicationKnowledge/missing-{alias.lower()}"
         medications[0]["extension"].append(unresolved)
         return CurrentVersionCensus(
             "MedicationKnowledge",
@@ -225,11 +219,14 @@ async def _read_formulary_pages(session, current_ids: tuple[str, ...]):
         environment=SERVING_ENV,
     )
     assert second_forms.next_cursor is None
-    assert tuple(
-        formulary_detail.formulary_id
-        for formulary_page in (first_forms, second_forms)
-        for formulary_detail in formulary_page.items
-    ) == current_ids
+    assert (
+        tuple(
+            formulary_detail.formulary_id
+            for formulary_page in (first_forms, second_forms)
+            for formulary_detail in formulary_page.items
+        )
+        == current_ids
+    )
     return first_forms, second_forms
 
 
@@ -278,13 +275,16 @@ async def _read_drug_pages(session, formulary_id: str, alias_id: str):
     owner = next(drug for drug in drugs if drug.alternatives.resolved_drug_ids)
     assert set(owner.alternatives.resolved_drug_ids) < drug_ids
     assert owner.alternatives.unresolved_count == 1
-    assert await read_current_fhir_formulary_drug(
-        session,
-        formulary_id,
-        alias_id,
-        owner.drug_id,
-        environment=SERVING_ENV,
-    ) == owner
+    assert (
+        await read_current_fhir_formulary_drug(
+            session,
+            formulary_id,
+            alias_id,
+            owner.drug_id,
+            environment=SERVING_ENV,
+        )
+        == owner
+    )
     return first_drugs, second_drugs, owner
 
 
@@ -314,15 +314,9 @@ async def _read_public_graph(session, current_ids: tuple[str, ...]):
 
 def _public_document(pages) -> dict[str, object]:
     return {
-        "formularies": [
-            public_fhir_formulary_page_payload(page) for page in pages[:2]
-        ],
-        "aliases": [
-            public_fhir_formulary_alias_page_payload(page) for page in pages[2:4]
-        ],
-        "drugs": [
-            public_fhir_formulary_drug_page_payload(page) for page in pages[4:6]
-        ],
+        "formularies": [public_fhir_formulary_page_payload(page) for page in pages[:2]],
+        "aliases": [public_fhir_formulary_alias_page_payload(page) for page in pages[2:4]],
+        "drugs": [public_fhir_formulary_drug_page_payload(page) for page in pages[4:6]],
         "drug": public_fhir_formulary_drug_payload(pages[6]),
     }
 
@@ -406,9 +400,7 @@ async def test_full_chain_current_collections_are_paginated_private_and_read_onl
 
     database_url = _database_url()
     schema_name = f"fhir_formulary_test_{uuid.uuid4().hex}"
-    migration_engine = create_async_engine(
-        database_url.set(drivername="postgresql+asyncpg")
-    )
+    migration_engine = create_async_engine(database_url.set(drivername="postgresql+asyncpg"))
     model_schema = FHIRFormularyDataset.__table__.schema
     serving_engine = create_async_engine(
         database_url.set(drivername="postgresql+asyncpg"),

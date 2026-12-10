@@ -38,7 +38,7 @@ jobs:
       packages: write
       checks: read
     env:
-      CI_REVISION: 8354ad9ed31d02c4b52ba45e2aef66986dcd9267
+      CI_REVISION: 48918361e0fced92f92cb55b1701ad88eb9f5cc4
       PYTHONDONTWRITEBYTECODE: '1'
       IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
       MEASUREMENT_ARTIFACT_ID: ${{ inputs.measurement_artifact_id }}
@@ -46,13 +46,13 @@ jobs:
       SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
       NATIVE_ARTIFACT_ID: ${{ inputs.native_artifact_id }}
       REVIEWED_IMAGE_APPROVAL_APP_ID: '4849671'
-      REVIEWED_VALIDATION_WORKFLOW_BLOB: 2bf16acfc207fa9e8abd329372319afd7ffc335c
+      REVIEWED_VALIDATION_WORKFLOW_BLOB: b0b38533c632a4024515544c1f8870d7fc44f540
     steps:
     - name: Check out trusted image publisher
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 8354ad9ed31d02c4b52ba45e2aef66986dcd9267
+        ref: 48918361e0fced92f92cb55b1701ad88eb9f5cc4
         path: ci
         persist-credentials: false
     - name: Install pinned uv

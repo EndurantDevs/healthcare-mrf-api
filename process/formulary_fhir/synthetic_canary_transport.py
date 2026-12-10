@@ -9,27 +9,24 @@ from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
-import orjson
+import meteorjson as orjson
 
 from process.formulary_fhir.client import FHIRFormularyClient
-from process.formulary_fhir.synthetic_canary_contract import CANARY_SOURCE_BASE
 from process.formulary_fhir.synthetic_canary_contract import (
+    CANARY_SOURCE_BASE,
     SyntheticCanaryContractError,
+    fixture_object,
 )
-from process.formulary_fhir.synthetic_canary_contract import fixture_object
 from process.formulary_fhir.types import FormularySourceConfig
-
 
 LAST_UPDATED_PAIR = ("_lastUpdated", "lt2026-08-06T00:00:00Z")
 COVERAGE_PROFILE_PAIR = (
     "_profile",
-    "http://hl7.org/fhir/us/davinci-drug-formulary/StructureDefinition/"
-    "usdf-CoveragePlan",
+    "http://hl7.org/fhir/us/davinci-drug-formulary/StructureDefinition/usdf-CoveragePlan",
 )
 MEDICATION_PROFILE_PAIR = (
     "_profile",
-    "http://hl7.org/fhir/us/davinci-drug-formulary/StructureDefinition/"
-    "usdf-FormularyDrug",
+    "http://hl7.org/fhir/us/davinci-drug-formulary/StructureDefinition/usdf-FormularyDrug",
 )
 ACCURATE_TOTAL_PAIR = ("_total", "accurate")
 COUNT_SUMMARY_PAIR = ("_summary", "count")
@@ -223,30 +220,22 @@ class SyntheticCanarySession:
             None,
         )
         if matching_group is None:
-            raise SyntheticCanaryContractError(
-                "synthetic canary request contract is invalid"
-            )
+            raise SyntheticCanaryContractError("synthetic canary request contract is invalid")
         self._group_index = matching_group
 
     def get(self, request_url: str, **request_options: object) -> _RequestContext:
         """Validate and answer one expected count, page, or recount request."""
 
         if self._group_index >= len(self._request_groups):
-            raise SyntheticCanaryContractError(
-                "synthetic canary request count is invalid"
-            )
+            raise SyntheticCanaryContractError("synthetic canary request count is invalid")
         self._select_group(request_url, request_options)
-        expected_request = self._request_groups[self._group_index][
-            self._request_index
-        ]
+        expected_request = self._request_groups[self._group_index][self._request_index]
         if not self._is_exact_request(
             expected_request,
             request_url,
             request_options,
         ):
-            raise SyntheticCanaryContractError(
-                "synthetic canary request contract is invalid"
-            )
+            raise SyntheticCanaryContractError("synthetic canary request contract is invalid")
         self.call_count += 1
         self._request_index += 1
         if self._request_index == len(self._request_groups[self._group_index]):
@@ -257,14 +246,8 @@ class SyntheticCanarySession:
     def require_valid_stop(self) -> None:
         """Require a complete List pass and only complete alias request groups."""
 
-        if (
-            self.call_count not in {3, 6, 9}
-            or self._group_index not in {1, 2, 3}
-            or self._request_index != 0
-        ):
-            raise SyntheticCanaryContractError(
-                "synthetic canary request sequence is incomplete"
-            )
+        if self.call_count not in {3, 6, 9} or self._group_index not in {1, 2, 3} or self._request_index != 0:
+            raise SyntheticCanaryContractError("synthetic canary request sequence is incomplete")
 
 
 class SyntheticCanaryClient(FHIRFormularyClient):

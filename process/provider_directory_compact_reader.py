@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 try:
-    import orjson
+    import meteorjson as orjson
 except ImportError:
     orjson = None
 

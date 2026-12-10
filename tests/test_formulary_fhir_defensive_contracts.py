@@ -6,7 +6,7 @@ import datetime as dt
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 import process.formulary_fhir.client as client_module
@@ -26,7 +26,6 @@ from process.formulary_fhir.types import (
     FormularySourceConfig,
     enabled_source_config,
 )
-
 
 CANONICAL_BASE = "https://fhir.example.invalid/r4"
 CUTOFF = dt.datetime(2026, 8, 6, tzinfo=dt.UTC)
@@ -156,15 +155,11 @@ def test_retry_after_rejects_missing_nonfinite_and_malformed_values(
 
 
 def test_retry_after_accepts_a_naive_http_date_without_exceeding_the_cap():
-    retry_seconds = client_module._retry_after_seconds(
-        "Fri, 07 Aug 2026 12:00:00"
-    )
+    retry_seconds = client_module._retry_after_seconds("Fri, 07 Aug 2026 12:00:00")
 
     assert 0.0 <= retry_seconds <= client_module.MAX_RETRY_AFTER_SECONDS
 
-    aware_retry_seconds = client_module._retry_after_seconds(
-        "Fri, 07 Aug 2026 12:00:00 GMT"
-    )
+    aware_retry_seconds = client_module._retry_after_seconds("Fri, 07 Aug 2026 12:00:00 GMT")
     assert 0.0 <= aware_retry_seconds <= client_module.MAX_RETRY_AFTER_SECONDS
 
 
@@ -188,9 +183,7 @@ def test_bundle_total_and_link_shapes_fail_closed():
                 ]
             }
         )
-    assert client_module._bundle_next_link(
-        {"link": [{"relation": "self", "url": "here"}]}
-    ) is None
+    assert client_module._bundle_next_link({"link": [{"relation": "self", "url": "here"}]}) is None
 
 
 @pytest.mark.parametrize(
@@ -288,16 +281,12 @@ async def test_collect_rejects_continuation_after_total_and_incomplete_terminal_
     monkeypatch.setattr(
         client,
         "_request_page",
-        AsyncMock(
-            return_value=_page_bundle(1, [_resource()], next_url=_next_url())
-        ),
+        AsyncMock(return_value=_page_bundle(1, [_resource()], next_url=_next_url())),
     )
     with pytest.raises(FHIRTransportError, match="continued beyond"):
         await client._collect_current_resources(contract, expected_total=1)
 
-    client._request_page = AsyncMock(
-        return_value=_page_bundle(2, [_resource()])
-    )
+    client._request_page = AsyncMock(return_value=_page_bundle(2, [_resource()]))
     with pytest.raises(FHIRTransportError, match="did not match"):
         await client._collect_current_resources(contract, expected_total=2)
 
@@ -343,9 +332,7 @@ def test_cutoff_alias_and_candidate_primitives_fail_closed():
     with pytest.raises(FHIRTransportError, match="continuation is invalid"):
         validated_next_link(None, contract=_contract())
 
-    underflowing_cutoff = dt.datetime.min.replace(
-        tzinfo=dt.timezone(dt.timedelta(hours=14))
-    )
+    underflowing_cutoff = dt.datetime.min.replace(tzinfo=dt.timezone(dt.timedelta(hours=14)))
     with pytest.raises(ValueError, match="cutoff is invalid"):
         continuation_module.canonical_cutoff(underflowing_cutoff)
 
@@ -364,9 +351,7 @@ def test_continuation_query_requires_nonempty_unique_fields(candidate_url):
 
 
 def test_continuation_rejects_an_invalid_port_without_parser_details():
-    candidate_url = (
-        "https://fhir.example.invalid:bad/r4/MedicationKnowledge?_offset=2"
-    )
+    candidate_url = "https://fhir.example.invalid:bad/r4/MedicationKnowledge?_offset=2"
 
     with pytest.raises(FHIRTransportError, match="continuation is invalid"):
         validated_next_link(candidate_url, contract=_contract())

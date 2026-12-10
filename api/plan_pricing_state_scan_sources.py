@@ -1,7 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Choose a qualifying office before a statewide pricing identity page."""
 
-import orjson
+import meteorjson as orjson
 
 from api.address_source_filter import address_source_filter_sql
 from api.network_address_scope import scoped_address_relation_sql

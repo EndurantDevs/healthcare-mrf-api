@@ -7,7 +7,7 @@ from collections import Counter
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 
-import orjson
+import meteorjson as orjson
 from sqlalchemy import text
 
 from api.plan_pricing_projection_contract import row_mapping, table

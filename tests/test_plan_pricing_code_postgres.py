@@ -10,7 +10,7 @@ from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url

@@ -8,7 +8,7 @@ from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sanic.exceptions import InvalidUsage
 
@@ -16,10 +16,9 @@ from api import ptg2_audit_occurrences as audit_api
 from api.endpoint import pricing
 from api.ptg2_types import PTG2ServingTables
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
-from process.ptg_parts.ptg2_shared_reuse import shared_source_set_metadata
 from process.ptg_parts.ptg2_serving_binary_v3_types import PTG2V3PriceAtomRecord
+from process.ptg_parts.ptg2_shared_reuse import shared_source_set_metadata
 from scripts.validation import ptg2_v3_source_api_audit as source_audit
-
 
 SNAPSHOT_ID = "ptg3:test:snapshot"
 PLAN_ID = "12-3456789"
@@ -60,6 +59,7 @@ from tests.ptg2_v3_audit_occurrences_support import (
     _serving_tables,
     _serving_tables_for_digest_rows,
 )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -138,9 +138,7 @@ async def test_audit_endpoint_rejects_source_rows_outside_sealed_source_set(
     monkeypatch.setattr(
         audit_api,
         "fetch_snapshot_source_set_metadata",
-        AsyncMock(
-            return_value=shared_source_set_metadata(["2" * 64, "4" * 64])
-        ),
+        AsyncMock(return_value=shared_source_set_metadata(["2" * 64, "4" * 64])),
     )
 
     with pytest.raises(PTG2ManifestArtifactError, match="sealed source set"):

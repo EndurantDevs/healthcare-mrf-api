@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Mapping
 
-import orjson
+import meteorjson as orjson
 from sqlalchemy import text
 
 from api.plan_pricing_projection_materialize import digest_row

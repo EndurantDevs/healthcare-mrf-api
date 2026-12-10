@@ -7,7 +7,7 @@ import asyncio
 import hmac
 from dataclasses import dataclass
 
-import orjson
+import meteorjson as orjson
 from sanic.request.parameters import RequestParameters
 
 from api import billing_search_http as billing_http

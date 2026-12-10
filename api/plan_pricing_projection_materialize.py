@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Iterable, Mapping
 
-import orjson
+import meteorjson as orjson
 from sqlalchemy import text
 
 from api.plan_pricing_projection_contract import (
@@ -41,15 +41,9 @@ class CardStats:
 
 @dataclass
 class _ProjectedRateState:
-    cards_by_identity: dict[tuple[str, int], CardStats] = field(
-        default_factory=dict
-    )
-    aggregate_rates_by_cell: dict[str, list[Decimal]] = field(
-        default_factory=lambda: defaultdict(list)
-    )
-    aggregate_npis_by_cell: dict[str, set[int]] = field(
-        default_factory=lambda: defaultdict(set)
-    )
+    cards_by_identity: dict[tuple[str, int], CardStats] = field(default_factory=dict)
+    aggregate_rates_by_cell: dict[str, list[Decimal]] = field(default_factory=lambda: defaultdict(list))
+    aggregate_npis_by_cell: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
 
 
 @dataclass(frozen=True)
@@ -78,8 +72,7 @@ def card_fragment(stats: CardStats) -> bytes:
     return orjson.dumps(
         {
             "npi": int(provider_by_field["npi"]),
-            "provider_name": provider_by_field.get("provider_name")
-            or "TiC provider",
+            "provider_name": provider_by_field.get("provider_name") or "TiC provider",
             "entity_type_code": provider_by_field.get("entity_type_code"),
             "credential": provider_by_field.get("credential"),
             "taxonomy_code": taxonomy_codes[0] if taxonomy_codes else None,
@@ -163,6 +156,7 @@ async def _binding_rate_inputs(
     """Load one binding's sealed price sets and provider memberships."""
 
     from api import ptg2_serving as serving
+
     serving_tables = binding_projection.serving_tables
     serving_rows = await serving._merge_manifest_code_variant_rows(
         session,
@@ -177,12 +171,9 @@ async def _binding_rate_inputs(
     if serving_rows is None:
         raise ValueError("pricing projection could not read a sealed rate layout")
     price_key_by_set_id = {
-        serving._ptg2_manifest_id(rate_row.get("price_set_global_id_128")): int(
-            rate_row["price_key"]
-        )
+        serving._ptg2_manifest_id(rate_row.get("price_set_global_id_128")): int(rate_row["price_key"])
         for rate_row in serving_rows
-        if rate_row.get("price_key") is not None
-        and serving._ptg2_manifest_id(rate_row.get("price_set_global_id_128"))
+        if rate_row.get("price_key") is not None and serving._ptg2_manifest_id(rate_row.get("price_set_global_id_128"))
     }
     prices_by_set = await serving._prices_for_price_sets(
         session,
@@ -192,13 +183,9 @@ async def _binding_rate_inputs(
     )
     provider_set_ids = sorted(
         {
-            serving._ptg2_manifest_id(
-                rate_row.get("provider_set_global_id_128")
-            )
+            serving._ptg2_manifest_id(rate_row.get("provider_set_global_id_128"))
             for rate_row in serving_rows
-            if serving._ptg2_manifest_id(
-                rate_row.get("provider_set_global_id_128")
-            )
+            if serving._ptg2_manifest_id(rate_row.get("provider_set_global_id_128"))
         }
     )
     npis_by_set = await serving._provider_npis_for_sets(
@@ -211,9 +198,7 @@ async def _binding_rate_inputs(
         session,
         (npi for npi_group in npis_by_set.values() for npi in npi_group),
     )
-    return _BindingRateInputs(
-        tuple(serving_rows), prices_by_set, npis_by_set, providers_by_npi
-    )
+    return _BindingRateInputs(tuple(serving_rows), prices_by_set, npis_by_set, providers_by_npi)
 
 
 def _add_provider_rates(
@@ -239,8 +224,7 @@ def _add_provider_rates(
     for geo_cell, cell_providers in providers_by_cell.items():
         state.aggregate_rates_by_cell[geo_cell].extend(rates)
         state.aggregate_npis_by_cell[geo_cell].update(
-            int(provider_by_field["npi"])
-            for provider_by_field in cell_providers
+            int(provider_by_field["npi"]) for provider_by_field in cell_providers
         )
 
 
@@ -252,12 +236,8 @@ def _add_binding_rate_inputs(
     from api import ptg2_serving as serving
 
     for serving_row in inputs.serving_rows:
-        provider_set_id = serving._ptg2_manifest_id(
-            serving_row.get("provider_set_global_id_128")
-        )
-        price_set_id = serving._ptg2_manifest_id(
-            serving_row.get("price_set_global_id_128")
-        )
+        provider_set_id = serving._ptg2_manifest_id(serving_row.get("provider_set_global_id_128"))
+        price_set_id = serving._ptg2_manifest_id(serving_row.get("price_set_global_id_128"))
         rates = numeric_rates(inputs.prices_by_set.get(price_set_id, ()))
         if not provider_set_id or not rates:
             continue
@@ -361,16 +341,12 @@ async def project_code(
             inputs = await _binding_rate_inputs(session, binding, code_rows)
             _add_binding_rate_inputs(state, inputs, code_identity)
 
-    card_rows_by_order, card_bytes = _card_rows(
-        state, projection_id, code_identity, content_digest
-    )
-    aggregate_rows_by_order, aggregate_bytes = _aggregate_rows(
-        state, projection_id, code_identity, content_digest
-    )
+    card_rows_by_order, card_bytes = _card_rows(state, projection_id, code_identity, content_digest)
+    aggregate_rows_by_order, aggregate_bytes = _aggregate_rows(state, projection_id, code_identity, content_digest)
     await insert_batches(
         session,
         f"""
-        INSERT INTO {table('plan_pricing_card')} (
+        INSERT INTO {table("plan_pricing_card")} (
             projection_id, code_system, code, geo_cell, npi,
             minimum_negotiated_rate, maximum_negotiated_rate,
             rate_count, fragment
@@ -384,7 +360,7 @@ async def project_code(
     await insert_batches(
         session,
         f"""
-        INSERT INTO {table('plan_pricing_cell_aggregate')} (
+        INSERT INTO {table("plan_pricing_cell_aggregate")} (
             projection_id, code_system, code, geo_cell, provider_count,
             rate_count, minimum_negotiated_rate, median_negotiated_rate,
             maximum_negotiated_rate, fragment

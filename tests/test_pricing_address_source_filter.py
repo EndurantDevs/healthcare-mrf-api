@@ -4,7 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import custom_import_plan_pricing as imported

@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
-import orjson
+import meteorjson as orjson
 
 from api.plan_pricing_projection_contract import (
     PROJECTION_CONTRACT,

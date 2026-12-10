@@ -7,7 +7,7 @@ import hashlib
 import sqlite3
 from unittest.mock import AsyncMock, Mock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import plan_pricing_projection as projection
@@ -18,7 +18,6 @@ from api import ptg2_serving as serving
 from api.plan_pricing_projection_v3_types import _BuildState
 
 from .test_plan_pricing_projection import PROJECTION_ID, _Session
-
 
 NPI = 1000000001
 
@@ -133,14 +132,9 @@ async def test_provider_projection_keeps_each_zip_and_one_state_witness(
         hydrate_provenance,
     )
 
-    providers_by_npi = await projection._projection_provider_rows_for_npis(
-        session, [NPI]
-    )
+    providers_by_npi = await projection._projection_provider_rows_for_npis(session, [NPI])
 
-    assert [
-        provider_by_field["zip5"]
-        for provider_by_field in providers_by_npi[NPI]
-    ] == ["48104", "48105"]
+    assert [provider_by_field["zip5"] for provider_by_field in providers_by_npi[NPI]] == ["48104", "48105"]
     provider_sql = session.statements[0][0]
     assert "zip_ranked_addresses AS MATERIALIZED" in provider_sql
     assert "PARTITION BY addr.npi, addr.projected_zip5" in provider_sql
@@ -157,9 +151,7 @@ async def test_provider_projection_keeps_each_zip_and_one_state_witness(
         "strict_stored_identity": True,
         "backfill_admitted_source_record_ids": True,
     }
-    assert session.statements[0][1]["provider_row_limit"] == (
-        projection_source.MAX_PROVIDER_ROWS_PER_BATCH + 1
-    )
+    assert session.statements[0][1]["provider_row_limit"] == (projection_source.MAX_PROVIDER_ROWS_PER_BATCH + 1)
 
 
 @pytest.mark.asyncio
@@ -167,27 +159,19 @@ async def test_provider_state_provenance_hydration_boundaries(monkeypatch) -> No
     hydrate_provenance = AsyncMock(return_value="unavailable")
     monkeypatch.setattr(serving, "_hydrate_address_provenance", hydrate_provenance)
 
-    await projection_source._hydrate_state_address_provenance(
-        object(), [_state_provider("48104", 2)]
-    )
+    await projection_source._hydrate_state_address_provenance(object(), [_state_provider("48104", 2)])
     hydrate_provenance.assert_not_awaited()
 
     with pytest.raises(ValueError, match="provenance is incomplete"):
-        await projection_source._hydrate_state_address_provenance(
-            object(), [_state_provider("48104", 1)]
-        )
+        await projection_source._hydrate_state_address_provenance(object(), [_state_provider("48104", 1)])
 
     async def drop_unproven_rows(_session, rows, **_kwargs):
         rows.clear()
         return "available"
 
-    monkeypatch.setattr(
-        serving, "_hydrate_address_provenance", drop_unproven_rows
-    )
+    monkeypatch.setattr(serving, "_hydrate_address_provenance", drop_unproven_rows)
     with pytest.raises(ValueError, match="provenance is incomplete"):
-        await projection_source._hydrate_state_address_provenance(
-            object(), [_state_provider("48104", 1)]
-        )
+        await projection_source._hydrate_state_address_provenance(object(), [_state_provider("48104", 1)])
 
 
 def test_v4_provider_state_witness_is_single_bounded_and_digest_bound() -> None:
@@ -206,23 +190,15 @@ def test_v4_provider_state_witness_is_single_bounded_and_digest_bound() -> None:
         if provider_cell_row["state_fragment"]
     ]
     witness_by_field = orjson.loads(state_fragments[0])
-    assert [
-        provider_cell_row["geo_cell"]
-        for provider_cell_row in provider_cell_rows
-    ] == ["48104", "48105"]
+    assert [provider_cell_row["geo_cell"] for provider_cell_row in provider_cell_rows] == ["48104", "48105"]
     assert len(state_fragments) == 1
     assert first_state.provider_state_count == 1
     assert first_state.provider_fragment_byte_count == sum(
-        len(provider_cell_row["fragment"])
-        + len(provider_cell_row["state_fragment"] or b"")
+        len(provider_cell_row["fragment"]) + len(provider_cell_row["state_fragment"] or b"")
         for provider_cell_row in provider_cell_rows
     )
-    assert witness_by_field["version"] == (
-        provider_cells.PROVIDER_STATE_FRAGMENT_VERSION
-    )
-    assert witness_by_field["provider"]["address_payload"]["first_line"] == (
-        "1 Frozen Street"
-    )
+    assert witness_by_field["version"] == (provider_cells.PROVIDER_STATE_FRAGMENT_VERSION)
+    assert witness_by_field["provider"]["address_payload"]["first_line"] == ("1 Frozen Street")
 
     changed_state = _BuildState(hashlib.sha256())
     provider_cells._provider_cell_rows(
@@ -242,23 +218,15 @@ def test_v4_provider_state_witness_is_single_bounded_and_digest_bound() -> None:
 def test_v4_provider_state_witness_compacts_valid_lineage_before_bound() -> None:
     provider = _state_provider("48104", 1)
     address = orjson.loads(provider["address_payload"])
-    address["source_record_ids"] = [
-        f"shared-location-record-{index:04d}-{'x' * 64}"
-        for index in range(512)
-    ]
+    address["source_record_ids"] = [f"shared-location-record-{index:04d}-{'x' * 64}" for index in range(512)]
     provenance = address["address_provenance"][0]
     provenance.update(
         record_version_ids=[f"version-{index:04d}" for index in range(512)],
         issuer_names=[f"Synthetic Issuer {index:04d}" for index in range(512)],
-        source_urls=[
-            f"https://example.invalid/source/{index:04d}/{'x' * 64}"
-            for index in range(512)
-        ],
+        source_urls=[f"https://example.invalid/source/{index:04d}/{'x' * 64}" for index in range(512)],
     )
     provider["address_payload"] = orjson.dumps(address)
-    assert len(provider["address_payload"]) > (
-        provider_cells.MAX_PROVIDER_STATE_FRAGMENT_BYTES
-    )
+    assert len(provider["address_payload"]) > (provider_cells.MAX_PROVIDER_STATE_FRAGMENT_BYTES)
 
     provider_rows = provider_cells._provider_cell_rows(
         PROJECTION_ID,
@@ -285,9 +253,7 @@ def test_v4_provider_state_witness_compacts_valid_lineage_before_bound() -> None
 def test_v4_provider_state_witness_retains_hard_fragment_ceiling() -> None:
     provider = _state_provider("48104", 1)
     address = orjson.loads(provider["address_payload"])
-    oversized_record_id = "record-" + (
-        "x" * provider_cells.MAX_PROVIDER_STATE_FRAGMENT_BYTES
-    )
+    oversized_record_id = "record-" + ("x" * provider_cells.MAX_PROVIDER_STATE_FRAGMENT_BYTES)
     address["source_record_ids"] = [oversized_record_id]
     address["address_provenance"][0]["source_record_id"] = oversized_record_id
     provider["address_payload"] = orjson.dumps(address)
@@ -320,9 +286,7 @@ def test_v4_provider_state_witness_round_trips_nullable_address_identity(
         [NPI],
         {NPI: [provider]},
     )
-    state_fragment = next(
-        row["state_fragment"] for row in provider_cell_rows if row["state_fragment"]
-    )
+    state_fragment = next(row["state_fragment"] for row in provider_cell_rows if row["state_fragment"])
     hydrated = hydration._validated_providers_by_npi(
         {NPI: state_fragment},
         {"state": "MI", evidence_flag: "true"},
@@ -374,13 +338,12 @@ def test_v4_provider_state_witness_backfills_compact_source_record_ids() -> None
     )
 
     state_fragment = next(
-        provider_cell["state_fragment"]
-        for provider_cell in provider_cell_rows
-        if provider_cell["state_fragment"]
+        provider_cell["state_fragment"] for provider_cell in provider_cell_rows if provider_cell["state_fragment"]
     )
-    assert orjson.loads(state_fragment)["provider"]["address_payload"][
-        "source_record_ids"
-    ] == ["record-48104", "z-record"]
+    assert orjson.loads(state_fragment)["provider"]["address_payload"]["source_record_ids"] == [
+        "record-48104",
+        "z-record",
+    ]
 
 
 def test_v4_provider_state_witness_preserves_compact_source_record_ids() -> None:
@@ -392,16 +355,10 @@ def test_v4_provider_state_witness_preserves_compact_source_record_ids() -> None
     preserved["_geo_evidence_source_id"] = 1
     serving._apply_address_provenance(
         [preserved],
-        {
-            preserved_address["location_key"]: [
-                preserved_address["address_provenance"][0]
-            ]
-        },
+        {preserved_address["location_key"]: [preserved_address["address_provenance"][0]]},
         backfill_admitted_source_record_ids=True,
     )
-    assert orjson.loads(preserved["address_payload"])["source_record_ids"] == [
-        "frozen-record"
-    ]
+    assert orjson.loads(preserved["address_payload"])["source_record_ids"] == ["frozen-record"]
 
 
 def test_v4_provider_state_witness_fails_closed(monkeypatch) -> None:

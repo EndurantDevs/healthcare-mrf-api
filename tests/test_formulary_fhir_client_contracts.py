@@ -7,7 +7,7 @@ import datetime as dt
 import urllib.parse
 
 import aiohttp
-import orjson
+import meteorjson as orjson
 import pytest
 
 from process.formulary_fhir.client import FHIRFormularyClient
@@ -18,7 +18,6 @@ from process.formulary_fhir.continuation import (
     page_query_pairs,
 )
 from process.formulary_fhir.types import enabled_source_config
-
 
 CANONICAL_BASE = "https://fhir.example.invalid/r4"
 CUTOFF = dt.datetime(2026, 8, 6, tzinfo=dt.UTC)
@@ -138,17 +137,13 @@ def _page_bundle(exact_total, resources, *, next_url=None):
 def _next_url(alias, *, offset="2", config=None):
     source_config = config or _source_config()
     contract = medication_search_contract(source_config, alias, CUTOFF)
-    query_text = urllib.parse.urlencode(
-        (*page_query_pairs(contract), ("_offset", offset))
-    )
+    query_text = urllib.parse.urlencode((*page_query_pairs(contract), ("_offset", offset)))
     return f"{collection_url(contract)}?{query_text}"
 
 
 def _smile_next_url(alias):
     contract = medication_search_contract(_source_config(), alias, CUTOFF)
-    reordered_elements = ",".join(
-        reversed(contract.element_projection.split(","))
-    )
+    reordered_elements = ",".join(reversed(contract.element_projection.split(",")))
     query_text = urllib.parse.urlencode(
         (
             ("_bundletype", "searchset"),
@@ -184,16 +179,11 @@ async def test_current_version_census_uses_exact_serial_pre_page_post_contract()
     assert session.calls[2][1]["params"] is None
     count_query_by_name = dict(session.calls[0][1]["params"])
     page_query_by_name = dict(session.calls[1][1]["params"])
-    next_query_by_name = dict(
-        urllib.parse.parse_qsl(urllib.parse.urlsplit(next_url).query)
-    )
+    next_query_by_name = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(next_url).query))
     assert count_query_by_name == {
         "DrugPlan": alias,
         "_lastUpdated": "lt2026-08-06T00:00:00Z",
-        "_profile": (
-            "http://hl7.org/fhir/us/davinci-drug-formulary/"
-            "StructureDefinition/usdf-FormularyDrug"
-        ),
+        "_profile": ("http://hl7.org/fhir/us/davinci-drug-formulary/StructureDefinition/usdf-FormularyDrug"),
         "_total": "accurate",
         "_summary": "count",
     }
@@ -201,9 +191,7 @@ async def test_current_version_census_uses_exact_serial_pre_page_post_contract()
     assert page_query_by_name["_count"] == "2"
     assert page_query_by_name["_elements"] == "id,meta,status,code,extension"
     assert next_query_by_name["_elements"] != page_query_by_name["_elements"]
-    assert set(next_query_by_name["_elements"].split(",")) == set(
-        page_query_by_name["_elements"].split(",")
-    )
+    assert set(next_query_by_name["_elements"].split(",")) == set(page_query_by_name["_elements"].split(","))
     assert alias not in repr(census)
     assert "drug-a" not in repr(census)
 
@@ -231,13 +219,9 @@ async def test_injected_session_can_reenter_but_requests_outside_context_fail():
     with pytest.raises(RuntimeError, match="entered before use"):
         await client.medication_current_census("SYNTH-A", cutoff=CUTOFF)
     async with client:
-        assert (
-            await client.medication_current_census("SYNTH-A", cutoff=CUTOFF)
-        ).exact_total == 0
+        assert (await client.medication_current_census("SYNTH-A", cutoff=CUTOFF)).exact_total == 0
     async with client:
-        assert (
-            await client.medication_current_census("SYNTH-B", cutoff=CUTOFF)
-        ).exact_total == 0
+        assert (await client.medication_current_census("SYNTH-B", cutoff=CUTOFF)).exact_total == 0
 
     assert len(session.calls) == 6
 
@@ -261,9 +245,7 @@ async def test_coverage_plan_census_uses_only_the_approved_list_contract():
     assert census.resources[0]["id"] == "coverage-a"
     assert "DrugPlan" not in count_query_by_name
     assert page_query_by_name["_profile"].endswith("/usdf-CoveragePlan")
-    assert page_query_by_name["_elements"] == (
-        "id,meta,status,title,name,date,identifier,extension"
-    )
+    assert page_query_by_name["_elements"] == ("id,meta,status,title,name,date,identifier,extension")
 
 
 @pytest.mark.asyncio
@@ -352,9 +334,7 @@ async def test_exact_total_and_page_total_must_remain_inside_bounds():
         with pytest.raises(FHIRTransportError, match="total"):
             await client.medication_current_census("SYNTH-A", cutoff=CUTOFF)
 
-    changed_total_session = _Session(
-        [_count_bundle(1), _page_bundle(0, [])]
-    )
+    changed_total_session = _Session([_count_bundle(1), _page_bundle(0, [])])
     async with FHIRFormularyClient(
         _source_config(),
         session=changed_total_session,
@@ -442,9 +422,7 @@ async def test_exhausted_transport_error_is_sanitized(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_response_media_type_and_byte_bound_fail_closed():
-    wrong_media_session = _Session(
-        [_Response({}, headers={"Content-Type": "text/html"})]
-    )
+    wrong_media_session = _Session([_Response({}, headers={"Content-Type": "text/html"})])
     async with FHIRFormularyClient(
         _source_config(),
         session=wrong_media_session,

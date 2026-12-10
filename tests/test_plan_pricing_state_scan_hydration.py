@@ -6,12 +6,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 from api import plan_pricing_state_scan as scan
 from api import plan_pricing_state_scan_hydration as hydration
-
 
 PROVIDER_STATE_FRAGMENT_VERSION = "plan_pricing_provider_state_v1"
 
@@ -149,15 +148,9 @@ def _provider_fragment(
 
 
 def test_state_scan_applies_inferred_taxonomy_to_frozen_witnesses():
-    first_address = _address(
-        "1 GI Street", "Ann Arbor", "48104", "gi-location"
-    )
-    second_address = _address(
-        "2 Family Street", "Lansing", "48933", "family-location"
-    )
-    third_address = _address(
-        "3 GI Facility", "Detroit", "48201", "gi-facility-location"
-    )
+    first_address = _address("1 GI Street", "Ann Arbor", "48104", "gi-location")
+    second_address = _address("2 Family Street", "Lansing", "48933", "family-location")
+    third_address = _address("3 GI Facility", "Detroit", "48201", "gi-facility-location")
 
     eligible_npis = scan._eligible_provider_npis(
         {
@@ -220,10 +213,7 @@ async def test_selected_group_hydration_preserves_address_evidence_and_options(
         _selection(),
         _args(),
         [first_occurrence, second_occurrence_by_field, other_provider_occurrence_by_field],
-        {
-            npi: _provider_fragment(npi, address_by_field)
-            for npi, address_by_field in addresses_by_npi.items()
-        },
+        {npi: _provider_fragment(npi, address_by_field) for npi, address_by_field in addresses_by_npi.items()},
     )
 
     assert [hydrated_item["npi"] for hydrated_item in hydrated_items] == [
@@ -269,9 +259,7 @@ async def test_state_scan_hydrates_only_from_frozen_provider_witness(monkeypatch
     assert hydrated_items[0]["provider_name"] == "Frozen Synthetic Provider"
     assert hydrated_items[0]["address"]["first_line"] == "1 Frozen Street"
     assert hydrated_items[0]["address_verification"]["network_bound_address"] is False
-    assert hydrated_items[0]["address_verification"]["address_network_binding"] == (
-        "inferred_from_provider_identity"
-    )
+    assert hydrated_items[0]["address_verification"]["address_network_binding"] == ("inferred_from_provider_identity")
     never_live.assert_not_awaited()
 
 
@@ -414,9 +402,7 @@ async def test_state_scan_rejects_incomplete_or_over_budget_prices(
     remaining_atoms,
     error,
 ):
-    serving = SimpleNamespace(
-        _version_three_bounded_prices_by_key=AsyncMock(return_value=prices)
-    )
+    serving = SimpleNamespace(_version_three_bounded_prices_by_key=AsyncMock(return_value=prices))
     scope = hydration._BindingScope(
         _binding(),
         object(),

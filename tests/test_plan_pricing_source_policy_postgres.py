@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-import orjson
+import meteorjson as orjson
 import pytest
 from sqlalchemy import event, text
 
