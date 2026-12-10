@@ -94,6 +94,11 @@ def test_queue_depths_and_redis_clients_cover_both_configurations(monkeypatch):
     redis_client_function = control_imports._redis_client
     client = Mock()
     client.zcard.side_effect = lambda queue: len(queue)
+    client.zrange.side_effect = lambda queue, _start, _end: [
+        f"{queue}-job".encode("utf-8"),
+        f"{queue}-orphan".encode("utf-8"),
+    ]
+    client.exists.side_effect = lambda *keys: sum(1 for key in keys if key.endswith(b"-job"))
     monkeypatch.setattr(control_imports, "_redis_client", lambda: client)
     monkeypatch.setattr(
         control_imports,
@@ -107,7 +112,7 @@ def test_queue_depths_and_redis_clients_cover_both_configurations(monkeypatch):
     )
     monkeypatch.setattr(control_imports, "_PTG_CONTROL_QUEUES", {"arq:base"})
     depths = control_imports._queue_depths()
-    assert set(depths) == {"arq:base", "arq:start", "arq:finish", "arq:finish_finish"}
+    assert depths == {"arq:base": 1, "arq:start": 1, "arq:finish": 1, "arq:finish_finish": 1}
     monkeypatch.setattr(control_imports, "_redis_client", redis_client_function)
 
     from_url = Mock(return_value="url-client")
@@ -130,6 +135,35 @@ def test_queue_depths_and_redis_clients_cover_both_configurations(monkeypatch):
     redis_constructor = Mock(return_value="settings-client")
     monkeypatch.setattr(control_imports.redis, "Redis", redis_constructor)
     assert control_imports._redis_client() == "settings-client"
+
+
+def test_live_queue_depth_handles_empty_expired_chunked_and_oversized_queues(monkeypatch):
+    from api import control_queue_depth
+
+    monkeypatch.setattr(control_queue_depth, "QUEUE_DEPTH_EXACT_SCAN_LIMIT", 4)
+    monkeypatch.setattr(control_queue_depth, "QUEUE_DEPTH_EXISTS_CHUNK_SIZE", 2)
+
+    empty_client = Mock(zcard=Mock(return_value=0))
+    assert control_queue_depth.live_queue_depth(empty_client, "arq:empty") == 0
+    empty_client.zrange.assert_not_called()
+
+    raced_empty_client = Mock(zcard=Mock(return_value=2), zrange=Mock(return_value=[]))
+    assert control_queue_depth.live_queue_depth(raced_empty_client, "arq:raced") == 0
+    raced_empty_client.exists.assert_not_called()
+
+    chunked_client = Mock(
+        zcard=Mock(return_value=3),
+        zrange=Mock(return_value=[b"live-1", "expired-2", "live-3"]),
+        exists=Mock(side_effect=lambda *keys: sum(1 for key in keys if b"live-" in key)),
+    )
+    assert control_queue_depth.live_queue_depth(chunked_client, "arq:chunked") == 2
+    assert chunked_client.exists.call_count == 2
+    assert chunked_client.exists.call_args_list[0].args == (b"arq:job:live-1", b"arq:job:expired-2")
+    assert chunked_client.exists.call_args_list[1].args == (b"arq:job:live-3",)
+
+    oversized_client = Mock(zcard=Mock(return_value=5))
+    assert control_queue_depth.live_queue_depth(oversized_client, "arq:large") == 5
+    oversized_client.zrange.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -1231,6 +1231,8 @@ def _worker_health() -> dict[str, Any]:
 
 
 def _queue_depths() -> dict[str, int]:
+    from api.control_queue_depth import live_queue_depth
+
     queues = {str(spec.get("queue")) for spec in _SINGLE_JOB_ADAPTERS.values() if str(spec.get("queue") or "").strip()}
     queues.update(_PTG_CONTROL_QUEUES)
     for importer in _FINISH_IMPORTERS:
@@ -1238,7 +1240,7 @@ def _queue_depths() -> dict[str, int]:
         if queue:
             queues.add(f"{queue}_finish")
     client = _redis_client()
-    return {queue: int(client.zcard(queue) or 0) for queue in sorted(queues)}
+    return {queue: live_queue_depth(client, queue) for queue in sorted(queues)}
 
 
 def _redis_client() -> redis.Redis:
