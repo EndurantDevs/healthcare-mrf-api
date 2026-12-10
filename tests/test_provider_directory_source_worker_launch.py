@@ -553,12 +553,13 @@ def test_fhir_image_setting_takes_precedence_without_changing_reference(monkeypa
     from api import reference_source_worker as reference
 
     monkeypatch.setenv(source.IMAGE_ENV, IMAGE)
+    monkeypatch.delenv(reference.GEO_IMAGE_ENV, raising=False)
     monkeypatch.setenv(reference.IMAGE_ENV, ORDINARY_IMAGE)
     assert source.admit_fhir_source_worker_launch(_recorded()).image == IMAGE
     reference_run_by_field = {
         "run_id": RUN_ID,
         "importer": "geo",
-        "metrics": {"queue": "arq:Geo", "function": "control_single_job_start", "job_id": "geo-job"},
+        "metrics": {"queue": "arq:Geo", "function": "control_single_job_start", "job_id": "geo_start_" + RUN_ID},
     }
     assert reference.admit_reference_source_worker_launch(reference_run_by_field).image == ORDINARY_IMAGE
 

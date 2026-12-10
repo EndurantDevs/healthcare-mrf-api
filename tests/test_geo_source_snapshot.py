@@ -3,7 +3,8 @@
 
 import asyncio
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,6 +16,7 @@ from process import native_copy_cleanup as copy_cleanup
 from process import reference_family_archive as archive
 from process import reference_family_result_generation as generation
 from process import reference_source_generation as source
+from process.provider_directory_generic_source_policy import GenericSourcePolicy
 
 
 def test_copy_accounting_bounds_native_framing_and_unicode():
@@ -26,11 +28,11 @@ def test_copy_accounting_bounds_native_framing_and_unicode():
 async def test_logical_old_batch_numbers_survive_copy_chunking(monkeypatch):
     copied_batches = []
 
-    async def copy(_session, _name, columns, records, _deadline):
+    async def copy(_session, _schema, _name, columns, records, _deadline):
         copied_batches.append((columns, list(records)))
 
     monkeypatch.setattr(snapshot, "_copy", copy)
-    candidate = SimpleNamespace(raw="private", deadline=float("inf"))
+    candidate = SimpleNamespace(raw="private", schema="work", deadline=float("inf"))
     row = dict.fromkeys(snapshot.COLUMNS)
     row["zip_code"] = "10001"
     assert await snapshot._load(object(), candidate, [row] * 2001) == 2001
@@ -74,7 +76,7 @@ async def test_reduction_pages_last_row_per_zip_in_native_order(monkeypatch):
     monkeypatch.setattr(snapshot, "_copy", copy)
     candidate = SimpleNamespace(schema="mrf", raw="geo_raw_example", stage="geo_candidate_example", deadline=1)
     await snapshot._reduce(session, candidate)
-    assert copy.await_args.args[3] == rows
+    assert copy.await_args.args[4] == rows
     assert session.execute.await_args.args[1] == {"last": "10002"}
     assert "ORDER BY zip_code,source_ordinal DESC LIMIT 2000" in str(session.execute.await_args.args[0])
 
@@ -85,9 +87,9 @@ async def test_copy_count_and_deadline_are_exact(monkeypatch):
     publisher = SimpleNamespace(connection=driver, policy=SimpleNamespace(schema="mrf"))
     monkeypatch.setattr(snapshot, "bound_publisher", lambda: publisher)
     with pytest.raises(RuntimeError, match="copy_count_changed"):
-        await snapshot._copy(object(), "private", ("zip_code",), [("10001",)], time.monotonic() + 1)
+        await snapshot._copy(object(), "work", "private", ("zip_code",), [("10001",)], time.monotonic() + 1)
     with pytest.raises(RuntimeError, match="deadline_exceeded"):
-        await snapshot._copy(object(), "private", ("zip_code",), [("10001",)], time.monotonic() - 1)
+        await snapshot._copy(object(), "work", "private", ("zip_code",), [("10001",)], time.monotonic() - 1)
     assert driver.copy_records_to_table.await_count == 1
 
 
@@ -101,7 +103,7 @@ async def test_interrupted_copy_drains_and_invalidates_original_owner(monkeypatc
     monkeypatch.setattr(copy_cleanup, "invalidate_copy_owner", invalidate)
     session = object()
     with pytest.raises(asyncio.CancelledError):
-        await snapshot._copy(session, "private", ("zip_code",), [("10001",)], time.monotonic() + 1)
+        await snapshot._copy(session, "work", "private", ("zip_code",), [("10001",)], time.monotonic() + 1)
     drain.assert_awaited_once_with(driver)
     invalidate.assert_awaited_once_with(session, driver)
 
@@ -221,33 +223,32 @@ def _cut_case(monkeypatch):
     events = []
     authority = SimpleNamespace(as_dict=lambda: {"generation": 1})
     candidate = snapshot.GeoCandidate(
-        "mrf", "geo_raw_example", "geo_candidate_example", 11, authority, time.monotonic() + 10
+        "geo_build_example", "mrf", "old_schema", "geo_raw", storage.ROOT, authority, time.monotonic() + 10
     )
     publisher = SimpleNamespace(
-        connection=object(), policy=SimpleNamespace(schema="mrf", runtime_roles=("reader_a", "reader_b"))
+        connection=SimpleNamespace(execute=AsyncMock(side_effect=lambda sql: events.append(sql))),
+        policy=GenericSourcePolicy("mrf", "owner", "publisher", ("reader_a", "reader_b")),
     )
     monkeypatch.setattr(snapshot, "bound_publisher", lambda: publisher)
-
-    async def shape(_session, **options):
-        events.append("shape")
-        return 11 if options.get("is_incumbent") else 22
-
-    async def ledger(*args, **kwargs):
-        assert kwargs["lock"] is True
-        events.append("ledger")
-        return authority
-
     close = AsyncMock(side_effect=lambda *args, **kwargs: events.append("readable"))
     replay = AsyncMock(side_effect=lambda *args: events.append("replay"))
-    monkeypatch.setattr(snapshot, "require_geo_storage", shape)
-    monkeypatch.setattr(generation, "read_reference_family_result_generation_authority", ledger)
     monkeypatch.setattr(snapshot, "_close_grants", close)
     monkeypatch.setattr(snapshot, "replay_geo_reads", replay)
-    monkeypatch.setattr(snapshot, "_rename_indexes", AsyncMock())
-    monkeypatch.setattr(snapshot, "_canonical_indexes", AsyncMock())
+    monkeypatch.setattr(snapshot, "source_publisher_body", lambda session: nullcontext())
     monkeypatch.setattr(
-        snapshot, "publish_geo_generation", AsyncMock(side_effect=lambda *args, **kwargs: events.append("generation"))
+        storage, "advance_geo_generation", AsyncMock(side_effect=lambda *args, **kwargs: events.append("generation"))
     )
+
+    async def swap(*args, **kwargs):
+        events.append("physical exchange")
+        assert kwargs == {
+            "serving_schema": candidate.serving_schema,
+            "candidate_schema": candidate.schema,
+            "predecessor_schema": candidate.retained_schema,
+            "drop_empty_schema": True,
+        }
+
+    monkeypatch.setattr(storage, "swap_geo_tables", swap)
     session = SimpleNamespace(execute=AsyncMock(side_effect=lambda statement: events.append(str(statement))))
     return SimpleNamespace(
         events=events, candidate=candidate, publisher=publisher, close=close, replay=replay, session=session
@@ -255,24 +256,33 @@ def _cut_case(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reader_grant_precedes_preserved_select_and_locked_geo_swap(monkeypatch):
+async def test_geo_validation_and_grants_precede_exclusive_exchange(monkeypatch):
     cut = _cut_case(monkeypatch)
     await snapshot._publish(cut.session, cut.candidate)
-    assert "ACCESS EXCLUSIVE MODE NOWAIT" in cut.events[0]
-    assert cut.events.index("ledger") < cut.events.index("readable") < cut.events.index("replay")
-    first_swap = next(index for index, event in enumerate(cut.events) if event.startswith("ALTER TABLE"))
-    assert cut.events.index("replay") < first_swap < cut.events.index("generation")
+    assert cut.events == [
+        "readable",
+        "replay",
+        'DROP TABLE "geo_build_example"."geo_raw"',
+        "generation",
+        "physical exchange",
+    ]
     cut.close.assert_awaited_once_with(
-        cut.publisher.connection, cut.publisher.policy, cut.candidate.stage, readable=True
+        cut.publisher.connection,
+        replace(cut.publisher.policy, schema=cut.candidate.schema),
+        cut.candidate.stage,
+        readable=True,
     )
-    cut.replay.assert_awaited_once_with(cut.session, 11, '"mrf"."geo_candidate_example"')
+    cut.replay.assert_awaited_once_with(cut.session, '"mrf"."geo_zip_lookup"', '"geo_build_example"."geo_zip_lookup"')
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("relations", [None, (("mrf", storage.ROOT),), (("other", storage.ROOT),), (("mrf", "other"),)])
 async def test_loading_raw_and_final_heaps_never_receive_reader_access(monkeypatch, relations):
-    publisher = SimpleNamespace(connection=object(), policy=SimpleNamespace(schema="mrf"))
+    publisher = SimpleNamespace(
+        connection=object(), policy=GenericSourcePolicy("mrf", "owner", "publisher", ("reader",))
+    )
     monkeypatch.setattr(snapshot, "bound_publisher", lambda: publisher)
+    monkeypatch.setattr(snapshot, "source_publisher_body", lambda session: nullcontext())
     monkeypatch.setattr(snapshot, "require_geo_storage", AsyncMock(return_value=11))
     monkeypatch.setattr(
         generation,
@@ -290,8 +300,8 @@ async def test_loading_raw_and_final_heaps_never_receive_reader_access(monkeypat
         return
     candidate = await snapshot._prepare(session, "mrf", time.monotonic() + 10)
     assert [call.args for call in close.await_args_list] == [
-        (publisher.connection, publisher.policy, candidate.raw),
-        (publisher.connection, publisher.policy, candidate.stage),
+        (publisher.connection, replace(publisher.policy, schema=candidate.schema), candidate.raw),
+        (publisher.connection, replace(publisher.policy, schema=candidate.schema), candidate.stage),
     ]
     assert all(call.kwargs == {} for call in close.await_args_list)
     snapshot.require_geo_storage.assert_awaited_once_with(
@@ -340,4 +350,4 @@ async def test_reader_grant_failure_is_inside_original_cut_savepoint(monkeypatch
         await snapshot.publish_geo_rows(object(), [], 1, deadline=cut.candidate.deadline)
     assert cut.events.index("savepoint") < cut.events.index("finished") < cut.events.index("readable")
     assert cut.events[-1] == "rollback" and not any(event.startswith("ALTER TABLE") for event in cut.events)
-    snapshot.publish_geo_generation.assert_not_awaited()
+    storage.advance_geo_generation.assert_not_awaited()

@@ -1377,7 +1377,11 @@ def _worker_job_container(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Build the container and volume records for one worker Job."""
 
-    env_list, run_id = _worker_job_environment(spec, launch_request)
+    reference_launch = reference_source_worker.authorized_reference_source_worker_launch(spec, launch_request)
+    if reference_launch is None:
+        env_list, run_id = _worker_job_environment(spec, launch_request)
+    else:
+        env_list, run_id = reference_source_worker.job_environment(reference_launch), reference_launch.run_id
 
     container_dict: dict[str, Any] = {
         "name": "worker",
@@ -1403,11 +1407,13 @@ def _worker_job_container(
     npi_launch = npi_source_worker.authorized_npi_source_worker_launch(spec, launch_request)
     if npi_launch is not None:
         container_dict.update(image=npi_launch.image, command=list(npi_source_worker.COMMAND), workingDir="/app")
-    reference_launch = reference_source_worker.authorized_reference_source_worker_launch(spec, launch_request)
+    if resources := _worker_job_resources(spec, launch_request):
+        container_dict["resources"] = resources
     if reference_launch is not None:
         container_dict.update(
             image=reference_launch.image, command=list(reference_source_worker.COMMAND), workingDir="/app"
         )
+        return container_dict, [], run_id
     aca_launch = registry_aca_source_worker.authorized_aca_source_worker_launch(spec, launch_request)
     if aca_launch is not None:
         container_dict.update(
@@ -1416,9 +1422,6 @@ def _worker_job_container(
     env_from_list = _worker_container_env_from(fhir_launch)
     if env_from_list:
         container_dict["envFrom"] = env_from_list
-    resource_dict = _worker_job_resources(spec, launch_request)
-    if resource_dict:
-        container_dict["resources"] = resource_dict
     pvc_volumes = _worker_job_pvc_volumes(fhir_launch)
     volumes = [
         *pvc_volumes,
@@ -1565,9 +1568,7 @@ def _worker_job_manifest(
     npi_source_worker.apply_npi_source_worker_spec(
         spec, launch_request, labels_by_key, job_spec_dict["template"]["spec"]
     )
-    reference_source_worker.apply_reference_source_worker_spec(
-        spec, launch_request, labels_by_key, job_spec_dict["template"]["spec"]
-    )
+    reference_source_worker.apply_reference_source_worker_spec(spec, launch_request, labels_by_key, job_spec_dict)
 
     registry_aca_source_worker.apply_aca_source_worker_spec(
         spec, launch_request, labels_by_key, job_spec_dict["template"]["spec"]

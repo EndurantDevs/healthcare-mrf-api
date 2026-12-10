@@ -479,21 +479,9 @@ async def _restore_received_clone(sessions, first, second, retained_schema, role
                 session, importer_id=importer, schema_name=first.schema
             )
             predecessor = await generation._read_immutable_activation_predecessor(session, first.manifest, incumbent)
-            arguments = await _received_geo_cut(session, first, retained_schema)
             async with session.begin_nested() as cut:
-                displaced = archive.reference_family_predecessor_schema(uuid4())
-                await archive.create_model_family_predecessor_schema(session, importer, displaced)
-                for name in spec.table_names:
-                    await session.execute(text(f'ALTER TABLE "{first.schema}"."{name}" SET SCHEMA "{displaced}"'))
-                    await session.execute(text(f'ALTER TABLE "{retained_schema}"."{name}" SET SCHEMA "{first.schema}"'))
-                restored = await generation._adopt_validated_family_generation(
-                    session,
-                    first.manifest,
-                    incumbent,
-                    first.manifest.source_serving_generation,
-                    tuple((name, None) for name in spec.table_names),
-                    predecessor,
-                    **arguments,
+                restored = await _exchange_received_tables(
+                    session, first, spec, retained_schema, incumbent, predecessor
                 )
                 if rollback:
                     await cut.rollback()
@@ -509,12 +497,33 @@ async def _restore_received_clone(sessions, first, second, retained_schema, role
             return restored
 
 
-async def _received_geo_cut(session, prepared, schema):
-    if prepared.manifest.importer_id != "geo":
-        return {}
-    from process.geo_source_storage import capture_geo_retained_cut
+async def _exchange_received_tables(session, prepared, spec, retained_schema, incumbent, predecessor):
+    """Use the geo restore operation and preserve the ordinary generic restore path."""
+    displaced = archive.reference_family_predecessor_schema(uuid4())
+    if spec.importer_id == "geo":
+        from process.geo_source_storage import capture_geo_retained_cut, restore_geo_retained
 
-    return {"geo_retained_cut": await capture_geo_retained_cut(session, schema_name=schema, manifest=prepared.manifest)}
+        incoming = await capture_geo_retained_cut(session, schema_name=retained_schema, manifest=prepared.manifest)
+        return await restore_geo_retained(
+            session,
+            schema_name=prepared.schema,
+            manifest=prepared.manifest,
+            cut=incoming,
+            expected_authority=predecessor,
+            predecessor_schema=displaced,
+        )
+    await archive.create_model_family_predecessor_schema(session, spec.importer_id, displaced)
+    for name in spec.table_names:
+        await session.execute(text(f'ALTER TABLE "{prepared.schema}"."{name}" SET SCHEMA "{displaced}"'))
+        await session.execute(text(f'ALTER TABLE "{retained_schema}"."{name}" SET SCHEMA "{prepared.schema}"'))
+    return await generation._adopt_validated_family_generation(
+        session,
+        prepared.manifest,
+        incumbent,
+        prepared.manifest.source_serving_generation,
+        tuple((name, None) for name in spec.table_names),
+        predecessor,
+    )
 
 
 async def _export_received_clone(sessions, prepared):

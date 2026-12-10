@@ -1328,7 +1328,17 @@ async def _rotate_family_relations(session, spec, ownership, expected_incumbent,
         # Never infer ownership from a UUID-shaped name or replace content
         # already present there: CREATE is the collision/CAS fence.
         await native.create_model_family_predecessor_schema(session, spec.importer_id, predecessor_schema)
-    await _move_family_heaps(session, spec, ownership, expected_incumbent, predecessor_schema)
+    if spec.importer_id == "geo":
+        from process.geo_source_storage import swap_geo_tables
+
+        await swap_geo_tables(
+            session,
+            serving_schema=expected_incumbent.schema_name,
+            candidate_schema=ownership.schema_name,
+            predecessor_schema=predecessor_schema,
+        )
+    else:
+        await _move_family_heaps(session, spec, ownership, expected_incumbent, predecessor_schema)
     if spec.importer_id == "nucc" and predecessor_schema is not None:
         await _freeze_nucc_predecessor(session, predecessor_schema, roles)
     return predecessor_schema
@@ -1362,6 +1372,53 @@ async def _move_family_heaps(session, spec, ownership, expected_incumbent, prede
         await native._set_local_timeout(session, "lock_timeout", native._LOCK_TIMEOUT)
 
 
+async def _activate_manual_reference_stage(session, spec, ownership, expected_incumbent, validated_manifest, tables):
+    """Publish the verified stage and build its manual activation receipt."""
+    from process import reference_family_archive as native
+
+    if spec.importer_id == "geo":
+        from process.geo_source_storage import capture_geo_predecessor, prepare_geo_activation
+
+        incumbent_authority = await capture_geo_predecessor(
+            session, expected_incumbent.schema_name, expected_incumbent.relation_oids
+        )
+        async with native._doctors_cut_savepoint(session, "geo"):
+            await prepare_geo_activation(session, ownership, expected_incumbent, incumbent_authority)
+            previous, pairs, publication = await native._complete_validated_stage_activation(
+                session, spec, ownership, expected_incumbent, validated_manifest
+            )
+        return native.ReferenceFamilyActivationReceipt(
+            "geo",
+            validated_manifest.source_metadata_sha256,
+            tuple(pairs),
+            expected_incumbent.relation_oids,
+            previous,
+            tables,
+            publication,
+        )
+    predecessor_schema_name, _live_pairs, canonical_publication = await native._complete_validated_stage_activation(
+        session, spec, ownership, expected_incumbent, validated_manifest
+    )
+    if spec.importer_id == "mrf":
+        await native._return_manual_mrf_ownership(session, ownership, expected_incumbent.schema_name)
+    await native.publish_adopted_reference_family_generation(
+        session,
+        importer_id=spec.importer_id,
+        schema_name=expected_incumbent.schema_name,
+        source_generation=validated_manifest.source_serving_generation if spec.importer_id == "label" else None,
+    )
+    return await native._activation_receipt(
+        session,
+        spec,
+        ownership,
+        expected_incumbent,
+        validated_manifest,
+        tables,
+        predecessor_schema_name,
+        canonical_publication,
+    )
+
+
 async def _activate_verified_reference_family(
     session, spec, ownership, expected_incumbent, validated_manifest, validation, cutover, contribution_effect_receipt
 ):
@@ -1382,6 +1439,12 @@ async def _activate_verified_reference_family(
         )
     async with native._doctors_cut_savepoint(session, spec.importer_id):
         await native._apply_validated_contribution(session, ownership, expected_incumbent, contribution_effect_receipt)
+        if spec.importer_id == "geo":
+            from process.geo_source_storage import prepare_geo_activation
+
+            published_authority = await prepare_geo_activation(
+                session, ownership, expected_incumbent, immutable_predecessor, incoming_generation
+            )
         predecessor_schema_name, live_pairs, canonical_publication = await native._complete_validated_stage_activation(
             session,
             spec,
@@ -1390,15 +1453,20 @@ async def _activate_verified_reference_family(
             validated_manifest,
             **({"roles": cutover.roles} if spec.importer_id == "nucc" else {}),
         )
-        published_authority = await native._adopt_validated_family_generation(
-            session,
-            validated_manifest,
-            expected_incumbent,
-            incoming_generation,
-            live_pairs,
-            immutable_predecessor,
-            frozen=cutover.stage_read_only,
-        )
+        if spec.importer_id == "geo":
+            native._require_published_generation_binding(
+                spec, live_pairs, incoming_generation, published_authority, schema_name=expected_incumbent.schema_name
+            )
+        else:
+            published_authority = await native._adopt_validated_family_generation(
+                session,
+                validated_manifest,
+                expected_incumbent,
+                incoming_generation,
+                live_pairs,
+                immutable_predecessor,
+                frozen=cutover.stage_read_only,
+            )
     return native.ReferenceFamilyActivationReceipt(
         spec.importer_id,
         validated_manifest.source_metadata_sha256,

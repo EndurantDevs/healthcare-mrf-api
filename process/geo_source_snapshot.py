@@ -4,7 +4,7 @@
 import asyncio
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -12,9 +12,9 @@ from sqlalchemy import text
 from db.models import GeoZipLookup
 from db.plan_release_storage import storage_identifier, storage_relation
 from process import reference_family_result_generation as generation
-from process.geo_source_storage import ROOT, publish_geo_generation, replay_geo_reads, require, require_geo_storage
+from process.geo_source_storage import ROOT, replay_geo_reads, require, require_geo_storage
 from process.native_copy_cleanup import cleanup_interrupted_copy
-from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
+from process.provider_directory_generic_source_policy import bound_publisher, source_publisher_body, source_transaction
 from process.provider_directory_generic_source_storage import _close_grants
 
 MAX_ROWS = 2000
@@ -25,12 +25,13 @@ COLUMNS = tuple(str(column.name) for column in GeoZipLookup.__table__.columns)
 
 @dataclass(frozen=True)
 class GeoCandidate:
-    """Ephemeral identity on one original authenticated native transaction."""
+    """Qualified candidate and predecessor locations for the publication transaction."""
 
     schema: str
+    serving_schema: str
+    retained_schema: str
     raw: str
     stage: str
-    old_oid: int
     authority: object
     deadline: float
 
@@ -40,7 +41,7 @@ def record_bytes(record):
     return 64 + sum(32 + len(str(value).encode("utf-8")) for value in record)
 
 
-async def _copy(session, name, columns, records, deadline):
+async def _copy(session, schema, name, columns, records, deadline):
     require(0 < len(records) <= MAX_ROWS and sum(map(record_bytes, records)) <= MAX_BYTES, "copy_budget_exceeded")
     remaining = deadline - time.monotonic()
     require(0 < remaining <= MAX_SECONDS, "deadline_exceeded")
@@ -49,7 +50,7 @@ async def _copy(session, name, columns, records, deadline):
         async with asyncio.timeout(remaining):
             result = await driver.copy_records_to_table(
                 name,
-                schema_name=bound_publisher().policy.schema,
+                schema_name=schema,
                 columns=columns,
                 records=records,
                 timeout=remaining,
@@ -61,7 +62,7 @@ async def _copy(session, name, columns, records, deadline):
 
 
 async def _prepare(session, schema, deadline):
-    oid = await require_geo_storage(session, schema_name=schema, is_incumbent=True)
+    await require_geo_storage(session, schema_name=schema, is_incumbent=True)
     authority = await generation.read_reference_family_result_generation_authority(
         session,
         importer_id="geo",
@@ -72,27 +73,46 @@ async def _prepare(session, schema, deadline):
         or authority.relations == generation.declared_reference_family_relations("geo", schema),
         "incumbent_changed",
     )
-    token = uuid4().hex
-    candidate = GeoCandidate(schema, "geo_raw_" + token, "geo_candidate_" + token, oid, authority, deadline)
+    from process.reference_family_archive import reference_family_predecessor_schema
+
+    token = uuid4()
+    candidate = GeoCandidate(
+        "geo_build_" + token.hex,
+        schema,
+        reference_family_predecessor_schema(token),
+        "geo_raw",
+        ROOT,
+        authority,
+        deadline,
+    )
+    publisher = bound_publisher()
+    async with source_publisher_body(session):
+        for namespace in (candidate.schema, candidate.retained_schema):
+            await session.execute(
+                text(
+                    f"CREATE SCHEMA {storage_identifier(namespace)} AUTHORIZATION {storage_identifier(publisher.policy.owner_role)}"
+                )
+            )
     root = storage_relation(schema, ROOT)
     await session.execute(
         text(
-            f"CREATE TABLE {storage_relation(schema, candidate.raw)} "
+            f"CREATE TABLE {storage_relation(candidate.schema, candidate.raw)} "
             f"(LIKE {root} INCLUDING CONSTRAINTS EXCLUDING INDEXES,"
             "source_ordinal bigint NOT NULL,source_batch bigint NOT NULL)"
         )
     )
     await session.execute(
         text(
-            f"CREATE TABLE {storage_relation(schema, candidate.stage)} (LIKE {root} INCLUDING CONSTRAINTS EXCLUDING INDEXES)"
+            f"CREATE TABLE {storage_relation(candidate.schema, candidate.stage)} (LIKE {root} INCLUDING CONSTRAINTS EXCLUDING INDEXES)"
         )
     )
     for name in (candidate.raw, candidate.stage):
-        await _close_grants(bound_publisher().connection, bound_publisher().policy, name)
+        await _close_grants(publisher.connection, replace(publisher.policy, schema=candidate.schema), name)
     return candidate
 
 
 async def _load(session, candidate, rows):
+    columns = (*COLUMNS, "source_ordinal", "source_batch")
     records, total, size = [], 0, 0
     for row in rows:
         require(time.monotonic() < candidate.deadline, "deadline_exceeded")
@@ -100,15 +120,13 @@ async def _load(session, candidate, rows):
         footprint = record_bytes(record)
         require(footprint <= MAX_BYTES, "copy_row_oversized")
         if records and (len(records) == MAX_ROWS or size + footprint > MAX_BYTES):
-            await _copy(
-                session, candidate.raw, (*COLUMNS, "source_ordinal", "source_batch"), records, candidate.deadline
-            )
+            await _copy(session, candidate.schema, candidate.raw, columns, records, candidate.deadline)
             records, size = [], 0
         records.append(record)
         size += footprint
         total += 1
     if records:
-        await _copy(session, candidate.raw, (*COLUMNS, "source_ordinal", "source_batch"), records, candidate.deadline)
+        await _copy(session, candidate.schema, candidate.raw, columns, records, candidate.deadline)
     return total
 
 
@@ -135,7 +153,9 @@ async def _reduce(session, candidate):
         ).all()
         if not records:
             return
-        await _copy(session, candidate.stage, COLUMNS, [tuple(row) for row in records], candidate.deadline)
+        await _copy(
+            session, candidate.schema, candidate.stage, COLUMNS, [tuple(row) for row in records], candidate.deadline
+        )
         last = records[-1][0]
 
 
@@ -144,7 +164,8 @@ async def _finish(session, candidate):
     await session.execute(text(f"ALTER TABLE {stage} ADD PRIMARY KEY(zip_code)"))
     for index in GeoZipLookup.__my_additional_indexes__:
         columns = ",".join(storage_identifier(name) for name in index["index_elements"])
-        await session.execute(text(f"CREATE INDEX ON {stage} ({columns})"))
+        name = storage_identifier(ROOT + "_idx_" + index["name"])
+        await session.execute(text(f"CREATE INDEX {name} ON {stage} ({columns})"))
     await require_geo_storage(session, schema_name=candidate.schema, relation_name=candidate.stage)
     columns = ",".join(storage_identifier(name) for name in COLUMNS)
     raw = storage_relation(candidate.schema, candidate.raw)
@@ -158,73 +179,23 @@ async def _finish(session, candidate):
     require(not differs, "reduction_changed")
 
 
-async def _rename_indexes(session, schema, relation, prefix):
-    indexes = (
-        (
-            await session.execute(
-                text(
-                    "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
-                    "WHERE i.indrelid=to_regclass(:relation) ORDER BY i.indexrelid"
-                ),
-                {"relation": relation},
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for ordinal, name in enumerate(indexes):
-        await session.execute(
-            text(f"ALTER INDEX {storage_relation(schema, name)} RENAME TO {storage_identifier(prefix + str(ordinal))}")
-        )
-
-
-async def _canonical_indexes(session, candidate):
-    indexes = (
-        (
-            await session.execute(
-                text(
-                    "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
-                    "WHERE i.indrelid=to_regclass(:relation) ORDER BY i.indisprimary DESC,i.indexrelid"
-                ),
-                {"relation": storage_relation(candidate.schema, ROOT)},
-            )
-        )
-        .scalars()
-        .all()
-    )
-    names = [ROOT + "_pkey", *(ROOT + "_idx_" + index["name"] for index in GeoZipLookup.__my_additional_indexes__)]
-    require(len(indexes) == len(names), "indexes_changed")
-    for before, after in zip(indexes, names, strict=True):
-        await session.execute(
-            text(f"ALTER INDEX {storage_relation(candidate.schema, before)} RENAME TO {storage_identifier(after)}")
-        )
-
-
 async def _publish(session, candidate):
-    root = storage_relation(candidate.schema, ROOT)
-    stage = storage_relation(candidate.schema, candidate.stage)
-    await session.execute(text(f"LOCK TABLE ONLY {root},{stage} IN ACCESS EXCLUSIVE MODE NOWAIT"))
-    await require_geo_storage(session, schema_name=candidate.schema, is_incumbent=True)
-    await require_geo_storage(session, schema_name=candidate.schema, relation_name=candidate.stage)
-    authority = await generation.read_reference_family_result_generation_authority(
-        session,
-        importer_id="geo",
-        schema_name=candidate.schema,
-        lock=True,
-    )
-    require(authority.as_dict() == candidate.authority.as_dict(), "incumbent_changed")
-    await _close_grants(bound_publisher().connection, bound_publisher().policy, candidate.stage, readable=True)
-    await replay_geo_reads(session, candidate.old_oid, stage)
-    token = candidate.stage.removeprefix("geo_candidate_")
-    await _rename_indexes(session, candidate.schema, root, "geo_previous_" + token + "_")
-    await session.execute(text(f"ALTER TABLE {root} RENAME TO {storage_identifier('geo_previous_' + token)}"))
-    await session.execute(text(f"ALTER TABLE {stage} RENAME TO {storage_identifier(ROOT)}"))
-    await _canonical_indexes(session, candidate)
-    await publish_geo_generation(session, schema_name=candidate.schema, expected_authority=authority)
-    require(
-        await require_geo_storage(session, schema_name=candidate.schema) != candidate.old_oid, "publication_changed"
-    )
+    from process.geo_source_storage import advance_geo_generation, swap_geo_tables
+
+    stage = storage_relation(candidate.schema, ROOT)
+    publisher = bound_publisher()
+    await _close_grants(publisher.connection, replace(publisher.policy, schema=candidate.schema), ROOT, readable=True)
+    await replay_geo_reads(session, storage_relation(candidate.serving_schema, ROOT), stage)
     await session.execute(text(f"DROP TABLE {storage_relation(candidate.schema, candidate.raw)}"))
+
+    await advance_geo_generation(session, schema_name=candidate.serving_schema, expected_authority=candidate.authority)
+    await swap_geo_tables(
+        session,
+        serving_schema=candidate.serving_schema,
+        candidate_schema=candidate.schema,
+        predecessor_schema=candidate.retained_schema,
+        drop_empty_schema=True,
+    )
 
 
 async def _require_test_target(session, test_mode):
@@ -250,3 +221,5 @@ async def publish_geo_rows(database, rows, expected_count, *, deadline, test_mod
             await _reduce(session, candidate)
             await _finish(session, candidate)
             await _publish(session, candidate)
+            previous = candidate.authority.serving_generation
+            return {"schema": candidate.retained_schema, "generation": previous.as_dict() if previous else None}

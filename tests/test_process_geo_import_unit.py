@@ -131,7 +131,7 @@ async def test_empty_stream_does_not_copy(monkeypatch):
 
     copy = AsyncMock()
     monkeypatch.setattr(snapshot, "_copy", copy)
-    candidate = SimpleNamespace(deadline=float("inf"), raw="private")
+    candidate = SimpleNamespace(deadline=float("inf"), schema="work", raw="private")
     assert await snapshot._load(object(), candidate, []) == 0
     copy.assert_not_awaited()
 
@@ -143,9 +143,9 @@ async def test_native_copy_preserves_every_model_column(monkeypatch):
     copy = AsyncMock()
     monkeypatch.setattr(snapshot, "_copy", copy)
     row = geo_import._geo_zip_values_from_csv_fields(_csv_fields_by_name())
-    candidate = SimpleNamespace(deadline=float("inf"), raw="private")
+    candidate = SimpleNamespace(deadline=float("inf"), schema="work", raw="private")
     assert await snapshot._load(object(), candidate, [row]) == 1
-    assert copy.await_args.args[3] == [tuple(row[name] for name in snapshot.COLUMNS) + (0, 0)]
+    assert copy.await_args.args[4] == [tuple(row[name] for name in snapshot.COLUMNS) + (0, 0)]
     assert tuple(row) == snapshot.COLUMNS
 
 
@@ -156,7 +156,7 @@ async def test_native_copy_failure_preserves_source_values(monkeypatch):
     row = geo_import._geo_zip_values_from_csv_fields(_csv_fields_by_name())
     saved_by_column = dict(row)
     monkeypatch.setattr(snapshot, "_copy", AsyncMock(side_effect=RuntimeError("database write failed")))
-    candidate = SimpleNamespace(deadline=float("inf"), raw="private")
+    candidate = SimpleNamespace(deadline=float("inf"), schema="work", raw="private")
     with pytest.raises(RuntimeError, match="database write failed"):
         await snapshot._load(object(), candidate, [row])
     assert row == saved_by_column
@@ -261,7 +261,7 @@ async def test_main_reports_the_delegated_source(
     test_mode,
     monkeypatch,
 ):
-    load_mock = AsyncMock()
+    load_mock = AsyncMock(return_value={"schema": "previous", "generation": None})
     monkeypatch.setattr(geo_import, "load_geo_lookup", load_mock)
 
     response = await geo_import.main(test_mode=test_mode, file_path=file_path)
@@ -273,6 +273,7 @@ async def test_main_reports_the_delegated_source(
     )
     assert response == {
         "test_mode": bool(test_mode),
+        "retained_predecessor": {"schema": "previous", "generation": None},
         "source_file": str(expected_source or geo_import.DEFAULT_SOURCE),
     }
 

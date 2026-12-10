@@ -224,7 +224,7 @@ def require_geo_retained_manifest(cut, manifest, live_pairs):
 
 
 async def _consume_geo_retained_cut(session, schema, source_generation, cut):
-    """Recheck full data, index shape and origin after the caller's atomic name rotation."""
+    """Validate the retained candidate while readers can still enter the current table."""
     from process.entity_address_snapshot_receipt import _projected_row_identity
     from process.provider_directory_generic_source_policy import _require_active_source_session
 
@@ -239,15 +239,66 @@ async def _consume_geo_retained_cut(session, schema, source_generation, cut):
         else generation.validate_reference_family_serving_generation(source_generation)
     )
     require(origin == cut.source_generation, "retained_generation_changed")
-    address = await require_geo_storage(session, schema_name=schema, is_incumbent=True)
-    receipt, profile = await _retained_geo_catalog(session, schema, address, None)
-    count, digest = await _projected_row_identity(session, schema, ROOT, row_json_sql="pg_catalog.to_jsonb(row_value)")
+    require(cut.source_schema != schema, "retained_location_changed")
+    relation = storage_relation(cut.source_schema, ROOT)
+    await session.execute(text(f"LOCK TABLE ONLY {relation} IN SHARE MODE NOWAIT"))
+    address = await require_geo_storage(session, schema_name=cut.source_schema, is_incumbent=True)
+    receipt, profile = await _retained_geo_catalog(session, cut.source_schema, address, None)
+    count, digest = await _projected_row_identity(
+        session, cut.source_schema, ROOT, row_json_sql="pg_catalog.to_jsonb(row_value)"
+    )
     require(
         (receipt.schema_sha256, receipt.row_count, profile, count, digest)
         == (cut.schema_sha256, cut.row_count, cut.index_profile_sha256, cut.row_count, cut.row_sha256),
         "retained_catalog_changed",
     )
     return address
+
+
+async def prepare_geo_activation(session, ownership, incumbent, expected_authority, source_generation=None):
+    """Validate the incoming heap and update its logical pointer before exchanging names."""
+    await require_geo_storage(session, schema_name=ownership.schema_name)
+    return await advance_geo_generation(
+        session,
+        schema_name=incumbent.schema_name,
+        expected_authority=expected_authority,
+        source_generation=source_generation,
+        local=False,
+    )
+
+
+async def restore_geo_retained(session, *, schema_name, manifest, cut, expected_authority, predecessor_schema):
+    """Restore the named retained edition and keep the displaced edition in a fresh schema."""
+    from process.geo_source_archive import create_geo_predecessor_schema, geo_cut_savepoint
+    from process.native_publication_read_access import preserve_publication_reads
+    from process.provider_directory_projection_stage import _copy_driver
+
+    require_geo_retained_manifest(cut, manifest, ((ROOT, None),))
+    async with geo_cut_savepoint(session, "geo"):
+        successor = await publish_geo_generation(
+            session,
+            schema_name=schema_name,
+            expected_authority=expected_authority,
+            source_generation=cut.source_generation,
+            local=False,
+            geo_retained_cut=cut,
+        )
+        await create_geo_predecessor_schema(session, predecessor_schema)
+        driver = await _copy_driver(session)
+        await preserve_publication_reads(
+            driver,
+            schema=schema_name,
+            live_table=ROOT,
+            stage_schema=cut.source_schema,
+            stage_table=ROOT,
+        )
+        await swap_geo_tables(
+            session,
+            serving_schema=schema_name,
+            candidate_schema=cut.source_schema,
+            predecessor_schema=predecessor_schema,
+        )
+    return successor
 
 
 async def publish_geo_generation(
@@ -259,10 +310,59 @@ async def publish_geo_generation(
     else:
         await _archive_writer(session, "geo", schema_name)
     if geo_retained_cut is None:
-        oid = await require_geo_storage(session, schema_name=schema_name)
+        await require_geo_storage(session, schema_name=schema_name)
     else:
         require(local is False, "retained_local_publication_forbidden")
-        oid = await _consume_geo_retained_cut(session, schema_name, source_generation, geo_retained_cut)
+        await _consume_geo_retained_cut(session, schema_name, source_generation, geo_retained_cut)
+    return await advance_geo_generation(
+        session,
+        schema_name=schema_name,
+        expected_authority=expected_authority,
+        source_generation=source_generation,
+        local=local,
+    )
+
+
+async def swap_geo_tables(session, *, serving_schema, candidate_schema, predecessor_schema, drop_empty_schema=False):
+    """Move the complete tables, including their indexes, in one database round trip."""
+    from contextlib import nullcontext
+
+    from process.entity_address_cutover_contract import wait_for_publication_lock
+    from process.geo_source_archive import is_source_geo_active
+    from process.provider_directory_generic_source_policy import source_publisher_body
+    from process.provider_directory_projection_stage import _copy_driver
+
+    live = storage_relation(serving_schema, ROOT)
+    candidate = storage_relation(candidate_schema, ROOT)
+    relations = [candidate]
+    statements = []
+    if predecessor_schema is not None:
+        relations.insert(0, live)
+        statements.append(f"ALTER TABLE {live} SET SCHEMA {storage_identifier(predecessor_schema)}")
+    statements.append(f"ALTER TABLE {candidate} SET SCHEMA {storage_identifier(serving_schema)}")
+    if drop_empty_schema:
+        statements.append(f"DROP SCHEMA {storage_identifier(candidate_schema)}")
+    lock = "LOCK TABLE ONLY " + ", ONLY ".join(relations) + " IN ACCESS EXCLUSIVE MODE NOWAIT"
+    exchange = "; ".join([lock, *statements])
+    driver = await _copy_driver(session)
+    previous_timeout = await session.scalar(text("SHOW lock_timeout"))
+    # The publisher can create in the serving namespace; the candidate owner only needs its private schema.
+    async with source_publisher_body(session) if is_source_geo_active("geo") else nullcontext():
+        for attempt in range(1, 5):
+            try:
+                async with session.begin_nested():
+                    await session.execute(text("SET LOCAL lock_timeout = '100ms'"))
+                    await driver.execute(exchange)
+                    await session.execute(
+                        text("SELECT set_config('lock_timeout', :previous, true)"), {"previous": previous_timeout}
+                    )
+                return
+            except Exception as error:
+                await wait_for_publication_lock(error, attempt)
+
+
+async def advance_geo_generation(session, *, schema_name, expected_authority, source_generation=None, local=True):
+    """Compare and advance the logical generation inside the transaction performing the exchange."""
     current = await generation.read_reference_family_result_generation_authority(
         session,
         importer_id="geo",
@@ -306,10 +406,11 @@ async def publish_geo_generation(
     return generation.validate_reference_family_result_generation_authority(authority_row)
 
 
-async def replay_geo_reads(session, oid, relation, *, exclude_owner=True):
+async def replay_geo_reads(session, live_relation, relation, *, exclude_owner=True):
     """Preserve only existing SELECT access, including column and grant-option scope."""
     from process.code_catalog_snapshot import _relation_access
 
+    oid = await session.scalar(text("SELECT to_regclass(:name)::oid::bigint"), {"name": live_relation})
     access = await _relation_access(session, oid)
     for grant in access.grants:
         if grant.privilege_type != "SELECT" or (exclude_owner and grant.grantee_name == access.owner_name):

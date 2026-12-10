@@ -51,6 +51,13 @@ def secret_selection(monkeypatch):
     return selection_by_field
 
 
+def test_geo_only_image_overrides_the_shared_reference_pin(monkeypatch):
+    monkeypatch.setenv(reference.IMAGE_ENV, ORDINARY_IMAGE)
+    monkeypatch.setenv(reference.GEO_IMAGE_ENV, IMAGE)
+    assert reference.admit_reference_source_worker_launch(_recorded()).image == IMAGE
+    assert reference.admit_reference_source_worker_launch({"importer": "npi"}) is None
+
+
 def test_admission_keeps_actual_random_queue_id(admitted):
     assert admitted.reference_source_launch == reference.ReferenceSourceWorkerLaunch(RUN_ID, JOB_ID, IMAGE)
     assert reference.authorized_reference_source_worker_launch(SPEC, admitted) == admitted.reference_source_launch
@@ -136,11 +143,20 @@ def test_manifest_keeps_fixed_image_command_actor_and_native_target(admitted, se
     assert container["command"] == reference.COMMAND
     assert container["workingDir"] == "/app"
     assert pod["securityContext"]["runAsUser"] == pod["securityContext"]["runAsGroup"] == 10001
-    assert pod["securityContext"]["fsGroup"] == 10001
+    assert "fsGroup" not in pod["securityContext"]
+    assert pod["serviceAccountName"] == reference.SERVICE_ACCOUNT
+    assert "volumes" not in pod and "volumeMounts" not in container and "envFrom" not in container
     assert pod["automountServiceAccountToken"] is False
     env_by_name = {entry["name"]: entry for entry in container["env"]}
     assert env_by_name["HLTHPRT_WORKER_ONCE_TARGET_JOB_ID"]["value"] == JOB_ID
-    assert env_by_name["SOURCE_USER"]["valueFrom"]["secretKeyRef"]["name"] == "synthetic-publisher"
+    assert "SOURCE_USER" not in env_by_name
+    assert len(env_by_name) == len(reference.SECRET_KEYS) + 6
+    for name, key in reference.SECRET_KEYS.items():
+        assert env_by_name[name]["valueFrom"]["secretKeyRef"] == {
+            "name": reference.SECRET_NAME,
+            "key": key,
+            "optional": False,
+        }
     assert reference.is_reference_source_job_matching(manifest, admitted.reference_source_launch)
 
 
@@ -179,6 +195,27 @@ def test_existing_job_cannot_substitute_source_identity(admitted, secret_selecti
         _change_target(container, drift)
     else:
         _change_isolation(pod, container, drift)
+    assert not reference.is_reference_source_job_matching(manifest, admitted.reference_source_launch)
+
+
+@pytest.mark.parametrize("drift", ["extra_env", "missing_secret", "volume", "env_from", "other_actor", "init"])
+def test_geo_reuse_refuses_unrelated_credentials_and_workload_configuration(admitted, drift):
+    manifest = workers._worker_job_manifest(SPEC, admitted, ORDINARY_IMAGE)
+    pod = manifest["spec"]["template"]["spec"]
+    worker = pod["containers"][0]
+    match drift:
+        case "extra_env":
+            worker["env"].append({"name": "UNEXPECTED", "value": "extra"})
+        case "missing_secret":
+            worker["env"].pop()
+        case "volume":
+            pod["volumes"] = [{"name": "other", "emptyDir": {}}]
+        case "env_from":
+            worker["envFrom"] = [{"secretRef": {"name": "other"}}]
+        case "other_actor":
+            pod["serviceAccountName"] = "other"
+        case _:
+            pod["initContainers"] = [{"name": "other"}]
     assert not reference.is_reference_source_job_matching(manifest, admitted.reference_source_launch)
 
 
