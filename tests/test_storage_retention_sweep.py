@@ -14,6 +14,7 @@ import pytest
 
 from process import storage_retention_sweep as sweep
 from process.network_generation_retirement import NetworkGenerationRetirementError
+from process.registry_source_inventory_contract import RegistrySourceInventoryError
 
 
 class _FakeConnection:
@@ -612,7 +613,11 @@ async def test_sweep_rejects_expired_requests_and_catalogs_before_generations(mo
         exec_conn, control_schema="registry", drain_seconds=12.5, should_execute=True
     )
     assert called_steps == ["unpublished_fhir_catalogs", "network_generations"]
-    assert exec_report["steps"]["expired_publication_requests"] == {"state": "retired", "request_ids": [expired_id]}
+    assert exec_report["steps"]["expired_publication_requests"] == {
+        "state": "retired",
+        "request_ids": [expired_id],
+        "rejected_candidate_schemas": [],
+    }
     assert any(sql.startswith("UPDATE") and "registry_publication_rejected" in sql for sql in exec_conn.statements)
 
     locked_conn = _FakeConnection(
@@ -745,3 +750,27 @@ async def test_unreadable_reference_schema_defers_dependent_steps_without_failin
         assert report["steps"][step_name] == {"state": "deferred", "reason": "reference_schema_unreadable", key: []}
     assert any("unreadable schema" in rec.message for rec in caplog.records)
     assert not any(sql.startswith("DROP SCHEMA") or edition in sql for sql in connection.statements)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.InsufficientPrivilegeError("permission denied for schema network_candidate_x"),
+        RegistrySourceInventoryError("registry_source_inventory_stored_row_invalid"),
+    ],
+)
+async def test_unreadable_candidate_defers_generations_and_keeps_sweeping(monkeypatch, caplog, error):
+    """One unreadable build defers generation retirement without skipping the later steps."""
+    monkeypatch.setattr(sweep, "retire_superseded_network_generations", AsyncMock(side_effect=error))
+    monkeypatch.setattr(
+        sweep, "retire_unpublished_fhir_catalog_candidates", AsyncMock(return_value={"state": "retired", "schemas": []})
+    )
+    connection = _FakeConnection(existing_relations=_full_relations())
+    with caplog.at_level("WARNING", logger=sweep.__name__):
+        report = await sweep.run_storage_retention_sweep(connection, control_schema="registry", should_execute=True)
+
+    assert report["state"] == "executed"
+    assert report["steps"]["network_generations"] == {"state": "deferred", "reason": "candidate_unreadable"}
+    assert report["steps"]["openaddresses_old_table"]["tables"] == ["openaddresses_geocode_old"]
+    assert any("unreadable candidate" in rec.message for rec in caplog.records)

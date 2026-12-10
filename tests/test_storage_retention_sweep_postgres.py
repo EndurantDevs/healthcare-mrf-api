@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 from datetime import timedelta
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 import asyncpg
 import pytest
@@ -28,7 +28,7 @@ async def _seed_control_tables(connection: asyncpg.Connection, control_schema: s
     )
     await connection.execute(
         f'CREATE TABLE "{control_schema}".network_membership_candidate '
-        "(candidate_id uuid PRIMARY KEY, schema_name text NOT NULL, state text NOT NULL, "
+        "(candidate_id uuid PRIMARY KEY, dataset_id uuid, schema_name text NOT NULL, state text NOT NULL, "
         "source_generations jsonb NOT NULL DEFAULT '{}'::jsonb, "
         "source_recipes_json jsonb NOT NULL DEFAULT '[]'::jsonb, "
         "validation_json jsonb NOT NULL DEFAULT '{}'::jsonb)"
@@ -40,8 +40,10 @@ async def _seed_control_tables(connection: asyncpg.Connection, control_schema: s
     )
     await connection.execute(
         f'CREATE TABLE "{control_schema}".registry_publication_request '
-        "(request_id uuid PRIMARY KEY, state text NOT NULL, lease_expires_at timestamptz)"
+        "(request_id uuid PRIMARY KEY, state text NOT NULL, lease_id uuid, lease_expires_at timestamptz, "
+        "command_json jsonb, result_json jsonb, updated_at timestamptz)"
     )
+    await connection.execute(f'CREATE TABLE "{control_schema}".network_candidate_custody (candidate_id uuid)')
 
 
 async def _seed_control_rows(connection: asyncpg.Connection, names_by_role: dict[str, str]) -> None:
@@ -360,4 +362,62 @@ async def test_orphan_catalog_sweep_aborts_on_mid_sweep_peer_registry(monkeypatc
         await connection.execute(f'DROP SCHEMA IF EXISTS "{peer_ctrl}" CASCADE')
         await connection.execute(f'DROP SCHEMA IF EXISTS "{primary_ctrl}" CASCADE')
         await peer.close()
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_request_rejects_only_its_own_unfinished_build():
+    """A rejected request takes its unfinished build with it; live, served and unrelated builds keep their state."""
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
+    if not dsn:
+        pytest.skip("NETWORK_REGISTRY_TEST_DSN must explicitly select an isolated database")
+    connection = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
+    control = "retention_ctrl_" + uuid4().hex
+    request_ids_by_name = {name: uuid4() for name in ("stale", "earlier", "live", "served")}
+    request_states_by_name = {
+        "stale": ("running", "3 days"),
+        "earlier": ("rejected", None),
+        "live": ("running", "-5 minutes"),
+        "served": ("rejected", None),
+    }
+    try:
+        await _seed_control_tables(connection, control)
+        await connection.execute(f'INSERT INTO "{control}".network_serving_control VALUES (1, 2, $1)', "meta_head")
+        for name, request_id in request_ids_by_name.items():
+            state, lease_age = request_states_by_name[name]
+            await connection.execute(
+                f'INSERT INTO "{control}".registry_publication_request '
+                "(request_id, state, lease_expires_at, command_json) "
+                "VALUES ($1, $2, now() - $3::text::interval, '{\"expected_serving_generation\": 1}')",
+                request_id,
+                state,
+                lease_age,
+            )
+            await connection.execute(
+                f'INSERT INTO "{control}".network_membership_candidate '
+                "(candidate_id, dataset_id, schema_name, state) VALUES ($1, $2, $3, $4)",
+                uuid4(),
+                uuid5(request_id, "dataset"),
+                name,
+                "published" if name == "served" else "validated",
+            )
+        report = await sweep._sweep_expired_publication_requests(
+            connection, control, timedelta(hours=48), should_execute=True
+        )
+        assert report == {
+            "state": "retired",
+            "request_ids": [str(request_ids_by_name["stale"])],
+            "rejected_candidate_schemas": ["earlier", "stale"],
+        }
+        candidate_entries = await connection.fetch(
+            f'SELECT schema_name, state FROM "{control}".network_membership_candidate'
+        )
+        assert {entry["schema_name"]: entry["state"] for entry in candidate_entries} == {
+            "stale": "rejected",
+            "earlier": "rejected",
+            "live": "validated",
+            "served": "published",
+        }
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{control}" CASCADE')
         await connection.close()

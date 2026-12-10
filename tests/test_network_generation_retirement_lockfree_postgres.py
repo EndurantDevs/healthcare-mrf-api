@@ -1205,7 +1205,7 @@ async def test_sweep_expired_publication_requests_unblocks_retirement(compact_pu
     retired = await retention_sweep._sweep_expired_publication_requests(
         fixture.connection, fixture.control_schema, timedelta(hours=48), should_execute=True
     )
-    assert retired == {"state": "retired", "request_ids": [stale_superseded]}
+    assert retired == {"state": "retired", "request_ids": [stale_superseded], "rejected_candidate_schemas": []}
 
     status = await read_registry_publication_request(
         fixture.connection, UUID(stale_superseded), control_schema=fixture.control_schema

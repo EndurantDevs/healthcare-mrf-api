@@ -907,6 +907,25 @@ async def test_rejected_request_retirement_keeps_served_sealed_referenced_and_fo
         assert await _candidate_outcome(fixture, candidates_by_name[name]) == expected, name
 
 
+async def test_next_publication_drops_schemas_of_already_rejected_candidates(worker_permissions):
+    """A build rejected by retention is dropped by the next publication; an unfinished build is kept."""
+    fixture = worker_permissions
+    execution = fixture.roles_by_kind["execution"]
+    rejected_id, _ = await _synthetic_candidate(fixture, uuid4(), execution, "rejected")
+    open_id, _ = await _synthetic_candidate(fixture, uuid4(), execution)
+
+    async def unavailable(_payload, _count):
+        return 503
+
+    async with _consumer(fixture, authority_hook=unavailable) as (arguments, _):
+        queued = await _enqueue_ordinary(fixture)
+        with pytest.raises(RuntimeError):
+            await consume_registry_publication_once(**arguments)
+        assert (await _status(fixture, queued))["state"] == "running"
+    assert await _candidate_outcome(fixture, rejected_id) == {"state": "rejected", "dropped": True}
+    assert await _candidate_outcome(fixture, open_id) == {"state": "open", "dropped": False}
+
+
 async def _wait_for_lease_extension(connection, query, request_id, previous_expiry):
     async with asyncio.timeout(5):
         while True:
