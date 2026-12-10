@@ -514,6 +514,8 @@ async def test_state_medical_query_loads_compound_surname_candidates_for_zip_mat
     class _FakeStateDriver:
         async def fetch(self, sql, *args):
             captured_queries.append((sql, args))
+            if "array_agg(DISTINCT npi)" in sql:
+                return [{"state": "AL", "npis": [1234567893, 1003000126]}]
             return [
                 {
                     "npi": "1234567893",
@@ -549,11 +551,12 @@ async def test_state_medical_query_loads_compound_surname_candidates_for_zip_mat
     await npi_res._query_state_medical_candidates(
         _FakeStateDriver(), "public", offices_by_id, clinician_entries, keys_by_office, index_by_kind, _noop
     )
-    assert len(captured_queries) == 1
-    sql_text, params = captured_queries[0]
+    (_, state_params), (sql_text, params) = captured_queries
+    assert state_params == (["AL"],)
     assert "regexp_split_to_array" in sql_text
     assert "&& $2::text[]" in sql_text
-    assert params == ("AL", ["SMITH"], ["35801"])
+    assert "n.npi = ANY($4::bigint[])" in sql_text
+    assert params == ("AL", ["SMITH"], ["35801"], [1234567893, 1003000126])
 
     resolved = npi_res.resolve_medical_clinicians_from_index(
         offices_by_id, clinician_entries, keys_by_office, index_by_kind
@@ -584,6 +587,8 @@ async def test_state_medical_query_keeps_suffix_normalized_exact_matches_without
     class _FakeNoZipDriver:
         async def fetch(self, sql, *args):
             captured_queries.append((sql, args))
+            if "array_agg(DISTINCT npi)" in sql:
+                return [{"state": "AL", "npis": [1234567893, 1003000126]}]
             return [
                 _state_candidate_row("1234567893", "JONES-SMITH", "ALEX"),
                 _state_candidate_row("1003000126", "JONES-SMITH JR", "ALEX"),
@@ -602,10 +607,10 @@ async def test_state_medical_query_keeps_suffix_normalized_exact_matches_without
     await npi_res._query_state_medical_candidates(
         _FakeNoZipDriver(), "public", offices_by_id, clinician_entries, keys_by_office, index_by_kind, _noop
     )
-    assert len(captured_queries) == 1
-    sql_text, params = captured_queries[0]
+    (_, state_params), (sql_text, params) = captured_queries
+    assert state_params == (["AL"],)
     assert "JR|SR|II|III|IV|V" in sql_text
-    assert params == ("AL", ["JONES", "JONESSMITH", "SMITH"], [])
+    assert params == ("AL", ["JONES", "JONESSMITH", "SMITH"], [], [1234567893, 1003000126])
 
     resolved = npi_res.resolve_medical_clinicians_from_index(
         offices_by_id, clinician_entries, keys_by_office, index_by_kind
