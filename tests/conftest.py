@@ -63,8 +63,8 @@ def clear_geo_and_organization_caches():
             if hasattr(geo_module, "_GEO_STATE_CITIES_CACHE"):
                 geo_module._GEO_STATE_CITIES_CACHE.clear()
         clinical_module = sys.modules.get("api.endpoint.clinical")
-        if clinical_module is not None and hasattr(clinical_module, "_RELATIONSHIP_COUNT_CACHE"):
-            clinical_module._RELATIONSHIP_COUNT_CACHE.clear()
+        if clinical_module is not None and hasattr(clinical_module, "_RELATIONSHIP_PAGE_CACHE"):
+            clinical_module._RELATIONSHIP_PAGE_CACHE.clear()
         epochs_module = sys.modules.get("api.serving_epochs")
         if epochs_module is not None and hasattr(epochs_module, "clear_serving_epochs_cache"):
             epochs_module.clear_serving_epochs_cache()

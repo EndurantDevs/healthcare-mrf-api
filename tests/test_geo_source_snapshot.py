@@ -232,7 +232,7 @@ def _cut_case(monkeypatch):
     monkeypatch.setattr(snapshot, "bound_publisher", lambda: publisher)
     close = AsyncMock(side_effect=lambda *args, **kwargs: events.append("readable"))
     replay = AsyncMock(side_effect=lambda *args: events.append("replay"))
-    monkeypatch.setattr(snapshot, "_close_grants", close)
+    monkeypatch.setattr("process.provider_directory_generic_source_provision.freeze_fhir_source_snapshot", close)
     monkeypatch.setattr(snapshot, "replay_geo_reads", replay)
     monkeypatch.setattr(snapshot, "source_publisher_body", lambda session: nullcontext())
     monkeypatch.setattr(
@@ -268,9 +268,11 @@ async def test_geo_validation_and_grants_precede_exclusive_exchange(monkeypatch)
     ]
     cut.close.assert_awaited_once_with(
         cut.publisher.connection,
-        replace(cut.publisher.policy, schema=cut.candidate.schema),
-        cut.candidate.stage,
-        readable=True,
+        cut.candidate.schema,
+        namespace_owner="owner",
+        reader_roles=("owner", "publisher", "reader_a", "reader_b"),
+        relation_names=(storage.ROOT,),
+        freeze_schema=False,
     )
     cut.replay.assert_awaited_once_with(cut.session, '"mrf"."geo_zip_lookup"', '"geo_build_example"."geo_zip_lookup"')
 

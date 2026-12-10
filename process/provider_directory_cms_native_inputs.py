@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from api.ptg2_geo_projection import validate_projection_dependency_qnames
 from process import npi_result_generation as npi
+from process import nucc_named_publication
 from process import reference_family_result_generation as reference
 from process.provider_directory_cms_native_registration import (
     NativeInputCandidate as NativeInputCandidate,
@@ -91,6 +92,31 @@ def _input_present(relation):
     return relation["present"] if "present" in relation else relation.get("relkind") is not None
 
 
+def _uses_named_nucc(schema, relations):
+    return (
+        nucc_named_publication.is_enabled() and relations.get(f'"{schema}"."nucc_taxonomy"', {}).get("relkind") == "r"
+    )
+
+
+async def capture_named_nucc_generation(session, schema):
+    """Read the published ordinary taxonomy from its named generation record."""
+    schema = npi._schema_name(schema)
+    row = await reference._first(
+        session,
+        text(
+            f"SELECT importer_id,local_lineage_id,local_generation,origin_lineage_id,origin_generation,"
+            f'published_at,serving_schema,serving_relation_names FROM "{schema}"."{reference.TABLE_NAME}" '
+            "WHERE importer_id='nucc' AND source_revision_tracked IS FALSE"
+        ),
+    )
+    if row is None:
+        raise RuntimeError("cms_address_native_nucc_generation_changed")
+    authority = reference.validate_reference_family_result_generation_authority(row)
+    if authority.local_generation < 1 or authority.relations != ((schema, "nucc_taxonomy"),):
+        raise RuntimeError("cms_address_native_nucc_generation_changed")
+    return authority.as_dict()
+
+
 async def _physical_relations(session, schema, *, captured_tiger=None):
     """Resolve a fixed catalog set, including absent optional inputs, without row scans."""
     if captured_tiger is not None:
@@ -119,18 +145,7 @@ def _tiger_read_names(protected_tiger, captured_tiger, relations):
     return protected_tiger_relations(protected_tiger, relations) | captured_tiger_relations(captured_tiger, relations)
 
 
-async def _lock_inputs(
-    session,
-    schema,
-    relations,
-    *,
-    register=False,
-    cutover=False,
-    protected_nucc=None,
-    protected_tiger=None,
-    captured_tiger=None,
-):
-    """Lock mutable inputs; verified protected NUCC already holds exact parent/child read locks."""
+def _require_partitioned_nucc_layout(schema, relations, protected_nucc, register):
     nucc_name = '"mrf"."nucc_taxonomy"'
     nucc_relation = relations.get(nucc_name)
     if protected_nucc is not None:
@@ -147,6 +162,24 @@ async def _lock_inputs(
             raise RuntimeError("cms_address_native_nucc_proof_changed")
     elif nucc_relation is not None and nucc_relation.get("relkind") == "p":
         raise RuntimeError("cms_address_native_nucc_proof_changed")
+
+
+async def _lock_inputs(
+    session,
+    schema,
+    relations,
+    *,
+    register=False,
+    cutover=False,
+    protected_nucc=None,
+    protected_tiger=None,
+    captured_tiger=None,
+):
+    """Lock mutable inputs; verified protected NUCC already holds exact parent/child read locks."""
+    _require_partitioned_nucc_layout(schema, relations, protected_nucc, register)
+    uses_named_nucc = _uses_named_nucc(schema, relations)
+    if uses_named_nucc:
+        await session.execute(text(f'LOCK TABLE "{schema}"."nucc_taxonomy" IN ACCESS SHARE MODE NOWAIT'))
     tiger_names = _tiger_read_names(protected_tiger, captured_tiger, relations)
     if register and tiger_names:
         raise RuntimeError("cms_address_native_tiger_proof_changed")
@@ -155,7 +188,8 @@ async def _lock_inputs(
         for name, physical in relations.items()
         if _input_present(physical)
         and name not in tiger_names
-        and not (protected_nucc is not None and name == nucc_name)
+        and not (protected_nucc is not None and name == '"mrf"."nucc_taxonomy"')
+        and not (uses_named_nucc and name == f'"{schema}"."nucc_taxonomy"')
     ]
     if names:
         await session.execute(
@@ -398,6 +432,7 @@ def _revision_input_names(schema, relations, protected_nucc, protected_tiger, ca
     tiger_names = _tiger_read_names(protected_tiger, captured_tiger, relations)
     npi_names = {f'"{schema}"."{name}"' for name in npi.RELATION_NAMES}
     fhir_names = _fhir_input_names(protected_fhir, relations, schema)
+    uses_named_nucc = _uses_named_nucc(schema, relations)
     return [
         (physical["schema_name"], physical["table_name"])
         for name, physical in relations.items()
@@ -405,7 +440,8 @@ def _revision_input_names(schema, relations, protected_nucc, protected_tiger, ca
         and name not in tiger_names
         and name not in npi_names
         and name not in fhir_names
-        and not (protected_nucc is not None and name == '"mrf"."nucc_taxonomy"' and _input_present(physical))
+        and not (protected_nucc is not None and name == '"mrf"."nucc_taxonomy"')
+        and not (uses_named_nucc and name == f'"{schema}"."nucc_taxonomy"')
         and name not in {f'"{schema}"."doctor_clinician_address"', f'"{schema}"."geo_zip_lookup"'}
     ]
 
@@ -478,12 +514,13 @@ async def register_native_address_inputs(session, schema: str) -> None:
     from process.geo_source_storage import capture_geo_generation
 
     await capture_geo_generation(session, schema)
+    excluded_names = {*npi.RELATION_NAMES, "doctor_clinician_address", "geo_zip_lookup"}
+    if _uses_named_nucc(schema, relations):
+        await capture_named_nucc_generation(session, schema)
+        excluded_names.add("nucc_taxonomy")
     for namespace, name in _relations(schema):
         relation = f'"{namespace}"."{name}"'
-        present = relations[relation]["present"]
-        if present and not (
-            namespace == schema and name in (*npi.RELATION_NAMES, "doctor_clinician_address", "geo_zip_lookup")
-        ):
+        if relations[relation]["present"] and not (namespace == schema and name in excluded_names):
             await _register_relation(session, schema, namespace, name)
     await _revision_guards(session, schema, relations)
 
@@ -592,6 +629,8 @@ async def capture_native_address_input_fence(session, schema: str, *, cutover=Fa
             session, schema, cutover=cutover, protected_fhir=protected_fhir
         ),
     }
+    if _uses_named_nucc(schema, before):
+        fence_by_field["reference_authorities"]["nucc"] = await capture_named_nucc_generation(session, schema)
     if protected_nucc is not None:
         fence_by_field.update(version=2, nucc_protected=protected_nucc)
     if protected_tiger is not None:
@@ -670,6 +709,24 @@ def _require_fhir_fence(fence, schema):
         raise RuntimeError("cms_address_native_fhir_proof_changed")
 
 
+def _require_named_nucc_fence(fence, schema):
+    if "nucc" in fence["reference_authorities"]:
+        generation = reference._nucc_result_authority(fence["reference_authorities"]["nucc"])
+        observed = fence["relations"][f'"{schema}"."nucc_taxonomy"']
+        if (
+            generation.relations != ((schema, "nucc_taxonomy"),)
+            or not _input_present(observed)
+            or observed.get("relkind") != "r"
+            or observed.get("relpersistence") != "p"
+            or observed.get("inherited") is not False
+            or any(
+                revision.get("schema_name") == schema and revision.get("table_name") == "nucc_taxonomy"
+                for revision in fence["revisions"]
+            )
+        ):
+            raise RuntimeError("cms_address_native_nucc_generation_changed")
+
+
 def require_supported_native_address_inputs(fence: dict) -> None:
     """Require complete physical pins plus accepted native publication families."""
     from process.provider_directory_cms_typed_offices import CMS_OFFICE_READ_TABLES
@@ -716,6 +773,7 @@ def require_supported_native_address_inputs(fence: dict) -> None:
         raise RuntimeError("cms_address_native_tiger_proof_changed")
     _require_fhir_fence(fence, schema)
     authorities = fence["reference_authorities"]
+    _require_named_nucc_fence(fence, schema)
     required_families = {"cms-doctors", "geo"} | (
         {"tiger"} if protected_tiger is None and captured_tiger is None else set()
     )

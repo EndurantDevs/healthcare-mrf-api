@@ -870,8 +870,10 @@ async def _ensure_indexes(model: type, db_schema: str) -> None:
         await db.status(statement)
 
 
-async def _prepare_tables(stage_suffix: str, test_mode: bool) -> tuple[dict[str, type], str]:
-    db_schema = get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", test_mode)
+async def _prepare_tables(
+    stage_suffix: str, test_mode: bool, *, schema: str | None = None
+) -> tuple[dict[str, type], str]:
+    db_schema = schema or get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", test_mode)
     await db.status(f"CREATE SCHEMA IF NOT EXISTS {db_schema};")
     classes_by_name: dict[str, type] = {}
 
@@ -1634,14 +1636,18 @@ async def _read_drug_spending_rows(
     return prescription_map, row_number, accepted, progress_start
 
 
-async def _materialize_prescription_and_code_rows(classes: dict[str, type], schema: str) -> None:
+async def _materialize_prescription_and_code_rows(
+    classes: dict[str, type], schema: str, catalog_schema: str | None = None, *, serving_schema: str | None = None
+) -> None:
     """Build prescription dimensions, code entries, and crosswalk edges."""
 
     prescription_table = classes["PricingPrescription"].__tablename__
     provider_prescription_table = classes["PricingProviderPrescription"].__tablename__
     autocomplete_table = classes["PricingProviderPrescriptionAutocomplete"].__tablename__
-    code_catalog_table = CodeCatalog.__tablename__
-    code_crosswalk_table = CodeCrosswalk.__tablename__
+    from process.scoped_catalog_named_storage import qualified
+
+    code_catalog_table = qualified(catalog_schema or schema, CodeCatalog.__tablename__)
+    code_crosswalk_table = qualified(catalog_schema or schema, CodeCrosswalk.__tablename__)
     await _materialize_prescription_rollup(
         schema,
         prescription_table,
@@ -1656,6 +1662,7 @@ async def _materialize_prescription_and_code_rows(classes: dict[str, type], sche
     await _materialize_identity_crosswalk(schema, prescription_table, code_crosswalk_table)
     await _enrich_external_rx_crosswalk(
         schema=schema,
+        serving_schema=serving_schema,
         prescription_table=prescription_table,
         code_catalog_table=code_catalog_table,
         code_crosswalk_table=code_crosswalk_table,
@@ -1744,7 +1751,7 @@ async def _materialize_internal_code_catalog(
 
     await db.status(
         f"""
-        INSERT INTO {schema}.{code_catalog_table}
+        INSERT INTO {code_catalog_table}
             (code_system, code, display_name, short_description, long_description, is_active, source, updated_at)
         SELECT
             rx_code_system,
@@ -1776,7 +1783,7 @@ async def _materialize_identity_crosswalk(
 
     await db.status(
         f"""
-        INSERT INTO {schema}.{code_crosswalk_table}
+        INSERT INTO {code_crosswalk_table}
             (
                 from_system,
                 from_code,
@@ -1813,6 +1820,7 @@ async def _enrich_external_rx_crosswalk(
     prescription_table: str,
     code_catalog_table: str,
     code_crosswalk_table: str,
+    serving_schema: str | None = None,
 ) -> None:
     source_mode = RX_CROSSWALK_SOURCE
     if source_mode not in {"hybrid", "snapshot", "live"}:
@@ -1842,6 +1850,7 @@ async def _enrich_external_rx_crosswalk(
         live_started_at = _step_start("enrich rx crosswalk (live fallback)")
         live_result = await _enrich_rx_crosswalk_from_live(
             schema=schema,
+            serving_schema=serving_schema,
             prescription_table=prescription_table,
             code_catalog_table=code_catalog_table,
             code_crosswalk_table=code_crosswalk_table,
@@ -2206,7 +2215,7 @@ async def _publish_snapshot_code_catalog(
                 CASE WHEN match_type = 'exact' THEN 1 ELSE 0 END DESC,
                 rx_code ASC
         )
-        INSERT INTO {schema}.{code_catalog_table}
+        INSERT INTO {code_catalog_table}
             (code_system, code, display_name, short_description, long_description, is_active, source, updated_at)
         SELECT
             to_system,
@@ -2257,7 +2266,7 @@ async def _publish_snapshot_crosswalk_edges(
                 confidence
             FROM {candidate_table}
         )
-        INSERT INTO {schema}.{code_crosswalk_table}
+        INSERT INTO {code_crosswalk_table}
             (from_system, from_code, to_system, to_code, match_type, confidence, source, updated_at)
         SELECT
             edges.from_system,
@@ -2328,9 +2337,13 @@ async def _collect_unresolved_hp_rx_codes(
     prescription_table: str,
     code_crosswalk_table: str,
     limit: int,
+    serving_schema: str | None = None,
 ) -> list[dict[str, Any]]:
     if limit <= 0:
         return []
+    from process.scoped_catalog_named_storage import qualified
+
+    serving_crosswalk = qualified(serving_schema or schema, CodeCrosswalk.__tablename__)
     query_rows = await db.all(
         f"""
         SELECT
@@ -2343,7 +2356,11 @@ async def _collect_unresolved_hp_rx_codes(
         WHERE UPPER(COALESCE(p.rx_code_system, '')) = '{RX_INTERNAL_CODE_SYSTEM}'
           AND NOT EXISTS (
               SELECT 1
-              FROM {schema}.{code_crosswalk_table} cw
+              FROM (
+                  SELECT from_system, from_code, to_system FROM {code_crosswalk_table}
+                  UNION ALL
+                  SELECT from_system, from_code, to_system FROM {serving_crosswalk}
+              ) cw
               WHERE UPPER(COALESCE(cw.from_system, '')) = '{RX_INTERNAL_CODE_SYSTEM}'
                 AND cw.from_code = p.rx_code
                 AND UPPER(COALESCE(cw.to_system, '')) IN ('NDC', 'RXNORM')
@@ -2470,10 +2487,18 @@ async def _upsert_external_catalog_code(
 ) -> None:
     """Upsert the external code referenced by a resolved crosswalk."""
 
+    from process.scoped_catalog_named_storage import qualified
+
+    is_private_input = code_catalog_table not in {
+        CodeCatalog.__tablename__,
+        qualified(schema, CodeCatalog.__tablename__),
+    }
+    marker_column = ", replace_short_description" if is_private_input else ""
+    marker_value = ", FALSE" if is_private_input else ""
     await db.status(
         f"""
-        INSERT INTO {schema}.{code_catalog_table}
-            (code_system, code, display_name, short_description, long_description, is_active, source, updated_at)
+        INSERT INTO {code_catalog_table}
+            (code_system, code, display_name, short_description, long_description, is_active, source, updated_at{marker_column})
         VALUES (
             CAST(:code_system AS varchar),
             CAST(:code AS varchar),
@@ -2482,7 +2507,7 @@ async def _upsert_external_catalog_code(
             NULL,
             TRUE,
             :source,
-            NOW()
+            NOW(){marker_value}
         )
         ON CONFLICT (code_system, code) DO UPDATE
         SET
@@ -2518,7 +2543,7 @@ async def _upsert_external_crosswalk_edge(
         to_code = crosswalk_target.code
     edge_rows = await db.status(
         f"""
-        INSERT INTO {schema}.{code_crosswalk_table}
+        INSERT INTO {code_crosswalk_table}
             (
                 from_system,
                 from_code,
@@ -2667,11 +2692,13 @@ async def _enrich_rx_crosswalk_from_live(
     prescription_table: str,
     code_catalog_table: str,
     code_crosswalk_table: str,
+    serving_schema: str | None = None,
 ) -> dict[str, int]:
     """Resolve bounded unresolved prescription codes through the live API."""
 
     unresolved_rows = await _collect_unresolved_hp_rx_codes(
         schema=schema,
+        serving_schema=serving_schema,
         prescription_table=prescription_table,
         code_crosswalk_table=code_crosswalk_table,
         limit=RX_CROSSWALK_LIVE_MAX_CODES,
@@ -2791,7 +2818,11 @@ async def _prepare_drug_claims_sources(
 
     await ensure_database(request.test_mode)
     staging_started_at = _step_start("prepare staging tables")
-    _, schema = await _prepare_tables(request.stage_suffix, request.test_mode)
+    from process.shared_catalog_writer_stage import start_options
+
+    _, schema = await _prepare_tables(
+        request.stage_suffix, request.test_mode, **start_options("drug-claims", request.run_id, request.test_mode)
+    )
     _step_end("prepare staging tables", staging_started_at)
     catalog_started_at = _step_start("fetch CMS catalog")
     catalog = await _fetch_catalog()
@@ -3315,6 +3346,37 @@ async def _materialize_and_publish_drug_claims(
     _step_end("publish staging -> final (transactional rename)", publish_started_at)
 
 
+async def _prepare_drug_writer(request):
+    from process import shared_catalog_writer_stage as stage
+
+    classes = _staging_classes(request.stage_suffix, request.schema)
+
+    async def prepare(_session, target):
+        """Build prescription dimensions and collect the corresponding dictionary changes."""
+        await _materialize_prescription_and_code_rows(
+            classes, request.schema, target, serving_schema=stage.serving_schema()
+        )
+        if DRUG_CLAIMS_DEFER_STAGE_INDEXES:
+            await _build_staging_indexes(classes, request.schema)
+        # Bind the finished rollup to the stable name that the heap will have after the swap.
+        name = classes["PricingProviderPrescriptionAutocomplete"].__tablename__
+        fingerprint = prescription_autocomplete_source_fingerprint_sql(
+            schema=stage.serving_schema(), provider_table=PricingProviderPrescription.__main_table__
+        )
+        await db.status(f"UPDATE {request.schema}.{name} SET source_relation_fingerprint={fingerprint}")
+        return {"stage_suffix": request.stage_suffix, "schema": stage.serving_schema(), "import_id": request.import_id}
+
+    return await stage.prepare_source(
+        db,
+        stage.serving_schema(),
+        request.run_id,
+        {"drug-claims"},
+        {model: classes[model.__name__] for model in stage.DRUG},
+        prepare,
+        source_schema=request.schema,
+    )
+
+
 async def _mark_drug_claims_finalized(request: DrugClaimsFinalizeRequest) -> None:
     """Persist the finalize fence after successful publication."""
 
@@ -3372,12 +3434,20 @@ async def drug_claims_finalize(ctx, task: dict[str, Any] | None = None) -> dict[
         }
     test_mode = bool(finalize_task.get("test_mode", False))
     await ensure_database(test_mode)
+    from process import shared_catalog_writer_stage as stage
+
+    if prepared_handoff := await stage.prior_split_result(db, finalize_task, {"drug-claims"}):
+        return prepared_handoff
     request = _drug_claims_finalize_request(ctx, finalize_task, test_mode)
     _validate_drug_claims_finalize_manifest(request)
     already_finalized_result = await _await_drug_claims_finalize_permission(request)
     if already_finalized_result is not None:
         return already_finalized_result
     try:
+        if stage.is_enabled():
+            prepared_handoff = await _prepare_drug_writer(request)
+            _cleanup_drug_claims_workdir(request)
+            return prepared_handoff
         await _materialize_and_publish_drug_claims(request)
         await _mark_drug_claims_finalized(request)
         _cleanup_drug_claims_workdir(request)

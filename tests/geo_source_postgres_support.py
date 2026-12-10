@@ -67,6 +67,8 @@ async def provision_geo(engine, policy, verify_role_profile):
                     column = "" if grant.column_name is None else f" ({storage_identifier(grant.column_name)})"
                     option = " WITH GRANT OPTION" if grant.is_grantable else ""
                     await session.execute(text(f"GRANT SELECT{column} ON TABLE {relation} TO {principal}{option}"))
+            await native.execute(f"REVOKE ALL ON TABLE {relation} FROM {owner}")
+            await native.execute(f"GRANT SELECT ON TABLE {relation} TO {owner}")
             select = ",".join(storage_identifier(name) for name in GENERATION_SELECT)
             update = ",".join(storage_identifier(name) for name in GENERATION_UPDATE)
             await native.execute(f"GRANT SELECT({select}),UPDATE({update}) ON {ledger} TO {owner}")

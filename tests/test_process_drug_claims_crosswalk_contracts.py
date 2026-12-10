@@ -141,9 +141,7 @@ async def test_materialization_runs_all_sql_contracts(monkeypatch):
     classes_by_name = {
         "PricingPrescription": SimpleNamespace(__tablename__="prescription_stage"),
         "PricingProviderPrescription": SimpleNamespace(__tablename__="provider_stage"),
-        "PricingProviderPrescriptionAutocomplete": SimpleNamespace(
-            __tablename__="autocomplete_stage"
-        ),
+        "PricingProviderPrescriptionAutocomplete": SimpleNamespace(__tablename__="autocomplete_stage"),
     }
     monkeypatch.setattr(drug_claims, "db", database_probe)
     monkeypatch.setattr(drug_claims, "_enrich_external_rx_crosswalk", enrich_crosswalk)
@@ -153,22 +151,46 @@ async def test_materialization_runs_all_sql_contracts(monkeypatch):
     assert "FROM mrf.provider_stage" in sql_statements
     assert "TRUNCATE TABLE mrf.autocomplete_stage" in sql_statements
     assert 'INSERT INTO "mrf"."autocomplete_stage"' in sql_statements
-    assert "INSERT INTO mrf.code_catalog" in sql_statements
-    assert "INSERT INTO mrf.code_crosswalk" in sql_statements
+    assert 'INSERT INTO "mrf"."code_catalog"' in sql_statements
+    assert 'INSERT INTO "mrf"."code_crosswalk"' in sql_statements
     enrich_crosswalk.assert_awaited_once_with(
         schema="mrf",
+        serving_schema=None,
         prescription_table="prescription_stage",
-        code_catalog_table="code_catalog",
-        code_crosswalk_table="code_crosswalk",
+        code_catalog_table='"mrf"."code_catalog"',
+        code_crosswalk_table='"mrf"."code_crosswalk"',
     )
+
+
+@pytest.mark.asyncio
+async def test_managed_live_enrichment_reads_existing_dictionary_from_serving_schema(monkeypatch):
+    database = _DatabaseProbe()
+    database.all = AsyncMock(return_value=[])
+    monkeypatch.setattr(drug_claims, "db", database)
+    monkeypatch.setattr(drug_claims, "RX_CROSSWALK_SOURCE", "live")
+    monkeypatch.setattr(drug_claims, "RX_CROSSWALK_LIVE_MAX_CODES", 3)
+    classes_by_name = {
+        model.__name__: SimpleNamespace(__tablename__=model.__tablename__)
+        for model in (
+            drug_claims.PricingPrescription,
+            drug_claims.PricingProviderPrescription,
+            drug_claims.PricingProviderPrescriptionAutocomplete,
+        )
+    }
+    await drug_claims._materialize_prescription_and_code_rows(
+        classes_by_name, "staged_rx", "incoming_codes", serving_schema="published_codes"
+    )
+    sql = database.all.await_args.args[0]
+    assert "FROM staged_rx.pricing_prescription p" in sql
+    assert 'FROM "incoming_codes"."code_crosswalk"' in sql
+    assert 'FROM "published_codes"."code_crosswalk"' in sql
+    assert database.all.await_args.kwargs == {"limit": 3}
 
 
 @pytest.mark.asyncio
 async def test_crosswalk_mode_selects_snapshot_and_live(monkeypatch):
     snapshot_enrichment = AsyncMock(return_value={"mapped_codes": 2, "edges": 4})
-    live_enrichment = AsyncMock(
-        return_value={"attempted": 1, "mapped_codes": 1, "edges": 2}
-    )
+    live_enrichment = AsyncMock(return_value={"attempted": 1, "mapped_codes": 1, "edges": 2})
     monkeypatch.setattr(drug_claims, "_enrich_rx_crosswalk_from_snapshot", snapshot_enrichment)
     monkeypatch.setattr(drug_claims, "_enrich_rx_crosswalk_from_live", live_enrichment)
     monkeypatch.setattr(drug_claims, "_step_start", lambda label: 0.0)
@@ -295,9 +317,7 @@ async def test_live_json_status_and_error_contract():
     )
     assert await drug_claims._live_get_json(client, "http://drug/404", timeout) is None
     assert await drug_claims._live_get_json(client, "http://drug/503", timeout) is None
-    assert await drug_claims._live_get_json(client, "http://drug/ok", timeout) == {
-        "ok": True
-    }
+    assert await drug_claims._live_get_json(client, "http://drug/ok", timeout) == {"ok": True}
     assert await drug_claims._live_get_json(client, "http://drug/error", timeout) is None
 
 

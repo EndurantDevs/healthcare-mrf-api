@@ -17,43 +17,6 @@ from process.clinical_reference_parsers import (
     _parse_icd10cm,
     _parse_mesh_file,
 )
-from process.clinical_reference_rows import (
-    NLM_ATTRIBUTION,
-    SNOMED_FSN_TYPE_ID,
-    SNOMED_SYNONYM_TYPE_ID,
-    _area_condition_row,
-    _area_row,
-    _area_treatment_row,
-    _build_clinical_area_rows,
-    _code_type_for_mesh,
-    _code_type_for_snomed,
-    _concept_row,
-    _crosswalk_row,
-    _mesh_clinical_area_root,
-    _relationship_row,
-    _synonym_row,
-)
-from process.clinical_reference_umls_parsers import (
-    _parse_rxnorm,
-    _parse_snomed,
-    _parse_snomed_icd_map,
-)
-from process.clinical_reference_sources import (
-    DEFAULT_CLINICAL_REFERENCE_SOURCES,
-    RESTRICTED_SOURCE_ALIASES,
-    _download_url,
-    _is_cancel_requested,
-    _is_restricted_terminology_enabled,
-    _load_medrt_from_rxclass,
-    _load_product_rxcuis,
-    _raise_if_cancelled,
-    _redact_sensitive_url,
-    _release_current,
-    _rxclass_for_rxcui,
-    _selected_sources,
-    _sha256_file,
-    _umls_download_url,
-)
 from process.clinical_reference_publication import (
     CLINICAL_REFERENCE_SOURCES,
     DEFAULT_BATCH_SIZE,
@@ -76,12 +39,48 @@ from process.clinical_reference_publication import (
     _stage_index_name,
     _stage_reference_rows,
 )
+from process.clinical_reference_rows import (
+    NLM_ATTRIBUTION,
+    SNOMED_FSN_TYPE_ID,
+    SNOMED_SYNONYM_TYPE_ID,
+    _area_condition_row,
+    _area_row,
+    _area_treatment_row,
+    _build_clinical_area_rows,
+    _code_type_for_mesh,
+    _code_type_for_snomed,
+    _concept_row,
+    _crosswalk_row,
+    _mesh_clinical_area_root,
+    _relationship_row,
+    _synonym_row,
+)
+from process.clinical_reference_sources import (
+    DEFAULT_CLINICAL_REFERENCE_SOURCES,
+    RESTRICTED_SOURCE_ALIASES,
+    _download_url,
+    _is_cancel_requested,
+    _is_restricted_terminology_enabled,
+    _load_medrt_from_rxclass,
+    _load_product_rxcuis,
+    _raise_if_cancelled,
+    _redact_sensitive_url,
+    _release_current,
+    _rxclass_for_rxcui,
+    _selected_sources,
+    _sha256_file,
+    _umls_download_url,
+)
+from process.clinical_reference_umls_parsers import (
+    _parse_rxnorm,
+    _parse_snomed,
+    _parse_snomed_icd_map,
+)
 from process.control_cancel import ImportCancelledError
 from process.ext.utils import ensure_database
 
 CDC_ICD10CM_URL = (
-    "https://ftp.cdc.gov/pub/Health_Statistics/NCHS/Publications/ICD10CM/2026/"
-    "icd10cm-Code%20Descriptions-2026.zip"
+    "https://ftp.cdc.gov/pub/Health_Statistics/NCHS/Publications/ICD10CM/2026/icd10cm-Code%20Descriptions-2026.zip"
 )
 MESH_DESC_URL = "https://nlmpubs.nlm.nih.gov/projects/mesh/MESH_FILES/xmlmesh/desc2026.gz"
 MESH_SUPP_URL = "https://nlmpubs.nlm.nih.gov/projects/mesh/MESH_FILES/xmlmesh/supp2026.gz"
@@ -142,11 +141,7 @@ def _now() -> datetime.datetime:
 def _normalize_import_id(raw_import_id: str | None) -> str:
     configured_import_id = raw_import_id or os.getenv("HLTHPRT_CLINICAL_REFERENCE_IMPORT_ID")
     if configured_import_id:
-        cleaned_import_id = "".join(
-            character
-            for character in str(configured_import_id)
-            if character.isalnum()
-        )
+        cleaned_import_id = "".join(character for character in str(configured_import_id) if character.isalnum())
         if cleaned_import_id:
             return cleaned_import_id[:32]
     return _now().strftime("%Y%m%d")
@@ -160,11 +155,7 @@ def _build_request(
     force_download: bool,
     run_id: str | None,
 ) -> ClinicalReferenceRequest:
-    source_test_limit = (
-        int(os.getenv("HLTHPRT_CLINICAL_REFERENCE_TEST_LIMIT", "250"))
-        if test_mode
-        else None
-    )
+    source_test_limit = int(os.getenv("HLTHPRT_CLINICAL_REFERENCE_TEST_LIMIT", "250")) if test_mode else None
     return ClinicalReferenceRequest(
         test_mode=test_mode,
         import_suffix=_normalize_import_id(import_id),
@@ -314,9 +305,7 @@ async def _collect_reference_rows(
         collected_rows.merge(_load_snomed_source(request))
     if "medrt" in request.selected_source_names:
         _raise_if_cancelled(request.run_id)
-        concepts, synonyms, relationships = await _load_medrt_from_rxclass(
-            request.test_mode
-        )
+        concepts, synonyms, relationships = await _load_medrt_from_rxclass(request.test_mode)
         collected_rows.merge(
             ClinicalReferenceRows(
                 concept_rows=concepts,
@@ -331,8 +320,7 @@ async def _collect_reference_rows(
 def _index_reference_rows(source_rows: ClinicalReferenceRows) -> ClinicalReferenceIndexes:
     return ClinicalReferenceIndexes(
         concepts_by_identity={
-            (concept_map["code_system"], concept_map["code"]): concept_map
-            for concept_map in source_rows.concept_rows
+            (concept_map["code_system"], concept_map["code"]): concept_map for concept_map in source_rows.concept_rows
         },
         synonyms_by_identity={
             (
@@ -395,6 +383,7 @@ async def import_clinical_reference(
     artifact_root: str | None = None,
     force_download: bool = False,
     run_id: str | None = None,
+    _control_context=None,
 ) -> dict[str, Any]:
     """Load and persist clinical reference relationships."""
     await ensure_database(test_mode)
@@ -407,35 +396,53 @@ async def import_clinical_reference(
         force_download,
         run_id,
     )
-    return await _execute_clinical_reference_import(schema, request)
+    return (
+        await _execute_clinical_reference_import(schema, request, _control_context)
+        if _control_context is not None
+        else await _execute_clinical_reference_import(schema, request)
+    )
 
 
 async def _execute_clinical_reference_import(
     schema: str,
     request: ClinicalReferenceRequest,
+    control_context=None,
 ) -> dict[str, Any]:
-    await _ensure_schema_exists(schema)
-    await _ensure_unified_code_tables(schema)
-    stage_models = await _create_stage_models(
-        schema,
-        request.import_suffix,
-        request.run_id,
-    )
+    """Stage selected clinical references and finish through the configured publication path."""
+    from process import shared_catalog_writer_stage as stage
+
+    source_schema = schema
+    if stage.is_enabled():
+        from process.scoped_catalog_named_publication import attempt_from_context
+        from process.shared_catalog_writer_handoff import require_complete_input
+
+        require_complete_input(request.test_mode)
+        attempt = attempt_from_context(control_context) if control_context is not None else None
+        prepared_handoff = await stage.prior_result(db, schema, request.run_id, {"clinical-reference"}, attempt=attempt)
+        if prepared_handoff is not None:
+            _bind_prepared_result(control_context, prepared_handoff)
+            return prepared_handoff
+        source_schema = stage.working_schema("clinical-reference", request.run_id)
+        await _ensure_schema_exists(source_schema)
+    else:
+        await _ensure_schema_exists(schema)
+        await _ensure_unified_code_tables(schema)
+    stage_models = None
     try:
+        stage_models = await _create_stage_models(source_schema, request.import_suffix, request.run_id)
         source_rows = await _collect_reference_rows(request)
         reference_indexes = _index_reference_rows(source_rows)
         clinical_area_rows = await _stage_reference_rows(
-            schema,
+            source_schema,
             stage_models,
             reference_indexes,
         )
         concept_count = await _catalog_stage_count(
-            schema,
+            source_schema,
             stage_models,
             request.test_mode,
         )
         _raise_if_cancelled(request.run_id)
-        await _publish_reference_stages(schema, stage_models)
         summary_map = _build_import_summary(
             request,
             source_rows,
@@ -443,10 +450,43 @@ async def _execute_clinical_reference_import(
             clinical_area_rows,
             concept_count,
         )
+        if stage.is_enabled():
+            return await _prepare_clinical_writer(schema, request, stage_models, summary_map, control_context)
+        await _publish_reference_stages(schema, stage_models)
         print(f"Clinical reference import done: {summary_map}")
         return summary_map
     finally:
-        await _drop_stage_models(schema, stage_models)
+        if stage_models is not None:
+            await _drop_stage_models(source_schema, stage_models)
+        if source_schema != schema:
+            await db.status(f"DROP SCHEMA IF EXISTS {source_schema} RESTRICT")
+
+
+async def _prepare_clinical_writer(schema, request, stage_models, summary_map, control_context):
+    """Attach the validated clinical tables and counts to the managed run."""
+    from process import shared_catalog_writer_stage as stage
+
+    async def prepared_metrics(_session, _target):
+        """Forward the counts already produced while loading the candidate."""
+        return summary_map
+
+    prepared = await stage.prepare_source(
+        db,
+        schema,
+        request.run_id,
+        {"clinical-reference"},
+        stage_models.stage_by_model,
+        prepared_metrics,
+        context=control_context,
+        source_schema=stage.working_schema("clinical-reference", request.run_id),
+    )
+    _bind_prepared_result(control_context, prepared)
+    return prepared
+
+
+def _bind_prepared_result(context, result):
+    if context is not None:
+        context.setdefault("context", {}).update(control_run_handoff_committed=True, _control_committed_result=result)
 
 
 async def main(
@@ -456,6 +496,7 @@ async def main(
     artifact_root: str | None = None,
     force_download: bool = False,
     run_id: str | None = None,
+    _control_context=None,
 ) -> dict[str, Any]:
     """Run the clinical reference import entry point."""
     await init_db(db)
@@ -467,6 +508,7 @@ async def main(
             artifact_root=artifact_root,
             force_download=force_download,
             run_id=run_id,
+            **({"_control_context": _control_context} if _control_context is not None else {}),
         )
     finally:
         await db.disconnect()

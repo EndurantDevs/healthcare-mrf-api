@@ -319,7 +319,9 @@ async def _copy_composed_family(session, spec, ownership, projections, source_co
         )
 
 
-async def _is_model_projection_equal(session, model_type, left, right, parameters_by_field):
+async def _is_model_projection_equal(
+    session, model_type, left, right, parameters_by_field, *, use_key_difference=False
+):
     """Share the indexed exact-set check with trusted, model-declared projections."""
     from process import reference_family_archive as native
 
@@ -329,6 +331,12 @@ async def _is_model_projection_equal(session, model_type, left, right, parameter
     if not keys:
         raise native.ReferenceFamilyArchiveError("set comparison requires a model primary key")
     join = " AND ".join(f"l.{native._quoted(column.name)}=r.{native._quoted(column.name)}" for column in keys)
+    if use_key_difference:
+        # A UNION source has no index of its own. Compare its narrow keys once, even on a large catalog.
+        names = ", ".join(native._quoted(column.name) for column in keys)
+        unmatched = f"SELECT {names} FROM {right} r EXCEPT SELECT {names} FROM {left} l"
+    else:
+        unmatched = f"SELECT 1 FROM {right} r WHERE NOT EXISTS(SELECT 1 FROM {left} l WHERE {join})"
     fields = []
     for column in table.columns:
         name = native._quoted(column.name)
@@ -343,11 +351,9 @@ async def _is_model_projection_equal(session, model_type, left, right, parameter
     equal = await session.scalar(
         text(
             # A scalar PK probe keeps wide payloads out of hash/sort join storage.
-            # The reverse anti-join checks only keys, so extra right rows still refuse.
             f"SELECT NOT EXISTS(SELECT 1 FROM {left} l WHERE {left_row} "
             f"IS DISTINCT FROM (SELECT {right_row} FROM {right} r WHERE {join})) "
-            f"AND NOT EXISTS(SELECT 1 FROM {right} r "
-            f"WHERE NOT EXISTS(SELECT 1 FROM {left} l WHERE {join}))"
+            f"AND NOT EXISTS({unmatched})"
         ),
         parameters_by_field,
     )

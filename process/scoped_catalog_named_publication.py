@@ -57,7 +57,7 @@ def attempt_from_context(ctx):
     return attempt_by_field
 
 
-async def _run(session, schema, attempt, *, states, lock=True):
+async def _run(session, schema, attempt, *, states, lock=True, importers=IMPORTERS):
     record = (
         (
             await session.execute(
@@ -74,7 +74,7 @@ async def _run(session, schema, attempt, *, states, lock=True):
     if (
         record is None
         or record["engine"] != "healthcare-mrf-api"
-        or record["importer"] not in IMPORTERS
+        or record["importer"] not in importers
         or record["status"] not in states
         or record["error"] is not None
         or (record["progress"] or {}).get("attempt_id") != attempt["attempt_id"]
@@ -124,12 +124,8 @@ async def capture_expected(database, ctx, *, importer, schema):
     return captured_by_field
 
 
-async def _prepare_input(session, importer, schema, payloads):
-    spec = publication.input_spec(importer)
-    if set(payloads) != set(spec.table_names):
-        raise RuntimeError("catalog input family differs")
-    dataset_id = uuid4()
-    stage = await storage.create_stage(session, schema, spec.model_types, dataset_id)
+async def _copy_input_rows(session, stage, spec, payloads):
+    """COPY producer input in bounded batches into its private stage."""
     for model in spec.model_types:
         columns = tuple(model.__table__.columns.keys())
         rows = payloads[model.__tablename__]
@@ -145,8 +141,21 @@ async def _prepare_input(session, importer, schema, payloads):
                 columns=columns,
                 records=records,
             )
+
+
+async def _prepare_input(session, importer, schema, payloads):
+    spec = publication.input_spec(importer)
+    if set(payloads) != set(spec.table_names):
+        raise RuntimeError("catalog input family differs")
+    dataset_id = uuid4()
+    stage = await storage.create_stage(session, schema, spec.model_types, dataset_id)
+    await _copy_input_rows(session, stage, spec, payloads)
     await storage.complete_stage(session, stage, spec.model_types)
     await publication.validate_catalog_semantics(session, spec, stage)
+    from process import shared_catalog_writer_stage as writer_stage
+
+    if writer_stage.is_enabled():
+        await writer_stage.grant_input_to_publisher(session, stage, spec.table_names)
     return {"dataset_id": str(dataset_id), "schema_name": stage}, await storage.table_receipts(
         session, stage, spec.model_types
     )
@@ -329,6 +338,8 @@ async def prepare(database, ctx, *, importer, schema, payloads, options, metrics
 
 async def publish_managed_attempt(session, attempt, settings, *, source_copy):
     """Read the actual managed handoff; command input never supplies tables or publication JSON."""
+    from process import shared_catalog_writer_handoff as writers
+
     request_by_field = {name: getattr(attempt, name) for name in _ATTEMPT_FIELDS}
     run = await _run(
         session,
@@ -336,7 +347,20 @@ async def publish_managed_attempt(session, attempt, settings, *, source_copy):
         request_by_field,
         states=("finalizing", "canceling", "canceled", "succeeded"),
         lock=False,
+        importers=IMPORTERS | writers.IMPORTERS,
     )
+    if run["importer"] in writers.IMPORTERS:
+        handoff = (run["metrics"] or {}).get(METRIC)
+        writers.validate_run(run, handoff)
+        generation = writers.job_generation(handoff)
+        if handoff["schema_name"] != settings.schema or (
+            generation["local_lineage_id"],
+            generation["local_generation"],
+        ) != (attempt.expected_lineage_id, attempt.expected_generation):
+            raise RuntimeError("catalog writer continuation differs")
+        from process.shared_catalog_writer_publication import complete_writer_handoff
+
+        return await complete_writer_handoff(session, run, handoff, settings, source_copy=source_copy)
     handoff = validate_handoff((run["metrics"] or {}).get(METRIC))
     if handoff["schema_name"] != settings.schema or handoff["importer_id"] != run["importer"]:
         raise RuntimeError("catalog continuation source differs")

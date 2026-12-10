@@ -399,7 +399,7 @@ async def test_organization_unbounded_snapshot_restores_company_pushdown(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_clinical_relationship_predicate_and_cached_count(monkeypatch):
+async def test_clinical_relationship_predicate_and_cached_page(monkeypatch):
     monkeypatch.setattr(clinical, "is_restricted_terminology_public_enabled", lambda: False)
     pair_filters = clinical._restricted_pair_filters(
         clinical.relationship_table.c.from_system,
@@ -419,22 +419,19 @@ async def test_clinical_relationship_predicate_and_cached_count(monkeypatch):
     session = _FakeAsyncSession(
         object(),
         [
-            _MappingResult(scalar_value=42),
-            _MappingResult(rows=[]),
-            _MappingResult(rows=[]),
-            _MappingResult(scalar_value=99),
-            _MappingResult(rows=[]),
+            _MappingResult(rows=[{"match_count": 42, "from_system": "TEST"}]),
+            _MappingResult(rows=[{"match_count": 99, "from_system": "TEST"}]),
         ],
     )
     req = SimpleNamespace(args={}, ctx=SimpleNamespace(sa_session=session))
 
     assert json.loads((await clinical.list_relationships(req)).body)["pagination"]["total"] == 42
     assert json.loads((await clinical.list_relationships(req)).body)["pagination"]["total"] == 42
-    assert len(session.executed) == 3
+    assert len(session.executed) == 1
 
     epoch_values[0] = "bbbbbbbbbbbbbbbb"
     assert json.loads((await clinical.list_relationships(req)).body)["pagination"]["total"] == 99
-    assert len(session.executed) == 5
+    assert len(session.executed) == 2
 
 
 def test_plan_benefits_prefix_range_predicate_bounds():

@@ -75,7 +75,20 @@ async def pin_claims_reader(session):
     The share locks last until the read ends, so row security or rules cannot be added meanwhile. pg_class is
     read through the snapshot, which can predate the locks; row_security_active reads the current catalog.
     """
+    from api.provider_profile_snapshot import lock_optional_reader_relations
+    from db.models import CodeCatalog, PricingPrescription, PricingProvider
     from process.reference_family_archive import _lock_family
+
+    # Each complete physical switch moves at least one of these ordinary names.
+    # Lock them before even the transaction-mode or optional-mirror inventory SELECT.
+    await lock_optional_reader_relations(
+        session,
+        (
+            (model.__table__.schema, model.__tablename__)
+            for model in (CodeCatalog, PricingProvider, PricingPrescription)
+        ),
+        nowait=True,
+    )
 
     modes = await session.execute(
         text("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')")
@@ -95,7 +108,7 @@ async def pin_claims_reader(session):
         return None  # Ordinary, uninstalled pricing continues through its existing entrypoint.
     importers = tuple(installed_importers)
     names, columns_json, overlay_tables = _compiled_claims_reader_plan(importers)
-    await _lock_family(session, "mrf", names, "ACCESS SHARE")
+    await _lock_family(session, "mrf", names, "ACCESS SHARE", nowait=True)
     admitted = await session.scalar(
         text(_LOCKED_HEAPS_SQL),
         {"names": list(names), "columns": columns_json},

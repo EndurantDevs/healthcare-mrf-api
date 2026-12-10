@@ -484,10 +484,15 @@ def provider_snapshot_names(schema):
 
 async def lock_reader_relations(session, relation_names):
     """Lock optional names before SELECT can freeze a repeatable-read snapshot."""
-    relations_by_name = {}
     await session.execute(text("SET LOCAL lock_timeout = '250ms'"))
     await session.execute(text("SET LOCAL statement_timeout = '5s'"))
     await session.execute(text("SET LOCAL plan_cache_mode = 'force_custom_plan'"))
+    return await lock_optional_reader_relations(session, relation_names)
+
+
+async def lock_optional_reader_relations(session, relation_names, *, nowait=False):
+    """Acquire named read locks without taking a data snapshot to discover optional tables."""
+    relations_by_name = {}
     relation_names = tuple(sorted(set(relation_names)))
     for schema, name in relation_names:
         if not all(
@@ -501,7 +506,9 @@ async def lock_reader_relations(session, relation_names):
         qualified_names = ", ".join(f'"{schema}"."{name}"' for schema, name in batch)
         try:
             async with session.begin_nested():
-                await session.execute(text(f"LOCK TABLE {qualified_names} IN ACCESS SHARE MODE"))
+                await session.execute(
+                    text(f"LOCK TABLE {qualified_names} IN ACCESS SHARE MODE{' NOWAIT' if nowait else ''}")
+                )
         except DBAPIError as error:
             state = postgres_sqlstate(error)
             is_missing = state in {"42P01", "3F000"}

@@ -58,6 +58,12 @@ The authenticated worker launcher accepts the `scoped-catalog-publisher` role on
 
 The launcher references only the fixed `scoped-catalog-publisher` Secret and service account. Secret keys `dsn`, `schema`, `owner-role`, `reader-roles`, `copy-max-bytes` and `timeout-seconds` provide the corresponding `HLTHPRT_SCOPED_CATALOG_PUBLISHER_*` settings. All six settings are mandatory; there is no application-credential fallback. Reader roles are a JSON string array, native COPY is bounded to at most 2 GiB and the transaction timeout to at most 600 seconds. The protected command accepts only `--run-id`, `--attempt-id`, `--attempt-started-at`, `--node-id`, `--expected-lineage-id` and `--expected-generation`; it derives the importer and complete source-generation vector from the real managed handoff.
 
+### Claims, prescription and clinical writers
+
+Set `HLTHPRT_SHARED_CATALOG_INPUT_OWNER` on acquisition workers to enable private loading schemas for `claims-pricing` (including `claims-procedures`), `drug-claims` and `clinical-reference`. The acquisition and publisher roles both need membership in that input owner role. The publisher also needs membership in the owner roles for the shared dictionary and companion tables. Set its `companion-owner` secret key to the companion table owner. Claims publication also uses the `taxonomy-publication-schema` and `taxonomy-publisher-role` keys for the procedure taxonomy reader.
+
+Run the database migration and configure all affected writers before changing serving table privileges. In this mode a managed, full import publishes its dictionary contribution and companion tables together. A retried finalizer can resume from its persisted handoff after its workspace is gone. Readers keep using the current tables while the publisher builds and validates the replacement. Rollback restores the retained generation if it still matches the published one.
+
 ## Notes
 
 - External websites are import-time dependencies; the API serves local PostgreSQL tables at request time.

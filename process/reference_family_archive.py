@@ -120,6 +120,9 @@ from process.reference_family_dictionary import (
     _ownership_spec as _ownership_spec,
 )
 from process.reference_family_dictionary import (
+    _require_terminal_manual_cutover,
+)
+from process.reference_family_dictionary import (
     _source_model_name as _source_model_name,
 )
 from process.reference_family_dictionary import (
@@ -230,6 +233,7 @@ from process.reference_family_result_generation import (
     _rotate_family_relations as _rotate_family_relations,
 )
 from process.reference_family_source_capture_contract import _validate_source_capture_contract
+from process.reference_family_terminal_rollback import TerminalArchiveRollback, rollback_terminal_archive
 from process.selected_canonical_archive import selected_canonical_archive
 
 logger = logging.getLogger(__name__)
@@ -434,6 +438,7 @@ class ReferenceFamilyIncumbent:
     importer_id: str
     schema_name: str
     relation_oids: tuple[tuple[str, int | None], ...]
+    companion_generation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -448,6 +453,10 @@ class ReferenceFamilyActivationReceipt:
     tables: tuple[ReferenceTableReceipt, ...]
     canonical_publication: Mapping[str, Any] | None = None
     result_generation_authority: Mapping[str, Any] | None = None
+    dictionary_predecessor_schema: str | None = None
+    previous_companion_generation: str | None = None
+    published_companion_generation: str | None = None
+    terminal_rollback: TerminalArchiveRollback | None = None
 
 
 @dataclass(frozen=True)
@@ -491,6 +500,8 @@ class ReferenceFamilyCutoverAuthority:
     source_serving_generation: Mapping[str, Any] | None = None
     roles: object = None
     stage_read_only: bool = False
+    catalog_publication: object = None
+    source_copy: ReferenceFamilySourceCopy | None = None
 
 
 @dataclass(frozen=True)
@@ -4183,7 +4194,12 @@ async def capture_reference_family_incumbent(
                 (name, oid is not None) for name, oid in pairs
             ):
                 raise ReferenceFamilyArchiveError("reference family incumbent changed during capture")
-    return ReferenceFamilyIncumbent(spec.importer_id, schema, pairs)
+    companion_generation = None
+    if spec.importer_id in TERMINAL_CAPTURE_IMPORTERS:
+        from process.reference_family_dictionary import archive_companion_generation
+
+        companion_generation = await archive_companion_generation(session, schema, spec.importer_id)
+    return ReferenceFamilyIncumbent(spec.importer_id, schema, pairs, companion_generation)
 
 
 async def _incumbent_pairs(
@@ -4591,26 +4607,8 @@ async def _complete_validated_stage_activation(
 ) -> tuple[str | None, list[tuple[str, int | None]], Mapping[str, Any] | None]:
     """Rotate, merge MRF canonical rows, and verify the activated relation OIDs."""
 
-    if spec.importer_id == "claims-pricing":
-        incumbent_oids_by_name = dict(expected_incumbent.relation_oids)
-        dictionary_presence_flags = tuple(
-            incumbent_oids_by_name.get(model.__tablename__) is not None for model in _CLAIMS_SCOPED_MODELS
-        )
-        if len(set(dictionary_presence_flags)) != 1:
-            raise ReferenceFamilyArchiveError("claims dictionary predecessor is incomplete")
-        await replace_claims_dictionary_slice(
-            session,
-            incoming_schema=ownership.schema_name,
-            current_schema=expected_incumbent.schema_name if all(dictionary_presence_flags) else None,
-            destination_schema=expected_incumbent.schema_name,
-        )
-    if spec.importer_id == "drug-claims":
-        await apply_reference_dictionary_effects(
-            session,
-            incoming_schema=ownership.schema_name,
-            current_schema=expected_incumbent.schema_name,
-            destination_schema=expected_incumbent.schema_name,
-        )
+    if spec.importer_id in TERMINAL_CAPTURE_IMPORTERS:
+        raise ReferenceFamilyArchiveError("terminal archives require prepared dictionary publication")
     predecessor_schema_name = await _rotate_family_relations(
         session, spec, ownership, expected_incumbent, **({"roles": roles} if spec.importer_id == "nucc" else {})
     )
@@ -4681,6 +4679,13 @@ async def activate_validated_reference_family_stage(
     validated_manifest, validation, spec = _validated_activation_inputs(
         session, ownership, manifest, expected_incumbent, validation_receipt, cutover
     )
+    if spec.importer_id in TERMINAL_CAPTURE_IMPORTERS:
+        from process.reference_family_dictionary import activate_terminal_archive
+
+        await _apply_validated_contribution(session, ownership, expected_incumbent, contribution_effect_receipt)
+        return await activate_terminal_archive(
+            session, spec, ownership, expected_incumbent, validated_manifest, validation, cutover
+        )
     async with _frozen_activation_lock_wait(session, cutover.stage_read_only):
         ownership = await _lock_and_verify_activation(
             session,
@@ -4749,16 +4754,6 @@ async def _validated_reference_publication(session, spec, incumbent, cutover):
         roles=getattr(cutover, "roles", None),
     ):
         yield
-
-
-def _require_terminal_manual_cutover(spec, manifest, cutover):
-    """Terminal history never authorizes an automatic producer-generation cutover."""
-    if spec.importer_id in TERMINAL_CAPTURE_IMPORTERS and (
-        cutover.authority != "manual"
-        or manifest.publication_authority != "manual-only"
-        or manifest.source_serving_generation is not None
-    ):
-        raise ReferenceFamilyArchiveError("terminal reference captures require explicit manual activation")
 
 
 async def _apply_validated_contribution(session, ownership, expected_incumbent, receipt) -> None:
@@ -4953,6 +4948,7 @@ __all__ = [
     "ReferenceTableReceipt",
     "activate_reference_family_stage",
     "activate_validated_reference_family_stage",
+    "rollback_terminal_archive",
     "protected_reference_family_publication",
     "capture_reference_family_incumbent",
     "capture_reference_family_source",

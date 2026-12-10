@@ -146,3 +146,76 @@ async def test_finish_repair_rejects_changed_bindings_without_any_worker(monkeyp
     assert (await workers.guarded_ensure_worker(request))["status"] == "failed"
     api.assert_not_called()
     assert not jobs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("importer", ["claims-pricing", "claims-procedures", "drug-claims", "clinical-reference"])
+async def test_writer_finish_selects_the_persisted_handoff(monkeypatch, importer):
+    from process import shared_catalog_writer_handoff as handoffs
+
+    run = _run("code-sets")
+    original = run["metrics"]["scoped_catalog_handoff"]
+    generation = original["expected_generations"]["code-sets"]
+    run["importer"] = importer
+    run["metrics"]["queue"] = workers._BY_IMPORTER_ROLE[(importer, "start")].queue
+    handoff_by_field = {
+        **{key: original[key] for key in ("run_id", "attempt_id", "attempt_started_at", "schema_name", "node_id")},
+        "contract": handoffs.CONTRACT,
+        "importer_id": importer,
+        "input_schema": handoffs.input_schema(importer, run["run_id"]),
+        "code_generation": generation,
+        "previous_companion_generation": None,
+        "params": {},
+        "metrics": {},
+    }
+    run["metrics"]["scoped_catalog_handoff"] = handoff_by_field
+    _database(monkeypatch, run)
+    _, jobs = _transport(monkeypatch)
+    assert (await workers.guarded_ensure_worker(_repair_request(run)))["status"] == "started"
+    pod = next(iter(jobs.values()))["spec"]["template"]["spec"]
+    assert pod["serviceAccountName"] == launcher.SERVICE_ACCOUNT
+    container = pod["containers"][0]
+    assert parse_attempt(container["args"]).run_id == run["run_id"]
+    keys = {entry["valueFrom"]["secretKeyRef"]["key"] for entry in container["env"]}
+    assert "companion-owner" in keys
+    is_procedure_writer = importer in {"claims-pricing", "claims-procedures"}
+    assert ("taxonomy-publisher-role" in keys) == is_procedure_writer
+    schema_entries = [entry for entry in container["env"] if entry["name"] == "HLTHPRT_DB_SCHEMA"]
+    if is_procedure_writer:
+        assert schema_entries == [
+            {
+                "name": "HLTHPRT_DB_SCHEMA",
+                "valueFrom": {"secretKeyRef": {"name": launcher.SECRET_NAME, "key": "schema", "optional": False}},
+            }
+        ]
+    else:
+        assert not schema_entries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_runless_drug_finish_ensures_the_registered_ordinary_worker(monkeypatch, enabled):
+    monkeypatch.setattr(launcher, "writer_publication_enabled", lambda: enabled)
+    request_by_field = {"importer": "drug-claims", "role": "finish"}
+    expected_response_by_field = {"status": "started"}
+    ensure = Mock(return_value=expected_response_by_field)
+    monkeypatch.setattr(workers, "ensure_worker", ensure)
+    assert await workers.guarded_ensure_worker(request_by_field) == expected_response_by_field
+    ensure.assert_called_once_with(request_by_field)
+
+
+@pytest.mark.asyncio
+async def test_writer_without_prepared_input_uses_acquisition_admission(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_SHARED_CATALOG_INPUT_OWNER", "input_owner")
+    run = _run("code-sets")
+    run.update(importer="drug-claims", status="running", metrics=None, progress=None)
+    _database(monkeypatch, run)
+    admit = AsyncMock(return_value=None)
+    monkeypatch.setattr(workers, "_admit_worker_ensure", admit)
+    expected_response_by_field = {"status": "started"}
+    ensure = Mock(return_value=expected_response_by_field)
+    monkeypatch.setattr(workers, "ensure_worker", ensure)
+    request_by_field = {"importer": run["importer"], "run_id": run["run_id"], "role": "start", "status": "running"}
+    assert await workers.guarded_ensure_worker(request_by_field) == expected_response_by_field
+    assert admit.await_args.kwargs["run_id"] == run["run_id"]
+    assert ensure.call_args.args[0]["role"] == "start"

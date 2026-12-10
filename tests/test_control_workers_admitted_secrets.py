@@ -107,6 +107,34 @@ def _admitted(request, recorded):
     return admitted
 
 
+def test_named_taxonomy_job_scopes_publisher_to_its_one_admitted_queue_entry(monkeypatch):
+    worker_class = "process.NUCC"
+    setting = "HLTHPRT_NUCC_PUBLICATION_DSN"
+    selector_by_field = {
+        "name": setting,
+        "secretName": "taxonomy-worker",
+        "key": "connection",
+        "workerClasses": [worker_class],
+        "importers": ["nucc"],
+    }
+    monkeypatch.setenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON", json.dumps([selector_by_field]))
+    monkeypatch.setenv("HLTHPRT_NUCC_NAMED_PUBLICATION", "true")
+    monkeypatch.setenv("HLTHPRT_SOURCE_PROFILE_ROLE_POLICY_FILE", "/readonly/roles.json")
+    request, recorded = _coordinates("nucc")
+    spec = workers._BY_WORKER_CLASS[worker_class]
+    environment, _ = workers._worker_job_environment(spec, _admitted(request, recorded))
+    environment_by_name = {entry["name"]: entry for entry in environment}
+    assert environment_by_name[setting]["valueFrom"]["secretKeyRef"] == {"name": "taxonomy-worker", "key": "connection"}
+    assert environment_by_name["HLTHPRT_WORKER_ONCE_TARGET_JOB_ID"]["value"] == recorded["metrics"]["job_id"]
+    assert environment_by_name["HLTHPRT_SOURCE_PROFILE_ROLE_POLICY_FILE"]["value"] == "/readonly/roles.json"
+    assert workers._worker_command("python", spec)[-2:] == ["worker-once", worker_class]
+    with pytest.raises(ValueError, match="admitted job"):
+        workers._worker_job_environment(spec, request)
+    with pytest.raises(ValueError, match="identity changed"):
+        workers._worker_job_environment(spec, _admitted({**request, "job_id": "unrelated"}, recorded))
+    assert workers._worker_job_secret_env("process.Geo", launch_request=request) == []
+
+
 def _drifted_request(request, recorded, drift):
     """Keep each request mutation independent of the recorded admission identity."""
     if drift in {"raw", "json_proof"}:

@@ -32,6 +32,7 @@ class MsDrgManualSource:
     list_url: str
     release: str
     catalog_rows: list[MsDrgCatalogRow]
+    edition_codes: frozenset[str]
 
 
 @dataclass

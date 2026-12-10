@@ -60,6 +60,7 @@ _HANDOFF_MODULES = {
     "process.nucc",
     "process.code_sets",
     "process.ms_drg",
+    "process.clinical_reference",
 } | _SOURCE_PROFILE_IMPORTERS_BY_MODULE.keys()
 logger = logging.getLogger(__name__)
 
@@ -502,7 +503,7 @@ def _has_unknown_native_commit(ctx, target_module):
         and context.get("nucc_native_commit_unknown") is True
         or target_module in _SOURCE_PROFILE_IMPORTERS_BY_MODULE
         and context.get("source_profile_commit_unknown") is True
-        or target_module in {"process.code_sets", "process.ms_drg"}
+        or target_module in {"process.code_sets", "process.ms_drg", "process.clinical_reference"}
         and context.get("scoped_catalog_commit_unknown") is True
     )
 
@@ -624,7 +625,9 @@ def _where_no_profile_handoff(stmt):
             ImportRun.metrics["source_profile_handoff"].as_string().is_(None),
         ),
         or_(
-            ImportRun.importer.not_in(("code-sets", "ms-drg")),
+            ImportRun.importer.not_in(
+                ("code-sets", "ms-drg", "claims-pricing", "claims-procedures", "drug-claims", "clinical-reference")
+            ),
             ImportRun.metrics["scoped_catalog_handoff"].as_string().is_(None),
         ),
         or_(

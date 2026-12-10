@@ -112,7 +112,254 @@ async def _validate_claims_procedures(session, schema, catalog, crosswalk):
         raise native.ReferenceFamilyArchiveError("claims procedure crosswalk closure is missing")
 
 
-async def replace_claims_dictionary_slice(session, *, incoming_schema, current_schema, destination_schema):
+async def prepare_archive_dictionary(
+    session,
+    importer,
+    *,
+    incoming_schema,
+    current_schema,
+    destination_schema,
+    catalog_publication,
+    source_copy,
+    rollback=False,
+):
+    """Build and check the two shared dictionary heaps without mutating serving rows."""
+    from process import reference_family_archive as native
+    from process.scoped_catalog_publication import CatalogPublicationPolicy
+    from process.shared_catalog_writer import finish_catalog_copy, prepare_catalog_copy
+
+    if not isinstance(catalog_publication, CatalogPublicationPolicy) or not isinstance(
+        source_copy, native.ReferenceFamilySourceCopy
+    ):
+        raise native.ReferenceFamilyArchiveError(
+            "archive dictionary publication requires configured grants and bounded COPY"
+        )
+    if importer not in ("claims-pricing", "drug-claims") or catalog_publication.schema != destination_schema:
+        raise native.ReferenceFamilyArchiveError("archive dictionary publication scope differs")
+    if rollback and current_schema is None:
+        raise native.ReferenceFamilyArchiveError("reference dictionary rollback scope is invalid")
+    candidate = await prepare_catalog_copy(
+        session, destination_schema, (models.CodeCatalog, models.CodeCrosswalk), catalog_publication, source_copy
+    )
+    await _lock_reference_dictionary(session, destination_schema)
+    schemas_by_input = dict(
+        incoming_schema=incoming_schema,
+        current_schema=current_schema,
+        destination_schema=destination_schema,
+        candidate_schema=candidate.schema,
+    )
+    if importer == "claims-pricing":
+        await _replace_claims_slice(session, **schemas_by_input)
+    else:
+        await _apply_drug_effects(session, **schemas_by_input, rollback=rollback)
+    await finish_catalog_copy(session, candidate)
+    return candidate
+
+
+def _require_terminal_manual_cutover(spec, manifest, cutover):
+    """Terminal history never authorizes an automatic producer-generation cutover."""
+    from process import reference_family_archive as native
+
+    if spec.importer_id in native.TERMINAL_CAPTURE_IMPORTERS and (
+        cutover.authority != "manual"
+        or manifest.publication_authority != "manual-only"
+        or manifest.source_serving_generation is not None
+    ):
+        raise native.ReferenceFamilyArchiveError("terminal reference captures require explicit manual activation")
+
+
+async def archive_companion_generation(session, schema, importer):
+    """Read the installed logical slot when the archive target supports coordinated writers."""
+    from process import reference_family_archive as native
+    from process.shared_catalog_writer_handoff import companion_generation
+
+    if await native._relation_oid(session, schema, "catalog_writer_generation") is None:
+        return None
+    return await companion_generation(session, schema, importer)
+
+
+async def _advance_archive_companions(session, incumbent, publication_id):
+    """Compare the captured target generation before a protected terminal archive swap."""
+    from process import reference_family_archive as native
+    from process.shared_catalog_writer_publication import _set_companion_generation
+
+    schema = incumbent.schema_name
+    if await native._relation_oid(session, schema, "catalog_writer_generation") is None:
+        if incumbent.companion_generation is not None:
+            raise native.ReferenceFamilyArchiveError("archive companion generation is unavailable")
+        return None
+    published = str(publication_id)
+    await _set_companion_generation(session, schema, incumbent.importer_id, incumbent.companion_generation, published)
+    return published
+
+
+def _current_mirror_schema(importer, live, installed_names):
+    from process import reference_family_archive as native
+
+    if importer != "claims-pricing":
+        return live
+    mirror_names = {model.__tablename__ for model in _CLAIMS_SCOPED_MODELS}
+    if not mirror_names.intersection(installed_names):
+        return None
+    if not mirror_names.issubset(installed_names):
+        raise native.ReferenceFamilyArchiveError("claims dictionary predecessor is incomplete")
+    return live
+
+
+async def grant_claims_taxonomy_inputs(session, stage_schema, live_schema):
+    """Grant the configured taxonomy builder access to its two staged claims inputs."""
+    from process import reference_family_archive as native
+    from process.procedure_taxonomy_signals import procedure_taxonomy_publisher_role
+    from process.scoped_catalog_named_storage import qualified
+
+    reader = procedure_taxonomy_publisher_role(live_schema)
+    if reader:
+        tables = ", ".join(qualified(stage_schema, name) for name in ("pricing_provider", "pricing_provider_procedure"))
+        await session.execute(text(f"GRANT SELECT ON TABLE {tables} TO {native._quoted(reader)}"))
+
+
+async def _prepare_companion_grants(session, spec, stage, live, predecessor, policy):
+    """Prepare native owner and SELECT grants on privately loaded archive tables before publication."""
+    from process import reference_family_archive as native
+    from process import scoped_catalog_named_storage as storage
+
+    if predecessor:
+        await native.create_model_family_predecessor_schema(session, spec.importer_id, predecessor)
+    readers = ", ".join(native._quoted(reader) for reader in policy.reader_roles)
+    if policy.companion_owner is not None:
+        owner = native._quoted(policy.companion_owner)
+        await session.execute(text(f"GRANT CREATE ON SCHEMA {native._quoted(stage)} TO {owner}"))
+        await storage.grant_read_access(
+            session, stage, spec.table_names, replace(policy, owner_role=policy.companion_owner)
+        )
+        await session.execute(text(f"REVOKE CREATE ON SCHEMA {native._quoted(stage)} FROM {owner}"))
+    else:
+        if await native._relation_oid(session, live, "catalog_writer_generation") is not None:
+            raise native.ReferenceFamilyArchiveError("archive publication requires the configured companion owner")
+        stage_tables = ", ".join(storage.qualified(stage, name) for name in spec.table_names)
+        await session.execute(text(f"GRANT SELECT ON TABLE {stage_tables} TO {readers}"))
+    if spec.importer_id == "claims-pricing":
+        await grant_claims_taxonomy_inputs(session, stage, live)
+    await session.execute(text(f"GRANT USAGE ON SCHEMA {native._quoted(live)} TO {readers}"))
+    if predecessor:
+        from process.reference_family_terminal_rollback import grant_retained_usage
+
+        await grant_retained_usage(session, predecessor, policy, spec.importer_id)
+
+
+async def _exchange_archive_companions(session, spec, stage, live, predecessor, installed_names):
+    from process import reference_family_archive as native
+    from process.scoped_catalog_named_storage import qualified
+
+    for name in spec.table_names:
+        if name in installed_names:
+            await session.execute(text(f"ALTER TABLE {qualified(live, name)} SET SCHEMA {native._quoted(predecessor)}"))
+        await session.execute(text(f"ALTER TABLE {qualified(stage, name)} SET SCHEMA {native._quoted(live)}"))
+    await session.execute(text(f"DROP SCHEMA {native._quoted(stage)} RESTRICT"))
+
+
+async def activate_terminal_archive(session, spec, ownership, incumbent, manifest, validation, cutover):
+    """Prepare dictionary changes and atomically swap them with the already loaded archive tables."""
+    from process import reference_family_archive as native
+    from process.reference_family_terminal_rollback import publish_with_rollback, require_managed_generations
+
+    live = incumbent.schema_name
+    installed_names = tuple(name for name, installed in incumbent.relation_oids if installed is not None)
+    if installed_names:
+        await native._lock_family(session, live, tuple(sorted(installed_names)), "SHARE", nowait=True)
+    await native._lock_family(session, ownership.schema_name, tuple(sorted(spec.archive_names)), "SHARE", nowait=True)
+    ownership = await native.verify_reference_family_stage_ownership(session, ownership)
+    await native._verify_incumbent(session, incumbent)
+    candidate = await prepare_archive_dictionary(
+        session,
+        spec.importer_id,
+        incoming_schema=ownership.schema_name,
+        current_schema=_current_mirror_schema(spec.importer_id, live, installed_names),
+        destination_schema=live,
+        catalog_publication=cutover.catalog_publication,
+        source_copy=cutover.source_copy,
+    )
+    await require_managed_generations(session, candidate, cutover.catalog_publication)
+    predecessor = native.reference_family_predecessor_schema(ownership.dataset_id) if installed_names else None
+    await _prepare_companion_grants(
+        session, spec, ownership.schema_name, live, predecessor, cutover.catalog_publication
+    )
+
+    async def swap_companions():
+        """Move the completely locked family without copying its data."""
+        await _exchange_archive_companions(session, spec, ownership.schema_name, live, predecessor, installed_names)
+
+    # Both sides must be available before the first move; pinned source and destination readers keep serving between retries.
+    families = ((ownership.schema_name, spec.table_names),)
+    if installed_names:
+        families += ((live, installed_names),)
+    published = await _advance_archive_companions(session, incumbent, ownership.dataset_id)
+    if spec.importer_id == "claims-pricing":
+        from process.procedure_taxonomy_signals import mark_procedure_taxonomy_inputs_changed
+
+        await mark_procedure_taxonomy_inputs_changed(live, lambda statement: session.execute(text(statement)))
+    retained, rollback = await publish_with_rollback(
+        session, candidate, installed_names, published, families, swap_companions
+    )
+    return native.ReferenceFamilyActivationReceipt(
+        spec.importer_id,
+        manifest.source_metadata_sha256,
+        ownership.relation_oids,
+        incumbent.relation_oids,
+        predecessor,
+        validation.tables,
+        dictionary_predecessor_schema=retained,
+        previous_companion_generation=incumbent.companion_generation,
+        published_companion_generation=published,
+        terminal_rollback=rollback,
+    )
+
+
+async def replace_claims_dictionary_slice(
+    session, *, incoming_schema, current_schema, destination_schema, catalog_publication=None, source_copy=None
+):
+    """Apply a retained claims slice through an isolated dictionary copy and a short table swap."""
+    from process.shared_catalog_writer import activate_catalog_copy
+
+    candidate = await prepare_archive_dictionary(
+        session,
+        "claims-pricing",
+        incoming_schema=incoming_schema,
+        current_schema=current_schema,
+        destination_schema=destination_schema,
+        catalog_publication=catalog_publication,
+        source_copy=source_copy,
+    )
+    return await activate_catalog_copy(session, candidate)
+
+
+async def apply_reference_dictionary_effects(
+    session,
+    *,
+    incoming_schema,
+    current_schema,
+    destination_schema="mrf",
+    rollback=False,
+    catalog_publication=None,
+    source_copy=None,
+):
+    """Publish or restore the exact drug dictionary effects without writing through serving names."""
+    from process.shared_catalog_writer import activate_catalog_copy
+
+    candidate = await prepare_archive_dictionary(
+        session,
+        "drug-claims",
+        incoming_schema=incoming_schema,
+        current_schema=current_schema,
+        destination_schema=destination_schema,
+        rollback=rollback,
+        catalog_publication=catalog_publication,
+        source_copy=source_copy,
+    )
+    return await activate_catalog_copy(session, candidate)
+
+
+async def _replace_claims_slice(session, *, incoming_schema, current_schema, destination_schema, candidate_schema):
     """CAS an exact owned slice while preserving every unrelated key and payload."""
     from process import reference_family_archive as native
 
@@ -120,7 +367,6 @@ async def replace_claims_dictionary_slice(session, *, incoming_schema, current_s
     incoming_schema = native._schema_name(incoming_schema)
     destination_schema = native._schema_name(destination_schema)
     current_schema = None if current_schema is None else native._schema_name(current_schema)
-    await _lock_reference_dictionary(session, destination_schema)
     await native.validate_claims_dictionary_closure(session, incoming_schema)
     for model in _CLAIMS_SCOPED_MODELS:
         live = f"{native._quoted(destination_schema)}.{native._quoted(model.__source_table__)}"
@@ -151,9 +397,9 @@ async def replace_claims_dictionary_slice(session, *, incoming_schema, current_s
             {"source": _CLAIMS_DICTIONARY_SOURCE},
         ):
             raise native.ReferenceFamilyArchiveError("claims dictionary key belongs to another source")
-    # Validate both collision sets before the first shared mutation.
+    # Both collision sets must pass before changing either private table.
     for model in _CLAIMS_SCOPED_MODELS:
-        live = f"{native._quoted(destination_schema)}.{native._quoted(model.__source_table__)}"
+        live = f"{native._quoted(candidate_schema)}.{native._quoted(model.__source_table__)}"
         incoming = f"{native._quoted(incoming_schema)}.{native._quoted(model.__tablename__)}"
         columns = ",".join(native._quoted(column.name) for column in model.__table__.columns)
         await session.execute(text(f"DELETE FROM {live} WHERE source=:source"), {"source": _CLAIMS_DICTIONARY_SOURCE})
@@ -161,7 +407,7 @@ async def replace_claims_dictionary_slice(session, *, incoming_schema, current_s
         if not await native._is_model_table_equal(
             session,
             model,
-            left_schema=destination_schema,
+            left_schema=candidate_schema,
             left_name=model.__source_table__,
             right_schema=incoming_schema,
             right_name=model.__tablename__,
@@ -559,7 +805,7 @@ async def _lock_reference_dictionary(session, schema_name):
     native._require_transaction(session)
     schema_name = native._schema_name(schema_name)
     names = ("code_catalog", "code_crosswalk")
-    await native._lock_family(session, schema_name, names, "SHARE ROW EXCLUSIVE", nowait=True)
+    await native._lock_family(session, schema_name, names, "SHARE", nowait=True)
     addresses = tuple([await native._relation_oid(session, schema_name, name) for name in names])
     if any(address is None for address in addresses):
         raise native.ReferenceFamilyArchiveError("claims shared dictionary is unavailable")
@@ -736,8 +982,8 @@ async def validate_reference_dictionary_effects(session, ownership, *, destinati
             raise native.ReferenceFamilyArchiveError("reference dictionary effect closure differs")
 
 
-async def apply_reference_dictionary_effects(
-    session, *, incoming_schema, current_schema, destination_schema="mrf", rollback=False
+async def _apply_drug_effects(
+    session, *, incoming_schema, current_schema, destination_schema, candidate_schema, rollback=False
 ):
     """CAS all exact key preimages, then publish or restore in the owning transaction."""
     from process import reference_family_archive as native
@@ -748,7 +994,6 @@ async def apply_reference_dictionary_effects(
     current_schema = None if current_schema is None else native._schema_name(current_schema)
     if rollback and current_schema is None:
         raise native.ReferenceFamilyArchiveError("reference dictionary rollback scope is invalid")
-    await _lock_reference_dictionary(session, destination_schema)
     for mirror, effect in zip(_DRUG_SCOPED_MODELS, _DRUG_EFFECT_MODELS, strict=True):
         effects = f"{native._quoted(incoming_schema)}.{native._quoted(effect.__tablename__)}"
         live = f"{native._quoted(destination_schema)}.{native._quoted(mirror.__source_table__)}"
@@ -773,7 +1018,7 @@ async def apply_reference_dictionary_effects(
             raise native.ReferenceFamilyArchiveError("reference dictionary rollback key changed")
     for mirror, effect in zip(_DRUG_SCOPED_MODELS, _DRUG_EFFECT_MODELS, strict=True):
         await _write_dictionary_effects(
-            session, mirror, effect, incoming_schema, current_schema, destination_schema, rollback
+            session, mirror, effect, incoming_schema, current_schema, candidate_schema, rollback
         )
 
 

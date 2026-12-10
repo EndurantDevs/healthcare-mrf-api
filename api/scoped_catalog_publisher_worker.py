@@ -14,9 +14,11 @@ from sqlalchemy import text
 
 from process import scoped_catalog_named_generation as generations
 from process import scoped_catalog_named_publication as publication
+from process import shared_catalog_writer_handoff as writers
 from process.control_lifecycle import acquire_control_run_worker_action_lock
 from process.scoped_catalog_publisher import PREFIX
 from process.scoped_catalog_retention import canonical_metadata
+from process.shared_catalog_writer_stage import is_enabled as writer_publication_enabled
 
 ROLE = "scoped-catalog-publisher"
 SECRET_NAME = "scoped-catalog-publisher"
@@ -28,9 +30,16 @@ _IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}\Z")
 
 def is_publisher_request(request):
     """Route pending catalog repairs away from ordinary acquisition workers."""
-    return request.get("role") == ROLE or (
-        request.get("importer") in publication.IMPORTERS
-        and (request.get("role") == "finish" or request.get("status") in {"finalizing", "canceling"})
+    importer = request.get("importer")
+    is_continuation = request.get("role") == "finish" or request.get("status") in {"finalizing", "canceling"}
+    return (
+        request.get("role") == ROLE
+        or (importer in publication.IMPORTERS and is_continuation)
+        or (
+            importer in writers.IMPORTERS
+            and bool(request.get("run_id"))
+            and (is_continuation or writer_publication_enabled())
+        )
     )
 
 
@@ -38,7 +47,7 @@ def selected_spec(spec, request):
     """Validate the fixed role and logical attempt selectors before choosing a worker."""
     if (
         request.get("role") != ROLE
-        or request.get("importer") not in publication.IMPORTERS
+        or request.get("importer") not in publication.IMPORTERS | writers.IMPORTERS
         or request.get("status") not in {"finalizing", "canceling"}
         or set(request) - _FIELDS
         or any(type(request.get(key)) is not str or not 0 < len(request[key]) <= 128 for key in SELECTORS[:-1])
@@ -86,6 +95,25 @@ def _bind_repair_request(request, run, handoff, expected):
     request.update(selected_by_field)
 
 
+def _handoff_and_generation(run):
+    stored = (run["metrics"] or {}).get(publication.METRIC)
+    if run["importer"] in writers.IMPORTERS:
+        writers.validate_run(run, stored)
+        return stored, writers.job_generation(stored)
+    handoff = publication.validate_handoff(stored)
+    digest = publication.digest(
+        {
+            "importer": run["importer"],
+            "params": run["params"],
+            "options": {"include_relationships": handoff["include_relationships"], "test_mode": False},
+            "metrics": handoff["metrics"],
+        }
+    )
+    if digest != handoff["source_contract_sha256"]:
+        raise ValueError("catalog publisher attempt changed")
+    return handoff, generations.logical_generation(handoff["expected_generations"][run["importer"]])
+
+
 async def _admit(connection, request, schema, *, is_repair=False):
     """Lock and validate the persisted managed attempt before its publisher can start."""
     from process.scoped_catalog_named_storage import qualified
@@ -101,13 +129,19 @@ async def _admit(connection, request, schema, *, is_repair=False):
         raise ValueError("catalog publisher run is unavailable")
     run_record = run_records[0]
     run = dict(run_record._mapping) if hasattr(run_record, "_mapping") else dict(run_record)
-    for name in ("progress", "metrics", "params"):
+    for name in ("metrics", "progress", "params"):
+        if is_repair and run["importer"] in writers.IMPORTERS and run.get(name) is None:
+            run[name] = {}
         if type(run.get(name)) is str and len(run[name]) <= 262144:
             run[name] = json.loads(run[name])
         if type(run.get(name)) is not dict:
             raise ValueError("catalog publisher run content is unavailable")
-    handoff = publication.validate_handoff((run["metrics"] or {}).get(publication.METRIC))
-    expected = generations.logical_generation(handoff["expected_generations"][run["importer"]])
+    stored = run["metrics"].get(publication.METRIC)
+    if is_repair and run["importer"] in writers.IMPORTERS and stored is None:
+        if request.get("importer") != run["importer"]:
+            raise ValueError("catalog acquisition producer differs")
+        return "ordinary"
+    handoff, expected = _handoff_and_generation(run)
     if is_repair:
         _bind_repair_request(request, run, handoff, expected)
     if (
@@ -120,15 +154,6 @@ async def _admit(connection, request, schema, *, is_repair=False):
         or any((run["progress"] or {}).get(key) != request[key] for key in ("attempt_id", "attempt_started_at"))
         or (expected["local_lineage_id"], expected["local_generation"])
         != (request["expected_lineage_id"], request["expected_generation"])
-        or publication.digest(
-            {
-                "importer": run["importer"],
-                "params": run["params"],
-                "options": {"include_relationships": handoff["include_relationships"], "test_mode": False},
-                "metrics": handoff["metrics"],
-            }
-        )
-        != handoff["source_contract_sha256"]
     ):
         raise ValueError("catalog publisher attempt changed")
     if run["status"] in {"succeeded", "canceled"} and run["finished_at"] is not None:
@@ -146,6 +171,31 @@ async def _admit(connection, request, schema, *, is_repair=False):
     return None
 
 
+def _publisher_environment(request):
+    """Expose the exact settings required by this producer."""
+    keys = ("DSN", "SCHEMA", "OWNER_ROLE", "READER_ROLES", "COPY_MAX_BYTES", "TIMEOUT_SECONDS")
+    secret_key_by_name = {PREFIX + key: key.lower().replace("_", "-") for key in keys}
+    if request["importer"] in writers.IMPORTERS:
+        secret_key_by_name[PREFIX + "COMPANION_OWNER"] = "companion-owner"
+    if request["importer"] in {"claims-pricing", "claims-procedures"}:
+        secret_key_by_name["HLTHPRT_DB_SCHEMA"] = "schema"
+        secret_key_by_name["HLTHPRT_PRICING_TAXONOMY_PUBLICATION_SCHEMA"] = "taxonomy-publication-schema"
+        secret_key_by_name["HLTHPRT_PRICING_TAXONOMY_PUBLISHER_ROLE"] = "taxonomy-publisher-role"
+    return [
+        {
+            "name": name,
+            "valueFrom": {
+                "secretKeyRef": {
+                    "name": SECRET_NAME,
+                    "key": key,
+                    "optional": False,
+                }
+            },
+        }
+        for name, key in secret_key_by_name.items()
+    ]
+
+
 def manifest(spec, request, image):
     """Build one isolated Job with immutable code and only dedicated publisher Secret references."""
     from api import control_workers as workers
@@ -155,20 +205,6 @@ def manifest(spec, request, image):
     arguments = []
     for key in SELECTORS:
         arguments.extend(("--" + key.replace("_", "-"), str(request[key])))
-    keys = ("DSN", "SCHEMA", "OWNER_ROLE", "READER_ROLES", "COPY_MAX_BYTES", "TIMEOUT_SECONDS")
-    environment_list = [
-        {
-            "name": PREFIX + key,
-            "valueFrom": {
-                "secretKeyRef": {
-                    "name": SECRET_NAME,
-                    "key": key.lower().replace("_", "-"),
-                    "optional": False,
-                }
-            },
-        }
-        for key in keys
-    ]
     container_by_field = {
         "name": "worker",
         "image": image,
@@ -176,7 +212,7 @@ def manifest(spec, request, image):
         "workingDir": "/opt",
         "command": [workers._worker_python(), "-m", "process.scoped_catalog_publisher"],
         "args": arguments,
-        "env": environment_list,
+        "env": _publisher_environment(request),
         "securityContext": workers._worker_job_container_security_context(),
     }
     if resource_profile_map := workers._worker_job_resources(spec, request):
@@ -361,8 +397,11 @@ def stop_publisher(run):
     if run.get("status") != "finalizing" or workers._launcher_mode() != "kubernetes":
         return {"deleted": 0}
     try:
-        handoff = publication.validate_handoff((run["metrics"] or {}).get(publication.METRIC))
-        generation = generations.logical_generation(handoff["expected_generations"][run["importer"]])
+        if run["importer"] in writers.IMPORTERS:
+            handoff, generation = _handoff_and_generation(run)
+        else:
+            handoff = publication.validate_handoff((run["metrics"] or {}).get(publication.METRIC))
+            generation = generations.logical_generation(handoff["expected_generations"][run["importer"]])
         request_by_field = {
             "role": ROLE,
             "status": "finalizing",
@@ -413,6 +452,18 @@ async def guarded_ensure(request):
         async with workers.db.acquire() as connection:
             await acquire_control_run_worker_action_lock(connection, request["run_id"])
             terminal = await _admit(connection, request, str(ImportRun.__table__.schema), is_repair=is_repair)
+            if terminal == "ordinary":
+                specs = workers._resolve_specs(request)
+                if not specs or any(request["importer"] not in spec.importers or spec.role == ROLE for spec in specs):
+                    raise ValueError("catalog acquisition worker differs")
+                failure = await workers._admit_worker_ensure(
+                    request, run_id=request["run_id"], importer=request["importer"], selected_specs=specs
+                )
+                if failure is not None:
+                    return failure
+                return await workers._await_worker_launch(
+                    asyncio.create_task(asyncio.to_thread(workers.ensure_worker, request))
+                )
             spec = selected_spec(workers._BY_IMPORTER_ROLE[(request.get("importer"), "start")], request)
             if terminal is not None:
                 item_by_field = {

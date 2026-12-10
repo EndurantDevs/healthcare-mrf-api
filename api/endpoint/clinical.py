@@ -12,7 +12,7 @@ from urllib.parse import unquote
 
 import sanic.exceptions
 from sanic import Blueprint, response
-from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy import and_, func, literal, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.code_systems import (
@@ -45,8 +45,8 @@ area_condition_table = ClinicalAreaCondition.__table__
 area_treatment_table = ClinicalAreaTreatment.__table__
 
 MAX_LIMIT = 200
-_RELATIONSHIP_COUNT_CACHE: OrderedDict[tuple, tuple[float, int]] = OrderedDict()
-_RELATIONSHIP_COUNT_CACHE_MAX_KEYS = 256
+_RELATIONSHIP_PAGE_CACHE: OrderedDict[tuple, tuple[float, tuple[int, list[dict]]]] = OrderedDict()
+_RELATIONSHIP_PAGE_CACHE_MAX_KEYS = 256
 _DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS = 3600.0
 
 
@@ -74,18 +74,22 @@ def _relationship_count_bind_id(session) -> int | None:
     return id(resolved_bind)
 
 
-async def _cached_relationship_count(
-    session,
-    count_query,
-    *,
-    from_system: str,
-    from_code: str,
-    to_system: str,
-    to_code: str,
-    relationship: str,
-) -> int:
+async def _read_relationship_page(session, count_query, page_query) -> tuple[int, list[dict]]:
+    """One statement returns a consistent total even when the requested page is empty."""
+    count = count_query.subquery()
+    items = page_query.subquery()
+    query = select(count.c.match_count, items).select_from(count.outerjoin(items, true()))
+    rows = [_row_to_dict(row) for row in await session.execute(query)]
+    total = int(rows[0]["match_count"])
+    for row in rows:
+        del row["match_count"]
+    return total, [_json_safe_row(row) for row in rows if row["from_system"] is not None]
+
+
+async def _relationship_page(session, count_query, page_query, pagination, *, filter_key) -> tuple[int, list[dict]]:
+    """Cache the count and rows together so a physical switch cannot mix two editions."""
     ttl = _relationship_count_cache_ttl()
-    bind_id = _relationship_count_bind_id(session) if ttl > 0 and not from_code and not to_code else None
+    bind_id = _relationship_count_bind_id(session) if ttl > 0 and filter_key is not None else None
     cache_key: tuple | None = None
     if bind_id is not None:
         codes_epoch = await get_domain_serving_epoch(session, "codes")
@@ -93,25 +97,24 @@ async def _cached_relationship_count(
             bind_id,
             codes_epoch,
             is_restricted_terminology_public_enabled(),
-            from_system,
-            to_system,
-            relationship,
+            filter_key,
+            pagination.limit,
+            pagination.offset,
         )
-        cached = _RELATIONSHIP_COUNT_CACHE.get(cache_key)
+        cached = _RELATIONSHIP_PAGE_CACHE.get(cache_key)
         if cached is not None:
-            expires_at, cached_total = cached
+            expires_at, cached_page = cached
             if time.monotonic() < expires_at:
-                _RELATIONSHIP_COUNT_CACHE.move_to_end(cache_key)
-                return cached_total
-            _RELATIONSHIP_COUNT_CACHE.pop(cache_key, None)
-    count_result = await session.execute(count_query)
-    total = int(count_result.scalar() or 0)
+                _RELATIONSHIP_PAGE_CACHE.move_to_end(cache_key)
+                return cached_page
+            _RELATIONSHIP_PAGE_CACHE.pop(cache_key, None)
+    page = await _read_relationship_page(session, count_query, page_query)
     if cache_key is not None:
-        _RELATIONSHIP_COUNT_CACHE[cache_key] = (time.monotonic() + ttl, total)
-        _RELATIONSHIP_COUNT_CACHE.move_to_end(cache_key)
-        while len(_RELATIONSHIP_COUNT_CACHE) > _RELATIONSHIP_COUNT_CACHE_MAX_KEYS:
-            _RELATIONSHIP_COUNT_CACHE.popitem(last=False)
-    return total
+        _RELATIONSHIP_PAGE_CACHE[cache_key] = (time.monotonic() + ttl, page)
+        _RELATIONSHIP_PAGE_CACHE.move_to_end(cache_key)
+        while len(_RELATIONSHIP_PAGE_CACHE) > _RELATIONSHIP_PAGE_CACHE_MAX_KEYS:
+            _RELATIONSHIP_PAGE_CACHE.popitem(last=False)
+    return page
 
 
 def _session(request):
@@ -574,24 +577,21 @@ async def list_relationships(request):
     if relationship:
         filters.append(relationship_table.c.relationship == relationship)
     where_clause = and_(*filters) if filters else None
-    count_query = select(func.count()).select_from(relationship_table)
+    count_query = select(func.count().label("match_count")).select_from(relationship_table)
     query = select(relationship_table).limit(pagination.limit).offset(pagination.offset)
     if where_clause is not None:
         count_query = count_query.where(where_clause)
         query = query.where(where_clause)
-    total = await _cached_relationship_count(
+    total, relationships = await _relationship_page(
         session,
         count_query,
-        from_system=from_system,
-        from_code=from_code,
-        to_system=to_system,
-        to_code=to_code,
-        relationship=relationship,
+        query,
+        pagination,
+        filter_key=None if from_code or to_code else (from_system, to_system, relationship),
     )
-    relationship_rows = await session.execute(query)
     return response.json(
         {
-            "items": [_json_safe_row(_row_to_dict(relationship_row)) for relationship_row in relationship_rows],
+            "items": relationships,
             "pagination": {
                 "total": total,
                 "limit": pagination.limit,

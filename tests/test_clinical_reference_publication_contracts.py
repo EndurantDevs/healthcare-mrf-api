@@ -362,7 +362,7 @@ async def test_publication_builds_indexes_and_stages(monkeypatch):
     monkeypatch.setattr(
         publication,
         "make_class",
-        lambda model_class, _suffix: _stage_class(f"{model_class.__tablename__}_created"),
+        lambda model_class, _suffix, *, schema_override: _stage_class(f"{model_class.__tablename__}_created"),
     )
     created_stage_models = await publication._create_stage_models("unit", "unit")
     assert len(created_stage_models.stage_by_model) == 7
@@ -396,7 +396,7 @@ async def test_publication_replaces_owned_sources(monkeypatch):
     assert area_rows == publication.ClinicalAreaRows([], [], [])
     assert concept_count == 2
     sql_text = "\n".join(event[1] for event in recording_db.events if event[0] == "status")
-    assert "DELETE FROM unit.code_catalog" in sql_text
+    assert 'DELETE FROM "unit"."code_catalog"' in sql_text
     assert "ALTER TABLE IF EXISTS" in sql_text
     assert "transaction-enter" in recording_db.events
     assert "transaction-exit" in recording_db.events

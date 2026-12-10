@@ -181,10 +181,19 @@ async def _finish(session, candidate):
 
 async def _publish(session, candidate):
     from process.geo_source_storage import advance_geo_generation, swap_geo_tables
+    from process.provider_directory_generic_source_provision import freeze_fhir_source_snapshot
 
     stage = storage_relation(candidate.schema, ROOT)
     publisher = bound_publisher()
-    await _close_grants(publisher.connection, replace(publisher.policy, schema=candidate.schema), ROOT, readable=True)
+    owner = publisher.policy.owner_role
+    await freeze_fhir_source_snapshot(
+        publisher.connection,
+        candidate.schema,
+        namespace_owner=owner,
+        reader_roles=(owner, publisher.policy.publisher_role, *publisher.policy.runtime_roles),
+        relation_names=(ROOT,),
+        freeze_schema=False,
+    )
     await replay_geo_reads(session, storage_relation(candidate.serving_schema, ROOT), stage)
     await session.execute(text(f"DROP TABLE {storage_relation(candidate.schema, candidate.raw)}"))
 

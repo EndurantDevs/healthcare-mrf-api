@@ -8,6 +8,7 @@ from uuid import UUID
 import pytest
 
 from process import reference_family_archive as archive
+from tests.scoped_catalog_native_fixture import mock_archive_dictionary_copy
 
 
 @pytest.fixture(autouse=True)
@@ -117,15 +118,25 @@ async def test_manual_claims_activation_retains_named_cutover_without_generation
     validation = SimpleNamespace(tables=())
     monkeypatch.setattr(archive, "validate_reference_family_manifest", lambda _: manifest)
     monkeypatch.setattr(archive, "validate_reference_family_validation_receipt", lambda _: validation)
-    binding, lock = Mock(), AsyncMock(return_value=ownership)
+    from process import reference_family_dictionary as dictionary
+    from process import shared_catalog_writer as writer
+
+    binding = Mock()
     monkeypatch.setattr(archive, "_require_validated_cutover_binding", binding)
-    monkeypatch.setattr(archive, "_lock_and_verify_activation", lock)
+    monkeypatch.setattr(archive, "_verify_incumbent", AsyncMock())
+    monkeypatch.setattr(archive, "verify_reference_family_stage_ownership", AsyncMock(return_value=ownership))
+    lock = AsyncMock()
+    monkeypatch.setattr(archive, "_lock_family", lock)
     monkeypatch.setattr(archive, "_apply_validated_contribution", AsyncMock())
-    rotate = AsyncMock(return_value=(None, list(pairs), None))
-    monkeypatch.setattr(archive, "_complete_validated_stage_activation", rotate)
+    options = mock_archive_dictionary_copy(monkeypatch)
+    monkeypatch.setattr(dictionary, "_advance_archive_companions", AsyncMock(return_value=None))
+    monkeypatch.setattr(dictionary, "_prepare_companion_grants", AsyncMock())
+    prepare = AsyncMock(return_value=SimpleNamespace(schema="private_catalog"))
+    monkeypatch.setattr(dictionary, "prepare_archive_dictionary", prepare)
+    rotate = writer.activate_catalog_copy
     generation = AsyncMock()
     monkeypatch.setattr(archive, "publish_adopted_reference_family_generation", generation)
-    cutover = archive.ReferenceFamilyCutoverAuthority("b" * 64, archive.CONTRACT, "manual")
+    cutover = archive.ReferenceFamilyCutoverAuthority("b" * 64, archive.CONTRACT, "manual", **options)
     receipt = await archive.activate_validated_reference_family_stage(
         _session(None),
         ownership=ownership,
@@ -136,7 +147,9 @@ async def test_manual_claims_activation_retains_named_cutover_without_generation
     )
     binding.assert_called_once()
     lock.assert_awaited_once()
-    assert lock.await_args.kwargs["stage_read_only"] is False
+    assert lock.await_args.args[3] == "SHARE"
+    assert prepare.await_args.kwargs["source_copy"] is options["source_copy"]
+    assert receipt.dictionary_predecessor_schema == "retained_catalog"
     rotate.assert_awaited_once()
     assert receipt.relation_oids == pairs
     generation.assert_not_awaited()
@@ -149,7 +162,11 @@ async def test_scoped_dictionary_publication_preserves_foreign_slices(monkeypatc
     equal = AsyncMock(return_value=True)
     monkeypatch.setattr(archive, "_is_model_table_equal", equal)
     await archive.replace_claims_dictionary_slice(
-        session, incoming_schema="candidate", current_schema="mrf", destination_schema="mrf"
+        session,
+        incoming_schema="candidate",
+        current_schema="mrf",
+        destination_schema="mrf",
+        **mock_archive_dictionary_copy(monkeypatch),
     )
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     deletions = [sql for sql in statements if sql.startswith("DELETE ")]
@@ -179,6 +196,7 @@ async def test_scoped_dictionary_rejection_has_no_shared_write(monkeypatch, fail
             incoming_schema="candidate",
             current_schema=None if failure == "unregistered" else "mrf",
             destination_schema="mrf",
+            **mock_archive_dictionary_copy(monkeypatch),
         )
     assert not any(
         str(call.args[0]).startswith(("INSERT ", "DELETE ", "UPDATE ")) for call in session.execute.await_args_list

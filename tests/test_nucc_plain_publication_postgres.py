@@ -60,7 +60,7 @@ async def _install_existing_counter(resources):
     await connection.execute(f'GRANT UPDATE(revision,mutation_xid) ON mrf.cms_native_input_revision TO "{owner}"')
 
 
-async def _bootstrap_plain(resources):
+async def _bootstrap_plain(resources, *, registered=True):
     async with resources.publisher.transaction() as session:
         connection = await session.connection()
         await _upgrade_reference_generation_chain(connection)
@@ -86,14 +86,15 @@ async def _bootstrap_plain(resources):
         await nucc.native._create_model_indexes(session, spec, "mrf", create_constraints=True)
         await _run_migration(connection, _VERSIONS / "20261114180000_reference_family_named_generation.py", "upgrade")
         await connection.run_sync(lambda sync: ImportRun.__table__.create(sync))
-        driver = await nucc.native._native_model_copy_driver(
-            session, ("execute", "fetch", "fetchval", "fetchrow", "transaction", "is_in_transaction")
-        )
-        await registration.register_native_input_candidates(
-            driver,
-            ledger_schema="mrf",
-            candidates=(registration.NativeInputCandidate("mrf", "nucc_taxonomy", "mrf", "nucc_taxonomy"),),
-        )
+        if registered:
+            driver = await nucc.native._native_model_copy_driver(
+                session, ("execute", "fetch", "fetchval", "fetchrow", "transaction", "is_in_transaction")
+            )
+            await registration.register_native_input_candidates(
+                driver,
+                ledger_schema="mrf",
+                candidates=(registration.NativeInputCandidate("mrf", "nucc_taxonomy", "mrf", "nucc_taxonomy"),),
+            )
         seed = await generation.read_reference_family_result_generation_authority(
             session, importer_id="nucc", schema_name="mrf", lock=True
         )
@@ -105,7 +106,7 @@ async def _bootstrap_plain(resources):
         assert first.local_generation == 1 and first.relations == (("mrf", "nucc_taxonomy"),)
 
 
-async def _new_attempt(resources, row_count):
+async def _new_attempt(resources, row_count, *, named=False):
     run = "taxonomy_" + uuid4().hex
     attempt = run + ":" + uuid4().hex
     started = datetime.datetime.now(datetime.UTC).isoformat()
@@ -133,7 +134,12 @@ async def _new_attempt(resources, row_count):
                 metrics={},
             )
         )
-    await nucc._prepare_plain_stage(context_by_field)
+    if named:
+        context_by_field["context"]["run"] = True
+        context_by_field["import_date"] = "source"
+        await nucc._prepare_nucc_import(context_by_field, {})
+    else:
+        await nucc._prepare_plain_stage(context_by_field)
     columns = tuple(nucc.NUCCTaxonomy.__table__.columns.keys())
     await nucc._write_nucc_batch(
         context_by_field,
@@ -230,3 +236,53 @@ async def test_native_plain_publication_replay_and_late_failures_preserve_named_
             assert run["status"] == "running" and run["finished_at"] is None
             assert "nucc_named_publication" not in json.loads(run["metrics"])
             await _assert_published_write_denial(resources)
+
+
+@pytest.mark.asyncio
+async def test_named_taxonomy_publication_retains_reads_and_refuses_stale_restore(monkeypatch):
+    from process import nucc_named_publication as named
+
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+    monkeypatch.setenv("HLTHPRT_NUCC_NAMED_PUBLICATION", "true")
+    monkeypatch.delenv("DB_SCHEMA", raising=False)
+    async with _native_candidates(monkeypatch) as resources:
+        await resources.admin.execute("DROP SCHEMA hp_snapshot_retention")
+        await resources.admin.execute(f'CREATE SCHEMA mrf AUTHORIZATION "{resources.roles["owner"]}"')
+        await resources.admin.execute(f'GRANT USAGE ON SCHEMA mrf TO "{resources.roles["writer"]}"')
+        await _bootstrap_plain(resources, registered=False)
+        monkeypatch.setenv(
+            "HLTHPRT_NUCC_PUBLICATION_DSN", resources.publisher.engine.url.render_as_string(hide_password=False)
+        )
+        context = await _new_attempt(resources, 3, named=True)
+        async with resources.publisher.transaction() as session:
+            await session.execute(text("SELECT count(*) FROM mrf.nucc_taxonomy"))
+            publication = asyncio.create_task(nucc.publish_nucc_generation(context))
+            for _ in range(120):
+                if await resources.admin.fetchval(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE wait_event_type='Lock' "
+                    "AND query LIKE 'ALTER TABLE %nucc_taxonomy%')"
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            assert not publication.done()
+            async with resources.admin.transaction():
+                await resources.admin.execute("SET LOCAL lock_timeout='140ms'")
+                assert await resources.admin.fetchval("SELECT count(*) FROM mrf.nucc_taxonomy") == 2
+        ready = await publication
+        assert await nucc.publish_nucc_generation(context) is None
+        receipt = ready["publication"]
+        assert receipt["installed"]["local_generation"] == 2 and ready["rows"] == 3
+        assert await resources.admin.fetchval("SELECT count(*) FROM mrf.nucc_taxonomy") == 3
+        async with resources.publisher.transaction() as session:
+            with pytest.raises(Exception, match="permission denied"):
+                async with session.begin_nested():
+                    await session.execute(text("DELETE FROM mrf.nucc_taxonomy"))
+            restored = await named.rollback(session, receipt)
+        assert (
+            restored["local_generation"] == 3
+            and restored["serving_generation"] == receipt["previous"]["serving_generation"]
+        )
+        assert await resources.admin.fetchval("SELECT count(*) FROM mrf.nucc_taxonomy") == 2
+        async with resources.publisher.transaction() as session:
+            with pytest.raises(nucc.native.ReferenceFamilyArchiveError, match="predecessor changed"):
+                await named.rollback(session, receipt)

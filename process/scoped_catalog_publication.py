@@ -31,15 +31,19 @@ class CatalogPublicationPolicy:
     schema: str
     owner_role: str
     reader_roles: tuple[str, ...]
+    companion_owner: str | None = None
 
     def __post_init__(self):
         if type(self.reader_roles) is not tuple or not 1 <= len(self.reader_roles) <= 32:
             raise ValueError("catalog publication role configuration differs")
         names = (self.schema, self.owner_role, *self.reader_roles)
+        if self.companion_owner is not None:
+            names += (self.companion_owner,)
         if (
             any(type(name) is not str or not _IDENTIFIER.fullmatch(name) or name.lower() == "public" for name in names)
             or len(set(self.reader_roles)) != len(self.reader_roles)
             or self.owner_role in self.reader_roles
+            or self.companion_owner in self.reader_roles
         ):
             raise ValueError("catalog publication role configuration differs")
 

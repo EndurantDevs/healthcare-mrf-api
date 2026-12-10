@@ -322,7 +322,8 @@ async def _admit_worker_ensure(
 async def _admit_source_worker_launches(worker_payload, admitted_run):
     """Capture exact source-image capabilities only after native job admission."""
     if (
-        admitted_run.get("importer") in {"code-sets", "ms-drg"}
+        admitted_run.get("importer")
+        in scoped_catalog_publisher_worker.publication.IMPORTERS | scoped_catalog_publisher_worker.writers.IMPORTERS
         and admitted_run.get("status") in {"finalizing", "canceling"}
         and (admitted_run.get("metrics") or {}).get("scoped_catalog_handoff") is not None
     ):
@@ -1332,9 +1333,13 @@ def _worker_job_environment(
     run_id = str(launch_request.get("run_id") or "").strip()
     if run_id:
         env_list.append({"name": "HLTHPRT_CONTROL_RUN_ID", "value": run_id})
-    if set(spec.importers).intersection(_SOURCE_PROFILE_IMPORTERS_BY_MODULE.values()) or (
-        provider_directory_source_worker.authorized_fhir_source_worker_launch(spec, launch_request) is not None
-        or npi_source_worker.authorized_npi_source_worker_launch(spec, launch_request) is not None
+    if (
+        _uses_named_nucc_worker(spec)
+        or set(spec.importers).intersection(_SOURCE_PROFILE_IMPORTERS_BY_MODULE.values())
+        or (
+            provider_directory_source_worker.authorized_fhir_source_worker_launch(spec, launch_request) is not None
+            or npi_source_worker.authorized_npi_source_worker_launch(spec, launch_request) is not None
+        )
     ):
         policy_setting = "HLTHPRT_SOURCE_PROFILE_ROLE_POLICY_FILE"
         if policy_path := os.environ.get(policy_setting):
@@ -2074,9 +2079,18 @@ def _worker_python() -> str:
     return os.getenv("HLTHPRT_WORKER_JOB_PYTHON", "/opt/venv/bin/python")
 
 
+def _uses_named_nucc_worker(spec: WorkerSpec) -> bool:
+    if spec.worker_class != "process.NUCC" or spec.role != "start":
+        return False
+    from process.nucc_named_publication import is_enabled
+
+    return is_enabled()
+
+
 def _uses_single_job_worker(spec: WorkerSpec) -> bool:
     return spec.role == "start" and (
         spec.worker_class.startswith("process.PTG")
+        or _uses_named_nucc_worker(spec)
         or spec.worker_class
         in {
             "process.HospitalPrices",
@@ -2120,6 +2134,18 @@ def _single_job_worker_target(
         return source_job_id
     if plan_pricing_worker_policy.configured_release_worker_image(spec, launch_payload) is not None:
         return launch_payload.admitted_job[4]
+    if _uses_named_nucc_worker(spec):
+        identity = getattr(launch_payload, "admitted_job", None)
+        if not identity or identity[:4] != (
+            launch_payload.get("run_id"),
+            "nucc",
+            spec.queue,
+            "control_single_job_start",
+        ):
+            raise ValueError("taxonomy publisher requires an admitted job")
+        if identity[4] != "nucc_start_" + identity[0] or launch_payload.get("job_id", identity[4]) != identity[4]:
+            raise ValueError("taxonomy publisher job identity changed")
+        return identity[4]
     if not _uses_single_job_worker(spec):
         return None
     queued_job_id = str(launch_payload.get("job_id") or "").strip()

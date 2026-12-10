@@ -103,13 +103,13 @@ async def test_native_privilege_destination_enumeration_is_bounded(namespace):
 
 
 @pytest.mark.asyncio
-async def test_candidate_protection_keeps_its_owner_while_revoking_public_access(monkeypatch):
+async def test_candidate_protection_preserves_ownership_and_revokes_data_writes(monkeypatch):
     session = _session()
     session.execute.return_value = SimpleNamespace(scalars=lambda: ["code"])
     monkeypatch.setattr(native, "_lock_family", AsyncMock())
     grantees = ["catalog_owner", "writer_one", "writer_two"]
     monkeypatch.setattr(storage, "_acl_grantees", AsyncMock(side_effect=[grantees, grantees]))
-    settings = SimpleNamespace(owner_role="catalog_owner", reader_roles=("reader_one", "reader_two"))
+    settings = publication.CatalogPublicationPolicy("serving", "catalog_owner", ("reader_one", "reader_two"))
     await storage.protect_tables(session, "candidate", (CodeCatalog,), settings, candidate=True, nowait=False)
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     assert 'ALTER SCHEMA "candidate" OWNER TO "catalog_owner"' in statements
@@ -118,7 +118,8 @@ async def test_candidate_protection_keeps_its_owner_while_revoking_public_access
     assert f'REVOKE ALL ON SCHEMA "candidate" {revoked}' in statements
     assert f"REVOKE ALL ON TABLE {relation} {revoked}" in statements
     assert f'GRANT SELECT ON TABLE {relation} TO "reader_one", "reader_two"' in statements
-    assert not any(statement.startswith("REVOKE") and statement.endswith('"catalog_owner"') for statement in statements)
+    assert f'REVOKE ALL ON TABLE {relation} FROM "catalog_owner"' in statements
+    assert f'GRANT SELECT, MAINTAIN ON TABLE {relation} TO "catalog_owner"' in statements
     native._lock_family.assert_awaited_once_with(
         session, "candidate", ("code_catalog",), "ACCESS EXCLUSIVE", nowait=False
     )

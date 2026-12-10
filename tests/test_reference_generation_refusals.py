@@ -11,6 +11,7 @@ import pytest
 from process import reference_family_archive as archive
 from process import reference_family_dictionary as dictionary
 from process import reference_family_result_generation as generation
+from tests.scoped_catalog_native_fixture import mock_archive_dictionary_copy
 from tests.test_reference_family_dictionary import _ownership, _session
 from tests.test_reference_family_dictionary import named_effects as named_effects
 from tests.test_reference_family_source_copy import (
@@ -438,7 +439,11 @@ async def test_claims_slice_readback_failure_cannot_report_publication_success(m
     session.execute.side_effect = lambda *_args: events.append("write")
     with pytest.raises(archive.ReferenceFamilyArchiveError, match="claims dictionary publication differs"):
         await dictionary.replace_claims_dictionary_slice(
-            session, incoming_schema="candidate", current_schema=None, destination_schema="mrf"
+            session,
+            incoming_schema="candidate",
+            current_schema=None,
+            destination_schema="mrf",
+            **mock_archive_dictionary_copy(monkeypatch),
         )
     assert events == ["check"] * 4 + ["write"] * (2 * (failed_model + 1))
     for offset in range(failed_model + 1):
@@ -603,11 +608,15 @@ async def test_dictionary_readback_failure_stops_publication_and_rollback(
     session.scalar.side_effect = [False] * (fence_count + failed_model) + [True]
     with pytest.raises(archive.ReferenceFamilyArchiveError, match="dictionary publication differs"):
         await dictionary.apply_reference_dictionary_effects(
-            session, incoming_schema="candidate", current_schema="mrf", rollback=rollback
+            session,
+            incoming_schema="candidate",
+            current_schema="mrf",
+            rollback=rollback,
+            **mock_archive_dictionary_copy(monkeypatch),
         )
     assert session.execute.await_count == 2 * (failed_model + 1)
     query = str(session.scalar.await_args.args[0])
     assert "effect.image IS DISTINCT FROM to_jsonb(live)" in query
     assert ("current.baseline_image" in query) is rollback
     for call in session.execute.await_args_list:
-        assert str(call.args[0]).startswith(('DELETE FROM "mrf".', 'INSERT INTO "mrf".'))
+        assert str(call.args[0]).startswith(('DELETE FROM "private_catalog".', 'INSERT INTO "private_catalog".'))

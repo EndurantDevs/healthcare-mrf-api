@@ -103,9 +103,7 @@ async def test_finish_main_enqueues_finalize(monkeypatch):
     assert enqueue_call.kwargs["_queue_name"] == drug_claims.DRUG_CLAIMS_FINISH_QUEUE_NAME
     assert enqueue_call.kwargs["_job_id"].startswith("drug_claims_finalize_run_a_")
     assert enqueue_call.args[1]["test_mode"] is True
-    assert enqueue_call.args[1]["manifest_path"].endswith(
-        "dev1/run_a/manifest.json"
-    )
+    assert enqueue_call.args[1]["manifest_path"].endswith("dev1/run_a/manifest.json")
 
 
 @pytest.mark.asyncio
@@ -196,12 +194,8 @@ def test_extract_product_ndcs_from_lookup_payload():
 
 @pytest.mark.asyncio
 async def test_snapshot_crosswalk_uses_durable_stage_tables(monkeypatch):
-    monkeypatch.setattr(
-        drug_claims, "_is_table_present", AsyncMock(return_value=True)
-    )
-    monkeypatch.setattr(
-        drug_claims, "_is_column_present", AsyncMock(return_value=True)
-    )
+    monkeypatch.setattr(drug_claims, "_is_table_present", AsyncMock(return_value=True))
+    monkeypatch.setattr(drug_claims, "_is_column_present", AsyncMock(return_value=True))
     monkeypatch.setattr(drug_claims.secrets, "token_hex", lambda _: "abc123")
 
     statements: list[str] = []
@@ -224,8 +218,8 @@ async def test_snapshot_crosswalk_uses_durable_stage_tables(monkeypatch):
     crosswalk_summary = await drug_claims._enrich_rx_crosswalk_from_snapshot(
         schema="mrf",
         prescription_table="pricing_prescription_stage",
-        code_catalog_table="code_catalog_stage",
-        code_crosswalk_table="code_crosswalk_stage",
+        code_catalog_table="mrf.code_catalog_stage",
+        code_crosswalk_table="mrf.code_crosswalk_stage",
     )
 
     assert crosswalk_summary == {"mapped_codes": 2, "edges": 8}
@@ -240,14 +234,10 @@ async def test_snapshot_crosswalk_uses_durable_stage_tables(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_snapshot_crosswalk_falls_back_to_scalar_rxnorm_column(monkeypatch):
-    monkeypatch.setattr(
-        drug_claims, "_is_table_present", AsyncMock(return_value=True)
-    )
+    monkeypatch.setattr(drug_claims, "_is_table_present", AsyncMock(return_value=True))
     monkeypatch.setattr(drug_claims.secrets, "token_hex", lambda _: "abc123")
 
-    async def _is_fake_column_present(
-        schema_name: str, table_name: str, column_name: str
-    ) -> bool:
+    async def _is_fake_column_present(schema_name: str, table_name: str, column_name: str) -> bool:
         presence_by_column = {
             ("rx_data", "product", "rxnorm_ids"): False,
             ("rx_data", "product", "rxnorm_id"): True,
@@ -257,13 +247,9 @@ async def test_snapshot_crosswalk_falls_back_to_scalar_rxnorm_column(monkeypatch
             ("rx_data", "package", "ndc11"): True,
             ("rx_data", "package", "package_ndc"): True,
         }
-        return presence_by_column.get(
-            (schema_name, table_name, column_name), False
-        )
+        return presence_by_column.get((schema_name, table_name, column_name), False)
 
-    monkeypatch.setattr(
-        drug_claims, "_is_column_present", _is_fake_column_present
-    )
+    monkeypatch.setattr(drug_claims, "_is_column_present", _is_fake_column_present)
 
     statements: list[str] = []
 
@@ -285,8 +271,8 @@ async def test_snapshot_crosswalk_falls_back_to_scalar_rxnorm_column(monkeypatch
     crosswalk_summary = await drug_claims._enrich_rx_crosswalk_from_snapshot(
         schema="mrf",
         prescription_table="pricing_prescription_stage",
-        code_catalog_table="code_catalog_stage",
-        code_crosswalk_table="code_crosswalk_stage",
+        code_catalog_table="mrf.code_catalog_stage",
+        code_crosswalk_table="mrf.code_crosswalk_stage",
     )
 
     assert crosswalk_summary == {"mapped_codes": 2, "edges": 8}

@@ -724,8 +724,10 @@ async def _ensure_indexes(model_class: type, db_schema: str) -> None:
             await db.status(statement)
 
 
-async def _prepare_tables(stage_suffix: str, test_mode: bool) -> tuple[dict[str, type], str]:
-    db_schema = get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", test_mode)
+async def _prepare_tables(
+    stage_suffix: str, test_mode: bool, *, schema: str | None = None
+) -> tuple[dict[str, type], str]:
+    db_schema = schema or get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", test_mode)
     await db.status(f"CREATE SCHEMA IF NOT EXISTS {db_schema};")
     classes_by_name: dict[str, type] = {}
 
@@ -1708,12 +1710,12 @@ _CODE_AND_CROSSWALK_SQL = (
                     WHEN UPPER(BTRIM(reported_code)) ~ '^D[0-9]{{4}}$' THEN 'CDT'
                     ELSE 'HCPCS'
                 END AS primary_system
-            FROM {schema}.{procedure_table}
+            FROM {procedure_schema}.{procedure_table}
             WHERE COALESCE(BTRIM(reported_code), '') <> ''
               AND UPPER(BTRIM(reported_code)) ~ '^[A-Z0-9]{{5}}$'
               AND UPPER(BTRIM(reported_code)) ~ '[0-9]'
         )
-        INSERT INTO {schema}.{code_catalog_table}
+        INSERT INTO {catalog_schema}.{code_catalog_table}
             (
                 code_system,
                 code,
@@ -1751,12 +1753,12 @@ _CODE_AND_CROSSWALK_SQL = (
                 procedure_code,
                 UPPER(BTRIM(reported_code)) AS service_code,
                 NULLIF(BTRIM(service_description), '') AS service_desc
-            FROM {schema}.{procedure_table}
+            FROM {procedure_schema}.{procedure_table}
             WHERE COALESCE(BTRIM(reported_code), '') <> ''
               AND UPPER(BTRIM(reported_code)) ~ '^[A-Z0-9]{{5}}$'
               AND UPPER(BTRIM(reported_code)) ~ '[0-9]'
         )
-        INSERT INTO {schema}.{code_catalog_table}
+        INSERT INTO {catalog_schema}.{code_catalog_table}
             (
                 code_system,
                 code,
@@ -1794,14 +1796,14 @@ _CODE_AND_CROSSWALK_SQL = (
                 procedure_code,
                 UPPER(BTRIM(reported_code)) AS service_code,
                 NULLIF(BTRIM(service_description), '') AS service_desc
-            FROM {schema}.{procedure_table}
+            FROM {procedure_schema}.{procedure_table}
             WHERE COALESCE(BTRIM(reported_code), '') <> ''
               AND (
                     UPPER(BTRIM(reported_code)) ~ '^[0-9]{{5}}$'
                  OR UPPER(BTRIM(reported_code)) ~ '^D[0-9]{{4}}$'
               )
         )
-        INSERT INTO {schema}.{code_catalog_table}
+        INSERT INTO {catalog_schema}.{code_catalog_table}
             (
                 code_system,
                 code,
@@ -1843,7 +1845,7 @@ _CODE_AND_CROSSWALK_SQL = (
                     WHEN UPPER(BTRIM(reported_code)) ~ '^D[0-9]{{4}}$' THEN 'CDT'
                     ELSE 'HCPCS'
                 END AS primary_system
-            FROM {schema}.{procedure_table}
+            FROM {procedure_schema}.{procedure_table}
             WHERE COALESCE(BTRIM(reported_code), '') <> ''
               AND UPPER(BTRIM(reported_code)) ~ '^[A-Z0-9]{{5}}$'
               AND UPPER(BTRIM(reported_code)) ~ '[0-9]'
@@ -1895,7 +1897,7 @@ _CODE_AND_CROSSWALK_SQL = (
             FROM src
             WHERE src.primary_system IN ('CPT', 'CDT')
         )
-        INSERT INTO {schema}.{code_crosswalk_table}
+        INSERT INTO {catalog_schema}.{code_crosswalk_table}
             (
                 from_system,
                 from_code,
@@ -1929,7 +1931,9 @@ _CODE_AND_CROSSWALK_SQL = (
 )
 
 
-async def _materialize_code_and_crosswalk_rows(classes: dict[str, type], schema: str) -> None:
+async def _materialize_code_and_crosswalk_rows(
+    classes: dict[str, type], schema: str, catalog_schema: str | None = None
+) -> None:
     """Build procedure code dimensions and observed crosswalk edges."""
 
     procedure_table = classes["PricingProcedure"].__tablename__
@@ -1937,7 +1941,8 @@ async def _materialize_code_and_crosswalk_rows(classes: dict[str, type], schema:
     code_crosswalk_table = CodeCrosswalk.__tablename__
 
     sql_identifier_by_name = {
-        "schema": schema,
+        "procedure_schema": schema,
+        "catalog_schema": catalog_schema or schema,
         "procedure_table": procedure_table,
         "code_catalog_table": code_catalog_table,
         "code_crosswalk_table": code_crosswalk_table,
@@ -2787,6 +2792,16 @@ async def _fail_empty_claim_sources(
     )
 
 
+async def _prepare_split_tables(run_identity):
+    """Build the split tables in this source run's loading namespace."""
+    from process.shared_catalog_writer_stage import start_options
+
+    options = start_options("claims-pricing", run_identity.run_id, run_identity.test_mode)
+    return await _timed_value(
+        "prepare staging tables", _prepare_tables(run_identity.stage_suffix, run_identity.test_mode, **options)
+    )
+
+
 async def claims_pricing_start(ctx, task: dict[str, Any] | None = None) -> dict[str, Any]:
     """Prepare staging, split sources, and enqueue claims-pricing chunks."""
 
@@ -2807,10 +2822,7 @@ async def claims_pricing_start(ctx, task: dict[str, Any] | None = None) -> dict[
         progress_message="splitting source files",
     )
     await ensure_database(run_identity.test_mode)
-    _classes_by_name, schema = await _timed_value(
-        "prepare staging tables",
-        _prepare_tables(run_identity.stage_suffix, run_identity.test_mode),
-    )
+    _classes_by_name, schema = await _prepare_split_tables(run_identity)
     catalog_by_field = await _timed_value("fetch CMS catalog", _fetch_catalog())
     sources_by_dataset = await _timed_value(
         "resolve CMS sources",
@@ -3071,6 +3083,15 @@ async def _materialize_and_publish_claims(
         "materialize procedure/code dimensions",
         _materialize_code_and_crosswalk_rows(classes_by_name, schema),
     )
+    cost_level_diagnostics = await _materialize_claims_outputs(classes_by_name, schema)
+    await _timed_value(
+        "publish staging -> final (transactional rename)",
+        _publish_by_table_rename(classes_by_name, schema),
+    )
+    return cost_level_diagnostics
+
+
+async def _materialize_claims_outputs(classes_by_name, schema):
     await _timed_value(
         "materialize procedure provider counts",
         _materialize_procedure_provider_counts(classes_by_name, schema),
@@ -3088,11 +3109,31 @@ async def _materialize_and_publish_claims(
             "build staging indexes",
             _build_staging_indexes(classes_by_name, schema),
         )
-    await _timed_value(
-        "publish staging -> final (transactional rename)",
-        _publish_by_table_rename(classes_by_name, schema),
-    )
     return cost_level_diagnostics
+
+
+async def _prepare_claims_writer(finalize_spec, classes_by_name):
+    from process import shared_catalog_writer_stage as stage
+
+    async def prepare(_session, _target):
+        """Build the private claims dimensions and return their validation totals."""
+        diagnostics = await _materialize_claims_outputs(classes_by_name, finalize_spec.schema)
+        return {
+            "stage_suffix": finalize_spec.stage_suffix,
+            "schema": stage.serving_schema(),
+            "cost_level_diagnostics": diagnostics,
+            "import_id": finalize_spec.import_id,
+        }
+
+    return await stage.prepare_source(
+        db,
+        stage.serving_schema(),
+        finalize_spec.run_id,
+        {"claims-pricing", "claims-procedures"},
+        {model: classes_by_name[model.__name__] for model in stage.CLAIMS},
+        prepare,
+        source_schema=finalize_spec.schema,
+    )
 
 
 async def _record_claims_finalized(redis: Any, finalize_spec: _ClaimsFinalizeSpec) -> None:
@@ -3180,6 +3221,41 @@ async def _already_finalized_claims_response(
     }
 
 
+async def _finish_claims_tables(redis, finalize_spec, manifest_by_field):
+    """Materialize the verified chunks while this finalizer owns its lease."""
+    from process import shared_catalog_writer_stage as stage
+
+    classes_by_name = _staging_classes(
+        finalize_spec.stage_suffix,
+        finalize_spec.schema,
+    )
+    if stage.is_enabled():
+        prepared_handoff = await _prepare_claims_writer(finalize_spec, classes_by_name)
+        _cleanup_claims_work_dir(manifest_by_field, finalize_spec)
+        return prepared_handoff
+    cost_level_diagnostics = await _materialize_and_publish_claims(
+        classes_by_name,
+        finalize_spec.schema,
+    )
+    await _record_claims_finalized(redis, finalize_spec)
+    _cleanup_claims_work_dir(manifest_by_field, finalize_spec)
+    logger.info(
+        "CMS claims pricing import finalized: test_mode=%s import_id=%s run_id=%s",
+        finalize_spec.test_mode,
+        finalize_spec.import_id,
+        finalize_spec.run_id,
+    )
+    await _mark_claims_succeeded(finalize_spec)
+    return {
+        "ok": True,
+        "import_id": finalize_spec.import_id,
+        "run_id": finalize_spec.run_id,
+        "stage_suffix": finalize_spec.stage_suffix,
+        "schema": finalize_spec.schema,
+        "cost_level_diagnostics": cost_level_diagnostics,
+    }
+
+
 async def claims_pricing_finalize(ctx, task: dict[str, Any] | None = None) -> dict[str, Any]:
     """Wait for all chunks, validate staging, and publish claims pricing."""
 
@@ -3191,6 +3267,10 @@ async def claims_pricing_finalize(ctx, task: dict[str, Any] | None = None) -> di
     manifest_path = str(task_by_field.get("manifest_path") or "")
     test_mode = bool(task_by_field.get("test_mode", False))
     await ensure_database(test_mode)
+    from process import shared_catalog_writer_stage as stage
+
+    if prepared_handoff := await stage.prior_split_result(db, task_by_field, {"claims-pricing", "claims-procedures"}):
+        return prepared_handoff
     manifest_by_field = _read_manifest(manifest_path) if manifest_path else {}
     finalize_spec = _claims_finalize_spec(task_by_field, manifest_by_field)
     _validate_claims_finalize_manifest(manifest_by_field, finalize_spec)
@@ -3209,31 +3289,7 @@ async def claims_pricing_finalize(ctx, task: dict[str, Any] | None = None) -> di
             global_lock_owner,
             lease_started_at=global_lock_started_at,
         ):
-            classes_by_name = _staging_classes(
-                finalize_spec.stage_suffix,
-                finalize_spec.schema,
-            )
-            cost_level_diagnostics = await _materialize_and_publish_claims(
-                classes_by_name,
-                finalize_spec.schema,
-            )
-            await _record_claims_finalized(redis, finalize_spec)
-            _cleanup_claims_work_dir(manifest_by_field, finalize_spec)
-            logger.info(
-                "CMS claims pricing import finalized: test_mode=%s import_id=%s run_id=%s",
-                finalize_spec.test_mode,
-                finalize_spec.import_id,
-                finalize_spec.run_id,
-            )
-            await _mark_claims_succeeded(finalize_spec)
-            return {
-                "ok": True,
-                "import_id": finalize_spec.import_id,
-                "run_id": finalize_spec.run_id,
-                "stage_suffix": finalize_spec.stage_suffix,
-                "schema": finalize_spec.schema,
-                "cost_level_diagnostics": cost_level_diagnostics,
-            }
+            return await _finish_claims_tables(redis, finalize_spec, manifest_by_field)
     finally:
         if has_global_lock:
             await _release_global_finalize_lock_safely(redis, global_lock_owner)

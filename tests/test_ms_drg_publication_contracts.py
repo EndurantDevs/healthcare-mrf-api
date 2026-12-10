@@ -18,6 +18,7 @@ MS_DRG_LIST_HTML = """
 <table>
 <tr><td>001,MDC 01,P,Synthetic surgical group
 <tr><td>470,,M,Synthetic medical group
+<tr><td>999,,M,Synthetic non-sample group
 </table>
 """
 
@@ -89,21 +90,17 @@ class _RecordingDb:
 
 
 def _manual_source(toc_html="<p>toc</p>", catalog_rows=None):
+    catalog_rows = catalog_rows or [
+        ms_drg.MsDrgCatalogRow(code="001", mdc="MDC 01", designation="P", title="Synthetic surgical group")
+    ]
     return ms_drg.MsDrgManualSource(
         cms_page_url="https://example.test/cms",
         toc_url="https://example.test/toc.html",
         toc_html=toc_html,
         list_url="https://example.test/list.html",
         release="v44.2",
-        catalog_rows=catalog_rows
-        or [
-            ms_drg.MsDrgCatalogRow(
-                code="001",
-                mdc="MDC 01",
-                designation="P",
-                title="Synthetic surgical group",
-            )
-        ],
+        catalog_rows=catalog_rows,
+        edition_codes=frozenset(row.code for row in catalog_rows),
     )
 
 
@@ -203,6 +200,29 @@ def test_relationship_link_errors_name_every_missing_index():
     with pytest.raises(RuntimeError) as procedure_missing:
         ms_drg._relationship_landing_urls(_manual_source(toc_html=diagnosis_only_html))
     assert "procedure" in str(procedure_missing.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("test_mode", "expected"), [(False, {"001", "003"}), (True, {"001"})])
+async def test_manual_index_ranges_use_edition_before_smoke_selection(monkeypatch, test_mode, expected):
+    """Both indexes resolve sparse ranges before the importer selects its smoke output."""
+    pages = FULL_HTML_BY_URL.copy()
+    pages["https://example.test/manual/list.html"] = MS_DRG_LIST_HTML.replace(
+        "</table>", "<tr><td>003,MDC 01,P,Synthetic non-sample group</table>"
+    )
+    for page in ("diagnosis/P0100.html", "procedure/P0200.html"):
+        url = f"https://example.test/manual/{page}"
+        pages[url] = pages[url].replace("<td>001</td>", "<td>001-003</td>")
+    monkeypatch.setattr(ms_drg, "_download_text", pages.__getitem__)
+    request = _request(test_mode=test_mode, manual_toc_url=FULL_TOC_URL, relationship_page_limit=1)
+    manual = await ms_drg._load_manual_source(request)
+    rows = await ms_drg._load_relationship_rows(manual, request)
+    assert manual.edition_codes == {"001", "003", "470", "999"}
+    for index_code in ("A001", "0ABCDEF"):
+        grouping_targets = {
+            target for _, code, rel, _, target in rows.relationships if code == index_code and rel == "groups_to_ms_drg"
+        }
+        assert grouping_targets == expected
 
 
 def _install_full_import_stubs(monkeypatch):

@@ -315,7 +315,7 @@ async def test_typed_code_resolution_paths():
 async def test_relationship_and_crosswalk_filtered_and_unfiltered(monkeypatch):
     relationships = await clinical.list_relationships(
         _request(
-            _Session(_Result(scalar=1), _Result([{"relationship": "maps_to"}])),
+            _Session(_Result([{"match_count": 1, "from_system": "ICD10CM", "relationship": "maps_to"}])),
             from_system="icd10cm",
             from_code="i10",
             to_system="snomedct_us",
@@ -328,7 +328,9 @@ async def test_relationship_and_crosswalk_filtered_and_unfiltered(monkeypatch):
     assert relationship_payload["query"]["from_code"] == "I10"
 
     monkeypatch.setattr(clinical, "is_restricted_terminology_public_enabled", lambda: True)
-    unfiltered_relationships = await clinical.list_relationships(_request(_Session(_Result(scalar=0), _Result())))
+    unfiltered_relationships = await clinical.list_relationships(
+        _request(_Session(_Result([{"match_count": 0, "from_system": None}])))
+    )
     assert _payload(unfiltered_relationships)["items"] == []
 
     crosswalk = await clinical.list_crosswalk(

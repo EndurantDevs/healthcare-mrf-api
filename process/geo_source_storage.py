@@ -241,7 +241,7 @@ async def _consume_geo_retained_cut(session, schema, source_generation, cut):
     require(origin == cut.source_generation, "retained_generation_changed")
     require(cut.source_schema != schema, "retained_location_changed")
     relation = storage_relation(cut.source_schema, ROOT)
-    await session.execute(text(f"LOCK TABLE ONLY {relation} IN SHARE MODE NOWAIT"))
+    await session.execute(text(f"LOCK TABLE ONLY {relation} IN ACCESS SHARE MODE NOWAIT"))
     address = await require_geo_storage(session, schema_name=cut.source_schema, is_incumbent=True)
     receipt, profile = await _retained_geo_catalog(session, cut.source_schema, address, None)
     count, digest = await _projected_row_identity(
@@ -334,16 +334,13 @@ async def swap_geo_tables(session, *, serving_schema, candidate_schema, predeces
 
     live = storage_relation(serving_schema, ROOT)
     candidate = storage_relation(candidate_schema, ROOT)
-    relations = [candidate]
     statements = []
     if predecessor_schema is not None:
-        relations.insert(0, live)
         statements.append(f"ALTER TABLE {live} SET SCHEMA {storage_identifier(predecessor_schema)}")
     statements.append(f"ALTER TABLE {candidate} SET SCHEMA {storage_identifier(serving_schema)}")
     if drop_empty_schema:
         statements.append(f"DROP SCHEMA {storage_identifier(candidate_schema)}")
-    lock = "LOCK TABLE ONLY " + ", ONLY ".join(relations) + " IN ACCESS EXCLUSIVE MODE NOWAIT"
-    exchange = "; ".join([lock, *statements])
+    exchange = "; ".join(statements)
     driver = await _copy_driver(session)
     previous_timeout = await session.scalar(text("SHOW lock_timeout"))
     # The publisher can create in the serving namespace; the candidate owner only needs its private schema.
