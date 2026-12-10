@@ -17,17 +17,21 @@ from api.ptg2_candidate_audit_integrity import PersistedAuditOccurrence
 from api.ptg2_db_sidecars import lookup_forward_price_index_from_db
 from api.ptg2_serving import (
     PTG2_SCHEMA,
+    _payload_schema,
     _required_shared_snapshot_key,
     _required_source_count,
     _v4_sets_by_npi,
     _version_three_forward_lookup_hints,
 )
 from api.ptg2_types import PTG2ServingTables
+from api.ptg2_v4_graph import v4_npi_keys_for_values
 from process.ptg_parts.ptg2_candidate_audit_batch_contract import (
     AuditBatchChallenge,
 )
+from process.ptg_parts.ptg2_candidate_audit_cache import (
+    active_candidate_audit_cache_scope,
+)
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
-
 
 _NPI_PROVIDER_MAP_BYTES = 224
 _NPI_PROVIDER_MAP_ENTRY_BYTES = 64
@@ -85,25 +89,16 @@ def _reserve_v4_coordinate_projection(
     """Reserve one NPI's transient graph peak beside retained results."""
 
     transient_fixed_bytes = (
-        _V4_GRAPH_TRANSIENT_MAP_BYTES
-        + (4 + int(candidate_provider_set_count))
-        * _V4_GRAPH_TRANSIENT_OWNER_BYTES
+        _V4_GRAPH_TRANSIENT_MAP_BYTES + (4 + int(candidate_provider_set_count)) * _V4_GRAPH_TRANSIENT_OWNER_BYTES
     )
-    available_bytes = (
-        retention_budget.maximum_bytes - retention_budget.retained_bytes
-    )
-    maximum_graph_members = (
-        available_bytes - transient_fixed_bytes
-    ) // _V4_GRAPH_PEAK_MEMBER_BYTES
+    available_bytes = retention_budget.maximum_bytes - retention_budget.retained_bytes
+    maximum_graph_members = (available_bytes - transient_fixed_bytes) // _V4_GRAPH_PEAK_MEMBER_BYTES
     if maximum_graph_members < 1:
         raise CandidateAuditDecodedRetentionError(
             "PTG2 candidate audit decoded retention exceeds the byte limit "
             "while retaining the bounded V4 candidate graph projection"
         )
-    reservation_bytes = (
-        transient_fixed_bytes
-        + maximum_graph_members * _V4_GRAPH_PEAK_MEMBER_BYTES
-    )
+    reservation_bytes = transient_fixed_bytes + maximum_graph_members * _V4_GRAPH_PEAK_MEMBER_BYTES
     retention_budget.claim(
         reservation_bytes,
         category="the bounded V4 candidate graph projection",
@@ -121,24 +116,16 @@ def _reserve_v4_pattern_projection(
     """Reserve one batched pattern projection beside its final result map."""
 
     transient_fixed_bytes = (
-        _V4_GRAPH_TRANSIENT_MAP_BYTES
-        + (4 + int(requested_npi_count)) * _V4_GRAPH_TRANSIENT_OWNER_BYTES
+        _V4_GRAPH_TRANSIENT_MAP_BYTES + (4 + int(requested_npi_count)) * _V4_GRAPH_TRANSIENT_OWNER_BYTES
     )
-    available_bytes = (
-        retention_budget.maximum_bytes - retention_budget.retained_bytes
-    )
-    maximum_graph_members = (
-        available_bytes - transient_fixed_bytes
-    ) // _V4_GRAPH_PEAK_MEMBER_BYTES
+    available_bytes = retention_budget.maximum_bytes - retention_budget.retained_bytes
+    maximum_graph_members = (available_bytes - transient_fixed_bytes) // _V4_GRAPH_PEAK_MEMBER_BYTES
     if maximum_graph_members < 1:
         raise CandidateAuditDecodedRetentionError(
             "PTG2 candidate audit decoded retention exceeds the byte limit "
             "while retaining the batched V4 pattern graph projection"
         )
-    reservation_bytes = (
-        transient_fixed_bytes
-        + maximum_graph_members * _V4_GRAPH_PEAK_MEMBER_BYTES
-    )
+    reservation_bytes = transient_fixed_bytes + maximum_graph_members * _V4_GRAPH_PEAK_MEMBER_BYTES
     retention_budget.claim(
         reservation_bytes,
         category="the batched V4 pattern graph projection",
@@ -170,16 +157,12 @@ def v4_candidate_proof_memory_bound(
     counts = (npi_count, candidate_membership_count)
     if any(type(count) is not int or count < 0 for count in counts):
         raise ValueError("V4 candidate proof counts must not be negative")
-    result_bytes = (
-        _result_bytes_for_npis(npi_count)
-        + candidate_membership_count * _V4_RESULT_MEMBERSHIP_BYTES
-    )
+    result_bytes = _result_bytes_for_npis(npi_count) + candidate_membership_count * _V4_RESULT_MEMBERSHIP_BYTES
     if candidate_membership_count == 0:
         return result_bytes
     transient_bytes = (
         _V4_GRAPH_TRANSIENT_MAP_BYTES
-        + (4 + candidate_membership_count)
-        * _V4_GRAPH_TRANSIENT_OWNER_BYTES
+        + (4 + candidate_membership_count) * _V4_GRAPH_TRANSIENT_OWNER_BYTES
         + candidate_membership_count * _V4_GRAPH_PEAK_MEMBER_BYTES
     )
     return result_bytes + transient_bytes
@@ -214,17 +197,10 @@ async def _load_v4_coordinate_provider_sets(
 ) -> tuple[tuple[int, ...], int]:
     """Prove one NPI while converting its transient reservation to output."""
 
-    if (
-        candidate_provider_set_keys is not None
-        and not candidate_provider_set_keys
-    ):
+    if candidate_provider_set_keys is not None and not candidate_provider_set_keys:
         return (), 0
     reservation = _reserve_v4_coordinate_projection(
-        (
-            0
-            if candidate_provider_set_keys is None
-            else len(candidate_provider_set_keys)
-        ),
+        (0 if candidate_provider_set_keys is None else len(candidate_provider_set_keys)),
         retention_budget,
     )
     try:
@@ -241,16 +217,38 @@ async def _load_v4_coordinate_provider_sets(
             npi,
             candidate_provider_set_keys,
         )
-        retained_result_bytes = (
-            len(provider_set_keys) * _V4_RESULT_MEMBERSHIP_BYTES
-        )
-        retention_budget.release(
-            reservation.reservation_bytes - retained_result_bytes
-        )
+        retained_result_bytes = len(provider_set_keys) * _V4_RESULT_MEMBERSHIP_BYTES
+        retention_budget.release(reservation.reservation_bytes - retained_result_bytes)
     except BaseException:
         retention_budget.release(reservation.reservation_bytes)
         raise
     return provider_set_keys, retained_result_bytes
+
+
+async def _prewarm_v4_npi_dictionary(
+    session: Any,
+    serving_tables: PTG2ServingTables,
+    npis: Sequence[int],
+    *,
+    schema_name: str,
+) -> None:
+    """Batch-resolve external NPIs to V4 dictionary keys once per partition."""
+    if not npis or active_candidate_audit_cache_scope() is None:
+        return
+    if not callable(getattr(session, "execute", None)):
+        return
+    shared_snapshot_key = getattr(serving_tables, "shared_snapshot_key", None)
+    if shared_snapshot_key is None:
+        return
+    effective_schema = (
+        _payload_schema(serving_tables) if getattr(serving_tables, "physical_binding", None) else schema_name
+    )
+    await v4_npi_keys_for_values(
+        session,
+        snapshot_key=int(shared_snapshot_key),
+        npis=npis,
+        schema_name=effective_schema,
+    )
 
 
 async def _load_proven_v4_provider_sets(
@@ -271,16 +269,21 @@ async def _load_proven_v4_provider_sets(
     )
     provider_set_keys_by_npi: dict[int, tuple[int, ...]] = {}
     try:
+        non_empty_npis = tuple(npi for npi, keys in sorted(candidate_keys_by_npi.items()) if keys is None or keys)
+        await _prewarm_v4_npi_dictionary(
+            session,
+            serving_tables,
+            non_empty_npis,
+            schema_name=schema_name,
+        )
         for npi in sorted(candidate_keys_by_npi):
-            provider_set_keys, retained_coordinate_bytes = (
-                await _load_v4_coordinate_provider_sets(
-                    session,
-                    serving_tables,
-                    npi,
-                    candidate_keys_by_npi[npi],
-                    retention_budget,
-                    schema_name=schema_name,
-                )
+            provider_set_keys, retained_coordinate_bytes = await _load_v4_coordinate_provider_sets(
+                session,
+                serving_tables,
+                npi,
+                candidate_keys_by_npi[npi],
+                retention_budget,
+                schema_name=schema_name,
             )
             provider_set_keys_by_npi[npi] = provider_set_keys
             retained_result_bytes += retained_coordinate_bytes
@@ -290,6 +293,36 @@ async def _load_proven_v4_provider_sets(
         retention_budget.release(retained_result_bytes)
         raise
     return provider_set_keys_by_npi
+
+
+async def _load_single_pattern_npi_sets(
+    session: Any,
+    serving_tables: PTG2ServingTables,
+    npi: int,
+    retention_budget: CandidateAuditDecodedRetentionBudget,
+    *,
+    schema_name: str,
+) -> tuple[tuple[int, ...], int]:
+    """Resolve one pattern NPI under its bounded transient projection reservation."""
+    reservation = _reserve_v4_pattern_projection(1, retention_budget)
+    try:
+        coordinate_result = await _v4_sets_by_npi(
+            session,
+            serving_tables,
+            (npi,),
+            allowed_provider_set_keys=None,
+            schema_name=schema_name,
+            max_members=reservation.maximum_graph_members,
+        )
+        if set(coordinate_result) != {npi}:
+            raise PTG2ManifestArtifactError("PTG2 V4 pattern graph omitted a requested NPI")
+        provider_set_keys = tuple(coordinate_result[npi])
+        retained_coordinate_bytes = len(provider_set_keys) * _V4_RESULT_MEMBERSHIP_BYTES
+        retention_budget.release(reservation.reservation_bytes - retained_coordinate_bytes)
+        return provider_set_keys, retained_coordinate_bytes
+    except BaseException:
+        retention_budget.release(reservation.reservation_bytes)
+        raise
 
 
 async def _load_pattern_provider_sets(
@@ -302,44 +335,31 @@ async def _load_pattern_provider_sets(
 ) -> dict[int, tuple[int, ...]]:
     """Resolve each pattern coordinate within the shared result budget."""
 
-    retained_result_bytes = _result_bytes_for_npis(
-        len(requested_npis)
-    )
+    retained_result_bytes = _result_bytes_for_npis(len(requested_npis))
     retention_budget.claim(
         retained_result_bytes,
         category="the V4 pattern provider result",
     )
     provider_set_keys_by_npi: dict[int, tuple[int, ...]] = {}
     try:
-        for npi in sorted(requested_npis):
-            reservation = _reserve_v4_pattern_projection(
-                1,
-                retention_budget,
+        ordered_npis = tuple(sorted(requested_npis))
+        if ordered_npis:
+            probe_reservation = _reserve_v4_pattern_projection(1, retention_budget)
+            retention_budget.release(probe_reservation.reservation_bytes)
+            await _prewarm_v4_npi_dictionary(
+                session,
+                serving_tables,
+                ordered_npis,
+                schema_name=schema_name,
             )
-            try:
-                coordinate_result = await _v4_sets_by_npi(
-                    session,
-                    serving_tables,
-                    (npi,),
-                    allowed_provider_set_keys=None,
-                    schema_name=schema_name,
-                    max_members=reservation.maximum_graph_members,
-                )
-                if set(coordinate_result) != {npi}:
-                    raise PTG2ManifestArtifactError(
-                        "PTG2 V4 pattern graph omitted a requested NPI"
-                    )
-                provider_set_keys = tuple(coordinate_result[npi])
-                retained_coordinate_bytes = (
-                    len(provider_set_keys) * _V4_RESULT_MEMBERSHIP_BYTES
-                )
-                retention_budget.release(
-                    reservation.reservation_bytes
-                    - retained_coordinate_bytes
-                )
-            except BaseException:
-                retention_budget.release(reservation.reservation_bytes)
-                raise
+        for npi in ordered_npis:
+            provider_set_keys, retained_coordinate_bytes = await _load_single_pattern_npi_sets(
+                session,
+                serving_tables,
+                npi,
+                retention_budget,
+                schema_name=schema_name,
+            )
             retained_result_bytes += retained_coordinate_bytes
             provider_set_keys_by_npi[npi] = provider_set_keys
     except BaseException:
@@ -364,10 +384,7 @@ async def load_v4_pattern_provider_scope(
     requested_npis, retained_npi_bytes = retain_unique_integer_keys(
         chain(
             (challenge.npi for challenge in challenges),
-            (
-                occurrence.npi
-                for occurrence in persisted_audit_occurrences
-            ),
+            (occurrence.npi for occurrence in persisted_audit_occurrences),
         ),
         retention_budget,
         category="V4 graph-first NPI",
@@ -394,9 +411,7 @@ async def prove_v4_candidate_sets(
 ) -> dict[int, tuple[int, ...]]:
     """Prove only code/source candidates through one bounded V4 graph walk."""
 
-    candidate_source_bytes = _candidate_map_retained_bytes(
-        candidate_keys_by_npi
-    )
+    candidate_source_bytes = _candidate_map_retained_bytes(candidate_keys_by_npi)
     provider_set_keys_by_npi = await _load_proven_v4_provider_sets(
         session,
         serving_tables,

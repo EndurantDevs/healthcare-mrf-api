@@ -10,13 +10,15 @@ from process.ptg_parts.ptg2_batch_candidate_audit_report_schema import (
     report_digest_hex,
     strict_nonnegative_report_int,
 )
-from process.ptg_parts.ptg2_partitioned_candidate_audit_contract import (
-    PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT,
-    PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUESTS_PER_SECOND,
-    PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT,
-)
 from process.ptg_parts.ptg2_candidate_audit_contract import (
     PTG2_FAST_AUDIT_DEADLINE_SECONDS,
+)
+from process.ptg_parts.ptg2_partitioned_candidate_audit_contract import (
+    PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT,
+)
+from process.ptg_parts.ptg2_partitioned_candidate_audit_types import (
+    PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT,
+    PTG2_PARTITIONED_CANDIDATE_AUDIT_SUPPORTED_REQUEST_RATES,
 )
 
 
@@ -26,8 +28,7 @@ def validate_endpoint_duration(batch_by_field: Mapping[str, Any]) -> None:
     endpoint_duration_ms = batch_by_field.get("endpoint_duration_ms")
     if (
         not _is_valid_nonnegative_number(endpoint_duration_ms)
-        or float(endpoint_duration_ms)
-        > PTG2_FAST_AUDIT_DEADLINE_SECONDS * 1_000
+        or float(endpoint_duration_ms) > PTG2_FAST_AUDIT_DEADLINE_SECONDS * 1_000
     ):
         raise ValueError("batch audit report endpoint timing is invalid")
 
@@ -54,14 +55,11 @@ def validate_partitioned_batch_binding(
         field_name="batch.unique_challenge_count",
     )
     if (
-        batch_by_field.get("response_contract")
-        != PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT
+        batch_by_field.get("response_contract") != PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT
         or batch_by_field.get("challenge_count") != occurrence_count
         or batch_by_field.get("matched_challenge_count") != occurrence_count
-        or batch_by_field.get("persisted_audit_occurrence_count")
-        != persisted_audit_sample_count
-        or batch_by_field.get("validated_persisted_audit_occurrence_count")
-        != persisted_audit_sample_count
+        or batch_by_field.get("persisted_audit_occurrence_count") != persisted_audit_sample_count
+        or batch_by_field.get("validated_persisted_audit_occurrence_count") != persisted_audit_sample_count
         or unique_count != unique_source_condition_count
         or unique_count not in range(1, occurrence_count + 1)
         or request_digest == matched_digest
@@ -86,10 +84,7 @@ def _is_start_rate_consistent_with_span(
 ) -> bool:
     """Return whether rounded start metrics describe the same starts."""
 
-    if (
-        not _is_valid_nonnegative_number(start_rate)
-        or not _is_valid_nonnegative_number(start_span)
-    ):
+    if not _is_valid_nonnegative_number(start_rate) or not _is_valid_nonnegative_number(start_span):
         return False
     normalized_span = float(start_span)
     if expected_request_count == 1:
@@ -107,22 +102,17 @@ def _is_start_rate_consistent_with_span(
     # Both fields are independently rounded to six decimal places.
     rounding_error = 0.0000005
     return normalized_span > rounding_error and (
-        (expected_request_count - 1) / (normalized_span + rounding_error)
-        - rounding_error
+        (expected_request_count - 1) / (normalized_span + rounding_error) - rounding_error
         <= float(start_rate)
-        <= (expected_request_count - 1) / (normalized_span - rounding_error)
-        + rounding_error
+        <= (expected_request_count - 1) / (normalized_span - rounding_error) + rounding_error
     )
 
 
 def validated_partitioned_start_rate(http_metrics_by_name: Mapping[str, Any]) -> float:
-    """Accept the current pacing limit and retained reports from the earlier limit."""
+    """Accept the current pacing limit and retained reports from earlier limits."""
 
     limit = http_metrics_by_name.get("request_start_rate_limit_per_second")
-    if not _is_valid_nonnegative_number(limit) or limit not in (
-        2.0,
-        PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUESTS_PER_SECOND,
-    ):
+    if not _is_valid_nonnegative_number(limit) or limit not in PTG2_PARTITIONED_CANDIDATE_AUDIT_SUPPORTED_REQUEST_RATES:
         raise ValueError("batch audit report HTTP accounting is invalid")
     return float(limit)
 
@@ -135,9 +125,7 @@ def validate_partitioned_http_metrics(
     """Validate exact request counts, concurrency, and measured start rate."""
 
     maximum_concurrency = http_metrics_by_name.get("max_concurrency")
-    start_rate = http_metrics_by_name.get(
-        "request_start_rate_actual_per_second"
-    )
+    start_rate = http_metrics_by_name.get("request_start_rate_actual_per_second")
     start_span = http_metrics_by_name.get("request_start_span_seconds")
     start_rate_limit = validated_partitioned_start_rate(http_metrics_by_name)
     expected_metrics_by_name = {
@@ -155,7 +143,7 @@ def validate_partitioned_http_metrics(
     }
     maximum_allowed_concurrency = min(
         expected_request_count,
-        PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT,
+        PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT,
     )
     minimum_start_span = (expected_request_count - 1) / start_rate_limit - 0.1
     if (
@@ -168,10 +156,7 @@ def validate_partitioned_http_metrics(
             expected_request_count=expected_request_count,
         )
         or float(start_rate) > start_rate_limit + 0.1
-        or (
-            expected_request_count > 1
-            and float(start_span) < minimum_start_span
-        )
+        or (expected_request_count > 1 and float(start_span) < minimum_start_span)
     ):
         raise ValueError("batch audit report HTTP accounting is invalid")
 

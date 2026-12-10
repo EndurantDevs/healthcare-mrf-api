@@ -20,6 +20,11 @@ from process.ptg_parts.domain import PTG2_CANDIDATE_ACTIVATION_CONTRACT
 from process.ptg_parts.ptg2_candidate_attestation import (
     PTG2_CANDIDATE_ATTESTATION_SUPPORTED_CONTRACTS,
 )
+from process.ptg_parts.ptg2_code_dict import (
+    PTG2_CODE_DICT_STORAGE_CONTRACT,
+    PTG2CodeDictError,
+    has_snapshot_code_dict_scope,
+)
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_COLD_LOOKUP_CONTRACT,
@@ -1374,6 +1379,17 @@ async def snapshot_serving_tables(
     serving_rate_count = _optional_integer(serving_index.get("serving_rates"))
     if code_count == 0 and serving_rate_count is not None and serving_rate_count > 0:
         raise PTG2ManifestArtifactError("PTG2 shared layout is missing code metadata for a non-empty snapshot")
+    try:
+        uses_code_dict = await has_snapshot_code_dict_scope(
+            session,
+            schema_name=PTG2_SCHEMA if physical_binding is None else physical_binding.schema_name,
+            snapshot_key=int(shared_snapshot_key or 0),
+            expected_coverage_scope_id=coverage_scope_id,
+            expected_code_count=code_count,
+            has_explicit_manifest=serving_index.get("code_storage") == PTG2_CODE_DICT_STORAGE_CONTRACT,
+        )
+    except PTG2CodeDictError as exc:
+        raise PTG2ManifestArtifactError(str(exc)) from exc
     return _serving_tables_descriptor(
         snapshot_id,
         row_fields,
@@ -1382,6 +1398,7 @@ async def snapshot_serving_tables(
             "cold_lookup_contract": cold_lookup_contract,
             "shared_snapshot_key": shared_snapshot_key,
             "storage_generation": storage_generation,
+            "uses_code_dict": uses_code_dict,
         },
         source_by_field={
             "audit_sample": audit_sample,

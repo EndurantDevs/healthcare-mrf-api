@@ -11,23 +11,25 @@ import pytest
 from api import ptg2_db_sidecars as sidecars
 from api import ptg2_tables
 from process.ptg_parts import ptg2_shared_gc as shared_gc
+from process.ptg_parts import ptg2_v4_failed_layout_state as failed_state
 from process.ptg_parts import ptg2_v4_finalizer_maps as finalizer_maps
 from process.ptg_parts import ptg2_v4_finalizer_range_reader as range_reader
-from process.ptg_parts import ptg2_v4_failed_layout_state as failed_state
 from process.ptg_parts import ptg2_v4_snapshot_maps as snapshot_maps
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 from process.ptg_parts.ptg2_v4_finalizer_maps import FinalizerMapError
-from tests.ptg2_shared_gc_test_support import _Executor
 from tests.ptg2_packed_finalizer_lifecycle_support import (
     finalizer_manifest as _finalizer_manifest,
+)
+from tests.ptg2_packed_finalizer_lifecycle_support import (
     finalizer_root_fields as _finalizer_root_fields,
 )
+from tests.ptg2_shared_gc_test_support import _Executor
 from tests.ptg2_v4_orchestration_support import _v4_reuse_manifest, ptg
 from tests.test_ptg2_v4_finalizer_maps import (
-    _Rows,
-    _ScriptedSession,
     _packed_fixture,
     _root_row,
+    _Rows,
+    _ScriptedSession,
 )
 
 
@@ -85,9 +87,7 @@ def test_reused_serving_index_rejects_invalid_finalizer_manifest(mutation) -> No
     manifest = _finalizer_manifest()
     mutation(manifest)
     with pytest.raises(RuntimeError, match="finalizer mapping"):
-        ptg._validate_reused_v4_finalizer_manifest(
-            {"finalizer_mapping": manifest}
-        )
+        ptg._validate_reused_v4_finalizer_manifest({"finalizer_mapping": manifest})
 
 
 def test_reused_serving_index_rejects_explicit_null_finalizer_manifest() -> None:
@@ -143,9 +143,7 @@ def test_sealed_reuse_rejects_one_sided_mixed_or_drifted_finalizer_state(
     message: str,
 ) -> None:
     root_fields = _finalizer_root_fields()
-    layout_manifest_by_field = {
-        "serving_index": {"finalizer_mapping": _finalizer_manifest()}
-    }
+    layout_manifest_by_field = {"serving_index": {"finalizer_mapping": _finalizer_manifest()}}
     root_mutation(root_fields)
     manifest_mutation(layout_manifest_by_field)
     with pytest.raises(RuntimeError, match=message):
@@ -166,9 +164,7 @@ async def test_direct_existence_shortcuts_use_packed_range_adapter(monkeypatch):
         complete_root,
     )
 
-    assert await sidecars.has_serving_binary_code_block(
-        object(), 7, shared_snapshot_key=41
-    )
+    assert await sidecars.has_serving_binary_code_block(object(), 7, shared_snapshot_key=41)
     assert await sidecars.has_shared_provider_pages_in_db(object(), 41)
     assert packed_ranges.await_count == 1
     assert packed_ranges.await_args.kwargs["maximum_pack_rows"] == 1
@@ -180,9 +176,7 @@ async def test_packed_range_adapter_authenticates_map_and_targets(monkeypatch):
     object_kind = "by_code_provider_shard_v1"
     pack_by_field, target_rows, _expected = _packed_fixture(object_kind)
     pack_by_field["range_key"] = 7
-    session = _ScriptedSession(
-        (_Rows((_root_row(),)), _Rows((pack_by_field,)), _Rows(target_rows))
-    )
+    session = _ScriptedSession((_Rows((_root_row(),)), _Rows((pack_by_field,)), _Rows(target_rows)))
 
     keys_by_range = await sidecars._packed_finalizer_block_keys_by_range(
         session,
@@ -193,9 +187,7 @@ async def test_packed_range_adapter_authenticates_map_and_targets(monkeypatch):
     )
 
     assert keys_by_range == {7: (1, 2)}
-    range_calls = [
-        params for sql, params in session.calls if "WITH requested_range" in sql
-    ]
+    range_calls = [params for sql, params in session.calls if "WITH requested_range" in sql]
     assert range_calls[0]["batch_rows"] == 128
 
 
@@ -231,18 +223,12 @@ async def test_packed_range_adapter_chunks_target_validation(monkeypatch):
 
     assert keys_by_range == {7: (1, 2), 8: (1, 2)}
     target_calls = [
-        params
-        for sql, params in session.calls
-        if "ptg2_v4_finalizer_map_target" in sql
-        and "SELECT target.block_hash" in sql
+        params for sql, params in session.calls if "SELECT block.block_hash" in sql and "block_hashes" in params
     ]
     assert len(target_calls) == 2
+    assert not any("ptg2_v4_finalizer_map_target" in sql for sql, params in session.calls if "block_hashes" in params)
     assert all(len(params["block_hashes"]) == 2 for params in target_calls)
-    pack_calls = [
-        params
-        for sql, params in session.calls
-        if "WITH requested_range" in sql
-    ]
+    pack_calls = [params for sql, params in session.calls if "WITH requested_range" in sql]
     assert [params["has_cursor"] for params in pack_calls] == [False, True, True]
 
 
@@ -251,9 +237,7 @@ async def test_packed_range_adapter_charges_before_retaining_key():
     object_kind = "by_code_provider_shard_v1"
     pack_by_field, target_rows, _expected = _packed_fixture(object_kind)
     pack_by_field["range_key"] = 7
-    session = _ScriptedSession(
-        (_Rows((_root_row(),)), _Rows((pack_by_field,)), _Rows(target_rows))
-    )
+    session = _ScriptedSession((_Rows((_root_row(),)), _Rows((pack_by_field,)), _Rows(target_rows)))
 
     class _FailingRetention:
         budget = object()
@@ -288,9 +272,7 @@ async def test_activation_translates_packed_root_mismatch(monkeypatch):
     )
 
     with pytest.raises(PTG2ManifestArtifactError, match="root mismatch"):
-        await ptg2_tables._validate_v4_finalizer_map_root(
-            object(), snapshot_key=17
-        )
+        await ptg2_tables._validate_v4_finalizer_map_root(object(), snapshot_key=17)
 
 
 @pytest.mark.asyncio
@@ -338,12 +320,8 @@ def test_gc_sql_protects_and_releases_finalizer_map_hashes():
     assert "ptg2_v4_finalizer_map_target" in release_sql
     assert "ptg2_v4_finalizer_map_pack" in delete_sql
     assert "ptg2_v4_finalizer_map_target" in delete_sql
-    assert "ptg2_v4_finalizer_map_pack" not in shared_gc._layout_plan_sql(
-        "mrf", finalizer_tables_available=False
-    )
-    assert "ptg2_v4_finalizer_map_target" not in shared_gc._release_layouts_sql(
-        "mrf", finalizer_tables_available=False
-    )
+    assert "ptg2_v4_finalizer_map_pack" not in shared_gc._layout_plan_sql("mrf", finalizer_tables_available=False)
+    assert "ptg2_v4_finalizer_map_target" not in shared_gc._release_layouts_sql("mrf", finalizer_tables_available=False)
     base_only_delete_sql = shared_gc._delete_blocks_sql(
         "mrf",
         v4_tables_available=True,
@@ -380,12 +358,14 @@ async def test_failed_cleanup_allows_complete_finalizer_root(monkeypatch):
         AsyncMock(return_value=b"f" * 32),
     )
     executor = _Executor(
-        [{
-            "build_token": "token",
-            "is_bound": False,
-            "root_state": "building",
-            "finalizer_root_state": "complete",
-        }]
+        [
+            {
+                "build_token": "token",
+                "is_bound": False,
+                "root_state": "building",
+                "finalizer_root_state": "complete",
+            }
+        ]
     )
 
     assert await shared_gc._is_owned_v4_layout_locked(

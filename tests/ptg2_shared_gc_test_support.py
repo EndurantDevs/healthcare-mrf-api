@@ -67,6 +67,7 @@ def _patch_v4_abandonment_pipeline(
         "shared_tables": AsyncMock(return_value=True),
         "map_tables": AsyncMock(return_value=True),
         "finalizer_map_tables": AsyncMock(return_value=True),
+        "code_dict_tables": AsyncMock(return_value=False),
         "inventory": AsyncMock(return_value=inventory),
         "queue_batch": AsyncMock(side_effect=lambda _connection, **kwargs: len(kwargs["block_hashes"])),
         "delete_dense": (
@@ -79,6 +80,7 @@ def _patch_v4_abandonment_pipeline(
         ("_has_shared_tables", "shared_tables"),
         ("_has_v4_map_tables", "map_tables"),
         ("_has_v4_finalizer_map_tables", "finalizer_map_tables"),
+        ("_has_code_dict_tables", "code_dict_tables"),
         ("_owned_v4_inventory", "inventory"),
         ("_queue_owned_v4_candidate_batch", "queue_batch"),
         ("_delete_owned_v4_dense_batch", "delete_dense"),

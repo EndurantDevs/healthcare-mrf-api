@@ -21,6 +21,11 @@ from api.ptg2_native_decode import (
     native_read_strict_uvarint,
 )
 from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.ptg2_candidate_audit_cache import (
+    active_candidate_audit_cache_scope,
+    get_cached_physical_block,
+    put_cached_physical_block,
+)
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_SHARED_FORMAT_VERSION,
     PTG2_V3_SHARED_GENERATION,
@@ -884,12 +889,44 @@ class SharedBlockReadOnceScope:
             raise
         return accumulator.selection()
 
+    def _claim_cached_physical_blocks(
+        self,
+        cache_scope: tuple[str, str],
+        request: _SharedBlockReadRequest,
+        physical_hashes: frozenset[bytes],
+    ) -> tuple[dict[bytes, _SharedPhysicalBlock], tuple[bytes, ...], int]:
+        """Populate read-once accounting from cached verified CAS blocks."""
+        physical_blocks_by_hash: dict[bytes, _SharedPhysicalBlock] = {}
+        missing_hashes: list[bytes] = []
+        raw_bytes_in_fetch = 0
+        for physical_hash in sorted(physical_hashes):
+            cached_block = get_cached_physical_block(
+                cache_scope,
+                request.schema_name,
+                physical_hash,
+            )
+            remaining_raw_bytes = self._max_retained_raw_bytes - raw_bytes_in_fetch
+            if (
+                cached_block is not None
+                and cached_block.object_kind == request.object_kind
+                and len(cached_block.payload) <= remaining_raw_bytes
+            ):
+                self._physical_rows_read += 1
+                self._payload_decode_count += 1
+                raw_bytes_in_fetch += len(cached_block.payload)
+                physical_blocks_by_hash[cached_block.block_hash] = cached_block
+                self._seen_physical_identities.add((request.schema_name, cached_block.block_hash))
+            else:
+                missing_hashes.append(physical_hash)
+        return physical_blocks_by_hash, tuple(missing_hashes), raw_bytes_in_fetch
+
     async def _physical_blocks_by_hash(
         self,
         session: Any,
         request: _SharedBlockReadRequest,
         physical_hashes: frozenset[bytes],
     ) -> dict[bytes, _SharedPhysicalBlock]:
+        """Fetch and validate unique physical CAS payloads for one block read."""
         repeated_hashes = tuple(
             physical_hash
             for physical_hash in physical_hashes
@@ -897,12 +934,19 @@ class SharedBlockReadOnceScope:
         )
         if repeated_hashes:
             raise PTG2SharedBlockError("shared PTG physical block was requested more than once")
-        physical_blocks_by_hash: dict[bytes, _SharedPhysicalBlock] = {}
-        raw_bytes_in_fetch = 0
+        cache_scope = active_candidate_audit_cache_scope()
+        if cache_scope is not None:
+            physical_blocks_by_hash, missing_hashes, raw_bytes_in_fetch = self._claim_cached_physical_blocks(
+                cache_scope, request, physical_hashes
+            )
+        else:
+            physical_blocks_by_hash = {}
+            missing_hashes = tuple(physical_hashes)
+            raw_bytes_in_fetch = 0
         async for physical_record in _stream_shared_physical_records(
             session,
             request.schema_name,
-            physical_hashes,
+            missing_hashes,
         ):
             returned_hash = bytes(physical_record.get("block_hash") or b"")
             if returned_hash not in physical_hashes or returned_hash in physical_blocks_by_hash:
@@ -918,6 +962,12 @@ class SharedBlockReadOnceScope:
             raw_bytes_in_fetch += len(physical_block.payload)
             physical_blocks_by_hash[physical_block.block_hash] = physical_block
             self._seen_physical_identities.add((request.schema_name, physical_block.block_hash))
+            if cache_scope is not None:
+                put_cached_physical_block(
+                    cache_scope,
+                    request.schema_name,
+                    physical_block,
+                )
         if set(physical_hashes) != set(physical_blocks_by_hash):
             raise PTG2SharedBlockError("shared PTG layout references a missing physical block")
         self._peak_raw_bytes = max(self._peak_raw_bytes, raw_bytes_in_fetch)

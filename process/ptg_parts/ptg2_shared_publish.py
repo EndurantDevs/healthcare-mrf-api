@@ -16,29 +16,29 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from db.connection import db
 from process.ptg_parts.db_tables import _quote_ident
-from process.ptg_parts.ptg2_shared_blocks import (
-    PTG2_V3_SHARED_GENERATION,
-    PTG2_V3_SHARED_FORMAT_VERSION,
-    SharedBlock,
-    lock_shared_layout_for_dense_write,
+from process.ptg_parts.ptg2_block_build_pins import (
+    SharedBlockBuildPinLease,
+    delete_shared_block_build_pins,
+    is_pin_lease_renewed,
+    pin_shared_block_hashes,
+)
+from process.ptg_parts.ptg2_lifecycle_lock import (
+    configure_ptg2_lifecycle_transaction,
 )
 from process.ptg_parts.ptg2_shared_block_copy import (
     SelectiveSharedBlockCopyReader,
     scan_shared_block_copy,
 )
-from process.ptg_parts.ptg2_block_build_pins import (
-    SharedBlockBuildPinLease,
-    delete_shared_block_build_pins,
-    pin_shared_block_hashes,
-    is_pin_lease_renewed,
-)
-from process.ptg_parts.ptg2_lifecycle_lock import (
-    configure_ptg2_lifecycle_transaction,
+from process.ptg_parts.ptg2_shared_blocks import (
+    PTG2_V3_SHARED_FORMAT_VERSION,
+    PTG2_V3_SHARED_GENERATION,
+    SharedBlock,
+    lock_shared_layout_for_dense_write,
 )
 from process.ptg_parts.ptg2_shared_finalize import validate_v3_finalizer_summary
-from process.ptg_parts.ptg2_shared_graph import SharedGraphConversionResult
 from process.ptg_parts.ptg2_shared_graph import (
     MembershipArtifact,
+    SharedGraphConversionResult,
     SharedGraphShardBundle,
 )
 from process.ptg_parts.ptg2_v4_snapshot_maps import (
@@ -46,7 +46,6 @@ from process.ptg_parts.ptg2_v4_snapshot_maps import (
     lock_v4_shared_layout_for_map_write,
 )
 from process.ptg_parts.snapshot_tables import _ptg2_snapshot_index_name
-
 
 logger = logging.getLogger(__name__)
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -386,9 +385,7 @@ class SharedBlockCopyMetrics:
         if not metrics:
             raise ValueError("shared-block COPY metrics require at least one lane")
         integer_fields = tuple(
-            field_name
-            for field_name in cls.__dataclass_fields__
-            if not field_name.endswith("_seconds")
+            field_name for field_name in cls.__dataclass_fields__ if not field_name.endswith("_seconds")
         )
         return cls(
             **{
@@ -428,21 +425,13 @@ class _BatchedBlockStageSummary:
         self.stored_byte_count += int(aggregate_row[2])
         self.object_kinds.update(map(str, aggregate_row[3] or ()))
         if bool(aggregate_row[4]):
-            raise RuntimeError(
-                "strict V3 shared-block stage uses an incompatible format version"
-            )
+            raise RuntimeError("strict V3 shared-block stage uses an incompatible format version")
         if bool(aggregate_row[5]):
-            raise RuntimeError(
-                "strict V3 shared block stage has no payload or durable CAS row"
-            )
+            raise RuntimeError("strict V3 shared block stage has no payload or durable CAS row")
         if bool(aggregate_row[6]):
-            raise RuntimeError(
-                "strict V3 shared block conflicts with stored content metadata"
-            )
+            raise RuntimeError("strict V3 shared block conflicts with stored content metadata")
         if bool(aggregate_row[7]):
-            raise RuntimeError(
-                "strict V3 shared layout mapping conflicts with staged output"
-            )
+            raise RuntimeError("strict V3 shared layout mapping conflicts with staged output")
 
 
 @dataclass(frozen=True)
@@ -476,17 +465,11 @@ class _BatchedV4CASStageSummary:
         """Merge one verified CAS batch into the stage summary."""
 
         if bool(aggregate_row[5]):
-            raise RuntimeError(
-                "PTG V4 CAS block stage uses an incompatible format version"
-            )
+            raise RuntimeError("PTG V4 CAS block stage uses an incompatible format version")
         if bool(aggregate_row[6]):
-            raise RuntimeError(
-                "PTG V4 CAS block stage has no payload or durable CAS row"
-            )
+            raise RuntimeError("PTG V4 CAS block stage has no payload or durable CAS row")
         if bool(aggregate_row[7]):
-            raise RuntimeError(
-                "PTG V4 CAS block conflicts with stored content metadata"
-            )
+            raise RuntimeError("PTG V4 CAS block conflicts with stored content metadata")
         self.staged_row_count += int(aggregate_row[0])
         self.staged_entry_count += int(aggregate_row[1])
         self.logical_byte_count += int(aggregate_row[2])
@@ -501,8 +484,7 @@ def _validate_shared_block_copy_metric_types(
     metrics: SharedBlockCopyMetrics,
 ) -> None:
     if any(
-        type(getattr(metrics, field_name)) is not int
-        or getattr(metrics, field_name) < 0
+        type(getattr(metrics, field_name)) is not int or getattr(metrics, field_name) < 0
         for field_name in _SHARED_BLOCK_COPY_INTEGER_METRIC_FIELDS
     ):
         raise ValueError("shared-block COPY metrics require non-negative integers")
@@ -519,37 +501,20 @@ def _validate_shared_block_copy_metric_types(
 def _validate_shared_block_copy_accounting(
     metrics: SharedBlockCopyMetrics,
 ) -> None:
-    if (
-        metrics.staged_copy_bytes + metrics.reused_payload_bytes
-        != metrics.source_copy_bytes
-    ):
+    if metrics.staged_copy_bytes + metrics.reused_payload_bytes != metrics.source_copy_bytes:
         raise ValueError("shared-block COPY byte accounting is inconsistent")
-    if (
-        metrics.staged_payload_bytes + metrics.reused_payload_bytes
-        != metrics.source_payload_bytes
-    ):
+    if metrics.staged_payload_bytes + metrics.reused_payload_bytes != metrics.source_payload_bytes:
         raise ValueError("shared-block payload byte accounting is inconsistent")
-    if (
-        metrics.staged_payload_row_count + metrics.reused_payload_row_count
-        != metrics.row_count
-    ):
+    if metrics.staged_payload_row_count + metrics.reused_payload_row_count != metrics.row_count:
         raise ValueError("shared-block COPY row accounting is inconsistent")
     if (
-        metrics.durable_reused_payload_bytes + metrics.same_copy_reused_payload_bytes
-        != metrics.reused_payload_bytes
-        or metrics.durable_reused_row_count + metrics.same_copy_reused_row_count
-        != metrics.reused_payload_row_count
+        metrics.durable_reused_payload_bytes + metrics.same_copy_reused_payload_bytes != metrics.reused_payload_bytes
+        or metrics.durable_reused_row_count + metrics.same_copy_reused_row_count != metrics.reused_payload_row_count
     ):
         raise ValueError("shared-block reuse accounting is inconsistent")
-    if (
-        metrics.existing_block_count + metrics.new_block_count
-        != metrics.unique_block_count
-    ):
+    if metrics.existing_block_count + metrics.new_block_count != metrics.unique_block_count:
         raise ValueError("shared-block identity accounting is inconsistent")
-    if (
-        metrics.unique_block_count + metrics.duplicate_block_row_count
-        != metrics.row_count
-    ):
+    if metrics.unique_block_count + metrics.duplicate_block_row_count != metrics.row_count:
         raise ValueError("shared-block duplicate accounting is inconsistent")
     if metrics.staged_payload_row_count != metrics.new_block_count:
         raise ValueError("shared-block COPY staged more than one payload per new hash")
@@ -655,17 +620,13 @@ def shared_graph_bundles_from_artifacts(
         field_name = field_by_name.get(name)
         if field_name is None:
             continue
-        shard_id = str(
-            raw_entry.get("source_shard_id") or raw_entry.get("shard_id") or ""
-        ).strip()
+        shard_id = str(raw_entry.get("source_shard_id") or raw_entry.get("shard_id") or "").strip()
         path = str(raw_entry.get("path") or "").strip()
         if not shard_id or not path:
             raise RuntimeError(f"strict V3 graph artifact {name!r} lacks shard/path metadata")
         shard = artifact_by_shard.setdefault(shard_id, {})
         if field_name in shard:
-            raise RuntimeError(
-                f"strict V3 graph shard {shard_id!r} repeats direction {name!r}"
-            )
+            raise RuntimeError(f"strict V3 graph shard {shard_id!r} repeats direction {name!r}")
         shard[field_name] = MembershipArtifact(Path(path), dict(raw_entry))
 
     required_fields = (
@@ -676,14 +637,9 @@ def shared_graph_bundles_from_artifacts(
     )
     bundles: list[SharedGraphShardBundle] = []
     for shard_id, shard in sorted(artifact_by_shard.items()):
-        missing_fields = [
-            field_name for field_name in required_fields if field_name not in shard
-        ]
+        missing_fields = [field_name for field_name in required_fields if field_name not in shard]
         if missing_fields:
-            raise RuntimeError(
-                "strict V3 graph shard "
-                f"{shard_id!r} is incomplete: missing {', '.join(missing_fields)}"
-            )
+            raise RuntimeError(f"strict V3 graph shard {shard_id!r} is incomplete: missing {', '.join(missing_fields)}")
         bundles.append(
             SharedGraphShardBundle(
                 shard_id=shard_id,
@@ -762,10 +718,7 @@ async def _existing_shared_block_hashes(
     existing_hashes: set[bytes] = set()
     while remaining_hashes:
         batch_block_hashes = [
-            remaining_hashes.pop()
-            for _ in range(
-                min(len(remaining_hashes), _SHARED_BLOCK_EXISTENCE_BATCH_ROWS)
-            )
+            remaining_hashes.pop() for _ in range(min(len(remaining_hashes), _SHARED_BLOCK_EXISTENCE_BATCH_ROWS))
         ]
         # Keep scalar equality inside LATERAL so generic plans can prune to one
         # hash partition per requested block instead of walking every partition.
@@ -789,9 +742,7 @@ async def _existing_shared_block_hashes(
         for block_hash_row in block_hash_rows:
             block_hash = bytes(block_hash_row[0])
             if block_hash not in batch_hashes:
-                raise RuntimeError(
-                    "strict V3 shared-block existence query returned an unexpected hash"
-                )
+                raise RuntimeError("strict V3 shared-block existence query returned an unexpected hash")
             existing_hashes.add(block_hash)
     return existing_hashes
 
@@ -809,38 +760,20 @@ def _shared_block_copy_metrics(
     unique_block_count = len(scanned_copy.block_hashes)
     return SharedBlockCopyMetrics(
         source_copy_bytes=observed_byte_count,
-        staged_copy_bytes=(
-            copy_source.output_byte_count if selective else copy_source.byte_count
-        ),
+        staged_copy_bytes=(copy_source.output_byte_count if selective else copy_source.byte_count),
         source_payload_bytes=scanned_copy.stored_payload_bytes,
-        staged_payload_bytes=(
-            copy_source.copied_payload_bytes
-            if selective
-            else scanned_copy.stored_payload_bytes
-        ),
+        staged_payload_bytes=(copy_source.copied_payload_bytes if selective else scanned_copy.stored_payload_bytes),
         reused_payload_bytes=(copy_source.reused_payload_bytes if selective else 0),
-        durable_reused_payload_bytes=(
-            copy_source.durable_reused_payload_bytes if selective else 0
-        ),
-        same_copy_reused_payload_bytes=(
-            copy_source.same_copy_reused_payload_bytes if selective else 0
-        ),
+        durable_reused_payload_bytes=(copy_source.durable_reused_payload_bytes if selective else 0),
+        same_copy_reused_payload_bytes=(copy_source.same_copy_reused_payload_bytes if selective else 0),
         row_count=scanned_copy.row_count,
-        staged_payload_row_count=(
-            copy_source.new_block_count if selective else scanned_copy.row_count
-        ),
+        staged_payload_row_count=(copy_source.new_block_count if selective else scanned_copy.row_count),
         reused_payload_row_count=(copy_source.reused_row_count if selective else 0),
-        durable_reused_row_count=(
-            copy_source.durable_reused_row_count if selective else 0
-        ),
-        same_copy_reused_row_count=(
-            copy_source.same_copy_reused_row_count if selective else 0
-        ),
+        durable_reused_row_count=(copy_source.durable_reused_row_count if selective else 0),
+        same_copy_reused_row_count=(copy_source.same_copy_reused_row_count if selective else 0),
         unique_block_count=unique_block_count,
         existing_block_count=len(existing_hashes),
-        new_block_count=(
-            copy_source.new_block_count if selective else unique_block_count
-        ),
+        new_block_count=(copy_source.new_block_count if selective else unique_block_count),
         duplicate_block_row_count=scanned_copy.row_count - unique_block_count,
         metadata_scan_seconds=timing_by_name["metadata_scan_seconds"],
         existence_lookup_seconds=timing_by_name["existence_lookup_seconds"],
@@ -872,37 +805,22 @@ def _validated_shared_block_copy_request(
 
     path = Path(copy_path)
     if not path.is_file() or path.stat().st_size <= 0:
-        raise RuntimeError(
-            f"strict V3 shared-block COPY is missing or empty: {path}"
-        )
+        raise RuntimeError(f"strict V3 shared-block COPY is missing or empty: {path}")
     if (expected_copy_bytes is None) != (expected_copy_sha256 is None):
-        raise RuntimeError(
-            "strict V3 shared-block COPY requires both byte and digest expectations"
-        )
+        raise RuntimeError("strict V3 shared-block COPY requires both byte and digest expectations")
     if expected_copy_bytes is not None:
         if isinstance(expected_copy_bytes, bool) or int(expected_copy_bytes) <= 0:
-            raise RuntimeError(
-                "strict V3 shared-block COPY has invalid expected bytes"
-            )
+            raise RuntimeError("strict V3 shared-block COPY has invalid expected bytes")
         if path.stat().st_size != int(expected_copy_bytes):
-            raise RuntimeError(
-                "strict V3 shared-block COPY byte count changed before COPY"
-            )
+            raise RuntimeError("strict V3 shared-block COPY byte count changed before COPY")
         if (
             not isinstance(expected_copy_sha256, str)
             or len(expected_copy_sha256) != 64
-            or any(
-                character not in "0123456789abcdef"
-                for character in expected_copy_sha256
-            )
+            or any(character not in "0123456789abcdef" for character in expected_copy_sha256)
         ):
-            raise RuntimeError(
-                "strict V3 shared-block COPY has invalid expected digest"
-            )
+            raise RuntimeError("strict V3 shared-block COPY has invalid expected digest")
     if reuse_existing and expected_copy_bytes is None:
-        raise RuntimeError(
-            "strict V3 reused shared-block COPY requires byte and digest expectations"
-        )
+        raise RuntimeError("strict V3 reused shared-block COPY requires byte and digest expectations")
     return _SharedBlockCopyRequest(
         path=path,
         schema_name=schema_name,
@@ -929,17 +847,13 @@ async def _scan_shared_block_reuse(
         return None, set(), timing_by_name
     scan_started_at = time.monotonic()
     scanned_copy = scan_shared_block_copy(request.path)
-    timing_by_name["metadata_scan_seconds"] = (
-        time.monotonic() - scan_started_at
-    )
+    timing_by_name["metadata_scan_seconds"] = time.monotonic() - scan_started_at
     lookup_started_at = time.monotonic()
     existing_hashes = await _existing_shared_block_hashes(
         schema_name=request.schema_name,
         requested_hashes=scanned_copy.block_hashes,
     )
-    timing_by_name["existence_lookup_seconds"] = (
-        time.monotonic() - lookup_started_at
-    )
+    timing_by_name["existence_lookup_seconds"] = time.monotonic() - lookup_started_at
     return scanned_copy, existing_hashes, timing_by_name
 
 
@@ -952,10 +866,7 @@ def _shared_copy_source(
 ) -> Any:
     """Choose a selective or digesting source reader for one COPY."""
 
-    has_duplicate_hashes = (
-        scanned_copy is not None
-        and scanned_copy.row_count != len(scanned_copy.block_hashes)
-    )
+    has_duplicate_hashes = scanned_copy is not None and scanned_copy.row_count != len(scanned_copy.block_hashes)
     if existing_hashes or has_duplicate_hashes:
         return SelectiveSharedBlockCopyReader(
             source_file,
@@ -975,28 +886,18 @@ def _validate_completed_shared_copy(
     """Require copied bytes, digest, rows, and payload totals to remain exact."""
 
     selective = isinstance(copy_source, SelectiveSharedBlockCopyReader)
-    observed_byte_count = (
-        copy_source.source_byte_count if selective else copy_source.byte_count
-    )
-    observed_sha256 = (
-        copy_source.source_sha256 if selective else copy_source.sha256
-    )
+    observed_byte_count = copy_source.source_byte_count if selective else copy_source.byte_count
+    observed_sha256 = copy_source.source_sha256 if selective else copy_source.sha256
     if request.expected_copy_bytes is not None and (
-        observed_byte_count != int(request.expected_copy_bytes)
-        or observed_sha256 != request.expected_copy_sha256
+        observed_byte_count != int(request.expected_copy_bytes) or observed_sha256 != request.expected_copy_sha256
     ):
-        raise RuntimeError(
-            "strict V3 shared-block COPY content changed during publication"
-        )
+        raise RuntimeError("strict V3 shared-block COPY content changed during publication")
     if selective and (
         scanned_copy is None
         or copy_source.row_count != scanned_copy.row_count
-        or copy_source.reused_payload_bytes + copy_source.copied_payload_bytes
-        != scanned_copy.stored_payload_bytes
+        or copy_source.reused_payload_bytes + copy_source.copied_payload_bytes != scanned_copy.stored_payload_bytes
     ):
-        raise RuntimeError(
-            "strict V3 shared-block COPY filtering changed source aggregates"
-        )
+        raise RuntimeError("strict V3 shared-block COPY filtering changed source aggregates")
     return observed_byte_count
 
 
@@ -1017,9 +918,7 @@ async def _copy_shared_block_request(
         )
         copy_to_table = getattr(driver_connection, "copy_to_table", None)
         if copy_to_table is None:
-            raise NotImplementedError(
-                "active database driver does not expose binary COPY"
-            )
+            raise NotImplementedError("active database driver does not expose binary COPY")
         with request.path.open("rb") as source_file:
             copy_source = _shared_copy_source(
                 source_file,
@@ -1067,11 +966,9 @@ async def copy_shared_block_binary_file(
         reuse_existing=reuse_existing,
         progress_callback=progress_callback,
     )
-    scanned_copy, existing_hashes, timing_by_name = (
-        await _scan_shared_block_reuse(
-            request,
-            reuse_existing=reuse_existing,
-        )
+    scanned_copy, existing_hashes, timing_by_name = await _scan_shared_block_reuse(
+        request,
+        reuse_existing=reuse_existing,
     )
     copy_started_at = time.monotonic()
     copy_source, observed_byte_count = await _copy_shared_block_request(
@@ -1143,11 +1040,7 @@ async def _copy_binary_file_to_stage(
         if copy_to_table is None:
             raise NotImplementedError("active database driver does not expose binary COPY")
         with path.open("rb") as source:
-            measured_source = (
-                _MeasuredReader(source, progress_callback)
-                if progress_callback is not None
-                else source
-            )
+            measured_source = _MeasuredReader(source, progress_callback) if progress_callback is not None else source
             await copy_to_table(
                 _safe_identifier(stage_table),
                 source=measured_source,
@@ -1181,13 +1074,8 @@ async def _copy_text_file_to_stage(
                 columns=list(columns),
                 format="text",
             )
-            if (
-                digesting_source.byte_count != expected_bytes
-                or digesting_source.hexdigest() != expected_sha256
-            ):
-                raise RuntimeError(
-                    "strict V3 provider-set metadata changed during publication"
-                )
+            if digesting_source.byte_count != expected_bytes or digesting_source.hexdigest() != expected_sha256:
+                raise RuntimeError("strict V3 provider-set metadata changed during publication")
 
 
 class _DigestingCopySource:
@@ -1229,15 +1117,10 @@ def _provider_set_metadata_files(
         try:
             row_count = int(raw_row_count)
         except (TypeError, ValueError) as exc:
-            raise RuntimeError(
-                "strict V3 provider-set metadata row count is invalid"
-            ) from exc
+            raise RuntimeError("strict V3 provider-set metadata row count is invalid") from exc
         if row_count <= 0:
             raise RuntimeError("strict V3 provider-set metadata file must contain rows")
-        if (
-            raw_entry.get("format") != "ptg2_v3_provider_set_metadata_copy"
-            or raw_entry.get("version") != 1
-        ):
+        if raw_entry.get("format") != "ptg2_v3_provider_set_metadata_copy" or raw_entry.get("version") != 1:
             raise RuntimeError("strict V3 provider-set metadata format is incompatible")
         raw_bytes = raw_entry.get("bytes")
         raw_sha256 = raw_entry.get("sha256")
@@ -1447,17 +1330,12 @@ async def publish_shared_finalizer_dictionaries(
             observed_provider_count = await session.scalar(
                 db.text(f"SELECT COUNT(*) FROM {schema}.{quoted_provider_stage}")
             )
-            expected_metadata_rows = sum(
-                row_count
-                for _path, row_count, _bytes, _sha256 in provider_metadata_files
-            )
+            expected_metadata_rows = sum(row_count for _path, row_count, _bytes, _sha256 in provider_metadata_files)
             observed_metadata_rows = 0
             has_conflicting_metadata = False
             if provider_count > 0:
                 observed_metadata_rows = await session.scalar(
-                    db.text(
-                        f"SELECT COUNT(*) FROM {schema}.{quoted_provider_metadata_stage}"
-                    )
+                    db.text(f"SELECT COUNT(*) FROM {schema}.{quoted_provider_metadata_stage}")
                 )
                 has_conflicting_metadata = await session.scalar(
                     db.text(
@@ -1482,15 +1360,10 @@ async def publish_shared_finalizer_dictionaries(
             if bool(has_conflicting_metadata):
                 raise RuntimeError("strict V3 provider-set metadata has conflicting network names")
             if int(observed_code_count) > 0 and (
-                int(observed_scope_count) != 1
-                or int(matching_scope_count) != int(observed_code_count)
+                int(observed_scope_count) != 1 or int(matching_scope_count) != int(observed_code_count)
             ):
-                raise RuntimeError(
-                    "strict V3 code dictionary coverage scope does not match expected scope"
-                )
-            if int(observed_code_count) == 0 and (
-                int(observed_scope_count) != 0 or int(matching_scope_count) != 0
-            ):
+                raise RuntimeError("strict V3 code dictionary coverage scope does not match expected scope")
+            if int(observed_code_count) == 0 and (int(observed_scope_count) != 0 or int(matching_scope_count) != 0):
                 raise RuntimeError("strict V3 empty code dictionary has scope rows")
             if provider_count > 0:
                 await session.execute(
@@ -1531,27 +1404,61 @@ async def publish_shared_finalizer_dictionaries(
                     )
                 )
                 if bool(unmatched_provider_metadata):
-                    raise RuntimeError(
-                        "strict V3 provider-set metadata does not exactly cover the provider dictionary"
-                    )
-            await session.execute(
-                db.text(
-                    f"""
-                    INSERT INTO {schema}.ptg2_v3_code
-                        (snapshot_key, code_key, code_global_id_128, coverage_scope_id,
-                         reported_code_system, reported_code,
-                         negotiation_arrangement, billing_code_type_version,
-                         source_name, source_description, rate_count)
-                    SELECT :snapshot_key, code_key, code_global_id_128, coverage_scope_id,
-                           reported_code_system, reported_code,
-                           negotiation_arrangement, billing_code_type_version,
-                           source_name, source_description, rate_count
-                      FROM {schema}.{quoted_code_stage}
-                     ORDER BY code_key
-                    """
-                ),
-                {"snapshot_key": int(snapshot_key)},
+                    raise RuntimeError("strict V3 provider-set metadata does not exactly cover the provider dictionary")
+            from process.ptg_parts.ptg2_code_dict import (
+                PTG2CodeDictError,
+                _is_live_sqlalchemy_session,
+                has_code_dict_tables,
+                publish_staged_codes_to_dict,
+                resolve_code_storage_mode,
             )
+
+            configured_code_mode = resolve_code_storage_mode()
+            code_dict_installed = configured_code_mode != "legacy" and await has_code_dict_tables(
+                session, schema_name=schema_name
+            )
+            effective_code_mode = configured_code_mode if code_dict_installed else "legacy"
+            if configured_code_mode != effective_code_mode:
+                if configured_code_mode == "dict_only" and _is_live_sqlalchemy_session(session):
+                    raise PTG2CodeDictError(
+                        f"Configured code storage mode dict_only requires dictionary tables in schema {schema_name}"
+                    )
+                logger.warning(
+                    "Configured PTG2 code storage mode %s unavailable in schema %s; falling back to %s",
+                    configured_code_mode,
+                    schema_name,
+                    effective_code_mode,
+                )
+            if effective_code_mode in ("dual", "dict_only"):
+                await publish_staged_codes_to_dict(
+                    session,
+                    schema_name=schema_name,
+                    stage_table_name=code_stage,
+                    snapshot_key=int(snapshot_key),
+                    coverage_scope_id=bytes(coverage_scope_id),
+                    expected_code_count=int(code_count),
+                    expected_serving_rate_count=int(serving_rate_count),
+                    storage_mode=effective_code_mode,
+                )
+            if effective_code_mode in ("legacy", "dual"):
+                await session.execute(
+                    db.text(
+                        f"""
+                        INSERT INTO {schema}.ptg2_v3_code
+                            (snapshot_key, code_key, code_global_id_128, coverage_scope_id,
+                             reported_code_system, reported_code,
+                             negotiation_arrangement, billing_code_type_version,
+                             source_name, source_description, rate_count)
+                        SELECT :snapshot_key, code_key, code_global_id_128, coverage_scope_id,
+                               reported_code_system, reported_code,
+                               negotiation_arrangement, billing_code_type_version,
+                               source_name, source_description, rate_count
+                          FROM {schema}.{quoted_code_stage}
+                         ORDER BY code_key
+                        """
+                    ),
+                    {"snapshot_key": int(snapshot_key)},
+                )
             await session.execute(
                 db.text(
                     f"""
@@ -1590,12 +1497,7 @@ async def _staged_shared_mapping_count(
 ) -> int:
     """Return the exact staged mapping count."""
 
-    return int(
-        await session.scalar(
-            db.text(f"SELECT COUNT(*) FROM {schema}.{stage}")
-        )
-        or 0
-    )
+    return int(await session.scalar(db.text(f"SELECT COUNT(*) FROM {schema}.{stage}")) or 0)
 
 
 async def _insert_shared_mapping_rows(
@@ -1733,18 +1635,8 @@ async def _open_batched_stage_cursors(
         seen_hash,
         seen_coordinate,
     ) = _batched_stage_object_names()
-    await session.execute(
-        db.text(
-            f"CREATE TEMP TABLE {batch} "
-            "(row_ctid tid PRIMARY KEY) ON COMMIT DROP"
-        )
-    )
-    await session.execute(
-        db.text(
-            f"CREATE TEMP TABLE {seen_hash} "
-            "(block_hash bytea PRIMARY KEY) ON COMMIT DROP"
-        )
-    )
+    await session.execute(db.text(f"CREATE TEMP TABLE {batch} (row_ctid tid PRIMARY KEY) ON COMMIT DROP"))
+    await session.execute(db.text(f"CREATE TEMP TABLE {seen_hash} (block_hash bytea PRIMARY KEY) ON COMMIT DROP"))
     await session.execute(
         db.text(
             f"CREATE TEMP TABLE {seen_coordinate} "
@@ -1757,11 +1649,7 @@ async def _open_batched_stage_cursors(
         (reuse_cursor, "WHERE payload IS NULL"),
     ):
         await session.execute(
-            db.text(
-                f"DECLARE {cursor} NO SCROLL CURSOR FOR "
-                f"SELECT ctid::text FROM {schema}.{stage} "
-                f"{stage_predicate}"
-            )
+            db.text(f"DECLARE {cursor} NO SCROLL CURSOR FOR SELECT ctid::text FROM {schema}.{stage} {stage_predicate}")
         )
     return _BatchedStageCursors(
         publication_cursors=(payload_cursor, reuse_cursor),
@@ -1779,18 +1667,13 @@ async def _load_next_stage_batch(
 ) -> tuple[str, ...]:
     """Fetch and materialize one bounded physical stage slice."""
 
-    result = await session.execute(
-        db.text(f"FETCH FORWARD {_SHARED_BLOCK_PUBLISH_BATCH_ROWS} FROM {cursor}")
-    )
+    result = await session.execute(db.text(f"FETCH FORWARD {_SHARED_BLOCK_PUBLISH_BATCH_ROWS} FROM {cursor}"))
     row_ctids = tuple(str(row[0]) for row in result.all())
     if not row_ctids:
         return ()
     await session.execute(db.text(f"TRUNCATE TABLE {batch}"))
     await session.execute(
-        db.text(
-            f"INSERT INTO {batch} (row_ctid) "
-            "VALUES (CAST(CAST(:row_ctid AS text) AS tid))"
-        ),
+        db.text(f"INSERT INTO {batch} (row_ctid) VALUES (CAST(CAST(:row_ctid AS text) AS tid))"),
         [{"row_ctid": row_ctid} for row_ctid in row_ctids],
     )
     return row_ctids
@@ -1808,9 +1691,7 @@ async def _publish_shared_block_batch(
 ) -> tuple[Sequence[Any], int, int]:
     """Publish and verify one bounded stage batch."""
 
-    format_parameter_map = {
-        "format_version": PTG2_V3_SHARED_FORMAT_VERSION
-    }
+    format_parameter_map = {"format_version": PTG2_V3_SHARED_FORMAT_VERSION}
     template_name_map = {
         "schema": schema,
         "stage": stage,
@@ -1822,12 +1703,8 @@ async def _publish_shared_block_batch(
         db.text(_BATCH_INSERT_MAPPING_SQL.format(**template_name_map)),
         {"snapshot_key": int(snapshot_key)},
     )
-    new_hashes = await session.scalar(
-        db.text(_BATCH_COUNT_HASH_SQL.format(**template_name_map))
-    )
-    new_coordinates = await session.scalar(
-        db.text(_BATCH_COUNT_COORDINATE_SQL.format(**template_name_map))
-    )
+    new_hashes = await session.scalar(db.text(_BATCH_COUNT_HASH_SQL.format(**template_name_map)))
+    new_coordinates = await session.scalar(db.text(_BATCH_COUNT_COORDINATE_SQL.format(**template_name_map)))
     aggregate_result = await session.execute(
         db.text(_BATCH_AGGREGATE_SQL.format(**template_name_map)),
         {
@@ -1842,17 +1719,11 @@ def _validate_shared_block_batch(block_validation: Sequence[Any]) -> None:
     """Reject an invalid batch before GC cancellation or snapshot mapping."""
 
     if bool(block_validation[5]):
-        raise RuntimeError(
-            "strict V3 shared-block stage uses an incompatible format version"
-        )
+        raise RuntimeError("strict V3 shared-block stage uses an incompatible format version")
     if bool(block_validation[6]):
-        raise RuntimeError(
-            "strict V3 shared block stage has no payload or durable CAS row"
-        )
+        raise RuntimeError("strict V3 shared block stage has no payload or durable CAS row")
     if bool(block_validation[7]):
-        raise RuntimeError(
-            "strict V3 shared block conflicts with stored content metadata"
-        )
+        raise RuntimeError("strict V3 shared block conflicts with stored content metadata")
 
 
 def _validated_batched_stage_publication(
@@ -1866,15 +1737,10 @@ def _validated_batched_stage_publication(
         summary.logical_byte_count,
         summary.stored_byte_count,
     )
-    if (
-        min(numeric_totals) < 0
-        or summary.unique_block_count > summary.mapping_count
-    ):
+    if min(numeric_totals) < 0 or summary.unique_block_count > summary.mapping_count:
         raise RuntimeError("strict V3 shared block stage returned invalid aggregates")
     if summary.coordinate_count != summary.mapping_count:
-        raise RuntimeError(
-            "strict V3 shared layout mapping conflicts with staged output"
-        )
+        raise RuntimeError("strict V3 shared layout mapping conflicts with staged output")
     object_kinds = tuple(sorted(summary.object_kinds))
     return SharedBlockStagePublication(
         object_kinds=object_kinds,
@@ -1906,16 +1772,14 @@ async def _drain_shared_block_stage_cursors(
             )
             if not row_ctids:
                 break
-            aggregate_row, new_hashes, new_coordinates = (
-                await _publish_shared_block_batch(
-                    session,
-                    schema=schema,
-                    stage=stage,
-                    batch=cursor_set.batch_table,
-                    seen_hash=cursor_set.seen_hash_table,
-                    seen_coordinate=cursor_set.seen_coordinate_table,
-                    snapshot_key=int(snapshot_key),
-                )
+            aggregate_row, new_hashes, new_coordinates = await _publish_shared_block_batch(
+                session,
+                schema=schema,
+                stage=stage,
+                batch=cursor_set.batch_table,
+                seen_hash=cursor_set.seen_hash_table,
+                seen_coordinate=cursor_set.seen_coordinate_table,
+                snapshot_key=int(snapshot_key),
             )
             summary.add(
                 aggregate_row,
@@ -1964,9 +1828,7 @@ async def _v4_stage_hash_batch(
     stage: str,
     last_hash: bytes | None,
 ) -> tuple[bytes, ...]:
-    batch_parameters_by_name = {
-        "batch_rows": _SHARED_BLOCK_PUBLISH_BATCH_ROWS
-    }
+    batch_parameters_by_name = {"batch_rows": _SHARED_BLOCK_PUBLISH_BATCH_ROWS}
     cursor_predicate = ""
     if last_hash is not None:
         cursor_predicate = " WHERE staged.block_hash > :last_hash"
@@ -2001,12 +1863,9 @@ async def _pin_v4_cas_stage(
     pin_token: str,
     progress_callback: Callable[[str, int], None],
 ) -> str:
-    block_hash_index = _quote_ident(
-        _ptg2_snapshot_index_name(pin_token, "block_hash_idx")
-    )
+    block_hash_index = _quote_ident(_ptg2_snapshot_index_name(pin_token, "block_hash_idx"))
     await db.status(
-        f"CREATE INDEX IF NOT EXISTS {block_hash_index} "
-        f"ON {schema}.{stage} (block_hash) WITH (fillfactor = 100);"
+        f"CREATE INDEX IF NOT EXISTS {block_hash_index} ON {schema}.{stage} (block_hash) WITH (fillfactor = 100);"
     )
     await db.status(f"ANALYZE {schema}.{stage} (block_hash);")
     last_hash: bytes | None = None
@@ -2073,10 +1932,7 @@ def _is_cas_statement_timeout(error: BaseException) -> bool:
         if message is None:
             message = getattr(getattr(error, "diag", None), "message_primary", None)
         if sqlstate and isinstance(message, str):
-            return (
-                str(sqlstate) == "57014"
-                and message == "canceling statement due to statement timeout"
-            )
+            return str(sqlstate) == "57014" and message == "canceling statement due to statement timeout"
         nested = getattr(error, "orig", None)
         if not isinstance(nested, BaseException):
             nested = getattr(error, "__cause__", None)
@@ -2136,9 +1992,7 @@ async def _publish_durable_cas_subbatch(
             build_token=str(build_token),
             expected_generation=expected_generation,
         )
-        await _insert_and_validate_cas_batch(
-            session, schema=schema, stage=stage, block_hashes=block_hashes
-        )
+        await _insert_and_validate_cas_batch(session, schema=schema, stage=stage, block_hashes=block_hashes)
         if not await is_pin_lease_renewed(
             session,
             schema_name=schema_name,
@@ -2164,7 +2018,7 @@ async def _publish_durable_cas_batch(
     offset = 0
     batch_rows = len(block_hashes)
     while offset < len(block_hashes):
-        subbatch = block_hashes[offset:offset + batch_rows]
+        subbatch = block_hashes[offset : offset + batch_rows]
         try:
             await _publish_durable_cas_subbatch(
                 schema_name=schema_name,
@@ -2181,7 +2035,9 @@ async def _publish_durable_cas_batch(
             batch_rows = max(1, len(subbatch) // 2)
             logger.warning(
                 "PTG CAS batch reduced after statement timeout: stage=%s rows=%s->%s",
-                stage, len(subbatch), batch_rows,
+                stage,
+                len(subbatch),
+                batch_rows,
             )
         else:
             offset += len(subbatch)
@@ -2218,9 +2074,7 @@ async def prepare_shared_cas_block_stage(
             last_hash=last_hash,
         )
         if not block_hashes:
-            await db.status(
-                f"DROP INDEX IF EXISTS {schema}.{block_hash_index};"
-            )
+            await db.status(f"DROP INDEX IF EXISTS {schema}.{block_hash_index};")
             return
         await _publish_durable_cas_batch(
             schema_name=schema_name,
@@ -2265,9 +2119,7 @@ async def prepare_v4_cas_block_stage(
             last_hash=last_hash,
         )
         if not block_hashes:
-            await db.status(
-                f"DROP INDEX IF EXISTS {schema}.{block_hash_index};"
-            )
+            await db.status(f"DROP INDEX IF EXISTS {schema}.{block_hash_index};")
             return
         await _publish_v4_durable_cas_batch(
             schema_name=schema_name,
@@ -2297,9 +2149,7 @@ async def _publish_v4_cas_batch(
         "batch": batch,
         "seen_hash": seen_hash,
     }
-    unique_result = await session.execute(
-        db.text(_V4_BATCH_UNIQUE_TOTALS_SQL.format(**template_name_map))
-    )
+    unique_result = await session.execute(db.text(_V4_BATCH_UNIQUE_TOTALS_SQL.format(**template_name_map)))
     aggregate_result = await session.execute(
         db.text(_V4_BATCH_AGGREGATE_SQL.format(**template_name_map)),
         {"format_version": PTG2_V3_SHARED_FORMAT_VERSION},
@@ -2490,9 +2340,7 @@ async def _attach_shared_block_stage(
         )
         await lease.close()
         if deleted_pin_count != publication.unique_block_count:
-            raise RuntimeError(
-                "PTG V3 block pin set changed before mapping attach"
-            )
+            raise RuntimeError("PTG V3 block pin set changed before mapping attach")
         return publication
 
 
@@ -2602,10 +2450,7 @@ async def publish_v4_cas_block_stage(
         build_token,
         progress_callback,
     )
-    raise RuntimeError(
-        "standalone V4 CAS publication is disabled; "
-        "publish the complete atomic V4 graph instead"
-    )
+    raise RuntimeError("standalone V4 CAS publication is disabled; publish the complete atomic V4 graph instead")
 
 
 # Keep the private names used by focused compatibility tests without making
@@ -2630,11 +2475,7 @@ async def _publish_graph_block_stage(
         stage_table=stage_table,
         snapshot_key=int(snapshot_key),
         build_token=build_token,
-        **(
-            {"progress_callback": progress_callback}
-            if progress_callback is not None
-            else {}
-        ),
+        **({"progress_callback": progress_callback} if progress_callback is not None else {}),
     )
     if (
         publication.mapping_count != int(conversion.block_count)
@@ -2680,11 +2521,7 @@ async def publish_shared_graph(
             conversion.block_copy_path,
             schema_name=schema_name,
             stage_table=block_stage,
-            **(
-                {"progress_callback": progress_callback}
-                if progress_callback is not None
-                else {}
-            ),
+            **({"progress_callback": progress_callback} if progress_callback is not None else {}),
         )
         block_publication = await _publish_graph_block_stage(
             conversion,
@@ -2692,11 +2529,7 @@ async def publish_shared_graph(
             stage_table=block_stage,
             snapshot_key=int(snapshot_key),
             build_token=build_token,
-            **(
-                {"progress_callback": progress_callback}
-                if progress_callback is not None
-                else {}
-            ),
+            **({"progress_callback": progress_callback} if progress_callback is not None else {}),
         )
         for ddl in (
             f"""
@@ -2727,33 +2560,21 @@ async def publish_shared_graph(
             schema_name=schema_name,
             stage_table=owner_stage,
             columns=("direction", "owner_key", "first_chunk", "member_offset", "member_count"),
-            **(
-                {"progress_callback": progress_callback}
-                if progress_callback is not None
-                else {}
-            ),
+            **({"progress_callback": progress_callback} if progress_callback is not None else {}),
         )
         await _copy_binary_file_to_stage(
             conversion.group_copy_path,
             schema_name=schema_name,
             stage_table=group_stage,
             columns=("provider_group_key", "provider_group_global_id_128"),
-            **(
-                {"progress_callback": progress_callback}
-                if progress_callback is not None
-                else {}
-            ),
+            **({"progress_callback": progress_callback} if progress_callback is not None else {}),
         )
         await _copy_binary_file_to_stage(
             conversion.npi_copy_path,
             schema_name=schema_name,
             stage_table=npi_stage,
             columns=("npi",),
-            **(
-                {"progress_callback": progress_callback}
-                if progress_callback is not None
-                else {}
-            ),
+            **({"progress_callback": progress_callback} if progress_callback is not None else {}),
         )
         async with db.transaction() as session:
             await lock_shared_layout_for_dense_write(
@@ -2784,9 +2605,7 @@ async def publish_shared_graph(
                 group_id_count,
             ) = _integer_counts(observed.one())
             _report_publish_work(progress_callback, "publish_batches")
-            if (owner_count, group_count, npi_count) != _expected_graph_row_counts(
-                conversion
-            ):
+            if (owner_count, group_count, npi_count) != _expected_graph_row_counts(conversion):
                 raise RuntimeError("strict V3 graph row count changed during binary COPY")
             if group_key_count != group_count or group_id_count != group_count:
                 raise RuntimeError("strict V3 provider-group dictionary changed during binary COPY")
@@ -2832,9 +2651,7 @@ async def publish_shared_graph(
                 snapshot_parameter_map,
             )
             _report_publish_work(progress_callback, "publish_batches")
-            if _integer_counts(published.one()) != _expected_graph_row_counts(
-                conversion
-            ):
+            if _integer_counts(published.one()) != _expected_graph_row_counts(conversion):
                 raise RuntimeError("strict V3 graph published row count mismatch")
     finally:
         await db.status(

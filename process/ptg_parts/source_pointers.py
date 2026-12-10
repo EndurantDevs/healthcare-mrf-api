@@ -40,6 +40,7 @@ from process.ptg_parts.ptg2_lifecycle_lock import (
     PTG2LifecycleLockDeferred,
     acquire_ptg2_source_lifecycle_lock,
     is_retryable_lifecycle_database_error,
+    run_with_ptg2_lifecycle_retry,
 )
 from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
 from process.ptg_parts.ptg2_shared_blocks import bind_snapshot_to_shared_layout
@@ -780,6 +781,58 @@ def _candidate_stage_plan_entries(
     ]
 
 
+@dataclass(frozen=True)
+class _CandidateStageTxContext:
+    """Immutable inputs for staging one validated PTG source candidate."""
+
+    schema_name: str
+    source_key: str
+    snapshot_id: str
+    previous_snapshot_id: str | None
+    import_month: datetime.date
+    updated_at: datetime.datetime
+    candidate_attributes_by_field: dict[str, Any]
+    shared_snapshot_key: int
+    coverage_scope_id: bytes
+    coverage_plan_scopes: Sequence[Any]
+
+
+async def _stage_ptg2_source_candidate_once(
+    ctx: _CandidateStageTxContext,
+) -> list[dict[str, Any]]:
+    """Execute one fenced transaction staging a validated source candidate."""
+    async with db.transaction() as session:
+        await _acquire_source_pointer_gc_lock(session, source_key=ctx.source_key)
+        await bind_snapshot_to_shared_layout(
+            session,
+            schema_name=ctx.schema_name,
+            snapshot_id=ctx.snapshot_id,
+            snapshot_key=ctx.shared_snapshot_key,
+        )
+        entries = _candidate_stage_plan_entries(
+            ctx.coverage_plan_scopes,
+            import_month=ctx.import_month,
+            source_key=ctx.source_key,
+            snapshot_id=ctx.snapshot_id,
+            previous_snapshot_id=ctx.previous_snapshot_id,
+            updated_at=ctx.updated_at,
+        )
+        await _bind_snapshot_coverage_scope(
+            session,
+            schema_name=ctx.schema_name,
+            snapshot_id=ctx.snapshot_id,
+            coverage_scope_id=ctx.coverage_scope_id,
+            plan_pointer_entries=entries,
+            coverage_plan_scopes=ctx.coverage_plan_scopes,
+        )
+        await _stage_snapshot_in_pointer_transaction(
+            session,
+            schema_name=ctx.schema_name,
+            snapshot_attributes=ctx.candidate_attributes_by_field,
+        )
+        return entries
+
+
 async def _stage_ptg2_source_candidate(
     *,
     source_key: str,
@@ -793,45 +846,25 @@ async def _stage_ptg2_source_candidate(
 ) -> dict[str, Any]:
     """Bind a sealed V3 layout without changing any live serving pointer."""
 
-    schema_name = resolve_ptg2_schema()
     previous_snapshot_id = snapshot_attributes.get("previous_snapshot_id")
     candidate_attributes = candidate_snapshot_attributes(
         snapshot_attributes,
         source_key=source_key,
         previous_snapshot_id=previous_snapshot_id,
     )
-    async with db.transaction() as session:
-        await _acquire_source_pointer_gc_lock(
-            session,
-            source_key=source_key,
-        )
-        await bind_snapshot_to_shared_layout(
-            session,
-            schema_name=schema_name,
-            snapshot_id=snapshot_id,
-            snapshot_key=int(shared_snapshot_key),
-        )
-        plan_pointer_entries = _candidate_stage_plan_entries(
-            coverage_plan_scopes,
-            import_month=import_month,
-            source_key=source_key,
-            snapshot_id=snapshot_id,
-            previous_snapshot_id=previous_snapshot_id,
-            updated_at=updated_at,
-        )
-        await _bind_snapshot_coverage_scope(
-            session,
-            schema_name=schema_name,
-            snapshot_id=snapshot_id,
-            coverage_scope_id=coverage_scope_id,
-            plan_pointer_entries=plan_pointer_entries,
-            coverage_plan_scopes=coverage_plan_scopes,
-        )
-        await _stage_snapshot_in_pointer_transaction(
-            session,
-            schema_name=schema_name,
-            snapshot_attributes=candidate_attributes,
-        )
+    ctx = _CandidateStageTxContext(
+        schema_name=resolve_ptg2_schema(),
+        source_key=source_key,
+        snapshot_id=snapshot_id,
+        previous_snapshot_id=previous_snapshot_id,
+        import_month=import_month,
+        updated_at=updated_at,
+        candidate_attributes_by_field=candidate_attributes,
+        shared_snapshot_key=int(shared_snapshot_key),
+        coverage_scope_id=coverage_scope_id,
+        coverage_plan_scopes=coverage_plan_scopes,
+    )
+    plan_pointer_entries = await run_with_ptg2_lifecycle_retry(lambda: _stage_ptg2_source_candidate_once(ctx))
     return {
         "status": "validated",
         "source_key": source_key,
@@ -1097,16 +1130,19 @@ async def _commit_candidate_activation(
 ) -> dict[str, Any]:
     """Commit one source-local activation and its projection dirty marker."""
 
-    async with db.transaction() as session:
-        return await activate_ptg2_candidate_in_transaction(
-            session,
-            schema_name=schema_name,
-            source_key=source_key,
-            snapshot_id=snapshot_id,
-            expected_current_snapshot_id=expected_current_snapshot_id,
-            expected_audit_only_attestation_digest=(expected_audit_only_attestation_digest),
-            rollback_owner_id=rollback_owner_id,
-        )
+    async def _commit_activation_tx() -> dict[str, Any]:
+        async with db.transaction() as session:
+            return await activate_ptg2_candidate_in_transaction(
+                session,
+                schema_name=schema_name,
+                source_key=source_key,
+                snapshot_id=snapshot_id,
+                expected_current_snapshot_id=expected_current_snapshot_id,
+                expected_audit_only_attestation_digest=(expected_audit_only_attestation_digest),
+                rollback_owner_id=rollback_owner_id,
+            )
+
+    return await run_with_ptg2_lifecycle_retry(_commit_activation_tx)
 
 
 async def _attach_legacy_global_pointer_status(
@@ -1635,6 +1671,142 @@ activate_ptg2_source_candidate_in_transaction = activate_ptg2_candidate_in_trans
 _activate_ptg2_source_candidate_in_transaction = _activate_source_candidate_tx
 
 
+@dataclass(frozen=True)
+class _PointerPublishTxContext:
+    """Immutable inputs for promoting one PTG source snapshot pointer."""
+
+    schema_name: str
+    source_key: str
+    snapshot_id: str
+    previous_snapshot_id: str | None
+    import_month: datetime.date
+    updated_at: datetime.datetime
+    snapshot_attributes: dict[str, Any] | None
+    shared_snapshot_key: int | None
+    coverage_scope_id: bytes | None
+    coverage_plan_scopes: Sequence[Any] | None
+    require_audit_attestation: bool
+    locked_validator: Callable[[Any], Awaitable[None]] | None
+    should_project_global_pointer: bool
+
+
+async def _bind_direct_pointer_layout_and_scope(
+    session: Any,
+    ctx: _PointerPublishTxContext,
+) -> list[dict[str, Any]]:
+    """Bind optional shared layout and coverage scope and return plan pointer rows."""
+    if ctx.shared_snapshot_key is not None:
+        await bind_snapshot_to_shared_layout(
+            session,
+            schema_name=ctx.schema_name,
+            snapshot_id=ctx.snapshot_id,
+            snapshot_key=int(ctx.shared_snapshot_key),
+        )
+    plan_pointer_entries = await _source_plan_rows(
+        snapshot_id=ctx.snapshot_id,
+        source_key=ctx.source_key,
+        import_month=ctx.import_month,
+        previous_snapshot_id=ctx.previous_snapshot_id,
+        updated_at=ctx.updated_at,
+    )
+    if ctx.shared_snapshot_key is not None:
+        if ctx.coverage_scope_id is None:
+            raise ValueError("strict V3 publication requires a coverage scope id")
+        await _bind_snapshot_coverage_scope(
+            session,
+            schema_name=ctx.schema_name,
+            snapshot_id=ctx.snapshot_id,
+            coverage_scope_id=ctx.coverage_scope_id,
+            plan_pointer_entries=plan_pointer_entries,
+            coverage_plan_scopes=ctx.coverage_plan_scopes,
+        )
+    return plan_pointer_entries
+
+
+async def _promote_direct_source_pointer_in_tx(
+    session: Any,
+    ctx: _PointerPublishTxContext,
+    authoritative_snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind layout/scope if needed and swap source + plan pointers directly."""
+    plan_pointer_entries = await _bind_direct_pointer_layout_and_scope(session, ctx)
+    if ctx.snapshot_attributes is None and (
+        str(authoritative_snapshot.get("status") or "").strip().lower() != PTG2_STATUS_PUBLISHED
+    ):
+        raise ValueError("source-pointer repoint requires an already published snapshot")
+    await _compare_and_swap_source_pointer(
+        session,
+        schema_name=ctx.schema_name,
+        source_key=ctx.source_key,
+        snapshot_id=ctx.snapshot_id,
+        previous_snapshot_id=ctx.previous_snapshot_id,
+        import_month=ctx.import_month,
+        updated_at=ctx.updated_at,
+    )
+    await _publish_snapshot_in_pointer_transaction(
+        session,
+        schema_name=ctx.schema_name,
+        snapshot_attributes=ctx.snapshot_attributes,
+    )
+    await _replace_source_plan_pointers(
+        session,
+        schema_name=ctx.schema_name,
+        source_key=ctx.source_key,
+        plan_pointer_entries=plan_pointer_entries,
+    )
+    return {
+        "status": "promoted",
+        "source_key": ctx.source_key,
+        "snapshot_id": ctx.snapshot_id,
+        "previous_snapshot_id": ctx.previous_snapshot_id,
+        "plan_source_count": len(plan_pointer_entries),
+        "global_pointer": (
+            "pending_compatibility_projection" if ctx.should_project_global_pointer else "not_requested"
+        ),
+    }
+
+
+async def _publish_ptg2_source_pointers_once(
+    ctx: _PointerPublishTxContext,
+) -> dict[str, Any]:
+    """Execute one fenced transaction activating or swapping a source pointer."""
+    async with db.transaction() as session:
+        await _acquire_source_pointer_gc_lock(session, source_key=ctx.source_key)
+        await lock_writable_snapshot(
+            session,
+            db,
+            schema_name=ctx.schema_name,
+            snapshot_id=ctx.snapshot_id,
+        )
+        if ctx.locked_validator is not None:
+            await ctx.locked_validator(session)
+        authoritative_snapshot = await _locked_snapshot_publication_row(
+            session,
+            schema_name=ctx.schema_name,
+            snapshot_id=ctx.snapshot_id,
+        )
+        if ctx.require_audit_attestation or _needs_audited_candidate_activation(authoritative_snapshot):
+            tx_publication_by_field = await _activate_ptg2_source_candidate_in_transaction(
+                session,
+                schema_name=ctx.schema_name,
+                source_key=ctx.source_key,
+                snapshot_id=ctx.snapshot_id,
+                expected_current_snapshot_id=ctx.previous_snapshot_id,
+            )
+        else:
+            tx_publication_by_field = await _promote_direct_source_pointer_in_tx(
+                session,
+                ctx,
+                authoritative_snapshot,
+            )
+        await mark_legacy_global_projection_dirty(
+            session,
+            schema_name=ctx.schema_name,
+            source_key=ctx.source_key,
+        )
+        return tx_publication_by_field
+
+
 async def _publish_ptg2_source_pointers(
     *,
     source_key: str,
@@ -1659,100 +1831,23 @@ async def _publish_ptg2_source_pointers(
         str(snapshot_attributes.get("snapshot_id") or "").strip() != normalized_snapshot_id
     ):
         raise ValueError("snapshot attributes do not match the requested snapshot")
-    schema_name = resolve_ptg2_schema()
-    publication_by_field: dict[str, Any]
     should_project_global_pointer = snapshot_attributes is not None
-    async with db.transaction() as session:
-        await _acquire_source_pointer_gc_lock(
-            session,
-            source_key=normalized_source_key,
-        )
-        await lock_writable_snapshot(
-            session,
-            db,
-            schema_name=schema_name,
-            snapshot_id=normalized_snapshot_id,
-        )
-        if locked_validator is not None:
-            await locked_validator(session)
-        authoritative_snapshot = await _locked_snapshot_publication_row(
-            session,
-            schema_name=schema_name,
-            snapshot_id=normalized_snapshot_id,
-        )
-        if require_audit_attestation or _needs_audited_candidate_activation(authoritative_snapshot):
-            publication_by_field = await _activate_ptg2_source_candidate_in_transaction(
-                session,
-                schema_name=schema_name,
-                source_key=normalized_source_key,
-                snapshot_id=normalized_snapshot_id,
-                expected_current_snapshot_id=previous_snapshot_id,
-            )
-        else:
-            if shared_snapshot_key is not None:
-                await bind_snapshot_to_shared_layout(
-                    session,
-                    schema_name=schema_name,
-                    snapshot_id=normalized_snapshot_id,
-                    snapshot_key=int(shared_snapshot_key),
-                )
-            plan_pointer_entries = await _source_plan_rows(
-                snapshot_id=normalized_snapshot_id,
-                source_key=normalized_source_key,
-                import_month=import_month,
-                previous_snapshot_id=previous_snapshot_id,
-                updated_at=updated_at,
-            )
-            if shared_snapshot_key is not None:
-                if coverage_scope_id is None:
-                    raise ValueError("strict V3 publication requires a coverage scope id")
-                await _bind_snapshot_coverage_scope(
-                    session,
-                    schema_name=schema_name,
-                    snapshot_id=normalized_snapshot_id,
-                    coverage_scope_id=coverage_scope_id,
-                    plan_pointer_entries=plan_pointer_entries,
-                    coverage_plan_scopes=coverage_plan_scopes,
-                )
-            if snapshot_attributes is None and (
-                str(authoritative_snapshot.get("status") or "").strip().lower() != PTG2_STATUS_PUBLISHED
-            ):
-                raise ValueError("source-pointer repoint requires an already published snapshot")
-            await _compare_and_swap_source_pointer(
-                session,
-                schema_name=schema_name,
-                source_key=normalized_source_key,
-                snapshot_id=normalized_snapshot_id,
-                previous_snapshot_id=previous_snapshot_id,
-                import_month=import_month,
-                updated_at=updated_at,
-            )
-            await _publish_snapshot_in_pointer_transaction(
-                session,
-                schema_name=schema_name,
-                snapshot_attributes=snapshot_attributes,
-            )
-            await _replace_source_plan_pointers(
-                session,
-                schema_name=schema_name,
-                source_key=normalized_source_key,
-                plan_pointer_entries=plan_pointer_entries,
-            )
-            publication_by_field = {
-                "status": "promoted",
-                "source_key": normalized_source_key,
-                "snapshot_id": normalized_snapshot_id,
-                "previous_snapshot_id": previous_snapshot_id,
-                "plan_source_count": len(plan_pointer_entries),
-                "global_pointer": (
-                    "pending_compatibility_projection" if should_project_global_pointer else "not_requested"
-                ),
-            }
-        await mark_legacy_global_projection_dirty(
-            session,
-            schema_name=schema_name,
-            source_key=normalized_source_key,
-        )
+    ctx = _PointerPublishTxContext(
+        schema_name=resolve_ptg2_schema(),
+        source_key=normalized_source_key,
+        snapshot_id=normalized_snapshot_id,
+        previous_snapshot_id=previous_snapshot_id,
+        import_month=import_month,
+        updated_at=updated_at,
+        snapshot_attributes=snapshot_attributes,
+        shared_snapshot_key=shared_snapshot_key,
+        coverage_scope_id=coverage_scope_id,
+        coverage_plan_scopes=coverage_plan_scopes,
+        require_audit_attestation=require_audit_attestation,
+        locked_validator=locked_validator,
+        should_project_global_pointer=should_project_global_pointer,
+    )
+    publication_by_field = await run_with_ptg2_lifecycle_retry(lambda: _publish_ptg2_source_pointers_once(ctx))
     projection_drain = await drain_legacy_global_projection_queue(
         max_requests=1,
         source_key=normalized_source_key,

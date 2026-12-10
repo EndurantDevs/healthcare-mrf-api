@@ -131,6 +131,8 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261209140000_plain_serving_zip5_npi_index",
     "20261209173000_refresh_serving_zip5_visibility",
     "20261210010000_serving_read_path_concurrent_indexes",
+    "20261210013000_ptg_v4_pack_only_finalizer_targets",
+    "20261210020000_ptg_code_dict_and_storage_external",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

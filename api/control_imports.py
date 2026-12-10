@@ -48,6 +48,10 @@ from api.control_plan_pricing_em_attribution import (
     em_attribution_registry_entry,
     validate_em_attribution_params,
 )
+from api.control_ptg_candidate_audit import (
+    is_parallel_ptg_candidate_audit_allowed,
+    wave_fenced_importer_conflict,
+)
 from api.control_workers import (
     _enqueue_nucc_run,
     _request_nucc_cancel,
@@ -3167,6 +3171,8 @@ def _is_parallel_active_importer_run_allowed(
     payload: dict[str, Any],
     idempotency_key: str | None,
 ) -> bool:
+    if importer == "ptg-candidate-audit":
+        return is_parallel_ptg_candidate_audit_allowed(payload, idempotency_key)
     if importer != "ptg":
         return False
     source_file_import_id = str(payload.get("source_file_import_id") or "").strip()
@@ -3378,6 +3384,26 @@ async def _admit_ptg_source_file_run(
     return None
 
 
+async def _wave_fenced_importer_conflict(
+    connection: Any,
+    import_row: dict[str, Any],
+    *,
+    importer_name: str,
+    idempotency_str: str | None,
+) -> dict[str, Any] | None:
+    """Return an active conflicting run for one wave-fenced importer request."""
+    return await wave_fenced_importer_conflict(
+        connection,
+        import_row,
+        importer_name=importer_name,
+        idempotency_str=idempotency_str,
+        allow_parallel=_is_parallel_active_importer_run_allowed,
+        list_active_runs=_active_importer_runs,
+        find_earliest_active=find_earliest_active_run_by_importer,
+        recheck_replay=recheck_collection_replay,
+    )
+
+
 async def _admit_wave_fenced_import_run(
     import_row: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -3387,39 +3413,26 @@ async def _admit_wave_fenced_import_run(
         await acquire_ptg_admission_lock(connection)
         await require_no_capacity_owning_wave(connection)
         idempotency_key = import_row.get("idempotency_key")
+        importer_name = str(import_row["importer"])
+        request_params = import_row.get("params") or {}
         if idempotency_key:
-            importer = str(import_row["importer"])
-            # Preserve the established public deduplication contract while
-            # holding the shared wave fence; the second in-transaction check
-            # below still closes the ordinary-admission race.
-            existing = await find_active_run_by_idempotency_key(
-                importer,
-                str(idempotency_key),
-            )
+            existing = await find_active_run_by_idempotency_key(importer_name, str(idempotency_key))
             if existing:
-                await recheck_collection_replay(import_row.get("params") or {}, existing, connection=connection)
+                await recheck_collection_replay(request_params, existing, connection=connection)
                 return existing
-            active_run = await _active_idempotency_run(
-                connection,
-                importer,
-                str(idempotency_key),
-            )
+            active_run = await _active_idempotency_run(connection, importer_name, str(idempotency_key))
             if active_run:
-                await recheck_collection_replay(import_row.get("params") or {}, active_run, connection=connection)
+                await recheck_collection_replay(request_params, active_run, connection=connection)
                 return active_run
-        existing_importer = await find_earliest_active_run_by_importer(str(import_row["importer"]))
-        if existing_importer:
-            await recheck_collection_replay(import_row.get("params") or {}, existing_importer, connection=connection)
-            return existing_importer
-        active_runs = await _active_importer_runs(
+        conflict_run = await _wave_fenced_importer_conflict(
             connection,
-            str(import_row["importer"]),
+            import_row,
+            importer_name=importer_name,
+            idempotency_str=(str(idempotency_key) if idempotency_key else None),
         )
-        if active_runs:
-            await recheck_collection_replay(import_row.get("params") or {}, active_runs[0], connection=connection)
-            return active_runs[0]
-        if import_row["importer"] == "ptg":
-            request_params = import_row.get("params") or {}
+        if conflict_run is not None:
+            return conflict_run
+        if importer_name == "ptg":
             await recheck_collection_attempt(connection, request_params, request_params.get("import_id"))
         await connection.status(insert(ImportRun).values(**import_row))
     return None

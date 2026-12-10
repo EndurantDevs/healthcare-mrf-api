@@ -6,10 +6,10 @@ from tests.ptg2_v4_coverage_support import (
     AuditCandidate,
     SharedLayoutBuildOwnership,
     SimpleNamespace,
-    _Result,
-    _ScriptedSession,
     _owner_row,
     _relation_row,
+    _Result,
+    _ScriptedSession,
     asynccontextmanager,
     audit,
     configure_publication_spies,
@@ -72,9 +72,7 @@ async def _assert_dictionary_row_rejections() -> None:
 
 
 async def _assert_relation_publications(monkeypatch, fake_lock) -> None:
-    relation_rows = snapshot_maps._normalized_relation_rows(
-        (_relation_row("a"), _relation_row("b"))
-    )
+    relation_rows = snapshot_maps._normalized_relation_rows((_relation_row("a"), _relation_row("b")))
     relation_session = _ScriptedSession(
         _Result(),
         _Result(rows=relation_rows),
@@ -150,7 +148,9 @@ async def _assert_reservation_creation(monkeypatch) -> None:
 
     building = await snapshot_maps._existing_v4_reservation(
         object(),
+        schema_name="mrf",
         schema='"mrf"',
+        fingerprint=b"f" * 32,
         existing={
             "state": "building",
             "generation": snapshot_maps.PTG2_V4_SHARED_GENERATION,
@@ -163,7 +163,9 @@ async def _assert_reservation_creation(monkeypatch) -> None:
     assert (
         await snapshot_maps._existing_v4_reservation(
             object(),
+            schema_name="mrf",
             schema='"mrf"',
+            fingerprint=b"f" * 32,
             existing={"state": "building"},
             build_token="token",
         )
@@ -278,9 +280,9 @@ async def _assert_snapshot_binding() -> None:
         await snapshot_maps.bind_snapshot_to_v4_layout(
             _ScriptedSession(
                 _Result(),
-            _Result(scalar=None),
-            _Result(scalar=18),
-        ),
+                _Result(scalar=None),
+                _Result(scalar=18),
+            ),
             schema_name="mrf",
             snapshot_id="snapshot",
             snapshot_key=17,
@@ -341,6 +343,7 @@ def _configure_audit_publication(monkeypatch):
         lambda **_kwargs: (occurrence,),
     )
     monkeypatch.setattr(audit, "_insert_occurrences", no_op)
+
     def fake_publication_metadata(**kwargs):
         hydration_work = kwargs["hydration_work"]
         assert hydration_work.price_candidate_count == 1
@@ -376,14 +379,9 @@ async def _assert_audit_publication(
         inferred_taxonomy_candidates={"contract": "test_projection"},
     )
     assert publication.row_count == 1
-    assert (
-        publication.metadata["provider_graph_representation"]
-        == expected_representation
-    )
+    assert publication.metadata["provider_graph_representation"] == expected_representation
     assert publication.metadata["provider_graph_verification"] == expected_verification
-    assert publication.metadata["inferred_taxonomy_candidates"] == {
-        "contract": "test_projection"
-    }
+    assert publication.metadata["inferred_taxonomy_candidates"] == {"contract": "test_projection"}
     assert len(publication.support_digest) == 32
 
 
@@ -427,6 +425,7 @@ async def _assert_audit_publication_rejections(compilation) -> None:
             graph_compilation=SimpleNamespace(selected_layout="unknown"),
             inferred_taxonomy_candidates={"contract": "test_projection"},
         )
+
     async def missing_edges(_relation, edges):
         return {edge: False for edge in edges}
 

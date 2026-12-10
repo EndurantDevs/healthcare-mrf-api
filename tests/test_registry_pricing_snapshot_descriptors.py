@@ -123,7 +123,7 @@ async def test_descriptors_equal_consumed_singleton(factory):
         "same-snapshot",
     )
     assert actual["same-snapshot"] == singleton
-    assert len(singleton.__dataclass_fields__) == 31
+    assert len(singleton.__dataclass_fields__) == 32
 
 
 @pytest.mark.asyncio

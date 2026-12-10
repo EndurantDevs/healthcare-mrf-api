@@ -25,8 +25,8 @@ from process.ptg_parts.ptg2_shared_publish import (
     publish_shared_block_stage,
 )
 from process.ptg_parts.ptg2_shared_snapshot_publish import (
-    _FinalizerBlockStageRequest,
     _finalizer_block_stage_name,
+    _FinalizerBlockStageRequest,
     _publish_finalizer_block_stage,
 )
 from process.ptg_parts.ptg2_v4_finalizer_maps import (
@@ -35,8 +35,8 @@ from process.ptg_parts.ptg2_v4_finalizer_maps import (
 from process.ptg_parts.ptg2_v4_finalizer_publish import _pack_stage_name
 from process.ptg_parts.ptg2_v4_snapshot_maps import reserve_v4_shared_layout
 from scripts.research.ptg2_packed_finalizer_abba_contract import (
-    BenchmarkArtifacts,
     CANONICAL_FIELDS,
+    BenchmarkArtifacts,
 )
 from scripts.research.ptg2_packed_finalizer_abba_receipt import (
     _jsonable,
@@ -53,7 +53,6 @@ from tests.test_ptg2_shared_snapshot_publish_postgres import (
     _create_shared_schema,
 )
 
-
 SCHEMA_RE = re.compile(r"^ptg_packed_abba_[a-f0-9]{12}_(?:a1|b1|b2|a2)$")
 NATIVE_SUMMARY_FIELDS = (
     "mapping_count",
@@ -68,13 +67,15 @@ NATIVE_SUMMARY_FIELDS = (
     "relational_mapping_count",
 )
 _NATIVE_COPY_CONTRACT = "native_unique_shared_block_copy_v2"
-_FINALIZER_PHASE_METRICS = frozenset({
-    "finalizer_sidecars_staged",
-    "finalizer_pins_prepared",
-    "finalizer_cas_published",
-    "finalizer_map_rows_attached",
-    "finalizer_map_attached",
-})
+_FINALIZER_PHASE_METRICS = frozenset(
+    {
+        "finalizer_sidecars_staged",
+        "finalizer_pins_prepared",
+        "finalizer_cas_published",
+        "finalizer_map_rows_attached",
+        "finalizer_map_attached",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -111,18 +112,16 @@ async def install_arm_schema(dsn: str, *, schema_name: str) -> None:
     if not SCHEMA_RE.fullmatch(schema_name):
         raise ValueError("ABBA schema name is not task-scoped")
     await _create_shared_schema(schema_name)
-    await db.execute_ddl(
-        _SELECTIVE_V4_MAP_ROOT_DDL.format(schema=_quote_ident(schema_name))
-    )
-    await db.execute_ddl(
-        _SELECTIVE_V4_MAP_PACK_DDL.format(schema=_quote_ident(schema_name))
-    )
+    await db.execute_ddl(_SELECTIVE_V4_MAP_ROOT_DDL.format(schema=_quote_ident(schema_name)))
+    await db.execute_ddl(_SELECTIVE_V4_MAP_PACK_DDL.format(schema=_quote_ident(schema_name)))
     migration_module = migration("20260825120000_ptg_v4_finalizer_map_pack.py")
+    pack_only_migration = migration("20261210013000_ptg_v4_pack_only_finalizer_targets.py")
     with patch.dict(
         os.environ,
         {"DB_SCHEMA": schema_name, "HLTHPRT_DB_SCHEMA": schema_name},
     ):
         await run_migration_action(dsn, migration_module, "upgrade")
+        await run_migration_action(dsn, pack_only_migration, "upgrade")
 
 
 async def reserve_arm_layout(
@@ -133,9 +132,7 @@ async def reserve_arm_layout(
 ) -> int:
     """Reserve the real production layout included in lifecycle timing."""
 
-    fingerprint = hashlib.sha256(
-        b"PTG2-PACKED-FINALIZER-ABBA\x00" + bytes.fromhex(shape_sha256)
-    ).digest()
+    fingerprint = hashlib.sha256(b"PTG2-PACKED-FINALIZER-ABBA\x00" + bytes.fromhex(shape_sha256)).digest()
     async with db.transaction() as session:
         reservation = await reserve_v4_shared_layout(
             session,
@@ -183,9 +180,7 @@ def _finalizer_stage_request(
     summary = request.artifacts.finalizer_summary()
     return _FinalizerBlockStageRequest(
         schema_name=request.schema_name,
-        stage_table=_finalizer_block_stage_name(
-            request.snapshot_key, request.build_token
-        ),
+        stage_table=_finalizer_block_stage_name(request.snapshot_key, request.build_token),
         snapshot_key=request.snapshot_key,
         build_token=request.build_token,
         expected_generation=PTG2_V4_SHARED_GENERATION,
@@ -208,29 +203,27 @@ async def _publish_finalizer(request: ArmRequest) -> tuple[Any, float, list[dict
         if metric not in _FINALIZER_PHASE_METRICS:
             return
         elapsed = time.monotonic() - started_at
-        previous_elapsed = (
-            timeline_rows[-1]["elapsed_seconds"] if timeline_rows else 0.0
+        previous_elapsed = timeline_rows[-1]["elapsed_seconds"] if timeline_rows else 0.0
+        timeline_rows.append(
+            {
+                "metric": metric,
+                "amount": int(amount),
+                "elapsed_seconds": elapsed,
+                "phase_seconds": elapsed - previous_elapsed,
+            }
         )
-        timeline_rows.append({
-            "metric": metric,
-            "amount": int(amount),
+
+    publication_result = await _publish_finalizer_block_stage(_finalizer_stage_request(request, record_phase))
+    elapsed = time.monotonic() - started_at
+    previous_elapsed = timeline_rows[-1]["elapsed_seconds"] if timeline_rows else 0.0
+    timeline_rows.append(
+        {
+            "metric": "finalizer_complete",
+            "amount": request.artifacts.shape.finalizer_mapping_count,
             "elapsed_seconds": elapsed,
             "phase_seconds": elapsed - previous_elapsed,
-        })
-
-    publication_result = await _publish_finalizer_block_stage(
-        _finalizer_stage_request(request, record_phase)
+        }
     )
-    elapsed = time.monotonic() - started_at
-    previous_elapsed = (
-        timeline_rows[-1]["elapsed_seconds"] if timeline_rows else 0.0
-    )
-    timeline_rows.append({
-        "metric": "finalizer_complete",
-        "amount": request.artifacts.shape.finalizer_mapping_count,
-        "elapsed_seconds": elapsed,
-        "phase_seconds": elapsed - previous_elapsed,
-    })
     return publication_result, elapsed, timeline_rows
 
 
@@ -239,9 +232,7 @@ async def run_packed_failure_probe(request: ArmRequest, progress_callback: Any) 
 
     if not request.packed:
         raise ValueError("packed failure probe requires the packed arm")
-    await _publish_finalizer_block_stage(
-        _finalizer_stage_request(request, progress_callback)
-    )
+    await _publish_finalizer_block_stage(_finalizer_stage_request(request, progress_callback))
 
 
 async def _persisted_receipt(request: ArmRequest) -> dict[str, Any]:
@@ -274,21 +265,14 @@ async def _persisted_receipt(request: ArmRequest) -> dict[str, Any]:
         "cas_rows",
     )
     persisted_by_field = dict(zip(names, map(int, count_row), strict=True))
-    final_stage = _finalizer_block_stage_name(
-        request.snapshot_key, request.build_token
-    )
+    final_stage = _finalizer_block_stage_name(request.snapshot_key, request.build_token)
     stages = await db.first(
-        "SELECT to_regclass(:final_stage), to_regclass(:pack_stage), "
-        "to_regclass(:price_stage)",
+        "SELECT to_regclass(:final_stage), to_regclass(:pack_stage), to_regclass(:price_stage)",
         final_stage=f"{request.schema_name}.{final_stage}",
         pack_stage=f"{request.schema_name}.{_pack_stage_name(final_stage)}",
-        price_stage=(
-            f"{request.schema_name}.ptg2_v3_block_stage_abba_price_{request.label}"
-        ),
+        price_stage=(f"{request.schema_name}.ptg2_v3_block_stage_abba_price_{request.label}"),
     )
-    persisted_by_field["stage_tables_present"] = sum(
-        stage_name is not None for stage_name in stages
-    )
+    persisted_by_field["stage_tables_present"] = sum(stage_name is not None for stage_name in stages)
     return persisted_by_field
 
 
@@ -306,7 +290,7 @@ def _expected_storage_shape(request: ArmRequest) -> tuple[int, int, int, int, in
     return (
         1,
         shape.map_pack_count,
-        shape.finalizer_unique_block_count,
+        0,
         price_mapping_count,
         shape.unique_block_count + shape.map_pack_count,
     )
@@ -354,12 +338,8 @@ async def _measure_arm_summaries(
     summary_started_at = time.monotonic()
     async with db.transaction() as session:
         timed_summary = await (
-            summarize_native_v4_finalizer_mappings
-            if request.packed
-            else summarize_shared_snapshot_mappings
-        )(
-            session, schema_name=request.schema_name, snapshot_key=request.snapshot_key
-        )
+            summarize_native_v4_finalizer_mappings if request.packed else summarize_shared_snapshot_mappings
+        )(session, schema_name=request.schema_name, snapshot_key=request.snapshot_key)
     summary_seconds = time.monotonic() - summary_started_at
     parity_oracle_started_at = time.monotonic()
     if request.packed:
@@ -374,11 +354,7 @@ async def _measure_arm_summaries(
         summary = timed_summary
         parity_oracle_seconds = 0.0
     summary_by_field = _summary_receipt(summary)
-    timed_summary_by_field = (
-        _native_summary_receipt(timed_summary)
-        if request.packed
-        else summary_by_field
-    )
+    timed_summary_by_field = _native_summary_receipt(timed_summary) if request.packed else summary_by_field
     return (
         summary_by_field,
         timed_summary_by_field,
@@ -395,15 +371,11 @@ async def run_production_arm(request: ArmRequest) -> dict[str, Any]:
         # Mirror V4 production ordering: the audit keeps the graph witness alive,
         # so price publication completes before the packed finalizer starts.
         price_result = await _publish_price_artifact(request)
-        finalizer_result, finalizer_seconds, phase_timeline = await _publish_finalizer(
-            request
-        )
+        finalizer_result, finalizer_seconds, phase_timeline = await _publish_finalizer(request)
     else:
-        (finalizer_result, finalizer_seconds, phase_timeline), price_result = (
-            await asyncio.gather(
-                _publish_finalizer(request),
-                _publish_price_artifact(request),
-            )
+        (finalizer_result, finalizer_seconds, phase_timeline), price_result = await asyncio.gather(
+            _publish_finalizer(request),
+            _publish_price_artifact(request),
         )
     publication_seconds = time.monotonic() - publication_started_at
     (
@@ -414,8 +386,7 @@ async def run_production_arm(request: ArmRequest) -> dict[str, Any]:
     ) = await _measure_arm_summaries(request)
     copy_manifest = finalizer_result.copy_manifest()
     if request.packed and (
-        finalizer_result.publication.contract
-        != PTG2_V4_FINALIZER_MAP_CONTRACT
+        finalizer_result.publication.contract != PTG2_V4_FINALIZER_MAP_CONTRACT
         or copy_manifest.get("contract") != _NATIVE_COPY_CONTRACT
     ):
         raise RuntimeError(f"ABBA {request.label} native publication contract changed")
@@ -432,12 +403,8 @@ async def run_production_arm(request: ArmRequest) -> dict[str, Any]:
         "parity_oracle_seconds": parity_oracle_seconds,
         "parity_oracle_reused_timed_summary": not request.packed,
         "publication_plus_summary_seconds": whole_seconds,
-        "finalizer_rows_per_second": (
-            request.artifacts.shape.finalizer_mapping_count / finalizer_seconds
-        ),
-        "publication_plus_summary_rows_per_second": (
-            request.artifacts.shape.mapping_count / whole_seconds
-        ),
+        "finalizer_rows_per_second": (request.artifacts.shape.finalizer_mapping_count / finalizer_seconds),
+        "publication_plus_summary_rows_per_second": (request.artifacts.shape.mapping_count / whole_seconds),
         "finalizer_publication": _jsonable(asdict(finalizer_result.publication)),
         "finalizer_copy_manifest": _jsonable(copy_manifest),
         "price_publication": _jsonable(asdict(price_result)),

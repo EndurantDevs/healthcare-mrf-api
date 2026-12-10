@@ -37,6 +37,18 @@ from db.models.provider_directory_uhc_flex_practitioner import *
 from db.models.provider_directory_uhc_flex_practitioner_publication import *
 from db.models.provider_directory_uhc_flex_practitioner_twin import *
 from db.models.provider_profile import *
+from db.models.ptg_code_dict import (
+    PTG2CodeDict as PTG2CodeDict,
+)
+from db.models.ptg_code_dict import (
+    PTG2CodeToken as PTG2CodeToken,
+)
+from db.models.ptg_code_dict import (
+    PTG2SnapshotCodeMap as PTG2SnapshotCodeMap,
+)
+from db.models.ptg_code_dict import (
+    PTG2SnapshotCodeScope as PTG2SnapshotCodeScope,
+)
 from db.models.ptg_snapshot_local import (
     PTG2GroupTaxIdentitySource as PTG2GroupTaxIdentitySource,
 )

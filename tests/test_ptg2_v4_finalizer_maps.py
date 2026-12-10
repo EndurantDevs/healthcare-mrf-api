@@ -477,8 +477,9 @@ async def test_sparse_packed_reads_page_before_row_overflow() -> None:
     assert [params["after_pack_no"] for params in pack_calls] == [-1, 127]
     assert all(params["pack_limit"] == 128 for params in pack_calls)
     target_calls = [
-        params for sql, params in session.calls if "ptg2_v4_finalizer_map_target" in sql and "block_hashes" in params
+        params for sql, params in session.calls if "SELECT block.block_hash" in sql and "block_hashes" in params
     ]
+    assert not any("ptg2_v4_finalizer_map_target" in sql for sql, _params in session.calls if "block_hashes" in _params)
     assert max(len(params["block_hashes"]) for params in target_calls) == 128
 
 

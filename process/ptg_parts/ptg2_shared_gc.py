@@ -14,6 +14,15 @@ from typing import Any, Callable, Iterable, Sequence
 
 from db.connection import db
 from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.ptg2_code_dict import (
+    PTG2_CODE_DICT_ALL_TABLES,
+    PTG2_CODE_DICT_SNAPSHOT_TABLES,
+)
+from process.ptg_parts.ptg2_lifecycle_lock import (
+    acquire_ptg2_lifecycle_lock,
+    acquire_ptg2_source_lifecycle_lock,
+)
+from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_CLEANUP_GENERATIONS,
     PTG2_V3_DENSE_LAYOUT_TABLES,
@@ -21,23 +30,17 @@ from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_SHARED_GENERATION,
     shared_block_hash,
 )
-from process.ptg_parts.ptg2_lifecycle_lock import (
-    acquire_ptg2_lifecycle_lock,
-    acquire_ptg2_source_lifecycle_lock,
+from process.ptg_parts.ptg2_v4_finalizer_maps import (
+    PTG2_V4_FINALIZER_MAP_PACK_TABLE,
+    PTG2_V4_FINALIZER_MAP_ROOT_TABLE,
+    PTG2_V4_FINALIZER_MAP_TARGET_TABLE,
 )
-from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
 from process.ptg_parts.ptg2_v4_snapshot_maps import (
     PTG2_V4_MAP_BLOCK_KIND,
     PTG2_V4_SHARED_GENERATION,
     decode_v4_snapshot_map_pack,
     v4_layout_advisory_lock_key,
 )
-from process.ptg_parts.ptg2_v4_finalizer_maps import (
-    PTG2_V4_FINALIZER_MAP_PACK_TABLE,
-    PTG2_V4_FINALIZER_MAP_ROOT_TABLE,
-    PTG2_V4_FINALIZER_MAP_TARGET_TABLE,
-)
-
 
 PTG2_V3_BUILDING_MAX_AGE_SECONDS_ENV = "HLTHPRT_PTG2_V3_BUILDING_MAX_AGE_SECONDS"
 PTG2_V3_BLOCK_GC_GRACE_SECONDS_ENV = "HLTHPRT_PTG2_V3_BLOCK_GC_GRACE_SECONDS"
@@ -46,9 +49,7 @@ PTG2_V3_LAYOUT_GC_BATCH_ROWS_ENV = "HLTHPRT_PTG2_V3_LAYOUT_GC_BATCH_ROWS"
 PTG2_V3_BLOCK_GC_MAX_ROWS_ENV = "HLTHPRT_PTG2_V3_BLOCK_GC_MAX_ROWS"
 PTG2_V4_ABANDONMENT_BATCH_ROWS_ENV = "HLTHPRT_PTG2_V4_ABANDONMENT_BATCH_ROWS"
 PTG2_V4_ABANDONMENT_TIMEOUT_SECONDS_ENV = "HLTHPRT_PTG2_V4_ABANDONMENT_TIMEOUT_SECONDS"
-PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_ENV = (
-    "HLTHPRT_PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS"
-)
+PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_ENV = "HLTHPRT_PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS"
 
 PTG2_V3_BUILDING_MAX_AGE_SECONDS_DEFAULT = 21_600
 PTG2_V3_BLOCK_GC_GRACE_SECONDS_DEFAULT = 21_600
@@ -82,8 +83,7 @@ PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES = (
     "ptg2_provider_group_tax_identity_source",
 )
 PTG2_PROVIDER_TAX_IDENTITY_TABLE_NAMES = (
-    PTG2_PROVIDER_TAX_IDENTITY_BASE_TABLE_NAMES
-    + PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES
+    PTG2_PROVIDER_TAX_IDENTITY_BASE_TABLE_NAMES + PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES
 )
 
 PTG2_V3_MIGRATION_OWNED_TABLE_NAMES = (
@@ -155,6 +155,7 @@ class _OwnedV4AbandonmentContext:
     monotonic: Callable[[], float]
     grace_seconds: int
     finalizer_tables_available: bool = True
+    code_dict_tables_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,7 @@ class _OwnedV4AbandonmentInventory:
     abandonment_token: str
     build_pin_token: str | None = None
     finalizer_tables_available: bool = True
+    code_dict_tables_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -371,8 +373,7 @@ def is_shared_blocks_cleanup_manifest(serving_index: dict[str, Any] | None) -> b
     if not isinstance(serving_index, dict):
         return False
     return any(
-        str(serving_index.get(field_name) or "").strip().lower()
-        in PTG2_V3_CLEANUP_GENERATIONS
+        str(serving_index.get(field_name) or "").strip().lower() in PTG2_V3_CLEANUP_GENERATIONS
         for field_name in ("storage_generation", "generation", "storage")
     )
 
@@ -399,11 +400,7 @@ async def _has_shared_manifest(executor: Any, schema_name: str) -> bool:
         """,
         cleanup_generations=list(PTG2_V3_CLEANUP_GENERATIONS),
     )
-    return (
-        bool(_row_mapping(existence_records[0]).get("involved"))
-        if existence_records
-        else False
-    )
+    return bool(_row_mapping(existence_records[0]).get("involved")) if existence_records else False
 
 
 async def _has_shared_binding(executor: Any, schema_name: str) -> bool:
@@ -415,11 +412,7 @@ async def _has_shared_binding(executor: Any, schema_name: str) -> bool:
         ) AS involved
         """
     )
-    return (
-        bool(_row_mapping(existence_records[0]).get("involved"))
-        if existence_records
-        else False
-    )
+    return bool(_row_mapping(existence_records[0]).get("involved")) if existence_records else False
 
 
 async def _has_shared_scope(executor: Any, schema_name: str) -> bool:
@@ -431,11 +424,7 @@ async def _has_shared_scope(executor: Any, schema_name: str) -> bool:
         ) AS involved
         """
     )
-    return (
-        bool(_row_mapping(existence_records[0]).get("involved"))
-        if existence_records
-        else False
-    )
+    return bool(_row_mapping(existence_records[0]).get("involved")) if existence_records else False
 
 
 async def _has_shared_tables(
@@ -476,8 +465,7 @@ async def _has_shared_tables(
         has_shared_scope = await _has_shared_scope(executor, schema_name)
     if manifest_involved or has_shared_binding or has_shared_scope:
         raise RuntimeError(
-            "shared-block cleanup requires the complete shared schema; "
-            f"missing tables: {', '.join(missing)}"
+            f"shared-block cleanup requires the complete shared schema; missing tables: {', '.join(missing)}"
         )
     return False
 
@@ -507,19 +495,11 @@ async def _has_provider_tax_identity_tables(
     source_names = set(PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES)
     installed_base_names = base_names & present_names
     installed_source_names = source_names & present_names
-    has_incomplete_base = bool(installed_base_names) and (
-        installed_base_names != base_names
-    )
-    has_incomplete_source = bool(installed_source_names) and (
-        installed_source_names != source_names
-    )
-    has_source_without_base = bool(installed_source_names) and (
-        installed_base_names != base_names
-    )
+    has_incomplete_base = bool(installed_base_names) and (installed_base_names != base_names)
+    has_incomplete_source = bool(installed_source_names) and (installed_source_names != source_names)
+    has_source_without_base = bool(installed_source_names) and (installed_base_names != base_names)
     if has_incomplete_base or has_incomplete_source or has_source_without_base:
-        expected_names = (
-            base_names | source_names if installed_source_names else base_names
-        )
+        expected_names = base_names | source_names if installed_source_names else base_names
         missing = ", ".join(sorted(expected_names - present_names))
         raise RuntimeError(
             "PTG provider tax-identity cleanup requires the complete "
@@ -548,6 +528,17 @@ async def _has_v4_finalizer_map_tables(executor: Any, schema_name: str) -> bool:
         schema_name,
         table_names=PTG2_V4_FINALIZER_GC_TABLE_NAMES,
         label="finalizer map",
+    )
+
+
+async def _has_code_dict_tables(executor: Any, schema_name: str) -> bool:
+    """Return whether the additive global code dictionary schema is installed."""
+
+    return await _has_complete_v4_table_group(
+        executor,
+        schema_name,
+        table_names=PTG2_CODE_DICT_ALL_TABLES,
+        label="code dictionary",
     )
 
 
@@ -655,8 +646,7 @@ def _authenticated_v4_map_payload(
     map_payload = bytes(map_pack_by_field.get("payload") or b"")
     if (
         len(map_block_hash) != 32
-        or int(map_pack_by_field.get("format_version") or -1)
-        != PTG2_V3_SHARED_FORMAT_VERSION
+        or int(map_pack_by_field.get("format_version") or -1) != PTG2_V3_SHARED_FORMAT_VERSION
         or map_pack_by_field.get("map_object_kind") != PTG2_V4_MAP_BLOCK_KIND
         or map_pack_by_field.get("codec") != "none"
         or int(map_pack_by_field.get("raw_byte_count") or -1) != len(map_payload)
@@ -734,6 +724,105 @@ def _v4_map_pack_hashes(
     }
 
 
+_V4_REACHABLE_FINALIZER_PACK_SQL_TEMPLATE = """
+            SELECT pack.snapshot_key, pack.object_kind, pack.pack_no,
+                   pack.first_block_key, pack.first_fragment_no,
+                   pack.last_block_key, pack.last_fragment_no,
+                   pack.coordinate_count, pack.entry_count,
+                   pack.map_block_hash,
+                   block.format_version, block.object_kind AS map_object_kind,
+                   block.codec, block.entry_count AS map_entry_count,
+                   block.raw_byte_count, block.stored_byte_count, block.payload
+              FROM {schema}.{pack_table} AS pack
+              JOIN {schema}.{root_table} AS root
+                ON root.snapshot_key = pack.snapshot_key
+              JOIN {schema}.ptg2_v3_snapshot_layout AS layout
+                ON layout.snapshot_key = pack.snapshot_key
+              JOIN {schema}.ptg2_v3_block AS block
+                ON block.block_hash = pack.map_block_hash
+             WHERE root.state IN ('building', 'complete')
+               AND layout.generation = :v4_generation
+               AND (
+                    NOT :restrict_snapshot_keys
+                    OR pack.snapshot_key = ANY(CAST(:snapshot_keys AS bigint[]))
+               )
+               AND (
+                    pack.snapshot_key > :last_snapshot_key
+                    OR (
+                        pack.snapshot_key = :last_snapshot_key
+                        AND pack.object_kind > :last_object_kind
+                    )
+                    OR (
+                        pack.snapshot_key = :last_snapshot_key
+                        AND pack.object_kind = :last_object_kind
+                        AND pack.pack_no > :last_pack_no
+                    )
+               )
+             ORDER BY pack.snapshot_key, pack.object_kind, pack.pack_no
+             LIMIT :batch_rows
+"""
+
+
+async def _v4_finalizer_map_pack_batch(
+    executor: Any,
+    *,
+    schema_name: str,
+    snapshot_keys: Sequence[int] | None,
+    last_coordinate: tuple[int, str, int],
+) -> Sequence[Any]:
+    """Read one ordered batch of persisted V4 finalizer map packs."""
+
+    return await executor.all(
+        _V4_REACHABLE_FINALIZER_PACK_SQL_TEMPLATE.format(
+            schema=_quote_ident(schema_name),
+            pack_table=_quote_ident(PTG2_V4_FINALIZER_MAP_PACK_TABLE),
+            root_table=_quote_ident(PTG2_V4_FINALIZER_MAP_ROOT_TABLE),
+        ),
+        v4_generation=PTG2_V4_SHARED_GENERATION,
+        restrict_snapshot_keys=snapshot_keys is not None,
+        snapshot_keys=[int(snapshot_key) for snapshot_key in (snapshot_keys or ())],
+        last_snapshot_key=last_coordinate[0],
+        last_object_kind=last_coordinate[1],
+        last_pack_no=last_coordinate[2],
+        batch_rows=PTG2_V4_GC_MAP_PACK_BATCH_ROWS,
+    )
+
+
+async def _v4_legacy_finalizer_target_hashes(
+    executor: Any,
+    *,
+    schema_name: str,
+    snapshot_keys: Sequence[int] | None,
+) -> set[bytes]:
+    """Read legacy finalizer target-table hashes for dual-read compatibility."""
+
+    schema = _quote_ident(schema_name)
+    hash_records = await executor.all(
+        f"""
+        SELECT DISTINCT target.block_hash
+          FROM {schema}.{_quote_ident(PTG2_V4_FINALIZER_MAP_TARGET_TABLE)} AS target
+          JOIN {schema}.{_quote_ident(PTG2_V4_FINALIZER_MAP_ROOT_TABLE)} AS root
+            ON root.snapshot_key = target.snapshot_key
+          JOIN {schema}.ptg2_v3_snapshot_layout AS layout
+            ON layout.snapshot_key = target.snapshot_key
+         WHERE root.state IN ('building', 'complete')
+           AND layout.generation = :v4_generation
+           AND (
+                NOT :restrict_snapshot_keys
+                OR target.snapshot_key = ANY(CAST(:snapshot_keys AS bigint[]))
+           )
+         ORDER BY target.block_hash
+        """,
+        v4_generation=PTG2_V4_SHARED_GENERATION,
+        restrict_snapshot_keys=snapshot_keys is not None,
+        snapshot_keys=[int(snapshot_key) for snapshot_key in (snapshot_keys or ())],
+    )
+    legacy_hashes = {bytes(_row_mapping(hash_record).get("block_hash") or b"") for hash_record in hash_records}
+    if any(len(block_hash) != 32 for block_hash in legacy_hashes):
+        raise RuntimeError("PTG V4 GC finalizer reachability is invalid")
+    return legacy_hashes
+
+
 async def _v4_finalizer_candidate_hashes(
     executor: Any,
     *,
@@ -785,13 +874,8 @@ async def _v4_finalizer_candidate_hashes(
         snapshot_keys=[int(snapshot_key) for snapshot_key in (snapshot_keys or ())],
         candidate_hashes=sorted(candidate_hashes),
     )
-    reachable_hashes = {
-        bytes(_row_mapping(hash_record).get("block_hash") or b"")
-        for hash_record in hash_records
-    }
-    if any(len(block_hash) != 32 for block_hash in reachable_hashes) or not (
-        reachable_hashes <= candidate_hashes
-    ):
+    reachable_hashes = {bytes(_row_mapping(hash_record).get("block_hash") or b"") for hash_record in hash_records}
+    if any(len(block_hash) != 32 for block_hash in reachable_hashes) or not (reachable_hashes <= candidate_hashes):
         raise RuntimeError("PTG V4 GC finalizer reachability is invalid")
     return reachable_hashes
 
@@ -808,18 +892,12 @@ async def _v4_reachable_hashes(
     if snapshot_keys is not None and not snapshot_keys:
         return set()
     v4_tables_available = await _has_v4_map_tables(executor, schema_name)
-    finalizer_tables_available = await _has_v4_finalizer_map_tables(
-        executor, schema_name
-    )
+    finalizer_tables_available = await _has_v4_finalizer_map_tables(executor, schema_name)
     if finalizer_tables_available and not v4_tables_available:
         raise RuntimeError("PTG V4 finalizer map GC requires base V4 map tables")
     if not v4_tables_available:
         return set()
-    candidate_filter = (
-        {bytes(block_hash) for block_hash in candidate_hashes}
-        if candidate_hashes is not None
-        else None
-    )
+    candidate_filter = {bytes(block_hash) for block_hash in candidate_hashes} if candidate_hashes is not None else None
     if candidate_filter is not None and not candidate_filter:
         return set()
     reachable_hashes: set[bytes] = set()
@@ -866,22 +944,51 @@ async def _include_v4_finalizer_hashes(
     reachable_hashes: set[bytes],
     finalizer_tables_available: bool,
 ) -> None:
-    """Add finalizer-map targets not already found in base V4 packs."""
+    """Decode PTG4MAP1 finalizer packs and union legacy target-table anchors."""
 
-    if (
-        not finalizer_tables_available
-        or candidate_filter is None
-        or reachable_hashes == candidate_filter
-    ):
+    if not finalizer_tables_available or (candidate_filter is not None and reachable_hashes == candidate_filter):
         return
-    reachable_hashes.update(
-        await _v4_finalizer_candidate_hashes(
+    last_coordinate = (-1, "", -1)
+    while True:
+        pack_records = await _v4_finalizer_map_pack_batch(
             executor,
             schema_name=schema_name,
-            candidate_hashes=candidate_filter - reachable_hashes,
             snapshot_keys=snapshot_keys,
+            last_coordinate=last_coordinate,
         )
-    )
+        if not pack_records:
+            break
+        for pack_record in pack_records:
+            last_coordinate, pack_hashes = _v4_map_pack_hashes(
+                pack_record,
+                last_coordinate=last_coordinate,
+            )
+            if candidate_filter is None:
+                reachable_hashes.update(pack_hashes)
+            else:
+                reachable_hashes.update(candidate_filter & pack_hashes)
+                if reachable_hashes == candidate_filter:
+                    return
+        if len(pack_records) < PTG2_V4_GC_MAP_PACK_BATCH_ROWS:
+            break
+    if candidate_filter is None:
+        reachable_hashes.update(
+            await _v4_legacy_finalizer_target_hashes(
+                executor,
+                schema_name=schema_name,
+                snapshot_keys=snapshot_keys,
+            )
+        )
+        return
+    if reachable_hashes != candidate_filter:
+        reachable_hashes.update(
+            await _v4_finalizer_candidate_hashes(
+                executor,
+                schema_name=schema_name,
+                candidate_hashes=candidate_filter - reachable_hashes,
+                snapshot_keys=snapshot_keys,
+            )
+        )
 
 
 async def _owned_v4_layout_fingerprint(
@@ -919,9 +1026,7 @@ async def _owned_v4_layout_fingerprint(
         return None
     if len(fingerprint_rows) != 1:
         raise RuntimeError("owned PTG V4 layout has multiple fingerprints")
-    fingerprint = bytes(
-        _row_mapping(fingerprint_rows[0]).get("semantic_fingerprint") or b""
-    )
+    fingerprint = bytes(_row_mapping(fingerprint_rows[0]).get("semantic_fingerprint") or b"")
     if len(fingerprint) != 32:
         raise RuntimeError("owned PTG V4 layout fingerprint is invalid")
     return fingerprint
@@ -980,9 +1085,7 @@ _OWNED_V4_LAYOUT_LOCK_SQL_TEMPLATE = """
     """
 
 
-def _owned_v4_layout_lock_sql(
-    schema: str, *, finalizer_tables_available: bool = True
-) -> str:
+def _owned_v4_layout_lock_sql(schema: str, *, finalizer_tables_available: bool = True) -> str:
     """Build the ownership lock query for the installed V4 table set."""
 
     finalizer_root_state_sql = (
@@ -1011,9 +1114,7 @@ def _owned_v4_abandonment_token(build_token: str) -> str:
     normalized_token = str(build_token)
     if re.fullmatch(r"abandon-[0-9a-f]{64}", normalized_token):
         return normalized_token
-    digest = hashlib.sha256(
-        PTG2_V4_ABANDONMENT_TOKEN_DOMAIN + normalized_token.encode("utf-8")
-    ).hexdigest()
+    digest = hashlib.sha256(PTG2_V4_ABANDONMENT_TOKEN_DOMAIN + normalized_token.encode("utf-8")).hexdigest()
     return f"abandon-{digest}"
 
 
@@ -1081,11 +1182,7 @@ async def _is_owned_v4_layout_locked(
         semantic_fingerprint=fingerprint,
         snapshot_key=int(snapshot_key),
         generation=PTG2_V4_SHARED_GENERATION,
-        owner_tokens=(
-            [str(build_token), abandonment_token]
-            if claim_abandonment
-            else [str(build_token)]
-        ),
+        owner_tokens=([str(build_token), abandonment_token] if claim_abandonment else [str(build_token)]),
     )
     if not owner_rows:
         return False
@@ -1179,9 +1276,7 @@ async def _additional_v4_layout_stats(
         snapshot_keys=[int(snapshot_key) for snapshot_key in snapshot_keys],
     )
     stat_row = _row_mapping(stat_rows[0]) if stat_rows else {}
-    if int(stat_row.get("requested_count") or 0) != int(
-        stat_row.get("resolved_count") or 0
-    ):
+    if int(stat_row.get("requested_count") or 0) != int(stat_row.get("resolved_count") or 0):
         raise RuntimeError("PTG V4 layout references a missing CAS block")
     return PTG2SharedLayoutGCStats(
         candidate_hash_count=int(stat_row.get("additional_count") or 0),
@@ -1267,18 +1362,14 @@ def _finalizer_mapping_unions(schema: str, layout_cte: str) -> str:
     """
 
 
-def _layout_plan_sql(
-    schema_name: str, *, finalizer_tables_available: bool = True
-) -> str:
+def _layout_plan_sql(schema_name: str, *, finalizer_tables_available: bool = True) -> str:
     """Return bounded read-only SQL for eligible shared-layout accounting."""
 
     schema = _quote_ident(schema_name)
     return _LAYOUT_PLAN_SQL_TEMPLATE.format(
         schema=schema,
         finalizer_mapping_unions=(
-            _finalizer_mapping_unions(schema, "eligible_layouts")
-            if finalizer_tables_available
-            else ""
+            _finalizer_mapping_unions(schema, "eligible_layouts") if finalizer_tables_available else ""
         ),
     )
 
@@ -1292,9 +1383,7 @@ async def _build_layout_release_plan_ready(
     layout_limit: int | None,
 ) -> PTG2SharedLayoutGCStats:
     v4_tables_available = await _has_v4_map_tables(executor, schema_name)
-    finalizer_tables_available = await _has_v4_finalizer_map_tables(
-        executor, schema_name
-    )
+    finalizer_tables_available = await _has_v4_finalizer_map_tables(executor, schema_name)
     if finalizer_tables_available and not v4_tables_available:
         raise RuntimeError("PTG V4 finalizer map GC requires base V4 map tables")
     aggregate_records = await executor.all(
@@ -1303,17 +1392,12 @@ async def _build_layout_release_plan_ready(
             finalizer_tables_available=finalizer_tables_available,
         ),
         cleanup_generations=list(PTG2_V3_CLEANUP_GENERATIONS),
-        removing_snapshot_ids=list(
-            dict.fromkeys(str(snapshot_id) for snapshot_id in removing_snapshot_ids)
-        ),
+        removing_snapshot_ids=list(dict.fromkeys(str(snapshot_id) for snapshot_id in removing_snapshot_ids)),
         building_max_age_seconds=building_max_age_seconds,
         layout_limit=layout_limit,
     )
     aggregate_record = _row_mapping(aggregate_records[0]) if aggregate_records else {}
-    eligible_layout_keys = tuple(
-        int(layout_key)
-        for layout_key in (aggregate_record.get("eligible_layout_keys") or ())
-    )
+    eligible_layout_keys = tuple(int(layout_key) for layout_key in (aggregate_record.get("eligible_layout_keys") or ()))
     v4_hashes = (
         await _v4_reachable_hashes(
             executor,
@@ -1332,13 +1416,8 @@ async def _build_layout_release_plan_ready(
     )
     return PTG2SharedLayoutGCStats(
         logical_layout_count=int(aggregate_record.get("logical_layout_count") or 0),
-        candidate_hash_count=(
-            int(aggregate_record.get("candidate_hash_count") or 0)
-            + v4_stats.candidate_hash_count
-        ),
-        stored_bytes=(
-            int(aggregate_record.get("stored_bytes") or 0) + v4_stats.stored_bytes
-        ),
+        candidate_hash_count=(int(aggregate_record.get("candidate_hash_count") or 0) + v4_stats.candidate_hash_count),
+        stored_bytes=(int(aggregate_record.get("stored_bytes") or 0) + v4_stats.stored_bytes),
     )
 
 
@@ -1424,18 +1503,27 @@ def _lock_layouts_sql(schema_name: str) -> str:
     """
 
 
+def _effective_dense_layout_tables(code_dict_tables_available: bool) -> tuple[str, ...]:
+    """Include global code dictionary per-snapshot relations when installed."""
+
+    if code_dict_tables_available:
+        return (*PTG2_V3_DENSE_LAYOUT_TABLES, *PTG2_CODE_DICT_SNAPSHOT_TABLES)
+    return PTG2_V3_DENSE_LAYOUT_TABLES
+
+
 def _dense_layout_delete_fragments(
     schema: str,
     *,
     selected_layout_cte: str = "layout_batch",
+    code_dict_tables_available: bool = False,
 ) -> tuple[str, str, str]:
     """Return CTEs and dependencies for every unconstrained dense layout table."""
 
     dense_delete_ctes: list[str] = []
     dense_delete_dependencies: list[str] = []
     dense_empty_guards: list[str] = []
-    for table_name in PTG2_V3_DENSE_LAYOUT_TABLES:
-        suffix = table_name.removeprefix("ptg2_v3_")
+    for table_name in _effective_dense_layout_tables(code_dict_tables_available):
+        suffix = table_name.removeprefix("ptg2_v3_").removeprefix("ptg2_")
         selected_cte = f"selected_{suffix}"
         deleted_cte = f"deleted_{suffix}"
         dense_delete_ctes.append(
@@ -1459,9 +1547,7 @@ def _dense_layout_delete_fragments(
             RETURNING payload.snapshot_key
         ),"""
         )
-        dense_delete_dependencies.append(
-            f"AND (SELECT COUNT(*) FROM {deleted_cte}) >= 0"
-        )
+        dense_delete_dependencies.append(f"AND (SELECT COUNT(*) FROM {deleted_cte}) >= 0")
         dense_empty_guards.append(
             f"""AND NOT EXISTS (
                     SELECT 1
@@ -1578,7 +1664,10 @@ _RELEASE_LAYOUTS_SQL_TEMPLATE = """
 
 
 def _release_layouts_sql(
-    schema_name: str, *, finalizer_tables_available: bool = True
+    schema_name: str,
+    *,
+    finalizer_tables_available: bool = True,
+    code_dict_tables_available: bool = False,
 ) -> str:
     """Build guarded SQL that queues block GC and deletes unbound layouts."""
 
@@ -1587,13 +1676,14 @@ def _release_layouts_sql(
         dense_delete_sql,
         dense_dependency_sql,
         dense_empty_guard_sql,
-    ) = _dense_layout_delete_fragments(schema)
+    ) = _dense_layout_delete_fragments(
+        schema,
+        code_dict_tables_available=code_dict_tables_available,
+    )
     return _RELEASE_LAYOUTS_SQL_TEMPLATE.format(
         schema=schema,
         finalizer_mapping_unions=(
-            _finalizer_mapping_unions(schema, "layout_batch")
-            if finalizer_tables_available
-            else ""
+            _finalizer_mapping_unions(schema, "layout_batch") if finalizer_tables_available else ""
         ),
         dense_delete_sql=dense_delete_sql,
         dense_dependency_sql=dense_dependency_sql,
@@ -1630,7 +1720,8 @@ async def _empty_snapshot_history_keys(
                ) AS empty
           FROM unnest(CAST(:snapshot_keys AS bigint[])) AS selected(snapshot_key)
         """,
-        snapshot_keys=selected_keys, batch_rows=max(1, batch_rows // len(selected_keys)),
+        snapshot_keys=selected_keys,
+        batch_rows=max(1, batch_rows // len(selected_keys)),
         building_max_age_seconds=building_max_age_seconds,
         abandonment_token=abandonment_token,
     )
@@ -1655,9 +1746,7 @@ def _v4_abandonment_remaining_seconds(
 ) -> float:
     remaining = deadline - monotonic()
     if remaining <= 0:
-        raise PTG2SharedLayoutAbandonmentDeferred(
-            "bounded PTG V4 abandonment reached its time budget"
-        )
+        raise PTG2SharedLayoutAbandonmentDeferred("bounded PTG V4 abandonment reached its time budget")
     return remaining
 
 
@@ -1737,8 +1826,7 @@ async def _owned_v4_mapping_hashes(
         if not mapping_records:
             break
         batch_hashes = tuple(
-            bytes(_row_mapping(mapping_record).get("block_hash") or b"")
-            for mapping_record in mapping_records
+            bytes(_row_mapping(mapping_record).get("block_hash") or b"") for mapping_record in mapping_records
         )
         if (
             any(len(block_hash) != 32 for block_hash in batch_hashes)
@@ -1783,8 +1871,7 @@ async def _owned_v4_stored_bytes(
         if len(block_records) != len(hash_batch):
             raise RuntimeError("PTG V4 layout references a missing CAS block")
         stored_bytes += sum(
-            int(_row_mapping(block_record).get("stored_byte_count") or 0)
-            for block_record in block_records
+            int(_row_mapping(block_record).get("stored_byte_count") or 0) for block_record in block_records
         )
     return stored_bytes
 
@@ -1812,9 +1899,9 @@ async def _owned_v4_build_pin_token(
     if not owner_records:
         return None
     build_pin_token = str(_row_mapping(owner_records[0]).get("build_token") or "")
-    if not build_pin_token or _owned_v4_abandonment_token(
-        build_pin_token
-    ) != _owned_v4_abandonment_token(context.build_token):
+    if not build_pin_token or _owned_v4_abandonment_token(build_pin_token) != _owned_v4_abandonment_token(
+        context.build_token
+    ):
         raise RuntimeError("owned PTG V4 build-pin owner changed")
     return build_pin_token
 
@@ -1866,6 +1953,7 @@ async def _owned_v4_inventory(
             context=context,
         ),
         finalizer_tables_available=context.finalizer_tables_available,
+        code_dict_tables_available=context.code_dict_tables_available,
     )
 
 
@@ -2053,9 +2141,7 @@ async def _delete_v4_pin_batch(
         finalizer_tables_available=context.finalizer_tables_available,
     ):
         raise RuntimeError("owned PTG V4 layout changed during abandonment")
-    if _owned_v4_abandonment_token(build_pin_token) != _owned_v4_abandonment_token(
-        context.build_token
-    ):
+    if _owned_v4_abandonment_token(build_pin_token) != _owned_v4_abandonment_token(context.build_token):
         raise RuntimeError("owned PTG V4 build-pin owner changed")
     schema = _quote_ident(context.schema_name)
     result_records = await executor.all(
@@ -2136,17 +2222,24 @@ async def _require_owned_v4_dense_cleanup(
     """Require every snapshot-local dense table to be empty."""
 
     schema = _quote_ident(context.schema_name)
+    dense_tables = (
+        (*PTG2_V3_DENSE_LAYOUT_TABLES, *PTG2_CODE_DICT_SNAPSHOT_TABLES)
+        if context.code_dict_tables_available
+        else PTG2_V3_DENSE_LAYOUT_TABLES
+    )
     dense_counts = await executor.all(
         f"""
         SELECT table_name, row_count
           FROM (
-                {" UNION ALL ".join(
-                    f"SELECT '{table_name}'::text AS table_name, "
-                    f"COUNT(*)::bigint AS row_count "
-                    f"FROM {schema}.{_quote_ident(table_name)} "
-                    f"WHERE snapshot_key = :snapshot_key"
-                    for table_name in PTG2_V3_DENSE_LAYOUT_TABLES
-                )}
+                {
+            " UNION ALL ".join(
+                f"SELECT '{table_name}'::text AS table_name, "
+                f"COUNT(*)::bigint AS row_count "
+                f"FROM {schema}.{_quote_ident(table_name)} "
+                f"WHERE snapshot_key = :snapshot_key"
+                for table_name in dense_tables
+            )
+        }
           ) AS dense_counts
          WHERE row_count <> 0
         """,
@@ -2221,9 +2314,7 @@ async def _finalize_owned_v4_abandonment(
         )
         != inventory.block_hashes
     ):
-        raise RuntimeError(
-            "owned PTG V4 layout reachability changed during abandonment"
-        )
+        raise RuntimeError("owned PTG V4 layout reachability changed during abandonment")
     await _assert_owned_v4_candidates_complete(
         executor,
         context=context,
@@ -2234,8 +2325,10 @@ async def _finalize_owned_v4_abandonment(
         context=context,
     )
     empty_keys = await _empty_snapshot_history_keys(
-        executor, schema_name=context.schema_name,
-        snapshot_keys=(context.snapshot_key,), batch_rows=context.batch_rows,
+        executor,
+        schema_name=context.schema_name,
+        snapshot_keys=(context.snapshot_key,),
+        batch_rows=context.batch_rows,
         building_max_age_seconds=PTG2_V3_BUILDING_MAX_AGE_SECONDS_DEFAULT,
         abandonment_token=inventory.abandonment_token,
     )
@@ -2282,14 +2375,8 @@ def _owned_v4_abandonment_context(
         snapshot_key=int(snapshot_key),
         build_token=str(build_token),
         batch_rows=_v4_abandonment_batch_rows(controls.batch_rows),
-        deadline=(
-            monotonic() + _v4_abandonment_timeout_seconds(controls.timeout_seconds)
-        ),
-        statement_timeout_seconds=(
-            _v4_abandonment_statement_timeout_seconds(
-                controls.statement_timeout_seconds
-            )
-        ),
+        deadline=(monotonic() + _v4_abandonment_timeout_seconds(controls.timeout_seconds)),
+        statement_timeout_seconds=(_v4_abandonment_statement_timeout_seconds(controls.statement_timeout_seconds)),
         monotonic=monotonic,
         grace_seconds=_block_gc_grace_seconds(grace_seconds),
     )
@@ -2309,14 +2396,14 @@ async def _checked_owned_v4_inventory(
         raise RuntimeError("owned PTG V4 abandonment requires shared tables")
     if not await _has_v4_map_tables(connection, context.schema_name):
         raise RuntimeError("owned PTG V4 abandonment requires V4 map tables")
-    finalizer_tables_available = await _has_v4_finalizer_map_tables(
-        connection, context.schema_name
-    )
+    finalizer_tables_available = await _has_v4_finalizer_map_tables(connection, context.schema_name)
+    code_dict_tables_available = await _has_code_dict_tables(connection, context.schema_name)
     return await _owned_v4_inventory(
         connection,
         context=replace(
             context,
             finalizer_tables_available=finalizer_tables_available,
+            code_dict_tables_available=code_dict_tables_available,
         ),
     )
 
@@ -2334,6 +2421,7 @@ async def _run_owned_v4_step(
         context.deadline,
         context.monotonic,
     )
+
     async def fenced_step(connection: Any) -> Any:
         """Keep CAS stable until the exact-owner cleanup step commits."""
         timeout = min(
@@ -2369,12 +2457,10 @@ async def _queue_owned_v4_candidates(
         context.batch_rows,
     ):
         queued = await _run_owned_v4_step(
-            lambda connection, hash_batch=hash_batch: (
-                _queue_owned_v4_candidate_batch(
-                    connection,
-                    context=context,
-                    block_hashes=hash_batch,
-                )
+            lambda connection, hash_batch=hash_batch: _queue_owned_v4_candidate_batch(
+                connection,
+                context=context,
+                block_hashes=hash_batch,
             ),
             context=context,
             executor=executor,
@@ -2393,15 +2479,18 @@ async def _delete_owned_v4_dense_rows(
 ) -> None:
     """Delete every dense layout table in restartable bounded batches."""
 
-    for table_name in PTG2_V3_DENSE_LAYOUT_TABLES:
+    dense_tables = (
+        (*PTG2_V3_DENSE_LAYOUT_TABLES, *PTG2_CODE_DICT_SNAPSHOT_TABLES)
+        if context.code_dict_tables_available
+        else PTG2_V3_DENSE_LAYOUT_TABLES
+    )
+    for table_name in dense_tables:
         while True:
             deleted = await _run_owned_v4_step(
-                lambda connection, table_name=table_name: (
-                    _delete_owned_v4_dense_batch(
-                        connection,
-                        context=context,
-                        table_name=table_name,
-                    )
+                lambda connection, table_name=table_name: _delete_owned_v4_dense_batch(
+                    connection,
+                    context=context,
+                    table_name=table_name,
                 ),
                 context=context,
                 executor=executor,
@@ -2481,6 +2570,7 @@ async def _execute_owned_v4_abandonment(
     context = replace(
         context,
         finalizer_tables_available=inventory.finalizer_tables_available,
+        code_dict_tables_available=inventory.code_dict_tables_available,
     )
     await _queue_owned_v4_candidates(
         context=context,
@@ -2514,9 +2604,7 @@ async def _execute_owned_v4_abandonment(
         step_guard=callbacks.step_guard,
     )
     if not stats.logical_layout_count:
-        raise PTG2SharedLayoutAbandonmentDeferred(
-            "bounded PTG V4 history cleanup committed; resume the remaining rows"
-        )
+        raise PTG2SharedLayoutAbandonmentDeferred("bounded PTG V4 history cleanup committed; resume the remaining rows")
     if progress_callback is not None:
         progress_callback("layouts", stats.logical_layout_count)
     return stats
@@ -2551,9 +2639,7 @@ async def abandon_owned_v4_layout(
         )
     except Exception as error:
         if _is_v4_abandonment_statement_timeout(error):
-            raise PTG2SharedLayoutAbandonmentDeferred(
-                "bounded PTG V4 abandonment statement timed out"
-            ) from error
+            raise PTG2SharedLayoutAbandonmentDeferred("bounded PTG V4 abandonment statement timed out") from error
         raise
 
 
@@ -2582,6 +2668,26 @@ async def _lock_cleanup_layout_keys(
     ]
 
 
+async def _resolve_release_layout_inputs(
+    executor: Any,
+    schema_name: str,
+    layout_keys: Sequence[int],
+) -> tuple[bool, bool, list[bytes]]:
+    """Inspect installed V4/code-dict tables and resolve reachable V4 block hashes."""
+
+    v4_tables_available = await _has_v4_map_tables(executor, schema_name)
+    finalizer_tables_available = await _has_v4_finalizer_map_tables(executor, schema_name)
+    code_dict_tables_available = await _has_code_dict_tables(executor, schema_name)
+    if finalizer_tables_available and not v4_tables_available:
+        raise RuntimeError("PTG V4 finalizer map GC requires base V4 map tables")
+    v4_hashes = (
+        await _v4_reachable_hashes(executor, schema_name=schema_name, snapshot_keys=layout_keys)
+        if v4_tables_available
+        else set()
+    )
+    return finalizer_tables_available, code_dict_tables_available, sorted(v4_hashes)
+
+
 async def _release_layouts_ready(
     executor: Any,
     *,
@@ -2595,42 +2701,35 @@ async def _release_layouts_ready(
     """Queue reachable CAS and release only layouts whose payload batches are empty."""
 
     layout_keys = await _lock_cleanup_layout_keys(
-        executor, schema_name=schema_name,
+        executor,
+        schema_name=schema_name,
         building_max_age_seconds=building_max_age_seconds,
-        max_layouts=max_layouts, layout_keys=layout_keys,
+        max_layouts=max_layouts,
+        layout_keys=layout_keys,
     )
     if not layout_keys:
         return PTG2SharedLayoutGCStats()
-    v4_tables_available = await _has_v4_map_tables(executor, schema_name)
-    finalizer_tables_available = await _has_v4_finalizer_map_tables(
-        executor, schema_name
-    )
-    if finalizer_tables_available and not v4_tables_available:
-        raise RuntimeError("PTG V4 finalizer map GC requires base V4 map tables")
-    v4_block_hashes = (
-        await _v4_reachable_hashes(
-            executor,
-            schema_name=schema_name,
-            snapshot_keys=layout_keys,
-        )
-        if v4_tables_available
-        else set()
+    finalizer_ok, code_dict_ok, v4_block_hashes = await _resolve_release_layout_inputs(
+        executor, schema_name, layout_keys
     )
     layout_keys = await _empty_snapshot_history_keys(
-        executor, schema_name=schema_name, snapshot_keys=layout_keys,
+        executor,
+        schema_name=schema_name,
+        snapshot_keys=layout_keys,
         batch_rows=_v4_abandonment_batch_rows(dense_batch_rows),
         building_max_age_seconds=building_max_age_seconds,
     )
     aggregate_records = await executor.all(
         _release_layouts_sql(
             schema_name,
-            finalizer_tables_available=finalizer_tables_available,
+            finalizer_tables_available=finalizer_ok,
+            code_dict_tables_available=code_dict_ok,
         ),
         layout_keys=layout_keys,
         cleanup_generations=list(PTG2_V3_CLEANUP_GENERATIONS),
         building_max_age_seconds=building_max_age_seconds,
         grace_seconds=grace_seconds,
-        v4_block_hashes=sorted(v4_block_hashes),
+        v4_block_hashes=v4_block_hashes,
         dense_batch_rows=_v4_abandonment_batch_rows(dense_batch_rows),
     )
     aggregate_record = _row_mapping(aggregate_records[0]) if aggregate_records else {}
@@ -2753,10 +2852,7 @@ async def _build_sweep_plan_ready(
         max_bytes=max_bytes,
         max_rows=max_rows,
     )
-    candidate_hashes = {
-        bytes(_row_mapping(candidate_row).get("block_hash") or b"")
-        for candidate_row in candidate_rows
-    }
+    candidate_hashes = {bytes(_row_mapping(candidate_row).get("block_hash") or b"") for candidate_row in candidate_rows}
     v4_reachable = await _v4_reachable_hashes(
         executor,
         schema_name=schema_name,
@@ -2774,8 +2870,7 @@ async def _build_sweep_plan_ready(
     filtered_rows = [
         candidate_row
         for candidate_row in candidate_rows
-        if bytes(_row_mapping(candidate_row).get("block_hash") or b"")
-        not in v4_reachable
+        if bytes(_row_mapping(candidate_row).get("block_hash") or b"") not in v4_reachable
     ]
     return _select_hashes_under_byte_cap(filtered_rows, max_bytes=max_bytes)
 
@@ -2905,9 +3000,7 @@ async def _sweep_ready(
     deleted_rows: list[Any] = []
     if selected.selected_hashes:
         v4_tables_available = await _has_v4_map_tables(executor, schema_name)
-        finalizer_tables_available = await _has_v4_finalizer_map_tables(
-            executor, schema_name
-        )
+        finalizer_tables_available = await _has_v4_finalizer_map_tables(executor, schema_name)
         if finalizer_tables_available and not v4_tables_available:
             raise RuntimeError("PTG V4 finalizer map GC requires base V4 map tables")
         deleted_rows = await executor.all(
@@ -2929,16 +3022,10 @@ async def _sweep_ready(
         for deleted_block_row in deleted_rows
         if _row_mapping(deleted_block_row).get("block_hash")
     }
-    deleted_hashes = tuple(
-        block_hash
-        for block_hash in selected.selected_hashes
-        if block_hash in deleted_bytes_by_hash
-    )
+    deleted_hashes = tuple(block_hash for block_hash in selected.selected_hashes if block_hash in deleted_bytes_by_hash)
     return PTG2SharedBlockSweepPlan(
         selected_hashes=deleted_hashes,
-        stored_bytes=sum(
-            deleted_bytes_by_hash[block_hash] for block_hash in deleted_hashes
-        ),
+        stored_bytes=sum(deleted_bytes_by_hash[block_hash] for block_hash in deleted_hashes),
     )
 
 
@@ -3043,13 +3130,9 @@ def _non_negative_int(value: str) -> int:
 
 
 async def _amain(argv: Iterable[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description="Clean PTG V3 shared layouts and blocks."
-    )
+    parser = argparse.ArgumentParser(description="Clean PTG V3 shared layouts and blocks.")
     parser.add_argument("--schema", default=os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
-    parser.add_argument(
-        "--execute", action="store_true", help="Apply cleanup. Default is dry-run."
-    )
+    parser.add_argument("--execute", action="store_true", help="Apply cleanup. Default is dry-run.")
     parser.add_argument("--max-layouts", type=_non_negative_int, default=None)
     parser.add_argument("--max-rows", type=_non_negative_int, default=None)
     parser.add_argument("--max-bytes", type=_non_negative_int, default=None)

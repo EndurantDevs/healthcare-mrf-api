@@ -167,16 +167,19 @@ async def test_partitioned_event_loop_contract():
 async def _parse_compact_request(web_request):
     body = await web_request.read()
     request = contract.parse_partitioned_candidate_audit_request(json.loads(body))
-    assert body == json.dumps(
-        request.payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    ).encode("utf-8")
+    assert body == json.dumps(request.payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8"
+    )
     return request
 
 
 @pytest.mark.asyncio
 async def test_executes_nine_requests_at_fifty_starts_per_second_with_overlap(
+    monkeypatch,
     unused_tcp_port,
 ):
+    monkeypatch.setattr(audit, "PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT", 2)
+    monkeypatch.setattr(audit, "PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUESTS_PER_SECOND", 50.0)
     starts: list[float] = []
     counters_by_name = {"active": 0, "peak_active": 0}
 
@@ -193,9 +196,7 @@ async def test_executes_nine_requests_at_fifty_starts_per_second_with_overlap(
         result = contract.build_partitioned_candidate_audit_result(
             request=request,
             matched_source_occurrence_count=request.source_occurrence_count,
-            validated_persisted_occurrence_count=len(
-                request.persisted_occurrences
-            ),
+            validated_persisted_occurrence_count=len(request.persisted_occurrences),
             duration_ms=30,
             block_io=_block_io(),
             candidate_processing_io=_candidate_io(request),
@@ -226,10 +227,7 @@ async def test_executes_nine_requests_at_fifty_starts_per_second_with_overlap(
     assert metrics.peak_in_flight == 2
     assert counters_by_name["peak_active"] == 2
     assert len(starts) == 9
-    assert all(
-        later - earlier >= 0.015
-        for earlier, later in zip(starts, starts[1:])
-    )
+    assert all(later - earlier >= 0.015 for earlier, later in zip(starts, starts[1:]))
     assert metrics.start_span_seconds < 2
 
 
@@ -276,9 +274,7 @@ async def test_transient_response_is_not_retried(unused_tcp_port):
         ):
             await audit._execute_partition_plan(
                 plan=_plan(),
-                http_config=_http(
-                    f"http://127.0.0.1:{unused_tcp_port}"
-                ),
+                http_config=_http(f"http://127.0.0.1:{unused_tcp_port}"),
             )
     finally:
         await runner.cleanup()
@@ -313,10 +309,7 @@ async def test_execute_rejects_deadline_outside_release_bound(deadline_seconds):
         (400, b"{}", "rejected_400"),
         (
             400,
-            (
-                b'{"message":"PTG2 candidate persisted audit provider is '
-                b'missing from its NPI graph"}'
-            ),
+            (b'{"message":"PTG2 candidate persisted audit provider is missing from its NPI graph"}'),
             "rejected_400_persisted_provider_graph_membership_missing",
         ),
         (200, b"not-json", "response_invalid"),
@@ -463,10 +456,7 @@ async def test_run_builds_report_from_complete_request_accounting(monkeypatch):
     )
 
     assert report == {"requests": 1}
-    assert (
-        audit._execute_partition_plan.await_args.kwargs["progress_callback"]
-        is progress_callback
-    )
+    assert audit._execute_partition_plan.await_args.kwargs["progress_callback"] is progress_callback
 
 
 @pytest.mark.asyncio

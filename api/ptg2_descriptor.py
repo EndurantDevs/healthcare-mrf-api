@@ -127,5 +127,6 @@ def _serving_tables_descriptor(
         provider_graph_v4_hot_prefix=graph_by_field["hot_prefix"],
         provider_graph_v4_inferred_taxonomy_candidates=graph_by_field["taxonomy"],
         provider_tax_identity_source_publication=graph_by_field["tax_identity"],
+        uses_code_dict=bool(layout_by_field.get("uses_code_dict", False)),
         **_descriptor_geometry_fields(serving_index, graph_by_field["network_names"]),
     )

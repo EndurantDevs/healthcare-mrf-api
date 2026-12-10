@@ -28,12 +28,9 @@ from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
     lock_writable_snapshot,
 )
 
-
 PTG2_V3_SHARED_GENERATION = "shared_blocks_v3"
 PTG2_V4_SHARED_GENERATION = "shared_blocks_v4"
-PTG2_SHARED_DENSE_WRITE_GENERATIONS = frozenset(
-    {PTG2_V3_SHARED_GENERATION, PTG2_V4_SHARED_GENERATION}
-)
+PTG2_SHARED_DENSE_WRITE_GENERATIONS = frozenset({PTG2_V3_SHARED_GENERATION, PTG2_V4_SHARED_GENERATION})
 PTG2_V3_CLEANUP_GENERATIONS = (
     "shared_blocks_v1",
     "shared_blocks_v2",
@@ -70,9 +67,7 @@ _PG_BINARY_COPY_SIGNATURE = b"PGCOPY\n\xff\r\n\0"
 _PG_BINARY_COPY_HEADER_SIZE = len(_PG_BINARY_COPY_SIGNATURE) + 8
 _MAPPING_COPY_FIXED_RECORD_BYTES = 4 + 8 + 4 + 8 + 32
 _MAPPING_COPY_MAX_KIND_BYTES = 64 * 4
-_MAPPING_COPY_MAX_RECORD_BYTES = (
-    _MAPPING_COPY_FIXED_RECORD_BYTES + _MAPPING_COPY_MAX_KIND_BYTES
-)
+_MAPPING_COPY_MAX_RECORD_BYTES = _MAPPING_COPY_FIXED_RECORD_BYTES + _MAPPING_COPY_MAX_KIND_BYTES
 
 
 def _utcnow() -> datetime:
@@ -91,11 +86,7 @@ def _env_non_negative_seconds(name: str, default: int) -> int:
 
 def _lease_deadline(*, sealed: bool = False) -> datetime:
     name = PTG2_V3_SEALED_LEASE_SECONDS_ENV if sealed else PTG2_V3_BUILD_LEASE_SECONDS_ENV
-    default = (
-        PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT
-        if sealed
-        else PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT
-    )
+    default = PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT if sealed else PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT
     return _utcnow() + timedelta(seconds=_env_non_negative_seconds(name, default))
 
 
@@ -138,10 +129,7 @@ async def delete_shared_layout_dense_rows(
     schema = _quote_ident(schema_name)
     for table_name in PTG2_V3_DENSE_LAYOUT_TABLES:
         await session.execute(
-            text(
-                f"DELETE FROM {schema}.{_quote_ident(table_name)} "
-                "WHERE snapshot_key = :snapshot_key"
-            ),
+            text(f"DELETE FROM {schema}.{_quote_ident(table_name)} WHERE snapshot_key = :snapshot_key"),
             {"snapshot_key": int(snapshot_key)},
         )
 
@@ -160,10 +148,7 @@ def shared_block_hash(
     if not normalized_kind or not normalized_codec:
         raise ValueError("shared PTG block kind and codec are required")
     if int(format_version) != PTG2_V3_SHARED_FORMAT_VERSION:
-        raise ValueError(
-            "strict shared PTG blocks require durable format_version "
-            f"{PTG2_V3_SHARED_FORMAT_VERSION}"
-        )
+        raise ValueError(f"strict shared PTG blocks require durable format_version {PTG2_V3_SHARED_FORMAT_VERSION}")
     digest = hashlib.sha256()
     digest.update(_BLOCK_HASH_DOMAIN)
     digest.update(struct.pack(">H", int(format_version)))
@@ -192,10 +177,7 @@ class SharedBlock:
         if int(self.raw_byte_count) < 0:
             raise ValueError("shared PTG block raw_byte_count must be non-negative")
         if int(self.format_version) != PTG2_V3_SHARED_FORMAT_VERSION:
-            raise ValueError(
-                "strict shared PTG blocks require durable format_version "
-                f"{PTG2_V3_SHARED_FORMAT_VERSION}"
-            )
+            raise ValueError(f"strict shared PTG blocks require durable format_version {PTG2_V3_SHARED_FORMAT_VERSION}")
         normalized_codec = str(self.codec or "").strip().lower()
         if normalized_codec not in {"none", "zlib"} or self.codec != normalized_codec:
             raise ValueError("shared PTG block codec must be none or zlib")
@@ -400,28 +382,18 @@ class _SharedMappingBinaryCopyDigest:
     def _has_consumed_copy_header(self, available: int) -> bool:
         if available < _PG_BINARY_COPY_HEADER_SIZE:
             return False
-        signature = bytes(
-            self._buffer[
-                self._offset : self._offset + len(_PG_BINARY_COPY_SIGNATURE)
-            ]
-        )
+        signature = bytes(self._buffer[self._offset : self._offset + len(_PG_BINARY_COPY_SIGNATURE)])
         if signature != _PG_BINARY_COPY_SIGNATURE:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY has an invalid header signature"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY has an invalid header signature")
         flags, extension_length = struct.unpack_from(
             ">Ii",
             self._buffer,
             self._offset + len(_PG_BINARY_COPY_SIGNATURE),
         )
         if flags != 0:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY uses unsupported header flags"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY uses unsupported header flags")
         if extension_length != 0:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY uses an unsupported header extension"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY uses an unsupported header extension")
         self._offset += _PG_BINARY_COPY_HEADER_SIZE
         self._state = "row"
         return True
@@ -434,14 +406,10 @@ class _SharedMappingBinaryCopyDigest:
         if field_count == -1:
             self._state = "complete"
             if len(self._buffer) != self._offset:
-                raise RuntimeError(
-                    "shared PTG mapping binary COPY has bytes after its trailer"
-                )
+                raise RuntimeError("shared PTG mapping binary COPY has bytes after its trailer")
             return False
         if field_count != 1:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY rows must contain exactly one field"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY rows must contain exactly one field")
         self._state = "field_length"
         return True
 
@@ -452,14 +420,8 @@ class _SharedMappingBinaryCopyDigest:
         self._offset += 4
         if field_length == -1:
             raise RuntimeError("shared PTG mapping binary COPY field must not be NULL")
-        if not (
-            _MAPPING_COPY_FIXED_RECORD_BYTES
-            <= field_length
-            <= _MAPPING_COPY_MAX_RECORD_BYTES
-        ):
-            raise RuntimeError(
-                "shared PTG mapping binary COPY field has an invalid length"
-            )
+        if not (_MAPPING_COPY_FIXED_RECORD_BYTES <= field_length <= _MAPPING_COPY_MAX_RECORD_BYTES):
+            raise RuntimeError("shared PTG mapping binary COPY field has an invalid length")
         self._field_length = field_length
         self._state = "field"
         return True
@@ -543,32 +505,22 @@ class _SharedMappingBinaryCopyDigest:
     def _consume_mapping_record(self, record_bytes: bytes) -> None:
         object_kind_length = struct.unpack_from(">I", record_bytes, 0)[0]
         if object_kind_length > _MAPPING_COPY_MAX_KIND_BYTES:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY object_kind length is invalid"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY object_kind length is invalid")
         expected_length = _MAPPING_COPY_FIXED_RECORD_BYTES + object_kind_length
         if len(record_bytes) != expected_length:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY record length does not match object_kind"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY record length does not match object_kind")
         kind_end = 4 + object_kind_length
         try:
             object_kind = record_bytes[4:kind_end].decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY object_kind is not valid UTF-8"
-            ) from exc
+            raise RuntimeError("shared PTG mapping binary COPY object_kind is not valid UTF-8") from exc
         if object_kind != self._expected_kind:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY returned an unexpected object_kind"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY returned an unexpected object_kind")
         block_key = struct.unpack_from(">q", record_bytes, kind_end)[0]
         fragment_no = struct.unpack_from(">i", record_bytes, kind_end + 8)[0]
         entry_count = struct.unpack_from(">q", record_bytes, kind_end + 12)[0]
         if block_key < 0 or fragment_no < 0 or entry_count < 0:
-            raise RuntimeError(
-                "shared PTG mapping binary COPY contains a negative mapping value"
-            )
+            raise RuntimeError("shared PTG mapping binary COPY contains a negative mapping value")
         self._add_canonical_record(
             record_bytes,
             mapping_key=(object_kind, block_key, fragment_no),
@@ -585,10 +537,7 @@ class _SharedMappingBinaryCopyDigest:
     ) -> None:
         if self._previous_key is not None and mapping_key <= self._previous_key:
             qualifier = "duplicate" if mapping_key == self._previous_key else "out-of-order"
-            raise RuntimeError(
-                f"shared PTG mapping binary COPY contains a {qualifier} mapping key: "
-                f"{mapping_key!r}"
-            )
+            raise RuntimeError(f"shared PTG mapping binary COPY contains a {qualifier} mapping key: {mapping_key!r}")
         self._previous_key = mapping_key
         self._digest.update(record_bytes)
         self._mapping_count += 1
@@ -622,16 +571,12 @@ async def _mapping_copy_from_query(session: Any) -> Any:
     connection = await connection_method()
     raw_connection_method = getattr(connection, "get_raw_connection", None)
     if not callable(raw_connection_method):
-        raise NotImplementedError(
-            "shared PTG mapping summary requires raw asyncpg COPY support"
-        )
+        raise NotImplementedError("shared PTG mapping summary requires raw asyncpg COPY support")
     raw_connection = await raw_connection_method()
     driver_connection = getattr(raw_connection, "driver_connection", raw_connection)
     copy_from_query = getattr(driver_connection, "copy_from_query", None)
     if not callable(copy_from_query):
-        raise NotImplementedError(
-            "shared PTG mapping summary requires raw asyncpg copy_from_query support"
-        )
+        raise NotImplementedError("shared PTG mapping summary requires raw asyncpg copy_from_query support")
     return copy_from_query
 
 
@@ -654,13 +599,10 @@ def _validated_mapping_aggregate(
     }
     mapping_count = count_by_name["mapping_count"]
     if mapping_count <= 0:
-        raise RuntimeError(
-            f"shared PTG mapping summary has an empty object_kind group: {raw_kind!r}"
-        )
+        raise RuntimeError(f"shared PTG mapping summary has an empty object_kind group: {raw_kind!r}")
     if count_by_name["unique_block_count"] > mapping_count:
         raise RuntimeError(
-            "shared PTG mapping summary unique_block_count exceeds mapping_count "
-            f"for object_kind {raw_kind!r}"
+            f"shared PTG mapping summary unique_block_count exceeds mapping_count for object_kind {raw_kind!r}"
         )
     if count_by_name["resolved_mapping_count"] != mapping_count:
         raise RuntimeError(
@@ -713,9 +655,7 @@ async def _mapping_aggregates_by_kind(
     for aggregate_row in aggregate_result:
         raw_kind, aggregate_values = _validated_mapping_aggregate(aggregate_row)
         if raw_kind in aggregate_by_kind:
-            raise RuntimeError(
-                f"shared PTG mapping summary contains duplicate object_kind: {raw_kind!r}"
-            )
+            raise RuntimeError(f"shared PTG mapping summary contains duplicate object_kind: {raw_kind!r}")
         aggregate_by_kind[raw_kind] = aggregate_values
     return aggregate_by_kind
 
@@ -1098,13 +1038,61 @@ async def touch_shared_layout_build(
         raise RuntimeError("shared PTG build heartbeat lost ownership of the reserved layout")
 
 
+async def _reused_v3_layout_reservation(
+    session: Any,
+    *,
+    schema_name: str,
+    schema: str,
+    fingerprint: bytes,
+    existing: Mapping[str, Any],
+) -> SharedLayoutReservation | None:
+    """Validate and refresh one sealed V3 layout, retiring corrupt fingerprints."""
+
+    snapshot_key = int(existing["snapshot_key"])
+    manifest_by_field = dict(existing.get("layout_manifest") or {})
+    from process.ptg_parts.ptg2_shared_audit import (
+        is_reusable_layout_audit_valid,
+    )
+
+    if not await is_reusable_layout_audit_valid(
+        session,
+        schema_name=schema_name,
+        snapshot_key=snapshot_key,
+        layout_manifest=manifest_by_field,
+        semantic_fingerprint=fingerprint,
+    ):
+        return None
+    await session.execute(
+        text(
+            f"""
+            UPDATE {schema}.ptg2_v3_snapshot_layout
+               SET heartbeat_at = :heartbeat_at,
+                   lease_until = :lease_until
+             WHERE snapshot_key = :snapshot_key
+               AND state = 'sealed'
+               AND generation = :generation
+            """
+        ),
+        {
+            "snapshot_key": snapshot_key,
+            "generation": PTG2_V3_SHARED_GENERATION,
+            "heartbeat_at": _utcnow(),
+            "lease_until": _lease_deadline(sealed=True),
+        },
+    )
+    return SharedLayoutReservation(snapshot_key, True, manifest_by_field)
+
+
 async def _matching_shared_layout(
     session: Any,
     *,
+    schema_name: str,
     schema: str,
     fingerprint: bytes,
     build_token: str,
 ) -> SharedLayoutReservation | None:
+    """Return a valid reusable sealed V3 layout or matching private build."""
+
     existing_result = await session.execute(
         text(
             f"""
@@ -1123,28 +1111,12 @@ async def _matching_shared_layout(
     if existing_row is not None:
         existing = _row_mapping(existing_row)
         if existing.get("state") == "sealed" and existing.get("generation") == PTG2_V3_SHARED_GENERATION:
-            await session.execute(
-                text(
-                    f"""
-                    UPDATE {schema}.ptg2_v3_snapshot_layout
-                       SET heartbeat_at = :heartbeat_at,
-                           lease_until = :lease_until
-                     WHERE snapshot_key = :snapshot_key
-                       AND state = 'sealed'
-                       AND generation = :generation
-                    """
-                ),
-                {
-                    "snapshot_key": int(existing["snapshot_key"]),
-                    "generation": PTG2_V3_SHARED_GENERATION,
-                    "heartbeat_at": _utcnow(),
-                    "lease_until": _lease_deadline(sealed=True),
-                },
-            )
-            return SharedLayoutReservation(
-                int(existing["snapshot_key"]),
-                True,
-                dict(existing.get("layout_manifest") or {}),
+            return await _reused_v3_layout_reservation(
+                session,
+                schema_name=schema_name,
+                schema=schema,
+                fingerprint=fingerprint,
+                existing=existing,
             )
         if (
             existing.get("state") == "building"
@@ -1250,6 +1222,7 @@ async def reserve_shared_layout(
     )
     reservation = await _matching_shared_layout(
         session,
+        schema_name=schema_name,
         schema=schema,
         fingerprint=fingerprint,
         build_token=build_token,
@@ -1810,15 +1783,10 @@ def _validate_authoritative_mapping_summary(
     for publication in lane_publications:
         publication_kinds = tuple(publication.object_kinds)
         if publication_kinds != tuple(sorted(set(publication_kinds))):
-            raise RuntimeError(
-                "strict V3 publication lane returned invalid object kinds"
-            )
+            raise RuntimeError("strict V3 publication lane returned invalid object kinds")
         duplicate_kinds = set(lane_kinds).intersection(publication_kinds)
         if duplicate_kinds:
-            raise RuntimeError(
-                "strict V3 publication lanes overlap object kinds: "
-                f"{sorted(duplicate_kinds)}"
-            )
+            raise RuntimeError(f"strict V3 publication lanes overlap object kinds: {sorted(duplicate_kinds)}")
         lane_kinds.extend(publication_kinds)
         expected_mapping_count += int(publication.mapping_count)
         expected_unique_block_count += int(publication.unique_block_count)

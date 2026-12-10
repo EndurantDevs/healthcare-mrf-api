@@ -37,12 +37,14 @@ from process.ptg_parts.ptg2_candidate_layout_identity import (
     PTG2_CANDIDATE_V3_GENERATION,
 )
 from process.ptg_parts.ptg2_partitioned_candidate_audit_contract import (
-    PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT,
     PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT,
     PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT,
 )
 from process.ptg_parts.ptg2_partitioned_candidate_audit_report_validation import (
     validated_partitioned_start_rate,
+)
+from process.ptg_parts.ptg2_partitioned_candidate_audit_types import (
+    PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT,
 )
 from process.ptg_parts.ptg2_provider_quarantine import (
     validate_provider_identifier_quarantine_evidence,
@@ -83,16 +85,10 @@ def _partitioned_request_start_span(
     """Return a bounded, measured request-start span."""
 
     checks_by_field = report_by_field.get("checks")
-    request_count = (
-        checks_by_field.get("batch_requests_executed")
-        if isinstance(checks_by_field, Mapping)
-        else None
-    )
+    request_count = checks_by_field.get("batch_requests_executed") if isinstance(checks_by_field, Mapping) else None
     http_by_field = report_by_field.get("http")
     request_start_span_seconds = (
-        http_by_field.get("request_start_span_seconds")
-        if isinstance(http_by_field, Mapping)
-        else None
+        http_by_field.get("request_start_span_seconds") if isinstance(http_by_field, Mapping) else None
     )
     if (
         type(request_count) is not int
@@ -105,21 +101,21 @@ def _partitioned_request_start_span(
         raise ValueError("batch audit report timing is invalid")
     remaining_start_count = request_count - 1
     start_rate_limit = validated_partitioned_start_rate(http_by_field)
+    recorded_concurrency = http_by_field.get("max_concurrency") if isinstance(http_by_field, Mapping) else None
+    wave_concurrency = (
+        recorded_concurrency
+        if type(recorded_concurrency) is int
+        and 1 <= recorded_concurrency <= PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT
+        else 2
+    )
     full_request_waves, trailing_start_count = divmod(
         remaining_start_count,
-        PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT,
+        wave_concurrency,
     )
-    maximum_contract_start_span = (
-        full_request_waves * PTG2_FAST_AUDIT_DEADLINE_SECONDS
-        + trailing_start_count
-        / start_rate_limit
-        + 5.0
-    )
+    per_wave_seconds = max(PTG2_FAST_AUDIT_DEADLINE_SECONDS, wave_concurrency / start_rate_limit)
+    maximum_contract_start_span = full_request_waves * per_wave_seconds + trailing_start_count / start_rate_limit + 5.0
     normalized_start_span = float(request_start_span_seconds)
-    if (
-        normalized_start_span > duration_seconds + 1.0
-        or normalized_start_span > maximum_contract_start_span
-    ):
+    if normalized_start_span > duration_seconds + 1.0 or normalized_start_span > maximum_contract_start_span:
         raise ValueError("batch audit report timing is invalid")
     return normalized_start_span
 
@@ -143,8 +139,7 @@ def validate_report_timing(
     batch_by_field = report_by_field.get("batch")
     partitioned = (
         isinstance(batch_by_field, Mapping)
-        and batch_by_field.get("request_contract")
-        == PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT
+        and batch_by_field.get("request_contract") == PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT
     )
     if (
         isinstance(duration_seconds, bool)
@@ -166,17 +161,11 @@ def validate_report_timing(
     if (
         normalized_duration_seconds > maximum_duration_seconds
         or started_at > completed_at
-        or abs(
-            (completed_at - started_at).total_seconds()
-            - normalized_duration_seconds
-        )
-        > 1.0
+        or abs((completed_at - started_at).total_seconds() - normalized_duration_seconds) > 1.0
     ):
         raise ValueError("batch audit report timing is invalid")
     evaluation_time = evaluated_at.astimezone(datetime.timezone.utc)
-    if completed_at > evaluation_time + datetime.timedelta(
-        seconds=REPORT_FUTURE_SKEW_SECONDS
-    ):
+    if completed_at > evaluation_time + datetime.timedelta(seconds=REPORT_FUTURE_SKEW_SECONDS):
         raise ValueError("batch audit report completion time is in the future")
     if completed_at <= evaluation_time - report_max_age():
         raise ValueError("batch audit report is too old for candidate activation")
@@ -200,8 +189,7 @@ def validate_report_header(report_by_field: Mapping[str, Any]) -> str:
         "contract": PTG2_BATCH_AUDIT_REPORT_CONTRACT,
     }
     if (
-        report_by_field.get("schema_version")
-        != PTG2_BATCH_AUDIT_REPORT_SCHEMA_VERSION
+        report_by_field.get("schema_version") != PTG2_BATCH_AUDIT_REPORT_SCHEMA_VERSION
         or report_by_field.get("status") != "pass"
         or report_by_field.get("profile") != "release"
         or report_by_field.get("release_profile_enforced") is not True
@@ -227,8 +215,7 @@ def validate_report_target(
     batch_by_field = report_by_field.get("batch")
     partitioned = (
         isinstance(batch_by_field, Mapping)
-        and batch_by_field.get("request_contract")
-        == PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT
+        and batch_by_field.get("request_contract") == PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT
     )
     expected_by_field = {
         "expected_architecture": "postgres_binary_v3",
@@ -238,9 +225,7 @@ def validate_report_target(
         "architecture_assertion": "required_postgresql_session_evidence",
         "api_path_sha256": sha256_text(PTG2_AUDIT_BATCH_API_PATH),
         "endpoint_contract": (
-            PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT
-            if partitioned
-            else PTG2_AUDIT_BATCH_RESPONSE_CONTRACT
+            PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT if partitioned else PTG2_AUDIT_BATCH_RESPONSE_CONTRACT
         ),
         "snapshot_id_sha256": sha256_text(coordinates.snapshot_id),
         "source_key_sha256": sha256_text(coordinates.source_key),
@@ -248,8 +233,7 @@ def validate_report_target(
         "market_type_sha256": sha256_text(coordinates.plan_market_type),
     }
     if any(
-        target_by_field.get(field_name) != expected_value
-        for field_name, expected_value in expected_by_field.items()
+        target_by_field.get(field_name) != expected_value for field_name, expected_value in expected_by_field.items()
     ):
         raise ValueError("batch audit report target does not match the candidate")
     report_digest_hex(
@@ -260,10 +244,7 @@ def validate_report_target(
     is_tls_verified = target_by_field.get("tls_verified")
     if not (
         (transport_contract == "verified_https_v1" and is_tls_verified is True)
-        or (
-            transport_contract == "authenticated_cluster_service_v1"
-            and is_tls_verified is False
-        )
+        or (transport_contract == "authenticated_cluster_service_v1" and is_tls_verified is False)
     ):
         raise ValueError("batch audit report transport contract is invalid")
 
@@ -278,8 +259,7 @@ def validate_report_redaction(report_by_field: Mapping[str, Any]) -> None:
     )
     if (
         redaction_by_field.get("policy") != "sensitive_identifiers_excluded"
-        or tuple(redaction_by_field.get("excluded") or ())
-        != REDACTION_EXCLUSIONS
+        or tuple(redaction_by_field.get("excluded") or ()) != REDACTION_EXCLUSIONS
     ):
         raise ValueError("batch audit report redaction contract is invalid")
 

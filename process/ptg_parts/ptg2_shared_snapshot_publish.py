@@ -24,9 +24,29 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from db.connection import db
 from api.ptg2_code_filters import INFERRED_PROVIDER_TAXONOMY_RULES
+from db.connection import db
 from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.ptg2_block_build_pins import (
+    SharedBlockBuildPinLease,
+    delete_shared_block_build_pins,
+)
+from process.ptg_parts.ptg2_invalid_price_exclusion import (
+    validate_invalid_price_exclusion_evidence,
+)
+from process.ptg_parts.ptg2_lifecycle_lock import (
+    acquire_ptg2_source_lifecycle_lock,
+    run_with_ptg2_lifecycle_retry,
+)
+from process.ptg_parts.ptg2_provider_quarantine import (
+    validate_provider_identifier_quarantine,
+)
+from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
+from process.ptg_parts.ptg2_shared_audit import (
+    publish_shared_audit_sample,
+    sealed_audit_sample_metadata,
+    sealed_or_published_audit_metadata,
+)
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_COLD_LOOKUP_CONTRACT,
     PTG2_V3_PRICE_MEMBERSHIP_SEMANTICS,
@@ -42,35 +62,14 @@ from process.ptg_parts.ptg2_shared_blocks import (
     summarize_shared_snapshot_mappings,
     touch_shared_layout_build,
 )
-from process.ptg_parts.ptg2_shared_audit import (
-    publish_shared_audit_sample,
-    sealed_audit_sample_metadata,
-    sealed_or_published_audit_metadata,
-)
 from process.ptg_parts.ptg2_shared_finalize import (
-    OwnedServingRunInputs,
     PTG2_V3_DURABLE_SCRATCH_DURABILITY,
     PTG2_V3_EPHEMERAL_SCRATCH_DURABILITY,
+    OwnedServingRunInputs,
     observe_v3_finalizer_progress,
     run_v3_direct_finalizer,
 )
 from process.ptg_parts.ptg2_shared_graph import SharedGraphConversionResult
-from process.ptg_parts.ptg2_lifecycle_lock import (
-    acquire_ptg2_source_lifecycle_lock,
-)
-from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
-from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
-    lock_writable_snapshot,
-)
-from process.ptg_parts.ptg2_provider_quarantine import (
-    validate_provider_identifier_quarantine,
-)
-from process.ptg_parts.ptg2_invalid_price_exclusion import (
-    validate_invalid_price_exclusion_evidence,
-)
-from process.ptg_parts.rust_scanner import (
-    convert_membership_shards_to_shared_graph_rust,
-)
 from process.ptg_parts.ptg2_shared_price import (
     PTG2_V3_PRICE_KEY_ORDER,
     PreparedSharedPriceArtifacts,
@@ -85,27 +84,17 @@ from process.ptg_parts.ptg2_shared_price import (
 from process.ptg_parts.ptg2_shared_publish import (
     SharedBlockCopyMetrics,
     V4CASBlockStagePublication,
+    _copy_binary_file_to_stage,
+    _publish_v4_cas_in_session,
     _validated_coverage_scope_id,
     copy_shared_block_binary_file,
     create_shared_block_stage,
-    _copy_binary_file_to_stage,
+    prepare_v4_cas_block_stage,
     publish_shared_block_stage,
     publish_shared_finalizer_dictionaries,
     publish_shared_graph,
-    _publish_v4_cas_in_session,
-    prepare_v4_cas_block_stage,
     shared_block_stage_name,
     shared_graph_bundles_from_artifacts,
-)
-from process.ptg_parts.ptg2_v4_finalizer_map_sidecars import (
-    PackedMapNativeReceipt,
-)
-from process.ptg_parts.ptg2_v4_finalizer_maps import (
-    PTG2_V4_FINALIZER_MAP_CONTRACT,
-)
-from process.ptg_parts.ptg2_block_build_pins import (
-    SharedBlockBuildPinLease,
-    delete_shared_block_build_pins,
 )
 from process.ptg_parts.ptg2_shared_reuse import (
     SharedLogicalPlanScope,
@@ -116,7 +105,35 @@ from process.ptg_parts.ptg2_shared_reuse import (
     shared_layout_support_digest,
     shared_source_set_metadata,
 )
+from process.ptg_parts.ptg2_snapshot_candidates import (
+    attach_snapshot_candidates,
+    copy_snapshot_candidate,
+    snapshot_candidate_reads,
+)
+from process.ptg_parts.ptg2_snapshot_sources_tx import (
+    SnapshotSourcesTxContext,
+    publish_snapshot_sources_with_retry,
+)
 from process.ptg_parts.ptg2_source_witness_store import publish_shared_source_witness
+from process.ptg_parts.ptg2_tax_identity_source_artifact import (
+    prepare_tax_identity_source_projection,
+)
+from process.ptg_parts.ptg2_tax_identity_source_projection import (
+    TaxIdentitySourcePublication,
+)
+from process.ptg_parts.ptg2_tax_identity_source_publish import (
+    publish_staged_tax_identity_source_projection,
+)
+from process.ptg_parts.ptg2_tax_identity_source_stage import (
+    stage_tax_identity_source_projection,
+)
+from process.ptg_parts.ptg2_v4_audit import publish_v4_audit_sample
+from process.ptg_parts.ptg2_v4_finalizer_map_sidecars import (
+    PackedMapNativeReceipt,
+)
+from process.ptg_parts.ptg2_v4_finalizer_maps import (
+    PTG2_V4_FINALIZER_MAP_CONTRACT,
+)
 from process.ptg_parts.ptg2_v4_graph_compiler import (
     V4GraphCompilationResult,
     V4GraphNpiScopePreparation,
@@ -124,7 +141,6 @@ from process.ptg_parts.ptg2_v4_graph_compiler import (
     prepare_provider_graph_v4_npi_scope_rust,
     v4_adaptive_layout_decision_from_summary,
 )
-from process.ptg_parts.ptg2_v4_audit import publish_v4_audit_sample
 from process.ptg_parts.ptg2_v4_snapshot_maps import (
     PTG2_V4_GRAPH_DIAGNOSTIC_FIELDS,
     PTG2_V4_GRAPH_RESOURCE_FIELDS,
@@ -138,25 +154,17 @@ from process.ptg_parts.ptg2_v4_snapshot_maps import (
     seal_v4_shared_layout,
     touch_v4_shared_layout_build,
 )
+from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
+    lock_writable_snapshot,
+)
 from process.ptg_parts.ptg2_v4_taxonomy_candidates import (
     V4InferredTaxonomyPublication,
     publish_prepared_v4_inferred_taxonomy_candidates,
     stage_v4_inferred_taxonomy_compiler_copy,
 )
-from process.ptg_parts.ptg2_snapshot_candidates import attach_snapshot_candidates, copy_snapshot_candidate, snapshot_candidate_reads
-from process.ptg_parts.ptg2_tax_identity_source_artifact import (
-    prepare_tax_identity_source_projection,
+from process.ptg_parts.rust_scanner import (
+    convert_membership_shards_to_shared_graph_rust,
 )
-from process.ptg_parts.ptg2_tax_identity_source_projection import (
-    TaxIdentitySourcePublication,
-)
-from process.ptg_parts.ptg2_tax_identity_source_publish import (
-    publish_staged_tax_identity_source_projection,
-)
-from process.ptg_parts.ptg2_tax_identity_source_stage import (
-    stage_tax_identity_source_projection,
-)
-
 
 _REQUIRED_OBJECT_KINDS = frozenset(
     {
@@ -199,9 +207,7 @@ _V4_TAX_SOURCE_ORDINAL_CONTRACT = "snapshot_shard_id_sorted_lsb0_bitmap_v1"
 _V4_TAX_POLICY_DESCRIPTOR_DOMAIN = b"PTG2V4TINPOLICY\x01"
 _V4_TAX_SOURCE_ORDINAL_DOMAIN = b"PTG2V4TAXORD\x01"
 _V4_TAX_CONTENT_DOMAIN = b"PTG2V4TAXCONTENT\x01"
-_V4_TAX_POLICY_ID = re.compile(
-    r"ptg-tin-hmac-sha256-v1:[a-z0-9](?:[a-z0-9._-]{0,31})\Z"
-)
+_V4_TAX_POLICY_ID = re.compile(r"ptg-tin-hmac-sha256-v1:[a-z0-9](?:[a-z0-9._-]{0,31})\Z")
 _V4_TAX_STATE_CODE = {
     "matched_ein": 1,
     "missing": 2,
@@ -272,9 +278,7 @@ class _EarlyFinalizerInputs:
     serving_run_entries: Iterable[Mapping[str, Any]]
     code_dictionary_entries: Iterable[Mapping[str, Any]]
     provider_set_metadata_entries: Iterable[Mapping[str, Any]]
-    expected_source_identities: Iterable[
-        Mapping[str, Any] | SharedPhysicalArtifactIdentity
-    ]
+    expected_source_identities: Iterable[Mapping[str, Any] | SharedPhysicalArtifactIdentity]
     consume_serving_inputs: bool = False
 
 
@@ -356,9 +360,7 @@ class _V4DictionaryPublicationBatchContract:
     fixed_work_overhead_bytes: int = _V4_DICTIONARY_FIXED_WORK_OVERHEAD_BYTES
     estimated_row_bytes: int = _V4_DICTIONARY_ESTIMATED_ROW_BYTES
     slow_statement_millis: int = int(_V4_DICTIONARY_SLOW_STATEMENT_SECONDS * 1_000)
-    recovery_statement_millis: int = int(
-        _V4_DICTIONARY_RECOVERY_STATEMENT_SECONDS * 1_000
-    )
+    recovery_statement_millis: int = int(_V4_DICTIONARY_RECOVERY_STATEMENT_SECONDS * 1_000)
     heartbeat_millis: int = int(_V4_DICTIONARY_HEARTBEAT_SECONDS * 1_000)
 
     def as_dict(self) -> dict[str, int | str]:
@@ -387,10 +389,7 @@ class _V4DictionaryBatchSizer:
         normalized_row_bytes = int(estimated_row_bytes)
         if normalized_row_bytes <= 0:
             raise ValueError("PTG V4 dictionary row estimate must be positive")
-        payload_budget = (
-            _V4_DICTIONARY_MAX_ESTIMATED_ROW_WORK_BYTES
-            - _V4_DICTIONARY_FIXED_WORK_OVERHEAD_BYTES
-        )
+        payload_budget = _V4_DICTIONARY_MAX_ESTIMATED_ROW_WORK_BYTES - _V4_DICTIONARY_FIXED_WORK_OVERHEAD_BYTES
         if payload_budget <= 0:
             raise RuntimeError("PTG V4 dictionary row-work budget is invalid")
         byte_limited_rows = max(1, payload_budget // normalized_row_bytes)
@@ -413,10 +412,7 @@ class _V4DictionaryBatchSizer:
                 self.fallback_rows,
                 self.current_rows // 2,
             )
-        elif (
-            normalized_elapsed <= _V4_DICTIONARY_RECOVERY_STATEMENT_SECONDS
-            and self.current_rows < self.maximum_rows
-        ):
+        elif normalized_elapsed <= _V4_DICTIONARY_RECOVERY_STATEMENT_SECONDS and self.current_rows < self.maximum_rows:
             self.current_rows = min(
                 self.maximum_rows,
                 self.current_rows * 2,
@@ -513,11 +509,7 @@ def _progress_callback_kwargs(
 ) -> dict[str, Callable[..., None]]:
     """Return an optional progress keyword without perturbing the V3 call shape."""
 
-    return (
-        {"progress_callback": progress_callback}
-        if progress_callback is not None
-        else {}
-    )
+    return {"progress_callback": progress_callback} if progress_callback is not None else {}
 
 
 @dataclass(frozen=True)
@@ -615,9 +607,7 @@ async def _export_price_map_and_run_finalizer(
     serving_run_entries: Iterable[Mapping[str, Any]],
     code_dictionary_entries: Iterable[Mapping[str, Any]],
     provider_set_metadata_entries: Iterable[Mapping[str, Any]],
-    expected_source_identities: Iterable[
-        Mapping[str, Any] | SharedPhysicalArtifactIdentity
-    ],
+    expected_source_identities: Iterable[Mapping[str, Any] | SharedPhysicalArtifactIdentity],
     progress_callback: Callable[[str, int], None] | None = None,
     consume_serving_inputs: bool = False,
 ) -> _PreparedFinalizer:
@@ -635,9 +625,7 @@ async def _export_price_map_and_run_finalizer(
         finalizer_summary = await run_v3_direct_finalizer(
             work_directory=raw_work_directory,
             serving_run_entries=(
-                OwnedServingRunInputs(serving_run_entries)
-                if consume_serving_inputs is True
-                else serving_run_entries
+                OwnedServingRunInputs(serving_run_entries) if consume_serving_inputs is True else serving_run_entries
             ),
             code_dictionary_entries=code_dictionary_entries,
             provider_set_metadata_entries=provider_set_metadata_entries,
@@ -666,9 +654,7 @@ async def _cancel_price_pipeline_tasks(
     await _await_cleanup_task(asyncio.gather(*active_tasks, return_exceptions=True))
     prepared = _completed_prepared_price(prepare_task)
     if prepared is not None:
-        await _await_cleanup_task(
-            asyncio.create_task(cleanup_prepared_shared_price_artifacts(prepared))
-        )
+        await _await_cleanup_task(asyncio.create_task(cleanup_prepared_shared_price_artifacts(prepared)))
 
 
 async def _publish_prepared_price_with_timing(
@@ -692,11 +678,7 @@ async def _complete_price_without_finalizer(
     """Finish price preparation when no early key was announced."""
 
     prepared, elapsed_seconds = await prepare_task
-    publication = (
-        await _publish_prepared_price_with_timing(prepare_task, publisher)
-        if publisher is not None
-        else None
-    )
+    publication = await _publish_prepared_price_with_timing(prepare_task, publisher) if publisher is not None else None
     return prepared, elapsed_seconds, None, publication
 
 
@@ -705,9 +687,7 @@ async def _complete_early_finalizer_pipeline(
     prepare_task: asyncio.Task[tuple[PreparedSharedPriceArtifacts, float]],
     prepared_price_key: PreparedSharedPriceKeyMap,
     finalizer_inputs: _EarlyFinalizerInputs,
-    publish_prepared_price: (
-        Callable[[PreparedSharedPriceArtifacts], Awaitable[Any]] | None
-    ),
+    publish_prepared_price: (Callable[[PreparedSharedPriceArtifacts], Awaitable[Any]] | None),
     progress_callback: Callable[[str, int], None] | None,
 ) -> _EarlyFinalizerResult:
     """Finish the overlapped finalizer and optional price-publication lanes."""
@@ -718,9 +698,7 @@ async def _complete_early_finalizer_pipeline(
             raw_work_directory=finalizer_inputs.raw_work_directory,
             serving_run_entries=finalizer_inputs.serving_run_entries,
             code_dictionary_entries=finalizer_inputs.code_dictionary_entries,
-            provider_set_metadata_entries=(
-                finalizer_inputs.provider_set_metadata_entries
-            ),
+            provider_set_metadata_entries=(finalizer_inputs.provider_set_metadata_entries),
             expected_source_identities=finalizer_inputs.expected_source_identities,
             consume_serving_inputs=finalizer_inputs.consume_serving_inputs,
             progress_callback=progress_callback,
@@ -764,16 +742,12 @@ async def _prepare_price_with_early_finalizer(
     manifest_stage_table: str,
     price_set_summary_source_count: int | None,
     finalizer_inputs: _EarlyFinalizerInputs,
-    publish_prepared_price: (
-        Callable[[PreparedSharedPriceArtifacts], Awaitable[Any]] | None
-    ) = None,
+    publish_prepared_price: (Callable[[PreparedSharedPriceArtifacts], Awaitable[Any]] | None) = None,
     finalizer_progress_callback: Callable[[str, int], None] | None = None,
 ) -> _EarlyFinalizerResult:
     """Prepare price stages and overlap the finalizer when early readiness exists."""
 
-    price_key_ready: _PreparedPriceKeyFuture = (
-        asyncio.get_running_loop().create_future()
-    )
+    price_key_ready: _PreparedPriceKeyFuture = asyncio.get_running_loop().create_future()
 
     def _notify_price_key_ready(prepared_key: PreparedSharedPriceKeyMap) -> None:
         if price_key_ready.done():
@@ -845,29 +819,21 @@ def _snapshot_source_rows(
         }
         for assignment in assignments
     ]
-    if not source_records or [
-        source_record["source_key"] for source_record in source_records
-    ] != list(range(len(source_records))):
+    if not source_records or [source_record["source_key"] for source_record in source_records] != list(
+        range(len(source_records))
+    ):
         raise ValueError("strict V3 snapshot source keys must be complete and dense")
     expected_dense = deterministic_source_key_assignments(
-        {
-            field_name: source_record[field_name]
-            for field_name in ("source_type", "identity_kind", "identity_sha256")
-        }
+        {field_name: source_record[field_name] for field_name in ("source_type", "identity_kind", "identity_sha256")}
         for source_record in source_records
     )
     if any(
         source_key != source_record["source_key"]
         or identity.as_dict()
-        != {
-            field_name: source_record[field_name]
-            for field_name in ("source_type", "identity_kind", "identity_sha256")
-        }
+        != {field_name: source_record[field_name] for field_name in ("source_type", "identity_kind", "identity_sha256")}
         for source_record, (source_key, identity) in zip(source_records, expected_dense)
     ):
-        raise ValueError(
-            "strict V3 snapshot source keys do not match physical artifact ordinals"
-        )
+        raise ValueError("strict V3 snapshot source keys do not match physical artifact ordinals")
     return source_records
 
 
@@ -932,15 +898,9 @@ async def _persist_logical_snapshot_source_set(
         },
     )
     updated_row = update_result.first()
-    persisted_source_set = (
-        _row_mapping(updated_row).get("snapshot_source_set")
-        if updated_row is not None
-        else None
-    )
+    persisted_source_set = _row_mapping(updated_row).get("snapshot_source_set") if updated_row is not None else None
     if persisted_source_set != dict(source_set_by_field):
-        raise RuntimeError(
-            f"PTG snapshot {snapshot_id} has a conflicting logical source-set seal"
-        )
+        raise RuntimeError(f"PTG snapshot {snapshot_id} has a conflicting logical source-set seal")
 
 
 async def publish_shared_v3_snapshot_sources(
@@ -978,142 +938,24 @@ async def publish_shared_v3_snapshot_sources(
         raise ValueError("strict V3 source publication requires logical plans")
     primary_plan = normalized_plan_scopes[0]
     schema = _quote_ident(schema_name)
-    async with db.transaction() as session:
-        await acquire_ptg2_source_lifecycle_lock(
-            session,
-            source_key=f"snapshot_{snapshot_id}",
-        )
-        await lock_writable_snapshot(
-            session,
-            db,
-            schema_name=schema_name,
-            snapshot_id=str(snapshot_id),
-        )
-        await session.execute(
-            db.text(
-                f"""
-                INSERT INTO {schema}.ptg2_v3_snapshot_scope
-                    (snapshot_id, plan_id, plan_market_type, coverage_scope_id)
-                VALUES
-                    (:snapshot_id, :plan_id, :plan_market_type, :coverage_scope_id)
-                ON CONFLICT (snapshot_id) DO NOTHING
-                """
-            ),
-            {
-                "snapshot_id": str(snapshot_id),
-                "plan_id": primary_plan.plan_id,
-                "plan_market_type": primary_plan.plan_market_type,
-                "coverage_scope_id": scope_id,
-            },
-        )
-        scope_result = await session.execute(
-            db.text(
-                f"""
-                SELECT plan_id, plan_market_type, coverage_scope_id
-                  FROM {schema}.ptg2_v3_snapshot_scope
-                 WHERE snapshot_id = :snapshot_id
-                """
-            ),
-            {"snapshot_id": str(snapshot_id)},
-        )
-        scope_row = scope_result.first()
-        scope = _row_mapping(scope_row)
-        if (
-            str(scope.get("plan_id") or "") != primary_plan.plan_id
-            or str(scope.get("plan_market_type") or "") != primary_plan.plan_market_type
-            or bytes(scope.get("coverage_scope_id") or b"") != scope_id
-        ):
-            raise RuntimeError(
-                f"PTG snapshot {snapshot_id} already has another immutable source scope"
-            )
-        plan_scope_records = [
-            {
-                "snapshot_id": str(snapshot_id),
-                "plan_id": logical_plan.plan_id,
-                "plan_market_type": logical_plan.plan_market_type,
-            }
-            for logical_plan in normalized_plan_scopes
-        ]
-        await session.execute(
-            db.text(
-                f"""
-                INSERT INTO {schema}.ptg2_v3_snapshot_plan_scope
-                    (snapshot_id, plan_id, plan_market_type)
-                VALUES
-                    (:snapshot_id, :plan_id, :plan_market_type)
-                ON CONFLICT (snapshot_id, plan_id, plan_market_type) DO NOTHING
-                """
-            ),
-            plan_scope_records,
-        )
-        observed_plan_result = await session.execute(
-            db.text(
-                f"""
-                SELECT plan_id, plan_market_type
-                  FROM {schema}.ptg2_v3_snapshot_plan_scope
-                 WHERE snapshot_id = :snapshot_id
-                 ORDER BY plan_id, plan_market_type
-                """
-            ),
-            {"snapshot_id": str(snapshot_id)},
-        )
-        observed_plans = {
-            (
-                str(_row_mapping(plan_scope_row).get("plan_id") or ""),
-                str(_row_mapping(plan_scope_row).get("plan_market_type") or ""),
-            )
-            for plan_scope_row in observed_plan_result
-        }
-        expected_plans = {
-            (logical_plan.plan_id, logical_plan.plan_market_type)
-            for logical_plan in normalized_plan_scopes
-        }
-        if observed_plans != expected_plans:
-            raise RuntimeError(
-                f"PTG snapshot {snapshot_id} has stale logical plan mappings"
-            )
-        await session.execute(
-            db.text(
-                f"""
-                INSERT INTO {schema}.ptg2_v3_snapshot_source
-                    (snapshot_id, source_key, source_type, identity_kind,
-                     identity_sha256, raw_container_sha256, logical_json_sha256,
-                     logical_hash_deferred, source_trace_set_hash)
-                VALUES
-                    (:snapshot_id, :source_key, :source_type, :identity_kind,
-                     :identity_sha256, :raw_container_sha256, :logical_json_sha256,
-                     :logical_hash_deferred, :source_trace_set_hash)
-                ON CONFLICT (snapshot_id, source_key) DO NOTHING
-                """
-            ),
-            source_records,
-        )
-        observed_result = await session.execute(
-            db.text(
-                f"""
-                SELECT snapshot_id, source_key, source_type, identity_kind,
-                       identity_sha256, raw_container_sha256, logical_json_sha256,
-                       logical_hash_deferred, source_trace_set_hash
-                  FROM {schema}.ptg2_v3_snapshot_source
-                 WHERE snapshot_id = :snapshot_id
-                 ORDER BY source_key
-                """
-            ),
-            {"snapshot_id": str(snapshot_id)},
-        )
-        observed_source_records = [
-            _row_mapping(source_record) for source_record in observed_result
-        ]
-        if observed_source_records != source_records:
-            raise RuntimeError(
-                f"PTG snapshot {snapshot_id} already has a conflicting source-key mapping"
-            )
-        await _persist_logical_snapshot_source_set(
-            session,
-            schema=schema,
-            snapshot_id=str(snapshot_id),
-            source_set_by_field=source_set_by_field,
-        )
+
+    tx_ctx = SnapshotSourcesTxContext(
+        schema_name=schema_name,
+        schema=schema,
+        snapshot_id=str(snapshot_id),
+        scope_id=scope_id,
+        primary_plan=primary_plan,
+        normalized_plan_scopes=normalized_plan_scopes,
+        source_records=source_records,
+        source_set_by_field=source_set_by_field,
+    )
+    await publish_snapshot_sources_with_retry(
+        db,
+        tx_ctx,
+        _persist_logical_snapshot_source_set,
+        acquire_lifecycle_lock=acquire_ptg2_source_lifecycle_lock,
+        lock_snapshot=lock_writable_snapshot,
+    )
     return tuple(source_records)
 
 
@@ -1196,9 +1038,7 @@ def _can_delete_unpublished_sources(snapshot_row: Any) -> bool:
     """Allow cleanup only for unbound logical snapshots that never published."""
 
     snapshot_state = _row_mapping(snapshot_row) if snapshot_row is not None else {}
-    return not snapshot_state.get("is_bound") and str(
-        snapshot_state.get("status") or ""
-    ) in {"building", "failed"}
+    return not snapshot_state.get("is_bound") and str(snapshot_state.get("status") or "") in {"building", "failed"}
 
 
 async def validate_reused_snapshot_sources(
@@ -1244,13 +1084,9 @@ def _output_file(summary: Mapping[str, Any], section: Mapping[str, Any]) -> Path
     try:
         path.relative_to(root)
     except ValueError as exc:
-        raise RuntimeError(
-            "strict V3 finalizer block path escapes its output directory"
-        ) from exc
+        raise RuntimeError("strict V3 finalizer block path escapes its output directory") from exc
     if not path.is_file() or path.stat().st_size <= 0:
-        raise RuntimeError(
-            f"strict V3 finalizer block output is missing or empty: {path}"
-        )
+        raise RuntimeError(f"strict V3 finalizer block output is missing or empty: {path}")
     return path
 
 
@@ -1350,18 +1186,13 @@ def _finalizer_block_stage_name(snapshot_key: int, build_token: str) -> str:
     """Bind one reclaimable stage name to the exact layout attempt."""
 
     stage_digest = hashlib.sha256(
-        _FINALIZER_STAGE_NAME_DOMAIN
-        + str(int(snapshot_key)).encode("ascii")
-        + b":"
-        + str(build_token).encode("utf-8")
+        _FINALIZER_STAGE_NAME_DOMAIN + str(int(snapshot_key)).encode("ascii") + b":" + str(build_token).encode("utf-8")
     ).hexdigest()
     return shared_block_stage_name(stage_digest)
 
 
 @asynccontextmanager
-async def _finalizer_block_stage_guard(
-    *, schema_name: str, snapshot_key: int, build_token: str
-):
+async def _finalizer_block_stage_guard(*, schema_name: str, snapshot_key: int, build_token: str):
     """Serialize duplicate calls until their deterministic stages are removed."""
 
     if db.engine is None:
@@ -1369,15 +1200,11 @@ async def _finalizer_block_stage_guard(
     if db.engine is None:
         raise RuntimeError("packed finalizer stage guard requires a database engine")
     lock_engine = create_async_engine(db.engine.url, poolclass=NullPool)
-    lock_name = (
-        f"ptg2-v4-finalizer-stage:{schema_name}:{int(snapshot_key)}:{build_token}"
-    )
+    lock_name = f"ptg2-v4-finalizer-stage:{schema_name}:{int(snapshot_key)}:{build_token}"
     try:
         async with lock_engine.begin() as connection:
             await connection.scalar(
-                db.text(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"
-                ),
+                db.text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_name, 0))"),
                 {"lock_name": lock_name},
             )
             await connection.execute(
@@ -1394,10 +1221,7 @@ async def _finalizer_block_stage_guard(
 
 
 async def _drop_finalizer_block_stage(request: _FinalizerBlockStageRequest) -> None:
-    await db.status(
-        "DROP TABLE IF EXISTS "
-        f"{_quote_ident(request.schema_name)}.{_quote_ident(request.stage_table)};"
-    )
+    await db.status(f"DROP TABLE IF EXISTS {_quote_ident(request.schema_name)}.{_quote_ident(request.stage_table)};")
 
 
 async def _publish_packed_finalizer_block_stage(
@@ -1409,9 +1233,7 @@ async def _publish_packed_finalizer_block_stage(
         pack_v4_finalizer_copies,
     )
 
-    expected_stage_table = _finalizer_block_stage_name(
-        request.snapshot_key, request.build_token
-    )
+    expected_stage_table = _finalizer_block_stage_name(request.snapshot_key, request.build_token)
     if request.stage_table != expected_stage_table:
         raise RuntimeError("packed finalizer stage is not bound to its build token")
     async with _finalizer_block_stage_guard(
@@ -1448,9 +1270,7 @@ async def _publish_packed_finalizer_block_stage(
             try:
                 native_receipt.cleanup()
             finally:
-                cleanup_task = asyncio.create_task(
-                    _drop_finalizer_block_stage(request)
-                )
+                cleanup_task = asyncio.create_task(_drop_finalizer_block_stage(request))
                 await _await_cleanup_task(
                     cleanup_task,
                     propagate_cancellation=True,
@@ -1511,9 +1331,7 @@ def _v4_compiler_artifact(
     compilation: V4GraphCompilationResult,
     name: str,
 ) -> Any:
-    matches = tuple(
-        artifact for artifact in compilation.output_artifacts if artifact.name == name
-    )
+    matches = tuple(artifact for artifact in compilation.output_artifacts if artifact.name == name)
     if len(matches) != 1:
         raise RuntimeError(f"PTG V4 compiler output is missing {name!r}")
     return matches[0]
@@ -1535,17 +1353,9 @@ def _v4_reference_contract(
 ) -> _V4ReferenceContract | None:
     """Require either every reference measurement or no measurements."""
 
-    if (
-        expected_byte_count is None
-        and expected_sha256 is None
-        and expected_row_count is None
-    ):
+    if expected_byte_count is None and expected_sha256 is None and expected_row_count is None:
         return None
-    if (
-        expected_byte_count is None
-        or expected_sha256 is None
-        or expected_row_count is None
-    ):
+    if expected_byte_count is None or expected_sha256 is None or expected_row_count is None:
         raise ValueError("PTG V4 graph reference authentication is incomplete")
     return _V4ReferenceContract(
         byte_count=expected_byte_count,
@@ -1566,13 +1376,8 @@ def _parse_v4_reference_line(
     try:
         reference_fields = json.loads(reference_line)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
-            f"PTG V4 graph reference {line_number} is invalid JSON"
-        ) from exc
-    if (
-        not isinstance(reference_fields, dict)
-        or reference_fields.get("codec") != "none"
-    ):
+        raise RuntimeError(f"PTG V4 graph reference {line_number} is invalid JSON") from exc
+    if not isinstance(reference_fields, dict) or reference_fields.get("codec") != "none":
         raise RuntimeError("PTG V4 graph reference has an invalid codec")
     try:
         object_kind = str(reference_fields["object_kind"])
@@ -1590,10 +1395,7 @@ def _parse_v4_reference_line(
         or min(block_key, fragment_no, entry_count, raw_byte_count) < 0
         or stored_byte_count != raw_byte_count
         or len(block_hash) != 32
-        or (
-            previous_coordinate is not None
-            and coordinate <= previous_coordinate
-        )
+        or (previous_coordinate is not None and coordinate <= previous_coordinate)
     ):
         raise RuntimeError("PTG V4 graph reference ordering or metadata changed")
     return (
@@ -1675,9 +1477,8 @@ def _require_v4_atomic_coordinate_counts(
 ) -> None:
     """Require compiler, CAS-stage, and packed-map coordinate parity."""
 
-    if (
-        int(cas_publication.staged_row_count) != int(expected_block_count)
-        or int(map_summary.coordinate_count) != int(expected_block_count)
+    if int(cas_publication.staged_row_count) != int(expected_block_count) or int(map_summary.coordinate_count) != int(
+        expected_block_count
     ):
         raise RuntimeError("PTG V4 CAS and packed-map coordinate counts changed")
 
@@ -1688,9 +1489,7 @@ def _require_v4_compilation_layout_selection(
     """Reject disagreement between the compiler result and adaptive summary."""
 
     adaptive_layout = v4_adaptive_layout_decision_from_summary(compilation.summary)
-    expected_representation = (
-        "pattern_v1" if compilation.selected_layout == "pattern" else "direct_v1"
-    )
+    expected_representation = "pattern_v1" if compilation.selected_layout == "pattern" else "direct_v1"
     if adaptive_layout["selected_representation"] != expected_representation:
         raise RuntimeError("PTG V4 adaptive layout publication selection changed")
     return adaptive_layout
@@ -1709,22 +1508,14 @@ def _require_v4_atomic_map_publication(
         map_summary,
     )
     adaptive_layout = _require_v4_compilation_layout_selection(compilation)
-    selected_layout_evidence = adaptive_layout[
-        "pattern" if compilation.selected_layout == "pattern" else "direct"
-    ]
+    selected_layout_evidence = adaptive_layout["pattern" if compilation.selected_layout == "pattern" else "direct"]
     if (
-        int(map_summary.stored_map_byte_count)
-        != int(selected_layout_evidence["map_payload_encoded_bytes"])
-        or int(map_summary.coordinate_count)
-        != int(selected_layout_evidence["map_coordinate_count"])
-        or int(map_summary.map_pack_count)
-        != int(selected_layout_evidence["map_pack_count"])
-        or int(map_summary.object_kind_count)
-        != int(selected_layout_evidence["map_object_kind_count"])
+        int(map_summary.stored_map_byte_count) != int(selected_layout_evidence["map_payload_encoded_bytes"])
+        or int(map_summary.coordinate_count) != int(selected_layout_evidence["map_coordinate_count"])
+        or int(map_summary.map_pack_count) != int(selected_layout_evidence["map_pack_count"])
+        or int(map_summary.object_kind_count) != int(selected_layout_evidence["map_object_kind_count"])
     ):
-        raise RuntimeError(
-            "PTG V4 adaptive layout packed-map plan differs from publication"
-        )
+        raise RuntimeError("PTG V4 adaptive layout packed-map plan differs from publication")
 
 
 async def _queue_failed_v4_graph_blocks(
@@ -1784,9 +1575,12 @@ def _v4_dictionary_ranges(
     )
     normalized_count = int(expected_count)
     for range_start in range(0, normalized_count, sizer.current_rows):
-        yield range_start, min(
-            range_start + sizer.current_rows,
-            normalized_count,
+        yield (
+            range_start,
+            min(
+                range_start + sizer.current_rows,
+                normalized_count,
+            ),
         )
 
 
@@ -1928,9 +1722,7 @@ async def _validate_v4_dictionary_stage(
         expected_count=stage.expected_count,
         heartbeat_callback=heartbeat_callback,
     )
-    if bool(has_out_of_range_key) or (
-        stage.expected_sum is not None and observed_sum != int(stage.expected_sum)
-    ):
+    if bool(has_out_of_range_key) or (stage.expected_sum is not None and observed_sum != int(stage.expected_sum)):
         raise RuntimeError("PTG V4 dictionary COPY changed or duplicated keys")
 
 
@@ -2088,9 +1880,7 @@ def _v4_dictionary_range_contract(
     key_name = _quote_ident(stage.key_name)
     quoted_columns = tuple(_quote_ident(column) for column in stage.columns)
     columns = ", ".join(quoted_columns)
-    matching_columns = " AND ".join(
-        f"stored.{column} = staged.{column}" for column in quoted_columns
-    )
+    matching_columns = " AND ".join(f"stored.{column} = staged.{column}" for column in quoted_columns)
     statements = (
         db.text(
             f"""
@@ -2154,12 +1944,19 @@ async def _publish_v4_dictionary_stage_ranges(
     if stage.target_table != "ptg2_v3_provider_group":
         if not build_token:
             raise RuntimeError("PTG dictionary candidate requires its build token")
-        await _await_v4_dictionary_statement(copy_snapshot_candidate(
-            session, schema_name=schema[1:-1].replace('""', '"'),
-            table=stage.target_table, snapshot_key=snapshot_key, build_token=build_token,
-            stage_table=stage.stage_table, columns=stage.columns,
-            expected_count=stage.expected_count,
-        ), heartbeat_callback=heartbeat_callback)
+        await _await_v4_dictionary_statement(
+            copy_snapshot_candidate(
+                session,
+                schema_name=schema[1:-1].replace('""', '"'),
+                table=stage.target_table,
+                snapshot_key=snapshot_key,
+                build_token=build_token,
+                stage_table=stage.stage_table,
+                columns=stage.columns,
+                expected_count=stage.expected_count,
+            ),
+            heartbeat_callback=heartbeat_callback,
+        )
         if progress_callback is not None:
             progress_callback("published_dictionary_rows", stage.expected_count)
         return
@@ -2422,9 +2219,7 @@ async def _publish_v4_sparse_batch(
         stage_table=stage_table,
         target_table=target_table,
         key_name=key_name,
-        matching_columns=" AND ".join(
-            f"stored.{column} = staged.{column}" for column in quoted_columns
-        ),
+        matching_columns=" AND ".join(f"stored.{column} = staged.{column}" for column in quoted_columns),
         parameters_by_name=parameters_by_name,
         heartbeat_callback=heartbeat_callback,
     )
@@ -2573,9 +2368,7 @@ async def _validate_v4_sparse_target(
         estimated_row_bytes=stage.estimated_row_bytes,
         heartbeat_callback=heartbeat_callback,
     )
-    if published_count != int(stage.expected_count) or int(target_count or 0) != int(
-        stage.expected_count
-    ):
+    if published_count != int(stage.expected_count) or int(target_count or 0) != int(stage.expected_count):
         raise RuntimeError("PTG V4 persisted dictionary rows changed")
 
 
@@ -2673,11 +2466,9 @@ def _has_expected_v4_tax_contract(
         and len(token_policy_id.encode("ascii")) <= 55
         and tax_summary.get("normalization_contract") == _V4_TAX_NORMALIZATION_CONTRACT
         and tax_summary.get("hmac_contract") == _V4_TAX_HMAC_CONTRACT
-        and tax_summary.get("candidate_prefix_contract")
-        == _V4_TAX_CANDIDATE_PREFIX_CONTRACT
+        and tax_summary.get("candidate_prefix_contract") == _V4_TAX_CANDIDATE_PREFIX_CONTRACT
         and tax_summary.get("authority_contract") == _V4_TAX_AUTHORITY_CONTRACT
-        and tax_summary.get("source_ordinal_contract")
-        == _V4_TAX_SOURCE_ORDINAL_CONTRACT
+        and tax_summary.get("source_ordinal_contract") == _V4_TAX_SOURCE_ORDINAL_CONTRACT
     )
 
 
@@ -2692,13 +2483,8 @@ def _v4_tax_contract_header(
     raw_source_ordinals = tax_summary.get("source_ordinal_map")
     if not isinstance(raw_source_ordinals, list) or not raw_source_ordinals:
         raise RuntimeError("PTG V4 tax identity source map changed")
-    source_ordinals = tuple(
-        dict(entry) if isinstance(entry, Mapping) else entry
-        for entry in raw_source_ordinals
-    )
-    source_shard_ids = tuple(
-        entry.get("shard_id") for entry in source_ordinals if isinstance(entry, Mapping)
-    )
+    source_ordinals = tuple(dict(entry) if isinstance(entry, Mapping) else entry for entry in raw_source_ordinals)
+    source_shard_ids = tuple(entry.get("shard_id") for entry in source_ordinals if isinstance(entry, Mapping))
     if source_shard_ids != tuple(sorted(set(source_shard_ids))):
         raise RuntimeError("PTG V4 tax identity source map changed")
     source_ordinal_map_digest = _v4_tax_source_ordinal_digest(source_ordinals)
@@ -2814,9 +2600,7 @@ def _v4_tax_artifact_byte_count(
 ) -> int:
     """Account both mandatory token-only COPY artifacts separately."""
 
-    artifact_by_name = {
-        artifact.name: artifact for artifact in compilation.output_artifacts
-    }
+    artifact_by_name = {artifact.name: artifact for artifact in compilation.output_artifacts}
     expected_names = (
         "provider_tax_identities",
         "provider_group_tax_identities",
@@ -2873,11 +2657,39 @@ async def _validate_v4_tax_identity_stages(
 ) -> None:
     """Keep the build heartbeat alive throughout set validation and digest encoding."""
     await _await_v4_dictionary_statement(
-        _validate_v4_tax_identity_set(session, schema=schema,
-            group_dictionary_stage=group_dictionary_stage, tax_identity_stage=tax_identity_stage,
-            group_tax_identity_stage=group_tax_identity_stage, contract=contract,
-            progress_callback=progress_callback), heartbeat_callback=heartbeat_callback,
+        _validate_v4_tax_identity_set(
+            session,
+            schema=schema,
+            group_dictionary_stage=group_dictionary_stage,
+            tax_identity_stage=tax_identity_stage,
+            group_tax_identity_stage=group_tax_identity_stage,
+            contract=contract,
+            progress_callback=progress_callback,
+        ),
+        heartbeat_callback=heartbeat_callback,
     )
+
+
+async def _verify_v4_tax_token_stage(
+    session: Any,
+    tokens_rel: str,
+    expected_count: int,
+) -> None:
+    """Verify staged tax identity tokens cover 0..expected_count-1 in monotonic HMAC order."""
+
+    token_summary = (
+        await session.execute(
+            db.text(f"""
+        SELECT count(*),count(DISTINCT tin_key),COALESCE(min(tin_key),0),COALESCE(max(tin_key),-1),
+          COALESCE(bool_and(octet_length(tin_id_128)=16 AND octet_length(tin_hmac_sha256)=32
+              AND tin_id_128=substring(tin_hmac_sha256 FROM 1 FOR 16)
+              AND (previous_hmac IS NULL OR previous_hmac<tin_hmac_sha256)),true)
+          FROM (SELECT *,lag(tin_hmac_sha256) OVER(ORDER BY tin_key) AS previous_hmac FROM {tokens_rel}) ordered
+    """)
+        )
+    ).one()
+    if tuple(token_summary) != (expected_count, expected_count, 0, expected_count - 1, True):
+        raise RuntimeError("PTG V4 tax identity dictionary changed")
 
 
 async def _validate_v4_tax_identity_set(
@@ -2896,17 +2708,11 @@ async def _validate_v4_tax_identity_set(
     groups = f"{schema}.{_quote_ident(group_tax_identity_stage)}"
     dictionary = f"{schema}.{_quote_ident(group_dictionary_stage)}"
     await session.execute(db.text(f"LOCK TABLE {tokens}, {groups}, {dictionary} IN SHARE MODE"))
-    token_summary = (await session.execute(db.text(f"""
-        SELECT count(*),count(DISTINCT tin_key),COALESCE(min(tin_key),0),COALESCE(max(tin_key),-1),
-          COALESCE(bool_and(octet_length(tin_id_128)=16 AND octet_length(tin_hmac_sha256)=32
-              AND tin_id_128=substring(tin_hmac_sha256 FROM 1 FOR 16)
-              AND (previous_hmac IS NULL OR previous_hmac<tin_hmac_sha256)),true)
-          FROM (SELECT *,lag(tin_hmac_sha256) OVER(ORDER BY tin_key) AS previous_hmac FROM {tokens}) ordered
-    """))).one()
     count = contract.tax_identity_count
-    if tuple(token_summary) != (count, count, 0, count - 1, True):
-        raise RuntimeError("PTG V4 tax identity dictionary changed")
-    summary = (await session.execute(db.text(f"""
+    await _verify_v4_tax_token_stage(session, tokens, count)
+    summary = (
+        await session.execute(
+            db.text(f"""
         SELECT count(*),count(DISTINCT g.provider_group_global_id_128),
           count(*) FILTER(WHERE g.tax_identity_state='matched_ein'),
           count(*) FILTER(WHERE g.tax_identity_state='missing'),
@@ -2922,10 +2728,23 @@ async def _validate_v4_tax_identity_set(
               get_byte(g.source_bitmap,octet_length(g.source_bitmap)-1)<(1<<(8-:unused_bits)) END),true)
           FROM {groups} g LEFT JOIN {dictionary} d USING(provider_group_global_id_128)
           LEFT JOIN {tokens} t ON t.tin_key=g.tin_key
-    """), {"bitmap_bytes": contract.source_bitmap_bytes,
-            "unused_bits": contract.source_bitmap_bytes * 8 - contract.source_shard_count})).one()
-    expected = (contract.provider_group_count,contract.provider_group_count,contract.matched_ein_count,
-                contract.missing_count,contract.malformed_count,contract.unsupported_type_count,count,True)
+    """),
+            {
+                "bitmap_bytes": contract.source_bitmap_bytes,
+                "unused_bits": contract.source_bitmap_bytes * 8 - contract.source_shard_count,
+            },
+        )
+    ).one()
+    expected = (
+        contract.provider_group_count,
+        contract.provider_group_count,
+        contract.matched_ein_count,
+        contract.missing_count,
+        contract.malformed_count,
+        contract.unsupported_type_count,
+        count,
+        True,
+    )
     if tuple(summary) != expected:
         raise RuntimeError("PTG V4 provider-group tax identity changed")
     await _verify_v4_tax_stage_digest(session, tokens, groups, contract)
@@ -2940,10 +2759,17 @@ async def _verify_v4_tax_stage_digest(session, tokens, groups, contract):
     async for digest_row in await session.stream(db.text(f"SELECT tin_hmac_sha256 FROM {tokens} ORDER BY tin_key")):
         content_digest.update(bytes(digest_row[0]))
     content_digest.update(struct.pack(">Q", contract.provider_group_count))
-    async for digest_row in await session.stream(db.text(f"""SELECT provider_group_global_id_128,
-        tax_identity_state,tin_key,source_bitmap FROM {groups} ORDER BY provider_group_global_id_128""")):
-        _append_v4_tax_group_digest(content_digest, group_id=bytes(digest_row[0]), tax_state=digest_row[1],
-            tin_key=digest_row[2], source_bitmap=bytes(digest_row[3]))
+    async for digest_row in await session.stream(
+        db.text(f"""SELECT provider_group_global_id_128,
+        tax_identity_state,tin_key,source_bitmap FROM {groups} ORDER BY provider_group_global_id_128""")
+    ):
+        _append_v4_tax_group_digest(
+            content_digest,
+            group_id=bytes(digest_row[0]),
+            tax_state=digest_row[1],
+            tin_key=digest_row[2],
+            source_bitmap=bytes(digest_row[3]),
+        )
     if not hmac.compare_digest(content_digest.digest(), contract.content_digest):
         raise RuntimeError("PTG V4 tax identity content digest changed")
 
@@ -2994,12 +2820,7 @@ async def _insert_v4_tax_manifest(
     }
     columns = tuple(expected_by_name)
     value_expressions = tuple(
-        (
-            "CAST(:source_ordinal_map AS jsonb)"
-            if column == "source_ordinal_map"
-            else f":{column}"
-        )
-        for column in columns
+        ("CAST(:source_ordinal_map AS jsonb)" if column == "source_ordinal_map" else f":{column}") for column in columns
     )
     await session.execute(
         db.text(
@@ -3073,11 +2894,7 @@ async def _publish_v4_tax_identity_manifest(
         if not is_matching:
             raise RuntimeError("PTG V4 tax identity manifest replay changed")
     return {
-        name: (
-            manifest_value.hex()
-            if isinstance(manifest_value, bytes)
-            else manifest_value
-        )
+        name: (manifest_value.hex() if isinstance(manifest_value, bytes) else manifest_value)
         for name, manifest_value in expected_by_name.items()
     }
 
@@ -3096,13 +2913,19 @@ async def _publish_v4_tax_group_ranges(
     """Attach a complete indexed provider-group candidate in the caller transaction."""
     if not build_token:
         raise RuntimeError("PTG tax candidate requires its build token")
-    await _await_v4_dictionary_statement(copy_snapshot_candidate(
-        session, schema_name=schema[1:-1].replace('""', '"'),
-        table="ptg2_provider_group_tax_identity", snapshot_key=snapshot_key,
-        build_token=build_token, stage_table=stage_table,
-        columns=("provider_group_global_id_128", "tax_identity_state", "tin_key", "source_bitmap"),
-        expected_count=expected_count,
-    ), heartbeat_callback=heartbeat_callback)
+    await _await_v4_dictionary_statement(
+        copy_snapshot_candidate(
+            session,
+            schema_name=schema[1:-1].replace('""', '"'),
+            table="ptg2_provider_group_tax_identity",
+            snapshot_key=snapshot_key,
+            build_token=build_token,
+            stage_table=stage_table,
+            columns=("provider_group_global_id_128", "tax_identity_state", "tin_key", "source_bitmap"),
+            expected_count=expected_count,
+        ),
+        heartbeat_callback=heartbeat_callback,
+    )
     if progress_callback is not None:
         progress_callback("published_dictionary_rows", expected_count)
 
@@ -3215,9 +3038,7 @@ async def _copy_authenticated_v4_compiler_input(
             None,
         )
         if copy_to_table is None:
-            raise NotImplementedError(
-                "active database driver does not expose binary COPY"
-            )
+            raise NotImplementedError("active database driver does not expose binary COPY")
         await copy_to_table(
             spec.stage_table,
             source=_V4MeasuredCopyReader(copy_file, progress_callback),
@@ -3257,11 +3078,7 @@ async def _v4_taxonomy_scope_session(stage_table: str):
                     )
                 )
             async with session.begin():
-                await session.execute(
-                    db.text(
-                        "SET TRANSACTION ISOLATION LEVEL " "REPEATABLE READ READ ONLY"
-                    )
-                )
+                await session.execute(db.text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
                 yield session
         finally:
             cleanup_task = asyncio.create_task(
@@ -3341,10 +3158,7 @@ def _taxonomy_input_complete(
     progress_callback(
         "taxonomy input preparation",
         {
-            "completed_rows": sum(
-                int(_mapping(rule, "taxonomy rule")["member_count"])
-                for rule in rule_contracts
-            ),
+            "completed_rows": sum(int(_mapping(rule, "taxonomy rule")["member_count"]) for rule in rule_contracts),
             "completed_bytes": int(member_contract["byte_count"]),
             "completed_batches": 1,
         },
@@ -3542,9 +3356,7 @@ async def _drop_v4_dictionary_stages(
     if not stage_names:
         return
     await db.status(
-        "DROP TABLE IF EXISTS "
-        + ", ".join(f"{schema}.{_quote_ident(stage)}" for stage in stage_names)
-        + ";"
+        "DROP TABLE IF EXISTS " + ", ".join(f"{schema}.{_quote_ident(stage)}" for stage in stage_names) + ";"
     )
 
 
@@ -3588,9 +3400,7 @@ async def _publish_v4_dictionaries_and_maps(
     if int(compressed_acquisition_bytes) <= 0:
         raise RuntimeError("PTG V4 compressed acquisition bytes must be positive")
     if int(empty_npi_tin_only_normalization_count) < 0:
-        raise RuntimeError(
-            "PTG V4 empty-NPI TIN-only normalization count cannot be negative"
-        )
+        raise RuntimeError("PTG V4 empty-NPI TIN-only normalization count cannot be negative")
     schema_name = publication_context.schema_name
     block_stage = publication_context.block_stage
     snapshot_key = publication_context.snapshot_key
@@ -3600,20 +3410,12 @@ async def _publish_v4_dictionaries_and_maps(
     expected_group_count = int(compilation.observe.get("group_count") or 0)
     expected_component_count = int(compilation.observe.get("component_count") or 0)
     expected_npi_count = int(compilation.observe.get("npi_count") or 0)
-    root_representation = (
-        "pattern_v1" if compilation.selected_layout == "pattern" else "direct_v1"
-    )
+    root_representation = "pattern_v1" if compilation.selected_layout == "pattern" else "direct_v1"
     root_pattern_count = (
-        int(compilation.observe.get("pattern_count") or 0)
-        if root_representation == "pattern_v1"
-        else 0
+        int(compilation.observe.get("pattern_count") or 0) if root_representation == "pattern_v1" else 0
     )
-    expected_prefix_owner_count = int(
-        compilation.observe.get("npi_prefix_override_owner_count") or 0
-    )
-    expected_prefix_member_count = int(
-        compilation.observe.get("npi_prefix_override_member_count") or 0
-    )
+    expected_prefix_owner_count = int(compilation.observe.get("npi_prefix_override_owner_count") or 0)
+    expected_prefix_member_count = int(compilation.observe.get("npi_prefix_override_member_count") or 0)
     tax_identity_contract = _validated_v4_tax_identity_contract(compilation)
     tax_identity_artifact_bytes = _v4_tax_artifact_byte_count(compilation)
     source_artifacts = tuple(tax_identity_source_artifacts or ())
@@ -3682,17 +3484,11 @@ async def _publish_v4_dictionaries_and_maps(
     prepared_tax_identity_source = (
         prepare_tax_identity_source_projection(
             source_artifacts,
-            scratch_parent=(
-                compilation.provider_group_tax_identity_copy_path.parent
-            ),
+            scratch_parent=(compilation.provider_group_tax_identity_copy_path.parent),
             token_policy_id=tax_identity_contract.token_policy_id,
-            token_policy_descriptor_sha256=(
-                tax_identity_contract.token_policy_descriptor_sha256
-            ),
+            token_policy_descriptor_sha256=(tax_identity_contract.token_policy_descriptor_sha256),
             source_ordinal_map=tax_identity_contract.source_ordinal_map,
-            source_ordinal_map_digest=(
-                tax_identity_contract.source_ordinal_map_digest
-            ),
+            source_ordinal_map_digest=(tax_identity_contract.source_ordinal_map_digest),
             aggregate_tax_content_digest=tax_identity_contract.content_digest,
         )
         if source_artifacts
@@ -3808,10 +3604,7 @@ async def _publish_v4_dictionaries_and_maps(
                 expected_count=expected_prefix_owner_count,
                 target_table="ptg2_v4_provider_set_npi_prefix",
                 columns=("provider_set_key", "member_count", "member_digest"),
-                value_predicate=(
-                    f"member_count BETWEEN 0 AND {prefix_target} "
-                    "AND octet_length(member_digest) = 32"
-                ),
+                value_predicate=(f"member_count BETWEEN 0 AND {prefix_target} AND octet_length(member_digest) = 32"),
                 sum_expression="member_count",
                 expected_sum=expected_prefix_member_count,
                 dense_keys=False,
@@ -3825,9 +3618,7 @@ async def _publish_v4_dictionaries_and_maps(
                     expected_count=root_pattern_count,
                     target_table="ptg2_v4_pattern",
                     columns=("pattern_key", "pattern_digest", "set_count"),
-                    value_predicate=(
-                        "octet_length(pattern_digest) = 32 AND set_count >= 0"
-                    ),
+                    value_predicate=("octet_length(pattern_digest) = 32 AND set_count >= 0"),
                 )
             )
         tax_dictionary_stage = _V4DenseDictionaryStage(
@@ -3980,40 +3771,18 @@ async def _publish_v4_dictionaries_and_maps(
             diagnostic_parameters_by_name = {
                 "snapshot_key": int(snapshot_key),
                 "compressed_acquisition_bytes": int(compressed_acquisition_bytes),
-                "input_factor_bytes": int(
-                    compilation.resource_admission["input_factor_bytes"]
-                ),
-                "factor_edge_count": int(
-                    compilation.resource_admission["factor_edge_count"]
-                ),
-                "empty_npi_tin_only_normalization_count": int(
-                    empty_npi_tin_only_normalization_count
-                ),
+                "input_factor_bytes": int(compilation.resource_admission["input_factor_bytes"]),
+                "factor_edge_count": int(compilation.resource_admission["factor_edge_count"]),
+                "empty_npi_tin_only_normalization_count": int(empty_npi_tin_only_normalization_count),
                 "npi_prefix_target": prefix_target,
-                "max_set_patterns_per_set": int(
-                    compilation.summary["max_set_patterns_per_set"]
-                ),
-                "max_set_components_per_fallback_set": int(
-                    compilation.summary["max_set_components_per_fallback_set"]
-                ),
-                "max_online_group_keys_per_set": int(
-                    compilation.summary["max_online_group_keys_per_set"]
-                ),
-                "max_online_source_owners_per_set": int(
-                    compilation.summary["max_online_source_owners_per_set"]
-                ),
-                "max_online_source_members_per_set": int(
-                    compilation.summary["max_online_source_members_per_set"]
-                ),
-                "max_online_source_pages_per_set": int(
-                    compilation.summary["max_online_source_pages_per_set"]
-                ),
-                "max_online_source_bytes_per_set": int(
-                    compilation.summary["max_online_source_bytes_per_set"]
-                ),
-                "online_group_npi_batch_size": int(
-                    compilation.summary["online_group_npi_batch_size"]
-                ),
+                "max_set_patterns_per_set": int(compilation.summary["max_set_patterns_per_set"]),
+                "max_set_components_per_fallback_set": int(compilation.summary["max_set_components_per_fallback_set"]),
+                "max_online_group_keys_per_set": int(compilation.summary["max_online_group_keys_per_set"]),
+                "max_online_source_owners_per_set": int(compilation.summary["max_online_source_owners_per_set"]),
+                "max_online_source_members_per_set": int(compilation.summary["max_online_source_members_per_set"]),
+                "max_online_source_pages_per_set": int(compilation.summary["max_online_source_pages_per_set"]),
+                "max_online_source_bytes_per_set": int(compilation.summary["max_online_source_bytes_per_set"]),
+                "online_group_npi_batch_size": int(compilation.summary["online_group_npi_batch_size"]),
                 "max_online_group_npi_members_per_set": int(
                     compilation.summary["max_online_group_npi_members_per_set"]
                 ),
@@ -4023,15 +3792,11 @@ async def _publish_v4_dictionaries_and_maps(
                 "max_online_group_npi_member_pages_per_set": int(
                     compilation.summary["max_online_group_npi_member_pages_per_set"]
                 ),
-                "max_online_group_npi_bytes_per_set": int(
-                    compilation.summary["max_online_group_npi_bytes_per_set"]
-                ),
+                "max_online_group_npi_bytes_per_set": int(compilation.summary["max_online_group_npi_bytes_per_set"]),
                 "max_online_group_npi_batches_per_set": int(
                     compilation.summary["max_online_group_npi_batches_per_set"]
                 ),
-                "provider_expansion_rate_page_rows": int(
-                    compilation.summary["provider_expansion_rate_page_rows"]
-                ),
+                "provider_expansion_rate_page_rows": int(compilation.summary["provider_expansion_rate_page_rows"]),
                 "max_online_provider_expansion_rate_rows": int(
                     compilation.summary["max_online_provider_expansion_rate_rows"]
                 ),
@@ -4041,141 +3806,73 @@ async def _publish_v4_dictionaries_and_maps(
                 "max_online_provider_expansion_graph_batches": int(
                     compilation.summary["max_online_provider_expansion_graph_batches"]
                 ),
-                "maximum_group_npi_member_work": int(
-                    compilation.observe["maximum_online_group_npi_member_work"]
-                ),
+                "maximum_group_npi_member_work": int(compilation.observe["maximum_online_group_npi_member_work"]),
                 "maximum_group_npi_locator_page_work": int(
                     compilation.observe["maximum_online_group_npi_locator_page_work"]
                 ),
                 "maximum_group_npi_member_page_work": int(
                     compilation.observe["maximum_online_group_npi_member_page_work"]
                 ),
-                "maximum_group_npi_byte_work": int(
-                    compilation.observe["maximum_online_group_npi_byte_work"]
-                ),
-                "maximum_group_npi_batch_work": int(
-                    compilation.observe["maximum_online_group_npi_batch_work"]
-                ),
-                "group_unsafe_set_count": int(
-                    compilation.observe["npi_prefix_group_unsafe_set_count"]
-                ),
-                "physical_unsafe_set_count": int(
-                    compilation.observe["npi_prefix_physical_unsafe_set_count"]
-                ),
-                "simulated_set_count": int(
-                    compilation.observe["npi_prefix_simulated_set_count"]
-                ),
+                "maximum_group_npi_byte_work": int(compilation.observe["maximum_online_group_npi_byte_work"]),
+                "maximum_group_npi_batch_work": int(compilation.observe["maximum_online_group_npi_batch_work"]),
+                "group_unsafe_set_count": int(compilation.observe["npi_prefix_group_unsafe_set_count"]),
+                "physical_unsafe_set_count": int(compilation.observe["npi_prefix_physical_unsafe_set_count"]),
+                "simulated_set_count": int(compilation.observe["npi_prefix_simulated_set_count"]),
                 "override_owner_count": expected_prefix_owner_count,
                 "override_member_count": expected_prefix_member_count,
-                "override_raw_bytes": int(
-                    compilation.observe["npi_prefix_override_raw_bytes"]
-                ),
-                "worst_provider_set_key": compilation.observe[
-                    "npi_prefix_worst_provider_set_key"
-                ],
-                "worst_groups_to_target": int(
-                    compilation.observe["npi_prefix_worst_groups_to_target"]
-                ),
-                "worst_uses_override": bool(
-                    compilation.observe["npi_prefix_worst_provider_set_uses_override"]
-                ),
-                "worst_uses_component_fallback": bool(
-                    compilation.observe["npi_prefix_worst_uses_component_fallback"]
-                ),
-                "worst_member_count": int(
-                    compilation.observe["npi_prefix_worst_member_count"]
-                ),
+                "override_raw_bytes": int(compilation.observe["npi_prefix_override_raw_bytes"]),
+                "worst_provider_set_key": compilation.observe["npi_prefix_worst_provider_set_key"],
+                "worst_groups_to_target": int(compilation.observe["npi_prefix_worst_groups_to_target"]),
+                "worst_uses_override": bool(compilation.observe["npi_prefix_worst_provider_set_uses_override"]),
+                "worst_uses_component_fallback": bool(compilation.observe["npi_prefix_worst_uses_component_fallback"]),
+                "worst_member_count": int(compilation.observe["npi_prefix_worst_member_count"]),
                 "worst_member_digest": (
-                    bytes.fromhex(
-                        str(compilation.observe["npi_prefix_worst_member_digest"])
-                    )
-                    if compilation.observe.get("npi_prefix_worst_member_digest")
-                    is not None
+                    bytes.fromhex(str(compilation.observe["npi_prefix_worst_member_digest"]))
+                    if compilation.observe.get("npi_prefix_worst_member_digest") is not None
                     else None
                 ),
-                "worst_source_owner_work": int(
-                    compilation.observe["npi_prefix_worst_source_owner_work"]
-                ),
-                "worst_source_member_work": int(
-                    compilation.observe["npi_prefix_worst_source_member_work"]
-                ),
-                "worst_source_page_work": int(
-                    compilation.observe["npi_prefix_worst_source_page_work"]
-                ),
-                "worst_source_byte_work": int(
-                    compilation.observe["npi_prefix_worst_source_byte_work"]
-                ),
-                "worst_group_npi_member_work": int(
-                    compilation.observe["npi_prefix_worst_group_npi_member_work"]
-                ),
+                "worst_source_owner_work": int(compilation.observe["npi_prefix_worst_source_owner_work"]),
+                "worst_source_member_work": int(compilation.observe["npi_prefix_worst_source_member_work"]),
+                "worst_source_page_work": int(compilation.observe["npi_prefix_worst_source_page_work"]),
+                "worst_source_byte_work": int(compilation.observe["npi_prefix_worst_source_byte_work"]),
+                "worst_group_npi_member_work": int(compilation.observe["npi_prefix_worst_group_npi_member_work"]),
                 "worst_group_npi_locator_page_work": int(
                     compilation.observe["npi_prefix_worst_group_npi_locator_page_work"]
                 ),
                 "worst_group_npi_member_page_work": int(
                     compilation.observe["npi_prefix_worst_group_npi_member_page_work"]
                 ),
-                "worst_group_npi_byte_work": int(
-                    compilation.observe["npi_prefix_worst_group_npi_byte_work"]
-                ),
-                "worst_group_npi_batch_work": int(
-                    compilation.observe["npi_prefix_worst_group_npi_batch_work"]
-                ),
-                "worst_online_provider_set_key": compilation.observe[
-                    "npi_prefix_worst_online_provider_set_key"
-                ],
-                "worst_online_groups_to_target": int(
-                    compilation.observe["npi_prefix_worst_online_groups_to_target"]
-                ),
+                "worst_group_npi_byte_work": int(compilation.observe["npi_prefix_worst_group_npi_byte_work"]),
+                "worst_group_npi_batch_work": int(compilation.observe["npi_prefix_worst_group_npi_batch_work"]),
+                "worst_online_provider_set_key": compilation.observe["npi_prefix_worst_online_provider_set_key"],
+                "worst_online_groups_to_target": int(compilation.observe["npi_prefix_worst_online_groups_to_target"]),
                 "worst_online_groups_to_target_exact": bool(
-                    compilation.observe[
-                        "npi_prefix_worst_online_groups_to_target_exact"
-                    ]
+                    compilation.observe["npi_prefix_worst_online_groups_to_target_exact"]
                 ),
                 "worst_online_uses_component_fallback": bool(
-                    compilation.observe[
-                        "npi_prefix_worst_online_uses_component_fallback"
-                    ]
+                    compilation.observe["npi_prefix_worst_online_uses_component_fallback"]
                 ),
-                "worst_online_group_work_bound": int(
-                    compilation.observe["npi_prefix_worst_online_group_work_bound"]
-                ),
-                "worst_online_member_count": int(
-                    compilation.observe["npi_prefix_worst_online_member_count"]
-                ),
+                "worst_online_group_work_bound": int(compilation.observe["npi_prefix_worst_online_group_work_bound"]),
+                "worst_online_member_count": int(compilation.observe["npi_prefix_worst_online_member_count"]),
                 "worst_online_member_digest": (
-                    bytes.fromhex(
-                        str(
-                            compilation.observe["npi_prefix_worst_online_member_digest"]
-                        )
-                    )
-                    if compilation.observe.get("npi_prefix_worst_online_member_digest")
-                    is not None
+                    bytes.fromhex(str(compilation.observe["npi_prefix_worst_online_member_digest"]))
+                    if compilation.observe.get("npi_prefix_worst_online_member_digest") is not None
                     else None
                 ),
-                "worst_online_source_owner_work": int(
-                    compilation.observe["npi_prefix_worst_online_source_owner_work"]
-                ),
+                "worst_online_source_owner_work": int(compilation.observe["npi_prefix_worst_online_source_owner_work"]),
                 "worst_online_source_member_work": int(
                     compilation.observe["npi_prefix_worst_online_source_member_work"]
                 ),
-                "worst_online_source_page_work": int(
-                    compilation.observe["npi_prefix_worst_online_source_page_work"]
-                ),
-                "worst_online_source_byte_work": int(
-                    compilation.observe["npi_prefix_worst_online_source_byte_work"]
-                ),
+                "worst_online_source_page_work": int(compilation.observe["npi_prefix_worst_online_source_page_work"]),
+                "worst_online_source_byte_work": int(compilation.observe["npi_prefix_worst_online_source_byte_work"]),
                 "worst_online_group_npi_member_work": int(
                     compilation.observe["npi_prefix_worst_online_group_npi_member_work"]
                 ),
                 "worst_online_group_npi_locator_page_work": int(
-                    compilation.observe[
-                        "npi_prefix_worst_online_group_npi_locator_page_work"
-                    ]
+                    compilation.observe["npi_prefix_worst_online_group_npi_locator_page_work"]
                 ),
                 "worst_online_group_npi_member_page_work": int(
-                    compilation.observe[
-                        "npi_prefix_worst_online_group_npi_member_page_work"
-                    ]
+                    compilation.observe["npi_prefix_worst_online_group_npi_member_page_work"]
                 ),
                 "worst_online_group_npi_byte_work": int(
                     compilation.observe["npi_prefix_worst_online_group_npi_byte_work"]
@@ -4189,9 +3886,7 @@ async def _publish_v4_dictionaries_and_maps(
                 *PTG2_V4_GRAPH_DIAGNOSTIC_FIELDS,
             )
             diagnostic_column_sql = ", ".join(diagnostic_columns)
-            diagnostic_value_sql = ", ".join(
-                f":{column}" for column in diagnostic_columns
-            )
+            diagnostic_value_sql = ", ".join(f":{column}" for column in diagnostic_columns)
             await session.execute(
                 db.text(
                     f"""
@@ -4241,11 +3936,7 @@ async def _publish_v4_dictionaries_and_maps(
                 schema_name=schema_name,
                 snapshot_key=int(snapshot_key),
                 build_token=build_token,
-                entries=tuple(
-                    sorted(
-                        compilation.relation_summaries, key=lambda row: row["relation"]
-                    )
-                ),
+                entries=tuple(sorted(compilation.relation_summaries, key=lambda row: row["relation"])),
             )
             await publish_v4_heavy_owners(
                 session,
@@ -4267,38 +3958,39 @@ async def _publish_v4_dictionaries_and_maps(
                 ),
             )
 
-            taxonomy_publication = (
-                await publish_prepared_v4_inferred_taxonomy_candidates(
-                    session,
-                    schema_name=schema_name,
-                    snapshot_key=int(snapshot_key),
-                    build_token=build_token,
-                    stage_table=taxonomy_stage.table_name,
-                    rules=INFERRED_PROVIDER_TAXONOMY_RULES,
-                    npi_count=expected_npi_count,
-                    pattern_count=root_pattern_count,
-                )
+            taxonomy_publication = await publish_prepared_v4_inferred_taxonomy_candidates(
+                session,
+                schema_name=schema_name,
+                snapshot_key=int(snapshot_key),
+                build_token=build_token,
+                stage_table=taxonomy_stage.table_name,
+                rules=INFERRED_PROVIDER_TAXONOMY_RULES,
+                npi_count=expected_npi_count,
+                pattern_count=root_pattern_count,
             )
             if progress_callback is not None:
                 progress_callback(
                     "published_dictionary_rows",
-                    int(taxonomy_publication.rule_count)
-                    + int(taxonomy_publication.observe_only_rule_count),
+                    int(taxonomy_publication.rule_count) + int(taxonomy_publication.observe_only_rule_count),
                 )
                 progress_callback("publish_batches", 1)
             async with snapshot_candidate_reads(session, schema_name, int(snapshot_key), build_token):
                 tax_identity_source_publication = (
-                    (await _await_v4_dictionary_statement(publish_staged_tax_identity_source_projection(
-                        session,
-                        schema_name=schema_name,
-                        logical_snapshot_id=publication_context.logical_snapshot_id,
-                        snapshot_key=int(snapshot_key),
-                        staged=tax_identity_source_stage,
-                        prepared=prepared_tax_identity_source,
-                        heartbeat_callback=heartbeat_callback,
-                    ), heartbeat_callback=heartbeat_callback))[0]
-                    if prepared_tax_identity_source is not None
-                    and tax_identity_source_stage is not None
+                    (
+                        await _await_v4_dictionary_statement(
+                            publish_staged_tax_identity_source_projection(
+                                session,
+                                schema_name=schema_name,
+                                logical_snapshot_id=publication_context.logical_snapshot_id,
+                                snapshot_key=int(snapshot_key),
+                                staged=tax_identity_source_stage,
+                                prepared=prepared_tax_identity_source,
+                                heartbeat_callback=heartbeat_callback,
+                            ),
+                            heartbeat_callback=heartbeat_callback,
+                        )
+                    )[0]
+                    if prepared_tax_identity_source is not None and tax_identity_source_stage is not None
                     else None
                 )
             pin_lease.require_live()
@@ -4390,9 +4082,7 @@ async def _publish_v4_graph(
                 build_token=build_token,
             ),
             compressed_acquisition_bytes=int(compressed_acquisition_bytes),
-            empty_npi_tin_only_normalization_count=int(
-                empty_npi_tin_only_normalization_count
-            ),
+            empty_npi_tin_only_normalization_count=int(empty_npi_tin_only_normalization_count),
             tax_identity_source_artifacts=tax_identity_source_artifacts,
             **_progress_callback_kwargs(progress_callback),
             heartbeat_callback=heartbeat_callback,
@@ -4404,10 +4094,7 @@ async def _publish_v4_graph(
         )
         raise
     finally:
-        await db.status(
-            "DROP TABLE IF EXISTS "
-            f"{_quote_ident(schema_name)}.{_quote_ident(block_stage)};"
-        )
+        await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(block_stage)};")
 
     artifact_contracts = tuple(
         {
@@ -4432,16 +4119,12 @@ async def _publish_v4_graph(
             "inferred_taxonomy_candidates": dict(taxonomy_publication.manifest),
             "provider_tax_identity": dict(tax_identity_publication.manifest),
             "provider_tax_identity_source": (
-                tax_identity_source_publication.as_dict()
-                if tax_identity_source_publication is not None
-                else {}
+                tax_identity_source_publication.as_dict() if tax_identity_source_publication is not None else {}
             ),
             "observe": dict(compilation.observe),
             "resource_admission": {
                 "compressed_acquisition_bytes": int(compressed_acquisition_bytes),
-                "empty_npi_tin_only_normalization_count": int(
-                    empty_npi_tin_only_normalization_count
-                ),
+                "empty_npi_tin_only_normalization_count": int(empty_npi_tin_only_normalization_count),
                 **dict(compilation.resource_admission),
             },
         }
@@ -4451,10 +4134,7 @@ async def _publish_v4_graph(
         mapping_count=map_summary.coordinate_count,
         unique_block_count=int(cas_publication.unique_block_count),
         block_count=int(compilation.block_count),
-        owner_count=sum(
-            int(relation.get("owner_count") or 0)
-            for relation in compilation.relation_summaries
-        ),
+        owner_count=sum(int(relation.get("owner_count") or 0) for relation in compilation.relation_summaries),
         provider_group_count=int(compilation.observe.get("group_count") or 0),
         npi_count=int(compilation.observe.get("npi_count") or 0),
         support_digest=support_digest,
@@ -4482,18 +4162,14 @@ async def _publish_v4_graph(
             )
         ),
         map_summary=map_summary,
-        representation=(
-            "pattern_v1" if compilation.selected_layout == "pattern" else "direct_v1"
-        ),
+        representation=("pattern_v1" if compilation.selected_layout == "pattern" else "direct_v1"),
         adaptive_layout=adaptive_layout,
         compiler_summary=dict(compilation.summary),
         dictionary_publication=_V4_DICTIONARY_BATCH_CONTRACT.as_dict(),
         inferred_taxonomy_candidates=dict(taxonomy_publication.manifest),
         provider_tax_identity=dict(tax_identity_publication.manifest),
         provider_tax_identity_source=(
-            tax_identity_source_publication.as_dict()
-            if tax_identity_source_publication is not None
-            else {}
+            tax_identity_source_publication.as_dict() if tax_identity_source_publication is not None else {}
         ),
         audit_witness_path=compilation.provider_set_audit_npi_copy_path,
     )
@@ -4525,9 +4201,7 @@ async def _sealed_shared_serving_index(
             },
         )
         manifest = manifest_result.scalar()
-    serving_index = (
-        manifest.get("serving_index") if isinstance(manifest, Mapping) else None
-    )
+    serving_index = manifest.get("serving_index") if isinstance(manifest, Mapping) else None
     if not isinstance(serving_index, Mapping):
         raise RuntimeError("sealed shared PTG layout is missing its serving index")
     return dict(serving_index)
@@ -4545,9 +4219,7 @@ def _attach_v4_dictionary_publication_contract(
         None,
     )
     if isinstance(publication_contract, Mapping) and publication_contract:
-        serving_index["provider_graph"]["dictionary_publication"] = dict(
-            publication_contract
-        )
+        serving_index["provider_graph"]["dictionary_publication"] = dict(publication_contract)
 
 
 def _physical_finalizer_fields(
@@ -4564,14 +4236,10 @@ def _physical_finalizer_fields(
         "price dictionary encoder",
     )
     assigned_encoder = _mapping(blocks.get("assigned_encoder"), "assigned encoder")
-    membership_summary_map = dict(
-        price_publication.stream_summaries["price_set_atom_memberships_v3"]
-    )
+    membership_summary_map = dict(price_publication.stream_summaries["price_set_atom_memberships_v3"])
     atom_summary_map = dict(price_publication.stream_summaries["price_atoms_v3"])
     serving_rate_count = _integer(
-        _mapping(finalizer_summary.get("preservation"), "preservation").get(
-            "encoded_records"
-        ),
+        _mapping(finalizer_summary.get("preservation"), "preservation").get("encoded_records"),
         "encoded_records",
     )
     source_count = _integer(finalizer_summary.get("source_count"), "source_count")
@@ -4587,9 +4255,7 @@ def _physical_finalizer_fields(
         "rate_count": serving_rate_count,
         "atom_key_bits": int(price_publication.atom_key_bits),
         "price_atom_constant_keys": dict(price_publication.price_atom_constant_keys),
-        "price_atom_constant_values": dict(
-            price_publication.price_atom_constant_values
-        ),
+        "price_atom_constant_values": dict(price_publication.price_atom_constant_values),
         "price_stage": dict(price_publication.stage_metrics),
         "serving_binary": {
             "format": "postgres_binary_v3",
@@ -4612,15 +4278,9 @@ def _physical_provider_graph(graph_publication: Any) -> dict[str, Any]:
         "block_count": int(graph_publication.block_count),
         "representation": str(getattr(graph_publication, "representation", "")),
         "adaptive_layout": dict(getattr(graph_publication, "adaptive_layout", {})),
-        "inferred_taxonomy_candidates": dict(
-            getattr(graph_publication, "inferred_taxonomy_candidates", {})
-        ),
-        "provider_tax_identity": dict(
-            getattr(graph_publication, "provider_tax_identity", {})
-        ),
-        "provider_tax_identity_source": dict(
-            getattr(graph_publication, "provider_tax_identity_source", {})
-        ),
+        "inferred_taxonomy_candidates": dict(getattr(graph_publication, "inferred_taxonomy_candidates", {})),
+        "provider_tax_identity": dict(getattr(graph_publication, "provider_tax_identity", {})),
+        "provider_tax_identity_source": dict(getattr(graph_publication, "provider_tax_identity_source", {})),
     }
 
 
@@ -4662,17 +4322,13 @@ def _physical_serving_index(
         serving_index,
         graph_publication,
     )
-    normalized_rebuild_digest = normalized_full_rebuild_scope_digest(
-        full_rebuild_scope_digest
-    )
+    normalized_rebuild_digest = normalized_full_rebuild_scope_digest(full_rebuild_scope_digest)
     if normalized_rebuild_digest is not None:
         serving_index["full_rebuild_scope_digest"] = normalized_rebuild_digest
     return serving_index
 
 
-async def _sealed_or_published_audit_metadata(
-    session: Any, **metadata_by_field: Any
-) -> dict[str, Any]:
+async def _sealed_or_published_audit_metadata(session: Any, **metadata_by_field: Any) -> dict[str, Any]:
     return await sealed_or_published_audit_metadata(
         session,
         sealed_metadata_loader=sealed_audit_sample_metadata,
@@ -4688,9 +4344,7 @@ async def _publish_prepared_shared_layout(
     build_token: str,
     expected_coverage_scope_id: bytes,
     logical_snapshot_id: str,
-    expected_source_identities: Iterable[
-        Mapping[str, Any] | SharedPhysicalArtifactIdentity
-    ],
+    expected_source_identities: Iterable[Mapping[str, Any] | SharedPhysicalArtifactIdentity],
     serving_run_entries: Iterable[Mapping[str, Any]],
     code_dictionary_entries: Iterable[Mapping[str, Any]],
     provider_set_metadata_entries: Iterable[Mapping[str, Any]],
@@ -4731,33 +4385,21 @@ async def _publish_prepared_shared_layout(
 
         if progress_callback is None:
             return
-        normalized_by_name = {
-            str(name): int(value)
-            for name, value in counters_by_name.items()
-            if int(value) >= 0
-        }
-        normalized_by_name["completed_batches"] = (
-            normalized_by_name.get("completed_batches", 0) + 1
-        )
+        normalized_by_name = {str(name): int(value) for name, value in counters_by_name.items() if int(value) >= 0}
+        normalized_by_name["completed_batches"] = normalized_by_name.get("completed_batches", 0) + 1
         progress_callback(stage_name, normalized_by_name)
 
-    shared_generation = (
-        PTG2_V4_SHARED_GENERATION if provider_graph_v4 else PTG2_V3_SHARED_GENERATION
-    )
+    shared_generation = PTG2_V4_SHARED_GENERATION if provider_graph_v4 else PTG2_V3_SHARED_GENERATION
     if provider_graph_v4 and (
         compressed_acquisition_bytes is None
         or int(compressed_acquisition_bytes) <= 0
         or empty_npi_tin_only_normalization_count is None
         or int(empty_npi_tin_only_normalization_count) < 0
     ):
-        raise RuntimeError(
-            "PTG V4 publication requires authenticated resource evidence"
-        )
+        raise RuntimeError("PTG V4 publication requires authenticated resource evidence")
     configured_schema = resolve_ptg2_schema()
     if str(schema_name).strip() != configured_schema:
-        raise RuntimeError(
-            "strict shared publication must use the configured PostgreSQL schema"
-        )
+        raise RuntimeError("strict shared publication must use the configured PostgreSQL schema")
     coverage_scope_id = _validated_coverage_scope_id(expected_coverage_scope_id)
     quarantine = validate_provider_identifier_quarantine(provider_identifier_quarantine)
     exclusion_evidence = (
@@ -4770,11 +4412,7 @@ async def _publish_prepared_shared_layout(
         """Refresh the reserved layout's build heartbeat transactionally."""
 
         async with db.transaction() as session:
-            touch = (
-                touch_v4_shared_layout_build
-                if provider_graph_v4
-                else touch_shared_layout_build
-            )
+            touch = touch_v4_shared_layout_build if provider_graph_v4 else touch_shared_layout_build
             await touch(
                 session,
                 schema_name=schema_name,
@@ -4786,11 +4424,7 @@ async def _publish_prepared_shared_layout(
 
     work_directory_context = (
         tempfile.TemporaryDirectory(
-            prefix=(
-                "ptg2-v4-shared-publish-"
-                if provider_graph_v4
-                else "ptg2-v3-shared-publish-"
-            ),
+            prefix=("ptg2-v4-shared-publish-" if provider_graph_v4 else "ptg2-v3-shared-publish-"),
             dir=str(scratch_parent) if scratch_parent is not None else None,
         )
         if prepared_work_directory is None
@@ -4818,9 +4452,7 @@ async def _publish_prepared_shared_layout(
             stage_started_at = time.monotonic()
             try:
                 with observe_v3_finalizer_progress(
-                    direct_finalizer_progress.add
-                    if progress_callback is not None
-                    else None
+                    direct_finalizer_progress.add if progress_callback is not None else None
                 ):
                     finalizer_summary_by_field = await run_v3_direct_finalizer(
                         work_directory=raw_work_directory,
@@ -4847,13 +4479,9 @@ async def _publish_prepared_shared_layout(
             finalizer_summary_by_field = dict(prepared_finalizer.summary)
             publication_timing_map.update(
                 {
-                    "price_key_map_export_seconds": float(
-                        prepared_finalizer.price_key_map_export_seconds
-                    ),
+                    "price_key_map_export_seconds": float(prepared_finalizer.price_key_map_export_seconds),
                     "finalizer_seconds": float(prepared_finalizer.finalizer_seconds),
-                    "price_key_ready_finalizer_wall_seconds": float(
-                        prepared_finalizer.overlap_wall_seconds
-                    ),
+                    "price_key_ready_finalizer_wall_seconds": float(prepared_finalizer.overlap_wall_seconds),
                 }
             )
         await touch_build()
@@ -4861,9 +4489,7 @@ async def _publish_prepared_shared_layout(
             finalizer_summary_by_field.get("blocks"),
             "blocks",
         )
-        serving_block_summary = _mapping(
-            finalizer_blocks.get("serving"), "serving blocks"
-        )
+        serving_block_summary = _mapping(finalizer_blocks.get("serving"), "serving blocks")
         price_block_summary = _mapping(
             finalizer_blocks.get("price_dictionary"),
             "price dictionary blocks",
@@ -4904,9 +4530,7 @@ async def _publish_prepared_shared_layout(
             )
         stage_started_at = time.monotonic()
         if provider_graph_v4:
-            graph_artifact_entries = tuple(
-                dict(entry) for entry in graph_artifact_entries
-            )
+            graph_artifact_entries = tuple(dict(entry) for entry in graph_artifact_entries)
             graph_conversion = await _compile_v4_provider_graph(
                 graph_artifact_entries=graph_artifact_entries,
                 provider_set_key_map_path=provider_set_keys,
@@ -4928,9 +4552,7 @@ async def _publish_prepared_shared_layout(
                 converted_blocks=int(graph_conversion.block_count),
             )
 
-        block_stage = _finalizer_block_stage_name(
-            int(reserved_snapshot_key), build_token
-        )
+        block_stage = _finalizer_block_stage_name(int(reserved_snapshot_key), build_token)
 
         async def publish_finalizer_blocks() -> Any:
             """Publish finalizer serving and price blocks."""
@@ -4954,11 +4576,7 @@ async def _publish_prepared_shared_layout(
                         price_summary=price_block_summary,
                         work_directory=Path(raw_work_directory),
                         packed=provider_graph_v4,
-                        progress_callback=(
-                            lane_progress.add
-                            if progress_callback is not None
-                            else None
-                        ),
+                        progress_callback=(lane_progress.add if progress_callback is not None else None),
                     )
                 )
             finally:
@@ -4984,23 +4602,11 @@ async def _publish_prepared_shared_layout(
                             snapshot_key=int(reserved_snapshot_key),
                             build_token=build_token,
                         ),
-                        compressed_acquisition_bytes=int(
-                            compressed_acquisition_bytes or 0
-                        ),
-                        empty_npi_tin_only_normalization_count=int(
-                            empty_npi_tin_only_normalization_count or 0
-                        ),
-                        tax_identity_source_artifacts=(
-                            tax_identity_source_artifacts
-                        ),
-                        **_progress_callback_kwargs(
-                            lane_progress.add if progress_callback is not None else None
-                        ),
-                        heartbeat_callback=(
-                            lane_progress.heartbeat
-                            if progress_callback is not None
-                            else None
-                        ),
+                        compressed_acquisition_bytes=int(compressed_acquisition_bytes or 0),
+                        empty_npi_tin_only_normalization_count=int(empty_npi_tin_only_normalization_count or 0),
+                        tax_identity_source_artifacts=(tax_identity_source_artifacts),
+                        **_progress_callback_kwargs(lane_progress.add if progress_callback is not None else None),
+                        heartbeat_callback=(lane_progress.heartbeat if progress_callback is not None else None),
                     )
                     _taxonomy_copy_complete(
                         graph_conversion,
@@ -5012,9 +4618,7 @@ async def _publish_prepared_shared_layout(
                     schema_name=schema_name,
                     snapshot_key=int(reserved_snapshot_key),
                     build_token=build_token,
-                    **_progress_callback_kwargs(
-                        lane_progress.add if progress_callback is not None else None
-                    ),
+                    **_progress_callback_kwargs(lane_progress.add if progress_callback is not None else None),
                 )
             finally:
                 lane_progress.flush()
@@ -5031,17 +4635,13 @@ async def _publish_prepared_shared_layout(
             prepared_price.price_set_count != expected_price_set_count
             or expected_price_key_order != PTG2_V3_PRICE_KEY_ORDER
         ):
-            raise RuntimeError(
-                "strict V3 finalizer price keys disagree with prepared price publication"
-            )
+            raise RuntimeError("strict V3 finalizer price keys disagree with prepared price publication")
 
         async def publish_price() -> Any:
             """Publish dense price dictionaries and membership blocks."""
 
             if prepared_price_publication is not None:
-                publication_timing_map["price_publish_seconds"] = float(
-                    prepared_price_publication.publish_seconds
-                )
+                publication_timing_map["price_publish_seconds"] = float(prepared_price_publication.publish_seconds)
                 return prepared_price_publication.publication
             lane_progress = _MeasuredPublicationProgress(
                 "price publication",
@@ -5050,9 +4650,7 @@ async def _publish_prepared_shared_layout(
             )
             stage_started_at = time.monotonic()
             try:
-                with observe_shared_price_progress(
-                    lane_progress.add if progress_callback is not None else None
-                ):
+                with observe_shared_price_progress(lane_progress.add if progress_callback is not None else None):
                     return await publish_shared_price_artifacts(
                         schema_name=schema_name,
                         manifest_stage_table=manifest_stage_table,
@@ -5086,9 +4684,7 @@ async def _publish_prepared_shared_layout(
                     entries=tuple(source_audit_witness_entries),
                     expected_raw_source_sha256=tuple(expected_raw_source_sha256),
                     expected_generation=shared_generation,
-                    **_progress_callback_kwargs(
-                        lane_progress.add if progress_callback is not None else None
-                    ),
+                    **_progress_callback_kwargs(lane_progress.add if progress_callback is not None else None),
                 )
             finally:
                 lane_progress.flush()
@@ -5126,9 +4722,7 @@ async def _publish_prepared_shared_layout(
         async with db.transaction() as session:
             summary_loader = (
                 summarize_native_v4_finalizer_mappings
-                if provider_graph_v4
-                and finalizer_block_publication.contract
-                == PTG2_V4_FINALIZER_MAP_CONTRACT
+                if provider_graph_v4 and finalizer_block_publication.contract == PTG2_V4_FINALIZER_MAP_CONTRACT
                 else summarize_shared_snapshot_mappings
             )
             mapping_summary = await summary_loader(
@@ -5150,22 +4744,14 @@ async def _publish_prepared_shared_layout(
             price_publication,
         )
         if provider_graph_v4 and (
-            mapping_summary.packed_mapping_count
-            != int(finalizer_block_publication.mapping_count)
-            or mapping_summary.relational_mapping_count
-            != int(price_publication.mapping_count)
+            mapping_summary.packed_mapping_count != int(finalizer_block_publication.mapping_count)
+            or mapping_summary.relational_mapping_count != int(price_publication.mapping_count)
         ):
             raise RuntimeError("PTG V4 mapping lane counts changed after publication")
         observed_kinds = set(mapping_summary.object_kinds)
-        missing_kinds = (
-            _REQUIRED_PRICE_OBJECT_KINDS
-            if provider_graph_v4
-            else _REQUIRED_OBJECT_KINDS
-        ) - observed_kinds
+        missing_kinds = (_REQUIRED_PRICE_OBJECT_KINDS if provider_graph_v4 else _REQUIRED_OBJECT_KINDS) - observed_kinds
         if missing_kinds:
-            raise RuntimeError(
-                f"strict V3 physical layout is missing required blocks: {sorted(missing_kinds)}"
-            )
+            raise RuntimeError(f"strict V3 physical layout is missing required blocks: {sorted(missing_kinds)}")
         core_support_map = {
             "contract_version": 3 if provider_graph_v4 else 1,
             "serving_multiplicity_semantics": (PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS),
@@ -5180,20 +4766,11 @@ async def _publish_prepared_shared_layout(
         if provider_graph_v4:
             # The V4 root digest owns only the factored provider graph. Bind
             # the finalizer and rate mappings separately into support identity.
-            source_projection_by_field = dict(
-                graph_publication.provider_tax_identity_source
-            )
+            source_projection_by_field = dict(graph_publication.provider_tax_identity_source)
             if not source_projection_by_field:
-                raise RuntimeError(
-                    "PTG V4 publication omitted source-local tax identity evidence"
-                )
-            core_support_map["provider_tax_identity_source"] = (
-                source_projection_by_field
-            )
-            if (
-                mapping_summary.packed_mapping_digest is None
-                or mapping_summary.relational_mapping_digest is None
-            ):
+                raise RuntimeError("PTG V4 publication omitted source-local tax identity evidence")
+            core_support_map["provider_tax_identity_source"] = source_projection_by_field
+            if mapping_summary.packed_mapping_digest is None or mapping_summary.relational_mapping_digest is None:
                 raise RuntimeError("PTG V4 mapping component evidence is missing")
             core_support_map["packed_finalizer_mapping"] = {
                 "mapping_digest": mapping_summary.packed_mapping_digest.hex(),
@@ -5232,9 +4809,7 @@ async def _publish_prepared_shared_layout(
                     atom_key_bits=int(price_publication.atom_key_bits),
                     price_membership_block_span=price_membership_block_span,
                     graph_compilation=graph_conversion,
-                    inferred_taxonomy_candidates=(
-                        graph_publication.inferred_taxonomy_candidates
-                    ),
+                    inferred_taxonomy_candidates=(graph_publication.inferred_taxonomy_candidates),
                 )
             finally:
                 graph_conversion.cleanup()
@@ -5264,11 +4839,7 @@ async def _publish_prepared_shared_layout(
         )
         stored_byte_count = (
             int(finalizer_block_publication.stored_byte_count)
-            + int(
-                finalizer_block_publication.stored_map_byte_count
-                if provider_graph_v4
-                else 0
-            )
+            + int(finalizer_block_publication.stored_map_byte_count if provider_graph_v4 else 0)
             + int(graph_publication.stored_byte_count)
             + int(price_publication.stored_byte_count)
             + int(source_witness_publication.stored_byte_count)
@@ -5294,9 +4865,7 @@ async def _publish_prepared_shared_layout(
         if exclusion_evidence is not None:
             provisional_serving_index["invalid_price_exclusion"] = exclusion_evidence
         if provider_graph_v4:
-            provisional_serving_index["finalizer_mapping"] = (
-                finalizer_block_publication.manifest()
-            )
+            provisional_serving_index["finalizer_mapping"] = finalizer_block_publication.manifest()
         provisional_serving_index["timings"] = {
             **dict(provisional_serving_index.get("timings") or {}),
             **publication_timing_map,
@@ -5311,40 +4880,41 @@ async def _publish_prepared_shared_layout(
             if provider_graph_v4
             else None
         )
-        async with db.transaction() as session:
-            if provider_graph_v4:
-                sealed = await seal_v4_shared_layout(
+
+        async def _seal_shared_layout_tx():
+            async with db.transaction() as session:
+                if provider_graph_v4:
+                    tx_sealed = await seal_v4_shared_layout(
+                        session,
+                        schema_name=schema_name,
+                        snapshot_key=int(reserved_snapshot_key),
+                        build_token=str(build_token),
+                        expected_summary=graph_publication.map_summary,
+                        support_digest=support_digest,
+                        layout_manifest={"serving_index": provisional_serving_index},
+                        progress_callback=seal_progress.add,
+                    )
+                else:
+                    tx_sealed = await seal_shared_layout(
+                        session,
+                        schema_name=schema_name,
+                        snapshot_key=int(reserved_snapshot_key),
+                        build_token=str(build_token),
+                        expected_summary=mapping_summary,
+                        support_digest=support_digest,
+                        layout_manifest={"serving_index": provisional_serving_index},
+                    )
+                tx_audit_metadata = await _sealed_or_published_audit_metadata(
                     session,
+                    sealed=tx_sealed,
                     schema_name=schema_name,
-                    snapshot_key=int(reserved_snapshot_key),
-                    build_token=str(build_token),
-                    expected_summary=graph_publication.map_summary,
-                    support_digest=support_digest,
-                    layout_manifest={"serving_index": provisional_serving_index},
-                    progress_callback=seal_progress.add,
+                    logical_snapshot_id=logical_snapshot_id,
+                    expected_generation=(PTG2_V4_SHARED_GENERATION if provider_graph_v4 else PTG2_V3_SHARED_GENERATION),
+                    published_metadata=audit_publication.metadata,
                 )
-            else:
-                sealed = await seal_shared_layout(
-                    session,
-                    schema_name=schema_name,
-                    snapshot_key=int(reserved_snapshot_key),
-                    build_token=str(build_token),
-                    expected_summary=mapping_summary,
-                    support_digest=support_digest,
-                    layout_manifest={"serving_index": provisional_serving_index},
-                )
-            sealed_audit_metadata_map = await _sealed_or_published_audit_metadata(
-                session,
-                sealed=sealed,
-                schema_name=schema_name,
-                logical_snapshot_id=logical_snapshot_id,
-                expected_generation=(
-                    PTG2_V4_SHARED_GENERATION
-                    if provider_graph_v4
-                    else PTG2_V3_SHARED_GENERATION
-                ),
-                published_metadata=audit_publication.metadata,
-            )
+                return tx_sealed, tx_audit_metadata
+
+        sealed, sealed_audit_metadata_map = await run_with_ptg2_lifecycle_retry(_seal_shared_layout_tx)
         if seal_progress is not None:
             seal_progress.flush()
         record_stage("seal", stage_started_at)
@@ -5352,14 +4922,10 @@ async def _publish_prepared_shared_layout(
             completed_stage(
                 "snapshot seal",
                 sealed_rows=int(
-                    graph_publication.mapping_count
-                    if provider_graph_v4
-                    else mapping_summary.mapping_count
+                    graph_publication.mapping_count if provider_graph_v4 else mapping_summary.mapping_count
                 ),
             )
-        publication_timing_map["shared_publish_total_seconds"] = (
-            time.monotonic() - publication_started_at
-        )
+        publication_timing_map["shared_publish_total_seconds"] = time.monotonic() - publication_started_at
         serving_index = (
             await _sealed_shared_serving_index(
                 schema_name=schema_name,
@@ -5378,25 +4944,13 @@ async def _publish_prepared_shared_layout(
         return SharedSnapshotPublication(
             snapshot_key=int(sealed.snapshot_key),
             serving_index=serving_index,
-            object_kinds=(
-                graph_publication.object_kinds
-                if provider_graph_v4
-                else mapping_summary.object_kinds
-            ),
-            mapping_count=(
-                graph_publication.mapping_count
-                if provider_graph_v4
-                else mapping_summary.mapping_count
-            ),
+            object_kinds=(graph_publication.object_kinds if provider_graph_v4 else mapping_summary.object_kinds),
+            mapping_count=(graph_publication.mapping_count if provider_graph_v4 else mapping_summary.mapping_count),
             unique_block_count=(
-                graph_publication.unique_block_count
-                if provider_graph_v4
-                else mapping_summary.unique_block_count
+                graph_publication.unique_block_count if provider_graph_v4 else mapping_summary.unique_block_count
             ),
             mapping_digest=(
-                graph_publication.map_summary.map_digest
-                if provider_graph_v4
-                else mapping_summary.mapping_digest
+                graph_publication.map_summary.map_digest if provider_graph_v4 else mapping_summary.mapping_digest
             ),
             finalizer_summary=dict(finalizer_summary_by_field),
             layout_reused_at_seal=bool(sealed.reused),
@@ -5412,9 +4966,7 @@ async def publish_strict_shared_v3_layout(
     build_token: str,
     expected_coverage_scope_id: bytes,
     logical_snapshot_id: str,
-    expected_source_identities: Iterable[
-        Mapping[str, Any] | SharedPhysicalArtifactIdentity
-    ],
+    expected_source_identities: Iterable[Mapping[str, Any] | SharedPhysicalArtifactIdentity],
     serving_run_entries: Iterable[Mapping[str, Any]],
     code_dictionary_entries: Iterable[Mapping[str, Any]],
     provider_set_metadata_entries: Iterable[Mapping[str, Any]],
@@ -5436,74 +4988,46 @@ async def publish_strict_shared_v3_layout(
 ) -> SharedSnapshotPublication:
     """Prepare exact price ranks once, then publish and clean every temporary map."""
 
-    normalized_rebuild_digest = normalized_full_rebuild_scope_digest(
-        full_rebuild_scope_digest
-    )
+    normalized_rebuild_digest = normalized_full_rebuild_scope_digest(full_rebuild_scope_digest)
     serving_run_entries = tuple(serving_run_entries)
     code_dictionary_entries = tuple(code_dictionary_entries)
     provider_set_metadata_entries = tuple(provider_set_metadata_entries)
     expected_source_identities = tuple(expected_source_identities)
-    expected_raw_source_digests = tuple(
-        str(raw_hash or "").strip().lower() for raw_hash in expected_raw_source_sha256
-    )
-    source_artifacts = tuple(
-        dict(entry) for entry in (tax_identity_source_artifacts or ())
-    )
+    expected_raw_source_digests = tuple(str(raw_hash or "").strip().lower() for raw_hash in expected_raw_source_sha256)
+    source_artifacts = tuple(dict(entry) for entry in (tax_identity_source_artifacts or ()))
     compressed_acquisition_bytes: int | None = None
     if provider_graph_v4:
-        if (
-            empty_npi_tin_only_normalization_count is None
-            or int(empty_npi_tin_only_normalization_count) < 0
-        ):
-            raise RuntimeError(
-                "PTG V4 empty-NPI TIN-only normalization evidence is invalid"
-            )
+        if empty_npi_tin_only_normalization_count is None or int(empty_npi_tin_only_normalization_count) < 0:
+            raise RuntimeError("PTG V4 empty-NPI TIN-only normalization evidence is invalid")
         byte_count_by_hash: dict[str, int] = {}
         for raw_entry in tuple(compressed_acquisition_entries or ()):
             raw_hash = str(raw_entry.get("raw_sha256") or "").strip().lower()
             try:
                 byte_count = int(raw_entry.get("byte_count"))
             except (TypeError, ValueError) as exc:
-                raise RuntimeError(
-                    "PTG V4 compressed acquisition entry is invalid"
-                ) from exc
+                raise RuntimeError("PTG V4 compressed acquisition entry is invalid") from exc
             if (
                 len(raw_hash) != 64
                 or any(character not in "0123456789abcdef" for character in raw_hash)
                 or byte_count <= 0
-                or (
-                    raw_hash in byte_count_by_hash
-                    and byte_count_by_hash[raw_hash] != byte_count
-                )
+                or (raw_hash in byte_count_by_hash and byte_count_by_hash[raw_hash] != byte_count)
             ):
                 raise RuntimeError("PTG V4 compressed acquisition entry is invalid")
             byte_count_by_hash[raw_hash] = byte_count
         if set(byte_count_by_hash) != set(expected_raw_source_digests):
-            raise RuntimeError(
-                "PTG V4 compressed acquisition inputs do not match source hashes"
-            )
+            raise RuntimeError("PTG V4 compressed acquisition inputs do not match source hashes")
         compressed_acquisition_bytes = sum(byte_count_by_hash.values())
         if compressed_acquisition_bytes <= 0:
             raise RuntimeError("PTG V4 compressed acquisition bytes must be positive")
         if not source_artifacts:
-            raise RuntimeError(
-                "PTG V4 publication requires source-local tax identity evidence"
-            )
+            raise RuntimeError("PTG V4 publication requires source-local tax identity evidence")
     publication_started_at = time.monotonic()
     configured_schema = resolve_ptg2_schema()
     if str(schema_name).strip() != configured_schema:
-        raise RuntimeError(
-            "strict V3 publication must use the configured PostgreSQL schema"
-        )
-    shared_generation = (
-        PTG2_V4_SHARED_GENERATION if provider_graph_v4 else PTG2_V3_SHARED_GENERATION
-    )
+        raise RuntimeError("strict V3 publication must use the configured PostgreSQL schema")
+    shared_generation = PTG2_V4_SHARED_GENERATION if provider_graph_v4 else PTG2_V3_SHARED_GENERATION
     async with db.transaction() as session:
-        touch = (
-            touch_v4_shared_layout_build
-            if provider_graph_v4
-            else touch_shared_layout_build
-        )
+        touch = touch_v4_shared_layout_build if provider_graph_v4 else touch_shared_layout_build
         await touch(
             session,
             schema_name=schema_name,
@@ -5511,11 +5035,7 @@ async def publish_strict_shared_v3_layout(
             build_token=str(build_token),
         )
     with tempfile.TemporaryDirectory(
-        prefix=(
-            "ptg2-v4-shared-publish-"
-            if provider_graph_v4
-            else "ptg2-v3-shared-publish-"
-        ),
+        prefix=("ptg2-v4-shared-publish-" if provider_graph_v4 else "ptg2-v3-shared-publish-"),
         dir=str(scratch_parent) if scratch_parent is not None else None,
     ) as raw_work_directory:
         price_work_progress = _MeasuredPublicationProgress(
@@ -5545,9 +5065,7 @@ async def publish_strict_shared_v3_layout(
                 expected_generation=shared_generation,
             )
 
-        with observe_shared_price_progress(
-            price_work_progress.add if progress_callback is not None else None
-        ):
+        with observe_shared_price_progress(price_work_progress.add if progress_callback is not None else None):
             (
                 prepared_price,
                 price_prepare_seconds,
@@ -5566,9 +5084,7 @@ async def publish_strict_shared_v3_layout(
                     consume_serving_inputs=consume_serving_inputs,
                 ),
                 publish_prepared_price=publish_prepared_price_early,
-                finalizer_progress_callback=(
-                    finalizer_progress.add if progress_callback is not None else None
-                ),
+                finalizer_progress_callback=(finalizer_progress.add if progress_callback is not None else None),
             )
         price_work_progress.flush()
         finalizer_progress.flush()
@@ -5599,23 +5115,17 @@ async def publish_strict_shared_v3_layout(
                 full_rebuild_scope_digest=normalized_rebuild_digest,
                 provider_graph_v4=provider_graph_v4,
                 compressed_acquisition_bytes=compressed_acquisition_bytes,
-                empty_npi_tin_only_normalization_count=(
-                    empty_npi_tin_only_normalization_count
-                ),
+                empty_npi_tin_only_normalization_count=(empty_npi_tin_only_normalization_count),
                 tax_identity_source_artifacts=source_artifacts,
                 progress_callback=progress_callback,
                 progress_interval_seconds=progress_interval_seconds,
                 consume_serving_inputs=consume_serving_inputs,
             )
         except BaseException:
-            cleanup_task = asyncio.create_task(
-                cleanup_prepared_shared_price_artifacts(prepared_price)
-            )
+            cleanup_task = asyncio.create_task(cleanup_prepared_shared_price_artifacts(prepared_price))
             await _await_cleanup_task(cleanup_task)
             raise
-        cleanup_task = asyncio.create_task(
-            cleanup_prepared_shared_price_artifacts(prepared_price)
-        )
+        cleanup_task = asyncio.create_task(cleanup_prepared_shared_price_artifacts(prepared_price))
         await _await_cleanup_task(cleanup_task, propagate_cancellation=True)
         return publication
 

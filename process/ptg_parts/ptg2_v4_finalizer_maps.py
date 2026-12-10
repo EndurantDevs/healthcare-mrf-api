@@ -8,6 +8,11 @@ from typing import Any, Iterable, Mapping, Sequence
 from sqlalchemy import text
 
 from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.ptg2_candidate_audit_cache import (
+    active_candidate_audit_cache_scope,
+    get_cached_finalizer_root,
+    put_cached_finalizer_root,
+)
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_SHARED_FORMAT_VERSION,
     _row_mapping,
@@ -203,8 +208,25 @@ async def read_v4_finalizer_map_set(
     schema = _quote_ident(schema_name)
     if not normalized_snapshot_keys:
         return {}
+    cache_scope = active_candidate_audit_cache_scope()
+    cached_by_key: dict[int, bool] = {}
+    missing_keys = normalized_snapshot_keys
+    if cache_scope is not None:
+        missing_snapshot_keys: list[int] = []
+        for key in normalized_snapshot_keys:
+            cached_ready = get_cached_finalizer_root(cache_scope, schema_name, key)
+            if cached_ready is None:
+                missing_snapshot_keys.append(key)
+            else:
+                cached_by_key[key] = cached_ready
+        if not missing_snapshot_keys:
+            return {key: cached_by_key[key] for key in normalized_snapshot_keys}
+        missing_keys = tuple(missing_snapshot_keys)
     if not await _has_finalizer_map_tables(session, schema_name=schema_name):
-        return dict.fromkeys(normalized_snapshot_keys, False)
+        if cache_scope is not None:
+            for key in missing_keys:
+                put_cached_finalizer_root(cache_scope, schema_name, key, False)
+        return {key: cached_by_key.get(key, False) for key in normalized_snapshot_keys}
     statement = _ROOT_SELECTION_SQL.format(
         schema=schema,
         root_table=_quote_ident(PTG2_V4_FINALIZER_MAP_ROOT_TABLE),
@@ -213,11 +235,17 @@ async def read_v4_finalizer_map_set(
     root_query = await session.execute(
         text(statement),
         {
-            "snapshot_keys": list(normalized_snapshot_keys),
+            "snapshot_keys": list(missing_keys),
             "packed_object_kinds": PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
         },
     )
-    return _finalizer_readiness_by_snapshot(root_query, normalized_snapshot_keys)
+    fetched_by_key = _finalizer_readiness_by_snapshot(root_query, missing_keys)
+    if cache_scope is not None:
+        for key, is_ready in fetched_by_key.items():
+            put_cached_finalizer_root(cache_scope, schema_name, key, is_ready)
+    return {
+        key: (cached_by_key[key] if key in cached_by_key else fetched_by_key[key]) for key in normalized_snapshot_keys
+    }
 
 
 async def has_complete_v4_finalizer_map(
@@ -326,13 +354,8 @@ async def _load_target_metadata(
     if not target_hashes:
         return {}
     anchor_query = await session.execute(
-        text(
-            _TARGET_ANCHOR_SQL.format(
-                schema=schema,
-                target_table=_quote_ident(PTG2_V4_FINALIZER_MAP_TARGET_TABLE),
-            )
-        ),
-        {"snapshot_key": snapshot_key, "block_hashes": tuple(sorted(target_hashes))},
+        text(_TARGET_ANCHOR_SQL.format(schema=schema)),
+        {"block_hashes": tuple(sorted(target_hashes))},
     )
     metadata_by_hash: dict[bytes, tuple[str, int, int]] = {}
     for raw_anchor in anchor_query:

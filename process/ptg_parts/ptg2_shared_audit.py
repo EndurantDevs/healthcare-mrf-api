@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import struct
 import zlib
 from dataclasses import dataclass
@@ -32,7 +33,6 @@ from process.ptg_parts.ptg2_shared_graph import (
     PTG2_V3_GRAPH_PROVIDER_SET_TO_GROUP,
 )
 
-
 PTG2_V3_AUDIT_CONTRACT = "persisted_served_occurrence_sample_v2"
 PTG2_V3_AUDIT_METHOD = "publish_time_stratified_v1"
 PTG2_V3_AUDIT_CANDIDATE_FORMAT = "ptg2_v3_audit_candidates_v2"
@@ -55,6 +55,7 @@ _CORE_LAYOUT_DOMAIN = b"PTG2V3AUDITNS\x02"
 _OCCURRENCE_DOMAIN = b"PTG2V3AUDITOCC\x02"
 _SAMPLE_DIGEST_DOMAIN = b"PTG2V3AUDITROWS\x02"
 _GRAPH_SELECTION_DOMAIN = b"PTG2V3AUDITGRAPH\x01"
+logger = logging.getLogger(__name__)
 _GRAPH_LAYOUT = {
     PTG2_V3_GRAPH_GROUP_TO_NPI: ("graph_group_npis_v1", 8),
     PTG2_V3_GRAPH_PROVIDER_SET_TO_GROUP: ("graph_provider_set_groups_v1", 4),
@@ -131,8 +132,7 @@ def _equal_interval_indices(
     if normalized_selection == normalized_population:
         return tuple(range(normalized_population))
     return tuple(
-        selection_ordinal * (normalized_population - 1)
-        // (normalized_selection - 1)
+        selection_ordinal * (normalized_population - 1) // (normalized_selection - 1)
         for selection_ordinal in range(normalized_selection)
     )
 
@@ -140,11 +140,7 @@ def _equal_interval_indices(
 def _graph_selection_capacity(available_block_bytes: int) -> int:
     """Return the safe count when a member can span two chunks per direction."""
 
-    bytes_per_selection = (
-        len(_GRAPH_LAYOUT)
-        * PTG2_V3_AUDIT_MAX_GRAPH_CHUNKS_PER_DIRECTION
-        * PTG2_V3_GRAPH_CHUNK_BYTES
-    )
+    bytes_per_selection = len(_GRAPH_LAYOUT) * PTG2_V3_AUDIT_MAX_GRAPH_CHUNKS_PER_DIRECTION * PTG2_V3_GRAPH_CHUNK_BYTES
     return min(
         PTG2_V3_AUDIT_MAX_SAMPLE_ROWS,
         max(int(available_block_bytes), 0) // bytes_per_selection,
@@ -154,9 +150,7 @@ def _graph_selection_capacity(available_block_bytes: int) -> int:
 def _hydration_candidate_limit() -> int:
     """Reserve half of the hard block budget for price memberships."""
 
-    graph_block_budget = (
-        PTG2_V3_AUDIT_MAX_BLOCK_BYTES - PTG2_V3_AUDIT_PRICE_BLOCK_RESERVE_BYTES
-    )
+    graph_block_budget = PTG2_V3_AUDIT_MAX_BLOCK_BYTES - PTG2_V3_AUDIT_PRICE_BLOCK_RESERVE_BYTES
     return min(
         PTG2_V3_AUDIT_MAX_CANDIDATES,
         _graph_selection_capacity(graph_block_budget),
@@ -170,11 +164,7 @@ def _stratified_hydration_candidates(
 ) -> tuple[AuditCandidate, ...]:
     """Choose a source-preserving deterministic subset of the candidate census."""
 
-    candidate_limit = (
-        _hydration_candidate_limit()
-        if maximum_candidates is None
-        else max(int(maximum_candidates), 0)
-    )
+    candidate_limit = _hydration_candidate_limit() if maximum_candidates is None else max(int(maximum_candidates), 0)
     candidate_count = len(candidates)
     if candidate_count <= candidate_limit:
         return tuple(candidates)
@@ -183,9 +173,7 @@ def _stratified_hydration_candidates(
 
     candidate_indices_by_source: dict[int, list[int]] = {}
     for candidate_index, candidate in enumerate(candidates):
-        candidate_indices_by_source.setdefault(candidate.source_key, []).append(
-            candidate_index
-        )
+        candidate_indices_by_source.setdefault(candidate.source_key, []).append(candidate_index)
     source_keys = tuple(candidate_indices_by_source)
     selected_indices = {
         candidate_indices_by_source[source_keys[source_index]][
@@ -197,9 +185,7 @@ def _stratified_hydration_candidates(
         )
     }
     remaining_candidate_indices = tuple(
-        candidate_index
-        for candidate_index in range(candidate_count)
-        if candidate_index not in selected_indices
+        candidate_index for candidate_index in range(candidate_count) if candidate_index not in selected_indices
     )
     selected_indices.update(
         remaining_candidate_indices[remaining_index]
@@ -250,9 +236,7 @@ def _candidate_path(
     try:
         path.relative_to(output_root)
     except ValueError as exc:
-        raise RuntimeError(
-            "strict V3 audit candidate path escapes its output directory"
-        ) from exc
+        raise RuntimeError("strict V3 audit candidate path escapes its output directory") from exc
     if not path.is_file():
         raise RuntimeError("strict V3 audit candidate file is missing")
     return path
@@ -272,9 +256,7 @@ def load_audit_candidates(
     )
     expected_byte_count = candidate_count * PTG2_V3_AUDIT_CANDIDATE_RECORD_BYTES
     if len(raw_candidate_records) != expected_byte_count:
-        raise RuntimeError(
-            "strict V3 audit candidate file size does not match its summary"
-        )
+        raise RuntimeError("strict V3 audit candidate file size does not match its summary")
     expected_digest = str(candidate_summary.get("row_digest") or "").strip().lower()
     if hashlib.sha256(raw_candidate_records).hexdigest() != expected_digest:
         raise RuntimeError("strict V3 audit candidate digest does not match its file")
@@ -294,9 +276,7 @@ def load_audit_candidates(
     for candidate in candidates:
         for field_name, dense_count in dense_count_by_field.items():
             if int(getattr(candidate, field_name)) >= dense_count:
-                raise RuntimeError(
-                    f"strict V3 audit candidate {field_name} is outside its dense dictionary"
-                )
+                raise RuntimeError(f"strict V3 audit candidate {field_name} is outside its dense dictionary")
     return candidates, candidate_summary
 
 
@@ -331,10 +311,7 @@ def _validated_candidate_summary(
     )
     if maximum_rows != PTG2_V3_AUDIT_MAX_CANDIDATES:
         raise RuntimeError("strict V3 audit candidate maximum is unsupported")
-    if (
-        candidate_summary.get("selection_method")
-        != PTG2_V3_AUDIT_CANDIDATE_SELECTION
-    ):
+    if candidate_summary.get("selection_method") != PTG2_V3_AUDIT_CANDIDATE_SELECTION:
         raise RuntimeError("strict V3 audit candidate selection method is unsupported")
     candidate_count = _integer(
         candidate_summary.get("row_count"),
@@ -346,9 +323,7 @@ def _validated_candidate_summary(
     )
     expected_candidate_count = min(source_row_count, PTG2_V3_AUDIT_MAX_CANDIDATES)
     if candidate_count != expected_candidate_count:
-        raise RuntimeError(
-            "strict V3 audit candidate count does not match the assigned-row population"
-        )
+        raise RuntimeError("strict V3 audit candidate count does not match the assigned-row population")
     expected_digest = str(candidate_summary.get("row_digest") or "").strip().lower()
     if len(expected_digest) != 64:
         raise RuntimeError("strict V3 audit candidate digest is invalid")
@@ -389,9 +364,7 @@ class _ReadBudget:
         self.combination_attempts = 0
         self._blocks: set[tuple[str, int, int]] = set()
 
-    def add_block(
-        self, object_kind: str, block_key: int, fragment_no: int, raw_bytes: int
-    ) -> None:
+    def add_block(self, object_kind: str, block_key: int, fragment_no: int, raw_bytes: int) -> None:
         """Charge one unique stored block fragment against the byte cap."""
 
         identity = (str(object_kind), int(block_key), int(fragment_no))
@@ -451,32 +424,20 @@ class _BuildingBlockReader:
     ) -> dict[int, tuple[bytes, int]]:
         """Return complete logical blocks after validating every stored fragment."""
 
-        requested_block_keys = tuple(
-            sorted({int(block_key) for block_key in block_keys})
-        )
+        requested_block_keys = tuple(sorted({int(block_key) for block_key in block_keys}))
         if not requested_block_keys:
             return {}
         missing_block_keys = tuple(
-            block_key
-            for block_key in requested_block_keys
-            if (str(object_kind), block_key) not in self._cache
+            block_key for block_key in requested_block_keys if (str(object_kind), block_key) not in self._cache
         )
         if missing_block_keys:
             await self._fetch(str(object_kind), missing_block_keys)
         absent_block_keys = [
-            block_key
-            for block_key in requested_block_keys
-            if (str(object_kind), block_key) not in self._cache
+            block_key for block_key in requested_block_keys if (str(object_kind), block_key) not in self._cache
         ]
         if absent_block_keys:
-            raise RuntimeError(
-                "strict V3 audit is missing "
-                f"{object_kind} blocks: {absent_block_keys[:8]}"
-            )
-        return {
-            block_key: self._cache[(str(object_kind), block_key)]
-            for block_key in requested_block_keys
-        }
+            raise RuntimeError(f"strict V3 audit is missing {object_kind} blocks: {absent_block_keys[:8]}")
+        return {block_key: self._cache[(str(object_kind), block_key)] for block_key in requested_block_keys}
 
     async def _fetch(self, object_kind: str, block_keys: Sequence[int]) -> None:
         """Fetch, validate, decode, and cache requested logical blocks."""
@@ -486,9 +447,7 @@ class _BuildingBlockReader:
             block_keys,
         )
         for block_key, fragments_by_number in fragment_rows_by_block.items():
-            self._cache[(object_kind, block_key)] = self._assemble_fragments(
-                fragments_by_number
-            )
+            self._cache[(object_kind, block_key)] = self._assemble_fragments(fragments_by_number)
 
     async def _fetch_fragment_rows(
         self,
@@ -540,10 +499,7 @@ class _BuildingBlockReader:
         block_key = int(database_row["block_key"])
         fragment_no = int(database_row["fragment_no"])
         mapping_entry_count = int(database_row["mapping_entry_count"])
-        if (
-            str(database_row["object_kind"]) != object_kind
-            or str(database_row["block_object_kind"]) != object_kind
-        ):
+        if str(database_row["object_kind"]) != object_kind or str(database_row["block_object_kind"]) != object_kind:
             raise RuntimeError("strict V3 audit block kind changed during publication")
         if int(database_row["block_entry_count"]) != mapping_entry_count:
             raise RuntimeError("strict V3 audit block entry count is inconsistent")
@@ -577,9 +533,7 @@ class _BuildingBlockReader:
             try:
                 return zlib.decompress(stored_payload)
             except zlib.error as exc:
-                raise RuntimeError(
-                    "strict V3 audit block decompression failed"
-                ) from exc
+                raise RuntimeError("strict V3 audit block decompression failed") from exc
         raise RuntimeError("strict V3 audit block codec is unsupported")
 
     @staticmethod
@@ -590,15 +544,9 @@ class _BuildingBlockReader:
         if fragment_numbers != tuple(range(len(fragment_numbers))):
             raise RuntimeError("strict V3 audit block fragments are not contiguous")
         entry_count = fragments_by_number[0][1]
-        if any(
-            fragments_by_number[fragment_no][1] != 0
-            for fragment_no in fragment_numbers[1:]
-        ):
+        if any(fragments_by_number[fragment_no][1] != 0 for fragment_no in fragment_numbers[1:]):
             raise RuntimeError("strict V3 audit continuation fragment has entries")
-        raw_payload = b"".join(
-            fragments_by_number[fragment_no][0]
-            for fragment_no in fragment_numbers
-        )
+        raw_payload = b"".join(fragments_by_number[fragment_no][0] for fragment_no in fragment_numbers)
         return raw_payload, entry_count
 
 
@@ -626,13 +574,9 @@ async def _validate_candidate_provider_counts(
 ) -> None:
     expected_count_by_provider_set = {}
     for candidate in candidates:
-        previous_count = expected_count_by_provider_set.setdefault(
-            candidate.provider_set_key, candidate.provider_count
-        )
+        previous_count = expected_count_by_provider_set.setdefault(candidate.provider_set_key, candidate.provider_count)
         if previous_count != candidate.provider_count:
-            raise RuntimeError(
-                "strict V3 audit candidates disagree on one provider-set count"
-            )
+            raise RuntimeError("strict V3 audit candidates disagree on one provider-set count")
     if not expected_count_by_provider_set:
         return
     schema = _quote_ident(schema_name)
@@ -652,15 +596,11 @@ async def _validate_candidate_provider_counts(
         },
     )
     observed_count_by_provider_set = {
-        int(_row_mapping(database_row)["provider_set_key"]): int(
-            _row_mapping(database_row)["provider_count"]
-        )
+        int(_row_mapping(database_row)["provider_set_key"]): int(_row_mapping(database_row)["provider_count"])
         for database_row in provider_count_result
     }
     if observed_count_by_provider_set != expected_count_by_provider_set:
-        raise RuntimeError(
-            "strict V3 audit candidate provider counts disagree with PostgreSQL"
-        )
+        raise RuntimeError("strict V3 audit candidate provider counts disagree with PostgreSQL")
 
 
 async def _snapshot_source_keys(
@@ -691,9 +631,7 @@ async def _snapshot_source_keys(
                 2**64 - 1,
             )
         except (KeyError, TypeError, ValueError) as exc:
-            raise corruption_error(
-                "strict V3 audit snapshot source dictionary contains invalid source keys"
-            ) from exc
+            raise corruption_error("strict V3 audit snapshot source dictionary contains invalid source keys") from exc
         observed_source_keys.append(source_key)
     return observed_source_keys
 
@@ -719,29 +657,20 @@ async def _validate_snapshot_source_dictionary(
         corruption_error=corruption_error,
     )
     if len(observed_source_keys) != normalized_source_count or any(
-        source_key != index
-        for index, source_key in enumerate(observed_source_keys)
+        source_key != index for index, source_key in enumerate(observed_source_keys)
     ):
-        raise corruption_error(
-            "strict V3 audit snapshot source dictionary is not complete and dense"
-        )
+        raise corruption_error("strict V3 audit snapshot source dictionary is not complete and dense")
     normalized_required_source_keys = set()
     for source_key in required_source_keys:
         try:
             normalized_required_source_keys.add(
-                _persisted_unsigned_integer(
-                    source_key, "audit occurrence source_key", 2**64 - 1
-                )
+                _persisted_unsigned_integer(source_key, "audit occurrence source_key", 2**64 - 1)
             )
         except (TypeError, ValueError) as exc:
-            raise corruption_error(
-                "strict V3 audit occurrence source keys are invalid"
-            ) from exc
+            raise corruption_error("strict V3 audit occurrence source keys are invalid") from exc
     missing_source_keys = normalized_required_source_keys - set(observed_source_keys)
     if missing_source_keys:
-        raise corruption_error(
-            "strict V3 audit occurrence source keys are absent from the snapshot source dictionary"
-        )
+        raise corruption_error("strict V3 audit occurrence source keys are absent from the snapshot source dictionary")
 
 
 async def _graph_owner_locators(
@@ -753,9 +682,7 @@ async def _graph_owner_locators(
     try:
         _GRAPH_LAYOUT[int(direction)]
     except (KeyError, ValueError) as exc:
-        raise ValueError(
-            f"unsupported strict V3 audit graph direction: {direction!r}"
-        ) from exc
+        raise ValueError(f"unsupported strict V3 audit graph direction: {direction!r}") from exc
     requested_owner_keys = tuple(sorted({int(owner_key) for owner_key in owner_keys}))
     if not requested_owner_keys:
         return {}
@@ -845,9 +772,7 @@ async def _graph_targeted_members(
     try:
         object_kind, member_width = _GRAPH_LAYOUT[int(direction)]
     except (KeyError, ValueError) as exc:
-        raise ValueError(
-            f"unsupported strict V3 audit graph direction: {direction!r}"
-        ) from exc
+        raise ValueError(f"unsupported strict V3 audit graph direction: {direction!r}") from exc
     requested_ordinals_by_owner = {
         int(owner_key): tuple(sorted({int(ordinal) for ordinal in ordinals}))
         for owner_key, ordinals in member_ordinals_by_owner.items()
@@ -863,9 +788,7 @@ async def _graph_targeted_members(
             owner_keys=requested_ordinals_by_owner,
         )
     )
-    selected_count = sum(
-        len(ordinals) for ordinals in requested_ordinals_by_owner.values()
-    )
+    selected_count = sum(len(ordinals) for ordinals in requested_ordinals_by_owner.values())
     reader.budget.add_members(selected_count)
     block_keys = _required_graph_block_keys(
         requested_ordinals_by_owner,
@@ -897,17 +820,10 @@ def _required_graph_block_keys(
             raise RuntimeError("strict V3 audit graph owner offset is unaligned")
         for ordinal in ordinals:
             if ordinal < 0 or ordinal >= locator.member_count:
-                raise RuntimeError(
-                    "strict V3 audit graph member ordinal is out of range"
-                )
+                raise RuntimeError("strict V3 audit graph member ordinal is out of range")
             absolute_offset = locator.member_offset + ordinal * member_width
-            first_chunk = (
-                locator.first_chunk + absolute_offset // PTG2_V3_GRAPH_CHUNK_BYTES
-            )
-            last_chunk = (
-                locator.first_chunk
-                + (absolute_offset + member_width - 1) // PTG2_V3_GRAPH_CHUNK_BYTES
-            )
+            first_chunk = locator.first_chunk + absolute_offset // PTG2_V3_GRAPH_CHUNK_BYTES
+            last_chunk = locator.first_chunk + (absolute_offset + member_width - 1) // PTG2_V3_GRAPH_CHUNK_BYTES
             block_keys.add(first_chunk)
             block_keys.add(last_chunk)
     return block_keys
@@ -932,12 +848,8 @@ def _decode_requested_graph_members(
                 ordinal,
                 member_width,
             )
-        ordered_members = tuple(
-            member_by_ordinal[ordinal] for ordinal in sorted(member_by_ordinal)
-        )
-        if any(
-            left >= right for left, right in zip(ordered_members, ordered_members[1:])
-        ):
+        ordered_members = tuple(member_by_ordinal[ordinal] for ordinal in sorted(member_by_ordinal))
+        if any(left >= right for left, right in zip(ordered_members, ordered_members[1:])):
             raise RuntimeError("strict V3 audit graph members are not strictly ordered")
         member_by_ordinal_by_owner[owner_key] = member_by_ordinal
     return member_by_ordinal_by_owner
@@ -989,9 +901,7 @@ async def _candidate_npis_by_ordinal(
     if not hydrated_candidates:
         return {}
     if not active_candidates:
-        return {
-            candidate.candidate_ordinal: () for candidate in hydrated_candidates
-        }
+        return {candidate.candidate_ordinal: () for candidate in hydrated_candidates}
     selections_per_candidate = max(
         1,
         selection_budget // len(active_candidates),
@@ -1020,11 +930,7 @@ async def _candidate_npis_by_ordinal(
 
 
 def _provider_selection_budget(maximum_selections: int | None) -> int:
-    requested_maximum = (
-        _hydration_candidate_limit()
-        if maximum_selections is None
-        else int(maximum_selections)
-    )
+    requested_maximum = _hydration_candidate_limit() if maximum_selections is None else int(maximum_selections)
     return min(PTG2_V3_AUDIT_MAX_SAMPLE_ROWS, max(requested_maximum, 0))
 
 
@@ -1048,9 +954,7 @@ async def _active_hydration_candidates(
     provider_locator_by_key = await _graph_owner_locators(
         reader,
         direction=PTG2_V3_GRAPH_PROVIDER_SET_TO_GROUP,
-        owner_keys=(
-            candidate.provider_set_key for candidate in hydrated_candidates
-        ),
+        owner_keys=(candidate.provider_set_key for candidate in hydrated_candidates),
     )
     active_candidates = tuple(
         candidate
@@ -1086,12 +990,8 @@ async def _selected_provider_groups(
                 expansion_ordinal=expansion_ordinal,
                 member_count=locator.member_count,
             )
-            group_ordinals_by_owner.setdefault(candidate.provider_set_key, set()).add(
-                group_ordinal
-            )
-            group_ordinal_by_selection[
-                (candidate.candidate_ordinal, expansion_ordinal)
-            ] = group_ordinal
+            group_ordinals_by_owner.setdefault(candidate.provider_set_key, set()).add(group_ordinal)
+            group_ordinal_by_selection[(candidate.candidate_ordinal, expansion_ordinal)] = group_ordinal
     group_by_ordinal_by_owner = await _graph_targeted_members(
         reader,
         direction=PTG2_V3_GRAPH_PROVIDER_SET_TO_GROUP,
@@ -1103,11 +1003,7 @@ async def _selected_provider_groups(
         for expansion_ordinal in range(selections_per_candidate):
             selection = (candidate.candidate_ordinal, expansion_ordinal)
             group_ordinal = group_ordinal_by_selection[selection]
-            group_key_by_selection[selection] = group_by_ordinal_by_owner[
-                candidate.provider_set_key
-            ][
-                group_ordinal
-            ]
+            group_key_by_selection[selection] = group_by_ordinal_by_owner[candidate.provider_set_key][group_ordinal]
     return group_key_by_selection
 
 
@@ -1171,9 +1067,7 @@ def _candidate_npis_from_selections(
             group_key = group_key_by_selection[selection]
             npi = npi_by_ordinal_by_group[group_key][npi_ordinal]
             unique_npis_by_value.setdefault(npi, None)
-        candidate_npis_by_ordinal[candidate.candidate_ordinal] = tuple(
-            unique_npis_by_value
-        )
+        candidate_npis_by_ordinal[candidate.candidate_ordinal] = tuple(unique_npis_by_value)
     return candidate_npis_by_ordinal
 
 
@@ -1188,9 +1082,7 @@ async def _price_memberships(
     normalized_block_span = int(block_span)
     if normalized_block_span <= 0 or normalized_block_span > 1 << 24:
         raise RuntimeError("strict V3 audit price-membership block span is invalid")
-    block_keys = {
-        price_key // normalized_block_span for price_key in requested_price_keys
-    }
+    block_keys = {price_key // normalized_block_span for price_key in requested_price_keys}
     block_payload_by_key = await reader.logical_blocks(
         PTG2_SERVING_BINARY_V3_PRICE_MEMBERSHIPS_KIND,
         block_keys,
@@ -1209,15 +1101,9 @@ async def _price_memberships(
             )
         )
     missing_price_keys = requested_price_key_set.difference(membership_by_price_key)
-    empty_price_keys = {
-        price_key
-        for price_key, atom_keys in membership_by_price_key.items()
-        if not atom_keys
-    }
+    empty_price_keys = {price_key for price_key, atom_keys in membership_by_price_key.items() if not atom_keys}
     if missing_price_keys or empty_price_keys:
-        raise RuntimeError(
-            "strict V3 audit candidate price membership is missing or empty"
-        )
+        raise RuntimeError("strict V3 audit candidate price membership is missing or empty")
     return membership_by_price_key
 
 
@@ -1331,10 +1217,7 @@ def _require_positive_publication_sample(
     audit_occurrences: Sequence[AuditOccurrence],
 ) -> None:
     if candidates and not audit_occurrences:
-        raise RuntimeError(
-            "strict V3 audit could not hydrate a positive occurrence sample "
-            "within the block-byte cap"
-        )
+        raise RuntimeError("strict V3 audit could not hydrate a positive occurrence sample within the block-byte cap")
 
 
 def _store_candidate_expansions(
@@ -1437,10 +1320,7 @@ async def _insert_occurrences(
 ) -> None:
     schema = _quote_ident(schema_name)
     await session.execute(
-        db.text(
-            f"DELETE FROM {schema}.ptg2_v3_audit_occurrence "
-            "WHERE snapshot_key = :snapshot_key"
-        ),
+        db.text(f"DELETE FROM {schema}.ptg2_v3_audit_occurrence WHERE snapshot_key = :snapshot_key"),
         {"snapshot_key": int(snapshot_key)},
     )
     insert_statement = db.text(
@@ -1496,9 +1376,7 @@ async def publish_shared_audit_sample(
         raise ValueError("strict V3 audit mapping digest must contain 32 bytes")
     candidates, candidate_summary = load_audit_candidates(finalizer_summary)
     source_count = _integer(finalizer_summary.get("source_count"), "source_count")
-    core_layout_id = hashlib.sha256(
-        _CORE_LAYOUT_DOMAIN + normalized_mapping_digest + normalized_core_support
-    ).digest()
+    core_layout_id = hashlib.sha256(_CORE_LAYOUT_DOMAIN + normalized_mapping_digest + normalized_core_support).digest()
     audit_occurrences, budget, hydration_work = await _persist_publication_occurrences(
         schema_name=schema_name,
         build_ownership=build_ownership,
@@ -1590,9 +1468,7 @@ async def _hydrate_publication_occurrences(
         atom_key_bits=atom_key_bits,
         block_span=price_membership_block_span,
     )
-    graph_selection_capacity = _graph_selection_capacity(
-        reader.budget.available_block_bytes()
-    )
+    graph_selection_capacity = _graph_selection_capacity(reader.budget.available_block_bytes())
     hydrated_candidates = _stratified_hydration_candidates(
         price_hydration_candidates,
         maximum_candidates=graph_selection_capacity,
@@ -1615,13 +1491,9 @@ async def _hydrate_publication_occurrences(
     hydration_work = _HydrationWork(
         price_candidate_count=len(price_hydration_candidates),
         provider_candidate_count=len(hydrated_candidates),
-        represented_source_count=len(
-            {candidate.source_key for candidate in hydrated_candidates}
-        ),
+        represented_source_count=len({candidate.source_key for candidate in hydrated_candidates}),
         provider_selection_budget=graph_selection_capacity,
-        provider_selection_count=sum(
-            len(provider_npis) for provider_npis in candidate_npis.values()
-        ),
+        provider_selection_count=sum(len(provider_npis) for provider_npis in candidate_npis.values()),
     )
     return _HydratedAuditSample(audit_occurrences, hydration_work)
 
@@ -1734,29 +1606,18 @@ async def sealed_audit_sample_metadata(
         schema_name=schema_name,
         snapshot_key=snapshot_key,
     )
-    if (
-        len(audit_occurrences) != sample_count
-        or _sample_digest(audit_occurrences).hex() != expected_digest
-    ):
-        raise ReusableLayoutAuditCorruption(
-            "reused shared PTG layout audit rows disagree with its manifest"
-        )
+    if len(audit_occurrences) != sample_count or _sample_digest(audit_occurrences).hex() != expected_digest:
+        raise ReusableLayoutAuditCorruption("reused shared PTG layout audit rows disagree with its manifest")
     try:
-        source_count = _persisted_nonnegative_integer(
-            metadata.get("source_count"), "audit source_count"
-        )
+        source_count = _persisted_nonnegative_integer(metadata.get("source_count"), "audit source_count")
     except ValueError as exc:
-        raise ReusableLayoutAuditCorruption(
-            "reused strict V3 layout has an invalid audit source_count"
-        ) from exc
+        raise ReusableLayoutAuditCorruption("reused strict V3 layout has an invalid audit source_count") from exc
     await _validate_snapshot_source_dictionary(
         session,
         schema_name=schema_name,
         logical_snapshot_id=str(logical_snapshot_id),
         source_count=source_count,
-        required_source_keys=(
-            occurrence.source_key for occurrence in audit_occurrences
-        ),
+        required_source_keys=(occurrence.source_key for occurrence in audit_occurrences),
         corruption_error=ReusableLayoutAuditCorruption,
     )
     return metadata
@@ -1813,9 +1674,7 @@ async def _sealed_layout_manifest(
     )
     layout_manifest = layout_result.scalar()
     if not isinstance(layout_manifest, Mapping):
-        raise ReusableLayoutAuditCorruption(
-            "reused strict V3 layout is missing its manifest"
-        )
+        raise ReusableLayoutAuditCorruption("reused strict V3 layout is missing its manifest")
     return layout_manifest
 
 
@@ -1823,15 +1682,9 @@ def _audit_metadata_from_layout(
     layout_manifest: Mapping[str, Any],
 ) -> dict[str, Any]:
     serving_index = layout_manifest.get("serving_index")
-    audit_sample = (
-        serving_index.get("audit_sample")
-        if isinstance(serving_index, Mapping)
-        else None
-    )
+    audit_sample = serving_index.get("audit_sample") if isinstance(serving_index, Mapping) else None
     if not isinstance(audit_sample, Mapping):
-        raise ReusableLayoutAuditCorruption(
-            "reused strict V3 layout is missing its audit sample contract"
-        )
+        raise ReusableLayoutAuditCorruption("reused strict V3 layout is missing its audit sample contract")
     return dict(audit_sample)
 
 
@@ -1839,9 +1692,7 @@ def _validated_sealed_audit_contract(
     metadata: Mapping[str, Any],
 ) -> tuple[int, str]:
     try:
-        format_version = _persisted_nonnegative_integer(
-            metadata.get("format_version"), "audit sample format version"
-        )
+        format_version = _persisted_nonnegative_integer(metadata.get("format_version"), "audit sample format version")
     except ValueError as exc:
         raise ReusableLayoutAuditCorruption(
             "reused strict V3 layout has an incompatible audit sample contract"
@@ -1850,8 +1701,7 @@ def _validated_sealed_audit_contract(
         metadata.get("contract") != PTG2_V3_AUDIT_CONTRACT
         or format_version != 2
         or metadata.get("method") != PTG2_V3_AUDIT_METHOD
-        or metadata.get("serving_multiplicity_semantics")
-        != PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS
+        or metadata.get("serving_multiplicity_semantics") != PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS
         or (
             "maximum_rows" in metadata
             and (
@@ -1859,38 +1709,26 @@ def _validated_sealed_audit_contract(
                 or metadata.get("maximum_rows") != PTG2_V3_AUDIT_MAX_SAMPLE_ROWS
             )
         )
-        or (
-            "complete_population" in metadata
-            and metadata.get("complete_population") is not False
-        )
+        or ("complete_population" in metadata and metadata.get("complete_population") is not False)
         or (
             "occurrence_identity" in metadata
-            and metadata.get("occurrence_identity")
-            != "sha256_candidate_ordinal_source_key_v2"
+            and metadata.get("occurrence_identity") != "sha256_candidate_ordinal_source_key_v2"
         )
     ):
-        raise ReusableLayoutAuditCorruption(
-            "reused strict V3 layout has an incompatible audit sample contract"
-        )
+        raise ReusableLayoutAuditCorruption("reused strict V3 layout has an incompatible audit sample contract")
     try:
-        sample_count = _persisted_nonnegative_integer(
-            metadata.get("sample_count"), "audit sample count"
-        )
+        sample_count = _persisted_nonnegative_integer(metadata.get("sample_count"), "audit sample count")
     except ValueError as exc:
-        raise ReusableLayoutAuditCorruption(
-            "reused strict V3 layout has an invalid audit sample count"
-        ) from exc
+        raise ReusableLayoutAuditCorruption("reused strict V3 layout has an invalid audit sample count") from exc
     if sample_count > PTG2_V3_AUDIT_MAX_SAMPLE_ROWS:
-        raise ReusableLayoutAuditCorruption(
-            "reused strict V3 layout exceeds the audit sample row cap"
-        )
+        raise ReusableLayoutAuditCorruption("reused strict V3 layout exceeds the audit sample row cap")
     expected_digest = metadata.get("sample_digest")
-    if not isinstance(expected_digest, str) or len(expected_digest) != 64 or any(
-        character not in "0123456789abcdef" for character in expected_digest
+    if (
+        not isinstance(expected_digest, str)
+        or len(expected_digest) != 64
+        or any(character not in "0123456789abcdef" for character in expected_digest)
     ):
-        raise ReusableLayoutAuditCorruption(
-            "reused strict V3 layout has an invalid audit sample digest"
-        )
+        raise ReusableLayoutAuditCorruption("reused strict V3 layout has an invalid audit sample digest")
     return sample_count, expected_digest
 
 
@@ -1922,9 +1760,7 @@ async def _sealed_audit_occurrences(
         try:
             occurrence = _stored_audit_occurrence(_row_mapping(raw_database_row))
         except (KeyError, TypeError, ValueError, OverflowError, struct.error) as exc:
-            raise ReusableLayoutAuditCorruption(
-                "reused shared PTG layout has invalid persisted audit rows"
-            ) from exc
+            raise ReusableLayoutAuditCorruption("reused shared PTG layout has invalid persisted audit rows") from exc
         occurrences.append(occurrence)
     return tuple(occurrences)
 
@@ -1941,12 +1777,8 @@ def _persisted_unsigned_integer(value: Any, field_name: str, maximum: int) -> in
     return value
 
 
-def _stored_unsigned_integer(
-    database_row: Mapping[str, Any], field_name: str, maximum: int
-) -> int:
-    return _persisted_unsigned_integer(
-        database_row[field_name], f"audit {field_name}", maximum
-    )
+def _stored_unsigned_integer(database_row: Mapping[str, Any], field_name: str, maximum: int) -> int:
+    return _persisted_unsigned_integer(database_row[field_name], f"audit {field_name}", maximum)
 
 
 def _stored_audit_occurrence(database_row: Mapping[str, Any]) -> AuditOccurrence:
@@ -1959,18 +1791,104 @@ def _stored_audit_occurrence(database_row: Mapping[str, Any]) -> AuditOccurrence
     return AuditOccurrence(
         occurrence_id=occurrence_id,
         code_key=_stored_unsigned_integer(database_row, "code_key", 2**32 - 1),
-        provider_set_key=_stored_unsigned_integer(
-            database_row, "provider_set_key", 2**32 - 1
-        ),
+        provider_set_key=_stored_unsigned_integer(database_row, "provider_set_key", 2**32 - 1),
         price_key=_stored_unsigned_integer(database_row, "price_key", 2**32 - 1),
         source_key=_stored_unsigned_integer(database_row, "source_key", 2**64 - 1),
         npi=_stored_unsigned_integer(database_row, "npi", 2**64 - 1),
-        atom_ordinal=_stored_unsigned_integer(
-            database_row, "atom_ordinal", 2**64 - 1
-        ),
+        atom_ordinal=_stored_unsigned_integer(database_row, "atom_ordinal", 2**64 - 1),
         atom_key=_stored_unsigned_integer(database_row, "atom_key", 2**64 - 1),
         candidate_ordinal=0,
     )
+
+
+async def retire_corrupt_layout_fingerprint(
+    session: Any,
+    *,
+    schema_name: str,
+    snapshot_key: int,
+    semantic_fingerprint: bytes | None = None,
+) -> int:
+    """Delete a stale layout fingerprint entry pointing to corrupt audit rows."""
+
+    schema = _quote_ident(schema_name)
+    if semantic_fingerprint is not None:
+        delete_result = await session.execute(
+            db.text(
+                f"""
+                DELETE FROM {schema}.ptg2_v3_layout_fingerprint
+                 WHERE semantic_fingerprint = :semantic_fingerprint
+                   AND snapshot_key = :snapshot_key
+                """
+            ),
+            {
+                "semantic_fingerprint": bytes(semantic_fingerprint),
+                "snapshot_key": int(snapshot_key),
+            },
+        )
+    else:
+        delete_result = await session.execute(
+            db.text(
+                f"""
+                DELETE FROM {schema}.ptg2_v3_layout_fingerprint
+                 WHERE snapshot_key = :snapshot_key
+                """
+            ),
+            {"snapshot_key": int(snapshot_key)},
+        )
+    return int(getattr(delete_result, "rowcount", 0) or 0)
+
+
+async def is_reusable_layout_audit_valid(
+    session: Any,
+    *,
+    schema_name: str,
+    snapshot_key: int,
+    layout_manifest: Mapping[str, Any] | None,
+    semantic_fingerprint: bytes | None = None,
+) -> bool:
+    """Return whether persisted audit rows match a reusable layout, retiring corrupt fingerprints."""
+
+    if not isinstance(layout_manifest, Mapping):
+        return True
+    serving_index = layout_manifest.get("serving_index")
+    if not isinstance(serving_index, Mapping) or "audit_sample" not in serving_index:
+        return True
+    try:
+        metadata = _audit_metadata_from_layout(layout_manifest)
+        sample_count, expected_digest = _validated_sealed_audit_contract(metadata)
+        try:
+            source_count = _persisted_nonnegative_integer(
+                metadata.get("source_count"),
+                "audit source_count",
+            )
+        except ValueError as exc:
+            raise ReusableLayoutAuditCorruption("reused strict V3 layout has an invalid audit source_count") from exc
+        audit_occurrences = await _sealed_audit_occurrences(
+            session,
+            schema_name=schema_name,
+            snapshot_key=int(snapshot_key),
+        )
+        if (
+            len(audit_occurrences) != sample_count
+            or _sample_digest(audit_occurrences).hex() != expected_digest
+            or any(occ.source_key >= source_count for occ in audit_occurrences)
+        ):
+            raise ReusableLayoutAuditCorruption("reused shared PTG layout audit rows disagree with its manifest")
+    except ReusableLayoutAuditCorruption as exc:
+        deleted = await retire_corrupt_layout_fingerprint(
+            session,
+            schema_name=schema_name,
+            snapshot_key=int(snapshot_key),
+            semantic_fingerprint=semantic_fingerprint,
+        )
+        logger.warning(
+            "Retired corrupt reusable PTG layout fingerprint for snapshot_key=%s (deleted=%s): %s",
+            snapshot_key,
+            deleted,
+            exc,
+        )
+        return False
+    return True
 
 
 __all__ = [
@@ -1979,10 +1897,12 @@ __all__ = [
     "ReusableLayoutAuditCorruption",
     "SharedAuditPublication",
     "build_audit_occurrences",
+    "is_reusable_layout_audit_valid",
     "load_audit_candidates",
     "occurrence_id",
     "persisted_audit_sample_digest",
     "publish_shared_audit_sample",
+    "retire_corrupt_layout_fingerprint",
     "sealed_audit_sample_metadata",
     "sealed_or_published_audit_metadata",
 ]

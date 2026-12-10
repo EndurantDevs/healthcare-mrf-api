@@ -75,6 +75,7 @@ from process.ext.utils import (
     push_objects,
     return_checksum,
 )
+from process.ptg_parts import ptg2_layout_self_heal as layout_self_heal
 from process.ptg_parts.allowed_amounts import (
     PTG2_ALLOWED_AMOUNT_CONTRACT,
     PTG2_ALLOWED_AMOUNT_TABLE_NAMES,
@@ -294,6 +295,9 @@ from process.ptg_parts.ptg2_invalid_price_exclusion import (
     validate_invalid_price_exclusion_evidence,
     validate_invalid_price_exclusion_policy,
     validate_invalid_price_exclusion_source_evidence,
+)
+from process.ptg_parts.ptg2_layout_self_heal import (
+    normalized_direct_frozen_params as _normalized_direct_frozen_params,
 )
 from process.ptg_parts.ptg2_legacy_global_projection_queue import (
     drain_legacy_global_projection_queue,
@@ -6840,46 +6844,6 @@ async def _should_preserve_after_failed_import_cleanup(
     return should_preserve
 
 
-def _normalized_direct_frozen_params(
-    raw_params_by_name: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Build the protected direct-input envelope without inventing optionals."""
-
-    protected_values_by_name = {
-        field_name: raw_params_by_name.get(field_name) for field_name in FROZEN_RATE_FILE_REQUIRED_FIELDS
-    }
-    policy = raw_params_by_name.get(INVALID_PRICE_EXCLUSION_POLICY_FIELD)
-    direct_intent_digest = raw_params_by_name.get("direct_rate_file_intent_sha256")
-    has_frozen_values = any(field_value is not None for field_value in protected_values_by_name.values())
-    has_protected_values = has_frozen_values or policy is not None
-    if raw_params_by_name.get("source_file_import_id") is None and not has_protected_values:
-        return {}
-    direct_params_by_name = {
-        field_name: raw_params_by_name.get(field_name)
-        for field_name in (
-            "source_file_import_id",
-            "import_id",
-            "source_key",
-            "import_month",
-            "plan_ids",
-            "plan_market_types",
-        )
-    }
-    if has_frozen_values:
-        direct_params_by_name.update(protected_values_by_name)
-    if policy is not None:
-        direct_params_by_name[INVALID_PRICE_EXCLUSION_POLICY_FIELD] = policy
-    if direct_intent_digest is not None:
-        if has_frozen_values:
-            raise ValueError("singleton direct and frozen multipart inputs are exclusive")
-        if policy is not None:
-            direct_params_by_name[INVALID_PRICE_EXCLUSION_POLICY_FIELD] = validated_singleton_invalid_price_exclusion(
-                policy
-            )
-        return direct_params_by_name
-    return normalize_protected_frozen_rate_params(direct_params_by_name)
-
-
 async def _main_with_artifact_lease(
     test_mode: bool = False,
     toc_urls: list[str] | None = None,
@@ -7855,33 +7819,18 @@ async def _main_with_artifact_lease(
                 snapshot_id=snapshot_id,
                 import_month=import_month_value,
             )
-            canonical_plan_values_by_field = {
-                key: plan_field_value
-                for key, plan_field_value in shared_input_identity.logical_plan_fields.items()
-                if plan_field_value is not None and str(plan_field_value).strip()
-            }
-            for downloaded in buffered_downloads:
-                job_meta = dict(downloaded.job.get("meta")) if isinstance(downloaded.job.get("meta"), dict) else {}
-                downloaded.job["meta"] = {
-                    **job_meta,
-                    **canonical_plan_values_by_field,
-                }
-            async with db.transaction() as session:
-                reserve_layout = reserve_v4_shared_layout if provider_graph_v4_enabled else reserve_shared_layout
-                shared_layout_reservation = await reserve_layout(
-                    session,
-                    schema_name=resolve_ptg2_schema(),
-                    semantic_fingerprint=shared_input_identity.semantic_fingerprint,
-                    build_token=shared_layout_build_token,
-                )
-            failure_report_by_field.update(
-                {
-                    "shared_snapshot_key": shared_layout_reservation.snapshot_key,
-                    "shared_semantic_fingerprint": (shared_input_identity.semantic_fingerprint.hex()),
-                    "coverage_scope_id": shared_input_identity.coverage_scope_hex,
-                    "shared_layout_reused": shared_layout_reservation.reused,
-                    "logical_plan_count": shared_input_identity.logical_plan_count,
-                }
+            reserve_layout = reserve_v4_shared_layout if provider_graph_v4_enabled else reserve_shared_layout
+            shared_layout_reservation = await layout_self_heal.reserve_shared_layout_with_retry(
+                db,
+                reserve_layout,
+                semantic_fingerprint=shared_input_identity.semantic_fingerprint,
+                build_token=shared_layout_build_token,
+            )
+            layout_self_heal.record_reserved_layout_metadata(
+                buffered_downloads,
+                shared_input_identity=shared_input_identity,
+                reservation=shared_layout_reservation,
+                failure_report_by_field=failure_report_by_field,
             )
             if shared_layout_reservation.reused:
                 if rebuild_scope_digest is not None:
@@ -7893,38 +7842,57 @@ async def _main_with_artifact_lease(
                             shared_layout_reused_at_seal=False,
                         )
                     )
-                return await _publish_reused_shared_v3_snapshot(
-                    downloaded_jobs=buffered_downloads,
-                    shared_input_identity=shared_input_identity,
-                    classes=classes,
-                    layout_manifest=shared_layout_reservation.layout_manifest,
-                    shared_snapshot_key=shared_layout_reservation.snapshot_key,
-                    semantic_fingerprint=shared_input_identity.semantic_fingerprint,
-                    coverage_scope_id=shared_input_identity.coverage_scope_id,
-                    coverage_plan_scopes=shared_input_identity.logical_plans,
-                    snapshot_id=snapshot_id,
-                    import_run_id=import_run_id,
-                    source_key=source_key_val,
-                    import_month=import_month_value,
-                    previous_snapshot_id=previous_snapshot_id,
-                    started_at=now,
-                    options=options_by_name,
-                    allowed_context=(
-                        _ReusedSharedV3AllowedContext(
-                            successful_files=successful_allowed_files,
-                            lane_report_by_field=(allowed_lane_report_by_field),
-                            previous_snapshot_id=(previous_allowed_snapshot_id),
-                            snapshot_state_by_name=(allowed_snapshot_state_by_name),
-                        )
-                        if successful_allowed_files
-                        else None
-                    ),
-                    manifest_stage_table=ptg2_manifest_stage_table,
-                    test_mode=test_mode,
-                    import_started_monotonic=import_started_monotonic,
-                    candidate_stage_flags_by_name=candidate_stage_flags_by_name,
-                    expected_generation=shared_storage_generation,
+                allowed_ctx = (
+                    _ReusedSharedV3AllowedContext(
+                        successful_files=successful_allowed_files,
+                        lane_report_by_field=allowed_lane_report_by_field,
+                        previous_snapshot_id=previous_allowed_snapshot_id,
+                        snapshot_state_by_name=allowed_snapshot_state_by_name,
+                    )
+                    if successful_allowed_files
+                    else None
                 )
+                reused_result, fresh_reservation = await layout_self_heal.publish_reused_or_rereserve_fresh(
+                    lambda: _publish_reused_shared_v3_snapshot(
+                        downloaded_jobs=buffered_downloads,
+                        shared_input_identity=shared_input_identity,
+                        classes=classes,
+                        layout_manifest=shared_layout_reservation.layout_manifest,
+                        shared_snapshot_key=shared_layout_reservation.snapshot_key,
+                        semantic_fingerprint=shared_input_identity.semantic_fingerprint,
+                        coverage_scope_id=shared_input_identity.coverage_scope_id,
+                        coverage_plan_scopes=shared_input_identity.logical_plans,
+                        snapshot_id=snapshot_id,
+                        import_run_id=import_run_id,
+                        source_key=source_key_val,
+                        import_month=import_month_value,
+                        previous_snapshot_id=previous_snapshot_id,
+                        started_at=now,
+                        options=options_by_name,
+                        allowed_context=allowed_ctx,
+                        manifest_stage_table=ptg2_manifest_stage_table,
+                        test_mode=test_mode,
+                        import_started_monotonic=import_started_monotonic,
+                        candidate_stage_flags_by_name=candidate_stage_flags_by_name,
+                        expected_generation=shared_storage_generation,
+                    ),
+                    rereserve_fresh=lambda: layout_self_heal.retire_and_rereserve_corrupt_layout(
+                        db,
+                        layout_self_heal.CorruptLayoutRereserveRequest(
+                            reserve_layout,
+                            shared_input_identity,
+                            shared_layout_build_token,
+                            int(shared_layout_reservation.snapshot_key),
+                            snapshot_id,
+                        ),
+                    ),
+                    corrupt_snapshot_key=int(shared_layout_reservation.snapshot_key),
+                    candidate_stage_flags_by_name=candidate_stage_flags_by_name,
+                    failure_report_by_field=failure_report_by_field,
+                )
+                if reused_result is not None:
+                    return reused_result
+                shared_layout_reservation = fresh_reservation
 
             progress_weights: list[int] = [0] * attempted_files
             progress_labels: list[str] = ["PTG file"] * attempted_files

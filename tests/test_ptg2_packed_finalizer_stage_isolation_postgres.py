@@ -16,13 +16,16 @@ import pytest
 from api.ptg2_shared_blocks import fetch_shared_blocks
 from db.connection import db
 from process.ptg_parts import ptg2_shared_gc as shared_gc
-from process.ptg_parts import ptg2_v4_finalizer_publish as finalizer_publish
 from process.ptg_parts import ptg2_shared_snapshot_publish as snapshot_publish
+from process.ptg_parts import ptg2_v4_finalizer_publish as finalizer_publish
 from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_v4_finalizer_maps import (
     PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
 )
-from process.ptg_parts.ptg2_v4_snapshot_maps import PTG2_V4_SHARED_GENERATION
+from process.ptg_parts.ptg2_v4_snapshot_maps import (
+    PTG2_V4_SHARED_GENERATION,
+    decode_v4_snapshot_map_pack,
+)
 from scripts.research import ptg2_packed_finalizer_abba_artifacts as artifact_factory
 from scripts.research.ptg2_packed_finalizer_abba_contract import BenchmarkArtifacts
 from scripts.research.ptg2_packed_finalizer_abba_lifecycle import (
@@ -32,13 +35,12 @@ from scripts.research.ptg2_packed_finalizer_abba_lifecycle import (
     run_packed_failure_probe,
     run_production_arm,
 )
-from tests.ptg2_v4_stale_metadata_postgres_support import postgres_dsn
 from tests.ptg2_packed_finalizer_lifecycle_support import IsolationFixture
+from tests.ptg2_v4_stale_metadata_postgres_support import postgres_dsn
 from tests.test_ptg2_packed_finalizer_wrapper_postgres import (
     _configure_test_database,
     _tiny_shape,
 )
-
 
 _TARGET_DIGEST_DOMAIN = b"PTG2V4FINALIZERTARGETS\x01"
 
@@ -47,9 +49,7 @@ def _different_artifacts(directory: Path) -> BenchmarkArtifacts:
     target_payload = artifact_factory._target_payload
 
     def stale_payload(object_kind: str, target_number: int) -> bytes:
-        return hashlib.sha256(
-            b"stale-attempt\x00" + target_payload(object_kind, target_number)
-        ).digest()
+        return hashlib.sha256(b"stale-attempt\x00" + target_payload(object_kind, target_number)).digest()
 
     with patch.object(artifact_factory, "_target_payload", stale_payload):
         return artifact_factory.generate_artifacts(directory, _tiny_shape())
@@ -71,17 +71,14 @@ async def _seed_prior_pointer(dsn: str, schema_name: str) -> None:
             b"q" * 32,
         )
         await connection.execute(
-            f"INSERT INTO {schema}.ptg2_snapshot (snapshot_id, status) "
-            "VALUES ('prior-snapshot', 'published')"
+            f"INSERT INTO {schema}.ptg2_snapshot (snapshot_id, status) VALUES ('prior-snapshot', 'published')"
         )
         await connection.execute(
-            f"INSERT INTO {schema}.ptg2_v3_snapshot_binding "
-            "(snapshot_id, snapshot_key) VALUES ('prior-snapshot', $1)",
+            f"INSERT INTO {schema}.ptg2_v3_snapshot_binding (snapshot_id, snapshot_key) VALUES ('prior-snapshot', $1)",
             prior_key,
         )
         await connection.execute(
-            f"INSERT INTO {schema}.ptg2_current_snapshot "
-            "(slot, snapshot_id) VALUES ('active', 'prior-snapshot')"
+            f"INSERT INTO {schema}.ptg2_current_snapshot (slot, snapshot_id) VALUES ('active', 'prior-snapshot')"
         )
     finally:
         await connection.close()
@@ -96,9 +93,7 @@ async def _isolation_fixture(monkeypatch, tmp_path):
     owner_work, stale_work = tmp_path / "owner-work", tmp_path / "stale-work"
     owner_work.mkdir()
     stale_work.mkdir()
-    owner_artifacts = artifact_factory.generate_artifacts(
-        tmp_path / "owner-artifacts", _tiny_shape()
-    )
+    owner_artifacts = artifact_factory.generate_artifacts(tmp_path / "owner-artifacts", _tiny_shape())
     stale_artifacts = _different_artifacts(tmp_path / "stale-artifacts")
     try:
         await db.disconnect()
@@ -161,9 +156,7 @@ async def _stage_pair(
     fixture: IsolationFixture,
     build_token: str,
 ) -> tuple[tuple[int, int, str], tuple[int, int, str]]:
-    stage = snapshot_publish._finalizer_block_stage_name(
-        fixture.snapshot_key, build_token
-    )
+    stage = snapshot_publish._finalizer_block_stage_name(fixture.snapshot_key, build_token)
     return (
         await _stage_fingerprint(connection, fixture.schema_name, stage, "block_hash"),
         await _stage_fingerprint(
@@ -179,9 +172,7 @@ async def _assert_stale_attempt_absent(
     connection: asyncpg.Connection,
     fixture: IsolationFixture,
 ) -> None:
-    stage = snapshot_publish._finalizer_block_stage_name(
-        fixture.snapshot_key, fixture.stale_token
-    )
+    stage = snapshot_publish._finalizer_block_stage_name(fixture.snapshot_key, fixture.stale_token)
     assert await connection.fetchrow(
         "SELECT to_regclass($1), to_regclass($2)",
         f"{fixture.schema_name}.{stage}",
@@ -212,25 +203,45 @@ async def _assert_persisted_owner(fixture: IsolationFixture, arm) -> None:
             "WHERE snapshot_key = $1",
             fixture.snapshot_key,
         )
-        target_hashes = await connection.fetch(
-            f"SELECT block_hash FROM {schema}.ptg2_v4_finalizer_map_target "
-            "WHERE snapshot_key = $1 ORDER BY block_hash",
+        target_count = await connection.fetchval(
+            f"SELECT COUNT(*) FROM {schema}.ptg2_v4_finalizer_map_target WHERE snapshot_key = $1",
             fixture.snapshot_key,
         )
+        assert int(target_count) == 0
+        pack_rows = await connection.fetch(
+            f"""
+            SELECT pack.object_kind, block.payload
+              FROM {schema}.ptg2_v4_finalizer_map_pack AS pack
+              JOIN {schema}.ptg2_v3_block AS block
+                ON block.block_hash = pack.map_block_hash
+             WHERE pack.snapshot_key = $1
+             ORDER BY pack.object_kind, pack.pack_no
+            """,
+            fixture.snapshot_key,
+        )
+        decoded_target_hashes = sorted(
+            {
+                bytes(coord.block_hash)
+                for pack_row in pack_rows
+                for coord in decode_v4_snapshot_map_pack(
+                    bytes(pack_row["payload"]),
+                    expected_object_kind=str(pack_row["object_kind"]),
+                )
+            }
+        )
         target_digest = hashlib.sha256(_TARGET_DIGEST_DOMAIN)
-        for target_record in target_hashes:
-            target_digest.update(bytes(target_record["block_hash"]))
+        for target_hash in decoded_target_hashes:
+            target_digest.update(target_hash)
         publication = arm["finalizer_publication"]
         assert bytes(root["map_digest"]).hex() == publication["map_digest"]
-        assert bytes(root["canonical_mapping_digest"]).hex() == (
-            fixture.owner_artifacts.expected_summary["packed_mapping_digest"]
+        assert (
+            bytes(root["canonical_mapping_digest"]).hex()
+            == (fixture.owner_artifacts.expected_summary["packed_mapping_digest"])
         )
         assert bytes(root["target_identity_digest"]) == target_digest.digest()
     finally:
         await connection.close()
-    assert arm["summary"]["mapping_digest"] == (
-        fixture.owner_artifacts.expected_summary["mapping_digest"]
-    )
+    assert arm["summary"]["mapping_digest"] == (fixture.owner_artifacts.expected_summary["mapping_digest"])
 
 
 async def _assert_api_reads_all_packed_kinds(fixture: IsolationFixture) -> None:
@@ -260,13 +271,9 @@ async def _attach_finalizer_manifest(fixture: IsolationFixture, arm) -> None:
         map_pack_count=publication["map_pack_count"],
         stored_map_byte_count=publication["stored_map_byte_count"],
         map_digest=bytes.fromhex(publication["map_digest"]),
-        canonical_mapping_digest=bytes.fromhex(
-            publication["canonical_mapping_digest"]
-        ),
+        canonical_mapping_digest=bytes.fromhex(publication["canonical_mapping_digest"]),
         canonical_byte_count=publication["canonical_byte_count"],
-        target_identity_digest=bytes.fromhex(
-            publication["target_identity_digest"]
-        ),
+        target_identity_digest=bytes.fromhex(publication["target_identity_digest"]),
         contract=publication["contract"],
     ).manifest()
     schema = _quote_ident(fixture.schema_name)
@@ -341,14 +348,10 @@ async def test_stale_attempt_cannot_replace_owner_stage_or_receipts(
             await asyncio.wait_for(owner_staged.wait(), timeout=10)
             connection = await asyncpg.connect(fixture.dsn)
             try:
-                owner_stage = await _stage_pair(
-                    connection, fixture, fixture.owner_token
-                )
+                owner_stage = await _stage_pair(connection, fixture, fixture.owner_token)
                 with pytest.raises(RuntimeError, match="lost build ownership"):
                     await run_packed_failure_probe(fixture.request(stale=True), None)
-                assert await _stage_pair(
-                    connection, fixture, fixture.owner_token
-                ) == owner_stage
+                assert await _stage_pair(connection, fixture, fixture.owner_token) == owner_stage
                 await _assert_stale_attempt_absent(connection, fixture)
             finally:
                 await connection.close()
@@ -435,9 +438,11 @@ async def test_repeated_cancel_drains_real_finalizer_stage_cleanup(
         cleanup_started = asyncio.Event()
         cleanup_release = asyncio.Event()
         real_drop = snapshot_publish._drop_finalizer_block_stage
+
         async def pause_publication(*_args, **_kwargs):
             publication_started.set()
             await asyncio.Event().wait()
+
         async def delayed_drop(request):
             cleanup_started.set()
             await cleanup_release.wait()
@@ -453,9 +458,7 @@ async def test_repeated_cancel_drains_real_finalizer_stage_cleanup(
             "_drop_finalizer_block_stage",
             delayed_drop,
         )
-        task = asyncio.create_task(
-            run_packed_failure_probe(fixture.request(), None)
-        )
+        task = asyncio.create_task(run_packed_failure_probe(fixture.request(), None))
 
         await asyncio.wait_for(publication_started.wait(), timeout=10)
         task.cancel()

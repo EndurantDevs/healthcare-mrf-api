@@ -52,18 +52,17 @@ from process.ptg_parts.ptg2_tax_identity_source_seal_validation import (
     validate_building_tax_identity_source_projection,
     validate_source_projection_absence,
 )
-from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
-    lock_writable_snapshot,
-)
 from process.ptg_parts.ptg2_v4_graph_compiler import (
     validate_v4_adaptive_layout_decision,
+)
+from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
+    lock_writable_snapshot,
 )
 from process.ptg_parts.ptg2_v4_taxonomy_candidates import (
     PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_TABLE,
     summarize_v4_inferred_taxonomy_candidates,
     validate_v4_inferred_taxonomy_projection_manifest,
 )
-
 
 PTG2_V4_SHARED_GENERATION = "shared_blocks_v4"
 PTG2_V4_MAP_FORMAT_VERSION = 1
@@ -163,9 +162,9 @@ _MAP_HEADER = struct.Struct(">8sHHI64s")
 _MAP_RECORD = struct.Struct(">QIQ32s")
 _MAP_DIGEST_DOMAIN = b"PTG2V4COORDINATEMAP\x01"
 _LAYOUT_FINGERPRINT_DOMAIN = b"PTG2V4PHYSICALLAYOUT\x02"
-_V4_SEAL_PROGRESS_CALLBACK: contextvars.ContextVar[
-    Callable[[str, int], None] | None
-] = contextvars.ContextVar("ptg2_v4_seal_progress_callback", default=None)
+_V4_SEAL_PROGRESS_CALLBACK: contextvars.ContextVar[Callable[[str, int], None] | None] = contextvars.ContextVar(
+    "ptg2_v4_seal_progress_callback", default=None
+)
 
 
 @contextmanager
@@ -196,14 +195,8 @@ def _env_non_negative_seconds(name: str, default: int) -> int:
 
 
 def _lease_deadline(*, sealed: bool = False) -> datetime:
-    name = (
-        PTG2_V3_SEALED_LEASE_SECONDS_ENV if sealed else PTG2_V3_BUILD_LEASE_SECONDS_ENV
-    )
-    default = (
-        PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT
-        if sealed
-        else PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT
-    )
+    name = PTG2_V3_SEALED_LEASE_SECONDS_ENV if sealed else PTG2_V3_BUILD_LEASE_SECONDS_ENV
+    default = PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT if sealed else PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT
     return _utcnow() + timedelta(seconds=_env_non_negative_seconds(name, default))
 
 
@@ -261,13 +254,9 @@ class V4SnapshotMapCoordinate:
         if not 0 <= int(self.block_key) <= (2**63 - 1):
             raise ValueError("PTG V4 map block_key is outside PostgreSQL bigint range")
         if not 0 <= int(self.fragment_no) <= (2**31 - 1):
-            raise ValueError(
-                "PTG V4 map fragment_no is outside PostgreSQL integer range"
-            )
+            raise ValueError("PTG V4 map fragment_no is outside PostgreSQL integer range")
         if not 0 <= int(self.entry_count) <= (2**63 - 1):
-            raise ValueError(
-                "PTG V4 map entry_count is outside PostgreSQL bigint range"
-            )
+            raise ValueError("PTG V4 map entry_count is outside PostgreSQL bigint range")
         if len(bytes(self.block_hash)) != 32:
             raise ValueError("PTG V4 map block_hash must contain 32 bytes")
 
@@ -388,10 +377,7 @@ class _V4SnapshotMapSummaryAccumulator:
                 int(reference.block_key),
                 int(reference.fragment_no),
             )
-            if (
-                self._previous_coordinate is not None
-                and coordinate <= self._previous_coordinate
-            ):
+            if self._previous_coordinate is not None and coordinate <= self._previous_coordinate:
                 raise ValueError("PTG V4 snapshot mappings must be strictly ordered")
             self._previous_coordinate = coordinate
             kind_bytes = reference.object_kind.encode("utf-8")
@@ -442,9 +428,7 @@ def encode_v4_snapshot_map_pack(
     if not kind_bytes or len(kind_bytes) > 64:
         raise ValueError("PTG V4 map object_kind must contain 1 to 64 UTF-8 bytes")
     if not references or len(references) > PTG2_V4_MAX_COORDINATES_PER_PACK:
-        raise ValueError(
-            "PTG V4 map pack coordinate count is outside the supported range"
-        )
+        raise ValueError("PTG V4 map pack coordinate count is outside the supported range")
     encoded_pack = bytearray(
         _MAP_HEADER.pack(
             _MAP_MAGIC,
@@ -484,9 +468,7 @@ def decode_v4_snapshot_map_pack(
     raw_payload = bytes(encoded_pack)
     if len(raw_payload) < _MAP_HEADER.size:
         raise ValueError("PTG V4 map pack is truncated")
-    magic, version, kind_length, coordinate_count, padded_kind = (
-        _MAP_HEADER.unpack_from(raw_payload)
-    )
+    magic, version, kind_length, coordinate_count, padded_kind = _MAP_HEADER.unpack_from(raw_payload)
     if magic != _MAP_MAGIC or version != PTG2_V4_MAP_FORMAT_VERSION:
         raise ValueError("PTG V4 map pack has an incompatible format")
     if not 1 <= int(kind_length) <= 64 or any(padded_kind[kind_length:]):
@@ -529,10 +511,7 @@ def decode_v4_snapshot_map_pack(
 def v4_map_pack_target_hashes(encoded_pack: bytes) -> tuple[bytes, ...]:
     """Expose exact CAS reachability for lifecycle/GC integration."""
 
-    return tuple(
-        coordinate.block_hash
-        for coordinate in decode_v4_snapshot_map_pack(encoded_pack)
-    )
+    return tuple(coordinate.block_hash for coordinate in decode_v4_snapshot_map_pack(encoded_pack))
 
 
 def _make_map_pack(
@@ -556,9 +535,7 @@ def _make_map_pack(
             raw_byte_count=len(encoded_pack),
             payload=encoded_pack,
         ),
-        logical_byte_count=sum(
-            int(reference.raw_byte_count) for reference in normalized_references
-        ),
+        logical_byte_count=sum(int(reference.raw_byte_count) for reference in normalized_references),
     )
 
 
@@ -715,10 +692,7 @@ def _apply_v4_index_markers(serving_index: dict[str, Any]) -> None:
         },
     }
     for field_name, expected_value in marker_by_field.items():
-        if (
-            serving_index.get(field_name)
-            not in compatible_existing_by_field[field_name]
-        ):
+        if serving_index.get(field_name) not in compatible_existing_by_field[field_name]:
             raise ValueError(f"PTG V4 layout manifest has incompatible {field_name}")
         serving_index[field_name] = expected_value
 
@@ -729,8 +703,7 @@ def _validated_graph_resources(
     if set(metadata.provider_graph_resources) != set(PTG2_V4_GRAPH_RESOURCE_FIELDS):
         raise ValueError("PTG V4 graph resource admission is invalid")
     resources_by_field = {
-        field_name: int(metadata.provider_graph_resources[field_name])
-        for field_name in PTG2_V4_GRAPH_RESOURCE_FIELDS
+        field_name: int(metadata.provider_graph_resources[field_name]) for field_name in PTG2_V4_GRAPH_RESOURCE_FIELDS
     }
     if (
         resources_by_field["compressed_acquisition_bytes"] <= 0
@@ -747,9 +720,7 @@ def _validated_inferred_taxonomy_manifest(
 ) -> dict[str, Any]:
     inferred_taxonomy_manifest_map = dict(metadata.inferred_taxonomy_candidates)
     if inferred_taxonomy_manifest_map:
-        return validate_v4_inferred_taxonomy_projection_manifest(
-            inferred_taxonomy_manifest_map
-        )
+        return validate_v4_inferred_taxonomy_projection_manifest(inferred_taxonomy_manifest_map)
     return inferred_taxonomy_manifest_map
 
 
@@ -792,9 +763,7 @@ def _provider_graph_v4_map(
         "heavy_owner_table": PTG2_V4_HEAVY_OWNER_TABLE,
         "npi_prefix_table": PTG2_V4_NPI_PREFIX_TABLE,
         "diagnostic_table": PTG2_V4_GRAPH_DIAGNOSTIC_TABLE,
-        "inferred_taxonomy_candidate_table": (
-            PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_TABLE
-        ),
+        "inferred_taxonomy_candidate_table": (PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_TABLE),
         "inferred_taxonomy_candidates": inferred_taxonomy_manifest_map,
         "hot_prefix": dict(metadata.provider_graph_diagnostics),
         "resource_admission": resources_by_field,
@@ -895,15 +864,11 @@ def _validate_v4_manifest_root(
     if serving_index.get("snapshot_map") != expected_root:
         raise RuntimeError("sealed PTG V4 layout manifest root is inconsistent")
     serving_binary_map = serving_index.get("serving_binary")
-    if not isinstance(serving_binary_map, Mapping) or serving_binary_map.get(
-        "format"
-    ) != ("postgres_binary_v3"):
+    if not isinstance(serving_binary_map, Mapping) or serving_binary_map.get("format") != ("postgres_binary_v3"):
         raise RuntimeError("sealed PTG V4 price serving binary is inconsistent")
     existing_provider_graph_map = serving_binary_map.get("provider_graph_v4")
     adaptive_layout = (
-        existing_provider_graph_map.get("adaptive_layout")
-        if isinstance(existing_provider_graph_map, Mapping)
-        else None
+        existing_provider_graph_map.get("adaptive_layout") if isinstance(existing_provider_graph_map, Mapping) else None
     )
     expected_provider_graph_map = _provider_graph_v4_map(
         representation,
@@ -940,8 +905,7 @@ def _require_matching_summaries(
         observed_value = getattr(observed, field_name)
         if observed_value != expected_value:
             raise RuntimeError(
-                f"PTG V4 {context} differs for {field_name}: "
-                f"expected {expected_value!r}, observed {observed_value!r}"
+                f"PTG V4 {context} differs for {field_name}: expected {expected_value!r}, observed {observed_value!r}"
             )
 
 
@@ -977,7 +941,7 @@ async def _load_persisted_map_rows(
                    block.raw_byte_count AS map_raw_byte_count,
                    block.stored_byte_count AS map_stored_byte_count,
                    block.payload AS map_payload
-              FROM {snapshot_candidate_relation(session, schema, 'ptg2_v4_snapshot_map_pack')} AS mapping
+              FROM {snapshot_candidate_relation(session, schema, "ptg2_v4_snapshot_map_pack")} AS mapping
               JOIN {schema}.ptg2_v3_block AS block
                 ON block.block_hash = mapping.map_block_hash
              WHERE mapping.snapshot_key = :snapshot_key
@@ -1070,17 +1034,12 @@ def _validate_map_pack_coordinates(
     )
     if first_coordinate != stored_first or last_coordinate != stored_last:
         raise RuntimeError("PTG V4 map pack coordinate bounds are inconsistent")
-    if (
-        cursor.previous_last_coordinate is not None
-        and first_coordinate <= cursor.previous_last_coordinate
-    ):
+    if cursor.previous_last_coordinate is not None and first_coordinate <= cursor.previous_last_coordinate:
         raise RuntimeError("PTG V4 map pack coordinate ranges overlap")
     cursor.previous_last_coordinate = last_coordinate
     if int(pack_row.get("coordinate_count") or 0) != len(coordinates):
         raise RuntimeError("PTG V4 map pack coordinate count is inconsistent")
-    if int(pack_row.get("entry_count") or 0) != sum(
-        coordinate.entry_count for coordinate in coordinates
-    ):
+    if int(pack_row.get("entry_count") or 0) != sum(coordinate.entry_count for coordinate in coordinates):
         raise RuntimeError("PTG V4 map pack logical entry count is inconsistent")
 
 
@@ -1091,9 +1050,7 @@ def _decode_persisted_map_rows(
     list[tuple[Mapping[str, Any], tuple[V4SnapshotMapCoordinate, ...]]],
     set[bytes],
 ]:
-    decoded_rows: list[
-        tuple[Mapping[str, Any], tuple[V4SnapshotMapCoordinate, ...]]
-    ] = []
+    decoded_rows: list[tuple[Mapping[str, Any], tuple[V4SnapshotMapCoordinate, ...]]] = []
     target_hashes: set[bytes] = set()
     for pack_row in pack_rows:
         object_kind = _advance_map_pack_sequence(pack_row, cursor)
@@ -1128,10 +1085,7 @@ async def _load_target_metadata(
     metadata_by_hash: dict[bytes, tuple[str, int, int]] = {}
     for target_row in target_result:
         target_fields = _row_mapping(target_row)
-        if (
-            int(target_fields.get("format_version") or -1)
-            != PTG2_V3_SHARED_FORMAT_VERSION
-        ):
+        if int(target_fields.get("format_version") or -1) != PTG2_V3_SHARED_FORMAT_VERSION:
             raise RuntimeError("PTG V4 target CAS block has an incompatible format")
         target_hash = bytes(target_fields.get("block_hash") or b"")
         object_kind = str(target_fields.get("object_kind") or "")
@@ -1239,9 +1193,7 @@ async def summarize_persisted_v4_snapshot_maps(
                 block_hashes=target_hashes | map_hashes,
             )
         for pack_row, coordinates in decoded_rows:
-            accumulator.add_pack(
-                _persisted_map_pack(pack_row, coordinates, metadata_by_hash)
-            )
+            accumulator.add_pack(_persisted_map_pack(pack_row, coordinates, metadata_by_hash))
         if progress_callback is not None:
             progress_callback("seal_map_packs", len(pack_rows))
             progress_callback(
@@ -1293,7 +1245,7 @@ async def _load_locator_coordinates(
         text(
             f"""
             SELECT mapping.object_kind, block.payload
-              FROM {snapshot_candidate_relation(session, schema, 'ptg2_v4_snapshot_map_pack')} AS mapping
+              FROM {snapshot_candidate_relation(session, schema, "ptg2_v4_snapshot_map_pack")} AS mapping
               JOIN {schema}.ptg2_v3_block AS block
                 ON block.block_hash = mapping.map_block_hash
              WHERE mapping.snapshot_key = :snapshot_key
@@ -1322,9 +1274,7 @@ async def _load_locator_coordinates(
                     raise RuntimeError("PTG V4 heavy-owner locator page is ambiguous")
                 coordinate_by_page[page_key] = coordinate
     expected_pages = {
-        (object_kind, page_key)
-        for object_kind, page_keys in requested_by_kind.items()
-        for page_key in page_keys
+        (object_kind, page_key) for object_kind, page_keys in requested_by_kind.items() for page_key in page_keys
     }
     if set(coordinate_by_page) != expected_pages:
         raise RuntimeError("PTG V4 heavy-owner locator page is missing")
@@ -1470,10 +1420,7 @@ async def _load_dense_metadata_count(
     table = snapshot_candidate_relation(session, schema, table_name)
     key = _quote_ident(key_name)
     maximum_key = await session.scalar(
-        text(
-            f"SELECT MAX({key}) FROM {table} "
-            "WHERE snapshot_key = :snapshot_key"
-        ),
+        text(f"SELECT MAX({key}) FROM {table} WHERE snapshot_key = :snapshot_key"),
         {"snapshot_key": int(snapshot_key)},
     )
     expected_count = int(maximum_key) + 1 if maximum_key is not None else 0
@@ -1540,12 +1487,7 @@ def _has_dense_span(aggregate: Mapping[str, Any], prefix: str, count: int) -> bo
         return True
     minimum = aggregate.get(f"{prefix}_min")
     maximum = aggregate.get(f"{prefix}_max")
-    return (
-        minimum is not None
-        and maximum is not None
-        and int(minimum) == 0
-        and int(maximum) == count - 1
-    )
+    return minimum is not None and maximum is not None and int(minimum) == 0 and int(maximum) == count - 1
 
 
 def _validated_metadata_counts(aggregate: Mapping[str, Any]) -> _MetadataCounts:
@@ -1598,12 +1540,8 @@ async def _load_relation_metadata(
         vector_member_count = int(relation.get("vector_member_count") or 0)
         if owner_base + owner_count > 2**63:
             raise RuntimeError("PTG V4 relation owner range exceeds bigint")
-        if (
-            owner_count > 0
-            and relation.get("locator_object_kind") not in map_object_kinds
-        ) or (
-            vector_member_count > 0
-            and relation.get("member_object_kind") not in map_object_kinds
+        if (owner_count > 0 and relation.get("locator_object_kind") not in map_object_kinds) or (
+            vector_member_count > 0 and relation.get("member_object_kind") not in map_object_kinds
         ):
             raise RuntimeError("PTG V4 relation manifest references a missing map kind")
         if vector_member_count > logical_member_count:
@@ -1622,7 +1560,7 @@ async def _load_entry_counts_by_kind(
         text(
             f"""
             SELECT object_kind, COALESCE(SUM(entry_count), 0)::bigint AS entry_count
-              FROM {snapshot_candidate_relation(session, schema, 'ptg2_v4_snapshot_map_pack')}
+              FROM {snapshot_candidate_relation(session, schema, "ptg2_v4_snapshot_map_pack")}
              WHERE snapshot_key = :snapshot_key
              GROUP BY object_kind
             """
@@ -1632,9 +1570,7 @@ async def _load_entry_counts_by_kind(
     entry_count_by_kind: dict[str, int] = {}
     for raw_kind in kind_entry_result:
         kind_fields = _row_mapping(raw_kind)
-        entry_count_by_kind[str(kind_fields.get("object_kind") or "")] = int(
-            kind_fields.get("entry_count") or 0
-        )
+        entry_count_by_kind[str(kind_fields.get("object_kind") or "")] = int(kind_fields.get("entry_count") or 0)
     return entry_count_by_kind
 
 
@@ -1643,13 +1579,9 @@ def _validate_relation_entry_counts(
     entry_count_by_kind: Mapping[str, int],
 ) -> None:
     for relation in relation_by_name.values():
-        if entry_count_by_kind.get(str(relation["locator_object_kind"]), 0) != int(
-            relation["owner_count"]
-        ):
+        if entry_count_by_kind.get(str(relation["locator_object_kind"]), 0) != int(relation["owner_count"]):
             raise RuntimeError("PTG V4 relation locator count is inconsistent")
-        if entry_count_by_kind.get(str(relation["member_object_kind"]), 0) != int(
-            relation["vector_member_count"]
-        ):
+        if entry_count_by_kind.get(str(relation["member_object_kind"]), 0) != int(relation["vector_member_count"]):
             raise RuntimeError("PTG V4 relation vector member count is inconsistent")
 
 
@@ -1666,7 +1598,7 @@ async def _load_heavy_owners(
                    owner.member_count, owner.member_base, owner.member_span,
                    owner.fragment_count, mapping.map_block_hash, block.payload
               FROM {snapshot_candidate_relation(session, schema, PTG2_V4_HEAVY_OWNER_TABLE)} AS owner
-              LEFT JOIN {snapshot_candidate_relation(session, schema, 'ptg2_v4_snapshot_map_pack')} AS mapping
+              LEFT JOIN {snapshot_candidate_relation(session, schema, "ptg2_v4_snapshot_map_pack")} AS mapping
                 ON mapping.snapshot_key = owner.snapshot_key
                AND mapping.object_kind = owner.object_kind
                AND mapping.first_block_key <= owner.owner_key
@@ -1735,9 +1667,9 @@ def _validate_heavy_owners(
             raise RuntimeError("PTG V4 heavy-owner member count is inconsistent")
         if int(owner["member_base"]) + int(owner["member_span"]) > 2**63:
             raise RuntimeError("PTG V4 heavy-owner member range exceeds bigint")
-        member_count_by_relation[relation_name] = member_count_by_relation.get(
-            relation_name, 0
-        ) + int(owner["member_count"])
+        member_count_by_relation[relation_name] = member_count_by_relation.get(relation_name, 0) + int(
+            owner["member_count"]
+        )
     return member_count_by_relation
 
 
@@ -1746,13 +1678,9 @@ def _validate_replaced_member_counts(
     member_count_by_relation: Mapping[str, int],
 ) -> None:
     for relation_name, relation in relation_by_name.items():
-        replaced_member_count = int(relation["logical_member_count"]) - int(
-            relation["vector_member_count"]
-        )
+        replaced_member_count = int(relation["logical_member_count"]) - int(relation["vector_member_count"])
         if member_count_by_relation.get(relation_name, 0) != replaced_member_count:
-            raise RuntimeError(
-                "PTG V4 relation logical/vector counts disagree with heavy owners"
-            )
+            raise RuntimeError("PTG V4 relation logical/vector counts disagree with heavy owners")
 
 
 async def _load_graph_diagnostic_fields(
@@ -1808,10 +1736,8 @@ async def _validate_prefix_aggregate(
     )
     prefix_aggregate = _row_mapping(prefix_result.one())
     if (
-        int(prefix_aggregate.get("owner_count") or 0)
-        != int(diagnostic["override_owner_count"])
-        or int(prefix_aggregate.get("member_count") or 0)
-        != int(diagnostic["override_member_count"])
+        int(prefix_aggregate.get("owner_count") or 0) != int(diagnostic["override_owner_count"])
+        or int(prefix_aggregate.get("member_count") or 0) != int(diagnostic["override_member_count"])
         or not bool(prefix_aggregate.get("valid"))
     ):
         raise RuntimeError("PTG V4 graph prefix diagnostics changed")
@@ -1849,9 +1775,7 @@ async def _load_canary_prefixes(
         {
             "snapshot_key": int(snapshot_key),
             "worst_provider_set_key": diagnostic.get("worst_provider_set_key"),
-            "worst_online_provider_set_key": diagnostic.get(
-                "worst_online_provider_set_key"
-            ),
+            "worst_online_provider_set_key": diagnostic.get("worst_online_provider_set_key"),
         },
     )
     return {
@@ -1868,9 +1792,7 @@ def _validate_canary_prefixes(
     prefix_by_owner: Mapping[int, tuple[int, bytes]],
 ) -> None:
     worst_key = diagnostic.get("worst_provider_set_key")
-    worst_prefix = (
-        prefix_by_owner.get(int(worst_key)) if worst_key is not None else None
-    )
+    worst_prefix = prefix_by_owner.get(int(worst_key)) if worst_key is not None else None
     expected_worst_prefix = (
         (
             int(diagnostic["worst_member_count"]),
@@ -1881,10 +1803,7 @@ def _validate_canary_prefixes(
     )
     if (
         bool(diagnostic["worst_uses_override"]) != (worst_prefix is not None)
-        or (
-            bool(diagnostic["worst_uses_override"])
-            and worst_prefix != expected_worst_prefix
-        )
+        or (bool(diagnostic["worst_uses_override"]) and worst_prefix != expected_worst_prefix)
         or (
             diagnostic.get("worst_online_provider_set_key") is not None
             and int(diagnostic["worst_online_provider_set_key"]) in prefix_by_owner
@@ -1902,9 +1821,7 @@ def _normalized_graph_diagnostics(
         "worst_online_member_digest",
     ):
         digest = diagnostics_by_field.get(digest_field)
-        diagnostics_by_field[digest_field] = (
-            bytes(digest).hex() if digest is not None else None
-        )
+        diagnostics_by_field[digest_field] = bytes(digest).hex() if digest is not None else None
     return diagnostics_by_field
 
 
@@ -1962,10 +1879,7 @@ async def _load_provider_graph_resources(
     resource = _row_mapping(resource_rows[0])
     if set(resource) != set(PTG2_V4_GRAPH_RESOURCE_FIELDS):
         raise RuntimeError("PTG V4 graph resource columns changed")
-    resources_by_field = {
-        field_name: int(resource[field_name])
-        for field_name in PTG2_V4_GRAPH_RESOURCE_FIELDS
-    }
+    resources_by_field = {field_name: int(resource[field_name]) for field_name in PTG2_V4_GRAPH_RESOURCE_FIELDS}
     if (
         resources_by_field["compressed_acquisition_bytes"] <= 0
         or resources_by_field["input_factor_bytes"] < 0
@@ -2078,11 +1992,7 @@ async def summarize_persisted_v4_snapshot_metadata(
         session,
         schema=schema,
         snapshot_key=int(snapshot_key),
-        **(
-            {"progress_callback": progress_callback}
-            if progress_callback is not None
-            else {}
-        ),
+        **({"progress_callback": progress_callback} if progress_callback is not None else {}),
     )
     counts = _validated_metadata_counts(aggregate)
     map_object_kinds = set(map_summary.object_kinds)
@@ -2259,24 +2169,10 @@ def _sealed_root_summaries(
     """Reconstruct sealed manifest and V4 summaries from one reuse row."""
 
     manifest = existing.get("layout_manifest") or {}
-    serving_index = (
-        manifest.get("serving_index") if isinstance(manifest, Mapping) else None
-    )
-    snapshot_map = (
-        serving_index.get("snapshot_map")
-        if isinstance(serving_index, Mapping)
-        else None
-    )
-    serving_binary = (
-        serving_index.get("serving_binary")
-        if isinstance(serving_index, Mapping)
-        else None
-    )
-    provider_graph = (
-        serving_binary.get("provider_graph_v4")
-        if isinstance(serving_binary, Mapping)
-        else None
-    )
+    serving_index = manifest.get("serving_index") if isinstance(manifest, Mapping) else None
+    snapshot_map = serving_index.get("snapshot_map") if isinstance(serving_index, Mapping) else None
+    serving_binary = serving_index.get("serving_binary") if isinstance(serving_index, Mapping) else None
+    provider_graph = serving_binary.get("provider_graph_v4") if isinstance(serving_binary, Mapping) else None
     sealed_summary = _sealed_map_summary(existing, snapshot_map)
     sealed_metadata = _sealed_metadata_summary(existing, provider_graph)
     return manifest, sealed_summary, sealed_metadata
@@ -2290,9 +2186,7 @@ def _sealed_map_summary(
 
     object_kinds = ()
     if isinstance(snapshot_map, Mapping):
-        object_kinds = tuple(
-            str(object_kind) for object_kind in snapshot_map.get("object_kinds") or ()
-        )
+        object_kinds = tuple(str(object_kind) for object_kind in snapshot_map.get("object_kinds") or ())
     return V4SnapshotMapSummary(
         map_digest=bytes(existing.get("map_digest") or b""),
         object_kinds=object_kinds,
@@ -2317,14 +2211,10 @@ def _sealed_metadata_summary(
         relation_count=int(existing.get("relation_count") or 0),
         heavy_owner_count=int(existing.get("heavy_owner_count") or 0),
         provider_graph_diagnostics=(
-            dict(provider_graph.get("hot_prefix") or {})
-            if isinstance(provider_graph, Mapping)
-            else {}
+            dict(provider_graph.get("hot_prefix") or {}) if isinstance(provider_graph, Mapping) else {}
         ),
         provider_graph_resources=(
-            dict(provider_graph.get("resource_admission") or {})
-            if isinstance(provider_graph, Mapping)
-            else {}
+            dict(provider_graph.get("resource_admission") or {}) if isinstance(provider_graph, Mapping) else {}
         ),
         inferred_taxonomy_candidates=(
             dict(provider_graph.get("inferred_taxonomy_candidates") or {})
@@ -2341,10 +2231,8 @@ def _validate_sealed_reservation(existing: Mapping[str, Any]) -> Mapping[str, An
         or int(existing.get("root_format_version") or -1) != PTG2_V4_MAP_FORMAT_VERSION
         or existing.get("map_format") != PTG2_V4_MAP_FORMAT
         or existing.get("projection_id_scope") != PTG2_V4_PROJECTION_ID_SCOPE
-        or bytes(existing.get("layout_mapping_digest") or b"")
-        != sealed_summary.map_digest
-        or int(existing.get("object_kind_count") or 0)
-        != sealed_summary.object_kind_count
+        or bytes(existing.get("layout_mapping_digest") or b"") != sealed_summary.map_digest
+        or int(existing.get("object_kind_count") or 0) != sealed_summary.object_kind_count
     ):
         raise RuntimeError("sealed PTG V4 reuse root is inconsistent")
     _validate_v4_manifest_root(
@@ -2365,15 +2253,9 @@ def _reused_finalizer_root_fields(existing: Mapping[str, Any]) -> dict[str, Any]
         "root_contract": existing.get("finalizer_root_contract"),
         "root_map_format": existing.get("finalizer_root_map_format"),
         "root_map_digest": existing.get("finalizer_root_map_digest"),
-        "root_canonical_mapping_digest": existing.get(
-            "finalizer_root_canonical_mapping_digest"
-        ),
-        "root_canonical_byte_count": existing.get(
-            "finalizer_root_canonical_byte_count"
-        ),
-        "root_target_identity_digest": existing.get(
-            "finalizer_root_target_identity_digest"
-        ),
+        "root_canonical_mapping_digest": existing.get("finalizer_root_canonical_mapping_digest"),
+        "root_canonical_byte_count": existing.get("finalizer_root_canonical_byte_count"),
+        "root_target_identity_digest": existing.get("finalizer_root_target_identity_digest"),
         "root_completed_at": existing.get("finalizer_root_completed_at"),
         **{
             f"root_{field_name}": existing.get(f"finalizer_root_{field_name}")
@@ -2397,26 +2279,20 @@ def _validate_reused_finalizer_root(
     """Accept legacy absence or prove one sealed packed finalizer root."""
 
     from process.ptg_parts.ptg2_v4_finalizer_maps import (
-        FinalizerMapError,
         PTG2_V4_FINALIZER_MAP_MANIFEST_KEY,
+        FinalizerMapError,
         _validated_root,
     )
 
     serving_index = manifest.get("serving_index")
-    manifest_present = isinstance(serving_index, Mapping) and (
-        PTG2_V4_FINALIZER_MAP_MANIFEST_KEY in serving_index
-    )
+    manifest_present = isinstance(serving_index, Mapping) and (PTG2_V4_FINALIZER_MAP_MANIFEST_KEY in serving_index)
     root_present = bool(existing.get("finalizer_root_present"))
     if not manifest_present and not root_present:
         return
     if manifest_present != root_present:
-        raise RuntimeError(
-            "sealed PTG V4 finalizer root and manifest must appear together"
-        )
+        raise RuntimeError("sealed PTG V4 finalizer root and manifest must appear together")
     if bool(existing.get("finalizer_relational_mapping_present")):
-        raise RuntimeError(
-            "sealed PTG V4 finalizer root has mixed relational mappings"
-        )
+        raise RuntimeError("sealed PTG V4 finalizer root has mixed relational mappings")
     finalizer_manifest = serving_index.get(PTG2_V4_FINALIZER_MAP_MANIFEST_KEY)
     if not isinstance(finalizer_manifest, Mapping):
         raise RuntimeError("sealed PTG V4 finalizer manifest is not an object")
@@ -2455,16 +2331,27 @@ async def _touch_sealed_reservation(
 async def _existing_v4_reservation(
     session: Any,
     *,
+    schema_name: str,
     schema: str,
+    fingerprint: bytes,
     existing: Mapping[str, Any],
     build_token: str,
 ) -> SharedLayoutReservation | None:
-    if (
-        existing.get("state") == "sealed"
-        and existing.get("generation") == PTG2_V4_SHARED_GENERATION
-    ):
+    if existing.get("state") == "sealed" and existing.get("generation") == PTG2_V4_SHARED_GENERATION:
         manifest = _validate_sealed_reservation(existing)
         snapshot_key = int(existing["snapshot_key"])
+        from process.ptg_parts.ptg2_shared_audit import (
+            is_reusable_layout_audit_valid,
+        )
+
+        if not await is_reusable_layout_audit_valid(
+            session,
+            schema_name=schema_name,
+            snapshot_key=snapshot_key,
+            layout_manifest=manifest,
+            semantic_fingerprint=fingerprint,
+        ):
+            return None
         await _touch_sealed_reservation(
             session,
             schema=schema,
@@ -2547,7 +2434,9 @@ async def reserve_v4_shared_layout(
     if existing is not None:
         existing_reservation = await _existing_v4_reservation(
             session,
+            schema_name=schema_name,
             schema=schema,
+            fingerprint=fingerprint,
             existing=existing,
             build_token=build_token,
         )
@@ -2615,7 +2504,9 @@ async def lock_v4_layout_map_write(
     """Fence V4 map writes to the caller's building generation."""
 
     await acquire_ptg2_source_lifecycle_lock(
-        session, source_key=f"layout_{build_token}", statement_timeout="0",
+        session,
+        source_key=f"layout_{build_token}",
+        statement_timeout="0",
     )
     schema = _quote_ident(schema_name)
     ownership_result = await session.execute(
@@ -2691,9 +2582,14 @@ async def publish_v4_npi_dictionary(
     if batch_rows <= 0:
         raise ValueError("PTG V4 NPI dictionary batch size must be positive")
     count = await publish_snapshot_records(
-        session, schema_name=schema_name, table=PTG2_V4_NPI_TABLE,
-        snapshot_key=snapshot_key, build_token=build_token,
-        columns=('npi_key', 'npi'), entries=entries, batch_rows=batch_rows,
+        session,
+        schema_name=schema_name,
+        table=PTG2_V4_NPI_TABLE,
+        snapshot_key=snapshot_key,
+        build_token=build_token,
+        columns=("npi_key", "npi"),
+        entries=entries,
+        batch_rows=batch_rows,
     )
     return V4NPIDictionaryPublication(row_count=count)
 
@@ -2702,9 +2598,7 @@ def _validated_v4_name(value: Any, *, field_name: str, max_bytes: int) -> str:
     normalized = str(value or "")
     encoded = normalized.encode("utf-8")
     if not encoded or len(encoded) > max_bytes:
-        raise ValueError(
-            f"PTG V4 {field_name} must contain 1 to {max_bytes} UTF-8 bytes"
-        )
+        raise ValueError(f"PTG V4 {field_name} must contain 1 to {max_bytes} UTF-8 bytes")
     return normalized
 
 
@@ -2721,9 +2615,14 @@ async def publish_v4_provider_components(
     if batch_rows <= 0:
         raise ValueError("PTG V4 component batch size must be positive")
     count = await publish_snapshot_records(
-        session, schema_name=schema_name, table=PTG2_V4_COMPONENT_TABLE,
-        snapshot_key=snapshot_key, build_token=build_token,
-        columns=('component_key', 'component_global_id_128'), entries=entries, batch_rows=batch_rows,
+        session,
+        schema_name=schema_name,
+        table=PTG2_V4_COMPONENT_TABLE,
+        snapshot_key=snapshot_key,
+        build_token=build_token,
+        columns=("component_key", "component_global_id_128"),
+        entries=entries,
+        batch_rows=batch_rows,
     )
     return V4MetadataTablePublication(row_count=count)
 
@@ -2741,18 +2640,21 @@ async def publish_v4_patterns(
     if batch_rows <= 0:
         raise ValueError("PTG V4 pattern batch size must be positive")
     count = await publish_snapshot_records(
-        session, schema_name=schema_name, table=PTG2_V4_PATTERN_TABLE,
-        snapshot_key=snapshot_key, build_token=build_token,
-        columns=('pattern_key', 'pattern_digest', 'set_count'), entries=entries, batch_rows=batch_rows,
+        session,
+        schema_name=schema_name,
+        table=PTG2_V4_PATTERN_TABLE,
+        snapshot_key=snapshot_key,
+        build_token=build_token,
+        columns=("pattern_key", "pattern_digest", "set_count"),
+        entries=entries,
+        batch_rows=batch_rows,
     )
     return V4MetadataTablePublication(row_count=count)
 
 
 def _relation_manifest_row(raw_entry: Mapping[str, Any]) -> dict[str, Any]:
     relation_row_by_field = {
-        "relation": _validated_v4_name(
-            raw_entry["relation"], field_name="relation", max_bytes=32
-        ),
+        "relation": _validated_v4_name(raw_entry["relation"], field_name="relation", max_bytes=32),
         "member_object_kind": _validated_v4_name(
             raw_entry["member_object_kind"],
             field_name="member object kind",
@@ -2773,8 +2675,7 @@ def _relation_manifest_row(raw_entry: Mapping[str, Any]) -> dict[str, Any]:
         "locator_owner_span": int(raw_entry["locator_owner_span"]),
     }
     if (
-        relation_row_by_field["member_object_kind"]
-        == relation_row_by_field["locator_object_kind"]
+        relation_row_by_field["member_object_kind"] == relation_row_by_field["locator_object_kind"]
         or min(
             relation_row_by_field["owner_base"],
             relation_row_by_field["owner_count"],
@@ -2789,8 +2690,7 @@ def _relation_manifest_row(raw_entry: Mapping[str, Any]) -> dict[str, Any]:
             relation_row_by_field["locator_owner_span"],
         )
         <= 0
-        or relation_row_by_field["vector_member_count"]
-        > relation_row_by_field["logical_member_count"]
+        or relation_row_by_field["vector_member_count"] > relation_row_by_field["logical_member_count"]
     ):
         raise ValueError("PTG V4 relation manifest has invalid page metadata")
     return relation_row_by_field
@@ -2841,10 +2741,7 @@ async def _insert_relation_rows(
                 ON CONFLICT (snapshot_key, relation) DO NOTHING
                 """
             ),
-            [
-                {"snapshot_key": int(snapshot_key), **relation_row}
-                for relation_row in pending_rows
-            ],
+            [{"snapshot_key": int(snapshot_key), **relation_row} for relation_row in pending_rows],
         )
 
 
@@ -2883,8 +2780,7 @@ async def _load_relation_rows(
         "locator_owner_span",
     )
     observed_rows = [
-        {field_name: _row_mapping(stored_row)[field_name] for field_name in field_names}
-        for stored_row in stored_result
+        {field_name: _row_mapping(stored_row)[field_name] for field_name in field_names} for stored_row in stored_result
     ]
     return [
         {
@@ -2950,9 +2846,22 @@ async def publish_v4_heavy_owners(
     if batch_rows <= 0:
         raise ValueError("PTG V4 heavy-owner batch size must be positive")
     count = await publish_snapshot_records(
-        session, schema_name=schema_name, table=PTG2_V4_HEAVY_OWNER_TABLE,
-        snapshot_key=snapshot_key, build_token=build_token,
-        columns=('relation', 'owner_key', 'object_kind', 'member_count', 'member_base', 'member_span', 'fragment_count'), entries=entries, batch_rows=batch_rows,
+        session,
+        schema_name=schema_name,
+        table=PTG2_V4_HEAVY_OWNER_TABLE,
+        snapshot_key=snapshot_key,
+        build_token=build_token,
+        columns=(
+            "relation",
+            "owner_key",
+            "object_kind",
+            "member_count",
+            "member_base",
+            "member_span",
+            "fragment_count",
+        ),
+        entries=entries,
+        batch_rows=batch_rows,
     )
     return V4MetadataTablePublication(row_count=count)
 
@@ -3010,13 +2919,8 @@ async def _initialize_v4_snapshot_map_root(
         "representation": normalized_representation,
         "projection_id_scope": PTG2_V4_PROJECTION_ID_SCOPE,
     }
-    if any(
-        root.get(field_name) != expected_value
-        for field_name, expected_value in expected_by_field.items()
-    ):
-        raise RuntimeError(
-            "PTG V4 snapshot map root conflicts with the requested layout"
-        )
+    if any(root.get(field_name) != expected_value for field_name, expected_value in expected_by_field.items()):
+        raise RuntimeError("PTG V4 snapshot map root conflicts with the requested layout")
 
 
 def _target_metadata_by_hash(
@@ -3082,16 +2986,31 @@ async def _copy_v4_map_batch(session, *, schema_name, packs):
     schema = _quote_ident(schema_name)
     driver = await candidate_driver(session)
     await session.execute(text("TRUNCATE pg_temp.ptg_map_blocks, pg_temp.ptg_map_targets"))
-    block_columns = ("block_hash", "format_version", "object_kind", "codec", "entry_count",
-                     "raw_byte_count", "stored_byte_count", "payload")
+    block_columns = (
+        "block_hash",
+        "format_version",
+        "object_kind",
+        "codec",
+        "entry_count",
+        "raw_byte_count",
+        "stored_byte_count",
+        "payload",
+    )
     blocks = [pack.map_block for pack in packs]
-    await driver.copy_records_to_table("ptg_map_blocks", schema_name="pg_temp", columns=block_columns,
-        records=[tuple(getattr(block, name) for name in block_columns) for block in blocks])
-    target_metadata_rows = [(block_hash, *metadata) for pack in packs
-               for block_hash, metadata in _target_metadata_by_hash(pack).items()]
-    await driver.copy_records_to_table("ptg_map_targets", schema_name="pg_temp",
-        columns=block_columns[:-1], records=target_metadata_rows)
-    missing = await session.scalar(text(f"""
+    await driver.copy_records_to_table(
+        "ptg_map_blocks",
+        schema_name="pg_temp",
+        columns=block_columns,
+        records=[tuple(getattr(block, name) for name in block_columns) for block in blocks],
+    )
+    target_metadata_rows = [
+        (block_hash, *metadata) for pack in packs for block_hash, metadata in _target_metadata_by_hash(pack).items()
+    ]
+    await driver.copy_records_to_table(
+        "ptg_map_targets", schema_name="pg_temp", columns=block_columns[:-1], records=target_metadata_rows
+    )
+    missing = await session.scalar(
+        text(f"""
         WITH locked AS MATERIALIZED (
             SELECT b.* FROM {schema}.ptg2_v3_block b
              WHERE b.block_hash IN(SELECT block_hash FROM pg_temp.ptg_map_targets)
@@ -3101,20 +3020,61 @@ async def _copy_v4_map_batch(session, *, schema_name, packs):
           WHERE b.block_hash IS NULL OR
             ROW(b.format_version,b.object_kind,b.codec,b.entry_count,b.raw_byte_count,b.stored_byte_count)
             IS DISTINCT FROM ROW(t.format_version,t.object_kind,t.codec,t.entry_count,t.raw_byte_count,t.stored_byte_count))
-    """))
+    """)
+    )
     if missing:
         raise RuntimeError("PTG V4 map pack could not resolve every target CAS block")
     columns = ", ".join(block_columns)
-    await session.execute(text(f"""INSERT INTO {schema}.ptg2_v3_block ({columns},created_at)
-        SELECT DISTINCT {columns},transaction_timestamp() FROM pg_temp.ptg_map_blocks ON CONFLICT(block_hash) DO NOTHING"""))
-    changed = await session.scalar(text(f"""SELECT EXISTS(
+    await session.execute(
+        text(f"""INSERT INTO {schema}.ptg2_v3_block ({columns},created_at)
+        SELECT DISTINCT {columns},transaction_timestamp() FROM pg_temp.ptg_map_blocks ON CONFLICT(block_hash) DO NOTHING""")
+    )
+    changed = await session.scalar(
+        text(f"""SELECT EXISTS(
         SELECT 1 FROM pg_temp.ptg_map_blocks t JOIN {schema}.ptg2_v3_block b USING(block_hash)
         WHERE ROW(b.format_version,b.object_kind,b.codec,b.entry_count,b.raw_byte_count,b.stored_byte_count,b.payload)
-        IS DISTINCT FROM ROW(t.format_version,t.object_kind,t.codec,t.entry_count,t.raw_byte_count,t.stored_byte_count,t.payload))"""))
+        IS DISTINCT FROM ROW(t.format_version,t.object_kind,t.codec,t.entry_count,t.raw_byte_count,t.stored_byte_count,t.payload))""")
+    )
     if changed:
         raise RuntimeError("PTG V4 map block conflicts with stored CAS metadata")
-    await session.execute(text(f"""DELETE FROM {schema}.ptg2_v3_gc_candidate
-        WHERE block_hash IN(SELECT block_hash FROM pg_temp.ptg_map_targets UNION SELECT block_hash FROM pg_temp.ptg_map_blocks)"""))
+    await session.execute(
+        text(f"""DELETE FROM {schema}.ptg2_v3_gc_candidate
+        WHERE block_hash IN(SELECT block_hash FROM pg_temp.ptg_map_targets UNION SELECT block_hash FROM pg_temp.ptg_map_blocks)""")
+    )
+
+
+async def _create_temp_map_stages(session: Any, quoted_schema: str) -> None:
+    """Create transaction-scoped temporary staging tables for V4 map pack publication."""
+
+    await session.execute(
+        text(f"""CREATE TEMP TABLE ptg_map_blocks ON COMMIT DROP AS
+        SELECT block_hash,format_version,object_kind,codec,entry_count,raw_byte_count,stored_byte_count,payload
+          FROM {quoted_schema}.ptg2_v3_block WITH NO DATA""")
+    )
+    await session.execute(text("CREATE TEMP TABLE ptg_map_targets (LIKE pg_temp.ptg_map_blocks) ON COMMIT DROP"))
+
+
+async def _flush_pending_v4_map_packs(
+    session: Any,
+    driver: Any,
+    candidate: Any,
+    *,
+    schema_name: str,
+    snapshot_key: int,
+    pending_packs: list[Any],
+) -> None:
+    """Write the bounded CAS receipt group and its candidate map rows."""
+
+    await _copy_v4_map_batch(session, schema_name=schema_name, packs=pending_packs)
+    pack_rows = [_map_pack_row(pack, int(snapshot_key)) for pack in pending_packs]
+    column_names = tuple(pack_rows[0])
+    await driver.copy_records_to_table(
+        candidate,
+        schema_name=schema_name,
+        columns=column_names,
+        records=[tuple(pack_row[col_name] for col_name in column_names) for pack_row in pack_rows],
+    )
+    pending_packs.clear()
 
 
 async def publish_v4_snapshot_maps(
@@ -3129,34 +3089,31 @@ async def publish_v4_snapshot_maps(
     progress_callback: Callable[[str, int], None] | None = None,
 ) -> V4SnapshotMapSummary:
     """COPY isolated maps, validate complete sets, then attach completed indexes."""
-    await lock_v4_shared_layout_for_map_write(session, schema_name=schema_name,
-        snapshot_key=int(snapshot_key), build_token=build_token)
-    await _initialize_v4_snapshot_map_root(session, schema_name=schema_name,
-        snapshot_key=int(snapshot_key), representation=representation)
-    candidate = await begin_snapshot_candidate(session, schema_name,
-        "ptg2_v4_snapshot_map_pack", int(snapshot_key), build_token)
-    schema = _quote_ident(schema_name)
-    await session.execute(text(f"""CREATE TEMP TABLE ptg_map_blocks ON COMMIT DROP AS
-        SELECT block_hash,format_version,object_kind,codec,entry_count,raw_byte_count,stored_byte_count,payload
-          FROM {schema}.ptg2_v3_block WITH NO DATA"""))
-    await session.execute(text("CREATE TEMP TABLE ptg_map_targets (LIKE pg_temp.ptg_map_blocks) ON COMMIT DROP"))
+    await lock_v4_shared_layout_for_map_write(
+        session, schema_name=schema_name, snapshot_key=int(snapshot_key), build_token=build_token
+    )
+    await _initialize_v4_snapshot_map_root(
+        session, schema_name=schema_name, snapshot_key=int(snapshot_key), representation=representation
+    )
+    candidate = await begin_snapshot_candidate(
+        session, schema_name, "ptg2_v4_snapshot_map_pack", int(snapshot_key), build_token
+    )
+    await _create_temp_map_stages(session, _quote_ident(schema_name))
     driver = await candidate_driver(session)
     accumulator = _V4SnapshotMapSummaryAccumulator()
-    pending_packs = []
+    pending_packs: list[Any] = []
     pending_packs_bytes = 0
-
-    async def flush():
-        """Write the bounded CAS receipt group and its candidate map rows."""
-        await _copy_v4_map_batch(session, schema_name=schema_name, packs=pending_packs)
-        rows = [_map_pack_row(pack, int(snapshot_key)) for pack in pending_packs]
-        fields = tuple(rows[0])
-        await driver.copy_records_to_table(candidate, schema_name=schema_name, columns=fields,
-            records=[tuple(row[name] for name in fields) for row in rows])
-        pending_packs.clear()
 
     for pack in iter_v4_snapshot_map_packs(references, max_coordinates_per_pack=max_coordinates_per_pack):
         if pending_packs and pending_packs_bytes + pack.map_block.stored_byte_count > 4 * 1024 * 1024:
-            await flush()
+            await _flush_pending_v4_map_packs(
+                session,
+                driver,
+                candidate,
+                schema_name=schema_name,
+                snapshot_key=int(snapshot_key),
+                pending_packs=pending_packs,
+            )
             pending_packs_bytes = 0
         pending_packs.append(pack)
         pending_packs_bytes += pack.map_block.stored_byte_count
@@ -3165,7 +3122,14 @@ async def publish_v4_snapshot_maps(
             progress_callback("map_packs", 1)
             progress_callback("map_coordinates", len(pack.references))
     if pending_packs:
-        await flush()
+        await _flush_pending_v4_map_packs(
+            session,
+            driver,
+            candidate,
+            schema_name=schema_name,
+            snapshot_key=int(snapshot_key),
+            pending_packs=pending_packs,
+        )
     summary = accumulator.finish()
     await finish_snapshot_candidate(session, schema_name, candidate, summary.map_pack_count)
     await session.execute(text("DROP TABLE pg_temp.ptg_map_blocks, pg_temp.ptg_map_targets"))
@@ -3179,10 +3143,7 @@ def _v4_seal_options(
     progress_callback = options_by_name.pop("progress_callback", None)
     if options_by_name:
         unexpected_name = sorted(options_by_name)[0]
-        raise TypeError(
-            "seal_v4_shared_layout() got an unexpected keyword argument "
-            f"'{unexpected_name}'"
-        )
+        raise TypeError(f"seal_v4_shared_layout() got an unexpected keyword argument '{unexpected_name}'")
     return int(summary_batch_rows), progress_callback
 
 
@@ -3247,11 +3208,7 @@ async def _summarize_v4_seal_state(
     summary_batch_rows: int,
     progress_callback: Callable[[str, int], None] | None,
 ) -> tuple[V4SnapshotMapSummary, V4SnapshotMetadataSummary]:
-    progress_options = (
-        {"progress_callback": progress_callback}
-        if progress_callback is not None
-        else {}
-    )
+    progress_options = {"progress_callback": progress_callback} if progress_callback is not None else {}
     observed_summary = await summarize_persisted_v4_snapshot_maps(
         session,
         schema_name=schema_name,
@@ -3278,32 +3235,37 @@ async def _summarize_v4_seal_state(
 def _v4_root_completion_values(snapshot_key, representation, summary, metadata):
     """Use identical native values for isolated proof and the metadata transition."""
     return {
-            "snapshot_key": snapshot_key,
-            "map_digest": summary.map_digest,
-            "object_kind_count": summary.object_kind_count,
-            "map_pack_count": summary.map_pack_count,
-            "coordinate_count": summary.coordinate_count,
-            "entry_count": summary.entry_count,
-            "logical_byte_count": summary.logical_byte_count,
-            "stored_map_byte_count": summary.stored_map_byte_count,
-            "npi_count": metadata.npi_count,
-            "component_count": metadata.component_count,
-            "pattern_count": metadata.pattern_count,
-            "relation_count": metadata.relation_count,
-            "heavy_owner_count": metadata.heavy_owner_count,
-            "completed_at": _utcnow(),
-            "format_version": PTG2_V4_MAP_FORMAT_VERSION,
-            "map_format": PTG2_V4_MAP_FORMAT,
-            "representation": representation,
-            "projection_id_scope": PTG2_V4_PROJECTION_ID_SCOPE,
-        }
+        "snapshot_key": snapshot_key,
+        "map_digest": summary.map_digest,
+        "object_kind_count": summary.object_kind_count,
+        "map_pack_count": summary.map_pack_count,
+        "coordinate_count": summary.coordinate_count,
+        "entry_count": summary.entry_count,
+        "logical_byte_count": summary.logical_byte_count,
+        "stored_map_byte_count": summary.stored_map_byte_count,
+        "npi_count": metadata.npi_count,
+        "component_count": metadata.component_count,
+        "pattern_count": metadata.pattern_count,
+        "relation_count": metadata.relation_count,
+        "heavy_owner_count": metadata.heavy_owner_count,
+        "completed_at": _utcnow(),
+        "format_version": PTG2_V4_MAP_FORMAT_VERSION,
+        "map_format": PTG2_V4_MAP_FORMAT,
+        "representation": representation,
+        "projection_id_scope": PTG2_V4_PROJECTION_ID_SCOPE,
+    }
 
 
 async def _prepare_root_completion(session, schema, build_token, parameters_by_name):
     """Validate explicit root values against the authenticated frozen family."""
     root_by_field = {
-        field_name: ("\\x" + field_value.hex() if isinstance(field_value, bytes)
-                     else field_value.isoformat() if isinstance(field_value, datetime) else field_value)
+        field_name: (
+            "\\x" + field_value.hex()
+            if isinstance(field_value, bytes)
+            else field_value.isoformat()
+            if isinstance(field_value, datetime)
+            else field_value
+        )
         for field_name, field_value in parameters_by_name.items()
     }
     root_by_field["state"] = "complete"
@@ -3443,17 +3405,14 @@ def _validate_reusable_v4_layout(
     observed_summary: V4SnapshotMapSummary,
     observed_metadata: V4SnapshotMetadataSummary,
 ) -> None:
-    reusable_manifest, reusable_summary, reusable_metadata = _sealed_root_summaries(
-        reusable
-    )
+    reusable_manifest, reusable_summary, reusable_metadata = _sealed_root_summaries(reusable)
     if (
         reusable.get("root_state") != "complete"
         or int(reusable.get("root_format_version") or -1) != PTG2_V4_MAP_FORMAT_VERSION
         or reusable.get("map_format") != PTG2_V4_MAP_FORMAT
         or reusable.get("representation") != representation
         or reusable.get("projection_id_scope") != PTG2_V4_PROJECTION_ID_SCOPE
-        or int(reusable.get("object_kind_count") or 0)
-        != observed_summary.object_kind_count
+        or int(reusable.get("object_kind_count") or 0) != observed_summary.object_kind_count
         or reusable_metadata != observed_metadata
     ):
         raise RuntimeError("reusable PTG V4 layout root is incompatible")
@@ -3669,11 +3628,7 @@ def _tax_identity_source_seal_metadata(
     layout_manifest: Mapping[str, Any],
 ) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
     serving_index = layout_manifest.get("serving_index")
-    provider_graph = (
-        serving_index.get("provider_graph")
-        if isinstance(serving_index, Mapping)
-        else None
-    )
+    provider_graph = serving_index.get("provider_graph") if isinstance(serving_index, Mapping) else None
     if not isinstance(provider_graph, Mapping):
         return None
     if "provider_tax_identity_source" not in provider_graph:
@@ -3711,6 +3666,19 @@ async def _reuse_v4_layout_if_available(
         observed_metadata=state.metadata,
     )
     reusable_snapshot_key = int(reusable["snapshot_key"])
+    from process.ptg_parts.ptg2_shared_audit import (
+        is_reusable_layout_audit_valid,
+    )
+
+    reusable_manifest = reusable.get("layout_manifest")
+    if isinstance(reusable_manifest, Mapping) and callable(getattr(session, "execute", None)):
+        if not await is_reusable_layout_audit_valid(
+            session,
+            schema_name=state.schema_name,
+            snapshot_key=reusable_snapshot_key,
+            layout_manifest=reusable_manifest,
+        ):
+            return None
     await _refresh_reusable_v4_layout(
         session,
         schema=state.schema,
@@ -3810,9 +3778,7 @@ async def _seal_and_publish_v4_layout(
             layout_manifest=state.sealed_manifest,
         )
     except FinalizerMapError as exc:
-        raise RuntimeError(
-            "PTG V4 finalizer root could not be authenticated during seal"
-        ) from exc
+        raise RuntimeError("PTG V4 finalizer root could not be authenticated during seal") from exc
     canonical_snapshot_key = await publish_layout_fingerprint(
         session,
         schema_name=state.schema_name,
@@ -3890,9 +3856,7 @@ async def bind_snapshot_to_v4_layout(
         {"snapshot_id": str(snapshot_id)},
     )
     existing_snapshot_key = existing_result.scalar()
-    if existing_snapshot_key is not None and int(existing_snapshot_key) == int(
-        snapshot_key
-    ):
+    if existing_snapshot_key is not None and int(existing_snapshot_key) == int(snapshot_key):
         return
     raise RuntimeError("logical PTG snapshot is not bindable to the sealed V4 layout")
 

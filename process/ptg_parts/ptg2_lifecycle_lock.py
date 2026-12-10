@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import random
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Awaitable, Callable, TypeVar
 
 from sqlalchemy import text
 
@@ -14,7 +17,11 @@ PTG2_SOURCE_POINTER_GC_LOCK_KEY = "ptg2_source_pointer_gc_v1"
 PTG2_SOURCE_LIFECYCLE_LOCK_NAMESPACE = "ptg2_source_lifecycle_v2"
 PTG2_LIFECYCLE_LOCK_TIMEOUT = "500ms"
 PTG2_LIFECYCLE_STATEMENT_TIMEOUT = "5s"
+PTG2_LIFECYCLE_RETRY_ATTEMPTS = 8
+PTG2_LIFECYCLE_RETRY_BASE_SECONDS = 0.15
+PTG2_LIFECYCLE_RETRY_MAX_DELAY_SECONDS = 1.0
 _RETRYABLE_SQLSTATES = frozenset({"55P03", "57014"})
+_T = TypeVar("_T")
 
 
 class PTG2LifecycleLockDeferred(RuntimeError):
@@ -164,9 +171,88 @@ async def acquire_ptg2_lifecycle_lock(
         raise PTG2LifecycleLockDeferred("PTG global garbage-collection fence is busy; retry") from exc
 
 
+def _lifecycle_retry_int(name: str, default: int) -> int:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    try:
+        parsed = int(str(raw_value).strip())
+    except ValueError:
+        return default
+    return min(max(parsed, 1), 32)
+
+
+def _lifecycle_retry_float(name: str, default: float) -> float:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    try:
+        parsed = float(str(raw_value).strip())
+    except ValueError:
+        return default
+    return parsed if 0 < parsed < 60 else default
+
+
+async def run_with_ptg2_lifecycle_retry(
+    operation: Callable[[], Awaitable[_T]],
+    *,
+    max_attempts: int | None = None,
+    base_delay_seconds: float | None = None,
+    max_delay_seconds: float | None = None,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> _T:
+    """Retry a short lifecycle-fenced transaction with jittered backoff outside locks."""
+
+    attempts = (
+        min(max(int(max_attempts), 1), 32)
+        if max_attempts is not None
+        else _lifecycle_retry_int(
+            "HLTHPRT_PTG2_LIFECYCLE_LOCK_RETRY_ATTEMPTS",
+            PTG2_LIFECYCLE_RETRY_ATTEMPTS,
+        )
+    )
+    base_delay = (
+        float(base_delay_seconds)
+        if base_delay_seconds is not None
+        else _lifecycle_retry_float(
+            "HLTHPRT_PTG2_LIFECYCLE_LOCK_RETRY_BASE_SECONDS",
+            PTG2_LIFECYCLE_RETRY_BASE_SECONDS,
+        )
+    )
+    max_delay = (
+        float(max_delay_seconds)
+        if max_delay_seconds is not None
+        else _lifecycle_retry_float(
+            "HLTHPRT_PTG2_LIFECYCLE_LOCK_RETRY_MAX_DELAY_SECONDS",
+            PTG2_LIFECYCLE_RETRY_MAX_DELAY_SECONDS,
+        )
+    )
+    for attempt in range(attempts):
+        try:
+            return await operation()
+        except Exception as exc:
+            if isinstance(exc, PTG2LifecycleLockDeferred):
+                deferred_error = exc
+            elif is_retryable_lifecycle_database_error(exc):
+                deferred_error = PTG2LifecycleLockDeferred(
+                    "PTG lifecycle transaction encountered a retryable lock or statement timeout; retry"
+                )
+            else:
+                raise
+            if attempt + 1 >= attempts:
+                raise deferred_error from (None if deferred_error is exc else exc)
+            capped = min(max_delay, base_delay * (1.6**attempt))
+            jittered_delay = capped * (0.5 + 0.5 * random.random())
+            await sleep(jittered_delay)
+    raise AssertionError("unreachable")
+
+
 __all__ = [
     "PTG2LifecycleLockDeferred",
     "PTG2_LIFECYCLE_LOCK_TIMEOUT",
+    "PTG2_LIFECYCLE_RETRY_ATTEMPTS",
+    "PTG2_LIFECYCLE_RETRY_BASE_SECONDS",
+    "PTG2_LIFECYCLE_RETRY_MAX_DELAY_SECONDS",
     "PTG2_LIFECYCLE_STATEMENT_TIMEOUT",
     "PTG2_SOURCE_LIFECYCLE_LOCK_NAMESPACE",
     "PTG2_SOURCE_POINTER_GC_LOCK_KEY",
@@ -176,4 +262,5 @@ __all__ = [
     "is_retryable_lifecycle_database_error",
     "lifecycle_database_sqlstate",
     "ptg2_lifecycle_transaction",
+    "run_with_ptg2_lifecycle_retry",
 ]

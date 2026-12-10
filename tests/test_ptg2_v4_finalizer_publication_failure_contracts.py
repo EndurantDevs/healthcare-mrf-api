@@ -22,6 +22,7 @@ from process.ptg_parts.ptg2_v4_finalizer_map_sidecars import (
 )
 from tests.test_ptg2_v4_finalizer_publish import _artifact, _receipt, _sidecars
 
+
 @pytest.mark.parametrize(
     ("case", "message"),
     (
@@ -84,9 +85,7 @@ def test_combined_publication_rejects_incomplete_native_receipt(
                 replace(
                     second,
                     object_kinds=kinds,
-                    kind_digests=tuple(
-                        item for item in second.kind_digests if item[0] in kinds
-                    ),
+                    kind_digests=tuple(item for item in second.kind_digests if item[0] in kinds),
                 ),
             ),
         )
@@ -108,6 +107,7 @@ async def test_binary_copy_rejects_pre_copy_drift_or_missing_driver(
         artifact = replace(artifact, byte_count=artifact.byte_count + 1)
         message = "byte count changed"
     else:
+
         class Acquire:
             async def __aenter__(self):
                 return SimpleNamespace(raw_connection=object())
@@ -170,14 +170,12 @@ async def test_attach_rejects_count_or_gc_candidate_drift(
     case: str,
 ) -> None:
     publication = publish._combined_publication(_receipt(tmp_path))
-    responses = [None, None, None]
+    responses = [None, None]
     if case == "counts":
         responses.append(_One(0, 0))
         message = "attach counts changed"
     else:
-        responses.extend(
-            (_One(publication.map_pack_count, publication.unique_block_count), None, _One(1))
-        )
+        responses.extend((_One(publication.map_pack_count, 0), None, _One(1)))
         message = "GC candidates remain attached"
     with pytest.raises(RuntimeError, match=message):
         await publish._attach_rows(
