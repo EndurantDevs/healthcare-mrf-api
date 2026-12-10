@@ -77,7 +77,7 @@ def test_alliance_preserves_exact_site_and_membership():
     }
     assert "address_line2" not in memberships[2]
     assert memberships[3]["provider_type"] == "facility"
-    assert memberships[3]["organization_name"] == "Example Clinic"
+    assert memberships[3]["organization_name"] == "Example Medical Group"
 
 
 def test_alliance_filters_suppressed_terminated_and_excluded_entries():
@@ -85,13 +85,26 @@ def test_alliance_filters_suppressed_terminated_and_excluded_entries():
         "101,30003,8007,AllianceComprehensive\n"
         "101,30003,8008,AllianceComprehensive\n"
         "101,30003,8009,AllianceComprehensive\n"
-        "101,30003,8011,\n",
+        "101,30003,8011,\n"
+        "101,30003,8012,AllianceComprehensive\n",
         {"NOPUBLISH": "T"},
         {"PHYSNUM": "8008", "DOC_TERM": "12/06/2026"},
         {"PHYSNUM": "8009", "GRP_EFF": "01/01/2027"},
         {"PHYSNUM": "8011", "DOC_NPI": ""},
+        {"PHYSNUM": "8012", "DOC_EFF": "12/01/2026", "DOC_TERM": "11/30/2026"},
     )
     assert memberships == []
+
+
+def test_alliance_hides_a_practitioner_only_at_unpublished_sites():
+    memberships = _read_roster(
+        "101,30003,8007,AllianceComprehensive\n101,30005,8007,\n",
+        {},
+        {"ADDRNUM": "30004", "NOPUBLISH": "T"},
+        {"ADDRNUM": "30005"},
+        {"ADDRNUM": "30005", "NOPUBLISH": "T"},
+    )
+    assert [entry["site_id"] for entry in memberships] == ["101-30003"]
 
 
 @pytest.mark.parametrize(
@@ -109,7 +122,7 @@ def test_alliance_filters_suppressed_terminated_and_excluded_entries():
         ("101,30003,8007,AllianceComprehensive\n", ({"NOPUBLISH": "?"},), "invalid NOPUBLISH"),
         (
             "101,30003,8007,AllianceComprehensive\n",
-            ({}, {"ADDRNUM": "30004", "NOPUBLISH": "T"}),
+            ({}, {"NOPUBLISH": "T"}),
             "conflicting NOPUBLISH",
         ),
         (

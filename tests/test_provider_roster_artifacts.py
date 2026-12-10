@@ -65,3 +65,21 @@ def test_authorized_roster_preparation_leaves_no_candidate_on_scope_mismatch(tmp
             ]
         )
     assert set(tmp_path.iterdir()) == {source}
+
+
+def test_alliance_preparation_reads_the_publisher_encoding(tmp_path):
+    demographics = tmp_path / "demographics.csv"
+    demographics.write_bytes(
+        b"PROVNUM,GROUPNAME,GRP_NPI,GRP_EFF,GRP_TERM,ADDRNUM,CLINICNAME,ADDR1,ADDR2,CITY,STATE,ZIP,"
+        b"PHYSNUM,DOC_LNAME,DOC_FNAME,DOC_NPI,DOC_EFF,DOC_TERM,NOPUBLISH\n"
+        b"101,Children\x92s Example Group,1234567893,01/01/2025,,30003,,1 Test Ave,,Test City,WI,53700,0,,,,,,F\n"
+    )
+    approvals = tmp_path / "approvals.csv"
+    approvals.write_text("PROVNUM,ADDRNUM,PHYSNUM,NETWORK_CODE\n101,30003,0,AllianceComprehensive\n")
+    output = tmp_path / "prepared"
+    prepare_roster_from_args(
+        ["--snapshot-date", "2026-12-06", "--output", str(output), "alliance", str(demographics), str(approvals)]
+        + ["--network", "AllianceComprehensive", "Example Network"]
+    )
+    assert json.loads((output / "manifest.json").read_bytes())["source_id"] == "wps-alliance-roster-directory"
+    assert "Children\u2019s Example Group" in (output / "roster.csv").read_text(encoding="utf-8")
