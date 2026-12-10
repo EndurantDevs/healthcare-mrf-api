@@ -18,8 +18,10 @@ from process import ameritas_directory_capture as ameritas
 from process import apn_namci_directory_capture as apn_namci
 from process import beam_directory_capture as beam
 from process import canopy_dental_directory_capture as canopy_dental
+from process import careplus_dental_directory_capture as careplus_dental
 from process import cec_vision_directory_capture as cec_vision
 from process import cofinity_directory_capture as cofinity
+from process import community_health_options_directory_capture as community_health_options
 from process import davis_vision_directory_capture as davis_vision
 from process import eyemed_directory_capture as eyemed
 from process import first_health_directory_capture as first_health
@@ -2082,6 +2084,8 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         guardian,
         beam,
         ameritas,
+        careplus_dental,
+        community_health_options,
         davis_vision,
         sunlife_dental,
         superior_vision,
@@ -2112,6 +2116,8 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "guardian",
         "beam",
         "ameritas",
+        "careplus_dental",
+        "community_health_options",
         "davis_vision",
         "sunlife_dental",
         "superior_vision",
