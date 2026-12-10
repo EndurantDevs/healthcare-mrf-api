@@ -15,9 +15,10 @@ or bulk file.
 ## Acquisition
 
 1. **List offices by city.** A search returns at most 500 rows and matches the
-   start of the city name. The import asks for each letter and splits a full
-   window by the next character. Every row of a full window must appear again in
-   its split windows.
+   start of the city name. The import asks for each letter, also with a space in
+   front because some city names are published that way, and splits a full window
+   by the next character. Every row of a full window must appear again in its
+   split windows. An office with a mistyped ZIP code is kept without a ZIP code.
 2. **Check the list by state.** A second set of searches, one per U.S. state and
    territory, must return the same office ids. A state answer that reaches the
    500-row limit must be contained in the list. If the two lists disagree, the

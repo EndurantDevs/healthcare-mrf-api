@@ -47,7 +47,7 @@ class _Publisher:
         matches = [
             row
             for row, office in offices
-            if office.city.lower().startswith(city.lower())
+            if row[2].split("|")[1].lower().startswith(city.lower())
             and state in ("", office.listed_state)
             and not (city and office.office_id in self.unlisted_by_city)
         ]
@@ -66,10 +66,11 @@ class _Publisher:
 
 
 def test_parsers_accept_the_published_shape_and_reject_damaged_responses():
-    """Keep offices with a blank Puerto Rico state and refuse truncated or duplicated rows."""
+    """Keep offices with a blank Puerto Rico state or a mistyped ZIP and refuse truncated or duplicated rows."""
     published_rows = [
         _row(1, "L&#39;Anse", "MI", plus="All labs"),
         _row(2, "San Juan", "", postal_code="00920-1715"),
+        _row(3, "Example City", "IN", postal_code="416256"),
     ]
     rows_by_id = contract.parse_search(_jsonp(published_rows))
     first = contract.parse_office(rows_by_id[1])
@@ -77,6 +78,8 @@ def test_parsers_accept_the_published_shape_and_reject_damaged_responses():
     assert (first.city, first.state, first.is_plus, first.name) == ("L'Anse", "MI", True, "Example Eyecare 1")
     assert (second.city, second.listed_state, second.state, second.is_plus) == ("San Juan", "", "PR", False)
     assert second.postal_code == "00920-1715" and second.lines == ("2 Main St",)
+    mistyped = contract.parse_office(rows_by_id[3])
+    assert (mistyped.city, mistyped.state, mistyped.postal_code) == ("Example City", "IN", "")
 
     assert contract.parse_details(_jsonp({"Services": "2|3", "Doctors": [[7, "Ann  Example, O.D.", None]]})) == {
         "services": ["2", "3"],
@@ -97,10 +100,10 @@ def test_parsers_accept_the_published_shape_and_reject_damaged_responses():
 async def test_full_city_windows_are_split_and_checked_by_state(monkeypatch):
     """Find every office behind the row limit and fail when the state search knows an office we missed."""
     monkeypatch.setattr(capture_mod, "SERVER_MAX_ROWS", 3)
-    cities = ["Salina", "Seneca", "St. Marys", "Stafford", "Derby", "L'Anse"]
+    cities = ["Salina", "Seneca", "St. Marys", "Stafford", "Derby", "L'Anse", " Sedan"]
     rows = [_row(number, city, "KS" if number % 2 else "MI") for number, city in enumerate(cities, 1)]
     publisher = _Publisher(rows, row_limit=3)
-    assert (await capture_mod.list_offices(publisher)).keys() == set(range(1, 7))
+    assert (await capture_mod.list_offices(publisher)).keys() == set(range(1, 8))
 
     publisher.unlisted_by_city = {5}
     with pytest.raises(SourceError, match="state_check_mismatch"):

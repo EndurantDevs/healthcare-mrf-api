@@ -59,6 +59,8 @@ _PARSE_ATTEMPTS = 3
 _ENUMERATION_ATTEMPTS = 3
 _PROGRESS_INTERVAL_OFFICES = 250
 _NEXT_CITY_CHARACTERS = string.ascii_lowercase + "'.- "
+# The publisher matches city names as typed, and a few offices have a space before the city.
+_FIRST_CITY_PREFIXES = (*string.ascii_lowercase, *(" " + letter for letter in string.ascii_lowercase))
 
 __all__ = (
     "ADAPTER_ID",
@@ -195,7 +197,8 @@ async def _city_window(client, prefix):
     """Return every office whose city starts with the prefix, splitting a window that hits the row cap."""
     rows_by_id = await client.search(city=prefix)
     require(
-        all(parse_office(row).city.lower().startswith(prefix) for row in rows_by_id.values()), "city_window_mismatch"
+        all(parse_office(row).city.lower().startswith(prefix.lstrip()) for row in rows_by_id.values()),
+        "city_window_mismatch",
     )
     if len(rows_by_id) < SERVER_MAX_ROWS:
         return rows_by_id
@@ -214,7 +217,7 @@ async def _check_state(client, state, listed_ids):
 
 
 async def _list_offices(client):
-    windows = await _gather_cancelling(_city_window(client, letter) for letter in string.ascii_lowercase)
+    windows = await _gather_cancelling(_city_window(client, prefix) for prefix in _FIRST_CITY_PREFIXES)
     rows_by_id = {office_id: row for window in windows for office_id, row in window.items()}
     require(rows_by_id, "empty")
     ids_by_state = {state: set() for state in US_JURISDICTIONS}

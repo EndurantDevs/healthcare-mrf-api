@@ -25,7 +25,8 @@ GLASSES_SERVICE = "3"
 
 _CALLBACK = "cb"
 _JSONP_RE = re.compile(rf"\s*{_CALLBACK}\s*\((.*)\)\s*;?\s*", re.DOTALL)
-_CITY_STATE_ZIP_RE = re.compile(r"(?P<city>.*?),\s*(?P<state>[A-Z]{2})?\s*(?P<zip>\d{5}(?:-\d{4})?)?")
+_CITY_STATE_ZIP_RE = re.compile(r"(?P<city>.*?),\s*(?P<state>[A-Z]{2})?\s*(?P<zip>\S*)")
+_ZIP_RE = re.compile(r"\d{5}(?:-\d{4})?")
 _PUERTO_RICO_ZIP_PREFIXES = ("006", "007", "009")
 
 
@@ -112,7 +113,8 @@ def parse_office(office_row):
         lines=tuple(line for line in lines if line),
         city=place["city"],
         listed_state=place["state"] or "",
-        postal_code=place["zip"] or "",
+        # The publisher lists an occasional mistyped ZIP code; keep the office and leave its ZIP blank.
+        postal_code=place["zip"] if _ZIP_RE.fullmatch(place["zip"]) else "",
         phone=phone,
         is_plus=office_row[4] is not None,
         latitude=office_row[8],
