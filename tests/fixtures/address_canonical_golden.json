@@ -3795,11 +3795,11 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "equivalence_group": "joined-line-continuation",
-      "expected_identity_key": "v2|123mainstste200wwing|||TX|78701|US|street",
-      "expected_address_key": "7e1e19c9-203f-c2b4-1dcb-73a31603f88b",
-      "expected_premise_identity_key": "v2|123mainstste200wwing|||TX|78701|US|street",
-      "expected_premise_key": "7e1e19c9-203f-c2b4-1dcb-73a31603f88b"
+      "equivalence_group": "line2-name-after-unit",
+      "expected_identity_key": "v2|123mainst|ste200||TX|78701|US|street",
+      "expected_address_key": "5beb3cd6-cec3-639e-aa1a-99b699492a72",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
     },
     {
       "id": "joined-line-continuation-joined",
@@ -3809,7 +3809,6 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "equivalence_group": "joined-line-continuation",
       "expected_identity_key": "v2|123mainstste200wwing|||TX|78701|US|street",
       "expected_address_key": "7e1e19c9-203f-c2b4-1dcb-73a31603f88b",
       "expected_premise_identity_key": "v2|123mainstste200wwing|||TX|78701|US|street",
@@ -3981,10 +3980,10 @@
       "state": "TX",
       "zip": "75001",
       "country": "US",
-      "expected_identity_key": "v2|2241gearyblvdtrainingdept|||TX|75001|US|street",
-      "expected_address_key": "c1e5809a-25c5-fbba-c8ec-8deb73f9087a",
-      "expected_premise_identity_key": "v2|2241gearyblvdtrainingdept|||TX|75001|US|street",
-      "expected_premise_key": "c1e5809a-25c5-fbba-c8ec-8deb73f9087a"
+      "expected_identity_key": "v2|2241gearyblvd|||TX|75001|US|street",
+      "expected_address_key": "17501eed-54b6-04d0-97c2-4dc2ac9f6f9f",
+      "expected_premise_identity_key": "v2|2241gearyblvd|||TX|75001|US|street",
+      "expected_premise_key": "17501eed-54b6-04d0-97c2-4dc2ac9f6f9f"
     },
     {
       "id": "match-descriptor-target",
@@ -4245,6 +4244,738 @@
       "expected_address_key": "05edf90a-1341-c0e7-5790-c91d4b3b812c",
       "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
       "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-name-after-unit-2",
+      "first_line": "123 Main St",
+      "second_line": "Ste 200",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-after-unit",
+      "expected_identity_key": "v2|123mainst|ste200||TX|78701|US|street",
+      "expected_address_key": "5beb3cd6-cec3-639e-aa1a-99b699492a72",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
+    },
+    {
+      "id": "line2-name-after-unit-3",
+      "first_line": "123 Main St",
+      "second_line": "Example Tower, Suite 200",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-after-unit",
+      "expected_identity_key": "v2|123mainst|ste200||TX|78701|US|street",
+      "expected_address_key": "5beb3cd6-cec3-639e-aa1a-99b699492a72",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
+    },
+    {
+      "id": "line2-name-after-unit-4",
+      "first_line": "123 Main St",
+      "second_line": "Suite 200 Example Building",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-after-unit",
+      "expected_identity_key": "v2|123mainst|ste200||TX|78701|US|street",
+      "expected_address_key": "5beb3cd6-cec3-639e-aa1a-99b699492a72",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
+    },
+    {
+      "id": "line2-name-after-unit-5",
+      "first_line": "123 Main St Ste 200",
+      "second_line": "Attn: Billing Department",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-after-unit",
+      "expected_identity_key": "v2|123mainst|ste200||TX|78701|US|street",
+      "expected_address_key": "5beb3cd6-cec3-639e-aa1a-99b699492a72",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
+    },
+    {
+      "id": "line2-name-only-1",
+      "first_line": "500 Oak Ave SE",
+      "second_line": "Example Medical Group West",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-only",
+      "expected_identity_key": "v2|500oakavese|||TX|78701|US|street",
+      "expected_address_key": "c84b34c2-a1ab-44c0-b440-79fabbddc0bd",
+      "expected_premise_identity_key": "v2|500oakavese|||TX|78701|US|street",
+      "expected_premise_key": "c84b34c2-a1ab-44c0-b440-79fabbddc0bd"
+    },
+    {
+      "id": "line2-name-only-2",
+      "first_line": "500 Oak Ave SE",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-only",
+      "expected_identity_key": "v2|500oakavese|||TX|78701|US|street",
+      "expected_address_key": "c84b34c2-a1ab-44c0-b440-79fabbddc0bd",
+      "expected_premise_identity_key": "v2|500oakavese|||TX|78701|US|street",
+      "expected_premise_key": "c84b34c2-a1ab-44c0-b440-79fabbddc0bd"
+    },
+    {
+      "id": "line2-name-only-3",
+      "first_line": "500 Oak Ave SE",
+      "second_line": "PO Box 596",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-only",
+      "expected_identity_key": "v2|500oakavese|||TX|78701|US|street",
+      "expected_address_key": "c84b34c2-a1ab-44c0-b440-79fabbddc0bd",
+      "expected_premise_identity_key": "v2|500oakavese|||TX|78701|US|street",
+      "expected_premise_key": "c84b34c2-a1ab-44c0-b440-79fabbddc0bd"
+    },
+    {
+      "id": "line1-name-before-street-1",
+      "first_line": "Example Clinic Inc",
+      "second_line": "609 N 18th St",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line1-name-before-street",
+      "expected_identity_key": "v2|609n18st|||TX|78701|US|street",
+      "expected_address_key": "c0cad75b-8777-e6dc-a4a3-092d4e7d8695",
+      "expected_premise_identity_key": "v2|609n18st|||TX|78701|US|street",
+      "expected_premise_key": "c0cad75b-8777-e6dc-a4a3-092d4e7d8695"
+    },
+    {
+      "id": "line1-name-before-street-2",
+      "first_line": "609 N 18th St",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line1-name-before-street",
+      "expected_identity_key": "v2|609n18st|||TX|78701|US|street",
+      "expected_address_key": "c0cad75b-8777-e6dc-a4a3-092d4e7d8695",
+      "expected_premise_identity_key": "v2|609n18st|||TX|78701|US|street",
+      "expected_premise_key": "c0cad75b-8777-e6dc-a4a3-092d4e7d8695"
+    },
+    {
+      "id": "line2-floor-with-name-1",
+      "first_line": "700 East Campus Center Dr",
+      "second_line": "3rd Floor Example Ctr Recp B",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-floor-with-name",
+      "expected_identity_key": "v2|700ecampusctrdr|fl3||TX|78701|US|street",
+      "expected_address_key": "b14bc3b1-dc1f-c8e4-3d0f-b062923b37a2",
+      "expected_premise_identity_key": "v2|700ecampusctrdr|||TX|78701|US|street",
+      "expected_premise_key": "2c10214b-9c06-dfd5-33dd-d9236c1f2a8f"
+    },
+    {
+      "id": "line2-floor-with-name-2",
+      "first_line": "700 E Campus Center Dr",
+      "second_line": "Fl 3",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-floor-with-name",
+      "expected_identity_key": "v2|700ecampusctrdr|fl3||TX|78701|US|street",
+      "expected_address_key": "b14bc3b1-dc1f-c8e4-3d0f-b062923b37a2",
+      "expected_premise_identity_key": "v2|700ecampusctrdr|||TX|78701|US|street",
+      "expected_premise_key": "2c10214b-9c06-dfd5-33dd-d9236c1f2a8f"
+    },
+    {
+      "id": "line2-bare-number-then-name",
+      "first_line": "500 Oak Ave SE",
+      "second_line": "200 Example Medical Group West",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|500oakavese200|||TX|78701|US|street",
+      "expected_address_key": "f8851ee0-d6d3-27ec-72dd-277707677def",
+      "expected_premise_identity_key": "v2|500oakavese|||TX|78701|US|street",
+      "expected_premise_key": "c84b34c2-a1ab-44c0-b440-79fabbddc0bd"
+    },
+    {
+      "id": "line2-street-continuation",
+      "first_line": "1 Medical",
+      "second_line": "Center Dr",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|1medicalctrdr|||TX|78701|US|street",
+      "expected_address_key": "9dd1b41e-ad51-4d2c-9258-8f8f9cb801bc",
+      "expected_premise_identity_key": "v2|1medicalctrdr|||TX|78701|US|street",
+      "expected_premise_key": "9dd1b41e-ad51-4d2c-9258-8f8f9cb801bc"
+    },
+    {
+      "id": "line2-number-before-unit-continues-street",
+      "first_line": "100 Ranch Rd",
+      "second_line": "2222 Suite 100",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|100rnchrd2222|ste100||TX|78701|US|street",
+      "expected_address_key": "0c48ed09-0473-cc6c-f95a-f4b2ae695e00",
+      "expected_premise_identity_key": "v2|100rnchrd2222|||TX|78701|US|street",
+      "expected_premise_key": "f0cea673-06de-91b7-887b-e1fbddcb34fa"
+    },
+    {
+      "id": "line2-route-number-then-name",
+      "first_line": "100 County Rd",
+      "second_line": "12 Example Clinic",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|100countyrd12exampleclinic|||TX|78701|US|street",
+      "expected_address_key": "57ede9ce-47fc-e582-bed3-fc8863b63d22",
+      "expected_premise_identity_key": "v2|100countyrd12exampleclinic|||TX|78701|US|street",
+      "expected_premise_key": "57ede9ce-47fc-e582-bed3-fc8863b63d22"
+    },
+    {
+      "id": "line1-number-word-is-not-a-name",
+      "first_line": "One Campus Center Blvd",
+      "second_line": "100 Main St",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|onecampusctrblvd100mainst|||TX|78701|US|street",
+      "expected_address_key": "5c78a2c6-1863-cfc3-ee86-08deb5e25733",
+      "expected_premise_identity_key": "v2|onecampusctrblvd100mainst|||TX|78701|US|street",
+      "expected_premise_key": "5c78a2c6-1863-cfc3-ee86-08deb5e25733"
+    },
+    {
+      "id": "line1-without-street-type-keeps-line2",
+      "first_line": "250 E Example",
+      "second_line": "2304 Abcd Wmn Hosp",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|250eexample2304abcdwmnhosp|||TX|78701|US|street",
+      "expected_address_key": "a3adcb04-79f2-6e1a-8cf5-ba79e410ab55",
+      "expected_premise_identity_key": "v2|250eexample2304abcdwmnhosp|||TX|78701|US|street",
+      "expected_premise_key": "a3adcb04-79f2-6e1a-8cf5-ba79e410ab55"
+    },
+    {
+      "id": "line2-lone-letter-is-not-a-name",
+      "first_line": "550 E 1400 N",
+      "second_line": "B",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|550e1400nb|||TX|78701|US|street",
+      "expected_address_key": "ee456ab1-f29f-4d83-1595-374619c4a364",
+      "expected_premise_identity_key": "v2|550e1400nb|||TX|78701|US|street",
+      "expected_premise_key": "ee456ab1-f29f-4d83-1595-374619c4a364"
+    },
+    {
+      "id": "line2-unit-suffix-with-name-1",
+      "first_line": "100 Main St",
+      "second_line": "Example Tower, Suite 200-A",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-suffix-with-name",
+      "expected_identity_key": "v2|100mainst|ste200a||TX|78701|US|street",
+      "expected_address_key": "05edf90a-1341-c0e7-5790-c91d4b3b812c",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-unit-suffix-with-name-2",
+      "first_line": "100 Main St",
+      "second_line": "Example Tower, Suite 200 A",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-suffix-with-name",
+      "expected_identity_key": "v2|100mainst|ste200a||TX|78701|US|street",
+      "expected_address_key": "05edf90a-1341-c0e7-5790-c91d4b3b812c",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-unit-suffix-with-name-3",
+      "first_line": "100 Main St",
+      "second_line": "Suite 200-A",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-suffix-with-name",
+      "expected_identity_key": "v2|100mainst|ste200a||TX|78701|US|street",
+      "expected_address_key": "05edf90a-1341-c0e7-5790-c91d4b3b812c",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-continues-street-without-type-1",
+      "first_line": "123 Martin",
+      "second_line": "Luther King Jr",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-continues-street-without-type",
+      "expected_identity_key": "v2|123martinlutherkingjr|||TX|78701|US|street",
+      "expected_address_key": "decb52b4-55f4-0c68-309c-c73b9fcc0e31",
+      "expected_premise_identity_key": "v2|123martinlutherkingjr|||TX|78701|US|street",
+      "expected_premise_key": "decb52b4-55f4-0c68-309c-c73b9fcc0e31"
+    },
+    {
+      "id": "line2-continues-street-without-type-2",
+      "first_line": "123 Martin Luther King Jr",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-continues-street-without-type",
+      "expected_identity_key": "v2|123martinlutherkingjr|||TX|78701|US|street",
+      "expected_address_key": "decb52b4-55f4-0c68-309c-c73b9fcc0e31",
+      "expected_premise_identity_key": "v2|123martinlutherkingjr|||TX|78701|US|street",
+      "expected_premise_key": "decb52b4-55f4-0c68-309c-c73b9fcc0e31"
+    },
+    {
+      "id": "line2-mail-box-number-1",
+      "first_line": "206 S Main St",
+      "second_line": "PMB 204",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-mail-box-number",
+      "expected_identity_key": "v2|206smainst|||TX|78701|US|street",
+      "expected_address_key": "409b1624-9185-4b3d-a9a5-deeb8bd9530b",
+      "expected_premise_identity_key": "v2|206smainst|||TX|78701|US|street",
+      "expected_premise_key": "409b1624-9185-4b3d-a9a5-deeb8bd9530b"
+    },
+    {
+      "id": "line2-mail-box-number-2",
+      "first_line": "206 S Main St",
+      "second_line": "P.O. Box 596",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-mail-box-number",
+      "expected_identity_key": "v2|206smainst|||TX|78701|US|street",
+      "expected_address_key": "409b1624-9185-4b3d-a9a5-deeb8bd9530b",
+      "expected_premise_identity_key": "v2|206smainst|||TX|78701|US|street",
+      "expected_premise_key": "409b1624-9185-4b3d-a9a5-deeb8bd9530b"
+    },
+    {
+      "id": "line2-mail-box-number-3",
+      "first_line": "206 S Main St",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-mail-box-number",
+      "expected_identity_key": "v2|206smainst|||TX|78701|US|street",
+      "expected_address_key": "409b1624-9185-4b3d-a9a5-deeb8bd9530b",
+      "expected_premise_identity_key": "v2|206smainst|||TX|78701|US|street",
+      "expected_premise_key": "409b1624-9185-4b3d-a9a5-deeb8bd9530b"
+    },
+    {
+      "id": "line2-unlabelled-number-is-not-a-name",
+      "first_line": "100 Main St",
+      "second_line": "Studio 3",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|100mainststudio3|||TX|78701|US|street",
+      "expected_address_key": "08ee076e-fa7f-3dd6-89e8-8416e33e8845",
+      "expected_premise_identity_key": "v2|100mainststudio3|||TX|78701|US|street",
+      "expected_premise_key": "08ee076e-fa7f-3dd6-89e8-8416e33e8845"
+    },
+    {
+      "id": "line2-building-letter-is-not-a-name",
+      "first_line": "100 Main St",
+      "second_line": "Example Clinic Bldg C",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|100mainstexampleclinic|bldgc||TX|78701|US|street",
+      "expected_address_key": "40fef0ad-5d93-dba7-6b3c-913b8f4e8ceb",
+      "expected_premise_identity_key": "v2|100mainstexampleclinic|||TX|78701|US|street",
+      "expected_premise_key": "c26999f6-9a86-d97b-c3f3-870766647630"
+    },
+    {
+      "id": "line2-second-unit-number-is-kept",
+      "first_line": "100 Main St",
+      "second_line": "Suite 12 140",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "expected_identity_key": "v2|100mainstsuite12140|||TX|78701|US|street",
+      "expected_address_key": "66ecaeb6-92bb-ef90-58ee-c55ad2f4e576",
+      "expected_premise_identity_key": "v2|100mainstsuite12140|||TX|78701|US|street",
+      "expected_premise_key": "66ecaeb6-92bb-ef90-58ee-c55ad2f4e576"
+    },
+    {
+      "id": "line2-hyphenated-unit-value-with-name-1",
+      "first_line": "100 Main St",
+      "second_line": "Example Tower, Suite 200-AB",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-hyphenated-unit-value-with-name",
+      "expected_identity_key": "v2|100mainst|ste200ab||TX|78701|US|street",
+      "expected_address_key": "03edf058-1e95-00b3-4827-5685215367e1",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-hyphenated-unit-value-with-name-2",
+      "first_line": "100 Main St",
+      "second_line": "Suite 200-AB",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-hyphenated-unit-value-with-name",
+      "expected_identity_key": "v2|100mainst|ste200ab||TX|78701|US|street",
+      "expected_address_key": "03edf058-1e95-00b3-4827-5685215367e1",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-unit-letter-before-number-with-name-1",
+      "first_line": "100 Main St",
+      "second_line": "Example Tower, Suite A-200",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-letter-before-number-with-name",
+      "expected_identity_key": "v2|100mainst|stea200||TX|78701|US|street",
+      "expected_address_key": "f95c8fd1-a6d3-3e60-2eee-e64ea9a19bd3",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-unit-letter-before-number-with-name-2",
+      "first_line": "100 Main St",
+      "second_line": "Suite A-200",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-letter-before-number-with-name",
+      "expected_identity_key": "v2|100mainst|stea200||TX|78701|US|street",
+      "expected_address_key": "f95c8fd1-a6d3-3e60-2eee-e64ea9a19bd3",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-unit-number-sign-with-name-1",
+      "first_line": "100 Main St",
+      "second_line": "Example Clinic, Apt #5",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-number-sign-with-name",
+      "expected_identity_key": "v2|100mainst|apt5||TX|78701|US|street",
+      "expected_address_key": "1c6a4fa7-22c7-f63c-96ea-0befcb08e771",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-unit-number-sign-with-name-2",
+      "first_line": "100 Main St",
+      "second_line": "Apt #5",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-number-sign-with-name",
+      "expected_identity_key": "v2|100mainst|apt5||TX|78701|US|street",
+      "expected_address_key": "1c6a4fa7-22c7-f63c-96ea-0befcb08e771",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-unit-number-sign-with-name-3",
+      "first_line": "100 Main St",
+      "second_line": "Apt 5",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-unit-number-sign-with-name",
+      "expected_identity_key": "v2|100mainst|apt5||TX|78701|US|street",
+      "expected_address_key": "1c6a4fa7-22c7-f63c-96ea-0befcb08e771",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
+    },
+    {
+      "id": "line2-mail-box-number-sign-1",
+      "first_line": "410 Cedar Ave",
+      "second_line": "PMB #204",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-mail-box-number-sign",
+      "expected_identity_key": "v2|410cedarave|||TX|78701|US|street",
+      "expected_address_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233",
+      "expected_premise_identity_key": "v2|410cedarave|||TX|78701|US|street",
+      "expected_premise_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233"
+    },
+    {
+      "id": "line2-mail-box-number-sign-2",
+      "first_line": "410 Cedar Ave",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-mail-box-number-sign",
+      "expected_identity_key": "v2|410cedarave|||TX|78701|US|street",
+      "expected_address_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233",
+      "expected_premise_identity_key": "v2|410cedarave|||TX|78701|US|street",
+      "expected_premise_key": "0ecc525a-c64c-ca5c-d6c5-6280ea158233"
+    },
+    {
+      "id": "line1-unit-only-before-street-1",
+      "first_line": "Suite 5",
+      "second_line": "123 Elm St",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line1-unit-only-before-street",
+      "expected_identity_key": "v2|123elmst|ste5||TX|78701|US|street",
+      "expected_address_key": "3d370682-3ca3-6f05-1c5d-620cbeec92e9",
+      "expected_premise_identity_key": "v2|123elmst|||TX|78701|US|street",
+      "expected_premise_key": "ef20c117-ff00-bc94-6805-b0966b3c85a2"
+    },
+    {
+      "id": "line1-unit-only-before-street-2",
+      "first_line": "123 Elm St",
+      "second_line": "Suite 5",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line1-unit-only-before-street",
+      "expected_identity_key": "v2|123elmst|ste5||TX|78701|US|street",
+      "expected_address_key": "3d370682-3ca3-6f05-1c5d-620cbeec92e9",
+      "expected_premise_identity_key": "v2|123elmst|||TX|78701|US|street",
+      "expected_premise_key": "ef20c117-ff00-bc94-6805-b0966b3c85a2"
+    },
+    {
+      "id": "line2-continues-type-first-street-name-1",
+      "first_line": "100 Lake",
+      "second_line": "Michigan Drive",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-continues-type-first-street-name",
+      "expected_identity_key": "v2|100lkmichigandr|||TX|78701|US|street",
+      "expected_address_key": "656bade1-ab40-8a2d-8831-68c1c46f6fba",
+      "expected_premise_identity_key": "v2|100lkmichigandr|||TX|78701|US|street",
+      "expected_premise_key": "656bade1-ab40-8a2d-8831-68c1c46f6fba"
+    },
+    {
+      "id": "line2-continues-type-first-street-name-2",
+      "first_line": "100 Lake Michigan Drive",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-continues-type-first-street-name",
+      "expected_identity_key": "v2|100lkmichigandr|||TX|78701|US|street",
+      "expected_address_key": "656bade1-ab40-8a2d-8831-68c1c46f6fba",
+      "expected_premise_identity_key": "v2|100lkmichigandr|||TX|78701|US|street",
+      "expected_premise_key": "656bade1-ab40-8a2d-8831-68c1c46f6fba"
+    },
+    {
+      "id": "line2-name-after-numbered-route-1",
+      "first_line": "100 Highway 6",
+      "second_line": "Example Clinic",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-after-numbered-route",
+      "expected_identity_key": "v2|100hwy6|||TX|78701|US|street",
+      "expected_address_key": "e14fde85-8013-9eb9-4b0e-54b90a39cbbb",
+      "expected_premise_identity_key": "v2|100hwy6|||TX|78701|US|street",
+      "expected_premise_key": "e14fde85-8013-9eb9-4b0e-54b90a39cbbb"
+    },
+    {
+      "id": "line2-name-after-numbered-route-2",
+      "first_line": "100 Highway 6",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-name-after-numbered-route",
+      "expected_identity_key": "v2|100hwy6|||TX|78701|US|street",
+      "expected_address_key": "e14fde85-8013-9eb9-4b0e-54b90a39cbbb",
+      "expected_premise_identity_key": "v2|100hwy6|||TX|78701|US|street",
+      "expected_premise_key": "e14fde85-8013-9eb9-4b0e-54b90a39cbbb"
+    },
+    {
+      "id": "line2-spaced-hyphen-is-not-a-unit-value-1",
+      "first_line": "300 Pine St",
+      "second_line": "Example Center, Suite 200 -Radiology",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-spaced-hyphen-is-not-a-unit-value",
+      "expected_identity_key": "v2|300pnest|ste200||TX|78701|US|street",
+      "expected_address_key": "20294a65-5924-319e-4f0b-c3ca1cd5a5af",
+      "expected_premise_identity_key": "v2|300pnest|||TX|78701|US|street",
+      "expected_premise_key": "0e3347e3-fc44-6613-8f33-1e6048ceec49"
+    },
+    {
+      "id": "line2-spaced-hyphen-is-not-a-unit-value-2",
+      "first_line": "300 Pine St",
+      "second_line": "Example Center, Suite 200 - Radiology",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-spaced-hyphen-is-not-a-unit-value",
+      "expected_identity_key": "v2|300pnest|ste200||TX|78701|US|street",
+      "expected_address_key": "20294a65-5924-319e-4f0b-c3ca1cd5a5af",
+      "expected_premise_identity_key": "v2|300pnest|||TX|78701|US|street",
+      "expected_premise_key": "0e3347e3-fc44-6613-8f33-1e6048ceec49"
+    },
+    {
+      "id": "line2-spaced-hyphen-is-not-a-unit-value-3",
+      "first_line": "300 Pine St",
+      "second_line": "Suite 200",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-spaced-hyphen-is-not-a-unit-value",
+      "expected_identity_key": "v2|300pnest|ste200||TX|78701|US|street",
+      "expected_address_key": "20294a65-5924-319e-4f0b-c3ca1cd5a5af",
+      "expected_premise_identity_key": "v2|300pnest|||TX|78701|US|street",
+      "expected_premise_key": "0e3347e3-fc44-6613-8f33-1e6048ceec49"
+    },
+    {
+      "id": "line2-hyphenated-unit-value-letters-first-1",
+      "first_line": "410 Birch Ave",
+      "second_line": "Example Clinic, Bldg AB-12",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-hyphenated-unit-value-letters-first",
+      "expected_identity_key": "v2|410birchave|bldgab12||TX|78701|US|street",
+      "expected_address_key": "f0d1bd29-34e7-f25e-0b69-bfffc79b6110",
+      "expected_premise_identity_key": "v2|410birchave|||TX|78701|US|street",
+      "expected_premise_key": "4675fd1a-ccc0-8287-aa20-6c519c0896bd"
+    },
+    {
+      "id": "line2-hyphenated-unit-value-letters-first-2",
+      "first_line": "410 Birch Ave",
+      "second_line": "Bldg AB-12",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-hyphenated-unit-value-letters-first",
+      "expected_identity_key": "v2|410birchave|bldgab12||TX|78701|US|street",
+      "expected_address_key": "f0d1bd29-34e7-f25e-0b69-bfffc79b6110",
+      "expected_premise_identity_key": "v2|410birchave|||TX|78701|US|street",
+      "expected_premise_key": "4675fd1a-ccc0-8287-aa20-6c519c0896bd"
+    },
+    {
+      "id": "line2-floor-after-unit-keeps-floor-1",
+      "first_line": "410 Birch Ave",
+      "second_line": "Example Center, Suite 5 2 Floor",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-floor-after-unit-keeps-floor",
+      "expected_identity_key": "v2|410birchaveste5|fl2||TX|78701|US|street",
+      "expected_address_key": "ececfd1d-f647-bd12-0de1-b308d8264e95",
+      "expected_premise_identity_key": "v2|410birchaveste5|||TX|78701|US|street",
+      "expected_premise_key": "a6b2aa27-8e31-3bf7-2fd7-0ee6c05fd51d"
+    },
+    {
+      "id": "line2-floor-after-unit-keeps-floor-2",
+      "first_line": "410 Birch Ave",
+      "second_line": "Example Center, Suite 5 2nd Floor",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-floor-after-unit-keeps-floor",
+      "expected_identity_key": "v2|410birchaveste5|fl2||TX|78701|US|street",
+      "expected_address_key": "ececfd1d-f647-bd12-0de1-b308d8264e95",
+      "expected_premise_identity_key": "v2|410birchaveste5|||TX|78701|US|street",
+      "expected_premise_key": "a6b2aa27-8e31-3bf7-2fd7-0ee6c05fd51d"
+    },
+    {
+      "id": "line2-continues-type-first-street-name-directional-1",
+      "first_line": "200 Lake",
+      "second_line": "Huron Drive NW",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-continues-type-first-street-name-directional",
+      "expected_identity_key": "v2|200lkhurondrnw|||TX|78701|US|street",
+      "expected_address_key": "9e878238-433a-f262-5ce6-1c013aa2813a",
+      "expected_premise_identity_key": "v2|200lkhurondrnw|||TX|78701|US|street",
+      "expected_premise_key": "9e878238-433a-f262-5ce6-1c013aa2813a"
+    },
+    {
+      "id": "line2-continues-type-first-street-name-directional-2",
+      "first_line": "200 Lake Huron Drive NW",
+      "second_line": "",
+      "city": "Austin",
+      "state": "TX",
+      "zip": "78701",
+      "country": "US",
+      "equivalence_group": "line2-continues-type-first-street-name-directional",
+      "expected_identity_key": "v2|200lkhurondrnw|||TX|78701|US|street",
+      "expected_address_key": "9e878238-433a-f262-5ce6-1c013aa2813a",
+      "expected_premise_identity_key": "v2|200lkhurondrnw|||TX|78701|US|street",
+      "expected_premise_key": "9e878238-433a-f262-5ce6-1c013aa2813a"
     }
   ],
   "equivalence_groups": [
@@ -4415,27 +5146,6 @@
       ]
     },
     {
-      "group": "joined-line-continuation",
-      "cases": [
-        {
-          "first_line": "123 Main St Ste 200",
-          "second_line": "West Wing",
-          "city": "Austin",
-          "state": "TX",
-          "zip": "78701",
-          "country": "US"
-        },
-        {
-          "first_line": "123 Main St Ste 200 West Wing",
-          "second_line": "",
-          "city": "Austin",
-          "state": "TX",
-          "zip": "78701",
-          "country": "US"
-        }
-      ]
-    },
-    {
       "group": "meadow-mdw",
       "cases": [
         {
@@ -4448,6 +5158,448 @@
         },
         {
           "first_line": "1 Mdw Rd",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-name-after-unit",
+      "cases": [
+        {
+          "first_line": "123 Main St Ste 200",
+          "second_line": "West Wing",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "123 Main St",
+          "second_line": "Ste 200",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "123 Main St",
+          "second_line": "Example Tower, Suite 200",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "123 Main St",
+          "second_line": "Suite 200 Example Building",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "123 Main St Ste 200",
+          "second_line": "Attn: Billing Department",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-name-only",
+      "cases": [
+        {
+          "first_line": "500 Oak Ave SE",
+          "second_line": "Example Medical Group West",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "500 Oak Ave SE",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "500 Oak Ave SE",
+          "second_line": "PO Box 596",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line1-name-before-street",
+      "cases": [
+        {
+          "first_line": "Example Clinic Inc",
+          "second_line": "609 N 18th St",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "609 N 18th St",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-floor-with-name",
+      "cases": [
+        {
+          "first_line": "700 East Campus Center Dr",
+          "second_line": "3rd Floor Example Ctr Recp B",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "700 E Campus Center Dr",
+          "second_line": "Fl 3",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-unit-suffix-with-name",
+      "cases": [
+        {
+          "first_line": "100 Main St",
+          "second_line": "Example Tower, Suite 200-A",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Main St",
+          "second_line": "Example Tower, Suite 200 A",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Main St",
+          "second_line": "Suite 200-A",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-continues-street-without-type",
+      "cases": [
+        {
+          "first_line": "123 Martin",
+          "second_line": "Luther King Jr",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "123 Martin Luther King Jr",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-mail-box-number",
+      "cases": [
+        {
+          "first_line": "206 S Main St",
+          "second_line": "PMB 204",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "206 S Main St",
+          "second_line": "P.O. Box 596",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "206 S Main St",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-hyphenated-unit-value-with-name",
+      "cases": [
+        {
+          "first_line": "100 Main St",
+          "second_line": "Example Tower, Suite 200-AB",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Main St",
+          "second_line": "Suite 200-AB",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-unit-letter-before-number-with-name",
+      "cases": [
+        {
+          "first_line": "100 Main St",
+          "second_line": "Example Tower, Suite A-200",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Main St",
+          "second_line": "Suite A-200",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-unit-number-sign-with-name",
+      "cases": [
+        {
+          "first_line": "100 Main St",
+          "second_line": "Example Clinic, Apt #5",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Main St",
+          "second_line": "Apt #5",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Main St",
+          "second_line": "Apt 5",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-mail-box-number-sign",
+      "cases": [
+        {
+          "first_line": "410 Cedar Ave",
+          "second_line": "PMB #204",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "410 Cedar Ave",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line1-unit-only-before-street",
+      "cases": [
+        {
+          "first_line": "Suite 5",
+          "second_line": "123 Elm St",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "123 Elm St",
+          "second_line": "Suite 5",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-continues-type-first-street-name",
+      "cases": [
+        {
+          "first_line": "100 Lake",
+          "second_line": "Michigan Drive",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Lake Michigan Drive",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-name-after-numbered-route",
+      "cases": [
+        {
+          "first_line": "100 Highway 6",
+          "second_line": "Example Clinic",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "100 Highway 6",
+          "second_line": "",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-spaced-hyphen-is-not-a-unit-value",
+      "cases": [
+        {
+          "first_line": "300 Pine St",
+          "second_line": "Example Center, Suite 200 -Radiology",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "300 Pine St",
+          "second_line": "Example Center, Suite 200 - Radiology",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "300 Pine St",
+          "second_line": "Suite 200",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-hyphenated-unit-value-letters-first",
+      "cases": [
+        {
+          "first_line": "410 Birch Ave",
+          "second_line": "Example Clinic, Bldg AB-12",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "410 Birch Ave",
+          "second_line": "Bldg AB-12",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-floor-after-unit-keeps-floor",
+      "cases": [
+        {
+          "first_line": "410 Birch Ave",
+          "second_line": "Example Center, Suite 5 2 Floor",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "410 Birch Ave",
+          "second_line": "Example Center, Suite 5 2nd Floor",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "group": "line2-continues-type-first-street-name-directional",
+      "cases": [
+        {
+          "first_line": "200 Lake",
+          "second_line": "Huron Drive NW",
+          "city": "Austin",
+          "state": "TX",
+          "zip": "78701",
+          "country": "US"
+        },
+        {
+          "first_line": "200 Lake Huron Drive NW",
           "second_line": "",
           "city": "Austin",
           "state": "TX",

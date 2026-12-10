@@ -123,7 +123,7 @@ def test_unit_keyword_does_not_steal_street_suffix():
     address = ("4 Odd Unit Road", "Desk near lobby", "Austin", "TX", "78701", "US")
 
     assert address_canon.unit_norm(address[0], address[1]) == ""
-    assert address_canon.street_norm(address[0], address[1]) == "4oddunitrddesknearlobby"
+    assert address_canon.street_norm(address[0], address[1]) == "4oddunitrd"
 
 
 def _assert_inline_unit_identity() -> None:
@@ -246,8 +246,8 @@ def _assert_unit_identity_edge_cases() -> None:
         "78701",
         "US",
     ) == address_canon.identity_key_v1(
-        "123 Main St Ste 200 West Wing",
-        "",
+        "123 Main St",
+        "Ste 200",
         "Austin",
         "TX",
         "78701",
