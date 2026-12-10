@@ -33,6 +33,7 @@ from process import truassure_dental_directory_capture as truassure_dental
 from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process import unum_vision_directory_capture as unum_vision
 from process import vba_vision_directory_capture as vba_vision
+from process import vision_care_direct_directory_capture as vision_care_direct
 from process import willamette_dental_directory_capture as willamette_dental
 from process import zelis_directory_capture as zelis
 from process.provider_directory_fetch_types import empty_capture_retry_matches
@@ -67,6 +68,7 @@ def retry_locator(checkpoint):
         cec_vision,
         willamette_dental,
         vba_vision,
+        vision_care_direct,
         mpcn,
         motivhealth,
         parkview_signature_care,

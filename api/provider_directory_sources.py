@@ -43,6 +43,7 @@ from process import truassure_dental_directory_integration as truassure_dental_d
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
 from process import vba_vision_directory_integration as vba_vision_directory
+from process import vision_care_direct_directory_integration as vision_care_direct_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
 from process import zelis_directory_integration as zelis_directory
 from process.delta_dental_directory_json import SOURCE_ENDPOINT as DELTA_DENTAL_ENDPOINT
@@ -311,6 +312,12 @@ _LOCATOR_SOURCE_SPECS = (
         "vba-vision",
         "VBA Vision",
         "Vision Benefits of America provider directory covering the nationwide VBA Vision Network across clinicians and optical retail locations.",
+    ),
+    (
+        vision_care_direct_directory,
+        "vision-care-direct",
+        "Vision Care Direct",
+        "Nationwide vision directory of eye doctors and optical stores, including the VCD PLUS tier.",
     ),
     (
         mpcn_directory,
