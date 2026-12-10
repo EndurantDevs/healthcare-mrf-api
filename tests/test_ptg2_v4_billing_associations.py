@@ -505,3 +505,169 @@ async def test_billing_associations_delegate_for_provider_expanded_exact_npi_req
         "npi": 1234567890,
         "serving_rows": serving_rows,
     }
+
+
+class _LargeNpiFixture(_LargePatternFixture):
+    async def manifest(self, *args, **kwargs):
+        return replace(
+            await super().manifest(*args, **kwargs),
+            relation="npi_groups_exact",
+            member_object_kind="v4_npi_groups_exact_members_v1",
+            locator_object_kind="v4_npi_groups_exact_locators_v1",
+        )
+
+
+@pytest.mark.asyncio
+async def test_exact_billing_large_npi_intersects_only_selected_rate_sets(monkeypatch):
+    first_set_ref, second_set_ref = "11" * 16, "22" * 16
+    group_refs_by_key = {8: "bb" * 16, 9: "cc" * 16}
+    npi_key = 2
+    fixture = _LargeNpiFixture()
+    fixture.install(monkeypatch)
+    group_keys_by_set = {3: (7, 8), 4: (8, 9)}
+    npi_keys_by_group = {7: (), 8: (npi_key,), 9: (npi_key,)}
+
+    async def selected(*args, **bounds):
+        assert set(bounds["owner_keys"]) == set(group_keys_by_set)
+        assert bounds["max_members"] == serving._PTG2_EXACT_BILLING_MAX_ASSOCIATION_EDGES
+        return group_keys_by_set
+
+    async def intersect(*args, **bounds):
+        assert bounds["relation"] == "group_npis_exact"
+        assert set(bounds["owner_keys"]) == set(npi_keys_by_group)
+        assert tuple(bounds["allowed_member_keys"]) == (npi_key,)
+        assert bounds["max_members"] == serving._PTG2_EXACT_BILLING_MAX_PROVIDER_GROUPS
+        return npi_keys_by_group
+
+    async def associations(*args, provider_group_refs, **kwargs):
+        assert provider_group_refs == set(group_refs_by_key.values())
+        return {ref: {"provider_group_ref": ref} for ref in provider_group_refs}
+
+    monkeypatch.setattr(
+        serving, "_provider_set_keys_for_ids", AsyncMock(return_value={first_set_ref: 3, second_set_ref: 4})
+    )
+    monkeypatch.setattr(serving, "lookup_v4_relation_members", graph.lookup_v4_relation_members)
+    monkeypatch.setattr(serving, "_v4_members_through_projection", selected)
+    monkeypatch.setattr(serving, "v4_npi_keys_for_values", AsyncMock(return_value={1234567890: npi_key}))
+    monkeypatch.setattr(serving, "lookup_v4_relation_intersections", intersect)
+    monkeypatch.setattr(serving, "_shared_provider_group_ids_for_keys", AsyncMock(return_value=group_refs_by_key))
+    monkeypatch.setattr(serving, "load_provider_group_billing_associations", associations)
+    rate_rows = [{"provider_set_global_id_128": ref} for ref in (first_set_ref, second_set_ref)]
+    billing_by_set = await serving._billing_associations_for_exact_npi_request(
+        object(),
+        _tables(),
+        include_providers=True,
+        explicit_npi_scope=serving._ExplicitNpiGraphScope(1234567890, (3, 4)),
+        serving_rows=rate_rows,
+    )
+    assert billing_by_set == {
+        first_set_ref: ({"provider_group_ref": group_refs_by_key[8]},),
+        second_set_ref: ({"provider_group_ref": group_refs_by_key[8]}, {"provider_group_ref": group_refs_by_key[9]}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "budget"),
+    [
+        ("PTG V4 graph selection exceeds max_members", True),
+        ("PTG V4 hot group-to-NPI work exceeds its sealed limit", True),
+        ("PTG V4 hot provider source work exceeds its sealed limit", True),
+        ("PTG V4 locator points outside its member page", False),
+    ],
+)
+async def test_exact_billing_distinguishes_online_capacity_from_invalid_graph(monkeypatch, error, budget):
+    lookup = AsyncMock(side_effect=serving.PTG2SharedBlockError(error))
+    monkeypatch.setattr(serving, "_exact_npi_billing_associations_by_set", lookup)
+    with pytest.raises(serving.PTG2SharedBlockError) as raised:
+        await serving._billing_associations_for_exact_npi_request(
+            object(),
+            _tables(),
+            include_providers=True,
+            explicit_npi_scope=serving._ExplicitNpiGraphScope(1234567890, (3,)),
+            serving_rows=({"provider_set_global_id_128": "11" * 16},),
+        )
+    if budget:
+        assert isinstance(raised.value, serving.PTG2OnlineWorkBudgetExceeded)
+        assert raised.value.dimension == "retained_memberships"
+    else:
+        assert raised.value is lookup.side_effect
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dependency", "incomplete"),
+    [
+        ("_v4_members_through_projection", {}),
+        ("v4_npi_keys_for_values", {}),
+        ("lookup_v4_relation_intersections", {8: (99,)}),
+        ("_shared_provider_group_ids_for_keys", {}),
+    ],
+)
+async def test_exact_billing_fallback_requires_consistent_selected_membership(monkeypatch, dependency, incomplete):
+    set_ref = "11" * 16
+    graph_results_by_name = {
+        "_exact_group_keys_by_id": AsyncMock(
+            side_effect=serving.PTG2SharedBlockError("PTG V4 graph selection exceeds max_members")
+        ),
+        "_provider_set_keys_for_ids": AsyncMock(return_value={set_ref: 3}),
+        "_v4_members_through_projection": AsyncMock(return_value={3: (8,)}),
+        "v4_npi_keys_for_values": AsyncMock(return_value={1234567890: 2}),
+        "lookup_v4_relation_intersections": AsyncMock(return_value={8: (2,)}),
+    }
+    graph_results_by_name[dependency] = AsyncMock(return_value=incomplete)
+    for name, response in graph_results_by_name.items():
+        monkeypatch.setattr(serving, name, response)
+    with pytest.raises(serving.PTG2ManifestArtifactError):
+        await serving._billing_associations_for_exact_npi_request(
+            object(),
+            _tables(),
+            include_providers=True,
+            explicit_npi_scope=serving._ExplicitNpiGraphScope(1234567890, (3,)),
+            serving_rows=({"provider_set_global_id_128": set_ref},),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("components_by_set", "error"),
+    [
+        ({3: (11, 12, 13)}, serving.PTG2OnlineWorkBudgetExceeded),
+        ({}, serving.PTG2ManifestArtifactError),
+    ],
+)
+async def test_exact_billing_pattern_fallback_distinguishes_degree_from_missing_owner(
+    monkeypatch, components_by_set, error
+):
+    set_ref = "11" * 16
+    tables = replace(
+        _tables(),
+        provider_graph_v4_hot_prefix=sealed_v4_hot_prefix(
+            max_set_patterns_per_set=1, max_set_components_per_fallback_set=2
+        ),
+    )
+    monkeypatch.setattr(serving, "_provider_set_keys_for_ids", AsyncMock(return_value={set_ref: 3}))
+    monkeypatch.setattr(
+        serving,
+        "_exact_group_keys_by_id",
+        AsyncMock(side_effect=serving.PTG2SharedBlockError("PTG V4 graph selection exceeds max_members")),
+    )
+    monkeypatch.setattr(serving, "load_v4_graph_root", AsyncMock(return_value=V4GraphRoot(17, "pattern_v1", b"d" * 32)))
+    prefix = AsyncMock(side_effect=[{3: (7, 8)}, components_by_set])
+    monkeypatch.setattr(serving, "lookup_v4_relation_member_prefixes", prefix)
+    with pytest.raises(error) as raised:
+        await serving._billing_associations_for_exact_npi_request(
+            object(),
+            tables,
+            include_providers=True,
+            explicit_npi_scope=serving._ExplicitNpiGraphScope(1234567890, (3,)),
+            serving_rows=({"provider_set_global_id_128": set_ref},),
+        )
+    assert [(call.kwargs["relation"], call.kwargs["limit_per_owner"]) for call in prefix.await_args_list] == [
+        ("set_patterns", 2),
+        ("set_components", 3),
+    ]
+    if components_by_set:
+        assert raised.value.dimension == "retained_memberships"
+    else:
+        assert "relation is incomplete" in str(raised.value)

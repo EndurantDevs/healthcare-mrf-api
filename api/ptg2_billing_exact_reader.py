@@ -493,3 +493,97 @@ async def transpose_exact_pattern_groups(
                     )
                 groups_by_set[set_key].append(group_key)
     return {set_key: tuple(group_keys) for set_key, group_keys in groups_by_set.items()}
+
+
+async def _matching_npi_group_keys(session, serving_tables, *, npi, candidate_group_keys, provider_set_count):
+    """Intersect the selected groups with one dictionary-resolved NPI."""
+    snapshot_key = ptg2_serving._required_shared_snapshot_key(serving_tables)
+    schema_name = ptg2_serving._payload_schema(serving_tables)
+    with ptg2_serving._v4_npi_scope(ptg2_serving._v4_hot_prefix_limits(serving_tables), provider_set_count):
+        key_by_npi = await ptg2_serving.v4_npi_keys_for_values(
+            session, snapshot_key=snapshot_key, npis=(npi,), schema_name=schema_name
+        )
+        if set(key_by_npi) != {npi}:
+            raise PTG2ManifestArtifactError("PTG2 exact billing association references an unknown NPI")
+        npis_by_group = await ptg2_serving.lookup_v4_relation_intersections(
+            session,
+            snapshot_key=snapshot_key,
+            relation="group_npis_exact",
+            owner_keys=candidate_group_keys,
+            allowed_member_keys=(key_by_npi[npi],),
+            schema_name=schema_name,
+            max_members=ptg2_serving._PTG2_EXACT_BILLING_MAX_PROVIDER_GROUPS,
+        )
+    if set(npis_by_group) != candidate_group_keys or any(
+        members not in ((), (key_by_npi[npi],)) for members in npis_by_group.values()
+    ):
+        raise PTG2ManifestArtifactError("PTG2 exact billing provider-group membership is inconsistent")
+    return {key for key, members in npis_by_group.items() if members}
+
+
+async def _exact_billing_groups_from_rate_sets(session, serving_tables, *, npi, provider_set_keys_by_id):
+    """Prove exact membership from retained rate sets when the NPI has a broad reverse index."""
+    limits = ptg2_serving._v4_hot_prefix_limits(serving_tables)
+    set_count = len(provider_set_keys_by_id)
+    with ptg2_serving._v4_source_scope(limits, set_count):
+        groups_by_set = await ptg2_serving._v4_members_through_projection(
+            session,
+            serving_tables,
+            owner_keys=provider_set_keys_by_id.values(),
+            direct_relation="set_groups_direct",
+            projection_relation="set_patterns",
+            projected_member_relation="pattern_groups",
+            max_members=ptg2_serving._PTG2_EXACT_BILLING_MAX_ASSOCIATION_EDGES,
+        )
+    if set(groups_by_set) != set(provider_set_keys_by_id.values()):
+        raise PTG2ManifestArtifactError("PTG2 V4 exact billing-association projection is incomplete")
+    candidate_group_keys = {key for group_keys in groups_by_set.values() for key in group_keys}
+    matching_group_keys = await _matching_npi_group_keys(
+        session, serving_tables, npi=npi, candidate_group_keys=candidate_group_keys, provider_set_count=set_count
+    )
+    group_ids_by_key = await ptg2_serving._shared_provider_group_ids_for_keys(
+        session, serving_tables, matching_group_keys
+    )
+    if set(group_ids_by_key) != matching_group_keys or len(set(group_ids_by_key.values())) != len(matching_group_keys):
+        raise PTG2ManifestArtifactError("PTG2 exact billing association references an unknown provider group")
+    return ptg2_serving._exact_group_ids_by_set(
+        provider_set_keys_by_id,
+        {ref: key for key, ref in group_ids_by_key.items()},
+        {
+            key: tuple(group for group in groups if group in matching_group_keys)
+            for key, groups in groups_by_set.items()
+        },
+    )
+
+
+async def exact_billing_groups_for_npi(session, serving_tables, *, npi, provider_set_keys_by_id):
+    """Resolve the exact billing groups for each retained provider set."""
+    try:
+        group_keys_by_id = await ptg2_serving._exact_group_keys_by_id(session, serving_tables, npi)
+    except (ptg2_serving.PTG2SharedBlockError, PTG2ManifestArtifactError) as exc:
+        if not ptg2_serving._is_v4_member_limit(exc):
+            raise
+        return await _exact_billing_groups_from_rate_sets(
+            session,
+            serving_tables,
+            npi=npi,
+            provider_set_keys_by_id=provider_set_keys_by_id,
+        )
+    group_keys_by_set = await ptg2_serving._v4_exact_groups_by_set(
+        session,
+        serving_tables,
+        provider_set_keys=provider_set_keys_by_id.values(),
+        exact_group_keys=group_keys_by_id.values(),
+    )
+    return ptg2_serving._exact_group_ids_by_set(provider_set_keys_by_id, group_keys_by_id, group_keys_by_set)
+
+
+def is_exact_billing_capacity_error(error: Exception) -> bool:
+    """Identify sealed physical and logical bounds on exact billing membership."""
+    return ptg2_serving._is_v4_member_limit(error) or str(error) in {
+        "PTG V4 hot provider source work exceeds its sealed limit",
+        "PTG V4 hot group-to-NPI work exceeds its sealed limit",
+        "PTG2 V4 set-component fallback degree exceeds its configured maximum",
+        "PTG2 exact billing association scope exceeds its edge limit",
+        "PTG2 exact billing association scope exceeds its provider-set limit",
+    }
