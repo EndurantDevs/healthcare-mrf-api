@@ -18,8 +18,10 @@ from process import ameritas_directory_integration as ameritas_directory
 from process import apn_namci_directory_integration as apn_namci_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
+from process import careplus_dental_directory_integration as careplus_dental_directory
 from process import cec_vision_directory_integration as cec_vision_directory
 from process import cofinity_directory_integration as cofinity_directory
+from process import community_health_options_directory_integration as community_health_options_directory
 from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
@@ -214,6 +216,18 @@ _LOCATOR_SOURCE_SPECS = (
         "Dental network directory. Membership comes from network flags on provider-location records.",
     ),
     (
+        careplus_dental_directory,
+        "careplus-dental",
+        "CarePlus Dental",
+        "Wisconsin Dental Associates directory for the Diamond, Platinum and Preferred plans.",
+    ),
+    (
+        community_health_options_directory,
+        "community-health-options",
+        "Community Health Options SHOP 2026",
+        "Maine SHOP provider directory limited to exact 2026 plan and network tier affiliations.",
+    ),
+    (
         davis_vision_directory,
         "davis-vision",
         "Davis Vision",
@@ -365,7 +379,7 @@ def _append_locator_sources(catalog_items):
                 "source_ids": [adapter.SOURCE_ID],
                 "canonical_base": adapter.ENDPOINT_SCOPE,
                 "classification": "acquisition",
-                "resource_profile": "M5",
+                "resource_profile": getattr(adapter, "RESOURCE_PROFILE", "M5"),
                 "resources": list(adapter.RESOURCE_TYPES),
                 "supported_resources": list(adapter.RESOURCE_TYPES),
                 "profile_enabled": False,

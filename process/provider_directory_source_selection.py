@@ -17,8 +17,10 @@ from process import ameritas_directory_integration as ameritas_directory
 from process import apn_namci_directory_integration as apn_namci_directory
 from process import beam_directory_integration as beam_directory
 from process import canopy_dental_directory_integration as canopy_dental_directory
+from process import careplus_dental_directory_integration as careplus_dental_directory
 from process import cec_vision_directory_integration as cec_vision_directory
 from process import cofinity_directory_integration as cofinity_directory
+from process import community_health_options_directory_integration as community_health_options_directory
 from process import davis_vision_directory_integration as davis_vision_directory
 from process import eyemed_directory_integration as eyemed_directory
 from process import first_health_directory_integration as first_health_directory
@@ -709,6 +711,8 @@ def requires_verified_session(directory, source_record):
         or sunlife_dental_directory.is_source(source_record)
         or united_concordia_dental_directory.is_source(source_record)
         or principal_directory.is_source(source_record)
+        or careplus_dental_directory.is_source(source_record)
+        or community_health_options_directory.is_source(source_record)
         or nysdoh_pnds_directory.is_source(source_record)
         or cec_vision_directory.is_source(source_record)
         or willamette_dental_directory.is_source(source_record)
@@ -875,6 +879,8 @@ LOCATOR_ADAPTERS = (
     guardian_directory,
     beam_directory,
     ameritas_directory,
+    careplus_dental_directory,
+    community_health_options_directory,
     davis_vision_directory,
     sunlife_dental_directory,
     superior_vision_directory,
