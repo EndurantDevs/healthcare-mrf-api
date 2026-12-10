@@ -84,6 +84,7 @@ from process import provider_directory_upmc as upmc
 from process import provider_directory_upmc_bulk as upmc_bulk
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
+from process import three_rivers_preferred_directory_integration as three_rivers_preferred_directory
 from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import uha_directory_integration as uha_directory
@@ -905,6 +906,7 @@ LOCATOR_ADAPTERS = (
     parkview_signature_care_directory,
     prime_health_services_directory,
     hps_directory,
+    three_rivers_preferred_directory,
     trilogy_directory,
     phpkc_directory,
     uha_directory,

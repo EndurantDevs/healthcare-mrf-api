@@ -43,6 +43,7 @@ from process import provider_directory_source_storage_binding as binding
 from process import provider_directory_timestamp_recovery as timestamp_recovery
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
+from process import three_rivers_preferred_directory_capture as three_rivers_preferred
 from process import trilogy_directory_capture as trilogy
 from process import truassure_dental_directory_capture as truassure_dental
 from process import uha_directory_capture as uha
@@ -2108,6 +2109,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         parkview_signature_care,
         prime_health_services,
         hps,
+        three_rivers_preferred,
         trilogy,
         phpkc,
         uha,
@@ -2143,6 +2145,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "parkview_signature_care",
         "prime_health_services",
         "hps",
+        "three_rivers_preferred",
         "trilogy",
         "phpkc",
         "uha",
