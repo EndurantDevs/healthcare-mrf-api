@@ -18,7 +18,7 @@ from process import provider_directory_blue_kc as blue_kc
 from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_completion as completion
 from process.network_fhir_typed_contract import uses_primary_organization_affiliation
-from process.network_fhir_typed_source import _raw_projection
+from process.network_fhir_typed_source import _is_period_allowed, _raw_projection
 from scripts.research.provider_directory_endpoint_acquisition_harness import load_manifest
 from tests.test_process_provider_directory_fhir_unit import (
     _patch_resource_scan_storage,
@@ -157,7 +157,7 @@ def test_five_resource_chains_require_a_bound_checkpoint(
         assert directory._effective_resource_scan_concurrency(carrier_source, options) == expected
 
 
-def test_direct_fetch_sends_browser_user_agent_and_gzip(monkeypatch, carrier_source):
+def test_direct_fetch_keeps_the_importer_user_agent_and_asks_for_gzip(monkeypatch, carrier_source):
     calls: list[dict[str, object]] = []
 
     async def fake_session_fetch(
@@ -202,7 +202,7 @@ def test_direct_fetch_sends_browser_user_agent_and_gzip(monkeypatch, carrier_sou
             "mode": "options",
             "url": f"{BASE}/metadata",
             "timeout": 20,
-            "extra_headers": {"User-Agent": blue_kc.BROWSER_USER_AGENT},
+            "extra_headers": None,
             "allow_gzip": True,
         },
         {
@@ -210,7 +210,7 @@ def test_direct_fetch_sends_browser_user_agent_and_gzip(monkeypatch, carrier_sou
             "url": f"{BASE}/Practitioner?_count=50",
             "timeout": 25,
             "allow_redirects": True,
-            "extra_headers": {"User-Agent": blue_kc.BROWSER_USER_AGENT},
+            "extra_headers": None,
             "allow_gzip": True,
         },
     ]
@@ -264,6 +264,31 @@ def test_parse_synthetic_blue_kc_m5_shapes():
     assert parsed_role is not None and parsed_role[1]["npi"] == 1234567893
     assert parsed_role[1]["network_refs"] == ["Organization/network-5", "Organization/network-1005"]
     assert parsed_loc is not None and parsed_loc[1]["resource_id"] == "synthetic-loc-1"
+
+
+@pytest.mark.parametrize("resource_type", ["PractitionerRole", "OrganizationAffiliation"])
+@pytest.mark.parametrize(
+    ("source_id", "raw_start", "expected_start", "is_member"),
+    [
+        (EXPECTED_SOURCE_ID, "20240315-01-01", "2024-03-15", True),
+        (EXPECTED_SOURCE_ID, "2024-03-15", "2024-03-15", True),
+        (EXPECTED_SOURCE_ID, "20241399-01-01", "20241399-01-01", False),
+        ("pdfhir_other", "20240315-01-01", "20240315-01-01", False),
+    ],
+)
+def test_compact_period_start_becomes_a_date_that_membership_accepts(
+    resource_type, source_id, raw_start, expected_start, is_member
+):
+    resource_by_field = {
+        "resourceType": resource_type,
+        "id": "synthetic-1",
+        "active": True,
+        "period": {"start": raw_start, "end": "9999-09-09"},
+    }
+    _model, parsed_by_field = directory.parse_fhir_resource(source_id, resource_by_field)
+    assert (parsed_by_field["period_start"], parsed_by_field["period_end"]) == (expected_start, "9999-09-09")
+    assert resource_by_field["period"]["start"] == raw_start
+    assert _is_period_allowed(expected_start, "9999-09-09", date(2026, 12, 6)) is is_member
 
 
 def test_blue_kc_typed_affiliation_fallback_and_parallel_network_ids():

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection
+from datetime import date
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -19,9 +21,7 @@ RESOURCES = (
 )
 PAGE_COUNT = 50
 REQUEST_TIMEOUT_SECONDS = 60
-BROWSER_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+_COMPACT_PERIOD_START = re.compile(r"([0-9]{8})-01-01")
 
 
 def is_source(directory: Any, source_record: dict[str, Any]) -> bool:
@@ -31,9 +31,23 @@ def is_source(directory: Any, source_record: dict[str, Any]) -> bool:
     )
 
 
-def request_headers() -> dict[str, str]:
-    """Return gateway-accepted browser headers for anonymous Blue KC FHIR fetches."""
-    return {"User-Agent": BROWSER_USER_AGENT}
+def normalize_resource_and_url(
+    source_id: str,
+    resource: dict[str, Any],
+    resource_url: str | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Rewrite the publisher's YYYYMMDD-01-01 period start, which is not a FHIR date, as YYYY-MM-DD."""
+    del source_id
+    period = resource.get("period")
+    start = period.get("start") if isinstance(period, dict) else None
+    compact = _COMPACT_PERIOD_START.fullmatch(start) if isinstance(start, str) else None
+    if compact is None:
+        return resource, resource_url
+    try:
+        iso_start = date.fromisoformat(compact[1]).isoformat()
+    except ValueError:
+        return resource, resource_url
+    return {**resource, "period": {**period, "start": iso_start}}, resource_url
 
 
 def resolved_next_url(current_url: str, next_url: str, resource_types: Collection[str] = RESOURCES) -> str:
@@ -71,8 +85,7 @@ async def fetch_json(
     *,
     timeout: int,
 ) -> tuple[int | None, dict[str, Any] | None, str | None, int]:
-    """Fetch gzipped anonymous FHIR JSON with browser User-Agent headers accepted by the gateway."""
-    extra_headers = request_headers()
+    """Fetch gzipped anonymous FHIR JSON."""
     pinned_session = directory._SOURCE_HTTP_PINNED_ANONYMOUS_SESSION.get()
     active_session = (
         pinned_session
@@ -85,12 +98,10 @@ async def fetch_json(
             url,
             timeout=timeout,
             allow_redirects=True,
-            extra_headers=extra_headers,
             allow_gzip=True,
         )
     return await directory._fetch_json_with_options(
         url,
         timeout=timeout,
-        extra_headers=extra_headers,
         allow_gzip=True,
     )

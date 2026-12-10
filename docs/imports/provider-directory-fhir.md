@@ -1745,9 +1745,10 @@ allowlist-rewritten from `myfindadoctor.bluecrossma.com` onto the canonical
 `openapi.bluecrossma.com` base, primary-organization affiliation fallback,
 latest-observation replay reduction, and short per-route proxy deferral on
 gateway HTTP 424 bursts. The Kansas City public Blue Cross directory
-(`blue-kc`, Blue Cross and Blue Shield of Kansas City) uses gateway-accepted
-browser `User-Agent` headers, gzipped 50-row pages across its five populated
-Plan-Net collections (`M5`), durable checkpoints over validated same-origin
+(`blue-kc`, Blue Cross and Blue Shield of Kansas City) uses gzipped 50-row pages
+across its five populated Plan-Net collections (`M5`), normalization of its
+`YYYYMMDD-01-01` period starts to FHIR dates (an unreadable start excludes the
+record from network membership), durable checkpoints over validated same-origin
 `cursorMark` continuations (where `_summary=count` and `_total=accurate` return
 HTTP 400 and `_count=1` reports `Bundle.total`), primary-organization
 affiliation fallback, and latest-observation replay reduction while retaining
