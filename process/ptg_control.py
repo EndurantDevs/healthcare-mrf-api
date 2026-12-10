@@ -234,6 +234,9 @@ async def ptg_control_start(ctx, task: dict[str, Any] | None = None):
                 attempt_started_at,
                 attempt_id=attempt_id,
             )
+        if params_by_name.get("toc_list"):
+            # It names a file on the worker's own disk, so only the operator CLI may set it.
+            raise ValueError("toc_list is not supported for control runs")
         params_by_name = await validated_worker_rate_params(
             task_payload,
             params_by_name,
