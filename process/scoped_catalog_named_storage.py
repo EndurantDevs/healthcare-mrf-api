@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+from itertools import count
 from uuid import UUID
 
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from db.models import CodeCatalog, CodeRelationship, CodeSynonym
 from process import reference_family_archive as native
 from process import scoped_catalog_binding as binding
+from process.entity_address_cutover_contract import wait_for_publication_lock
 from process.entity_address_snapshot_receipt import _projected_row_identity
 from process.mrf_address_publication import _require_native_read_structure
 
@@ -19,6 +22,30 @@ MODELS = (CodeCatalog, CodeSynonym, CodeRelationship)
 def qualified(schema, table):
     """Quote schema and relation names independently for native SQL."""
     return native._quoted(schema) + "." + native._quoted(table)
+
+
+async def run_cutover(session, families, operation):
+    """Retry the complete physical switch after releasing partial locks and DDL on contention."""
+    families = tuple((schema, tuple(sorted(names))) for schema, names in families)
+    previous = await native._timeout_value(session, "lock_timeout")
+    for attempt in count(1):
+        try:
+            async with session.begin_nested():
+                await session.execute(text("SET LOCAL lock_timeout='75ms'"))
+                for schema, names in families:
+                    await native._lock_family(session, schema, names, "ACCESS EXCLUSIVE", nowait=True)
+                result = await operation()
+                await native._set_local_timeout(session, "lock_timeout", previous)
+            return result
+        except DBAPIError as error:
+            await wait_for_publication_lock(error, attempt, max_attempts=30)
+
+
+async def swap_tables(session, live, candidate, retained, names):
+    """Move prelocked complete tables with their indexes under stable serving names."""
+    for name in names:
+        await session.execute(text(f"ALTER TABLE {qualified(live, name)} SET SCHEMA {native._quoted(retained)}"))
+        await session.execute(text(f"ALTER TABLE {qualified(candidate, name)} SET SCHEMA {native._quoted(live)}"))
 
 
 async def require_tables(session, schema, models, *, lock="ACCESS SHARE"):
@@ -154,50 +181,36 @@ async def _acl_grantees(session, schema, names, *, namespace=False):
     return principals
 
 
+async def _revoke_targets(session, schema, names, owner_role, *, namespace=False):
+    """Quote every non-owner grantee for one native privilege change."""
+    roles = await _acl_grantees(session, schema, names, namespace=namespace)
+    return ", ".join(["PUBLIC", *(native._quoted(role) for role in roles if role != owner_role)])
+
+
 async def protect_tables(session, schema, models, settings, *, candidate=False, nowait=True):
-    """Apply actual native ownership and read-only grants without comparing custody metadata."""
+    """Apply native ownership and batch grants so the cutover cost stays bounded per table."""
     names = tuple(model.__tablename__ for model in models)
     await native._lock_family(session, schema, tuple(sorted(names)), "ACCESS EXCLUSIVE", nowait=nowait)
     owner = native._quoted(settings.owner_role)
+    namespace = native._quoted(schema)
     if candidate:
-        principals = await _acl_grantees(session, schema, (), namespace=True)
-        await session.execute(text(f"ALTER SCHEMA {native._quoted(schema)} OWNER TO {owner}"))
-        for principal in ("PUBLIC", *principals):
-            if principal != settings.owner_role:
-                await session.execute(
-                    text(
-                        f"REVOKE ALL ON SCHEMA {native._quoted(schema)} FROM {'PUBLIC' if principal == 'PUBLIC' else native._quoted(principal)}"
-                    )
-                )
-    principals = await _acl_grantees(session, schema, names)
-    for name in names:
-        relation = qualified(schema, name)
+        grantees_sql = await _revoke_targets(session, schema, (), settings.owner_role, namespace=True)
+        await session.execute(text(f"ALTER SCHEMA {namespace} OWNER TO {owner}"))
+        await session.execute(text(f"REVOKE ALL ON SCHEMA {namespace} FROM {grantees_sql}"))
+    await grant_read_access(session, schema, names, settings)
+
+
+async def grant_read_access(session, schema, names, settings):
+    """Apply current native grants to a complete, already locked group of tables."""
+    owner = native._quoted(settings.owner_role)
+    readers = ", ".join(native._quoted(reader) for reader in settings.reader_roles)
+    grantees_sql = await _revoke_targets(session, schema, names, settings.owner_role)
+    relations = [qualified(schema, name) for name in names]
+    for relation in relations:
         await session.execute(text(f"ALTER TABLE {relation} OWNER TO {owner}"))
-        for principal in ("PUBLIC", *principals):
-            if principal != settings.owner_role:
-                await session.execute(
-                    text(
-                        f"REVOKE ALL ON TABLE {relation} FROM {'PUBLIC' if principal == 'PUBLIC' else native._quoted(principal)}"
-                    )
-                )
-                columns = list(
-                    (
-                        await session.execute(
-                            text(
-                                "SELECT attname FROM pg_attribute WHERE attrelid=to_regclass(:relation) "
-                                "AND attnum>0 AND NOT attisdropped ORDER BY attnum"
-                            ),
-                            {"relation": relation},
-                        )
-                    ).scalars()
-                )
-                column_sql = ",".join(native._quoted(column) for column in columns)
-                await session.execute(
-                    text(
-                        f"REVOKE ALL ({column_sql}) ON TABLE {relation} FROM {'PUBLIC' if principal == 'PUBLIC' else native._quoted(principal)}"
-                    )
-                )
-        for reader in settings.reader_roles:
-            await session.execute(text(f"GRANT SELECT ON TABLE {relation} TO {native._quoted(reader)}"))
-    for reader in settings.reader_roles:
-        await session.execute(text(f"GRANT USAGE ON SCHEMA {native._quoted(schema)} TO {native._quoted(reader)}"))
+    tables = ", ".join(relations)
+    # PostgreSQL revokes corresponding column grants with each table privilege.
+    await session.execute(text(f"REVOKE ALL ON TABLE {tables} FROM {grantees_sql}"))
+    if readers:
+        await session.execute(text(f"GRANT SELECT ON TABLE {tables} TO {readers}"))
+        await session.execute(text(f"GRANT USAGE ON SCHEMA {native._quoted(schema)} TO {readers}"))

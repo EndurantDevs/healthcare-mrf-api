@@ -142,27 +142,42 @@ async def test_retained_readback_compares_actual_content_and_generations(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", [None, "record", "pinned", "recheck"])
-async def test_retained_cleanup_rechecks_after_lock_before_exact_restrict_drops(monkeypatch, refusal):
+@pytest.mark.parametrize("refusal", [None, "record", "writer", "pinned"])
+async def test_retained_cleanup_validates_under_share_then_upgrades_only_for_drops(monkeypatch, refusal):
     receipt = _receipt()
     session = SimpleNamespace(execute=AsyncMock())
     logical = named.logical_receipt(receipt)
     require = AsyncMock(return_value=logical)
     if refusal == "record":
         require.side_effect = RuntimeError("record refused")
-    elif refusal == "recheck":
-        require.side_effect = [logical, RuntimeError("record changed")]
     monkeypatch.setattr(named, "require_retained", require)
+
+    async def run_cutover(_session, _families, drop_tables):
+        if refusal == "pinned":
+            raise RuntimeError("reader pinned")
+        await drop_tables()
+
+    acquire = AsyncMock(side_effect=run_cutover)
     monkeypatch.setattr(
-        native, "_lock_family", AsyncMock(side_effect=RuntimeError("reader pinned") if refusal == "pinned" else None)
+        native, "_lock_family", AsyncMock(side_effect=RuntimeError("writer active") if refusal == "writer" else None)
     )
+    monkeypatch.setattr(named.storage, "run_cutover", acquire)
     if refusal:
         with pytest.raises(RuntimeError):
             await retention.cleanup_retained_catalog(session, receipt)
         session.execute.assert_not_awaited()
+        if refusal == "writer":
+            require.assert_not_awaited()
     else:
         await retention.cleanup_retained_catalog(session, receipt)
-        assert require.await_count == 2
+        require.assert_awaited_once_with(session, receipt)
+        native._lock_family.assert_awaited_once_with(
+            session, receipt["schema_name"], ("code_catalog", "code_sets_result_generation"), "SHARE", nowait=True
+        )
+        assert acquire.await_args.args[:2] == (
+            session,
+            ((receipt["schema_name"], ["code_catalog", "code_sets_result_generation"]),),
+        )
         assert [str(call.args[0]) for call in session.execute.await_args_list] == [
             f'DROP TABLE "{receipt["schema_name"]}"."code_catalog" RESTRICT',
             f'DROP TABLE "{receipt["schema_name"]}"."code_sets_result_generation" RESTRICT',

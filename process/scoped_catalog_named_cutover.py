@@ -32,10 +32,11 @@ async def _require_input(session, handoff, settings, *, nowait=True):
     return spec
 
 
-async def _require_current(session, handoff, models, *, lock=False):
+async def _require_current(session, handoff, models):
     schema, importer = handoff["schema_name"], handoff["importer_id"]
-    await storage.require_tables(session, schema, models, lock="ACCESS EXCLUSIVE" if lock else "SHARE")
     vector = await generations.read_generations(session, schema, lock=True, importer=importer)
+    # Hold SHARE while validating and hashing live rows so concurrent SELECT readers stay unblocked.
+    await storage.require_tables(session, schema, models, lock="SHARE")
     expected_by_field = generations.compatible_expected_generations(
         vector, handoff["expected_generations"], contract=handoff.get("contract"), importer=importer
     )
@@ -204,57 +205,76 @@ async def publish(session, run, handoff, settings, *, source_copy):
     vector, before = await _require_current(session, handoff, models)
     identifier, schema, spec = await _compose(session, handoff, models, source_copy)
     await storage.protect_tables(session, schema, models, settings, candidate=True)
+    prepared_receipt = await generations.capture_generation_receipt(session, schema, handoff["importer_id"])
 
     async def advance():
         """Advance this source only inside the whole-family cutover transaction."""
         return await generations.publish_generation(
-            session, settings.schema, handoff["importer_id"], include_relationships=handoff["include_relationships"]
+            session,
+            settings.schema,
+            handoff["importer_id"],
+            include_relationships=handoff["include_relationships"],
+            prepared_receipt=prepared_receipt,
         )
 
+    await _drop_input(session, handoff)
     current, retained_by_field = await activate_prepared(
-        session, handoff, (identifier, schema, spec), settings, advance
+        session, handoff, (identifier, schema, spec), settings, advance, verified_current=(vector, before)
     )
     receipt_by_field = {"handoff": handoff, "retained": retained_by_field}
-    await _drop_input(session, handoff)
     await _finish(session, handoff, status="succeeded", metric="scoped_catalog_publication", receipt=receipt_by_field)
     return current
 
 
-async def activate_prepared(session, handoff, candidate, settings, publish_generation):
+async def activate_prepared(
+    session, handoff, candidate, settings, publish_generation, *, verified_current=None, retain_previous=True
+):
     """Share whole-family CAS, native exchange and logical retention with archive callers."""
     identifier, schema, spec = candidate
     models = spec.model_types
-    generations_by_importer, before = await _require_current(session, handoff, models, lock=True)
+    generations_by_importer, before = (
+        await _require_current(session, handoff, models) if verified_current is None else verified_current
+    )
     if "run_id" in handoff:
         await _require_pending(session, handoff, lock=True)
-    pairs = await storage.require_tables(session, schema, models)
-    # These transient local handles are used only by the existing native DDL primitive.
-    stage = native.ReferenceFamilyStageOwnership(
-        spec.importer_id, identifier, schema, await native._schema_oid(session, schema), pairs
-    )
-    incumbent = native.ReferenceFamilyIncumbent(
-        spec.importer_id, settings.schema, await storage.require_tables(session, settings.schema, models)
-    )
-    predecessor = await native._rotate_family_relations(session, spec, stage, incumbent)
-    await retention.copy_generations(session, settings.schema, predecessor, generations_by_importer)
-    current = await publish_generation()
-    published = await generations.read_generations(session, settings.schema, importer=handoff["importer_id"])
-    retained_by_field = {
-        "contract": retention.CONTRACT,
-        "importer": handoff["importer_id"],
-        "dataset_id": str(identifier),
-        "schema_name": predecessor,
-        "live_schema": settings.schema,
-        "generation_table": generations.TABLES[handoff["importer_id"]],
-        "tables": before,
-        "previous_generations": generations_by_importer,
-        "published_generations": published,
-        "publication_handoff_sha256": handoff.get("handoff_sha256"),
-    }
-    await retention.record_retained(session, retained_by_field, settings)
+    await storage.require_tables(session, schema, models)
+    predecessor = native.reference_family_predecessor_schema(identifier)
+    await native.create_model_family_predecessor_schema(session, spec.importer_id, predecessor)
+    if retain_previous:
+        await retention.copy_generations(session, settings.schema, predecessor, generations_by_importer)
     controls = tuple(SimpleNamespace(__tablename__=generations.TABLES[name]) for name in generations_by_importer)
-    await storage.protect_tables(session, settings.schema, controls, settings)
-    await session.execute(text(f"DROP SCHEMA {native._quoted(schema)} RESTRICT"))
+    current = await publish_generation()
+    retained_by_field = None
+    if retain_previous:
+        published = await generations.read_generations(session, settings.schema, importer=handoff["importer_id"])
+        retained_by_field = {
+            "contract": retention.CONTRACT,
+            "importer": handoff["importer_id"],
+            "dataset_id": str(identifier),
+            "schema_name": predecessor,
+            "live_schema": settings.schema,
+            "generation_table": generations.TABLES[handoff["importer_id"]],
+            "tables": before,
+            "previous_generations": generations_by_importer,
+            "published_generations": published,
+            "publication_handoff_sha256": handoff.get("handoff_sha256"),
+        }
+        await retention.record_retained(session, retained_by_field, settings)
+    live_names = (*spec.table_names, *(control.__tablename__ for control in controls))
+
+    async def exchange_tables():
+        """Restrict the outgoing grants and exchange the complete locked table family."""
+        protected_names = live_names if retain_previous else tuple(control.__tablename__ for control in controls)
+        await storage.grant_read_access(session, settings.schema, protected_names, settings)
+        await storage.swap_tables(session, settings.schema, schema, predecessor, spec.table_names)
+        if not retain_previous:
+            # Archive rollback already retains its original predecessor.
+            for name in spec.table_names:
+                await session.execute(text(f"DROP TABLE {storage.qualified(predecessor, name)} RESTRICT"))
+            await session.execute(text(f"DROP SCHEMA {native._quoted(predecessor)} RESTRICT"))
+        await session.execute(text(f"DROP SCHEMA {native._quoted(schema)} RESTRICT"))
+
+    await storage.run_cutover(session, ((settings.schema, live_names),), exchange_tables)
     return current, retained_by_field
 
 
@@ -271,10 +291,9 @@ async def cancel(session, run, handoff, settings):
     )
 
 
-async def _restore_generation(session, logical, current, importer):
-    """Advance the local revision while restoring the retained source content and origin."""
+async def _prepare_restore_generation(session, logical, current, importer):
+    """Read rollback row counts and metadata from the locked predecessor schema before cutover."""
     previous = logical["previous_generations"][importer]
-    table = storage.qualified(logical["live_schema"], generations.TABLES[importer])
     if current[importer]["local_generation"] >= 2**63 - 1:
         raise RuntimeError("catalog rollback generation is exhausted")
     assignments = [
@@ -285,7 +304,7 @@ async def _restore_generation(session, logical, current, importer):
     ]
     if importer == "code-sets":
         count, digest, _ = await generations.codes._slice_identity(
-            session, logical["live_schema"], complete=previous["origin_generation"] is not None
+            session, logical["schema_name"], complete=previous["origin_generation"] is not None
         )
         assignments += ["code_catalog_oid=NULL", "row_count=:row_count", "row_sha256=:row_sha256"]
         values_by_field = {
@@ -313,38 +332,61 @@ async def _restore_generation(session, logical, current, importer):
         }
     if isinstance(values_by_field["published_at"], str):
         values_by_field["published_at"] = datetime.fromisoformat(values_by_field["published_at"])
+    return assignments, values_by_field
+
+
+async def _restore_generation(session, logical, current, importer, *, prepared_restore=None):
+    """Advance the local revision while restoring the retained source content and origin."""
+    table = storage.qualified(logical["live_schema"], generations.TABLES[importer])
+    assignments, values_by_field = (
+        await _prepare_restore_generation(session, logical, current, importer)
+        if prepared_restore is None
+        else prepared_restore
+    )
     await session.execute(text(f"UPDATE {table} SET " + ",".join(assignments) + " WHERE id=1"), values_by_field)
 
 
 async def rollback(session, receipt, settings):
     """Restore a retained family atomically, refusing any later source generation."""
     retained = receipt["retained"]
-    logical = await retention.require_retained(session, retained)
+    logical = retention.logical_receipt(retained)
     if logical["live_schema"] != settings.schema:
         raise RuntimeError("catalog rollback destination differs")
     models = storage.MODELS if len(logical["tables"]) == 3 else storage.MODELS[:1]
-    await storage.require_tables(session, settings.schema, models, lock="ACCESS EXCLUSIVE")
+    retained_importers = retention.retained_generation_names(retained)
+    data_names = tuple(model.__tablename__ for model in models)
     current = await generations.read_generations(session, settings.schema, lock=True, importer=logical["importer"])
+    retained_family = await retention.fence_retained(session, retained, logical)
+    await storage.require_tables(session, settings.schema, models, lock="SHARE")
     expected_by_field = generations.compatible_expected_generations(
         current, logical["published_generations"], contract=retained["contract"], importer=logical["importer"]
     )
     if current != expected_by_field:
         raise RuntimeError("catalog rollback source generation changed")
     await generations.validate_published_content(session, settings.schema, current)
-    await storage.require_tables(session, logical["schema_name"], models, lock="ACCESS EXCLUSIVE")
-    for model in models:
-        name = model.__tablename__
-        await session.execute(text(f"DROP TABLE {storage.qualified(settings.schema, name)} RESTRICT"))
-        await session.execute(
-            text(
-                f"ALTER TABLE {storage.qualified(logical['schema_name'], name)} SET SCHEMA {native._quoted(settings.schema)}"
+    restores_by_importer = {
+        importer: await _prepare_restore_generation(session, logical, current, importer)
+        for importer in retained_importers
+    }
+    for importer in retained_importers:
+        await _restore_generation(session, logical, current, importer, prepared_restore=restores_by_importer[importer])
+    restored = await generations.read_generations(session, settings.schema, importer=logical["importer"])
+
+    async def restore_tables():
+        """Restore the named predecessor and its control tables in one locked exchange."""
+        for model in models:
+            name = model.__tablename__
+            await session.execute(text(f"DROP TABLE {storage.qualified(settings.schema, name)} RESTRICT"))
+            await session.execute(
+                text(
+                    f"ALTER TABLE {storage.qualified(logical['schema_name'], name)} SET SCHEMA {native._quoted(settings.schema)}"
+                )
             )
-        )
-    for importer in retention.retained_generation_names(retained):
-        await _restore_generation(session, logical, current, importer)
-    for importer in retention.retained_generation_names(retained):
-        await session.execute(
-            text(f"DROP TABLE {storage.qualified(logical['schema_name'], generations.TABLES[importer])} RESTRICT")
-        )
-    await session.execute(text(f"DROP SCHEMA {native._quoted(logical['schema_name'])} RESTRICT"))
-    return await generations.read_generations(session, settings.schema, importer=logical["importer"])
+        for importer in retained_importers:
+            await session.execute(
+                text(f"DROP TABLE {storage.qualified(logical['schema_name'], generations.TABLES[importer])} RESTRICT")
+            )
+        await session.execute(text(f"DROP SCHEMA {native._quoted(logical['schema_name'])} RESTRICT"))
+
+    await storage.run_cutover(session, (retained_family, (settings.schema, data_names)), restore_tables)
+    return restored

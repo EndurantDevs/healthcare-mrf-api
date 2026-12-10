@@ -388,11 +388,14 @@ async def cleanup_stage(session, stage: dict, *, receiving: bool) -> None:
 
 
 async def _lock_live(session, destination: str) -> None:
+    from process.scoped_catalog_named_generation import read_generations
+
+    await read_generations(session, destination, lock=True, importer="ms-drg")
     await session.execute(
         text(
             "LOCK TABLE "
             + ",".join(f"{_quoted(destination)}.{_quoted(name)}" for name in TABLES)
-            + " IN SHARE ROW EXCLUSIVE MODE"
+            + " IN SHARE ROW EXCLUSIVE MODE NOWAIT"
         )
     )
 
@@ -404,7 +407,7 @@ async def _current(session, destination: str, *, lock=True) -> tuple[dict, dict]
                 text(
                     f"SELECT local_lineage_id,local_generation,origin_lineage_id,origin_generation,"
                     f"published_at,include_relationships,receipt FROM {_quoted(destination)}.{GENERATION_TABLE} "
-                    f"WHERE id=1{' FOR UPDATE' if lock else ''}"
+                    f"WHERE id=1{' FOR UPDATE NOWAIT' if lock else ''}"
                 )
             )
         )
@@ -535,7 +538,15 @@ async def _has_foreign_key_collision(session, destination: str, stage: dict, nam
 
 
 async def _publish_source_slices(
-    session, destination, stage, names, *, previous, manifest, source_copy, publication_policy=None
+    session,
+    destination,
+    stage,
+    names,
+    *,
+    previous,
+    manifest,
+    source_copy,
+    publication_policy=None,
 ):
     """Compose frozen source slices while retaining every other producer's current rows."""
     from process import scoped_catalog_publication as publication
@@ -554,25 +565,25 @@ async def _publish_source_slices(
     )
     require(_has_same_generation(composed.generations["ms-drg"], previous), "MS-DRG publication generation changed")
 
+    current_receipt = await capture_result(session, composed.ownership.schema_name)
+    if manifest is None:
+        require(all(entry["row_count"] == 0 for entry in current_receipt["tables"]), "MS-DRG rollback result differs")
+    else:
+        require(
+            _content(current_receipt) == manifest["tables"]
+            and current_receipt["content_sha256"] == manifest["content_sha256"],
+            "MS-DRG activation result differs",
+        )
+
     async def _publish_generation():
-        current_receipt = await capture_result(session, destination)
-        if manifest is None:
-            require(
-                all(entry["row_count"] == 0 for entry in current_receipt["tables"]), "MS-DRG rollback result differs"
-            )
-        else:
-            require(
-                _content(current_receipt) == manifest["tables"]
-                and current_receipt["content_sha256"] == manifest["content_sha256"],
-                "MS-DRG activation result differs",
-            )
         return await _write_generation(
             session, destination, previous, manifest=manifest, receipt=None if manifest is None else current_receipt
         )
 
-    current, retained = await publication.activate_catalog_family(session, composed, _publish_generation)
     await publication.cleanup_catalog_input(session, incoming)
-    return current, retained
+    return await publication.activate_catalog_family(
+        session, composed, _publish_generation, retain_previous=names != PREDECESSORS
+    )
 
 
 async def _write_generation(
@@ -677,7 +688,7 @@ async def rollback_activation(
             "content_sha256": _digest(activation["before"]),
         }
     )
-    restored, retained = await _publish_source_slices(
+    restored, _ = await _publish_source_slices(
         session,
         destination,
         stage,
@@ -687,7 +698,4 @@ async def rollback_activation(
         source_copy=source_copy,
         publication_policy=publication_policy,
     )
-    from process.scoped_catalog_retention import cleanup_retained_catalog
-
-    await cleanup_retained_catalog(session, retained)
     return restored

@@ -125,7 +125,7 @@ async def test_generation_read_keeps_optional_companion_and_lock_semantics(monke
     }
     statement = str(session.execute.await_args.args[0])
     assert statement.startswith("SELECT id,") and f'"serving"."{generations.TABLES[importer]}"' in statement
-    assert statement.endswith(" FOR UPDATE") is lock
+    assert statement.endswith(" FOR UPDATE NOWAIT") is lock
 
 
 @pytest.mark.asyncio

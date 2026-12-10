@@ -126,19 +126,18 @@ async def record_retained(session, receipt, settings):
     )
     if changed != 1:
         raise RuntimeError("retained catalog record already exists")
-    data_models = storage.MODELS if len(receipt["tables"]) == 3 else storage.MODELS[:1]
     controls = tuple(
         SimpleNamespace(__tablename__=generations.TABLES[name]) for name in receipt["previous_generations"]
     )
-    await storage.protect_tables(session, schema, (*data_models, *controls), settings, candidate=True)
-    await require_retained(session, receipt)
+    await storage.protect_tables(session, schema, controls, settings, candidate=True)
+    # The live heaps stay under SHARE until they are moved beside these verified controls.
+    await _read_retained_metadata(session, receipt)
 
 
-async def require_retained(session, receipt):
-    """Resolve retained names and verify content without consulting recorded physical identity."""
+async def _read_retained_metadata(session, receipt):
+    """Verify the bounded stored record and its singleton generations."""
     logical = logical_receipt(receipt)
     schema = logical["schema_name"]
-    models = storage.MODELS if len(logical["tables"]) == 3 else storage.MODELS[:1]
     persisted = await session.scalar(
         text(f"SELECT retained_family FROM {storage.qualified(schema, logical['generation_table'])} WHERE id=1")
     )
@@ -148,6 +147,14 @@ async def require_retained(session, receipt):
         name: logical["previous_generations"][name] for name in retained_generation_names(receipt)
     }:
         raise RuntimeError("retained catalog logical generation differs")
+    return logical
+
+
+async def require_retained(session, receipt):
+    """Revalidate persisted data when opening a previously committed retained family."""
+    logical = await _read_retained_metadata(session, receipt)
+    schema = logical["schema_name"]
+    models = storage.MODELS if len(logical["tables"]) == 3 else storage.MODELS[:1]
     if await storage.table_receipts(session, schema, models) != logical["tables"]:
         raise RuntimeError("retained catalog source data or structure differs")
     await generations.validate_published_content(
@@ -158,14 +165,24 @@ async def require_retained(session, receipt):
     return logical
 
 
-async def cleanup_retained(session, receipt):
-    """Recheck the retained family under a lock before exact-name restrictive drops."""
-    logical = await require_retained(session, receipt)
+async def fence_retained(session, receipt, logical):
+    """Keep retained data and generation records stable during verification and the following switch."""
     schema = logical["schema_name"]
     names = [entry["table"] for entry in logical["tables"]]
-    names += [generations.TABLES[name] for name in retained_generation_names(receipt)]
-    await native._lock_family(session, schema, tuple(sorted(names)), "ACCESS EXCLUSIVE", nowait=True)
+    names.extend(generations.TABLES[name] for name in retained_generation_names(receipt))
+    await native._lock_family(session, schema, tuple(sorted(names)), "SHARE", nowait=True)
     await require_retained(session, receipt)
-    for name in names:
-        await session.execute(text(f"DROP TABLE {storage.qualified(schema, name)} RESTRICT"))
-    await session.execute(text(f"DROP SCHEMA {native._quoted(schema)} RESTRICT"))
+    return schema, names
+
+
+async def cleanup_retained(session, receipt):
+    """Verify under a reader-compatible lock and upgrade only for the restrictive drops."""
+    schema, names = await fence_retained(session, receipt, logical_receipt(receipt))
+
+    async def drop_tables():
+        """Remove only the locked tables of the unreferenced generation."""
+        for name in names:
+            await session.execute(text(f"DROP TABLE {storage.qualified(schema, name)} RESTRICT"))
+        await session.execute(text(f"DROP SCHEMA {native._quoted(schema)} RESTRICT"))
+
+    await storage.run_cutover(session, ((schema, names),), drop_tables)
