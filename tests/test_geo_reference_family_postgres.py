@@ -1,9 +1,9 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Real Geo producer/archive swaps under native component roles, not a runtime manifest."""
 
+import asyncio
 import csv
 import subprocess
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from uuid import uuid4
 
@@ -107,16 +107,14 @@ async def _assert_bootstrap_archive_transition(component, index_profile):
         return original, original_oid
 
 
-async def _retain_geo_heap(session, oid):
-    """Move only the actual predecessor heap, preserving its original file and indexes."""
-    schema = archive.reference_family_predecessor_schema(uuid4())
-    await archive.create_model_family_predecessor_schema(session, "geo", schema)
-    name = await session.scalar(text("SELECT relname FROM pg_class WHERE oid=:oid"), {"oid": oid})
-    await session.execute(text(f'ALTER TABLE "mrf".{archive._quoted(name)} SET SCHEMA {archive._quoted(schema)}'))
-    await session.execute(
-        text(f'ALTER TABLE {archive._quoted(schema)}.{archive._quoted(name)} RENAME TO "geo_zip_lookup"')
+async def _retained_schema(session, oid):
+    """Observe the schema where the publisher parked the predecessor and its original indexes."""
+    return await session.scalar(
+        text(
+            "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=:oid AND c.relname='geo_zip_lookup'"
+        ),
+        {"oid": oid},
     )
-    return schema
 
 
 async def _capture_geo_manifest(component):
@@ -155,9 +153,6 @@ async def _refuse_stale_geo_storage(session, schema, manifest):
 
 async def _refuse_geo_retained_drift(session, schema, manifest):
     """Reject a changed retained manifest or content before touching the serving heap or generation."""
-    await session.execute(
-        text(f'LOCK TABLE ONLY "mrf".geo_zip_lookup,{archive._quoted(schema)}.geo_zip_lookup IN ACCESS EXCLUSIVE MODE')
-    )
     serving_oid = await session.scalar(text("SELECT 'mrf.geo_zip_lookup'::regclass::oid::bigint"))
     baseline = await generation.read_reference_family_result_generation_authority(
         session, importer_id="geo", schema_name="mrf"
@@ -180,32 +175,21 @@ async def _refuse_geo_retained_drift(session, schema, manifest):
 
 async def _exchange_retained_geo(session, manifest, schema, oid):
     """Adopt the same authenticated retained heap through the normal generation CAS."""
-    await session.execute(
-        text(f'LOCK TABLE ONLY "mrf".geo_zip_lookup,{archive._quoted(schema)}.geo_zip_lookup IN ACCESS EXCLUSIVE MODE')
-    )
     current_oid = await session.scalar(text("SELECT 'mrf.geo_zip_lookup'::regclass::oid::bigint"))
     cut = await geo_source_storage.capture_geo_retained_cut(session, schema_name=schema, manifest=manifest)
     assert (cut.source_schema, cut.row_count) == (schema, manifest.tables[0].row_count)
-    incumbent = archive.ReferenceFamilyIncumbent("geo", "mrf", (("geo_zip_lookup", current_oid),))
-    predecessor = await generation._read_immutable_activation_predecessor(session, manifest, incumbent)
-    displaced = archive.reference_family_predecessor_schema(uuid4())
-    await archive.create_model_family_predecessor_schema(session, "geo", displaced)
-    await session.execute(text(f'ALTER TABLE "mrf".geo_zip_lookup SET SCHEMA {archive._quoted(displaced)}'))
-    await session.execute(text(f'ALTER TABLE {archive._quoted(schema)}.geo_zip_lookup SET SCHEMA "mrf"'))
-    arguments = (
-        session,
-        manifest,
-        incumbent,
-        manifest.source_serving_generation,
-        (("geo_zip_lookup", oid),),
-        predecessor,
+    predecessor = await generation.read_reference_family_result_generation_authority(
+        session, importer_id="geo", schema_name="mrf"
     )
-    indexes = text("SELECT count(*) FROM pg_indexes WHERE schemaname='mrf' AND tablename='geo_zip_lookup'")
-    if await session.scalar(indexes) != len(_EXPECTED_INDEX_NAMES):
-        # Without the retained cut, a legacy index profile is still not publishable.
-        with pytest.raises(RuntimeError, match="indexes_incomplete"):
-            await generation._adopt_validated_family_generation(*arguments)
-    adopted = await generation._adopt_validated_family_generation(*arguments, geo_retained_cut=cut)
+    displaced = archive.reference_family_predecessor_schema(uuid4())
+    adopted = await geo_source_storage.restore_geo_retained(
+        session,
+        schema_name="mrf",
+        manifest=manifest,
+        cut=cut,
+        expected_authority=predecessor,
+        predecessor_schema=displaced,
+    )
     assert adopted.local_generation == predecessor.local_generation
     assert adopted.serving_generation == manifest.source_serving_generation
     assert await session.scalar(text("SELECT 'mrf.geo_zip_lookup'::regclass::oid::bigint")) == oid
@@ -217,7 +201,7 @@ async def _assert_retained_cut_roundtrip(component, manifest, retained_oid, serv
     """Commit both directions of a retained exchange using actual captured provenance."""
     original_manifest = await _capture_geo_manifest(component)
     async with source_transaction(component.database, isolation="repeatable read") as session:
-        schema = await _retain_geo_heap(session, retained_oid)
+        schema = await _retained_schema(session, retained_oid)
         await _refuse_geo_retained_drift(session, schema, manifest)
         displaced, current_oid, cut = await _exchange_retained_geo(session, manifest, schema, retained_oid)
     async with source_transaction(component.database, isolation="repeatable read") as session:
@@ -391,3 +375,66 @@ async def test_geo_replacement_keeps_indexes_and_fences_generation_and_failure(t
         new_stage = await _prepare_geo_candidate(component)
         await _roundtrip_native_archive(component, new_stage[0], tmp_path / "geo.dump")
         await _assert_atomic_activation(component, old_stage, new_stage, initial_authority, successor_authority)
+
+    if index_profile == "current":
+        await _assert_reads_during_exchange(tmp_path, monkeypatch)
+
+
+async def _assert_reads_during_exchange(tmp_path, monkeypatch):
+    from process import entity_address_cutover_contract as locks
+
+    async with geo_source_component_database(monkeypatch, publisher_controls_serving_schema=True) as component:
+        monkeypatch.setattr(geo_import, "db", component.database)
+        original_authority = await _load_snapshot(component, tmp_path, "Old City")
+        original_oid = await _serving_geo_oid(component)
+        manifest = await _capture_geo_manifest(component)
+
+        async def with_reader(operation, city):
+            busy, release = asyncio.Event(), asyncio.Event()
+            original_wait = locks.wait_for_publication_lock
+
+            async def delay_after_conflict(error, attempt):
+                assert locks.postgres_sqlstate(error) == "55P03"
+                busy.set()
+                await asyncio.wait_for(release.wait(), timeout=10)
+                await original_wait(error, attempt)
+
+            with monkeypatch.context() as settings:
+                settings.setattr(locks, "wait_for_publication_lock", delay_after_conflict)
+                task = None
+                try:
+                    async with component.admin_engine.begin() as pinned:
+                        assert await pinned.scalar(text("SELECT city FROM mrf.geo_zip_lookup")) == city
+                        task = asyncio.create_task(operation())
+                        await asyncio.wait_for(busy.wait(), timeout=15)
+                        async with component.admin_engine.begin() as arriving:
+                            await arriving.execute(text("SET LOCAL statement_timeout = '500ms'"))
+                            assert await arriving.scalar(text("SELECT city FROM mrf.geo_zip_lookup")) == city
+                    release.set()
+                    return await asyncio.wait_for(task, timeout=15)
+                finally:
+                    release.set()
+                    if task is not None and not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+        updated = await with_reader(lambda: _load_snapshot(component, tmp_path, "New City"), "Old City")
+        async with source_transaction(component.database, isolation="repeatable read") as session:
+            retained = await _retained_schema(session, original_oid)
+            cut = await geo_source_storage.capture_geo_retained_cut(session, schema_name=retained, manifest=manifest)
+
+        async def rollback():
+            async with source_transaction(component.database, isolation="repeatable read") as session:
+                return await geo_source_storage.restore_geo_retained(
+                    session,
+                    schema_name="mrf",
+                    manifest=manifest,
+                    cut=cut,
+                    expected_authority=updated,
+                    predecessor_schema=archive.reference_family_predecessor_schema(uuid4()),
+                )
+
+        restored = await with_reader(rollback, "New City")
+        assert restored.serving_generation == original_authority.serving_generation
+        async with component.admin_engine.begin() as conn:
+            assert await conn.scalar(text("SELECT city FROM mrf.geo_zip_lookup")) == "Old City"

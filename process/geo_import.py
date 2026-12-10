@@ -187,7 +187,7 @@ async def load_geo_lookup(
     source_file: Path | None = None,
     *,
     test_mode: bool = False,
-) -> None:
+) -> dict[str, object]:
     """Publish one fully verified private Geo snapshot through trusted source custody."""
     deadline = time.monotonic() + MAX_SECONDS
     csv_path = Path(source_file) if source_file else DEFAULT_SOURCE
@@ -195,18 +195,25 @@ async def load_geo_lookup(
     if time.monotonic() >= deadline:
         raise GeoSourceValidationError("Geo source preflight exceeded its deadline")
     source_transaction_available()
-    await publish_geo_rows(db, _geo_rows(csv_path), expected_geo_row_count, deadline=deadline, test_mode=test_mode)
+    predecessor = await publish_geo_rows(
+        db, _geo_rows(csv_path), expected_geo_row_count, deadline=deadline, test_mode=test_mode
+    )
     logger.info("Loaded %s geo zip rows from %s", expected_geo_row_count, csv_path)
+    return predecessor
 
 
 async def main(test_mode: bool = False, file_path: Path | str | None = None) -> dict[str, object]:
     """Run the geographic lookup import entry point."""
     source_file = Path(file_path) if file_path else None
-    await load_geo_lookup(
+    predecessor = await load_geo_lookup(
         source_file=source_file,
         test_mode=bool(test_mode),
     )
-    return {"test_mode": bool(test_mode), "source_file": str(source_file or DEFAULT_SOURCE)}
+    return {
+        "test_mode": bool(test_mode),
+        "source_file": str(source_file or DEFAULT_SOURCE),
+        "retained_predecessor": predecessor,
+    }
 
 
 @click.command(help="Load geo zip lookup data from support/zip CSV files.")

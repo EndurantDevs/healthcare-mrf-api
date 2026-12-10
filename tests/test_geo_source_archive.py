@@ -176,7 +176,7 @@ async def retained_geo(monkeypatch):
     monkeypatch.setattr(storage, "require_geo_storage", named_storage)
     monkeypatch.setattr(storage, "_retained_geo_catalog", catalog)
     monkeypatch.setattr(rows, "_projected_row_identity", row_content)
-    session = SimpleNamespace(in_transaction=lambda: True)
+    session = SimpleNamespace(in_transaction=lambda: True, execute=AsyncMock())
     cut = await storage.capture_geo_retained_cut(
         session,
         schema_name="retained_geo",
@@ -269,7 +269,7 @@ async def test_retained_consumption_rechecks_names_complete_data_and_origin(reta
             await storage._consume_geo_retained_cut(session, schema, origin, observed.cut)
     else:
         # A separate connection and different catalog address still serve the copied named data.
-        session = SimpleNamespace(is_in_transaction=lambda: True)
+        session = SimpleNamespace(is_in_transaction=lambda: True, execute=AsyncMock())
         observed.named_storage.return_value = 99
         assert await storage._consume_geo_retained_cut(session, schema, origin, observed.cut) == 99
 

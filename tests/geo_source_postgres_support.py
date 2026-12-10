@@ -80,7 +80,9 @@ async def provision_geo(engine, policy, verify_role_profile):
 
 
 @asynccontextmanager
-async def geo_source_component_database(monkeypatch, *, index_profile="current"):
+async def geo_source_component_database(
+    monkeypatch, *, index_profile="current", publisher_controls_serving_schema=False
+):
     """Reuse the real CMS dependency/kernel and add Geo before native-role custody."""
     from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -109,4 +111,13 @@ async def geo_source_component_database(monkeypatch, *, index_profile="current")
         settings.setattr(source, "bootstrap_source_component", bootstrap)
         async with source.source_component_database(settings) as component:
             await provision_geo(component.admin_engine, component.policy, source.verify_native_source_profile)
+            if publisher_controls_serving_schema:
+                async with component.admin_engine.begin() as conn:
+                    await conn.execute(text("ALTER SCHEMA mrf OWNER TO CURRENT_USER"))
+                    await conn.execute(text(f'REVOKE CREATE ON SCHEMA mrf FROM "{component.owner}", PUBLIC'))
+                    await conn.execute(text(f'GRANT USAGE ON SCHEMA mrf TO "{component.owner}"'))
+                    await conn.execute(text(f'GRANT CREATE ON SCHEMA mrf TO "{component.publisher}"'))
+                    assert not await conn.scalar(
+                        text("SELECT has_schema_privilege(:owner,'mrf','CREATE')"), {"owner": component.owner}
+                    )
             yield component

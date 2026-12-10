@@ -192,6 +192,7 @@ from process.reference_family_mrf_receipts import mrf_publication_digest as mrf_
 from process.reference_family_result_generation import (
     RELATION_NAMES_BY_IMPORTER,
     ReferenceFamilyServingGeneration,
+    _activate_manual_reference_stage,
     capture_reference_family_serving_generation,
     publish_adopted_reference_family_generation,
     read_reference_family_result_generation_authority,
@@ -4228,10 +4229,14 @@ async def _lock_and_verify_activation(
 ) -> ReferenceFamilyStageOwnership:
     """Read-lock frozen stages; mutable/manual callers retain exclusive verification."""
     lock_mode = "ACCESS SHARE" if stage_read_only else "ACCESS EXCLUSIVE"
+    if spec.importer_id == "geo" and not stage_read_only:
+        lock_mode = "SHARE"
     async with _bounded_capture(session):
         await _lock_family(session, ownership.schema_name, spec.archive_names, lock_mode, nowait=True)
         incumbent_names = tuple(name for name, oid in expected_incumbent.relation_oids if oid is not None)
-        if incumbent_names and wait_for_readers and not stage_read_only:
+        if incumbent_names and spec.importer_id == "geo":
+            await _lock_family(session, expected_incumbent.schema_name, incumbent_names, "ACCESS SHARE", nowait=True)
+        elif incumbent_names and wait_for_readers and not stage_read_only:
             from process.entity_address_cutover_contract import lock_live_serving_relations
 
             await lock_live_serving_relations(
@@ -4570,26 +4575,8 @@ async def activate_reference_family_stage(
         raise ReferenceFamilyArchiveError("NUCC protected custody requires validated publisher activation")
     ownership = await _lock_and_verify_activation(session, spec, ownership, expected_incumbent)
     tables = await _validate_stage_manifest(session, ownership=ownership, manifest=validated_manifest)
-    predecessor_schema_name, _live_pairs, canonical_publication = await _complete_validated_stage_activation(
-        session, spec, ownership, expected_incumbent, validated_manifest
-    )
-    if spec.importer_id == "mrf":
-        await _return_manual_mrf_ownership(session, ownership, expected_incumbent.schema_name)
-    await publish_adopted_reference_family_generation(
-        session,
-        importer_id=spec.importer_id,
-        schema_name=expected_incumbent.schema_name,
-        source_generation=validated_manifest.source_serving_generation if spec.importer_id == "label" else None,
-    )
-    return await _activation_receipt(
-        session,
-        spec,
-        ownership,
-        expected_incumbent,
-        validated_manifest,
-        tables,
-        predecessor_schema_name,
-        canonical_publication,
+    return await _activate_manual_reference_stage(
+        session, spec, ownership, expected_incumbent, validated_manifest, tables
     )
 
 
