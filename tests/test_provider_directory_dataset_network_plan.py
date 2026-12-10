@@ -270,10 +270,54 @@ def test_affiliation_proof_sql_is_dataset_scoped_and_normalizes_org():
     assert "participating_organization_ref" in sql
     assert "Organization/([A-Za-z0-9.-]{1,64})" in sql
     assert "~ '^[A-Za-z0-9.-]{1,64}$'" in sql
+    from process.provider_directory_profile_reference_sql import EXTENDED_ORGANIZATION_REFERENCE_PATTERN
+
+    assert EXTENDED_ORGANIZATION_REFERENCE_PATTERN in sql
     assert "InsurancePlan" not in sql
     assert "COALESCE(acquisition_root_run_id, import_run_id)" in sql
     assert "AS edge_count" not in sql
     assert "inserted_edges" not in sql
+
+
+def test_extended_affiliation_org_ref_pattern_accepts_hash_and_spaced_ids_only():
+    import re
+
+    from process.provider_directory_profile_reference_sql import EXTENDED_ORGANIZATION_REFERENCE_PATTERN
+
+    pattern = re.compile(EXTENDED_ORGANIZATION_REFERENCE_PATTERN)
+    expected_by_input = {
+        "Organization/#001ABC": "#001ABC",
+        "Organization/#001ABC/_history/2?v=1#frag": "#001ABC",
+        "Organization/EXAMPLE HEALTH": "EXAMPLE HEALTH",
+        "Organization/ACME PLAN/_history/1": "ACME PLAN",
+        "Organization/ACME PLAN/?active=true": "ACME PLAN",
+        "https://example.org/fhir/Organization/ORG_1": "ORG_1",
+        "Organization/_": "_",
+        "Organization/GOOD_ID?next=/Organization/WRONG_ID": "GOOD_ID",
+        "Organization/GOOD_ID#frag/Organization/WRONG_ID": "GOOD_ID",
+    }
+    for raw_ref, expected_id in expected_by_input.items():
+        match = pattern.search(raw_ref)
+        assert match is not None and match.group(1) == expected_id, raw_ref
+    for invalid in (
+        "Organization/",
+        "Organization/#",
+        "Organization/##frag",
+        "Organization/#?v=1",
+        "Organization/a/b",
+        "Organization/bad$id",
+        "Organization/bad$id?next=/Organization/WRONG_ID",
+        "https://example.org/fhir/Other?next=/Organization/WRONG_ID",
+        "https://example.org/fhir/Other#/Organization/WRONG_ID",
+        "Organization/bad\tref",
+        "Organization/ leading",
+        "Organization/trailing ",
+        "Organization/trailing /_history/1",
+        "Practitioner/123",
+        "Organization/" + ("a" * 65),
+        "Organization/#" + ("a" * 64),
+    ):
+        assert pattern.search(invalid) is None, invalid
 
 
 def test_edge_proof_counts_duplicates_and_accepts_valid_zero_edges():

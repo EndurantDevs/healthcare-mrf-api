@@ -6,6 +6,22 @@ from __future__ import annotations
 
 import re
 
+EXTENDED_ORGANIZATION_REFERENCE_PATTERN = (
+    r"(?i)^(?:[^?#]*/)?Organization/"
+    r"(#[A-Za-z0-9._-](?:[A-Za-z0-9._ -]{0,61}[A-Za-z0-9._-])?|"
+    r"[A-Za-z0-9._-](?:[A-Za-z0-9._ -]{0,62}[A-Za-z0-9._-])?)"
+    r"(?:/_history/[A-Za-z0-9.-]{1,64})?/?(?:[?#].*)?$"
+)
+
+
+def affiliation_organization_reference_sql(organization_reference_pattern: str) -> str:
+    """Return SQL extracting an Organization ID from standard or hash/spaced publisher references."""
+    return (
+        "CASE WHEN reference_text ~ '^[A-Za-z0-9.-]{1,64}$' THEN reference_text "
+        f"ELSE COALESCE(substring(reference_text FROM '{organization_reference_pattern}'), "
+        f"substring(reference_text FROM '{EXTENDED_ORGANIZATION_REFERENCE_PATTERN}')) END"
+    )
+
 
 def fhir_reference_resource_id_sql(
     reference_sql: str,
