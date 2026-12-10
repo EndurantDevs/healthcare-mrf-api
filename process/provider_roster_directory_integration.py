@@ -113,22 +113,31 @@ class _RosterAdapter:
         return await _import_group(self, directory, source_record, run_id, persist, progress_callback, cancel_check)
 
 
-ROSTER_ADAPTERS = (
-    _RosterAdapter("sentara", "Sentara Health Plans", "https://www.sentara.com"),
-    _RosterAdapter("ohio-health-choice", "Ohio Health Choice", "https://www.ohiohealthchoice.com"),
-    _RosterAdapter(
-        "imagine-health",
-        "Imagine Health",
-        "https://www.imaginehealth.com",
+def _rate_file_adapter(owner_id, name, endpoint_scope):
+    return _RosterAdapter(
+        owner_id,
+        name,
+        endpoint_scope,
         COVERAGE_MODE="published_rate_file_provider_network_roster",
         COVERAGE_WARNING=(
             "Provider-level membership comes from the published in-network rate file, which lists no service locations."
         ),
-    ),
+    )
+
+
+ROSTER_ADAPTERS = (
+    _RosterAdapter("sentara", "Sentara Health Plans", "https://www.sentara.com"),
+    _RosterAdapter("ohio-health-choice", "Ohio Health Choice", "https://www.ohiohealthchoice.com"),
+    _rate_file_adapter("imagine-health", "Imagine Health", "https://www.imaginehealth.com"),
     _RosterAdapter("three-rivers-preferred", "Three Rivers Preferred", "https://www.medpartnersonline.com"),
     _RosterAdapter("university-health-alliance", "University Health Alliance", "https://www.uhahealth.com"),
     _RosterAdapter("vision-care-direct", "Vision Care Direct", "https://visioncaredirect.com"),
     _RosterAdapter("wps-alliance", "WPS and The Alliance", "https://www.wpshealth.com"),
+    _rate_file_adapter("healthlink", "HealthLink", "https://www.healthlink.com"),
+    _rate_file_adapter("medcost", "MedCost", "https://www.medcost.com"),
+    _rate_file_adapter("sentara-commercial", "Sentara Health Plans", "https://www.sentarahealthplans.com"),
+    _rate_file_adapter("hmsa", "Hawaii Medical Service Association", "https://hmsa.com"),
+    _rate_file_adapter("magnacare", "MagnaCare", "https://www.magnacare.com"),
 )
 
 

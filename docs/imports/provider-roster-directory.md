@@ -36,14 +36,25 @@ provider-level memberships with no `Location` resources. A release that names
 sites for only some rows fails. When the publisher defines a validity interval,
 provide both `effective_start` and `effective_end` as ISO calendar dates.
 
-The `tic-in-network` command reads one network's published Transparency in
-Coverage in-network rate archive. An NPI is a member only when a negotiated rate
-references its provider group. Groups without a rate and NPIs with an invalid
-check digit are excluded. `python -m process.tic_network_roster ARCHIVE` prints
-the NPIs that need an identity. Supply a private JSON object that maps every one
-of them to a reviewed registry identity, or to `null` when the registry does not
-know the NPI or has deactivated it. The command reports both exclusion counts.
-Rate files give no service locations, so do not add registry addresses to them.
+The `tic-in-network` command builds networks from published Transparency in
+Coverage in-network rate files. An NPI is a member only when a negotiated rate
+references its provider group. Work in two steps:
+
+1. `python -m process.tic_network_roster RATE_FILE > members.txt` streams one
+   gzip or zip rate file and prints its members. Groups without a rate and NPIs
+   with an invalid check digit are excluded. `--exclude-network-name` also skips
+   the groups that the publisher labels only with that name. A rated group
+   without a definition stops the command, unless `--undefined-groups` gives the
+   reviewed number of such groups. Standard error reports every exclusion count.
+2. `python -m process.provider_roster_artifacts ... tic-in-network IDENTITIES
+   --members ID members.txt` writes the artifact. Repeat `--members` with the
+   same network ID to combine several rate files into one network.
+
+`IDENTITIES` is a private JSON object that maps every member to a reviewed
+registry identity, or to `null` when the registry does not know the NPI or has
+deactivated it. Rate files give no service locations, so do not add registry
+addresses to them. [Rate-file provider networks](rate-file-provider-networks.md)
+lists the publishers that use this route.
 
 Mount the completed artifact under `HLTHPRT_PROVIDER_ROSTER_INPUT_ROOT` in the
 directory named for the source ID. Restrict write access to the authorized
