@@ -1,6 +1,6 @@
 # Plan pricing card projection
 
-Release-scoped pricing uses the immutable `plan_pricing_factorized_v3`
+Release-scoped pricing uses the immutable `plan_pricing_factorized_v4`
 projection. It stores provider membership and provider geography once, plus
 exact ZIP aggregates in bounded ZIP2 packs. `view=card` joins only the bounded
 cost prefix needed for the requested page to those frozen dimensions; it does
@@ -12,9 +12,8 @@ attached. Explicit `view=full` always retains the existing PTG serving path and
 response shape; only explicit `view=card` requires a supported ready
 projection.
 
-`plan_pricing_card_v2` remains readable only for rolling compatibility. New
-candidates use v3. Requests and workers accept only those two named contracts;
-an unknown attached contract fails closed.
+New candidates use v4. Readers also recognize the existing
+`plan_pricing_factorized_v3` and `plan_pricing_card_v2` formats.
 
 ## Release contract
 
@@ -26,6 +25,15 @@ that digest to the locked provider relation generation. A retry reuses the
 active run or the ready candidate. The publisher waits at most 840 seconds;
 if the build is still running, the release stays unpublished and the error
 retains the run ID for a later replay.
+
+Release-triggered builds require `HLTHPRT_PLAN_PRICING_WORK_LIMITS` on the
+control service and its projection worker. Supply one JSON object with four
+positive integers. `code_membership_probes` and `projection_membership_probes`
+limit the provider memberships visited for one billing code and across the
+build. `code_member_cells` and `projection_member_cells` bound the resulting
+provider-and-ZIP rows before taxonomy filtering. Each per-code limit must fit
+within its corresponding total. Use measured limits for the target workload.
+An absent setting keeps release-triggered admission disabled.
 
 The builder uses a repeatable-read transaction and holds access-share locks on
 the provider, taxonomy, address, ZIP, and geo-assurance relations. It requires

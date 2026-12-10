@@ -48,6 +48,7 @@ def test_catalog_membership_and_inventory_extend_the_existing_target_head():
         "20261210010000_serving_read_path_concurrent_indexes",
         "20261210013000_ptg_v4_pack_only_finalizer_targets",
         "20261210020000_ptg_code_dict_and_storage_external",
+        "20261210030000_pricing_membership_bound",
     )
     assert scripts.get_heads() == [chain[-1]]
     for predecessor, successor in zip(chain, chain[1:]):

@@ -1,10 +1,10 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Select the release reader image and refuse reserved pricing worker launches."""
+"""Select the release reader image and validate release pricing worker launches."""
 
 import os
 
 from db.plan_release_storage import plan_release_schema, storage_relation
-from process.plan_pricing_admission import require, require_unreserved_pricing_run
+from process.plan_pricing_admission import require, require_pricing_admission
 
 RELEASE_IMAGE_ENV = "HLTHPRT_PLAN_RELEASE_WORKER_IMAGE"
 _RELEASE_READER_IMPORTERS = frozenset(
@@ -95,9 +95,9 @@ def release_worker_job_set_matches(spec, request, jobs):
 
 
 async def admit_pricing_worker(connection, run_id):
-    """Refuse a reserved persisted run on the existing worker-action transaction."""
+    """Validate the persisted pricing run on the existing worker-action transaction."""
     native_run = await connection.fetchrow(
         f"SELECT * FROM {storage_relation(plan_release_schema(), 'import_run')} WHERE run_id=$1", run_id
     )
     require(native_run is not None, "worker_run_missing")
-    require_unreserved_pricing_run(dict(native_run))
+    require_pricing_admission(dict(native_run))

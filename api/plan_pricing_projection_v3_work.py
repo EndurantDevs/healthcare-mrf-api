@@ -20,7 +20,7 @@ from api.plan_pricing_projection_v3_code import (
     MAX_RATE_PROFILE_RATES,
 )
 from api.plan_pricing_projection_v3_types import _BuildState
-
+from process.plan_pricing_admission import configured_work_limits
 
 # These fail closed until an exact release census and PostgreSQL resource proof
 # establish bounds with retained headroom.
@@ -202,7 +202,7 @@ class _WorkLimits:
 
 
 def _work_limits(state: _BuildState) -> _WorkLimits:
-    raw_limits = (
+    raw_limits = configured_work_limits() or (
         MAX_CODE_MEMBERSHIP_PROBES,
         MAX_PROJECTION_MEMBERSHIP_PROBES,
         MAX_CODE_MEMBER_CELL_WORK_ROWS,
@@ -265,36 +265,27 @@ def _record_code_work(
 ) -> None:
     if (
         work.membership_probe_rows > limits.code_membership_probes
-        or state.membership_probe_work_rows + work.membership_probe_rows
-        > limits.projection_membership_probes
+        or state.membership_probe_work_rows + work.membership_probe_rows > limits.projection_membership_probes
     ):
         raise ValueError("pricing projection membership-probe work bound exceeded")
     if (
         work.member_cell_rows > limits.code_member_cells
-        or state.member_cell_work_rows + work.member_cell_rows
-        > limits.projection_member_cells
+        or state.member_cell_work_rows + work.member_cell_rows > limits.projection_member_cells
     ):
         raise ValueError("pricing projection member-cell work bound exceeded")
     if (
         work.profile_join_rows > MAX_CODE_RATE_PROFILE_WORK_ROWS
-        or state.rate_profile_work_rows + work.profile_join_rows
-        > MAX_PROJECTION_RATE_PROFILE_WORK_ROWS
+        or state.rate_profile_work_rows + work.profile_join_rows > MAX_PROJECTION_RATE_PROFILE_WORK_ROWS
     ):
         raise ValueError("pricing projection rate-profile work bound exceeded")
     if (
         work.aggregate_join_rows > MAX_CODE_AGGREGATE_WORK_ROWS
-        or state.aggregate_work_rows + work.aggregate_join_rows
-        > MAX_PROJECTION_AGGREGATE_WORK_ROWS
+        or state.aggregate_work_rows + work.aggregate_join_rows > MAX_PROJECTION_AGGREGATE_WORK_ROWS
     ):
         raise ValueError("pricing projection aggregate work bound exceeded")
-    if (
-        work.profile_distinct_rate_count_max > MAX_RATE_PROFILE_RATES
-    ):
+    if work.profile_distinct_rate_count_max > MAX_RATE_PROFILE_RATES:
         raise ValueError("pricing projection rate profile is too large")
-    if (
-        work.profile_rate_count_max > MAX_BIGINT
-        or work.aggregate_rate_count_max > MAX_BIGINT
-    ):
+    if work.profile_rate_count_max > MAX_BIGINT or work.aggregate_rate_count_max > MAX_BIGINT:
         raise ValueError("pricing projection rate count exceeds bigint")
     state.membership_probe_work_rows += work.membership_probe_rows
     state.member_cell_work_rows += work.member_cell_rows
@@ -371,22 +362,14 @@ async def _stage_code_work(
     membership_probe_rows = int(membership_result.scalar_one())
     if membership_probe_rows > membership_probe_limit:
         raise ValueError("pricing projection membership-probe work bound exceeded")
-    rate_work_result = await session.execute(
-        await statement("rate_profile_cardinality", _RATE_PROFILE_WORK_PROBE_SQL)
-    )
+    rate_work_result = await session.execute(await statement("rate_profile_cardinality", _RATE_PROFILE_WORK_PROBE_SQL))
     rate_profile_work_rows = int(rate_work_result.scalar_one())
     if rate_profile_work_rows > rate_profile_work_limit:
         raise ValueError("pricing projection rate-profile work bound exceeded")
-    member_cell_rows = await _stage_member_cells(
-        session, projection_id, code_identity, member_cell_limit, statement
-    )
+    member_cell_rows = await _stage_member_cells(session, projection_id, code_identity, member_cell_limit, statement)
     await session.execute(await statement("set_cell_staging", _SET_CELL_INSERT_SQL))
-    await session.execute(
-        await statement("rate_frequency_staging", _RATE_FREQUENCY_INSERT_SQL)
-    )
-    metrics_result = await session.execute(
-        await statement("work_metrics", _WORK_METRICS_SQL)
-    )
+    await session.execute(await statement("rate_frequency_staging", _RATE_FREQUENCY_INSERT_SQL))
+    metrics_result = await session.execute(await statement("work_metrics", _WORK_METRICS_SQL))
     work = _code_work_from_row(
         membership_probe_rows,
         member_cell_rows,
