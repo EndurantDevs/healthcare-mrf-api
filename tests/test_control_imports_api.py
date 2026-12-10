@@ -1404,7 +1404,7 @@ async def test_enqueue_import_start_wraps_direct_process_importers(monkeypatch):
     assert args[1]["target_module"] == "process.lodes"
     assert args[1]["target_function"] == "process_data"
     assert args[1]["task"] == {"test_mode": True, "import_id": "smoke_lodes"}
-    assert kwargs == {"_queue_name": "arq:LODES"}
+    assert kwargs == {"_queue_name": "arq:LODES", "_job_id": "lodes_start_run_lodes"}
 
 
 @pytest.mark.asyncio
@@ -1439,7 +1439,10 @@ async def test_enqueue_import_start_wraps_kwargs_importers(monkeypatch):
     assert args[1]["target_function"] == "main"
     assert args[1]["call_style"] == "kwargs"
     assert args[1]["task"] == {"test_mode": True, "sources": "icd10cm", "import_id": "smoke_clinical"}
-    assert kwargs == {"_queue_name": "arq:ClinicalReference"}
+    assert kwargs == {
+        "_queue_name": "arq:ClinicalReference",
+        "_job_id": "clinical_reference_start_run_codes",
+    }
 
 
 @pytest.mark.asyncio
@@ -1474,7 +1477,7 @@ async def test_enqueue_import_start_wraps_ms_drg_importer(monkeypatch):
     assert args[1]["target_function"] == "managed_main"
     assert args[1]["call_style"] == "ctx_task"
     assert args[1]["task"] == {"test_mode": True, "include_relationships": True, "relationship_page_limit": 1}
-    assert kwargs == {"_queue_name": "arq:MSDRG"}
+    assert kwargs == {"_queue_name": "arq:MSDRG", "_job_id": "ms_drg_start_run_ms_drg"}
 
 
 @pytest.mark.asyncio
@@ -1751,6 +1754,11 @@ async def test_remove_queued_job_refuses_missing_identity_without_mutation(
 async def test_remove_queued_job_refuses_unresolvable_identity(monkeypatch):
     create_pool = AsyncMock()
     monkeypatch.setattr(control_imports, "create_pool", create_pool)
+    monkeypatch.setattr(
+        control_imports,
+        "_adapter_for_import_row",
+        lambda _run: {"queue": "arq:Synthetic", "function": "control_single_job_start"},
+    )
 
     outcome_by_field = await _remove_queued_job(
         {"run_id": "run_exact", "importer": "clinical-reference", "metrics": {}}
