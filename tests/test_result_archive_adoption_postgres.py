@@ -83,6 +83,12 @@ _TAX_SOURCE_RECEIPT_TABLES = _TAX_SOURCE_REKEYED_TABLES[
 _FINALIZER_MIGRATION_PATH = (
     Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20260825120000_ptg_v4_finalizer_map_pack.py"
 )
+_PACK_ONLY_FINALIZER_MIGRATION_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "alembic"
+    / "versions"
+    / "20261210013000_ptg_v4_pack_only_finalizer_targets.py"
+)
 
 
 def _fixture_rekeyed_tables() -> tuple[str, ...]:
@@ -167,6 +173,14 @@ async def _install_finalizer_map_tables(database: Database, *, schema_name: str,
     migration.upgrade()
     for statement in recorder.executed:
         await database.execute_ddl(statement)
+    pack_only_spec = importlib.util.spec_from_file_location(
+        "receiver_finalizer_pack_only_migration",
+        _PACK_ONLY_FINALIZER_MIGRATION_PATH,
+    )
+    assert pack_only_spec is not None and pack_only_spec.loader is not None
+    pack_only_migration = importlib.util.module_from_spec(pack_only_spec)
+    pack_only_spec.loader.exec_module(pack_only_migration)
+    await database.execute_ddl(pack_only_migration._root_guard_function_sql(schema_name, allow_pack_only_targets=True))
 
 
 async def _install_full_closure_schema(database: Database, *, schema_name: str, monkeypatch) -> None:

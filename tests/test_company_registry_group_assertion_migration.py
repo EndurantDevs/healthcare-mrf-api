@@ -29,21 +29,26 @@ def _migration(revision=REVISION):
     return migration
 
 
+_INVENTORY_HEAD = "20261210020000_ptg_code_dict_and_storage_external"
+_INVENTORY_HEAD_LINEAGE_PAIRS = (
+    (_INVENTORY_HEAD, "20261210013000_ptg_v4_pack_only_finalizer_targets"),
+    ("20261210013000_ptg_v4_pack_only_finalizer_targets", "20261210010000_serving_read_path_concurrent_indexes"),
+    ("20261210010000_serving_read_path_concurrent_indexes", "20261209173000_refresh_serving_zip5_visibility"),
+    ("20261209173000_refresh_serving_zip5_visibility", "20261209140000_plain_serving_zip5_npi_index"),
+    ("20261209140000_plain_serving_zip5_npi_index", "20261208120000_replay_address_canon_v5_functions"),
+    ("20261208120000_replay_address_canon_v5_functions", "20261207150000_address_payer_corroboration_columns"),
+    ("20261207150000_address_payer_corroboration_columns", "20261203230000_serving_lookup_indexes"),
+    ("20261203230000_serving_lookup_indexes", "20261127120000_retire_reviewed_subset_source_guards"),
+    ("20261116090000_profile_capacity_logical_names", "20261115120000_named_output_recovery_document"),
+    ("20261115120000_named_output_recovery_document", "20261115110000_network_retained_read_grant_ledger"),
+    ("20261115110000_network_retained_read_grant_ledger", "20261115100000_prescription_rollup_named_fingerprint"),
+)
+
+
 def _assert_source_inventory_migration_head(script):
     """Require the inventory head and its refresh and catalog predecessors."""
-    head = "20261210010000_serving_read_path_concurrent_indexes"
-    assert script.get_heads() == [head]
-    for child, parent in (
-        (head, "20261209173000_refresh_serving_zip5_visibility"),
-        ("20261209173000_refresh_serving_zip5_visibility", "20261209140000_plain_serving_zip5_npi_index"),
-        ("20261209140000_plain_serving_zip5_npi_index", "20261208120000_replay_address_canon_v5_functions"),
-        ("20261208120000_replay_address_canon_v5_functions", "20261207150000_address_payer_corroboration_columns"),
-        ("20261207150000_address_payer_corroboration_columns", "20261203230000_serving_lookup_indexes"),
-        ("20261203230000_serving_lookup_indexes", "20261127120000_retire_reviewed_subset_source_guards"),
-        ("20261116090000_profile_capacity_logical_names", "20261115120000_named_output_recovery_document"),
-        ("20261115120000_named_output_recovery_document", "20261115110000_network_retained_read_grant_ledger"),
-        ("20261115110000_network_retained_read_grant_ledger", "20261115100000_prescription_rollup_named_fingerprint"),
-    ):
+    assert script.get_heads() == [_INVENTORY_HEAD]
+    for child, parent in _INVENTORY_HEAD_LINEAGE_PAIRS:
         assert script.get_revision(child).down_revision == parent
     assert (
         script.get_revision("20261115100000_prescription_rollup_named_fingerprint").down_revision
@@ -361,7 +366,7 @@ def test_native_fixture_head_checks_preserve_history_without_database_work():
     from tests.test_provider_directory_profile_capacity_adoption_postgres import _assert_registry_migration_lineage
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert _assert_registry_migration_lineage() == {"20261210010000_serving_read_path_concurrent_indexes"}
+    assert _assert_registry_migration_lineage() == {"20261210020000_ptg_code_dict_and_storage_external"}
     assert _assert_address_migration_chain(script) is None
 
 

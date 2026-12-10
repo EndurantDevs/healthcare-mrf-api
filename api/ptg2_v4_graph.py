@@ -21,6 +21,11 @@ from api.ptg2_shared_blocks import (
     _validated_physical_block,
 )
 from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.ptg2_candidate_audit_cache import (
+    active_candidate_audit_cache_scope,
+    get_cached_npi_keys,
+    put_cached_npi_keys,
+)
 from process.ptg_parts.ptg2_physical_binding import PTG2PhysicalBinding
 from process.ptg_parts.ptg2_snapshot_candidates import snapshot_candidate_relation
 from process.ptg_parts.ptg2_v4_snapshot_maps import (
@@ -2840,6 +2845,18 @@ async def v4_npi_keys_for_values(
     normalized_npis = tuple(sorted({int(npi) for npi in npis}))
     if not normalized_npis:
         return {}
+    cache_scope = active_candidate_audit_cache_scope()
+    cached_by_npi: dict[int, int] = {}
+    query_npis = normalized_npis
+    if cache_scope is not None:
+        cached_by_npi, query_npis = get_cached_npi_keys(
+            cache_scope,
+            schema_name,
+            int(snapshot_key),
+            normalized_npis,
+        )
+        if not query_npis:
+            return cached_by_npi
     schema = _quote_ident(schema_name)
     key_lookup_result = await session.execute(
         text(
@@ -2850,12 +2867,22 @@ async def v4_npi_keys_for_values(
                AND npi = ANY(CAST(:npis AS bigint[]))
             """
         ),
-        {"snapshot_key": int(snapshot_key), "npis": normalized_npis},
+        {"snapshot_key": int(snapshot_key), "npis": query_npis},
     )
-    return {
+    fetched_by_npi = {
         int(npi_key_record["npi"]): int(npi_key_record["npi_key"])
         for npi_key_record in (_row_mapping(raw_row) for raw_row in key_lookup_result)
     }
+    if cache_scope is not None:
+        put_cached_npi_keys(
+            cache_scope,
+            schema_name,
+            int(snapshot_key),
+            requested_npis=query_npis,
+            resolved_by_npi=fetched_by_npi,
+        )
+        return {**cached_by_npi, **fetched_by_npi}
+    return fetched_by_npi
 
 
 async def v4_npi_values_for_keys(

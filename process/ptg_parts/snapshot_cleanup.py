@@ -450,18 +450,38 @@ async def _load_serving_resource_record(
     snapshot_id: str,
     context: dict[str, Any],
 ) -> dict[str, Any] | None:
-    rows = await db.all(
-        _SNAPSHOT_SERVING_RESOURCE_SQL.replace(
+    quoted_schema = _quote_ident(schema_name)
+    resource_sql = _SNAPSHOT_SERVING_RESOURCE_SQL
+    if await _is_table_available(schema_name, "ptg2_snapshot_code_scope") and await _is_table_available(
+        schema_name, "ptg2_snapshot_code_map"
+    ):
+        resource_sql = _SNAPSHOT_SERVING_RESOURCE_SQL.replace(
+            "FROM __SCHEMA__.ptg2_v3_code AS dense",
+            "FROM ("
+            "SELECT map.snapshot_key, scope.coverage_scope_id "
+            "FROM __SCHEMA__.ptg2_snapshot_code_map AS map "
+            "JOIN __SCHEMA__.ptg2_snapshot_code_scope AS scope ON scope.snapshot_key = map.snapshot_key "
+            "UNION ALL "
+            "SELECT legacy.snapshot_key, legacy.coverage_scope_id "
+            "FROM __SCHEMA__.ptg2_v3_code AS legacy "
+            "WHERE NOT EXISTS ("
+            "SELECT 1 FROM __SCHEMA__.ptg2_snapshot_code_scope AS active_scope "
+            "WHERE active_scope.snapshot_key = legacy.snapshot_key"
+            ")"
+            ") AS dense",
+        )
+    resource_entries = await db.all(
+        resource_sql.replace(
             "__SCHEMA__",
-            _quote_ident(schema_name),
+            quoted_schema,
         ),
         snapshot_id=snapshot_id,
         shared_snapshot_key=context["snapshot_key"],
         coverage_scope_id=context["coverage_scope_id"],
     )
-    if len(rows) != 1:
+    if len(resource_entries) != 1:
         return None
-    return rows[0] if isinstance(rows[0], dict) else dict(rows[0]._mapping)
+    return resource_entries[0] if isinstance(resource_entries[0], dict) else dict(resource_entries[0]._mapping)
 
 
 def _validate_resource_identity(resource_record: dict[str, Any]) -> list[str]:

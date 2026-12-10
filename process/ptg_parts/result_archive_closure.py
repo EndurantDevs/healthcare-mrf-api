@@ -740,7 +740,9 @@ async def _validate_finalizer_targets(
         {"snapshot_key": snapshot_key, "anchor_limit": anchor_limit},
     )
     anchored_targets = {bytes(_mapping(row).get("block_hash") or b"") for row in query}
-    if not anchored_targets or anchored_targets != decoded_targets:
+    if anchored_targets and anchored_targets != decoded_targets:
+        raise ResultArchiveClosureError("archive closure finalizer targets are incomplete")
+    if not anchored_targets and not decoded_targets:
         raise ResultArchiveClosureError("archive closure finalizer targets are incomplete")
 
 

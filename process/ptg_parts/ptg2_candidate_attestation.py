@@ -48,6 +48,7 @@ from process.ptg_parts.ptg2_invalid_price_exclusion import (
 )
 from process.ptg_parts.ptg2_lifecycle_lock import (
     acquire_ptg2_source_lifecycle_lock,
+    run_with_ptg2_lifecycle_retry,
 )
 from process.ptg_parts.ptg2_provider_quarantine import (
     provider_identifier_quarantine_evidence,
@@ -1427,13 +1428,17 @@ async def record_candidate_audit_attestation(
         evaluated_at=preflight_now,
     )
     schema_name = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
-    async with db.transaction() as session:
-        evidence, attestation_digest, expires_at = await _record_candidate_attestation_in_transaction(
-            session,
-            schema_name=schema_name,
-            attestation_target=attestation_target,
-            report=report,
-        )
+
+    async def _record_tx():
+        async with db.transaction() as session:
+            return await _record_candidate_attestation_in_transaction(
+                session,
+                schema_name=schema_name,
+                attestation_target=attestation_target,
+                report=report,
+            )
+
+    evidence, attestation_digest, expires_at = await run_with_ptg2_lifecycle_retry(_record_tx)
     return _candidate_attestation_result(
         attestation_target=attestation_target,
         evidence=evidence,
@@ -1802,35 +1807,39 @@ async def load_held_candidate_audit_attestation(
         storage_generation=storage_generation,
     )
     schema_name = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
-    async with db.transaction() as session:
-        await acquire_ptg2_source_lifecycle_lock(
-            session,
-            source_key=target_by_field["source_key"],
-        )
-        identity = await _locked_candidate_identity(
-            session,
-            schema_name=schema_name,
-            snapshot_id=target_by_field["snapshot_id"],
-        )
-        expected_identity_by_field = {
-            name: target_by_field[name]
-            for name in (
-                "source_key",
-                "plan_id",
-                "plan_market_type",
-                "storage_generation",
+
+    async def _load_held_tx():
+        async with db.transaction() as session:
+            await acquire_ptg2_source_lifecycle_lock(
+                session,
+                source_key=target_by_field["source_key"],
             )
-        }
-        if any(identity[key] != expected_value for key, expected_value in expected_identity_by_field.items()):
-            raise ValueError("candidate identity changed after its release audit")
-        attestation = await _load_candidate_audit_attestation_in_transaction(
-            session,
-            schema_name=schema_name,
-            snapshot_id=target_by_field["snapshot_id"],
-            identity=identity,
-            activation_intent=PTG2_CANDIDATE_ACTIVATION_INTENT_AUDIT_ONLY,
-            allow_expired=True,
-        )
+            identity = await _locked_candidate_identity(
+                session,
+                schema_name=schema_name,
+                snapshot_id=target_by_field["snapshot_id"],
+            )
+            expected_identity_by_field = {
+                name: target_by_field[name]
+                for name in (
+                    "source_key",
+                    "plan_id",
+                    "plan_market_type",
+                    "storage_generation",
+                )
+            }
+            if any(identity[key] != expected_value for key, expected_value in expected_identity_by_field.items()):
+                raise ValueError("candidate identity changed after its release audit")
+            return await _load_candidate_audit_attestation_in_transaction(
+                session,
+                schema_name=schema_name,
+                snapshot_id=target_by_field["snapshot_id"],
+                identity=identity,
+                activation_intent=PTG2_CANDIDATE_ACTIVATION_INTENT_AUDIT_ONLY,
+                allow_expired=True,
+            )
+
+    attestation = await run_with_ptg2_lifecycle_retry(_load_held_tx)
     if attestation is None:
         return None
     return _held_attestation_response(attestation)

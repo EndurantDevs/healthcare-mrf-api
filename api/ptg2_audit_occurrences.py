@@ -16,6 +16,7 @@ from api.ptg2_db_sidecars import lookup_shared_price_atoms_from_db
 from api.ptg2_response import _canonical_price_row
 from api.ptg2_serving import (
     _payload_schema,
+    _shared_v3_code_table,
     _version_three_dictionary_values,
     _version_three_price_payload,
 )
@@ -274,10 +275,16 @@ def _audit_page_ctes(market_filter: str, *, payload_schema: str) -> str:
     """
 
 
-def _audit_page_sql(*, filter_market_type: bool, payload_schema: str = PTG2_SCHEMA) -> str:
+def _audit_page_sql(
+    *,
+    filter_market_type: bool,
+    payload_schema: str = PTG2_SCHEMA,
+    code_relation: str | None = None,
+) -> str:
     """Build the audit-page query, optionally filtering scope by market type."""
 
     market_filter = "AND logical_scope.plan_market_type = :plan_market_type" if filter_market_type else ""
+    resolved_code_relation = code_relation or f"{payload_schema}.ptg2_v3_code"
     return f"""
         {_audit_page_ctes(market_filter, payload_schema=payload_schema)}
         SELECT scope_summary.scope_count,
@@ -306,7 +313,7 @@ def _audit_page_sql(*, filter_market_type: bool, payload_schema: str = PTG2_SCHE
           FROM scope_summary
          CROSS JOIN sample_total
           LEFT JOIN sample_page ON TRUE
-          LEFT JOIN {payload_schema}.ptg2_v3_code code
+          LEFT JOIN {resolved_code_relation} code
             ON code.snapshot_key = :shared_snapshot_key
            AND code.code_key = sample_page.code_key
           LEFT JOIN {payload_schema}.ptg2_v3_provider_set provider_set
@@ -378,8 +385,19 @@ async def audit_occurrences_payload(
         raise PTG2ManifestArtifactError("PTG2 audit occurrences require a sealed persisted audit sample")
 
     payload_schema = _payload_schema(serving_tables, default_schema=PTG2_SCHEMA)
+    code_relation = (
+        _shared_v3_code_table(serving_tables)
+        if getattr(serving_tables, "uses_code_dict", False)
+        else f"{payload_schema}.ptg2_v3_code"
+    )
     query_result = await session.execute(
-        text(_audit_page_sql(filter_market_type=bool(plan_market_type), payload_schema=payload_schema)),
+        text(
+            _audit_page_sql(
+                filter_market_type=bool(plan_market_type),
+                payload_schema=payload_schema,
+                code_relation=code_relation,
+            )
+        ),
         {
             "snapshot_id": resolved_snapshot_id,
             "plan_ids": ein_plan_id_variants(plan_id),

@@ -9,6 +9,11 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from sqlalchemy import text
 
 from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.ptg2_candidate_audit_cache import (
+    active_candidate_audit_cache_scope,
+    get_cached_validated_pack,
+    put_cached_validated_pack,
+)
 from process.ptg_parts.ptg2_v4_finalizer_maps import (
     PTG2_V4_FINALIZER_MAP_PACK_TABLE,
     PTG2_V4_FINALIZER_PACKED_OBJECT_KIND_SET,
@@ -22,7 +27,6 @@ from process.ptg_parts.ptg2_v4_snapshot_maps import (
     PTG2_V4_DEFAULT_COORDINATES_PER_PACK,
     V4SnapshotMapCoordinate,
 )
-
 
 PTG2_V4_FINALIZER_RANGE_PACK_BATCH_ROWS = 128
 
@@ -89,10 +93,7 @@ class _RangeReadState:
         return cls(
             ranges=ranges,
             pack_limit=pack_limit,
-            bounds_by_range={
-                range_key: (lower_bound, upper_bound)
-                for range_key, lower_bound, upper_bound in ranges
-            },
+            bounds_by_range={range_key: (lower_bound, upper_bound) for range_key, lower_bound, upper_bound in ranges},
             keys_by_range={range_key: set() for range_key, _lower, _upper in ranges},
         )
 
@@ -114,10 +115,7 @@ class _RangeReadState:
     def result(self) -> dict[int, tuple[int, ...]]:
         """Return deterministic block-key tuples grouped by requested range."""
 
-        return {
-            range_key: tuple(sorted(block_keys))
-            for range_key, block_keys in self.keys_by_range.items()
-        }
+        return {range_key: tuple(sorted(block_keys)) for range_key, block_keys in self.keys_by_range.items()}
 
 
 def _normalized_map_ranges(
@@ -204,25 +202,19 @@ def _decode_range_pack_batch(
             range_key = int(pack_field_map.get("range_key"))
             pack_no = int(pack_field_map.get("pack_no"))
         except (TypeError, ValueError) as exc:
-            raise FinalizerMapError(
-                "packed finalizer map range query returned an invalid coordinate"
-            ) from exc
+            raise FinalizerMapError("packed finalizer map range query returned an invalid coordinate") from exc
         query_coordinate = (range_key, pack_no)
         if range_key not in state.bounds_by_range or (
             current_coordinate is not None and query_coordinate <= current_coordinate
         ):
-            raise FinalizerMapError(
-                "packed finalizer map range query returned an unexpected pack"
-            )
+            raise FinalizerMapError("packed finalizer map range query returned an unexpected pack")
         coordinates = _decode_map_packs((pack_field_map,), object_kind=object_kind)[0][1]
         if len(coordinates) > PTG2_V4_DEFAULT_COORDINATES_PER_PACK:
             raise FinalizerMapError("packed finalizer map range pack is oversized")
         first_coordinate = (coordinates[0].block_key, coordinates[0].fragment_no)
         previous_pack_no = state.previous_pack_by_range.get(range_key, -1)
         previous_last = state.previous_last_by_range.get(range_key)
-        if pack_no <= previous_pack_no or (
-            previous_last is not None and first_coordinate <= previous_last
-        ):
+        if pack_no <= previous_pack_no or (previous_last is not None and first_coordinate <= previous_last):
             raise FinalizerMapError("packed finalizer map pack ranges overlap")
         state.previous_pack_by_range[range_key] = pack_no
         state.previous_last_by_range[range_key] = (
@@ -248,16 +240,9 @@ def _append_validated_range_keys(
         lower_bound, upper_bound = state.bounds_by_range[range_key]
         retained_keys = state.keys_by_range[range_key]
         for coordinate in coordinates:
-            target_kind, target_entry_count, raw_byte_count = metadata_by_hash[
-                bytes(coordinate.block_hash)
-            ]
-            if (
-                target_kind != coordinate.object_kind
-                or target_entry_count != coordinate.entry_count
-            ):
-                raise FinalizerMapError(
-                    "packed finalizer map target identity is inconsistent"
-                )
+            target_kind, target_entry_count, raw_byte_count = metadata_by_hash[bytes(coordinate.block_hash)]
+            if target_kind != coordinate.object_kind or target_entry_count != coordinate.entry_count:
+                raise FinalizerMapError("packed finalizer map target identity is inconsistent")
             logical_byte_count += raw_byte_count
             block_key = int(coordinate.block_key)
             if lower_bound <= block_key <= upper_bound and block_key not in retained_keys:
@@ -265,9 +250,96 @@ def _append_validated_range_keys(
                     claim_block_key(range_key, block_key)
                 retained_keys.add(block_key)
         if logical_byte_count != int(pack_fields.get("logical_byte_count") or 0):
-            raise FinalizerMapError(
-                "packed finalizer map logical byte count is inconsistent"
-            )
+            raise FinalizerMapError("packed finalizer map logical byte count is inconsistent")
+
+
+def _uncached_range_packs(
+    cache_scope: tuple[str, str],
+    schema: str,
+    decoded_packs: Sequence[_DecodedRangePack],
+) -> list[_DecodedRangePack]:
+    """Return range packs not yet validated in the candidate-audit pack cache."""
+    uncached_packs: list[_DecodedRangePack] = []
+    for range_key, pack_fields, coordinates in decoded_packs:
+        object_kind = str(pack_fields.get("object_kind") or "")
+        cached_entry = get_cached_validated_pack(cache_scope, schema, bytes(pack_fields["map_block_hash"]))
+        if (
+            cached_entry is None
+            or cached_entry[0] != object_kind
+            or cached_entry[1] != int(pack_fields.get("logical_byte_count") or 0)
+        ):
+            uncached_packs.append((range_key, pack_fields, coordinates))
+    return uncached_packs
+
+
+def _retain_decoded_range_keys(
+    decoded_packs: Sequence[_DecodedRangePack],
+    state: _RangeReadState,
+    claim_block_key: Callable[[int, int], None] | None,
+) -> None:
+    """Record matching block keys from already-validated range packs."""
+    for range_key, _pack_fields, coordinates in decoded_packs:
+        lower_bound, upper_bound = state.bounds_by_range[range_key]
+        retained_keys = state.keys_by_range[range_key]
+        _retain_pack_coordinates(
+            range_key,
+            coordinates,
+            bounds=(lower_bound, upper_bound),
+            retained_keys=retained_keys,
+            claim_block_key=claim_block_key,
+        )
+
+
+def _retain_pack_coordinates(
+    range_key: int,
+    coordinates: Sequence[V4SnapshotMapCoordinate],
+    *,
+    bounds: tuple[int, int],
+    retained_keys: set[int],
+    claim_block_key: Callable[[int, int], None] | None,
+) -> None:
+    """Claim and retain matching block keys for one range pack."""
+    lower_bound, upper_bound = bounds
+    for coordinate in coordinates:
+        block_key = int(coordinate.block_key)
+        if lower_bound <= block_key <= upper_bound and block_key not in retained_keys:
+            if claim_block_key is not None:
+                claim_block_key(range_key, block_key)
+            retained_keys.add(block_key)
+
+
+async def _verify_and_cache_range_packs(
+    session: Any,
+    cache_scope: tuple[str, str],
+    *,
+    schema: str,
+    snapshot_key: int,
+    uncached_packs: Sequence[_DecodedRangePack],
+) -> None:
+    """Verify target metadata for uncached range packs and store them in cache."""
+    target_hashes = {bytes(coordinate.block_hash) for _rk, _pf, coords in uncached_packs for coordinate in coords}
+    metadata_by_hash = await _load_target_metadata(
+        session,
+        schema=schema,
+        snapshot_key=snapshot_key,
+        target_hashes=target_hashes,
+    )
+    scratch_ranges = tuple((rk, 0, 0) for rk in sorted({pack[0] for pack in uncached_packs}))
+    _append_validated_range_keys(
+        uncached_packs,
+        metadata_by_hash=metadata_by_hash,
+        state=_RangeReadState.create(scratch_ranges, None),
+        claim_block_key=None,
+    )
+    for _rk, pack_fields, coordinates in uncached_packs:
+        put_cached_validated_pack(
+            cache_scope,
+            schema,
+            snapshot_key=snapshot_key,
+            object_kind=str(pack_fields.get("object_kind") or ""),
+            pack_fields=pack_fields,
+            coordinates=coordinates,
+        )
 
 
 async def _consume_range_pack_batch(
@@ -279,6 +351,20 @@ async def _consume_range_pack_batch(
     state: _RangeReadState,
     claim_block_key: Callable[[int, int], None] | None,
 ) -> None:
+    """Validate target blocks for one range pack batch and retain matching keys."""
+    cache_scope = active_candidate_audit_cache_scope()
+    if cache_scope is not None:
+        uncached_packs = _uncached_range_packs(cache_scope, schema, decoded_packs)
+        if uncached_packs:
+            await _verify_and_cache_range_packs(
+                session,
+                cache_scope,
+                schema=schema,
+                snapshot_key=snapshot_key,
+                uncached_packs=uncached_packs,
+            )
+        _retain_decoded_range_keys(decoded_packs, state, claim_block_key)
+        return
     target_hashes = {
         bytes(coordinate.block_hash)
         for _range_key, _pack_fields, coordinates in decoded_packs

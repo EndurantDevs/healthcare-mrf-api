@@ -80,6 +80,7 @@ class PTG2ServingTables:
     provider_graph_v4_inferred_taxonomy_candidates: dict[str, Any] | None = None
     provider_tax_identity_source_publication: TaxIdentitySourcePublication | None = None
     physical_binding: PTG2PhysicalBinding | None = None
+    uses_code_dict: bool = False
 
     def __post_init__(self):
         """The descriptor is a carrier; every LOCAL read still requires fresh native resolution."""

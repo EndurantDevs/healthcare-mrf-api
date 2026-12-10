@@ -4,14 +4,38 @@
 from __future__ import annotations
 
 from process.ptg_parts import ptg2_shared_gc as shared_gc
+from process.ptg_parts.ptg2_shared_blocks import SharedBlockReference, shared_block_hash
+from process.ptg_parts.ptg2_v4_snapshot_maps import PTG2_V4_MAP_BLOCK_KIND, encode_v4_snapshot_map_pack
+
+_GC_FINALIZER_OBJECT_KIND = "by_code_provider_shard_v1"
+
+
+def _gc_finalizer_map_pack(target_hash: bytes) -> tuple[bytes, bytes]:
+    """Encode one valid single-coordinate PTG4MAP1 finalizer map pack targeting target_hash."""
+
+    coordinate = SharedBlockReference(
+        object_kind=_GC_FINALIZER_OBJECT_KIND,
+        block_key=0,
+        fragment_no=0,
+        entry_count=1,
+        raw_byte_count=1,
+        block_hash=target_hash,
+    )
+    payload = encode_v4_snapshot_map_pack(_GC_FINALIZER_OBJECT_KIND, (coordinate,))
+    block_hash = shared_block_hash(
+        format_version=2,
+        object_kind=PTG2_V4_MAP_BLOCK_KIND,
+        codec="none",
+        payload=payload,
+    )
+    return block_hash, payload
 
 
 async def _create_gc_layout_schema(connection, schema: str) -> None:
     """Create snapshot ownership and binding relations for GC tests."""
 
     await connection.status(
-        f"CREATE TABLE {schema}.ptg2_snapshot "
-        "(snapshot_id varchar(96) PRIMARY KEY, manifest jsonb)"
+        f"CREATE TABLE {schema}.ptg2_snapshot (snapshot_id varchar(96) PRIMARY KEY, manifest jsonb)"
     )
     await connection.status(
         f"""
@@ -104,9 +128,7 @@ async def _create_gc_storage_tables(connection, schema: str) -> None:
         "ptg2_block_build_pin",
     }
     for table_name in set(shared_gc._SHARED_TABLE_NAMES) - excluded_tables:
-        await connection.status(
-            f'CREATE TABLE {schema}."{table_name}" (snapshot_key bigint)'
-        )
+        await connection.status(f'CREATE TABLE {schema}."{table_name}" (snapshot_key bigint)')
 
 
 async def _create_gc_block_schema(connection, schema: str) -> None:
@@ -132,9 +154,12 @@ async def _insert_gc_finalizer_fixture(
     await connection.status(
         f"""
         INSERT INTO {schema}.ptg2_v4_finalizer_map_pack
-            (snapshot_key, map_block_hash)
-        VALUES (77, :map_block_hash)
+            (snapshot_key, object_kind, pack_no, first_block_key,
+             first_fragment_no, last_block_key, last_fragment_no,
+             coordinate_count, entry_count, map_block_hash)
+        VALUES (77, :object_kind, 0, 0, 0, 0, 0, 1, 1, :map_block_hash)
         """,
+        object_kind=_GC_FINALIZER_OBJECT_KIND,
         map_block_hash=finalizer_hashes[0],
     )
     await connection.status(
@@ -183,6 +208,7 @@ async def _insert_gc_build_pins(
 __all__ = [
     "_create_gc_block_schema",
     "_create_gc_layout_schema",
+    "_gc_finalizer_map_pack",
     "_insert_gc_build_pins",
     "_insert_gc_finalizer_fixture",
 ]

@@ -290,6 +290,7 @@ from process.ptg_parts.address_assurance import (
 from process.ptg_parts.ptg2_candidate_attestation import (
     PTG2_CANDIDATE_ATTESTATION_SUPPORTED_CONTRACTS,
 )
+from process.ptg_parts.ptg2_code_dict import resolve_shared_v3_code_relation
 from process.ptg_parts.ptg2_manifest_artifacts import (
     ManifestReadLimitError,
     PTG2ManifestArtifactError,
@@ -2203,8 +2204,7 @@ def _payload_schema(serving_tables: PTG2ServingTables, *, default_schema: str | 
 
 
 def _shared_v3_code_table(serving_tables: PTG2ServingTables | None = None) -> str:
-    binding = getattr(serving_tables, "physical_binding", None)
-    return binding.relation("ptg2_v3_code") if binding else f"{PTG2_SCHEMA}.ptg2_v3_code"
+    return resolve_shared_v3_code_relation(serving_tables, default_schema=PTG2_SCHEMA)
 
 
 def _shared_v3_snapshot_scope_table() -> str:

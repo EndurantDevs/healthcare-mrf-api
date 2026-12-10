@@ -137,14 +137,12 @@ _ROOT_SELECTION_SQL = _ROOT_SELECTION_SQL_TEMPLATE.format(
 )
 
 _TARGET_ANCHOR_SQL = """
-    SELECT target.block_hash, block.format_version, block.object_kind,
+    SELECT block.block_hash, block.format_version, block.object_kind,
            block.codec, block.entry_count, block.raw_byte_count,
            block.stored_byte_count
-      FROM {schema}.{target_table} AS target
-      JOIN {schema}.ptg2_v3_block AS block ON block.block_hash = target.block_hash
-     WHERE target.snapshot_key = :snapshot_key
-       AND target.block_hash = ANY(CAST(:block_hashes AS bytea[]))
-     ORDER BY target.block_hash
+      FROM {schema}.ptg2_v3_block AS block
+     WHERE block.block_hash = ANY(CAST(:block_hashes AS bytea[]))
+     ORDER BY block.block_hash
 """
 
 _MAP_PACK_SQL = """

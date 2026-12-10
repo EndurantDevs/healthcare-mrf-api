@@ -12,9 +12,9 @@ from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_SHARED_FORMAT_VERSION,
     SharedMappingDigestSummary,
-    _SharedMappingBinaryCopyDigest,
     _non_negative_mapping_aggregate,
     _row_mapping,
+    _SharedMappingBinaryCopyDigest,
 )
 from process.ptg_parts.ptg2_v4_finalizer_map_digest import (
     new_v4_finalizer_kind_digest,
@@ -22,11 +22,11 @@ from process.ptg_parts.ptg2_v4_finalizer_map_digest import (
     v4_finalizer_map_root_digest,
 )
 from process.ptg_parts.ptg2_v4_finalizer_mapping_receipt import (
-    V4FinalizerMappingReceiptSummary,
     _ALL_OBJECT_KINDS,
-    _HybridRequest,
     _PRICE_OBJECT_KINDS,
     _RELATIONAL_COPY_QUERY,
+    V4FinalizerMappingReceiptSummary,
+    _HybridRequest,
     _RootCounts,
     _validated_root_counts,
     summarize_native_finalizer_mapping_receipts,
@@ -34,17 +34,16 @@ from process.ptg_parts.ptg2_v4_finalizer_mapping_receipt import (
 from process.ptg_parts.ptg2_v4_finalizer_maps import (
     PTG2_V4_FINALIZER_MAP_PACK_TABLE,
     PTG2_V4_FINALIZER_MAP_TARGET_TABLE,
-    PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
     PTG2_V4_FINALIZER_PACKED_OBJECT_KIND_SET,
+    PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
     _has_finalizer_map_tables,
     _load_target_metadata,
 )
 from process.ptg_parts.ptg2_v4_snapshot_maps import (
-    _MapSummaryCursor,
     _decode_persisted_map_rows,
+    _MapSummaryCursor,
     _persisted_map_pack,
 )
-
 
 _PACK_BATCH_ROWS = 256
 
@@ -57,6 +56,7 @@ class _PackedTotals:
     logical_byte_count: int = 0
     stored_map_byte_count: int = 0
     kind_digest_by_object_kind: dict[str, bytes] = field(default_factory=dict)
+    target_hashes: set[bytes] = field(default_factory=set)
 
 
 async def load_packed_finalizer_root(
@@ -188,10 +188,9 @@ async def _summarize_packed_kind(
             snapshot_key=request.snapshot_key,
             target_hashes=target_hashes,
         )
+        totals.target_hashes.update(target_hashes)
         for pack_by_name, coordinates in decoded_rows:
-            persisted_pack = _persisted_map_pack(
-                pack_by_name, coordinates, metadata_by_hash
-            )
+            persisted_pack = _persisted_map_pack(pack_by_name, coordinates, metadata_by_hash)
             _append_persisted_pack(
                 totals,
                 persisted_pack,
@@ -235,13 +234,15 @@ async def _copy_price_kind(
     observed_price_count = price_digest.finish_copy()
     expected_count = request.aggregate_by_object_kind[object_kind][0]
     if observed_count != expected_count or observed_price_count != expected_count:
-        raise RuntimeError(
-            f"shared PTG price mapping count changed for {object_kind!r}"
-        )
+        raise RuntimeError(f"shared PTG price mapping count changed for {object_kind!r}")
 
 
-async def _validated_target_count(request: _HybridRequest) -> int:
-    """Validate every persisted anchor's complete CAS metadata setwise."""
+async def _validated_target_count(
+    request: _HybridRequest,
+    *,
+    decoded_target_count: int | None = None,
+) -> int:
+    """Validate legacy target anchors when present or use authenticated pack targets."""
 
     query_result = await request.session.execute(
         text(
@@ -270,14 +271,16 @@ async def _validated_target_count(request: _HybridRequest) -> int:
         },
     )
     counts_by_name = _row_mapping(next(iter(query_result), None))
-    target_count = _non_negative_mapping_aggregate(
-        counts_by_name.get("target_count"), name="packed target_count"
-    )
+    target_count = _non_negative_mapping_aggregate(counts_by_name.get("target_count"), name="packed target_count")
     valid_count = _non_negative_mapping_aggregate(
         counts_by_name.get("valid_target_count"), name="packed valid_target_count"
     )
     if target_count != valid_count:
         raise RuntimeError("packed finalizer target anchors are invalid")
+    if target_count == 0 and decoded_target_count is not None:
+        return decoded_target_count
+    if target_count > 0 and decoded_target_count is not None and target_count != decoded_target_count:
+        raise RuntimeError("packed finalizer target anchor count changed")
     return target_count
 
 
@@ -296,9 +299,7 @@ def _validate_packed_totals(
         "stored_map_byte_count",
     ):
         if getattr(totals, field_name) != getattr(root_counts, field_name):
-            raise RuntimeError(
-                f"packed finalizer root disagrees for {field_name}"
-            )
+            raise RuntimeError(f"packed finalizer root disagrees for {field_name}")
     observed_digest = v4_finalizer_map_root_digest(
         totals.kind_digest_by_object_kind,
         required_object_kinds=PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
@@ -321,22 +322,10 @@ def _finish_hybrid_summary(
     canonical_summary = canonical_digest.finish()
     packed_summary = packed_digest.finish()
     price_summary = price_digest.finish()
-    price_mapping_count = sum(
-        aggregate_counts[0]
-        for aggregate_counts in request.aggregate_by_object_kind.values()
-    )
-    price_unique_count = sum(
-        aggregate_counts[1]
-        for aggregate_counts in request.aggregate_by_object_kind.values()
-    )
-    price_entry_count = sum(
-        aggregate_counts[2]
-        for aggregate_counts in request.aggregate_by_object_kind.values()
-    )
-    price_logical_bytes = sum(
-        aggregate_counts[3]
-        for aggregate_counts in request.aggregate_by_object_kind.values()
-    )
+    price_mapping_count = sum(aggregate_counts[0] for aggregate_counts in request.aggregate_by_object_kind.values())
+    price_unique_count = sum(aggregate_counts[1] for aggregate_counts in request.aggregate_by_object_kind.values())
+    price_entry_count = sum(aggregate_counts[2] for aggregate_counts in request.aggregate_by_object_kind.values())
+    price_logical_bytes = sum(aggregate_counts[3] for aggregate_counts in request.aggregate_by_object_kind.values())
     expected_count = root_counts.coordinate_count + price_mapping_count
     expected_entries = root_counts.entry_count + price_entry_count
     if (
@@ -373,9 +362,7 @@ async def summarize_hybrid_finalizer_mappings(
     """Recompute canonical mappings over six packed and two relational kinds."""
 
     if set(aggregate_by_object_kind) != set(_PRICE_OBJECT_KINDS):
-        raise RuntimeError(
-            "packed finalizer layout requires exactly two relational price mappings"
-        )
+        raise RuntimeError("packed finalizer layout requires exactly two relational price mappings")
     request = _HybridRequest(
         session=session,
         schema=schema,
@@ -405,7 +392,10 @@ async def summarize_hybrid_finalizer_mappings(
                 price_digest=price_digest,
             )
     _validate_packed_totals(totals, root_counts, bytes(root_by_name["root_map_digest"]))
-    target_block_count = await _validated_target_count(request)
+    target_block_count = await _validated_target_count(
+        request,
+        decoded_target_count=len(totals.target_hashes),
+    )
     if target_block_count != root_counts.target_block_count:
         raise RuntimeError("packed finalizer target anchor count changed")
     return _finish_hybrid_summary(

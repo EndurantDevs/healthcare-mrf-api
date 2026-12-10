@@ -249,6 +249,7 @@ async def _assert_finalizer_maps_are_populated(
 ) -> None:
     """Reject a fixture that merely carries an empty finalizer table family."""
 
+    target_counts: list[int] = []
     for schema, snapshot_key in (
         (source_schema, source_snapshot_key),
         (destination_schema, destination_snapshot_key),
@@ -260,13 +261,24 @@ async def _assert_finalizer_maps_are_populated(
             )
             > 0
         )
-        assert (
+        root_target_count = int(
+            await database.scalar(
+                f"SELECT target_block_count FROM {schema}.ptg2_v4_finalizer_map_root WHERE snapshot_key = :snapshot_key",
+                snapshot_key=snapshot_key,
+            )
+            or 0
+        )
+        assert root_target_count > 0
+        anchored_target_count = int(
             await database.scalar(
                 f"SELECT COUNT(*) FROM {schema}.ptg2_v4_finalizer_map_target WHERE snapshot_key = :snapshot_key",
                 snapshot_key=snapshot_key,
             )
-            > 0
+            or 0
         )
+        assert anchored_target_count in (0, root_target_count)
+        target_counts.append(anchored_target_count)
+    assert target_counts[0] == target_counts[1]
 
 
 async def _assert_destination_finalizer_payload_reads(

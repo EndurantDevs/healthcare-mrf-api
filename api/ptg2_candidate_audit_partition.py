@@ -23,6 +23,9 @@ from api.ptg2_types import PTG2ServingTables
 from process.ptg_parts.ptg2_candidate_audit_batch_contract import (
     AuditBatchChallenge,
 )
+from process.ptg_parts.ptg2_candidate_audit_cache import (
+    candidate_audit_cache_scope,
+)
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 from process.ptg_parts.ptg2_partitioned_candidate_audit_contract import (
     PartitionedCandidateAuditRequest,
@@ -162,15 +165,19 @@ async def audit_candidate_partition(
         retention_budget,
         candidate_audit_access=access,
     )
-    audit_data = await candidate_batch._candidate_data_for_conditions(
-        session,
-        serving_tables,
-        access,
-        challenges=_partition_challenges(audit_request),
-        persisted_audit_occurrences=_partition_persisted_occurrences(audit_request),
-        witness_io={},
-        retention_budget=retention_budget,
-    )
+    with candidate_audit_cache_scope(
+        snapshot_id=binding.snapshot_id,
+        plan_digest=audit_request.plan_digest,
+    ):
+        audit_data = await candidate_batch._candidate_data_for_conditions(
+            session,
+            serving_tables,
+            access,
+            challenges=_partition_challenges(audit_request),
+            persisted_audit_occurrences=_partition_persisted_occurrences(audit_request),
+            witness_io={},
+            retention_budget=retention_budget,
+        )
     if any(not candidate_batch._is_challenge_match(challenge, audit_data) for challenge in audit_data.challenges):
         raise PTG2ManifestArtifactError("PTG2 candidate source witness is missing from the sealed serving layout")
     return _candidate_partition_result(audit_data)

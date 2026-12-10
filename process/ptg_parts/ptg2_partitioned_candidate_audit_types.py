@@ -5,16 +5,35 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
 
-PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT = (
-    "ptg2_v3_partitioned_candidate_audit_request_v1"
-)
-PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT = (
-    "ptg2_v3_partitioned_candidate_audit_result_v1"
-)
+def _env_positive_int(name: str, default: int, *, maximum: int = 32) -> int:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    try:
+        parsed = int(str(raw_value).strip())
+    except ValueError:
+        return default
+    return min(parsed, maximum) if parsed > 0 else default
+
+
+def _env_allowed_float(name: str, default: float, *, allowed: tuple[float, ...]) -> float:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    try:
+        parsed = float(str(raw_value).strip())
+    except ValueError:
+        return default
+    return parsed if parsed in allowed else default
+
+
+PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT = "ptg2_v3_partitioned_candidate_audit_request_v1"
+PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT = "ptg2_v3_partitioned_candidate_audit_result_v1"
 PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_ITEMS = 100
 # Keep the public parser ceiling at 100 for compatibility, but emit smaller
 # partitions to reduce observed dense-graph pressure under the fail-closed cap.
@@ -22,11 +41,19 @@ PTG2_PARTITIONED_CANDIDATE_AUDIT_TARGET_ITEMS = 25
 PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_REQUEST_BYTES = 2 * 1024 * 1024
 # A complete network set is bounded by the existing request-byte ceiling,
 # not an arbitrary number of networks. Each JSON SHA-256 needs at least 67 bytes.
-PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_NETWORK_DIGESTS = (
-    PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_REQUEST_BYTES // 67
+PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_NETWORK_DIGESTS = PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_REQUEST_BYTES // 67
+PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT = 32
+PTG2_PARTITIONED_CANDIDATE_AUDIT_SUPPORTED_REQUEST_RATES = (2.0, 50.0, 200.0)
+PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT = _env_positive_int(
+    "HLTHPRT_PTG2_CANDIDATE_AUDIT_MAX_IN_FLIGHT",
+    8,
+    maximum=PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT,
 )
-PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT = 2
-PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUESTS_PER_SECOND = 50.0
+PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUESTS_PER_SECOND = _env_allowed_float(
+    "HLTHPRT_PTG2_CANDIDATE_AUDIT_REQUESTS_PER_SECOND",
+    200.0,
+    allowed=PTG2_PARTITIONED_CANDIDATE_AUDIT_SUPPORTED_REQUEST_RATES,
+)
 
 REQUEST_FIELDS = frozenset(
     {
@@ -171,11 +198,7 @@ def bounded_text(
     if not isinstance(raw_value, str):
         raise ValueError(f"{field_name}_invalid")
     normalized_text = raw_value.strip()
-    if (
-        not normalized_text
-        or len(normalized_text) > maximum
-        or any(char in normalized_text for char in "\r\n")
-    ):
+    if not normalized_text or len(normalized_text) > maximum or any(char in normalized_text for char in "\r\n"):
         raise ValueError(f"{field_name}_invalid")
     return normalized_text
 
@@ -320,9 +343,7 @@ class PartitionedCandidateAuditRequest:
     def source_occurrence_count(self) -> int:
         """Return source occurrences represented by grouped challenges."""
 
-        return sum(
-            challenge.multiplicity for challenge in self.source_challenges
-        )
+        return sum(challenge.multiplicity for challenge in self.source_challenges)
 
     @property
     def item_count(self) -> int:
@@ -345,13 +366,8 @@ class PartitionedCandidateAuditRequest:
             "source_occurrence_count": self.source_occurrence_count,
             "persisted_occurrence_count": len(self.persisted_occurrences),
             "item_count": self.item_count,
-            "source_challenges": [
-                challenge.payload for challenge in self.source_challenges
-            ],
-            "persisted_occurrences": [
-                occurrence.payload
-                for occurrence in self.persisted_occurrences
-            ],
+            "source_challenges": [challenge.payload for challenge in self.source_challenges],
+            "persisted_occurrences": [occurrence.payload for occurrence in self.persisted_occurrences],
             "partition_digest": self.partition_digest,
         }
 
@@ -413,12 +429,8 @@ class PartitionedCandidateAuditResult:
             "source_occurrence_count": self.source_occurrence_count,
             "persisted_occurrence_count": self.persisted_occurrence_count,
             "item_count": self.item_count,
-            "matched_source_occurrence_count": (
-                self.matched_source_occurrence_count
-            ),
-            "validated_persisted_occurrence_count": (
-                self.validated_persisted_occurrence_count
-            ),
+            "matched_source_occurrence_count": (self.matched_source_occurrence_count),
+            "validated_persisted_occurrence_count": (self.validated_persisted_occurrence_count),
             "duration_ms": self.duration_ms,
             "block_io": dict(self.block_io),
             "candidate_processing_io": dict(self.candidate_processing_io),
@@ -450,7 +462,9 @@ __all__ = [
     "BLOCK_IO_FIELDS",
     "CANDIDATE_IO_FIELDS",
     "PERSISTED_FIELDS",
+    "PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT",
     "PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT",
+    "PTG2_PARTITIONED_CANDIDATE_AUDIT_SUPPORTED_REQUEST_RATES",
     "PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_ITEMS",
     "PTG2_PARTITIONED_CANDIDATE_AUDIT_TARGET_ITEMS",
     "PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_NETWORK_DIGESTS",

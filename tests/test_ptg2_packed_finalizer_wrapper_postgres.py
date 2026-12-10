@@ -14,23 +14,23 @@ from sqlalchemy.engine import make_url
 from db.connection import db
 from process.ptg_parts import ptg2_v4_finalizer_publish
 from process.ptg_parts.ptg2_lifecycle_lock import PTG2_SOURCE_POINTER_GC_LOCK_KEY
+from scripts.research.ptg2_packed_finalizer_abba_artifacts import generate_artifacts
+from scripts.research.ptg2_packed_finalizer_abba_contract import (
+    ALL_OBJECT_KINDS,
+    PRICE_OBJECT_KINDS,
+    SHAPE_CONTRACT,
+    SYNTHETIC_CLASSIFICATION,
+    BenchmarkShape,
+)
 from scripts.research.ptg2_packed_finalizer_abba_lifecycle import (
-    ArmRequest,
     NATIVE_SUMMARY_FIELDS,
+    ArmRequest,
     inspect_arm_state,
     is_arm_schema_removed,
     prepare_arm_schema,
     run_packed_failure_probe,
     run_production_arm,
 )
-from scripts.research.ptg2_packed_finalizer_abba_contract import (
-    ALL_OBJECT_KINDS,
-    BenchmarkShape,
-    PRICE_OBJECT_KINDS,
-    SHAPE_CONTRACT,
-    SYNTHETIC_CLASSIFICATION,
-)
-from scripts.research.ptg2_packed_finalizer_abba_artifacts import generate_artifacts
 from tests.ptg2_v4_stale_metadata_postgres_support import postgres_dsn
 
 
@@ -67,6 +67,7 @@ def _tiny_shape() -> BenchmarkShape:
 def _failure_settings(monkeypatch, failure_mode):
     callback = None
     if failure_mode == "cancel":
+
         def _cancel_after_cas(metric, _amount):
             if metric == "finalizer_cas_published":
                 raise asyncio.CancelledError
@@ -74,6 +75,7 @@ def _failure_settings(monkeypatch, failure_mode):
         callback = _cancel_after_cas
         expected_error = asyncio.CancelledError
     elif failure_mode == "terminal_callback":
+
         def _fail_before_commit(metric, _amount):
             if metric == "finalizer_map_attached":
                 raise RuntimeError("synthetic terminal callback failure")
@@ -110,19 +112,20 @@ async def _prepared_arm(monkeypatch, tmp_path):
             build_token=f"packed-abba-{token}-b1",
             shape_sha256=artifacts.shape.sha256(),
         )
-        yield dsn, ArmRequest(
-            "b1",
-            True,
-            schema_name,
-            snapshot_key,
-            f"packed-abba-{token}-b1",
-            work_directory,
-            artifacts,
+        yield (
+            dsn,
+            ArmRequest(
+                "b1",
+                True,
+                schema_name,
+                snapshot_key,
+                f"packed-abba-{token}-b1",
+                work_directory,
+                artifacts,
+            ),
         )
     finally:
-        is_schema_removed = (
-            await is_arm_schema_removed(schema_name) if db.engine is not None else False
-        )
+        is_schema_removed = await is_arm_schema_removed(schema_name) if db.engine is not None else False
         await db.disconnect()
         artifacts.cleanup()
         work_directory.rmdir()
@@ -143,21 +146,15 @@ async def test_packed_wrapper_summary_and_cleanup_on_postgres(monkeypatch, tmp_p
             if field not in {"map_pack_count", "packed_canonical_byte_count"}
         }
         assert arm["summary"] == expected_summary_by_field
-        assert arm["timed_summary"] == {
-            field: artifacts.expected_summary[field]
-            for field in NATIVE_SUMMARY_FIELDS
-        }
+        assert arm["timed_summary"] == {field: artifacts.expected_summary[field] for field in NATIVE_SUMMARY_FIELDS}
         assert arm["parity_oracle_seconds"] > 0
         assert arm["parity_oracle_reused_timed_summary"] is False
         assert arm["finalizer_publication"]["contract"] == "packed_finalizer_map_v2"
-        assert (
-            arm["finalizer_copy_manifest"]["contract"]
-            == "native_unique_shared_block_copy_v2"
-        )
+        assert arm["finalizer_copy_manifest"]["contract"] == "native_unique_shared_block_copy_v2"
         assert arm["persisted"] == {
             "root_rows": 1,
             "pack_rows": 6,
-            "target_rows": 6,
+            "target_rows": 0,
             "relational_rows": 2,
             "pin_rows": 0,
             "gc_rows": 0,
@@ -172,13 +169,8 @@ async def test_packed_wrapper_summary_and_cleanup_on_postgres(monkeypatch, tmp_p
             "finalizer_map_attached",
             "finalizer_complete",
         ]
-        assert arm["finalizer_phase_timeline"][-1]["elapsed_seconds"] == pytest.approx(
-            arm["finalizer_seconds"]
-        )
-        assert all(
-            entry["phase_seconds"] >= 0
-            for entry in arm["finalizer_phase_timeline"]
-        )
+        assert arm["finalizer_phase_timeline"][-1]["elapsed_seconds"] == pytest.approx(arm["finalizer_seconds"])
+        assert all(entry["phase_seconds"] >= 0 for entry in arm["finalizer_phase_timeline"])
         assert not any(request.work_directory.iterdir())
 
 
@@ -224,9 +216,7 @@ async def test_atomic_publish_holds_gc_fence_until_cancel_rollback(
                         PTG2_SOURCE_POINTER_GC_LOCK_KEY,
                     )
                 assert acquired_gc is False
-                assert await connection.fetchval(
-                    f'SELECT COUNT(*) FROM "{request.schema_name}".ptg2_v3_block'
-                ) == 0
+                assert await connection.fetchval(f'SELECT COUNT(*) FROM "{request.schema_name}".ptg2_v3_block') == 0
             finally:
                 await connection.close()
             release_fence.set()
@@ -270,9 +260,7 @@ async def test_packed_wrapper_failure_rolls_back_cas_and_map(
             prepared_request.packed,
             prepared_request.schema_name,
             prepared_request.snapshot_key,
-            "stale-build-token"
-            if failure_mode == "stale_build_token"
-            else prepared_request.build_token,
+            "stale-build-token" if failure_mode == "stale_build_token" else prepared_request.build_token,
             prepared_request.work_directory,
             prepared_request.artifacts,
         )

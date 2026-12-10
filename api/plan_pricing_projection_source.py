@@ -189,7 +189,10 @@ def _binding_code_query(
         parameters_by_name["projection_code_row_limit"] = maximum_code_rows + 1
         limit_sql = "LIMIT :projection_code_row_limit"
     physical = getattr(serving_tables, "physical_binding", None)
-    code_relation = serving._shared_v3_code_table() if physical is None else physical.relation("ptg2_v3_code")
+    if getattr(serving_tables, "uses_code_dict", False):
+        code_relation = serving._shared_v3_code_table(serving_tables)
+    else:
+        code_relation = serving._shared_v3_code_table() if physical is None else physical.relation("ptg2_v3_code")
     return (
         text(
             f"""
