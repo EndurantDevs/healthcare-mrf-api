@@ -65,6 +65,9 @@ WHERE candidate.dataset_id=$1 AND candidate.state<>'published'
     WHERE other.candidate_id<>candidate.candidate_id
       AND strpos(coalesce(other.validation_json::text,''),candidate.schema_name)>0)
 RETURNING candidate.schema_name"""
+_REJECTED_SCHEMAS_SQL = """SELECT candidate.schema_name FROM {control}.network_membership_candidate candidate
+JOIN pg_catalog.pg_namespace n ON n.nspname=candidate.schema_name
+WHERE candidate.state='rejected' ORDER BY candidate.schema_name"""
 _CANDIDATE_TABLES_SQL = """SELECT c.relname FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname=$1 AND c.relkind IN ('r','p') ORDER BY c.relname"""
@@ -387,6 +390,7 @@ async def _execute_publication_request(
         )
     if operation == "publish_fhir_catalog":
         return await _execute_catalog_request(connection, config, request_record)
+    await _drop_rejected_schemas(connection, config)  # Free abandoned builds before preparing another.
     if operation in (None, "publish_source_binding_batch", "approve_source_binding_batch"):
         return await _execute_approval_request(
             connection, request_record, authorize, config, initial_address_sources, plan_metadata_client
@@ -513,24 +517,28 @@ async def _reject(lifecycle_pool, execution_pool, config, request_record):
 
 
 async def _retire_rejected_candidates(execution_pool, config, request_id):
-    """Mark the rejected request's own candidate rejected and drop the schema this worker may drop."""
-    # shortcut: best effort after the committed rejection; a failure leaves the schema for a manual drop.
+    """Mark the rejected request's own candidate rejected and drop the schemas this worker may drop."""
+    # shortcut: best effort after the committed rejection; a failure leaves the schema for the next publication.
     with suppress(Exception):
-        async with execution_pool.acquire() as connection, connection.transaction():
-            await _retire_request_candidates(connection, config, request_id)
-
-
-async def _retire_request_candidates(connection, config, request_id):
-    await connection.execute("SET LOCAL lock_timeout='5s'")
-    rejected_rows = await connection.fetch(
-        _REJECT_CANDIDATES_SQL.format(control=_namespace(config.control_schema)),
-        uuid5(request_id, "dataset"),
-    )
-    for record in rejected_rows:
-        # PostgreSQL decides ownership; a schema this login cannot drop keeps only the state change.
-        with suppress(*_KEPT_CANDIDATE_ERRORS):
+        async with execution_pool.acquire() as connection:
             async with connection.transaction():
-                await _drop_candidate_schema(connection, record["schema_name"])
+                await connection.execute("SET LOCAL lock_timeout='5s'")
+                await connection.execute(
+                    _REJECT_CANDIDATES_SQL.format(control=_namespace(config.control_schema)),
+                    uuid5(request_id, "dataset"),
+                )
+            await _drop_rejected_schemas(connection, config)
+
+
+async def _drop_rejected_schemas(connection, config):
+    """Drop the storage of every rejected candidate, including builds that storage retention rejected."""
+    with suppress(Exception):
+        for record in await connection.fetch(_REJECTED_SCHEMAS_SQL.format(control=_namespace(config.control_schema))):
+            # PostgreSQL decides ownership; a schema this login cannot drop keeps only the state change.
+            with suppress(*_KEPT_CANDIDATE_ERRORS):
+                async with connection.transaction():
+                    await connection.execute("SET LOCAL lock_timeout='5s'")
+                    await _drop_candidate_schema(connection, record["schema_name"])
 
 
 async def _drop_candidate_schema(connection, schema_name):

@@ -11,7 +11,7 @@ import math
 import re
 from datetime import timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import asyncpg
 
@@ -22,6 +22,8 @@ from process.network_generation_retirement import (
     retire_superseded_network_generations,
 )
 from process.registry_fhir_catalog_retention import STALE_AFTER, retire_unpublished_fhir_catalog_candidates
+from process.registry_publication_consumer import _REJECT_CANDIDATES_SQL
+from process.registry_source_inventory_contract import RegistrySourceInventoryError
 
 _logger = logging.getLogger(__name__)
 DEFAULT_KEEP_RECENT = 2
@@ -260,10 +262,32 @@ async def _collect_referenced_tokens(connection: Any, control_ident: str) -> fro
     return frozenset(found_tokens)
 
 
+async def _reject_abandoned_candidates(connection: Any, control_ident: str) -> list[str]:
+    """Reject unfinished builds of rejected requests; the publication worker drops their schemas."""
+    open_entries = await connection.fetch(
+        f"SELECT dataset_id FROM {control_ident}.network_membership_candidate "
+        "WHERE state NOT IN ('published','rejected')"
+    )
+    open_dataset_ids = {entry["dataset_id"] for entry in open_entries}
+    if not open_dataset_ids:
+        return []
+    request_entries = await connection.fetch(
+        f"SELECT request_id::text AS request_id FROM {control_ident}.registry_publication_request "
+        "WHERE state='rejected'"
+    )
+    rejected_schemas: list[str] = []
+    for entry in request_entries:
+        dataset_id = uuid5(UUID(entry["request_id"]), "dataset")
+        if dataset_id in open_dataset_ids:
+            candidate_entries = await connection.fetch(_REJECT_CANDIDATES_SQL.format(control=control_ident), dataset_id)
+            rejected_schemas.extend(candidate_entry["schema_name"] for candidate_entry in candidate_entries)
+    return sorted(rejected_schemas)
+
+
 async def _sweep_expired_publication_requests(
     connection: Any, control_schema: str, stale_after: timedelta, *, should_execute: bool
 ) -> dict[str, Any]:
-    """Reject stale expired-lease running publication requests superseded by a newer serving head."""
+    """Reject stale expired-lease running publication requests superseded by a newer serving head, with their builds."""
     control_ident = storage_identifier(control_schema)
     control_table = f"{control_ident}.network_serving_control"
     request_table = f"{control_ident}.registry_publication_request"
@@ -299,9 +323,14 @@ async def _sweep_expired_publication_requests(
                 head_generation,
                 head_metadata,
             )
+            rejected_schemas = await _reject_abandoned_candidates(connection, control_ident)
     except _DEFERRED_ERRORS:
         return {"state": "deferred", "reason": "lock_busy", "request_ids": []}
-    return {"state": "retired", "request_ids": sorted(entry["request_id"] for entry in entries)}
+    return {
+        "state": "retired",
+        "request_ids": sorted(entry["request_id"] for entry in entries),
+        "rejected_candidate_schemas": rejected_schemas,
+    }
 
 
 async def _sweep_network_generations(
@@ -333,6 +362,10 @@ async def _sweep_network_generations(
         )
     except NetworkGenerationRetirementError as error:
         return {"state": "deferred", "reason": str(error)}
+    except (asyncpg.InsufficientPrivilegeError, RegistrySourceInventoryError) as error:
+        # An unpublished build grants no read access, and its inventory may be newer than this code.
+        _logger.warning("Deferred network generation retirement due to an unreadable candidate: %s", error)
+        return {"state": "deferred", "reason": "candidate_unreadable"}
 
 
 async def _sweep_unpublished_catalogs(
