@@ -40,6 +40,7 @@ from process import sunlife_dental_directory_integration as sunlife_dental_direc
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
+from process import uha_directory_integration as uha_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
 from process import vba_vision_directory_integration as vba_vision_directory
@@ -360,6 +361,12 @@ _LOCATOR_SOURCE_SPECS = (
         "phpkc",
         "Preferred Health Professionals (PHP)",
         "Regional multi-network provider directory covering PHP PPO, PHP Physician Only, Freedom Network, Freedom Network Select, and Freedom Network Dental.",
+    ),
+    (
+        uha_directory,
+        "university-health-alliance",
+        "University Health Alliance",
+        "Hawaii provider directory for the UHA Participating Providers network.",
     ),
     (
         apn_namci_directory,

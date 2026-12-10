@@ -30,6 +30,7 @@ from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
 from process import trilogy_directory_capture as trilogy
 from process import truassure_dental_directory_capture as truassure_dental
+from process import uha_directory_capture as uha
 from process import united_concordia_dental_directory_capture as united_concordia_dental
 from process import unum_vision_directory_capture as unum_vision
 from process import vba_vision_directory_capture as vba_vision
@@ -76,6 +77,7 @@ def retry_locator(checkpoint):
         hps,
         trilogy,
         phpkc,
+        uha,
         apn_namci,
         zelis,
         *ROSTER_ADAPTERS,
