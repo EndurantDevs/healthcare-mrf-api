@@ -38,6 +38,7 @@ from process import principal_directory_integration as principal_directory
 from process import provider_directory_profile as profile_artifact
 from process import sunlife_dental_directory_integration as sunlife_dental_directory
 from process import superior_vision_directory_integration as superior_vision_directory
+from process import three_rivers_preferred_directory_integration as three_rivers_preferred_directory
 from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
@@ -348,6 +349,12 @@ _LOCATOR_SOURCE_SPECS = (
         "hps",
         "Health Payment Systems",
         "Public HPS PDX provider directory covering HPS PPO, HPS Integrated with WPS, and HPS Integrated with Trilogy.",
+    ),
+    (
+        three_rivers_preferred_directory,
+        three_rivers_preferred_directory.OWNER_ID,
+        "Three Rivers Preferred",
+        "Regional PPO directory for Northern Indiana. Some groups are listed only at group level, so their clinicians are not included.",
     ),
     (
         trilogy_directory,

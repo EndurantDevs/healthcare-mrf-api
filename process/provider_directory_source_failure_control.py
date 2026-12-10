@@ -28,6 +28,7 @@ from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_storage as storage
 from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
+from process import three_rivers_preferred_directory_capture as three_rivers_preferred
 from process import trilogy_directory_capture as trilogy
 from process import truassure_dental_directory_capture as truassure_dental
 from process import united_concordia_dental_directory_capture as united_concordia_dental
@@ -74,6 +75,7 @@ def retry_locator(checkpoint):
         parkview_signature_care,
         prime_health_services,
         hps,
+        three_rivers_preferred,
         trilogy,
         phpkc,
         apn_namci,
