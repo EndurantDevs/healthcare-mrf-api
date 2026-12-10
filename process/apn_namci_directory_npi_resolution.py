@@ -506,7 +506,7 @@ def _build_state_medical_sql(schema: str) -> str:
         f"FILTER (WHERE length(regexp_replace(coalesce(u.phone_number, ''), '\\D', '', 'g')) >= 10) AS phones "
         f"FROM {unified_rel} u "
         f"JOIN {npi_rel} n ON n.npi = u.npi "
-        f"WHERE upper(btrim(u.state_code)) = $1 AND u.npi IS NOT NULL AND {_ACTIVE_TYPE1_MEDICAL_SQL} "
+        f"WHERE n.npi = ANY($4::bigint[]) AND upper(btrim(u.state_code)) = $1 AND {_ACTIVE_TYPE1_MEDICAL_SQL} "
         f"AND ({surname_match_sql} OR {middle_match_sql}) "
         f"GROUP BY n.npi, n.provider_last_name, n.provider_first_name, n.provider_middle_name, "
         f"n.provider_other_last_name, n.provider_other_first_name, n.provider_other_middle_name, n.provider_sex_code "
@@ -528,8 +528,20 @@ async def _query_state_medical_candidates(
     )
     if not surnames_by_state and not tokens_by_state:
         return
+    states = sorted(set(surnames_by_state) | set(tokens_by_state))
+    await cancel_check()
+    # One scan finds the people in every state. Without it, each batch compares names with all people nationwide.
+    npis_by_state = {
+        rec["state"]: rec["npis"]
+        for rec in await driver.fetch(
+            "SELECT upper(btrim(state_code)) AS state, array_agg(DISTINCT npi) AS npis "
+            f"FROM {storage_relation(schema, 'entity_address_unified')} "
+            "WHERE npi IS NOT NULL AND upper(btrim(state_code)) = ANY($1::text[]) GROUP BY 1",
+            states,
+        )
+    }
     sql = _build_state_medical_sql(schema)
-    for state in sorted(set(surnames_by_state) | set(tokens_by_state)):
+    for state in states:
         wanted_surnames = surnames_by_state.get(state, set())
         wanted_tokens = tokens_by_state.get(state, set())
         state_zips = sorted(zips_by_state.get(state, set()))
@@ -537,7 +549,7 @@ async def _query_state_medical_candidates(
         seen_npis: set[str] = set()
         for batch in batched(lookup_keys, _SURNAME_BATCH_SIZE):
             await cancel_check()
-            for rec in await driver.fetch(sql, state, list(batch), state_zips):
+            for rec in await driver.fetch(sql, state, list(batch), state_zips, npis_by_state.get(state, [])):
                 npi_val = rec["npi"]
                 if npi_val in seen_npis:
                     continue

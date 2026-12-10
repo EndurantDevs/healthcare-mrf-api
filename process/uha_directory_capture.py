@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
+from urllib.parse import urlencode
 
 import aiohttp
 import ijson
@@ -66,6 +67,7 @@ _PAGE_SIZE = 50
 _CONCURRENCY = 4
 _ATTEMPTS = 8
 _MAX_SWEEPS = 3
+_MAX_REPEATED_NAMES = 100
 _MAX_RESTARTS = 2
 _MAX_JSON_BYTES = 4 * 1024 * 1024
 _MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
@@ -289,11 +291,12 @@ class Capture:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS page (
-                island TEXT, number INTEGER, total INTEGER NOT NULL, snapshot TEXT NOT NULL,
-                PRIMARY KEY (island, number)
+                island TEXT, family TEXT, number INTEGER, total INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                PRIMARY KEY (island, family, number)
             );
             CREATE TABLE IF NOT EXISTS provider (
-                island TEXT, id TEXT, payload TEXT NOT NULL, PRIMARY KEY (island, id)
+                island TEXT, family TEXT, number INTEGER, id TEXT, payload TEXT NOT NULL,
+                PRIMARY KEY (island, family, number, id)
             );
             CREATE TABLE IF NOT EXISTS rates_file (url TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS contracted (npi TEXT PRIMARY KEY);
@@ -311,22 +314,36 @@ class Capture:
         """Retain one JSON value inside the caller's transaction."""
         self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", (key, canonical_json(value)))
 
-    def add_page(self, island, number, page):
+    def add_page(self, island, family, number, page):
         """Retain one page, unless it belongs to a later publisher snapshot than the others."""
         total, snapshot, rows = page
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO page VALUES (?, ?, ?, ?)", (island, number, total, snapshot))
+            self.db.execute(
+                "INSERT OR REPLACE INTO page VALUES (?, ?, ?, ?, ?)", (island, family, number, total, snapshot)
+            )
             changed = self.db.execute(
-                """SELECT (SELECT count(DISTINCT total) FROM page WHERE island = ?) > 1
+                """SELECT (SELECT count(DISTINCT total) FROM page WHERE island = ? AND family = ?) > 1
                        OR (SELECT count(DISTINCT snapshot) FROM page WHERE snapshot != '') > 1""",
-                (island,),
+                (island, family),
             ).fetchone()[0]
             if changed:
                 raise _SnapshotChanged(f"{PREFIX}_snapshot_changed")
             self.db.executemany(
-                "INSERT OR IGNORE INTO provider VALUES (?, ?, ?)",
-                ((island, row["id"], canonical_json(row)) for row in rows),
+                "INSERT OR REPLACE INTO provider VALUES (?, ?, ?, ?, ?)",
+                ((island, family, number, row["id"], canonical_json(row)) for row in rows),
             )
+
+    def count(self, island):
+        """Count an island's distinct provider locations."""
+        return self.db.execute("SELECT count(DISTINCT id) FROM provider WHERE island = ?", (island,)).fetchone()[0]
+
+    def repeated_names(self, island):
+        """Return the family names of provider locations that the publisher showed on more than one page."""
+        repeated = self.db.execute(
+            "SELECT min(payload) FROM provider WHERE island = ? AND family = '' GROUP BY id HAVING count(*) > 1",
+            (island,),
+        )
+        return sorted({json.loads(payload)["family"] for (payload,) in repeated} - {""})
 
     def rows(self):
         """Return each published provider location once, in stable order."""
@@ -344,35 +361,50 @@ class Capture:
             yield json.loads(payload)
 
 
-async def _capture_island(capture, client, island, progress):
-    """Fetch every page of one island until its distinct rows equal the publisher's total."""
-    if capture.get(f"island:{island}"):
-        return
+async def _capture_listing(capture, client, island, family, progress):
+    """Fetch every page of one island, or of one family name on it, and return the publisher's total."""
+    query = {"island[]": island} | ({"lastname": family} if family else {})
 
     async def fetch(number):
-        """Fetch and validate one page of this island."""
-        url = f"{ENDPOINT_SCOPE}/ProviderSearch.php?island%5B%5D={island}&page={number}"
+        """Fetch and validate one page of this listing."""
+        url = f"{ENDPOINT_SCOPE}/ProviderSearch.php?{urlencode(query | {'page': number})}"
         raw, _ = await client.get(url, limit=_MAX_JSON_BYTES)
         return number, _directory_page(raw, island, number)
 
+    number, first = await fetch(1)
+    capture.add_page(island, family, number, first)
+    total = first[0]
+    fetched_numbers = {
+        number
+        for (number,) in capture.db.execute("SELECT number FROM page WHERE island = ? AND family = ?", (island, family))
+    }
+    pending_numbers = [number for number in range(1, -(-total // _PAGE_SIZE) + 1) if number not in fetched_numbers]
+    for numbers in batched(pending_numbers, _CONCURRENCY):
+        for number, page in await _fetch_all(fetch(number) for number in numbers):
+            capture.add_page(island, family, number, page)
+        await progress({"phase": "directory_pages", "island": island, "page": numbers[-1], "rows": total})
+    return total
+
+
+async def _capture_island(capture, client, island, progress):
+    """Fetch one island until its distinct rows equal the publisher's total."""
+    if capture.get(f"island:{island}"):
+        return
     for _ in range(_MAX_SWEEPS):
-        number, first = await fetch(1)
-        capture.add_page(island, number, first)
-        total = first[0]
-        fetched_numbers = {
-            number for (number,) in capture.db.execute("SELECT number FROM page WHERE island = ?", (island,))
-        }
-        pending_numbers = [number for number in range(1, -(-total // _PAGE_SIZE) + 1) if number not in fetched_numbers]
-        for numbers in batched(pending_numbers, _CONCURRENCY):
-            for number, page in await _fetch_all(fetch(number) for number in numbers):
-                capture.add_page(island, number, page)
-            await progress({"phase": "directory_pages", "island": island, "page": numbers[-1], "rows": total})
-        distinct = capture.db.execute("SELECT count(*) FROM provider WHERE island = ?", (island,)).fetchone()[0]
+        total = await _capture_listing(capture, client, island, "", progress)
+        if capture.count(island) != total:
+            # Rows with equal names change order between pages: one is shown twice and another is never shown.
+            # A search for the repeated name returns the complete group.
+            names = capture.repeated_names(island)
+            require(len(names) <= _MAX_REPEATED_NAMES, "island_incomplete")
+            for family in names:
+                await _capture_listing(capture, client, island, family, progress)
         with capture.db:
-            if distinct == total:
+            if capture.count(island) == total:
                 capture.put(f"island:{island}", total)
                 return
             capture.db.execute("DELETE FROM page WHERE island = ?", (island,))
+            capture.db.execute("DELETE FROM provider WHERE island = ?", (island,))
     raise ValueError(f"{PREFIX}_island_incomplete")
 
 

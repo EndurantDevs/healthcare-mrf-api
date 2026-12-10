@@ -16,7 +16,10 @@ All requests go to one origin through the source's proxy route.
 ## Completeness
 
 The import accepts an island only when its distinct provider locations equal the
-publisher's declared total. All pages must come from one daily snapshot. If the
+publisher's declared total. The publisher can show one of several rows with the
+same name on two pages and never show another one. The import then searches for
+the repeated names to find the hidden rows. All pages must come from one daily
+snapshot. If the
 publisher replaces the snapshot during the capture, the import starts again. The
 import fails when the contracted list is short or names another network.
 

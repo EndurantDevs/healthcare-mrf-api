@@ -93,11 +93,12 @@ class Publisher:
         if url in self.archives:
             return 200, {}, self.archives[url]
         query = parse_qs(urlsplit(url).query)
-        return 200, {}, json.dumps(self.page(query["island[]"][0], int(query["page"][0]))).encode()
+        names = query.get("lastname", [])
+        return 200, {}, json.dumps(self.page(query["island[]"][0], int(query["page"][0]), *names)).encode()
 
-    def page(self, island, number):
+    def page(self, island, number, name=None):
         """Serve page 1 for a page past the end, as the publisher does."""
-        entries = self.entries_by_island[island]
+        entries = [entry for entry in self.entries_by_island[island] if name in (None, entry["lastname"])]
         pages = -(-len(entries) // 50)
         number = number if number <= pages else 1
         paging_by_field = {"results": len(entries), "pageCount": pages, "limit": 50, "currPage": str(number)}
@@ -182,6 +183,26 @@ async def test_capture_starts_again_when_the_publisher_replaces_its_snapshot(pub
     monkeypatch.setattr(Publisher, "page", page)
     async with _acquire(publisher, tmp_path) as (capture, _proof):
         assert {row["line1"] for row in capture.rows()} == {"1 NEW ST"}
+
+
+@pytest.mark.asyncio
+async def test_capture_finds_the_row_that_unstable_paging_hides(publisher, tmp_path, monkeypatch):
+    """Search for the repeated name when equal names swap places between two pages."""
+    original = Publisher.page
+    last_shown, hidden = publisher.entries_by_island["OAHU"][49:51]
+    hidden["lastname"] = last_shown["lastname"]
+
+    def page(self, island, number, *name):
+        body = original(self, island, number, *name)
+        if island == "OAHU" and not name:
+            body["providers"] = [last_shown if entry is hidden else entry for entry in body["providers"]]
+        return body
+
+    monkeypatch.setattr(Publisher, "page", page)
+    async with _acquire(publisher, tmp_path) as (capture, proof):
+        assert hidden["provid"] in {row["id"] for row in capture.rows()}
+    assert proof["rows_by_island"]["OAHU"] == 60
+    assert sum("OAHU" in url for url in publisher.requested) == 3
 
 
 @pytest.mark.asyncio
