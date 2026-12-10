@@ -6,10 +6,11 @@ import json
 from contextlib import asynccontextmanager
 from importlib import import_module
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from process import provider_directory_source_failure_control as failure_control
 from process import provider_roster_directory_integration as integration
 from process.provider_directory_resource_hash import SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
 
@@ -183,6 +184,67 @@ def test_adapters_select_exact_sources_even_with_shared_transport():
         row["canonical_api_base"] = "https://example.com"
         with pytest.raises(ValueError, match="source_identity_changed"):
             adapter.is_source(row)
+
+
+@pytest.mark.asyncio
+async def test_named_roster_retry_reconciles_and_reclaims_stopped_candidate(monkeypatch):
+    directory = import_module("process.provider_directory_fhir")
+    checkpoint = SimpleNamespace(
+        source_ids=(_ADAPTER.SOURCE_ID,),
+        canonical_api_base=_ADAPTER.ENDPOINT_SCOPE,
+        acquisition_root_run_id="roster-root",
+        retry_of_run_id="roster-root",
+        owner_run_id="roster-retry",
+    )
+    header_by_field = {
+        "endpoint_id": "endpoint",
+        "acquisition_root_run_id": checkpoint.acquisition_root_run_id,
+        "import_run_id": checkpoint.retry_of_run_id,
+        "status": "acquiring",
+        "is_current": False,
+        "resource_count": 480_000,
+        "publication_metadata_json": {"resource_hash_contract": SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT},
+    }
+    failed_header_by_field = {**header_by_field, "status": "failed"}
+    reconcile = AsyncMock(return_value=True)
+    verify = AsyncMock(return_value=True)
+    reclaim = AsyncMock()
+    monkeypatch.setattr(failure_control, "_read_failed_locator_ancestors", AsyncMock(return_value=("roster-root",)))
+    monkeypatch.setattr(failure_control, "_has_marked_stopped_locator_header", reconcile)
+    monkeypatch.setattr(failure_control.storage, "has_reclaimable_failed_locator_storage", verify)
+    monkeypatch.setattr(failure_control.storage, "reclaim_failed_locator_storage", reclaim)
+    monkeypatch.setattr(directory, "_endpoint_dataset_state", AsyncMock(return_value=failed_header_by_field))
+    monkeypatch.setattr(directory, "_checkpoint_candidate_dataset_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(directory, "_previous_endpoint_dataset_id", AsyncMock(return_value=None))
+    profile = directory.EndpointDatasetVerificationProfile(is_twin_root_required=False)
+    selected = await directory._select_resumable_endpoint_dataset_candidate(
+        header_by_field,
+        "candidate",
+        header_by_field["endpoint_id"],
+        _ADAPTER.RESOURCE_TYPES,
+        checkpoint.acquisition_root_run_id,
+        checkpoint.retry_of_run_id,
+        checkpoint,
+        profile,
+    )
+    assert selected.repair_empty_orphan
+    reconcile.assert_awaited_once_with(directory, "candidate", "endpoint", checkpoint, ("roster-root",))
+
+    checkpoint.allow_initial_nomi_capture = selected.allow_initial_nomi_capture
+    candidate = SimpleNamespace(
+        repair_empty_orphan=selected.repair_empty_orphan,
+        selected_resources=_ADAPTER.RESOURCE_TYPES,
+        expected_resources=_ADAPTER.RESOURCE_TYPES,
+        checkpoint_context=checkpoint,
+    )
+    check_identity = Mock()
+    monkeypatch.setattr(directory, "_assert_empty_orphan_candidate_identity", check_identity)
+    assert await failure_control.has_verified_empty_orphan(directory, failed_header_by_field, candidate)
+    check_identity.assert_called_once_with(
+        failed_header_by_field, candidate, expected_status=directory.ENDPOINT_DATASET_FAILED
+    )
+    verify.assert_awaited_once_with(directory, candidate, failed_header_by_field)
+    reclaim.assert_awaited_once_with(directory, candidate)
 
 
 @pytest.mark.asyncio

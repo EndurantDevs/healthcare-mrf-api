@@ -38,6 +38,7 @@ from process import zelis_directory_capture as zelis
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
 from process.provider_directory_source_storage_binding import require_storage_schema
+from process.provider_roster_directory_integration import ROSTER_ADAPTERS
 from process.vsp_directory_integration import is_failed_capture_retry, is_rearmed_capture_retry
 from process.vsp_directory_store import is_artifact_root_failure, is_artifact_tmp_permission_failure
 
@@ -75,6 +76,7 @@ def retry_locator(checkpoint):
         phpkc,
         apn_namci,
         zelis,
+        *ROSTER_ADAPTERS,
     ):
         if (
             getattr(checkpoint, "source_ids", ()) == (adapter.SOURCE_ID,)
