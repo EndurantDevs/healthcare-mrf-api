@@ -21,7 +21,7 @@ from process.provider_roster_directory_integration import (
 )
 from process.provider_roster_directory_normalization import normalize_roster
 from process.sentara_medicare_roster import iter_memberships, iter_reconciled_memberships
-from process.tic_network_roster import iter_tic_roster, read_rated_npis
+from process.tic_network_roster import iter_tic_roster
 from process.vsp_directory_http import strict_json
 
 _ROSTER_FIELDS = (
@@ -127,15 +127,16 @@ def _sentara_rows(plans, year, review_path, scratch_dir):
                 )
 
 
-def _tic_rows(archive_path, identities_path, networks):
-    """Read the one network that a rate archive describes and report its exclusions."""
-    if len(networks) != 1:
+def _tic_rows(members, identities_path, networks):
+    """Combine the member lists of each network and report the NPIs without an identity."""
+    if {network_id for network_id, _ in members} != networks.keys():
         raise ValueError("tic_roster_network_scope_invalid")
-    npis, invalid_count = read_rated_npis(archive_path)
+    npis_by_network = {network_id: set() for network_id in networks}
+    for network_id, path in members:
+        npis_by_network[network_id].update(Path(path).read_text(encoding="ascii").split())
     identities = strict_json(identities_path.read_bytes())
-    count_by_exclusion = {"invalid_npis": invalid_count, "unregistered_npis": list(identities.values()).count(None)}
-    print(json.dumps({"excluded": count_by_exclusion}), file=sys.stderr)
-    return iter_tic_roster(npis, identities, network_id=next(iter(networks)))
+    print(json.dumps({"excluded": {"unregistered_npis": list(identities.values()).count(None)}}), file=sys.stderr)
+    return iter_tic_roster(npis_by_network, identities)
 
 
 def prepare_roster_from_args(argv=None):
@@ -156,8 +157,15 @@ def prepare_roster_from_args(argv=None):
     csv_parser = kinds.add_parser("authorized-csv")
     csv_parser.add_argument("roster", type=Path)
     tic = kinds.add_parser("tic-in-network")
-    tic.add_argument("archive", type=Path, help="one network's published in-network rate archive")
     tic.add_argument("identities", type=Path, help="reviewed JSON identity, or null, for every rated NPI")
+    tic.add_argument(
+        "--members",
+        nargs=2,
+        action="append",
+        metavar=("ID", "FILE"),
+        required=True,
+        help="network ID and an NPI list from process.tic_network_roster; repeat the ID to combine rate files",
+    )
     for named in (csv_parser, tic):
         named.add_argument("--source-id", choices=[adapter.SOURCE_ID for adapter in ROSTER_ADAPTERS], required=True)
     for scoped in (alliance, csv_parser, tic):
@@ -179,7 +187,7 @@ def prepare_roster_from_args(argv=None):
                 )
             elif args.kind == "tic-in-network":
                 source_id = args.source_id
-                memberships = _tic_rows(args.archive, args.identities, networks)
+                memberships = _tic_rows(args.members, args.identities, networks)
             else:
                 source_id = args.source_id
                 roster = stack.enter_context(args.roster.open(newline="", encoding="utf-8"))
