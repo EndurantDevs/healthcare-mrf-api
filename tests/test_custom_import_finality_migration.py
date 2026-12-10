@@ -130,6 +130,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261208120000_replay_address_canon_v5_functions",
     "20261209140000_plain_serving_zip5_npi_index",
     "20261209173000_refresh_serving_zip5_visibility",
+    "20261210010000_serving_read_path_concurrent_indexes",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

@@ -454,7 +454,79 @@ def compact_taxonomy_npi_page(
     """
 
 
-def _address_query(layout, network_ids, visible_membership_sql, location_lookup, columns=None, *, zip_lookup=False):
+def _key_scoped_office_keys_sql(layout) -> str:
+    """Return distinct selected location_key SQL for key-driven office hydration."""
+    if layout.slice_contract_version == 2 and layout.artifacts and layout.network_search is not None:
+        ref_map = _relation(layout.ref_map)
+        network_search = _relation(layout.network_search)
+        presence = " UNION ALL ".join(
+            f"SELECT 1 FROM ONLY {ref_map} ref "
+            f"WHERE ref.artifact_candidate_id=CAST(:_compact_artifact_{index} AS uuid) "
+            "AND ref.network_id=ANY(CAST(:_canonical_network_ids AS integer[])) "
+            "AND cardinality(ref.office_ids)>0"
+            for index, _artifact in enumerate(layout.artifacts)
+        )
+        artifact_binds = " AND ".join(
+            f"CAST(:_compact_artifact_{index} AS uuid) IS NOT NULL" for index, _artifact in enumerate(layout.artifacts)
+        )
+        return (
+            f"SELECT g.location_key FROM ONLY {network_search} g "
+            f"WHERE EXISTS ({presence}) "
+            "AND g.canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[]) "
+            f"AND {artifact_binds}"
+        )
+    selected = _membership_arms(layout, selected=True, location_lookup=False)
+    if not selected:
+        return "SELECT NULL::text AS location_key WHERE FALSE"
+    return f"SELECT DISTINCT _member_key.location_key FROM ({selected}) _member_key"
+
+
+def _scope_address_query(
+    layout,
+    base: str,
+    output_columns: str,
+    network_ids,
+    visible_membership_sql,
+    *,
+    location_lookup: bool,
+    zip_lookup: bool,
+    use_key_scope: bool,
+) -> str:
+    query = f"SELECT {output_columns} FROM ({base}) office"
+    if network_ids is not None and zip_lookup and layout.geo_search is not None and layout.artifacts:
+        # Probe membership by office key after ZIP filtering, including offices without coordinates.
+        return (
+            query
+            + f""" WHERE EXISTS (
+            SELECT FROM ONLY {_relation(layout.geo_search)} projected
+             WHERE projected.location_key=office.location_key
+               AND projected.canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[])
+             OFFSET 0)"""
+        )
+    if network_ids is not None and use_key_scope and not location_lookup:
+        selected_keys = _key_scoped_office_keys_sql(layout)
+        return (
+            f"SELECT {output_columns} FROM ({selected_keys}) _selected_key "
+            f'JOIN ({base}) office ON office."location_key"=_selected_key.location_key'
+        )
+    if network_ids is not None:
+        return query + " WHERE " + _selected_office_predicate(layout, location_lookup=location_lookup)
+    visibility = "row_origin IN ('base','ptg_overlay')"
+    if visible_membership_sql is not None:
+        visibility += " OR (" + visible_membership_sql + ")"
+    return f"SELECT * FROM ({query}) visible_office WHERE {visibility}"
+
+
+def _address_query(
+    layout,
+    network_ids,
+    visible_membership_sql,
+    location_lookup,
+    columns=None,
+    *,
+    zip_lookup=False,
+    use_key_scope=False,
+):
     _validate_address_selection(layout, network_ids, visible_membership_sql, location_lookup)
     requested_columns = _projection_column_names(columns)
     has_canonical_network_column = "canonical_network_ids" in requested_columns or (
@@ -469,8 +541,7 @@ def _address_query(layout, network_ids, visible_membership_sql, location_lookup,
         hidden_columns += ("row_origin",)
     working_columns = requested_columns + tuple(name for name in hidden_columns if name not in requested_columns)
     physical_columns = ",".join(compact_identifier(name) for name in working_columns if name != "canonical_network_ids")
-    base = _office_rows(layout, physical_columns)
-    base = with_optional_address_columns(base, working_columns)
+    base = with_optional_address_columns(_office_rows(layout, physical_columns), working_columns)
     memberships = _membership_arms(layout, selected=False) if "canonical_network_ids" in working_columns else ""
     arrays = (
         f"ARRAY(SELECT DISTINCT membership.network_id FROM ({memberships}) membership ORDER BY membership.network_id)"
@@ -483,24 +554,16 @@ def _address_query(layout, network_ids, visible_membership_sql, location_lookup,
         else "office." + compact_identifier(name)
         for name in working_columns
     )
-    query = f"SELECT {output_columns} FROM ({base}) office"
-    if network_ids is not None and zip_lookup and layout.geo_search is not None and layout.artifacts:
-        # Probe membership by office key after ZIP filtering, including offices without coordinates.
-        scoped = (
-            query
-            + f""" WHERE EXISTS (
-            SELECT FROM ONLY {_relation(layout.geo_search)} projected
-             WHERE projected.location_key=office.location_key
-               AND projected.canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[])
-             OFFSET 0)"""
-        )
-    elif network_ids is not None:
-        scoped = query + " WHERE " + _selected_office_predicate(layout, location_lookup=location_lookup)
-    else:
-        visibility = "row_origin IN ('base','ptg_overlay')"
-        if visible_membership_sql is not None:
-            visibility += " OR (" + visible_membership_sql + ")"
-        scoped = f"SELECT * FROM ({query}) visible_office WHERE {visibility}"
+    scoped = _scope_address_query(
+        layout,
+        base,
+        output_columns,
+        network_ids,
+        visible_membership_sql,
+        location_lookup=location_lookup,
+        zip_lookup=zip_lookup,
+        use_key_scope=use_key_scope,
+    )
     if working_columns != requested_columns:
         requested = ",".join(compact_identifier(name) for name in requested_columns)
         return f"SELECT {requested} FROM ({scoped}) projected_office"
@@ -525,8 +588,12 @@ def compact_address_relation_sql(
     )
 
 
-def _bound_address_query(layout, network_ids, visible_membership_sql, *, location_lookup=False, columns=None):
-    sql = _address_query(layout, network_ids, visible_membership_sql, location_lookup, columns)
+def _bound_address_query(
+    layout, network_ids, visible_membership_sql, *, location_lookup=False, columns=None, use_key_scope=False
+):
+    sql = _address_query(
+        layout, network_ids, visible_membership_sql, location_lookup, columns, use_key_scope=use_key_scope
+    )
     query = text(sql)
     for name, value in compact_address_parameters(layout).items():
         if name in query._bindparams:
@@ -544,7 +611,14 @@ def compact_address_selectable(layout, *, network_ids=None, visible_membership_s
 
 
 def compact_address_native_sql(
-    layout, *, first_parameter, network_ids=None, visible_membership_sql=None, location_lookup=False, columns=None
+    layout,
+    *,
+    first_parameter,
+    network_ids=None,
+    visible_membership_sql=None,
+    location_lookup=False,
+    columns=None,
+    use_key_scope=False,
 ):
     """Append typed binds to existing asyncpg parameters for the same logical rows.
 
@@ -554,7 +628,12 @@ def compact_address_native_sql(
     if type(first_parameter) is not int or first_parameter < 1:
         raise ValueError("Compact native parameter position is invalid")
     compiled = _bound_address_query(
-        layout, network_ids, visible_membership_sql, location_lookup=location_lookup, columns=columns
+        layout,
+        network_ids,
+        visible_membership_sql,
+        location_lookup=location_lookup,
+        columns=columns,
+        use_key_scope=use_key_scope,
     ).compile(dialect=PGDialect_asyncpg())
     names = compiled.positiontup or ()
     if first_parameter + len(names) > 32768 or any(compiled.params[name] is None for name in names):

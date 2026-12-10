@@ -46,6 +46,7 @@ _GEO_QUERY_FIELDS = frozenset(
     "procedure_codes procedure_code_system medication_codes medication_code_system year plan_release_id "
     "min_address_sources min_address_score".split()
 )
+_GEO_PLAN_SCOPE_FIELDS = frozenset({"plan_release_id"})
 
 
 def _parse_geo_native_query(document: object) -> RequestParameters:
@@ -54,7 +55,10 @@ def _parse_geo_native_query(document: object) -> RequestParameters:
     if (
         type(document) is not dict
         or not set(document) <= _GEO_QUERY_FIELDS
-        or any(type(value) is not str or len(value) > 2048 or "\x00" in value for value in document.values())
+        or any(
+            type(value) is not str or len(value) > (2560 if name in _GEO_PLAN_SCOPE_FIELDS else 2048) or "\x00" in value
+            for name, value in document.items()
+        )
         or str(document.get("view", "")).strip().lower() not in {"", "card"}
         or str(document.get("include_total", "true")).strip().lower() not in {"1", "true", "yes", "on"}
     ):

@@ -29,6 +29,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import literal_column, text, tuple_
 
 import api.plan_member_read as plan_member_read
+import api.plan_scope_selection as plan_scope_selection
 import api.provider_search_sql as provider_search_sql
 from api import provider_detail_network_metadata
 from api.address_score_filter import (
@@ -51,6 +52,7 @@ from api.endpoint.npi_match_candidates_sql import (
     build_match_candidate_locations_sql,
     build_match_candidate_taxonomy_arms,
     build_match_candidate_taxonomy_filter_sql,
+    build_matched_npis_address_from_sql,
 )
 from api.endpoint.pagination import parse_pagination
 from api.match_candidate_deadline import cap_statement_at_deadline, match_candidate_deadline
@@ -4607,8 +4609,7 @@ _NEARBY_CURSOR_IGNORED_PARAMS = frozenset({"cursor", "include_total", "limit"})
 
 
 def _nearby_cursor_scope(args: Mapping[str, Any]) -> str:
-    keys = sorted(str(value) for value in args)
-    values = [(key, str(args.get(key) or "")) for key in keys if key not in _NEARBY_CURSOR_IGNORED_PARAMS]
+    values = plan_scope_selection.cursor_scope_arg_entries(args, _NEARBY_CURSOR_IGNORED_PARAMS)
     network_scope = current_network_address_scope()
     if network_scope is not None:
         values.append(("network_manifest_sha256", network_scope.manifest.manifest_sha256))
@@ -6540,6 +6541,8 @@ def _match_candidate_query(
     if matched_npis is not None:
         address_predicates.append(f"{columns['provider_npi']} = ANY(CAST(:matched_npis AS bigint[]))")
         bound_parameter_map["matched_npis"] = list(matched_npis)
+        if is_unified_table and not is_scoped_address_relation(address_table_sql) and phone_candidates_cte is None:
+            address_from_sql = build_matched_npis_address_from_sql(address_table_sql, address_predicates[0])
     if params.get("entity_type_code") is not None:
         address_predicates.append("n.entity_type_code = :entity_type_code")
 
@@ -7685,31 +7688,25 @@ async def list_providers(
     medication_codes_raw = args.get("medication_codes")
     medication_code_system_raw = args.get("medication_code_system")
     year_raw = args.get("year")
-    plan_release_id_raw = args.get("plan_release_id")
-    is_primary_only = _is_boolean_query_arg(
-        args.get("primary_only"),
-        "primary_only",
-        default=True,
-    )
+    (args.get("plan_release_id"), args.get("plan_release_ids"))
+    (args.get("healthporta_plan_id"), args.get("healthporta_plan_ids"))
+    plan_release_id_raw = plan_scope_selection.canonical_plan_scope_arg(args)
+    is_primary_only = _is_boolean_query_arg(args.get("primary_only"), "primary_only", default=True)
 
     city = city.upper() if city else None
     state = state.upper() if state else None
-
     codes = args.get("codes")
     if codes:
         codes = [x.strip() for x in codes.split(",")]
     _validate_section_filters(section, classification, codes)
-
     if plan_network_ids:
         try:
             plan_network_ids = [int(network_id) for network_id in plan_network_ids.split(",")]
         except AttributeError, TypeError, ValueError:
             raise sanic.exceptions.InvalidUsage("plan_network must contain integers") from None
-
     requested_procedure_codes = _parse_code_tokens(procedure_codes_raw, "procedure_codes")
     requested_medication_codes = _parse_code_tokens(medication_codes_raw, "medication_codes")
     requested_year = _parse_optional_year(year_raw, "year")
-
     procedure_code_system = None
     medication_code_system = None
     if requested_procedure_codes:
@@ -10056,16 +10053,11 @@ async def get_near_npi(
     medication_codes_raw = args.get("medication_codes")
     medication_code_system_raw = args.get("medication_code_system")
     year_raw = args.get("year")
-    plan_release_id_raw = args.get("plan_release_id")
-    is_primary_only = _is_boolean_query_arg(
-        args.get("primary_only"),
-        "primary_only",
-        default=True,
-    )
-    entity_type_code = _normalize_match_candidate_entity_type(
-        args.get("entity_type_code"),
-        None,
-    )
+    (args.get("plan_release_id"), args.get("plan_release_ids"))
+    (args.get("healthporta_plan_id"), args.get("healthporta_plan_ids"))
+    plan_release_id_raw = plan_scope_selection.canonical_plan_scope_arg(args)
+    is_primary_only = _is_boolean_query_arg(args.get("primary_only"), "primary_only", default=True)
+    entity_type_code = _normalize_match_candidate_entity_type(args.get("entity_type_code"), None)
     provider_sex_code = normalize_provider_sex_code(args.get("provider_sex_code"))
     if entity_type_code == 2 and provider_sex_code is not None:
         raise sanic.exceptions.InvalidUsage("provider_sex_code cannot be combined with entity_type_code=2")
@@ -10968,9 +10960,10 @@ async def get_provider_directory_observations(request, npi):
 
 
 @blueprint.get("/plans_by_npi/<npi>")
-async def get_plans_by_npi(_request, npi):
-    """Return issuer plan links recorded for one NPI."""
-
+async def get_plans_by_npi(request, npi):
+    """Return issuer plan links or scoped canonical plan releases recorded for one NPI."""
+    if plan_scope_selection.has_plan_scope_args(getattr(request, "args", None)):
+        return await plan_scope_selection.serve_scoped_plans_by_npi(request, npi)
     npi_plan_rows = []
     plan_rows = []
     issuer_rows = []
@@ -11128,7 +11121,8 @@ async def read_npi_detail(request, npi, *, native_args=None):
     is_strict_score = is_strict_address_score(args)
     request.args.get("min_address_score")
     request.args.get("strict_address_score")
-    request.args.get("plan_release_id")
+    (request.args.get("plan_release_id"), request.args.get("plan_release_ids"))
+    (request.args.get("healthporta_plan_id"), request.args.get("healthporta_plan_ids"))
     network_scope = current_network_address_scope()
     should_force_address_update = _is_truthy_arg(args.get("force_address_update"), default=False)
     include_sources = _is_truthy_arg(args.get("include_sources"), default=False)
@@ -11140,7 +11134,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
     should_sync_geocode = _is_truthy_arg(
         args.get("sync_geocode"),
         default=network_scope is None
-        and not str(args.get("plan_release_id") or "").strip()
+        and not plan_scope_selection.has_plan_scope_args(args)
         and _is_environment_flag_enabled(
             "HLTHPRT_NPI_DETAIL_SYNC_GEOCODE", "HLTHPRT_NPI_API_SYNC_GEOCODE", default=False
         ),

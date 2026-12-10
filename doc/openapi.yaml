@@ -3810,8 +3810,26 @@ paths:
           in: query
           schema:
             type: string
-            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}$'
-          description: Optional immutable plan release whose published in-network NPI scope constrains results.
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional immutable plan release ID (or comma-separated list of up to 60 distinct release IDs) whose published in-network NPI union constrains results.
+        - name: plan_release_ids
+          in: query
+          schema:
+            type: string
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional comma-separated or repeated immutable plan release IDs (1..60 distinct IDs).
+        - name: healthporta_plan_id
+          in: query
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional logical plan ID (or comma-separated list of up to 60 distinct logical plan IDs) resolved to active current published releases.
+        - name: healthporta_plan_ids
+          in: query
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional comma-separated or repeated logical plan IDs (1..60 distinct IDs) resolved to active current published releases.
         - name: provider_sex_code
           in: query
           schema:
@@ -3920,8 +3938,26 @@ paths:
           in: query
           schema:
             type: string
-            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}$'
-          description: Optional immutable plan release whose published in-network NPI scope constrains results.
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional immutable plan release ID (or comma-separated list of up to 60 distinct release IDs) whose published in-network NPI union constrains results.
+        - name: plan_release_ids
+          in: query
+          schema:
+            type: string
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional comma-separated or repeated immutable plan release IDs (1..60 distinct IDs).
+        - name: healthporta_plan_id
+          in: query
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional logical plan ID (or comma-separated list of up to 60 distinct logical plan IDs) resolved to active current published releases.
+        - name: healthporta_plan_ids
+          in: query
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,59}$'
+          description: Optional comma-separated or repeated logical plan IDs (1..60 distinct IDs) resolved to active current published releases.
         - name: plan_network
           in: query
           schema:
@@ -4289,6 +4325,42 @@ paths:
           required: true
           schema:
             type: integer
+        - name: year
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 2013
+            maximum: 2100
+          description: Optional four-digit release year filter when canonical plan scope is supplied.
+        - name: plan_release_id
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional immutable plan release ID(s) to check NPI participation against.
+        - name: plan_release_ids
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional comma-separated or repeated immutable plan release IDs (1..50 distinct IDs).
+        - name: healthporta_plan_id
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional logical plan ID(s) resolved to active current published releases.
+        - name: healthporta_plan_ids
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional comma-separated or repeated logical plan IDs (1..50 distinct IDs).
       responses:
         '200':
           description: Plan and issuer data for the NPI
@@ -4360,6 +4432,50 @@ paths:
                 include_evidence:
                   type: boolean
                   default: false
+                plan_release_id:
+                  oneOf:
+                    - type: string
+                      pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+                    - type: array
+                      minItems: 1
+                      maxItems: 50
+                      uniqueItems: true
+                      items:
+                        type: string
+                        pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}$'
+                plan_release_ids:
+                  oneOf:
+                    - type: string
+                      pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+                    - type: array
+                      minItems: 1
+                      maxItems: 50
+                      uniqueItems: true
+                      items:
+                        type: string
+                        pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}$'
+                healthporta_plan_id:
+                  oneOf:
+                    - type: string
+                      pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+                    - type: array
+                      minItems: 1
+                      maxItems: 50
+                      uniqueItems: true
+                      items:
+                        type: string
+                        pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}$'
+                healthporta_plan_ids:
+                  oneOf:
+                    - type: string
+                      pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+                    - type: array
+                      minItems: 1
+                      maxItems: 50
+                      uniqueItems: true
+                      items:
+                        type: string
+                        pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}$'
                 native_query:
                   $ref: '#/components/schemas/NativeProviderBatchQuery'
       responses:
@@ -4439,8 +4555,29 @@ paths:
           required: false
           schema:
             type: string
-            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}$'
-          description: Optional immutable plan release whose published in-network NPI scope constrains results.
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional immutable plan release ID(s) whose published in-network NPI union constrains results.
+        - name: plan_release_ids
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional comma-separated or repeated immutable plan release IDs (1..50 distinct IDs).
+        - name: healthporta_plan_id
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional logical plan ID(s) resolved to active current published releases.
+        - name: healthporta_plan_ids
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+          description: Optional comma-separated or repeated logical plan IDs (1..50 distinct IDs).
         - name: npi
           in: path
           required: true
@@ -9567,8 +9704,48 @@ paths:
         required: false
         description: Inclusive minimum stored source_count for each exact address; 0 preserves defaults and positive thresholds exclude unknown support.
         schema: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
-      - $ref: '#/components/parameters/RegistryNetworkIds'
+      - name: min_address_score
+        in: query
+        required: false
+        description: Inclusive minimum calibrated address quality score (0..100) for plan-scoped member reads.
+        schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 0}
+      - name: network_ids
+        in: query
+        required: false
+        description: One to 100 distinct positive int32 canonical network IDs. Mutually exclusive with plan selectors.
+        schema:
+          type: string
+          maxLength: 1099
+          pattern: '^[1-9][0-9]{0,9}(,[1-9][0-9]{0,9}){0,99}$'
       - $ref: '#/components/parameters/RegistryNetworkGeneration'
+      - name: healthporta_plan_id
+        in: query
+        required: false
+        description: One to 50 distinct logical plan IDs (comma-separated or repeated) resolved to active current published releases.
+        schema:
+          type: string
+          pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+      - name: healthporta_plan_ids
+        in: query
+        required: false
+        description: One to 50 distinct logical plan IDs (comma-separated or repeated) resolved to active current published releases.
+        schema:
+          type: string
+          pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+      - name: plan_release_id
+        in: query
+        required: false
+        description: One to 50 distinct immutable plan release IDs (comma-separated or repeated).
+        schema:
+          type: string
+          pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+      - name: plan_release_ids
+        in: query
+        required: false
+        description: One to 50 distinct immutable plan release IDs (comma-separated or repeated).
+        schema:
+          type: string
+          pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
       - name: membership_level
         in: query
         schema: {type: string, enum: [office, provider], default: office}
@@ -9618,8 +9795,48 @@ paths:
         required: false
         description: Inclusive minimum stored source_count for each exact address; 0 preserves defaults and positive thresholds exclude unknown support.
         schema: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
-      - $ref: '#/components/parameters/RegistryNetworkIds'
+      - name: min_address_score
+        in: query
+        required: false
+        description: Inclusive minimum calibrated address quality score (0..100) for plan-scoped member reads.
+        schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 0}
+      - name: network_ids
+        in: query
+        required: false
+        description: One to 100 distinct positive int32 canonical network IDs. Mutually exclusive with plan selectors.
+        schema:
+          type: string
+          maxLength: 1099
+          pattern: '^[1-9][0-9]{0,9}(,[1-9][0-9]{0,9}){0,99}$'
       - $ref: '#/components/parameters/RegistryNetworkGeneration'
+      - name: healthporta_plan_id
+        in: query
+        required: false
+        description: One to 50 distinct logical plan IDs (comma-separated or repeated) resolved to active current published releases.
+        schema:
+          type: string
+          pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+      - name: healthporta_plan_ids
+        in: query
+        required: false
+        description: One to 50 distinct logical plan IDs (comma-separated or repeated) resolved to active current published releases.
+        schema:
+          type: string
+          pattern: '^hpplan_[0-9A-HJKMNP-TV-Z]{26}(,hpplan_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+      - name: plan_release_id
+        in: query
+        required: false
+        description: One to 50 distinct immutable plan release IDs (comma-separated or repeated).
+        schema:
+          type: string
+          pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
+      - name: plan_release_ids
+        in: query
+        required: false
+        description: One to 50 distinct immutable plan release IDs (comma-separated or repeated).
+        schema:
+          type: string
+          pattern: '^hprelease_[0-9A-HJKMNP-TV-Z]{26}(,hprelease_[0-9A-HJKMNP-TV-Z]{26}){0,49}$'
       - $ref: '#/components/parameters/RegistryNetworkLocationId'
       - $ref: '#/components/parameters/RegistryNetworkLatitude'
       - $ref: '#/components/parameters/RegistryNetworkLongitude'
@@ -12261,11 +12478,11 @@ components:
       additionalProperties:
         oneOf:
           - type: string
-            maxLength: 2048
+            maxLength: 2560
           - type: array
             minItems: 1
-            maxItems: 16
-            items: {type: string, maxLength: 2048}
+            maxItems: 60
+            items: {type: string, maxLength: 2560}
     CustomImportProviderBatchRequest:
       type: object
       additionalProperties: false

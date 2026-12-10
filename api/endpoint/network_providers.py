@@ -24,6 +24,8 @@ from api.network_provider_read import (
     _selector as validate_provider_identity,
 )
 from api.network_serving_read_context import bind_network_request_reader, network_serving_read_context
+from api.plan_member_read import serve_plan_member_detail, serve_plan_member_page
+from api.plan_scope_selection import ALL_PLAN_SCOPE_PARAM_NAMES
 from db.registry_schema import registry_schema
 from process import registry_effective_network_catalog as catalog
 from process.network_serving_read import (
@@ -166,10 +168,27 @@ async def _provider_catalog_scope(driver, manifest, parameters_by_name, *, is_de
     return records_sql, networks_sql
 
 
+def _uses_plan_member_scope(request) -> bool:
+    query_string = getattr(request, "query_string", "") or ""
+    if getattr(request, "body", b"") or len(query_string.encode("utf-8")) > 4096:
+        return False
+    try:
+        parsed_by_name = parse_qs(query_string, keep_blank_values=True, strict_parsing=True, max_num_fields=64)
+    except ValueError:
+        return False
+    has_plan_key = bool(set(parsed_by_name) & set(ALL_PLAN_SCOPE_PARAM_NAMES))
+    has_network_key = bool(set(parsed_by_name) & {"network_ids", "network_generation"})
+    return has_plan_key and not has_network_key
+
+
 async def _provider_response(request, *, provider_system=None, provider_id=None):
     """Pin and read one complete result in a request-owned read-only transaction."""
     require_registry_auth(request)
     is_detail = provider_system is not None
+    if _uses_plan_member_scope(request):
+        if is_detail:
+            return await serve_plan_member_detail(request, provider_system, provider_id)
+        return await serve_plan_member_page(request)
     try:
         parameters_by_name = _parameters(request, is_detail=is_detail)
         if is_detail:

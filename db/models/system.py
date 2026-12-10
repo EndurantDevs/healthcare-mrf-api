@@ -175,6 +175,11 @@ class ImportRun(Base, JSONOutputMixin):
         {"index_elements": ("status", "heartbeat_at"), "name": "import_run_status_heartbeat_idx"},
         {"index_elements": ("importer", "created_at"), "name": "import_run_importer_created_idx"},
         {
+            "index_elements": ("importer", "finished_at DESC NULLS LAST", "run_id DESC"),
+            "name": "import_run_succeeded_importer_finished_idx",
+            "where": "status = 'succeeded'",
+        },
+        {
             "index_elements": ("importer", "idempotency_key"),
             "name": "import_run_importer_active_idempotency_idx",
             "unique": True,

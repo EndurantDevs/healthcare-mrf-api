@@ -16,6 +16,8 @@ PLAN_RELEASE_ADMISSION_CHANGED = "plan_release_read_admission_changed"
 
 def _admission_identity(args):
     """The private selectors are one complete, unambiguous tuple."""
+    if "plan_release_ids" in args:
+        raise InvalidUsage("invalid internal plan release admission")
     patterns = (
         ("plan_release_id", r"hprelease_[0-9A-HJKMNP-TV-Z]{26}"),
         (PLAN_RELEASE_REVISION_SELECTOR, r"hpserve_[0-9A-HJKMNP-TV-Z]{26}"),
@@ -34,7 +36,7 @@ async def require_internal_plan_release_read(request):
     """Compare the routed tuple before serving in the same request Reader."""
     args = request.get_args(keep_blank_values=True)
     has_admission = PLAN_RELEASE_REVISION_SELECTOR in args or PLAN_RELEASE_DIGEST_SELECTOR in args
-    if "plan_release_id" not in args and not has_admission:
+    if "plan_release_id" not in args and "plan_release_ids" not in args and not has_admission:
         return None
     if request.headers.getall(PLAN_RELEASE_READ_BOUNDARY_HEADER, []) != ["internal"]:
         raise Forbidden("raw plan release selectors require the internal read listener")

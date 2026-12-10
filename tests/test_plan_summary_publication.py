@@ -71,12 +71,12 @@ async def test_read_grants_replay_on_same_native_transaction_before_swap(publica
     async def preserve(connection, **names):
         assert connection is context.native and connection.is_in_transaction()
         assert all(type(name) is str for name in names.values())
-        assert len(context.statements) == 5
+        assert len(context.statements) == 6
         assert context.statements[0].startswith("INSERT INTO")
         assert context.statements[1].startswith("SELECT count")
         assert all("plan_search_summary_refresh" in sql for sql in context.statements[2:])
-        assert sum(sql.startswith("CREATE INDEX") for sql in context.statements) == 2
-        assert context.statements[4].startswith("ANALYZE ")
+        assert sum(sql.startswith("CREATE INDEX") for sql in context.statements) == 3
+        assert context.statements[5].startswith("ANALYZE ")
         assert not any("IF NOT EXISTS" in sql for sql in context.statements[2:])
         assert not any(statement.startswith(("DROP", "ALTER")) for statement in context.statements)
         assert names == dict(
@@ -259,12 +259,13 @@ async def test_two_successive_stages_keep_private_indexes_and_canonical_names(
         assert await summary.rebuild_plan_search_summary() == 3
         statements = context.statements[start:]
         creates = [sql for sql in statements if sql.startswith("CREATE INDEX")]
-        assert len(creates) == 2 and all('ON "mrf"."plan_search_summary_refresh"' in sql for sql in creates)
+        assert len(creates) == 3 and all('ON "mrf"."plan_search_summary_refresh"' in sql for sql in creates)
         first_swap = next(index for index, sql in enumerate(statements) if sql.startswith("DROP"))
         assert all(not sql.startswith(("CREATE INDEX", "ANALYZE")) for sql in statements[first_swap:])
         assert names.indexes == {
             "plan_search_summary_pkey": "plan_search_summary",
             "plan_search_summary_state_year_idx": "plan_search_summary",
             "plan_search_summary_issuer_year_idx": "plan_search_summary",
+            "plan_search_summary_updated_at_idx": "plan_search_summary",
         }
         assert names.tables == {"plan_search_summary"}

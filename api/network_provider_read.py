@@ -122,7 +122,7 @@ _SELECTED_BINDINGS = """  SELECT binding.* FROM selected_addresses address JOIN 
     OR EXISTS(SELECT 1 FROM selected WHERE selected.location_key=address.location_key)
 """
 
-_PROVIDERS_SQL = (
+_UNMATERIALIZED_PROVIDERS_SQL = (
     """WITH selected_addresses AS NOT MATERIALIZED (
   SELECT location_key,entity_type,entity_id,entity_name,npi,first_line,second_line,city_name,state_name,
     postal_code,country_code,lat,long,source_count FROM {addresses}
@@ -180,7 +180,7 @@ _PROVIDERS_SQL = (
 
 # Only this provider's bindings and bindings sharing its selected locations affect detail integrity.
 # OFFSET 0 keeps each lateral address lookup driven by its outer location key.
-_PROVIDER_DETAIL_SQL = _PROVIDERS_SQL.replace(
+_PROVIDER_DETAIL_SQL = _UNMATERIALIZED_PROVIDERS_SQL.replace(
     _SELECTED_ADDRESS_JOIN,
     """  LEFT JOIN LATERAL (SELECT * FROM selected_addresses address
     WHERE (address.location_key,address.entity_type,address.entity_id)
@@ -200,6 +200,74 @@ _PROVIDER_DETAIL_SQL = _PROVIDERS_SQL.replace(
   WHERE (binding.provider_system,binding.provider_id)=($2,$3)
     OR EXISTS(SELECT 1 FROM selected WHERE selected.location_key=address.location_key)
 """,
+    1,
+)
+
+# Materialize selected_addresses once for network-wide/filtered pages so entity_address_unified
+# is never re-scanned across selected, selected_bindings, integrity, and locations.
+_PROVIDERS_SQL = """WITH selected_addresses AS NOT MATERIALIZED (
+  SELECT location_key,entity_type,entity_id,entity_name,npi,first_line,second_line,city_name,state_name,
+    postal_code,country_code,lat,long,source_count FROM {addresses}
+  WHERE {address_membership}
+), materialized_addresses AS MATERIALIZED (
+  SELECT * FROM selected_addresses
+), selected_memberships AS MATERIALIZED (
+  SELECT DISTINCT provider_system,provider_id,location_id FROM ONLY {namespace}.network_membership
+  WHERE network_id=ANY($1::text::integer[])
+    AND ($2::text IS NULL OR (provider_system,provider_id)=($2,$3))
+), selected AS MATERIALIZED (
+  SELECT member.*,binding.location_key,binding.entity_type,binding.entity_id,
+    address.location_key AS matched_key,address.entity_name,address.npi,
+    address.lat,address.long,address.source_count
+  FROM selected_memberships member LEFT JOIN ONLY {namespace}.provider_location_binding binding
+    ON (binding.provider_system,binding.provider_id,binding.location_id)
+      =(member.provider_system,member.provider_id,member.location_id)
+  LEFT JOIN materialized_addresses address
+    ON address.location_key=binding.location_key
+      AND address.entity_type=binding.entity_type
+      AND address.entity_id=binding.entity_id
+), selected_bindings AS MATERIALIZED (
+  SELECT binding.* FROM materialized_addresses address JOIN ONLY {namespace}.provider_location_binding binding
+    ON address.location_key=binding.location_key
+  WHERE $2::text IS NULL OR (binding.provider_system,binding.provider_id)=($2,$3)
+    OR EXISTS(SELECT 1 FROM selected WHERE selected.location_key=address.location_key)
+), integrity AS (
+  SELECT NOT EXISTS(SELECT 1 FROM selected GROUP BY provider_system,provider_id,location_id HAVING count(*)>1)
+    AND coalesce(bool_and(matched_key IS NOT NULL AND provider_id IS NOT NULL
+      AND provider_system IN ('npi','manual','provider_directory')
+      AND location_id<>'00000000-0000-0000-0000-000000000000'::uuid
+      AND location_key ~ '^[0-9a-f]{{64}}$'),true)
+    AND NOT EXISTS(SELECT 1 FROM selected_bindings
+      WHERE provider_system IS NULL OR provider_id IS NULL OR location_id IS NULL)
+    AND NOT EXISTS(SELECT 1 FROM selected_bindings GROUP BY provider_system,provider_id,location_id HAVING count(*)>1)
+    AND NOT EXISTS(SELECT FROM selected_bindings GROUP BY location_key
+      HAVING count(DISTINCT (provider_system,provider_id,entity_type,entity_id))>1
+        OR (bool_or(provider_system='manual') AND count(*)>1))
+    AND ($2::text IS NOT NULL OR NOT EXISTS(
+      SELECT location_key,entity_type,entity_id FROM materialized_addresses
+      EXCEPT SELECT location_key,provider_system,provider_id FROM selected
+      WHERE matched_key IS NOT NULL)) AS valid
+  FROM selected
+), eligible AS MATERIALIZED (
+  SELECT * FROM selected
+  WHERE ($9::uuid IS NULL OR location_id=$9)
+    AND ($10::double precision IS NULL OR CASE
+      WHEN lat BETWEEN -90 AND 90 AND long BETWEEN -180 AND 180 THEN
+        ST_DWithin(Geography(ST_MakePoint(long::double precision,lat::double precision)),
+          Geography(ST_MakePoint($11::double precision,$10::double precision)),$12::double precision*1609.34)
+      ELSE false END)
+), offices AS MATERIALIZED (
+  SELECT DISTINCT ON(provider_system,provider_id,location_key) * FROM eligible
+  ORDER BY provider_system,provider_id,location_key,location_id
+), identities AS MATERIALIZED (
+  SELECT provider_system,provider_id,min(entity_name) AS display_name,min(npi) AS npi,
+    count(*) AS location_count,count(DISTINCT entity_name)<=1 AND count(DISTINCT npi)<=1 AS consistent
+  FROM offices GROUP BY provider_system,provider_id
+), page AS MATERIALIZED (
+  SELECT * FROM identities ORDER BY provider_system COLLATE "C",provider_id COLLATE "C" LIMIT $4 OFFSET $5
+), """ + _SLIM_PROVIDER_RESULT_SQL.replace(
+    "FROM selected_addresses addr\n    WHERE (addr.location_key,addr.entity_type,addr.entity_id)\n      =(selected.location_key,selected.entity_type,selected.entity_id) OFFSET 0",
+    "FROM materialized_addresses addr\n    WHERE addr.location_key=selected.location_key\n      AND addr.entity_type=selected.entity_type\n      AND addr.entity_id=selected.entity_id",
     1,
 )
 
@@ -920,13 +988,16 @@ def _provider_addresses(
         return "ONLY " + _identifier(manifest.schema_name) + ".entity_address_unified", ()
     from api.network_compact_address import compact_address_native_sql
 
+    use_key_scope = network_ids is not None and not location_lookup
+    effective_columns = _PAGE_ADDRESS_COLUMNS if (columns is None and use_key_scope) else columns
     return compact_address_native_sql(
         manifest.compact_layout,
         first_parameter=first_parameter,
         network_ids=network_ids,
         visible_membership_sql=visible_membership_sql,
         location_lookup=location_lookup,
-        columns=columns,
+        columns=effective_columns,
+        use_key_scope=use_key_scope,
     )
 
 

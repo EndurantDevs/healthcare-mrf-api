@@ -1009,8 +1009,8 @@ class PlanSearchSummary(Base, JSONOutputMixin):
     __my_additional_indexes__ = [
         {"index_elements": ("state", "year"), "name": "plan_search_summary_state_year_idx"},
         {"index_elements": ("issuer_id", "year"), "name": "plan_search_summary_issuer_year_idx"},
+        {"index_elements": ("updated_at",), "name": "plan_search_summary_updated_at_idx"},
     ]
-
     plan_id = Column(String(14), nullable=False)
     year = Column(Integer, nullable=False)
     state = Column(String(2))

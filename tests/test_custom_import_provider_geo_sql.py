@@ -1019,8 +1019,10 @@ async def test_postgres_required_geo_order_pages_within_the_linked_plan(monkeypa
             )
         )
 
+        fixture_release_id = "hprelease_" + "0" * 26
+
         async def plan_scope(_session, release_id):
-            assert release_id == "fixture-release"
+            assert release_id == fixture_release_id
             return plan_scope_query({"mrf.fixture_plan_members": {1, 2}})
 
         monkeypatch.setattr(provider_list_sql, "ConnectionProxy", _PostgresGeoProxy)
@@ -1028,7 +1030,7 @@ async def test_postgres_required_geo_order_pages_within_the_linked_plan(monkeypa
             npi_module, "_address_serving_table_sql", partial(_legacy_address_table, address_table_sql=address_table)
         )
         monkeypatch.setattr(npi_module, "_plan_release_npi_scope", plan_scope)
-        options_by_name = {"require_match": True, "plan_release_id": "fixture-release"}
+        options_by_name = {"require_match": True, "plan_release_id": fixture_release_id}
         first = await _read_postgres_geo_page(session, "desc", **options_by_name)
         second = await _read_postgres_geo_page(
             session, "desc", tuple(first["_custom_import_next_anchor"]), **options_by_name

@@ -9,7 +9,7 @@ import re
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -26,10 +26,17 @@ from api.network_provider_read import (
 from api.network_provider_read import (
     _selector as validate_provider_identity,
 )
-from api.plan_release_serving import normalize_plan_release_id
+from api.plan_scope_selection import (
+    ALL_PLAN_SCOPE_PARAM_NAMES,
+    MAX_MEMBER_PLAN_IDS,
+    PlanScopeNotFoundError,
+    canonical_plan_scope_arg,
+    extract_args_plan_selectors,
+    resolve_current_plan_release_ids,
+)
 from api.provider_geo_search import request_geo_search
 from api.provider_profile_snapshot import provider_directory_read_snapshot, provider_geo_read_snapshot
-from api.provider_search_sql import normalized_plan_release_id, plan_release_npi_scope, session_bind_cache_id
+from api.provider_search_sql import plan_release_npi_scope, session_bind_cache_id
 from db.connection import has_reader_session
 
 _HEADERS = {"Cache-Control": "private, no-store"}
@@ -142,11 +149,19 @@ class PlanMemberQuery:
     radius_miles: float | None = None
     min_address_sources: int = 0
     min_address_score: int = 0
+    healthporta_plan_ids: tuple[str, ...] = ()
 
     @property
     def is_spatial(self) -> bool:
         """Return whether a coordinate radius filter is active."""
         return self.lat is not None
+
+
+def _release_metadata_fields(plan_release_id: str) -> dict[str, Any]:
+    release_tokens = [token for token in plan_release_id.split(",") if token]
+    if len(release_tokens) > 1:
+        return {"plan_release_id": plan_release_id, "plan_release_ids": release_tokens}
+    return {"plan_release_id": plan_release_id}
 
 
 def parse_detail_plan_release_id(
@@ -156,8 +171,8 @@ def parse_detail_plan_release_id(
     should_force_address_update: bool = False,
     should_sync_geocode: bool = False,
 ) -> str | None:
-    """Validate optional plan_release_id on provider detail and reject network or write conflicts."""
-    plan_release_id = normalized_plan_release_id(args.get("plan_release_id"))
+    """Validate optional plan scope on provider detail and reject network or write conflicts."""
+    plan_release_id = canonical_plan_scope_arg(args, max_items=MAX_MEMBER_PLAN_IDS)
     if plan_release_id is not None and network_scope is not None:
         raise sanic.exceptions.InvalidUsage("plan_release_id cannot be combined with network_ids")
     if network_scope is not None and (should_force_address_update or should_sync_geocode):
@@ -225,13 +240,26 @@ def _parse_office_filters(raw_by_name: dict[str, list[str]], min_sources: int, m
     return (str(location_uuid) if location_uuid is not None else None), lat, long, radius_miles
 
 
+def _extract_member_plan_selectors(raw_by_name: dict[str, list[str]]) -> tuple[str, tuple[str, ...]]:
+    for key, param_values in raw_by_name.items():
+        if key in ALL_PLAN_SCOPE_PARAM_NAMES and any(not token.strip() for token in param_values):
+            raise PlanMemberRequestError("plan_member_request_invalid")
+    try:
+        release_ids, plan_ids = extract_args_plan_selectors(raw_by_name, max_items=MAX_MEMBER_PLAN_IDS)
+    except sanic.exceptions.InvalidUsage as error:
+        raise PlanMemberRequestError("plan_member_request_invalid") from error
+    if not release_ids and not plan_ids:
+        raise PlanMemberRequestError("plan_member_request_invalid")
+    return ",".join(release_ids), plan_ids
+
+
 def _parse_query(request: Any, *, is_detail: bool) -> PlanMemberQuery:
     """Validate strict query boundaries before opening a database snapshot."""
     query_string = getattr(request, "query_string", "") or ""
-    if getattr(request, "body", b"") or len(query_string.encode("utf-8")) > 2048:
+    if getattr(request, "body", b"") or len(query_string.encode("utf-8")) > 4096:
         raise PlanMemberRequestError("plan_member_request_invalid")
-    allowed_param_names = {
-        "plan_release_id",
+    plan_selector_names = set(ALL_PLAN_SCOPE_PARAM_NAMES)
+    scalar_param_names = {
         "membership_level",
         "location_id",
         "lat",
@@ -241,22 +269,22 @@ def _parse_query(request: Any, *, is_detail: bool) -> PlanMemberQuery:
         "min_address_score",
     }
     if not is_detail:
-        allowed_param_names.update(("limit", "offset"))
+        scalar_param_names.update(("limit", "offset"))
+    allowed_param_names = plan_selector_names | scalar_param_names
     try:
         raw_by_name = parse_qs(
-            query_string, keep_blank_values=True, strict_parsing=True, max_num_fields=len(allowed_param_names)
+            query_string,
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=MAX_MEMBER_PLAN_IDS + len(allowed_param_names),
         )
     except ValueError as error:
         raise PlanMemberRequestError("plan_member_request_invalid") from error
-    if (
-        set(raw_by_name) - allowed_param_names
-        or "plan_release_id" not in raw_by_name
-        or any(len(param_values) != 1 for param_values in raw_by_name.values())
+    if set(raw_by_name) - allowed_param_names or any(
+        len(raw_by_name[name]) != 1 for name in (set(raw_by_name) & scalar_param_names)
     ):
         raise PlanMemberRequestError("plan_member_request_invalid")
-    plan_release_id = normalize_plan_release_id(raw_by_name["plan_release_id"][0])
-    if plan_release_id is None:
-        raise PlanMemberRequestError("plan_member_request_invalid")
+    plan_release_id, healthporta_plan_ids = _extract_member_plan_selectors(raw_by_name)
     membership_level = raw_by_name.get("membership_level", ["office"])[0]
     min_sources = _decimal(raw_by_name.get("min_address_sources", ["0"])[0], 0, 2147483647)
     min_score = _decimal(raw_by_name.get("min_address_score", ["0"])[0], 0, 100)
@@ -277,6 +305,7 @@ def _parse_query(request: Any, *, is_detail: bool) -> PlanMemberQuery:
         radius_miles=radius_miles,
         min_address_sources=min_sources,
         min_address_score=min_score,
+        healthporta_plan_ids=healthporta_plan_ids,
     )
 
 
@@ -483,6 +512,42 @@ def _build_office_entry(office_record: Any, location_id: str, location_key: str)
     }
 
 
+def _hydrate_offices_sql(address_table: str, office_where: str) -> str:
+    """Build office hydration SQL using UNION ALL over direct/inferred NPI indexes on plain unified tables."""
+    projection = """
+           c.address_key::text AS location_id,
+           c.location_key, c.entity_name, c.first_line, c.second_line,
+           c.city_name, c.state_name, c.postal_code, c.country_code, c.lat, c.long,
+           CASE c.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1
+                       WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END AS type_rank"""
+    if not address_table.lstrip().startswith("(") and address_table.endswith(".entity_address_unified"):
+        return f"""
+        SELECT matched.npi, matched.location_id, matched.location_key, matched.entity_name,
+               matched.first_line, matched.second_line, matched.city_name, matched.state_name,
+               matched.postal_code, matched.country_code, matched.lat, matched.long, matched.type_rank
+          FROM (
+              SELECT c.npi AS npi,{projection}
+                FROM {address_table} AS c
+               WHERE c.npi = ANY(:page_npis) AND {office_where}
+              UNION ALL
+              SELECT c.inferred_npi AS npi,{projection}
+                FROM (
+                    SELECT * FROM {address_table} AS c_inf
+                     WHERE c_inf.inferred_npi = ANY(:page_npis)
+                    OFFSET 0
+                ) AS c
+               WHERE c.npi IS NULL AND {office_where}
+          ) AS matched
+         ORDER BY matched.npi ASC, matched.type_rank ASC, matched.location_id ASC, matched.location_key ASC
+        """
+    return f"""
+    SELECT COALESCE(c.npi, c.inferred_npi) AS npi,{projection}
+      FROM {address_table} AS c
+     WHERE COALESCE(c.npi, c.inferred_npi) = ANY(:page_npis) AND {office_where}
+     ORDER BY COALESCE(c.npi, c.inferred_npi) ASC, type_rank ASC, c.address_key::text ASC, c.location_key ASC
+    """
+
+
 async def _hydrate_offices_by_npi(
     session: Any,
     address_table: str,
@@ -494,17 +559,7 @@ async def _hydrate_offices_by_npi(
     if not npis:
         return {}, {}
     office_where = _office_where_sql(query, alias="c")
-    sql = f"""
-    SELECT COALESCE(c.npi, c.inferred_npi) AS npi,
-           c.address_key::text AS location_id,
-           c.location_key, c.entity_name, c.first_line, c.second_line,
-           c.city_name, c.state_name, c.postal_code, c.country_code, c.lat, c.long,
-           CASE c.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1
-                       WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END AS type_rank
-      FROM {address_table} AS c
-     WHERE COALESCE(c.npi, c.inferred_npi) = ANY(:page_npis) AND {office_where}
-     ORDER BY COALESCE(c.npi, c.inferred_npi) ASC, type_rank ASC, c.address_key::text ASC, c.location_key ASC
-    """
+    sql = _hydrate_offices_sql(address_table, office_where)
     office_records = (await session.execute(text(sql), {**params_by_name, "page_npis": npis})).mappings().all()
     offices_by_npi: dict[int, list[dict[str, Any]]] = {npi: [] for npi in npis}
     names_by_npi: dict[int, str | None] = {npi: None for npi in npis}
@@ -620,7 +675,7 @@ async def read_plan_member_page(
     if query.membership_level == "provider":
         return {
             "membership_level": "provider",
-            "plan_release_id": query.plan_release_id,
+            **_release_metadata_fields(query.plan_release_id),
             "total_count": total_count,
             "limit": query.limit,
             "offset": query.offset,
@@ -639,7 +694,7 @@ async def read_plan_member_page(
         session, address_table, page_npis, query, params_by_name
     )
     return {
-        "plan_release_id": query.plan_release_id,
+        **_release_metadata_fields(query.plan_release_id),
         "total_count": total_count,
         "limit": query.limit,
         "offset": query.offset,
@@ -692,7 +747,7 @@ async def read_plan_member_detail(
     if not locations and (query.location_id is not None or query.is_spatial):
         raise PlanMemberNotFound("plan_member_not_found")
     return {
-        "plan_release_id": query.plan_release_id,
+        **_release_metadata_fields(query.plan_release_id),
         "provider": {
             "provider_system": "npi",
             "provider_id": f"{npi_value:010d}",
@@ -703,6 +758,20 @@ async def read_plan_member_detail(
     }
 
 
+async def _resolve_query_release_scope(session: Any, query: PlanMemberQuery) -> PlanMemberQuery:
+    if not query.healthporta_plan_ids:
+        return query
+    try:
+        release_ids = await resolve_current_plan_release_ids(
+            session,
+            query.healthporta_plan_ids,
+            strict_not_found=True,
+        )
+    except PlanScopeNotFoundError as exc:
+        raise PlanMemberNotFound("plan_member_not_found") from exc
+    return replace(query, plan_release_id=",".join(release_ids))
+
+
 async def _serve_plan_member(request: Any, *, provider_system: str | None = None, provider_id: str | None = None):
     is_detail = provider_system is not None
     try:
@@ -711,6 +780,7 @@ async def _serve_plan_member(request: Any, *, provider_system: str | None = None
             validate_provider_identity(provider_system, provider_id)
     except ValueError:
         return _error_response(400)
+    resolved_header_release_id: str | None = query.plan_release_id or None
     try:
         from api.endpoint import npi as provider
 
@@ -718,6 +788,8 @@ async def _serve_plan_member(request: Any, *, provider_system: str | None = None
             session,
             geo_search,
         ):
+            query = await _resolve_query_release_scope(session, query)
+            resolved_header_release_id = query.plan_release_id or None
             address_table = f"{provider._runtime_db_schema()}.entity_address_unified"
             if provider_system is not None and provider_id is not None:
                 member_document = await read_plan_member_detail(
@@ -736,9 +808,9 @@ async def _serve_plan_member(request: Any, *, provider_system: str | None = None
                 )
         return _encode_bounded_json(member_document, query.plan_release_id)
     except PlanMemberNotFound:
-        return _error_response(404, query.plan_release_id)
+        return _error_response(404, resolved_header_release_id)
     except PlanMemberUnavailable, SQLAlchemyError, RuntimeError:
-        return _error_response(503, query.plan_release_id)
+        return _error_response(503, resolved_header_release_id)
 
 
 async def serve_plan_member_page(request: Any):

@@ -892,8 +892,10 @@ async def test_postgres_scored_list_paginates_the_zip_plan_intersection(monkeypa
     async def prepare_scope(native_entity_scope):
         return _scoped_import_context(context, native_entity_scope)
 
+    fixture_release_id = "hprelease_" + "0" * 26
+
     async def plan_scope(_session, release_id):
-        assert release_id == "fixture-release"
+        assert release_id == fixture_release_id
         return plan_scope_query({"mrf.fixture_plan_members": {1}})
 
     async with transaction_session() as session:
@@ -923,7 +925,7 @@ async def test_postgres_scored_list_paginates_the_zip_plan_intersection(monkeypa
                         "limit": ["1"],
                         "primary_only": ["true"],
                         "include_total": ["true"],
-                        "plan_release_id": ["fixture-release"],
+                        "plan_release_id": [fixture_release_id],
                     }
                 ),
                 import_context=context,

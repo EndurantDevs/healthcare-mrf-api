@@ -48,6 +48,9 @@ def boundary_app(monkeypatch):
         "plan_release_id=&plan_release_id=example",
         "plan_release_id=example&plan_release_id=",
         "plan_release_id",
+        "plan_release_ids=example",
+        "plan_release_ids=&plan_release_ids=example",
+        "plan_release_ids",
     ),
 )
 async def test_raw_selector_fails_closed_on_every_route(boundary_app, path, query):

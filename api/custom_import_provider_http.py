@@ -57,6 +57,7 @@ _PROVIDER_QUERY_FIELDS = frozenset(
     "order_by include_total include_sources include_evidence debug show view min_address_sources "
     "min_address_score strict_address_score".split()
 )
+_PLAN_SCOPE_QUERY_FIELDS = frozenset({"plan_release_id"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +141,10 @@ def _parse_native_query(document: object) -> RequestParameters:
         raise CustomImportReadRequestError("native provider query is invalid")
     values_by_name: dict[str, list[str]] = {}
     for name, value in document.items():
-        values = value if name == "name_like" and type(value) is list else [value]
-        if not 1 <= len(values) <= 16 or any(type(item) is not str or len(item) > 2048 for item in values):
+        values = value if (name == "name_like" or name in _PLAN_SCOPE_QUERY_FIELDS) and type(value) is list else [value]
+        max_len = 2560 if name in _PLAN_SCOPE_QUERY_FIELDS else 2048
+        max_count = 60 if name in _PLAN_SCOPE_QUERY_FIELDS else 16
+        if not 1 <= len(values) <= max_count or any(type(item) is not str or len(item) > max_len for item in values):
             raise CustomImportReadRequestError("native provider query is invalid")
         values_by_name[name] = list(values)
     args = RequestParameters(values_by_name)
