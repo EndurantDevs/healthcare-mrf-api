@@ -5,6 +5,7 @@ import argparse
 import csv
 import hashlib
 import json
+import sys
 from contextlib import ExitStack
 from datetime import date
 from pathlib import Path
@@ -20,6 +21,7 @@ from process.provider_roster_directory_integration import (
 )
 from process.provider_roster_directory_normalization import normalize_roster
 from process.sentara_medicare_roster import iter_memberships, iter_reconciled_memberships
+from process.tic_network_roster import iter_tic_roster, read_rated_npis
 from process.vsp_directory_http import strict_json
 
 _ROSTER_FIELDS = (
@@ -125,6 +127,17 @@ def _sentara_rows(plans, year, review_path, scratch_dir):
                 )
 
 
+def _tic_rows(archive_path, identities_path, networks):
+    """Read the one network that a rate archive describes and report its exclusions."""
+    if len(networks) != 1:
+        raise ValueError("tic_roster_network_scope_invalid")
+    npis, invalid_count = read_rated_npis(archive_path)
+    identities = strict_json(identities_path.read_bytes())
+    count_by_exclusion = {"invalid_npis": invalid_count, "unregistered_npis": list(identities.values()).count(None)}
+    print(json.dumps({"excluded": count_by_exclusion}), file=sys.stderr)
+    return iter_tic_roster(npis, identities, network_id=next(iter(networks)))
+
+
 def prepare_roster_from_args(argv=None):
     """Prepare one complete, explicitly scoped and repeatable import artifact."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -142,8 +155,12 @@ def prepare_roster_from_args(argv=None):
     alliance.add_argument("approvals", type=Path)
     csv_parser = kinds.add_parser("authorized-csv")
     csv_parser.add_argument("roster", type=Path)
-    csv_parser.add_argument("--source-id", choices=[adapter.SOURCE_ID for adapter in ROSTER_ADAPTERS], required=True)
-    for scoped in (alliance, csv_parser):
+    tic = kinds.add_parser("tic-in-network")
+    tic.add_argument("archive", type=Path, help="one network's published in-network rate archive")
+    tic.add_argument("identities", type=Path, help="reviewed JSON identity, or null, for every rated NPI")
+    for named in (csv_parser, tic):
+        named.add_argument("--source-id", choices=[adapter.SOURCE_ID for adapter in ROSTER_ADAPTERS], required=True)
+    for scoped in (alliance, csv_parser, tic):
         scoped.add_argument("--network", nargs=2, action="append", metavar=("ID", "NAME"), required=True)
     args = parser.parse_args(argv)
     with ExitStack() as stack:
@@ -160,6 +177,9 @@ def prepare_roster_from_args(argv=None):
                 memberships = iter_alliance_roster(
                     demographics, approvals, as_of=date.fromisoformat(args.snapshot_date)
                 )
+            elif args.kind == "tic-in-network":
+                source_id = args.source_id
+                memberships = _tic_rows(args.archive, args.identities, networks)
             else:
                 source_id = args.source_id
                 roster = stack.enter_context(args.roster.open(newline="", encoding="utf-8"))

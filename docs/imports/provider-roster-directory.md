@@ -1,9 +1,10 @@
 # Provider roster directory imports
 
 Each source accepts a complete, authorized release with one row per provider,
-service location, and network. The source must identify the exact site and plan
-or network. Retain the publisher's evidence for the release, scope, effective
-dates, exclusions, and totals in the operator's private records.
+service location, and network. The source must identify the exact plan or
+network, and the exact site when it publishes service locations. Retain the
+publisher's evidence for the release, scope, effective dates, exclusions, and
+totals in the operator's private records.
 
 The roster preparation command supports plan-scoped Medicare Plan Finder JSON,
 Alliance demographics with an approved same-release site and provider crosswalk,
@@ -22,8 +23,20 @@ before it emits memberships and preserves the plan's original site scope.
 The CSV requires `network_id`, `provider_type`, `npi`, `site_id`,
 `address_line1`, `city`, `state`, and `postal_code`. Practitioners need
 `first_name` and `last_name`, and facilities need `organization_name`.
-`address_line2` is optional. When the publisher defines a validity interval,
+`address_line2` is optional. If the publisher gives no service locations for the
+whole release, leave every site and address field blank. The import then writes
+provider-level memberships with no `Location` resources. A release that names
+sites for only some rows fails. When the publisher defines a validity interval,
 provide both `effective_start` and `effective_end` as ISO calendar dates.
+
+The `tic-in-network` command reads one network's published Transparency in
+Coverage in-network rate archive. An NPI is a member only when a negotiated rate
+references its provider group. Groups without a rate and NPIs with an invalid
+check digit are excluded. `python -m process.tic_network_roster ARCHIVE` prints
+the NPIs that need an identity. Supply a private JSON object that maps every one
+of them to a reviewed registry identity, or to `null` when the registry does not
+know the NPI or has deactivated it. The command reports both exclusion counts.
+Rate files give no service locations, so do not add registry addresses to them.
 
 Mount the completed artifact under `HLTHPRT_PROVIDER_ROSTER_INPUT_ROOT` in the
 directory named for the source ID. Restrict write access to the authorized

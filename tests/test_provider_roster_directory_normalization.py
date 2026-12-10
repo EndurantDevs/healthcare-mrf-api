@@ -2,7 +2,7 @@
 
 import pytest
 
-from process.provider_roster_directory_normalization import normalize_roster
+from process.provider_roster_directory_normalization import _SITE_FIELDS, normalize_roster
 
 
 def _row(**overrides):
@@ -62,6 +62,27 @@ def test_roster_emits_only_evidenced_roles_and_affiliations(tmp_path):
     assert affiliation["network"] == [{"reference": by_network_id["basic"]}]
 
 
+def test_roster_without_sites_emits_provider_level_membership(tmp_path):
+    no_site = dict.fromkeys(_SITE_FIELDS, "")
+    memberships = [
+        _row(**no_site),
+        _row(provider_type="facility", npi="1000000004", organization_name="Test Clinic", **no_site),
+    ]
+    with normalize_roster(memberships, {"basic": "Test Basic"}, "Test Plan", tmp_path) as capture:
+        resource_by_type = {resource["resourceType"]: resource for resource in capture.iter_resources()}
+        assert capture.resource_counts == {
+            "Location": 0,
+            "Organization": 3,
+            "OrganizationAffiliation": 1,
+            "Practitioner": 1,
+            "PractitionerRole": 1,
+        }
+        assert capture.provider_site_count == 0
+    role, affiliation = resource_by_type["PractitionerRole"], resource_by_type["OrganizationAffiliation"]
+    assert "location" not in role and "location" not in affiliation
+    assert affiliation["network"] == [role["extension"][0]["valueReference"]]
+
+
 @pytest.mark.parametrize(
     ("rows", "networks", "reason"),
     [
@@ -80,6 +101,12 @@ def test_roster_emits_only_evidenced_roles_and_affiliations(tmp_path):
         ),
         ([_row(effective_start="2027-01-01")], {"basic": "Basic"}, "effective_period_invalid"),
         ([_row(npi="0000000000")], {"basic": "Basic"}, "npi_invalid"),
+        ([_row(site_id="")], {"basic": "Basic"}, "site_id"),
+        (
+            [_row(), _row(npi="1000000004", **dict.fromkeys(_SITE_FIELDS, ""))],
+            {"basic": "Basic"},
+            "site_missing",
+        ),
     ],
 )
 def test_invalid_roster_never_yields_candidate(rows, networks, reason, tmp_path):

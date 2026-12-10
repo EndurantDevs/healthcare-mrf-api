@@ -132,6 +132,36 @@ async def test_exact_membership_and_retained_retry(roster_fixture):
     assert roster_fixture.persist.await_args_list == initial_writes
 
 
+@pytest.mark.parametrize("provider_site_count", [0, 1])
+@pytest.mark.asyncio
+async def test_siteless_roster_must_declare_no_sites(roster_fixture, monkeypatch, provider_site_count):
+    roster = (
+        b"network_id,provider_type,npi,site_id,first_name,last_name,address_line1,city,state,postal_code\n"
+        b"standard,practitioner,1234567893,,Ada,Example,,,,\n"
+    )
+    network_by_id = {"standard": {"name": "Standard", "row_count": 1}}
+    _mounted_roster(
+        roster_fixture.incoming,
+        roster=roster,
+        row_count=1,
+        provider_site_count=provider_site_count,
+        networks=network_by_id,
+    )
+    _authorize_manifests(monkeypatch, roster_fixture.incoming)
+    if provider_site_count:
+        with pytest.raises(integration.ProviderRosterDirectoryError, match="counts_changed"):
+            await roster_fixture.run()
+        roster_fixture.persist.assert_not_awaited()
+        return
+    assert (await roster_fixture.run())[2] == {
+        "Location": 0,
+        "Organization": 2,
+        "OrganizationAffiliation": 0,
+        "Practitioner": 1,
+        "PractitionerRole": 1,
+    }
+
+
 @pytest.mark.asyncio
 async def test_retained_retry_rejects_tampering_and_missing_bytes(roster_fixture):
     await roster_fixture.run()

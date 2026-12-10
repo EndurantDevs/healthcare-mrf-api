@@ -60,10 +60,11 @@ class _RosterAdapter:
     OWNER_ID: str
     ORG_NAME: str
     ENDPOINT_SCOPE: str
+    COVERAGE_MODE: str = "authorized_provider_site_network_roster"
+    COVERAGE_WARNING: str = "Membership comes from complete authorized provider-site rosters."
     PREFIX: ClassVar[str] = "provider_roster"
     ADAPTER_ID: ClassVar[str] = "provider-roster-directory-csv-v1"
     TRANSPORT: ClassVar[str] = "authorized_provider_roster_csv"
-    COVERAGE_MODE: ClassVar[str] = "authorized_provider_site_network_roster"
     RESOURCE_TYPES: ClassVar[tuple[str, ...]] = RESOURCE_TYPES
     REQUIRES_PROXY: ClassVar[bool] = False
 
@@ -115,7 +116,15 @@ class _RosterAdapter:
 ROSTER_ADAPTERS = (
     _RosterAdapter("sentara", "Sentara Health Plans", "https://www.sentara.com"),
     _RosterAdapter("ohio-health-choice", "Ohio Health Choice", "https://www.ohiohealthchoice.com"),
-    _RosterAdapter("imagine-health", "Imagine Health", "https://www.imaginehealth.com"),
+    _RosterAdapter(
+        "imagine-health",
+        "Imagine Health",
+        "https://www.imaginehealth.com",
+        COVERAGE_MODE="published_rate_file_provider_network_roster",
+        COVERAGE_WARNING=(
+            "Provider-level membership comes from the published in-network rate file, which lists no service locations."
+        ),
+    ),
     _RosterAdapter("three-rivers-preferred", "Three Rivers Preferred", "https://www.medpartnersonline.com"),
     _RosterAdapter("university-health-alliance", "University Health Alliance", "https://www.uhahealth.com"),
     _RosterAdapter("vision-care-direct", "Vision Care Direct", "https://visioncaredirect.com"),
@@ -148,8 +157,8 @@ def _read_manifest(raw, source_id):
         and _is_canonical_date(manifest["snapshot_date"])
         and _is_sha256(manifest["roster_sha256"])
         and _is_positive_int(manifest["row_count"])
-        and _is_positive_int(manifest["provider_site_count"])
-        and manifest["provider_site_count"] <= manifest["row_count"],
+        and type(manifest["provider_site_count"]) is int
+        and 0 <= manifest["provider_site_count"] <= manifest["row_count"],
         "manifest_invalid",
     )
     networks = manifest["networks"]
@@ -363,7 +372,8 @@ def _verified_resource_counts(adapter, capture, manifest):
         and capture.network_counts == {key: value["row_count"] for key, value in manifest["networks"].items()}
         and resource_counts.keys() == set(adapter.RESOURCE_TYPES)
         and all(type(count) is int and count >= 0 for count in resource_counts.values())
-        and all(resource_counts[family] > 0 for family in ("Location", "Organization"))
+        and resource_counts["Organization"] > 0
+        and (resource_counts["Location"] > 0) == (manifest["provider_site_count"] > 0)
         and resource_counts["PractitionerRole"] + resource_counts["OrganizationAffiliation"] == manifest["row_count"],
         "observation_counts_changed",
     )
