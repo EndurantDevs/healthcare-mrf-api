@@ -21,6 +21,7 @@ from process import motivhealth_directory_capture as motivhealth
 from process import mpcn_directory_capture as mpcn
 from process import nomi_directory_capture as nomi
 from process import nysdoh_pnds_directory_capture as nysdoh_pnds
+from process import ohio_health_choice_directory_capture as ohio_health_choice
 from process import parkview_signature_care_directory_capture as parkview_signature_care
 from process import phpkc_directory_capture as phpkc
 from process import prime_health_services_directory_capture as prime_health_services
@@ -76,6 +77,7 @@ def retry_locator(checkpoint):
         phpkc,
         apn_namci,
         zelis,
+        ohio_health_choice,
         *ROSTER_ADAPTERS,
     ):
         if (

@@ -31,6 +31,7 @@ from process import motivhealth_directory_integration as motivhealth_directory
 from process import mpcn_directory_integration as mpcn_directory
 from process import nomi_directory_integration as nomi_directory
 from process import nysdoh_pnds_directory_integration as nysdoh_pnds_directory
+from process import ohio_health_choice_directory_integration as ohio_health_choice_directory
 from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
 from process import phpkc_directory_integration as phpkc_directory
 from process import prime_health_services_directory_integration as prime_health_services_directory
@@ -365,6 +366,13 @@ _LOCATOR_SOURCE_SPECS = (
         "zelis",
         "Zelis",
         "National multi-network medical and dental provider directory covering 4MOST, HFN, PPOPlus, Maverest, and Qualident networks.",
+    ),
+    (
+        ohio_health_choice_directory,
+        "ohio-health-choice",
+        "Ohio Health Choice",
+        "Ohio PPO directory for Preferred Health Choice, SummaCare, Summa Health 100, and NWOHP Choice. "
+        "Membership comes from complete public network exports.",
     ),
 )
 
