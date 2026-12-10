@@ -86,6 +86,7 @@ from process import sunlife_dental_directory_integration as sunlife_dental_direc
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import trilogy_directory_integration as trilogy_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
+from process import uha_directory_integration as uha_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
 from process import unum_vision_directory_integration as unum_vision_directory
 from process import vba_vision_directory_integration as vba_vision_directory
@@ -906,6 +907,7 @@ LOCATOR_ADAPTERS = (
     hps_directory,
     trilogy_directory,
     phpkc_directory,
+    uha_directory,
     apn_namci_directory,
     zelis_directory,
     ohio_health_choice_directory,
