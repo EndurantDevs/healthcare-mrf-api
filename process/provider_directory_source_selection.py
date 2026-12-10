@@ -1981,6 +1981,7 @@ def selected_dataset_resources(directory, source_records, requested_resources):
 
 _SINGLE_SOURCE_NORMALIZER_MODULES = (
     bcbs_mi,
+    blue_kc,
     blue_shield_ca,
     centene,
     bcbs_ne,

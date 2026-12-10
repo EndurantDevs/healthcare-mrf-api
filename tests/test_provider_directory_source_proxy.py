@@ -1205,7 +1205,7 @@ async def test_bcbs_ma_cold_page_403_does_not_rotate_proxies(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_blue_kc_proxy_browser_ua_gzip_and_continuation_403_429_rotation(monkeypatch):
+async def test_blue_kc_proxy_gzip_and_continuation_403_429_rotation(monkeypatch):
     blue_kc = importer.source_selection.blue_kc
     blue_kc_source_by_field = {
         "source_id": "synthetic-blue-kc",
@@ -1229,7 +1229,7 @@ async def test_blue_kc_proxy_browser_ua_gzip_and_continuation_403_429_rotation(m
         assert len(session.requests) == 3
         assert len({opts["proxy"] for _u, opts in session.requests}) == 3
         assert all(
-            (opts.get("headers") or {}).get("User-Agent") == blue_kc.BROWSER_USER_AGENT for _u, opts in session.requests
+            (opts.get("headers") or {}).get("User-Agent") == importer.USER_AGENT for _u, opts in session.requests
         )
         assert all(
             "gzip" in (opts.get("headers") or {}).get("Accept-Encoding", "").lower() for _u, opts in session.requests
@@ -1252,7 +1252,7 @@ async def test_blue_kc_cold_page_403_does_not_rotate_proxies(monkeypatch):
         fetch_result = await importer._fetch_source_json_unpaced(blue_kc_source_by_field, bare_url, timeout=2)
         assert fetch_result[:3] == (403, None, None)
         assert len(session.requests) == 1
-        assert (session.requests[0][1].get("headers") or {}).get("User-Agent") == blue_kc.BROWSER_USER_AGENT
+        assert (session.requests[0][1].get("headers") or {}).get("User-Agent") == importer.USER_AGENT
         assert run.bindings[blue_kc_source_by_field["source_id"]].cooldown_snapshot()["cooldowns"] == []
 
 
