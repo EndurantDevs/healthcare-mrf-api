@@ -246,7 +246,8 @@ async def test_stage_names_are_isolated_by_importer_and_execution(monkeypatch):
     database = _RecordingDb()
     clinical_suffixes = []
 
-    def make_clinical_stage(_model_class, stage_suffix):
+    def make_clinical_stage(_model_class, stage_suffix, *, schema_override):
+        assert schema_override == "unit"
         clinical_suffixes.append(stage_suffix)
         return _FakeStage
 
@@ -317,11 +318,16 @@ def test_direct_stage_names_use_a_fresh_execution_nonce(monkeypatch):
 @pytest.mark.asyncio
 async def test_partial_clinical_stage_creation_is_cleaned(monkeypatch):
     database = _FailingCreateDb()
+
+    def make_stage(_model_class, _suffix, *, schema_override):
+        assert schema_override == "unit"
+        return _FakeStage
+
     monkeypatch.setattr(clinical_publication, "db", database)
     monkeypatch.setattr(
         clinical_publication,
         "make_class",
-        lambda *_args: _FakeStage,
+        make_stage,
     )
 
     with pytest.raises(RuntimeError, match="stage creation failure"):

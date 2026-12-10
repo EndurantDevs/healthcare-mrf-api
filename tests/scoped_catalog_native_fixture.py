@@ -16,6 +16,28 @@ from process import reference_family_archive as native
 from process.scoped_catalog_publisher import PREFIX
 
 
+def archive_dictionary_options(schema, owner, reader):
+    from process.scoped_catalog_publication import CatalogPublicationPolicy
+
+    return {
+        "catalog_publication": CatalogPublicationPolicy(schema, owner, (reader,)),
+        "source_copy": native.ReferenceFamilySourceCopy(native.native_copy_projection, 1024**2, 30),
+    }
+
+
+def mock_archive_dictionary_copy(monkeypatch, schema="mrf"):
+    from unittest.mock import AsyncMock
+
+    from process import shared_catalog_writer as writer
+
+    monkeypatch.setattr(
+        writer, "prepare_catalog_copy", AsyncMock(return_value=SimpleNamespace(schema="private_catalog"))
+    )
+    monkeypatch.setattr(writer, "finish_catalog_copy", AsyncMock())
+    monkeypatch.setattr(writer, "activate_catalog_copy", AsyncMock(return_value="retained_catalog"))
+    return archive_dictionary_options(schema, "catalog_owner", "catalog_reader")
+
+
 def configure_catalog_publisher(monkeypatch, actors, schema):
     """Use the fixture's explicit publisher principal and native destination roles."""
     values_by_name = {
@@ -75,27 +97,34 @@ async def _create_catalog_actors(engine, roles, attempted, login_password, owned
             attempted.append(role)
             await connection.execute(
                 text(
-                    f'CREATE ROLE "{role}" {"NOLOGIN" if kind == "owner" else "LOGIN"} INHERIT '
+                    f'CREATE ROLE "{role}" {"LOGIN" if kind in {"builder", "publisher"} else "NOLOGIN"} INHERIT '
                     "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
                 )
             )
-            if kind != "owner":
+            if kind in {"builder", "publisher"}:
                 driver = (await connection.get_raw_connection()).driver_connection
                 try:
                     await driver.execute(f"ALTER ROLE \"{role}\" PASSWORD '{login_password}'")
                 except Exception:
                     raise RuntimeError("catalog principal bootstrap failed") from None
-        for kind in ("owner", "builder"):
+        has_separate_owners = "input_owner" in roles
+        owners = ("owner", "input_owner", "companion_owner") if has_separate_owners else ("owner", "builder")
+        for kind in owners:
             await connection.execute(text(f'GRANT "{roles[kind]}" TO "{roles["publisher"]}"'))
+        for kind in ("owner", "builder", "input_owner") if has_separate_owners else ("owner", "builder"):
             await connection.execute(text(f'GRANT CREATE ON DATABASE "{engine.url.database}" TO "{roles[kind]}"'))
+        if has_separate_owners:
+            await connection.execute(text(f'GRANT "{roles["input_owner"]}" TO "{roles["builder"]}"'))
         await connection.execute(text(f'CREATE SCHEMA hp_snapshot_retention AUTHORIZATION "{roles["owner"]}"'))
 
 
 @asynccontextmanager
-async def catalog_actors(engine, owned_schemas):
+async def catalog_actors(engine, owned_schemas, *, separate_writer_owners=False):
     """Use genuine LOGIN sessions and register bounded cleanup before role creation."""
     suffix = uuid4().hex
     roles_by_kind = {kind: f"catalog_{kind}_{suffix}" for kind in ("owner", "builder", "publisher")}
+    if separate_writer_owners:
+        roles_by_kind.update({kind: f"catalog_{kind}_{suffix}" for kind in ("input_owner", "companion_owner")})
     attempted_roles = []
     login_password = uuid4().hex
     async with AsyncExitStack() as cleanup:

@@ -47,17 +47,16 @@ def test_catalog_parser_rejects_malformed_and_empty_entries():
     assert sources._parse_ms_drg_catalog_rows("") == []
 
 
-def test_code_range_expansion_enforces_bounded_forward_ranges():
-    """Single codes and bounded ascending ranges expand; malformed ranges do not."""
-    assert sources._expand_ms_drg_values("001, 003-005 and 020") == [
-        "001",
-        "003",
-        "004",
-        "005",
-        "020",
-    ]
-    assert sources._expand_ms_drg_values("010-001 001-999") == []
-    assert sources._expand_ms_drg_values("") == []
+def test_code_ranges_use_only_active_edition_members_and_refuse_unknown_references():
+    edition = frozenset(("001", "003", "005", "020"))
+    assert sources._expand_ms_drg_values("001, 003-005 and 020", edition) == ["001", "003", "005", "020"]
+    assert sources._expand_ms_drg_values("001-999", edition) == sorted(edition)
+    assert sources._expand_ms_drg_values("", edition) == []
+    with pytest.raises(ValueError, match="004 is absent"):
+        sources._expand_ms_drg_values("001, 004", edition)
+    for interval in ("010-001", "006-007"):
+        with pytest.raises(ValueError, match="contains no codes"):
+            sources._expand_ms_drg_values(interval, edition)
 
 
 def test_index_parsers_skip_headers_invalid_codes_and_short_rows():
@@ -80,11 +79,11 @@ def test_index_parsers_skip_headers_invalid_codes_and_short_rows():
     </table>
     """
 
-    diagnosis_relationships, diagnosis_codes = (
-        sources._parse_diagnosis_index_relationships(diagnosis_html)
+    diagnosis_relationships, diagnosis_codes = sources._parse_diagnosis_index_relationships(
+        diagnosis_html, frozenset(("001", "002"))
     )
-    procedure_relationships, procedure_category_by_code = (
-        sources._parse_procedure_index_relationships(procedure_html)
+    procedure_relationships, procedure_category_by_code = sources._parse_procedure_index_relationships(
+        procedure_html, frozenset(("001", "002"))
     )
 
     assert diagnosis_codes == {"A001"}
@@ -145,13 +144,16 @@ def test_sequential_page_discovery_handles_limits_and_bad_navigation():
         "https://cms.test/P0102.html",
         "https://cms.test/P0103.html",
     ]
-    assert len(
-        sources._discover_sequential_index_urls(
-            page_html,
-            "https://cms.test/P0100.html",
-            limit=2,
+    assert (
+        len(
+            sources._discover_sequential_index_urls(
+                page_html,
+                "https://cms.test/P0100.html",
+                limit=2,
+            )
         )
-    ) == 2
+        == 2
+    )
     assert sources._discover_sequential_index_urls(
         '<p>Page 1 of 4</p><a id="next_page" href="next.html">Next</a>',
         "https://cms.test/P0100.html",

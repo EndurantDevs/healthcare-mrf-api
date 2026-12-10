@@ -604,16 +604,24 @@ def _source_fence_physical_relations(protected):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protected", (False, True))
-async def test_source_fence_names_protected_nucc_and_preserves_plain_revisions(monkeypatch, protected):
+@pytest.mark.parametrize(("protected", "named"), ((False, False), (True, False), (True, True), (False, True)))
+async def test_source_fence_names_protected_nucc_and_preserves_plain_revisions(monkeypatch, protected, named):
     from process import provider_directory_cms_archive as archive
     from process.provider_directory_cms_native_registration import _NativeNuccSession
     from process.provider_directory_cms_typed_offices import CMS_OFFICE_READ_TABLES
 
+    monkeypatch.setenv("HLTHPRT_NUCC_NAMED_PUBLICATION", "1" if named else "0")
     native = ProtectedNuccProtocol()
+    if not protected:
+        native.generation["serving_schema"] = "mrf"
     native.select_only_nucc = protected
 
     class Session(_NativeNuccSession):
+        async def first(self, statement, **parameters):
+            if "source_revision_tracked IS FALSE" in str(statement):
+                return deepcopy(native.generation)
+            return await super().first(statement, **parameters)
+
         async def execute(self, statement, parameters=None):
             if str(statement) == "SELECT to_regclass(:name)":
                 return SimpleNamespace(scalar_one=lambda: True)
@@ -626,7 +634,7 @@ async def test_source_fence_names_protected_nucc_and_preserves_plain_revisions(m
     monkeypatch.setattr(
         inputs,
         "_reference_authorities",
-        AsyncMock(return_value={key: {} for key in ("cms-doctors", "geo", "tiger", "mrf")}),
+        AsyncMock(side_effect=lambda *_args, **_kwargs: {key: {} for key in ("cms-doctors", "geo", "tiger", "mrf")}),
     )
     monkeypatch.setattr(inputs, "_geo_bindings", lambda *_args, **_kwargs: {"native": "geo"})
     revisions = AsyncMock(return_value=[{"plain_revision": 1}])
@@ -641,6 +649,71 @@ async def test_source_fence_names_protected_nucc_and_preserves_plain_revisions(m
         assert fence["nucc_protected"]["physical"]["child"] == ("reference_family_archive_" + "a" * 32, "nucc_taxonomy")
     assert native.catalog_reads == (2 if protected else 0)
     inputs.require_supported_native_address_inputs(fence)
+    if named and not protected:
+        await _check_named_nucc_fence(native, Session(native), relations, fence)
+    else:
+        assert "nucc" not in fence["reference_authorities"]
+
+
+async def _check_named_nucc_fence(native, session, relations, fence):
+    generation = fence["reference_authorities"]["nucc"]
+    assert generation["relations"] == [{"schema_name": "mrf", "relation_name": "nucc_taxonomy"}]
+    assert generation["serving_generation"]["origin_generation"] == native.generation["origin_generation"]
+    assert inputs._revision_input_names("mrf", relations, None, None, None, None) == []
+    locks = [sql for method, sql, _ in native.calls if method == "execute" and '"mrf"."nucc_taxonomy"' in sql]
+    assert locks == ['LOCK TABLE "mrf"."nucc_taxonomy" IN ACCESS SHARE MODE NOWAIT']
+    await inputs.assert_native_address_input_fence(session, "mrf", fence)
+    native.generation["local_generation"] += 1
+    with pytest.raises(RuntimeError, match="cms_address_native_inputs_changed"):
+        await inputs.assert_native_address_input_fence(session, "mrf", fence)
+    duplicate = deepcopy(fence)
+    duplicate["revisions"].append({"schema_name": "mrf", "table_name": "nucc_taxonomy", "revision": 1})
+    with pytest.raises(RuntimeError, match="cms_address_native_nucc_generation_changed"):
+        inputs.require_supported_native_address_inputs(duplicate)
+
+
+@pytest.mark.asyncio
+async def test_registration_uses_named_ordinary_nucc_generation_without_installing_a_guard(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_NUCC_NAMED_PUBLICATION", "1")
+    generation = ProtectedNuccProtocol().generation | {"serving_schema": "mrf"}
+
+    class OrdinaryNucc(NativeProtocol):
+        async def fetchrow(self, sql, *arguments):
+            if "WHERE importer_id='nucc' AND source_revision_tracked IS FALSE" in sql:
+                return generation
+            return await super().fetchrow(sql, *arguments)
+
+    native = OrdinaryNucc(target_root=("mrf", "nucc_taxonomy"))
+    observed = await inputs.capture_current_native_input_candidates(native, ledger_schema="mrf")
+    assert observed["candidates"] == ()
+    root = observed["protected_roots"][0]
+    assert (root["schema"], root["table"]) == ("mrf", "nucc_taxonomy")
+    assert root["proof"]["generation"]["serving_generation"]["origin_generation"] == 3
+    with pytest.raises(RuntimeError, match="cms_native_input_candidate_scope_changed"):
+        await inputs.register_native_input_candidates(native, ledger_schema="mrf", candidates=(native.candidate(),))
+    assert _writes(native) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ("missing", "unpublished", "wrong_schema", "no_local_generation"))
+async def test_named_nucc_requires_complete_fixed_serving_generation(fault):
+    row = ProtectedNuccProtocol().generation | {"serving_schema": "mrf"}
+    if fault == "missing":
+        row = None
+    if fault == "unpublished":
+        row.update(
+            origin_lineage_id=None,
+            origin_generation=None,
+            published_at=None,
+            serving_schema=None,
+            serving_relation_names=None,
+        )
+    if fault == "wrong_schema":
+        row["serving_schema"] = "other"
+    if fault == "no_local_generation":
+        row["local_generation"] = 0
+    with pytest.raises(RuntimeError, match="cms_address_native_nucc_generation_changed"):
+        await inputs.capture_named_nucc_generation(SimpleNamespace(first=AsyncMock(return_value=row)), "mrf")
 
 
 @pytest.mark.asyncio

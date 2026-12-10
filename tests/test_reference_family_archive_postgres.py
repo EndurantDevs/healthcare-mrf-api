@@ -1313,6 +1313,21 @@ async def _pinned_claims_read(sessions, reader, after_snapshot=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("relation", ["code_catalog", "claims_code_catalog"])
+async def test_claims_pin_fails_immediately_when_a_serving_relation_is_busy(relation):
+    from api.provider_profile_snapshot import postgres_sqlstate
+
+    async with _claims_family_database() as (sessions, reader):
+        async with sessions.begin() as writer:
+            await writer.execute(text(f'LOCK TABLE mrf."{relation}" IN ACCESS EXCLUSIVE MODE NOWAIT'))
+            async with asyncio.timeout(2):
+                with pytest.raises(DBAPIError) as busy:
+                    await _pinned_claims_read(sessions, reader)
+            assert postgres_sqlstate(busy.value) == "55P03"
+        assert await _pinned_claims_read(sessions, reader) == ("claims-pricing",)
+
+
+@pytest.mark.asyncio
 async def test_claims_pin_serves_a_copy_by_name_and_refuses_changed_tables():
     async with _claims_family_database() as (sessions, reader):
         assert await _pinned_claims_read(sessions, reader) == ("claims-pricing",)

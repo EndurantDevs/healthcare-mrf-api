@@ -79,6 +79,7 @@ _NAMED_GENERATION_REVISIONS = (
     "20261210013000_ptg_v4_pack_only_finalizer_targets",
     "20261210020000_ptg_code_dict_and_storage_external",
     "20261210030000_pricing_membership_bound",
+    "20261210040000_catalog_writer_generation",
 )
 
 
@@ -151,7 +152,7 @@ def test_projection_migration_extends_the_single_installed_head():
     script = ScriptDirectory.from_config(config)
     module = migration()
     assert module.down_revision == "20261013010000_registry_custom_history_events"
-    assert script.get_heads() == ["20261210030000_pricing_membership_bound"]
+    assert script.get_heads() == ["20261210040000_catalog_writer_generation"]
     assert (
         script.get_revision("20261119090000_cms_npd_typed_release").down_revision
         == "20261116090000_profile_capacity_logical_names"

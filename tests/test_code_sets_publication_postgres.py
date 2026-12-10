@@ -36,6 +36,8 @@ from process import scoped_catalog_named_cutover as cutover
 from process.provider_directory_source_control_privileges import ADMISSION_GRANTS
 from process.scoped_catalog_publisher import ManagedAttempt, PublisherSettings, run_publisher
 from process.scoped_catalog_retention import cleanup_retained_catalog
+from tests.catalog_request_swap_cases import TestCatalogRequestSwap as TestCatalogRequestSwap
+from tests.catalog_writer_publication_cases import TestCatalogWriters as TestCatalogWriters
 from tests.scoped_catalog_native_fixture import catalog_actors, configure_catalog_publisher, seal_catalog
 
 code_sets = importlib.import_module("process.code_sets")

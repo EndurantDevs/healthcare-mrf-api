@@ -1537,7 +1537,10 @@ async def test_drug_incumbent_recheck_includes_destination_local_effect_relation
     "importer,present",
     (("claims-pricing", "partial"), ("claims-pricing", "all"), ("claims-pricing", "none"), ("drug-claims", "all")),
 )
-async def test_activation_cannot_rotate_before_complete_dictionary_and_shared_custody(importer, present):
+async def test_activation_refuses_incomplete_dictionary_before_rotating_companions(monkeypatch, importer, present):
+    from process import reference_family_dictionary as dictionary
+    from tests.scoped_catalog_native_fixture import archive_dictionary_options
+
     spec = archive.reference_family_receive_spec(importer)
     scoped_names = {model.__tablename__ for model in archive.TERMINAL_CAPABILITIES[importer].dictionary_models}
     absent = next(iter(sorted(scoped_names))) if present == "partial" else None
@@ -1547,25 +1550,24 @@ async def test_activation_cannot_rotate_before_complete_dictionary_and_shared_cu
     )
     owner = _ownership(importer, tuple(sorted((name, 100 + index) for index, name in enumerate(spec.table_names))))
     session = SimpleNamespace(in_transaction=lambda: True, execute=AsyncMock(), scalar=AsyncMock(return_value=None))
-    with pytest.raises(
-        archive.ReferenceFamilyArchiveError,
-        match="dictionary predecessor is incomplete|shared dictionary is unavailable",
-    ):
-        await archive._complete_validated_stage_activation(
-            session, spec, owner, _incumbent(importer, pairs), _declared_manifest(importer)
+    monkeypatch.setattr(archive, "verify_reference_family_stage_ownership", AsyncMock(return_value=owner))
+    monkeypatch.setattr(archive, "_verify_incumbent", AsyncMock())
+    manifest = _declared_manifest(importer)
+    authority = archive.ReferenceFamilyCutoverAuthority(
+        "b" * 64,
+        archive.reference_family_profile_contract(manifest),
+        "manual",
+        stage_read_only=True,
+        **archive_dictionary_options("mrf", "catalog_owner", "reader"),
+    )
+    with pytest.raises(RuntimeError, match="dictionary predecessor is incomplete|catalog relation is unavailable"):
+        await dictionary.activate_terminal_archive(
+            session, spec, owner, _incumbent(importer, pairs), manifest, None, authority
         )
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
-    if present == "partial":
-        assert not statements
-    else:
-        assert (
-            len(statements) == 1
-            and '"mrf"."code_catalog"' in statements[0]
-            and '"mrf"."code_crosswalk"' in statements[0]
-        )
-        assert statements[0].endswith("IN SHARE ROW EXCLUSIVE MODE NOWAIT")
-    assert session.scalar.await_count == (0 if present == "partial" else 2)
-    assert not any(sql.startswith(("ALTER", "UPDATE", "INSERT", "DELETE")) for sql in statements)
+    assert not any(sql.startswith(("CREATE", "ALTER", "UPDATE", "INSERT", "DELETE")) for sql in statements)
+    locked_dictionary = any('"mrf"."code_catalog"' in sql and '"mrf"."code_crosswalk"' in sql for sql in statements)
+    assert locked_dictionary == (present != "partial")
 
 
 @pytest.mark.asyncio

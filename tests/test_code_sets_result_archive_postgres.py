@@ -202,7 +202,7 @@ async def _assert_insert_failure_rolls_back(sessions, destination, expected, pre
         assert await _catalog_entries(session, destination) == [("OTHER", "2", "destination-unrelated")]
 
 
-async def _assert_activation_and_rollback(sessions, destination, prepared):
+async def _assert_activation_and_rollback(sessions, admin, destination, prepared):
     async with sessions.begin() as session:
         activation = await archive.activate_stage(
             session, destination=destination, prepared=prepared, source_copy=_copy()
@@ -213,13 +213,15 @@ async def _assert_activation_and_rollback(sessions, destination, prepared):
             ("POS", "23", archive.SOURCES[0][0]),
             ("RC", "0450", archive.SOURCES[1][0]),
         ]
-    async with sessions.begin() as session:
+    # Simulate an out-of-band edit through the database administrator.
+    async with admin.begin() as session:
         await session.execute(
             text(
                 f'INSERT INTO "{destination}".code_catalog (code_system,code,source) '
                 "VALUES ('OTHER','3','later-unrelated')"
             )
         )
+    async with sessions.begin() as session:
         restored = await archive.rollback_activation(
             session, destination=destination, activation=activation, source_copy=_copy()
         )
@@ -257,7 +259,7 @@ async def test_scoped_archive_merge_rollback_and_foreign_conflict(monkeypatch):
                 actors.publisher, source, destination, dataset_id, actors.builder
             )
             await _assert_insert_failure_rolls_back(actors.publisher, destination, expected, prepared)
-            await _assert_activation_and_rollback(actors.publisher, destination, prepared)
+            await _assert_activation_and_rollback(actors.publisher, sessions, destination, prepared)
     finally:
         await engine.dispose()
 
@@ -322,31 +324,35 @@ async def _assert_foreign_predecessors_rejected(sessions, destination, stage, pr
         )
 
 
-async def _assert_drift_rejected_and_restored(sessions, destination, stage, expected, prepared):
-    async with sessions.begin() as session:
+async def _assert_drift_rejected_and_restored(sessions, admin, destination, stage, expected, prepared):
+    async with admin.begin() as session:
         await session.execute(
             text(f"UPDATE \"{destination}\".code_catalog SET display_name='untracked edit' WHERE code='99'")
         )
+    async with sessions.begin() as session:
         with pytest.raises(archive.CodeSetsArchiveError, match="source rows changed"):
             await archive.activate_stage(session, destination=destination, prepared=prepared, source_copy=_copy())
-    async with sessions.begin() as session:
+    async with admin.begin() as session:
         await session.execute(text(f"UPDATE \"{destination}\".code_catalog SET display_name=NULL WHERE code='99'"))
+    async with sessions.begin() as session:
         activation = await archive.activate_stage(
             session, destination=destination, prepared=prepared, source_copy=_copy()
         )
         assert (
             await archive.read_generation(session, destination)
         ).origin_lineage_id == stage.source_generation.origin_lineage_id
-    async with sessions.begin() as session:
+    async with admin.begin() as session:
         await session.execute(
             text(f"UPDATE \"{destination}\".code_catalog SET display_name='untracked edit' WHERE code='23'")
         )
+    async with sessions.begin() as session:
         with pytest.raises(archive.CodeSetsArchiveError, match="source rows changed"):
             await archive.rollback_activation(
                 session, destination=destination, activation=activation, source_copy=_copy()
             )
-    async with sessions.begin() as session:
+    async with admin.begin() as session:
         await session.execute(text(f"UPDATE \"{destination}\".code_catalog SET display_name=NULL WHERE code='23'"))
+    async with sessions.begin() as session:
         restored = await archive.rollback_activation(
             session, destination=destination, activation=activation, source_copy=_copy()
         )
@@ -381,7 +387,9 @@ async def test_tracked_predecessor_and_drifted_source_fail_closed(monkeypatch):
                 actors.publisher, source, destination, dataset_id
             )
             await _assert_foreign_predecessors_rejected(actors.publisher, destination, stage, prepared)
-            await _assert_drift_rejected_and_restored(actors.publisher, destination, stage, expected, prepared)
+            await _assert_drift_rejected_and_restored(
+                actors.publisher, sessions, destination, stage, expected, prepared
+            )
     finally:
         await engine.dispose()
 

@@ -28,6 +28,7 @@ class PublisherSettings:
     reader_roles: tuple[str, ...]
     max_copy_bytes: int
     timeout_seconds: int
+    companion_owner: str | None = None
 
     @classmethod
     def from_environment(cls, environment=None):
@@ -42,7 +43,10 @@ class PublisherSettings:
             readers = json.loads(values_by_field["READER_ROLES"])
             if url.drivername not in {"postgresql", "postgresql+asyncpg"} or not url.database or not url.username:
                 raise ValueError
+            companion_owner = environment.get(PREFIX + "COMPANION_OWNER")
             names = (values_by_field["SCHEMA"], values_by_field["OWNER_ROLE"], *readers)
+            if companion_owner is not None:
+                names += (companion_owner,)
             if (
                 type(readers) is not list
                 or not 1 <= len(readers) <= 32
@@ -51,6 +55,7 @@ class PublisherSettings:
                     type(name) is not str or not _IDENTIFIER.fullmatch(name) or name.lower() == "public"
                     for name in names
                 )
+                or companion_owner in readers
                 or values_by_field["OWNER_ROLE"] in readers
             ):
                 raise ValueError
@@ -61,6 +66,7 @@ class PublisherSettings:
                 tuple(readers),
                 _integer(values_by_field["COPY_MAX_BYTES"], 1, 2**31),
                 _integer(values_by_field["TIMEOUT_SECONDS"], 1, 600),
+                companion_owner,
             )
         except KeyError, TypeError, ValueError, ArgumentError:
             raise ValueError("publisher configuration is invalid") from None

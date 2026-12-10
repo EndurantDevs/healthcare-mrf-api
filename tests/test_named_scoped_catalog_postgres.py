@@ -170,13 +170,13 @@ async def _configure_roles(engine, schema, actors):
 
 
 @asynccontextmanager
-async def _resources(monkeypatch):
+async def _resources(monkeypatch, *, separate_writer_owners=False):
     engine = create_async_engine(_dsn(), poolclass=NullPool, hide_parameters=True)
     schema = "catalog_" + uuid4().hex
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema)
     monkeypatch.delenv("DB_SCHEMA", raising=False)
     try:
-        async with catalog_actors(engine, (schema,)) as actors:
+        async with catalog_actors(engine, (schema,), separate_writer_owners=separate_writer_owners) as actors:
             await _seed(engine, schema)
             await _configure_roles(engine, schema, actors)
             publisher_url = actors.publisher.kw["bind"].url
@@ -772,6 +772,8 @@ async def test_old_retained_family_keeps_metadata_and_companion_fence(monkeypatc
         assert candidate == frozen_candidate
         async with actors.publisher.begin() as session:
             receipt = await handoff.read_catalog_handoff_outcome(session, candidate)
+        # Reconstruct a retained edition written before the publisher lost base-table DML.
+        async with actors.engine.begin() as session:
             old = await _persist_old_retained(session, candidate, receipt)
             frozen_receipt = deepcopy(receipt)
             if importer == "code-sets":

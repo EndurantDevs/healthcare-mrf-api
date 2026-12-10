@@ -139,6 +139,8 @@ async def _refuse_stale_geo_storage(session, schema, manifest):
             await geo_source_storage.capture_geo_retained_cut(session, schema_name=schema, manifest=manifest)
         await rollback.rollback()
     async with session.begin_nested() as rollback:
+        # Introduce test-only corruption as the DDL owner. Roll the grant and row mutation back together.
+        await session.execute(text(f"GRANT INSERT, TRUNCATE ON {relation} TO CURRENT_USER"))
         if manifest.tables[0].row_count:
             await session.execute(text(f"TRUNCATE {relation}"))
         else:
@@ -181,6 +183,20 @@ async def _exchange_retained_geo(session, manifest, schema, oid):
     predecessor = await generation.read_reference_family_result_generation_authority(
         session, importer_id="geo", schema_name="mrf"
     )
+    from process.provider_directory_generic_source_policy import bound_publisher
+
+    policy = bound_publisher().policy
+    for relation in ("mrf.geo_zip_lookup", f"{schema}.geo_zip_lookup"):
+        for role in (policy.owner_role, policy.publisher_role, *policy.runtime_roles):
+            privileges = await session.execute(
+                text(
+                    "SELECT has_table_privilege(:role,:relation,'SELECT'),"
+                    "has_table_privilege(:role,:relation,'INSERT,UPDATE,DELETE,TRUNCATE'),"
+                    "has_any_column_privilege(:role,:relation,'INSERT,UPDATE')"
+                ),
+                {"role": role, "relation": relation},
+            )
+            assert tuple(privileges.one()) == (True, False, False)
     displaced = archive.reference_family_predecessor_schema(uuid4())
     adopted = await geo_source_storage.restore_geo_retained(
         session,

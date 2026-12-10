@@ -188,6 +188,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261210013000_ptg_v4_pack_only_finalizer_targets",
     "20261210020000_ptg_code_dict_and_storage_external",
     "20261210030000_pricing_membership_bound",
+    "20261210040000_catalog_writer_generation",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",

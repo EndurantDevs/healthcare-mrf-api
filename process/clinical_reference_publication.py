@@ -23,6 +23,7 @@ from process.clinical_reference_rows import _build_clinical_area_rows
 from process.ext.utils import make_class, push_objects
 from process.reference_family_model_indexes import uses_catalog_read_index_name
 from process.reference_stage import _drop_stage_tables, build_reference_stage_suffix
+from process.scoped_catalog_named_storage import qualified
 
 DEFAULT_BATCH_SIZE = 5000
 CLINICAL_REFERENCE_SOURCES = (
@@ -112,17 +113,18 @@ async def _publish_table(model_class: Any, stage_class: Any, schema: str) -> Non
         )
 
 
-async def _merge_code_catalog_stage(stage_class: Any, schema: str) -> None:
+async def _merge_code_catalog_stage(stage_class: Any, schema: str, *, target_schema: str) -> None:
+    target = qualified(target_schema, CodeCatalog.__tablename__)
     source_sql = _source_sql_list()
-    await db.status(f"DELETE FROM {schema}.{CodeCatalog.__tablename__} WHERE source IN ({source_sql});")
+    await db.status(f"DELETE FROM {target} WHERE source IN ({source_sql});")
     await db.status(
         f"""
-        INSERT INTO {schema}.{CodeCatalog.__tablename__}
+        INSERT INTO {target}
             (code_system, code, code_type, display_name, short_description, long_description,
              is_active, source, source_release, source_attribution, updated_at)
         SELECT code_system, code, code_type, display_name, short_description, long_description,
                is_active, source, source_release, source_attribution, updated_at
-          FROM {schema}.{stage_class.__tablename__}
+          FROM {qualified(schema, stage_class.__tablename__)}
         ON CONFLICT (code_system, code) DO UPDATE SET
             code_type = EXCLUDED.code_type,
             display_name = EXCLUDED.display_name,
@@ -137,17 +139,18 @@ async def _merge_code_catalog_stage(stage_class: Any, schema: str) -> None:
     )
 
 
-async def _merge_code_crosswalk_stage(stage_class: Any, schema: str) -> None:
+async def _merge_code_crosswalk_stage(stage_class: Any, schema: str, *, target_schema: str) -> None:
+    target = qualified(target_schema, CodeCrosswalk.__tablename__)
     source_sql = _source_sql_list()
-    await db.status(f"DELETE FROM {schema}.{CodeCrosswalk.__tablename__} WHERE source IN ({source_sql});")
+    await db.status(f"DELETE FROM {target} WHERE source IN ({source_sql});")
     await db.status(
         f"""
-        INSERT INTO {schema}.{CodeCrosswalk.__tablename__}
+        INSERT INTO {target}
             (from_system, from_code, to_system, to_code, match_type, confidence,
              source, source_attribution, updated_at)
         SELECT from_system, from_code, to_system, to_code, match_type, confidence,
                source, source_attribution, updated_at
-          FROM {schema}.{stage_class.__tablename__}
+          FROM {qualified(schema, stage_class.__tablename__)}
         ON CONFLICT (from_system, from_code, to_system, to_code) DO UPDATE SET
             match_type = EXCLUDED.match_type,
             confidence = EXCLUDED.confidence,
@@ -162,16 +165,19 @@ async def _merge_replace_source_table(
     model_class: Any,
     stage_class: Any,
     schema: str,
+    *,
+    target_schema: str,
 ) -> None:
+    target = qualified(target_schema, model_class.__tablename__)
     source_sql = _source_sql_list()
     column_names = [column.name for column in model_class.__table__.columns]
     column_sql = ", ".join(column_names)
-    await db.status(f"DELETE FROM {schema}.{model_class.__tablename__} WHERE source IN ({source_sql});")
+    await db.status(f"DELETE FROM {target} WHERE source IN ({source_sql});")
     await db.status(
         f"""
-        INSERT INTO {schema}.{model_class.__tablename__} ({column_sql})
+        INSERT INTO {target} ({column_sql})
         SELECT {column_sql}
-          FROM {schema}.{stage_class.__tablename__}
+          FROM {qualified(schema, stage_class.__tablename__)}
         ON CONFLICT DO NOTHING;
         """
     )
@@ -193,7 +199,10 @@ async def _create_stage_models(
     shared_models = (CodeCatalog, CodeCrosswalk, CodeSynonym, CodeRelationship)
     area_models = (ClinicalArea, ClinicalAreaCondition, ClinicalAreaTreatment)
     stage_suffix = build_reference_stage_suffix("cr", import_suffix, run_id)
-    stage_by_model = {model_class: make_class(model_class, stage_suffix) for model_class in shared_models + area_models}
+    stage_by_model = {
+        model_class: make_class(model_class, stage_suffix, schema_override=schema)
+        for model_class in shared_models + area_models
+    }
     stage_models = ClinicalStageModels(stage_by_model, shared_models, area_models)
     await _drop_stage_models(schema, stage_models)
     try:
@@ -247,20 +256,21 @@ async def _catalog_stage_count(
     return concept_count
 
 
+async def merge_dictionary_contribution(stage_by_model, input_schema, target_schema):
+    """Apply clinical source rows to a private copy of the complete shared dictionary."""
+    await _merge_code_catalog_stage(stage_by_model[CodeCatalog], input_schema, target_schema=target_schema)
+    await _merge_code_crosswalk_stage(stage_by_model[CodeCrosswalk], input_schema, target_schema=target_schema)
+    for model in (CodeSynonym, CodeRelationship):
+        await _merge_replace_source_table(model, stage_by_model[model], input_schema, target_schema=target_schema)
+
+
 async def _publish_reference_stages(
     schema: str,
     stage_models: ClinicalStageModels,
 ) -> None:
     stage_by_model = stage_models.stage_by_model
     async with db.transaction():
-        await _merge_code_catalog_stage(stage_by_model[CodeCatalog], schema)
-        await _merge_code_crosswalk_stage(stage_by_model[CodeCrosswalk], schema)
-        await _merge_replace_source_table(CodeSynonym, stage_by_model[CodeSynonym], schema)
-        await _merge_replace_source_table(
-            CodeRelationship,
-            stage_by_model[CodeRelationship],
-            schema,
-        )
+        await merge_dictionary_contribution(stage_by_model, schema, schema)
         for model_class in stage_models.area_models:
             await _publish_table(model_class, stage_by_model[model_class], schema)
         for model_class in stage_models.shared_models:

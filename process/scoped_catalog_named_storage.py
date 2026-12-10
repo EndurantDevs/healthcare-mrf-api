@@ -116,11 +116,60 @@ async def create_stage(session, destination, models, dataset_id):
     return schema
 
 
-async def complete_stage(session, schema, models):
+async def _installed_indexes(session, schema, name):
+    """Read each native index definition with the table reference separated from its SQL."""
+    indexes = await session.execute(
+        text(
+            "SELECT ix.relname, quote_ident(ix.relname), i.indisunique, i.indisprimary, pg_get_indexdef(i.indexrelid) AS definition, "
+            "format('CREATE %sINDEX %I ON %I.%I ', CASE WHEN i.indisunique THEN 'UNIQUE ' ELSE '' END, "
+            "ix.relname, n.nspname, t.relname) AS prefix FROM pg_index i "
+            "JOIN pg_class ix ON ix.oid=i.indexrelid JOIN pg_class t ON t.oid=i.indrelid "
+            "JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=:schema AND t.relname=:table "
+            "ORDER BY ix.relname"
+        ),
+        {"schema": schema, "table": name},
+    )
+    by_definition = {}
+    for index_name, quoted_name, unique, primary, definition, prefix in indexes:
+        if not definition.startswith(prefix + "USING "):
+            raise RuntimeError("unsupported installed catalog index definition")
+        by_definition.setdefault((unique, primary, definition[len(prefix) :]), (index_name, quoted_name))
+    return by_definition
+
+
+async def _build_remaining_indexes(session, live, stage, models):
+    """Build any extra serving index on the filled private heap using PostgreSQL's own definition."""
+    from uuid import uuid4
+
+    connection = await session.connection()
+    for model in models:
+        name = model.__tablename__
+        before = await _installed_indexes(session, live, name)
+        built = await _installed_indexes(session, stage, name)
+        for signature in before.keys() - built.keys():
+            unique, primary, definition = signature
+            if primary:
+                raise RuntimeError("catalog candidate primary key differs")
+            index_name, quoted_name = before[signature]
+            occupied = await session.scalar(
+                text("SELECT to_regclass(format('%I.%I', CAST(:schema AS text), CAST(:name AS text))) IS NOT NULL"),
+                {"schema": stage, "name": index_name},
+            )
+            if occupied:
+                quoted_name = "catalog_idx_" + uuid4().hex
+            kind = "UNIQUE " if unique else ""
+            await connection.exec_driver_sql(
+                f"CREATE {kind}INDEX {quoted_name} ON {qualified(stage, name)} {definition}"
+            )
+
+
+async def complete_stage(session, schema, models, *, preserve_from=None):
     """Build native model indexes and constraints before accepting a candidate."""
     await native._create_model_indexes(
         session, native.ReferenceFamilySpec("scoped-catalog", models), schema, create_constraints=True
     )
+    if preserve_from is not None:
+        await _build_remaining_indexes(session, preserve_from, schema, models)
     return await require_tables(session, schema, models, lock="ACCESS EXCLUSIVE")
 
 
@@ -211,6 +260,16 @@ async def grant_read_access(session, schema, names, settings):
     tables = ", ".join(relations)
     # PostgreSQL revokes corresponding column grants with each table privilege.
     await session.execute(text(f"REVOKE ALL ON TABLE {tables} FROM {grantees_sql}"))
+    # The login that switches a published heap inherits its owner's table privileges.
+    # MAINTAIN allows native NOWAIT locks while keeping every data row read-only.
+    from process.scoped_catalog_named_generation import TABLES as generation_tables
+
+    immutable = ", ".join(
+        qualified(schema, name) for name in names if schema != settings.schema or name not in generation_tables.values()
+    )
+    if immutable:
+        await session.execute(text(f"REVOKE ALL ON TABLE {immutable} FROM {owner}"))
+        await session.execute(text(f"GRANT SELECT, MAINTAIN ON TABLE {immutable} TO {owner}"))
     if readers:
         await session.execute(text(f"GRANT SELECT ON TABLE {tables} TO {readers}"))
         await session.execute(text(f"GRANT USAGE ON SCHEMA {native._quoted(schema)} TO {readers}"))

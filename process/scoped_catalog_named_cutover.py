@@ -103,7 +103,7 @@ async def _compose(session, handoff, models, source_copy, *, rules=None):
             )
             if "run_id" in handoff:
                 await _require_pending(session, handoff)
-        await storage.complete_stage(session, schema, models)
+        await storage.complete_stage(session, schema, models, preserve_from=live)
         for model, (projection, parameters) in zip(projected_models, projections, strict=True):
             if not await composition._is_model_projection_equal(
                 session,
@@ -111,6 +111,7 @@ async def _compose(session, handoff, models, source_copy, *, rules=None):
                 f"({projection})",
                 storage.qualified(schema, model.__tablename__),
                 parameters,
+                use_key_difference=any(rule.model_type.__tablename__ == model.__tablename__ for rule in rules),
             ):
                 raise RuntimeError("catalog composed rows differ")
     spec = native.ReferenceFamilySpec("scoped-catalog", models)
@@ -348,6 +349,12 @@ async def _restore_generation(session, logical, current, importer, *, prepared_r
 
 async def rollback(session, receipt, settings):
     """Restore a retained family atomically, refusing any later source generation."""
+    from process import shared_catalog_writer_handoff as writers
+
+    if (receipt.get("handoff") or {}).get("contract") == writers.CONTRACT:
+        from process.shared_catalog_writer_publication import rollback_writer
+
+        return await rollback_writer(session, receipt, settings)
     retained = receipt["retained"]
     logical = retention.logical_receipt(retained)
     if logical["live_schema"] != settings.schema:

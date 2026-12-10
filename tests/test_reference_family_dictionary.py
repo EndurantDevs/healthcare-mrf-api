@@ -10,6 +10,7 @@ from sqlalchemy.dialects import postgresql
 
 from process import reference_family_archive as archive
 from process import reference_family_dictionary as dictionary
+from tests.scoped_catalog_native_fixture import mock_archive_dictionary_copy
 
 
 def _session():
@@ -181,7 +182,11 @@ async def test_all_dictionary_cas_checks_precede_shared_mutation(monkeypatch, ro
     reason = "rollback key changed" if failure == "baseline" else "destination changed"
     with pytest.raises(archive.ReferenceFamilyArchiveError, match=reason):
         await dictionary.apply_reference_dictionary_effects(
-            session, incoming_schema="candidate", current_schema="mrf", rollback=rollback
+            session,
+            incoming_schema="candidate",
+            current_schema="mrf",
+            rollback=rollback,
+            **mock_archive_dictionary_copy(monkeypatch),
         )
     writer.assert_not_awaited()
     assert '"drug_claims_catalog_effect"' in queries[0][0]
@@ -211,7 +216,11 @@ async def test_both_dictionary_fences_finish_before_publication(monkeypatch, rol
     session.scalar = has_cas_drift
     monkeypatch.setattr(dictionary, "_write_dictionary_effects", write)
     await dictionary.apply_reference_dictionary_effects(
-        session, incoming_schema="candidate", current_schema="mrf", rollback=rollback
+        session,
+        incoming_schema="candidate",
+        current_schema="mrf",
+        rollback=rollback,
+        **mock_archive_dictionary_copy(monkeypatch),
     )
     checks = iter(events[:-2])
     for mirror, effect in zip(dictionary._DRUG_SCOPED_MODELS, dictionary._DRUG_EFFECT_MODELS, strict=True):
@@ -506,10 +515,14 @@ async def test_legacy_read_and_rollback_still_fence_complete_images(monkeypatch,
     )
     if drift:
         with pytest.raises(archive.ReferenceFamilyArchiveError, match="destination changed|rollback key changed"):
-            await dictionary.apply_reference_dictionary_effects(session, **arguments_by_field)
+            await dictionary.apply_reference_dictionary_effects(
+                session, **arguments_by_field, **mock_archive_dictionary_copy(monkeypatch, "serving")
+            )
         writer.assert_not_awaited()
     else:
-        await dictionary.apply_reference_dictionary_effects(session, **arguments_by_field)
+        await dictionary.apply_reference_dictionary_effects(
+            session, **arguments_by_field, **mock_archive_dictionary_copy(monkeypatch, "serving")
+        )
         assert writer.await_count == 2
     lock.assert_awaited_once_with(session, "serving")
     assert named_effects.await_count == (4 if rollback else 2)

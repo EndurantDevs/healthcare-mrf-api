@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 
 from process import npi_result_generation as npi
+from process import nucc_named_publication
 
 _TABLE = "cms_native_input_revision"
 _TRIGGER = "cms_native_input_mutation"
@@ -86,6 +87,8 @@ async def capture_native_input_candidate(
 ):
     """Capture declared target and candidate names after validating native heap shape."""
     ledger_schema = npi._schema_name(ledger_schema)
+    if (target_schema, target_table) == (ledger_schema, "nucc_taxonomy") and nucc_named_publication.is_enabled():
+        raise RuntimeError("cms_native_input_candidate_scope_changed")
     if (target_schema, target_table) not in _registration_roots(ledger_schema):
         raise RuntimeError("cms_native_input_candidate_scope_changed")
     if not connection.is_in_transaction():
@@ -173,6 +176,16 @@ async def capture_current_native_input_candidates(
 
             proof = await capture_protected_nucc_input(_NativeNuccSession(connection), schema=ledger_schema)
             protected.append(dict(schema=namespace, table=name, proof=proof))
+            continue
+        if (namespace, name, root_record["kind"]) == (
+            ledger_schema,
+            "nucc_taxonomy",
+            "r",
+        ) and nucc_named_publication.is_enabled():
+            from process.provider_directory_cms_native_inputs import capture_named_nucc_generation
+
+            generation = await capture_named_nucc_generation(_NativeNuccSession(connection), ledger_schema)
+            protected.append(dict(schema=namespace, table=name, proof={"generation": generation}))
             continue
         candidates.append(
             await capture_native_input_candidate(

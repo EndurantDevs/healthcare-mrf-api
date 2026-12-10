@@ -143,6 +143,7 @@ async def _load_manual_source(
     list_url = _find_link(appendix_html, r"list\s+of\s+ms-drgs", appendix_url) or appendix_url
     list_html = await asyncio.to_thread(_download_text, list_url)
     catalog_rows = _parse_ms_drg_catalog_rows(list_html)
+    edition_codes = frozenset(catalog_record.code for catalog_record in catalog_rows)
     if request.test_mode:
         smoke_codes = {"001", "031", "097", "371", "470", "714", "791", "820"}
         catalog_rows = [
@@ -157,6 +158,7 @@ async def _load_manual_source(
         list_url=list_url,
         release=release,
         catalog_rows=catalog_rows,
+        edition_codes=edition_codes,
     )
 
 
@@ -203,13 +205,14 @@ async def _download_index_pages(
 
 def _collect_index_rows(
     page_html_values: list[str],
-    parser: Callable[[str], tuple[set[RelationshipTuple], Any]],
+    parser: Callable[[str, frozenset[str]], tuple[set[RelationshipTuple], Any]],
+    edition_codes: frozenset[str],
     run_id: str | None,
 ) -> tuple[set[RelationshipTuple], Any]:
     collected_relationships: set[RelationshipTuple] = set()
     collected_codes: Any = None
     for page_html in page_html_values:
-        page_relationships, page_codes = parser(page_html)
+        page_relationships, page_codes = parser(page_html, edition_codes)
         collected_relationships.update(page_relationships)
         if collected_codes is None:
             collected_codes = page_codes.copy()
@@ -234,6 +237,7 @@ async def _load_relationship_rows(
     diagnosis_relationships, diagnosis_codes = _collect_index_rows(
         diagnosis_pages,
         _parse_diagnosis_index_relationships,
+        manual_source.edition_codes,
         request.run_id,
     )
     procedure_pages = await _download_index_pages(
@@ -244,6 +248,7 @@ async def _load_relationship_rows(
     procedure_relationships, procedure_category_by_code = _collect_index_rows(
         procedure_pages,
         _parse_procedure_index_relationships,
+        manual_source.edition_codes,
         request.run_id,
     )
     relationship_rows = MsDrgRelationshipRows(

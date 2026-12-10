@@ -12,6 +12,7 @@ from process import scoped_catalog_named_publication as named
 from process import scoped_catalog_named_retention as retention
 from process import scoped_catalog_named_storage as storage
 from process import scoped_catalog_publication as publication
+from process import shared_catalog_writer_handoff as writers
 
 CONTRACT, PHASE, METRIC = named.CONTRACT, named.PHASE, named.METRIC
 _digest = named.digest
@@ -23,7 +24,7 @@ prepare_catalog_handoff = named.prepare
 def has_catalog_handoff(run):
     """Identify managed catalog continuations without altering their persisted records."""
     return (
-        run.get("importer") in named.IMPORTERS
+        run.get("importer") in named.IMPORTERS | writers.IMPORTERS
         and isinstance(run.get("metrics"), dict)
         and run["metrics"].get(METRIC) is not None
     )
@@ -60,8 +61,14 @@ async def _read_outcome_run(session, candidate):
 
 async def request_catalog_cancel(session, current):
     """The ordinary application requests cancellation without touching serving or staged data."""
-    candidate = validate_catalog_handoff((current["metrics"] or {}).get(METRIC))
-    run = await _read_outcome_run(session, candidate)
+    stored = (current["metrics"] or {}).get(METRIC)
+    if current.get("importer") in writers.IMPORTERS:
+        candidate = writers.validate_handoff(stored)
+        run = await writers.current_run(session, candidate["schema_name"], candidate["run_id"], lock=True)
+        writers.validate_run(run, candidate)
+    else:
+        candidate = validate_catalog_handoff(stored)
+        run = await _read_outcome_run(session, candidate)
     if (
         run["run_id"] != current["run_id"]
         or run["status"] not in {"finalizing", "canceling"}

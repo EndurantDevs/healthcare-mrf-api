@@ -17,6 +17,7 @@ from sqlalchemy import text
 
 from db.connection import Database, init_db
 from db.models import NUCCTaxonomy, db
+from process import nucc_named_publication as named
 from process import nucc_protected_source as protected_source
 from process import reference_family_archive as native
 from process import reference_family_result_generation as generation
@@ -92,7 +93,16 @@ async def _prepare_nucc_import(ctx: dict, task: dict) -> tuple[str, str, bool]:
     if protected:
         context["nucc_source_stage_bound"] = await protected_source.wait_nucc_source_stage(_nucc_database(ctx), ctx)
     elif context.get("nucc_native_stage") is None:
-        await _prepare_plain_stage(ctx)
+        if named.is_enabled() and not test_mode:
+            if not context.get("_control_attempt_id"):
+                raise native.ReferenceFamilyArchiveError("taxonomy publication requires an admitted attempt")
+            ctx["_nucc_database"] = named.PublisherDatabase()
+            async with _nucc_database(ctx).transaction() as session:
+                await _plain_run(session, ctx)
+                context["nucc_named_stage"] = await named.prepare(session, _nucc_schema())
+            ctx["import_date"] = context["nucc_named_stage"]["identifier"]
+        else:
+            await _prepare_plain_stage(ctx)
     context["nucc_source_files"] = []
     return ctx["import_date"], run_id, test_mode
 
@@ -110,6 +120,8 @@ async def _write_nucc_batch(ctx, model, rows):
     async with _nucc_database(ctx).transaction() as session:
         if context.get("nucc_source_stage_bound") is not None:
             await protected_source.copy_nucc_source_batch(session, context["nucc_source_stage_bound"], rows)
+        elif (stage := context.get("nucc_named_stage")) is not None:
+            await named.copy_batch(session, stage, NUCCTaxonomy, rows)
         elif (stage := context.get("nucc_native_stage")) is not None:
             await native.copy_nucc_native_batch(session, stage, model, rows)
         else:
@@ -381,6 +393,8 @@ async def publish_nucc_generation(ctx):
         return await _handoff_protected_source(ctx)
     if context.get("nucc_native_stage") is not None:
         return await _handoff_nucc_generation(ctx)
+    if context.get("nucc_named_stage") is not None:
+        return await _publish_named_generation(ctx)
     return await _publish_plain_generation(ctx)
 
 
@@ -600,6 +614,10 @@ async def _read_plain_commit(ctx, stage, result_by_field):
         )
         if observed is None:
             raise native.ReferenceFamilyArchiveError("NUCC publication readback lacks its original run")
+        if "identifier" in stage:
+            return await named.committed_times(
+                session, stage, result_by_field, observed, attempt, started, _plain_committed_times
+            )
         if (
             observed["status"] == "running"
             and (observed["progress"] or {}).get("attempt_id") == attempt
@@ -674,6 +692,47 @@ async def _publish_plain_taxonomy_generation(session, stage):
     return publication
 
 
+async def _publish_named_generation(ctx):
+    """Settle the same managed run atomically with the private edition's serving switch."""
+    context = ctx["context"]
+    stage = context["nucc_named_stage"]
+    result_by_field = {}
+    try:
+        async with _nucc_database(ctx).transaction() as session:
+            await _plain_run(session, ctx)
+
+            async def terminal(count, receipt):
+                """Settle the admitted run in the same transaction as the serving switch."""
+                result_by_field.update(_plain_result(count), publication=receipt)
+                return await _commit_plain_run(session, ctx, result_by_field)
+
+            times = await named.publish(session, stage, context["rows"], terminal)
+    except BaseException:
+        if not result_by_field or not context.get("_control_attempt_id"):
+            await _cleanup_plain_stage(ctx)
+            raise
+        context["nucc_native_commit_unknown"] = True
+        times = await _read_plain_commit(ctx, stage, result_by_field)
+        if times is None:
+            context.pop("nucc_native_commit_unknown")
+            await _cleanup_plain_stage(ctx)
+            raise
+    context.pop("nucc_native_commit_unknown", None)
+    context["rows"] = result_by_field["rows"]
+    context["run"] = 0
+    if times is not None:
+        context.update(
+            {
+                "control_run_terminal_committed": True,
+                "preserve_control_run_finished_at": True,
+                "_control_committed_result": result_by_field,
+                "_control_committed_heartbeat_at": times["heartbeat_at"],
+                "_control_committed_finished_at": times["finished_at"],
+            }
+        )
+    return result_by_field
+
+
 async def _publish_plain_generation(ctx):
     """Finish the isolated heap and atomically rotate it with the exact Source attempt."""
     context = ctx["context"]
@@ -731,6 +790,10 @@ async def _publish_plain_generation(ctx):
 
 async def _cleanup_plain_stage(ctx):
     """Drop only this failed attempt's verified unpublished heap; retain uncertain commits."""
+    if named_stage := (ctx.get("context") or {}).get("nucc_named_stage"):
+        async with _nucc_database(ctx).transaction() as session:
+            await named.cleanup_candidate(session, named_stage)
+        return
     stage = (ctx.get("context") or {}).get("nucc_plain_stage")
     if stage is None:
         return

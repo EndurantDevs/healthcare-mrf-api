@@ -18,6 +18,7 @@ from process import reference_family_archive as native
 from process import reference_family_dictionary as dictionary
 from process import scoped_catalog_binding as binding
 from process import scoped_catalog_named_storage as storage
+from tests.scoped_catalog_native_fixture import mock_archive_dictionary_copy
 
 
 def _code_generation(oid=10):
@@ -527,10 +528,14 @@ async def test_effect_current_binding_never_replaces_exact_image_checks(monkeypa
     )
     if failure:
         with pytest.raises(RuntimeError, match="binding failure|destination changed|rollback key changed"):
-            await dictionary.apply_reference_dictionary_effects(session, **options_by_field)
+            await dictionary.apply_reference_dictionary_effects(
+                session, **options_by_field, **mock_archive_dictionary_copy(monkeypatch, "serving")
+            )
         writer.assert_not_awaited()
     else:
-        await dictionary.apply_reference_dictionary_effects(session, **options_by_field)
+        await dictionary.apply_reference_dictionary_effects(
+            session, **options_by_field, **mock_archive_dictionary_copy(monkeypatch, "serving")
+        )
         assert writer.await_count == 2
         assert dictionary._require_effect_destination.await_count == (4 if rollback else 2)
         image = "after_image" if rollback else "before_image"

@@ -61,7 +61,9 @@ def test_parse_ms_drg_catalog_rows():
 
 
 def test_parse_procedure_index_relationships_carries_blank_code_and_expands_ranges():
-    relationships, procedure_codes = ms_drg._parse_procedure_index_relationships(PROCEDURE_INDEX_HTML)
+    relationships, procedure_codes = ms_drg._parse_procedure_index_relationships(
+        PROCEDURE_INDEX_HTML, frozenset(("031", "032", "033", "820", "821", "822", "469", "470"))
+    )
 
     assert procedure_codes["0016070"] == "Ventricular Shunt Procedures"
     assert procedure_codes["0SR90JZ"] == "Major Hip and Knee Joint Replacement"
@@ -71,7 +73,9 @@ def test_parse_procedure_index_relationships_carries_blank_code_and_expands_rang
 
 
 def test_parse_diagnosis_index_relationships_handles_three_column_groups():
-    relationships, diagnosis_codes = ms_drg._parse_diagnosis_index_relationships(DIAGNOSIS_INDEX_HTML)
+    relationships, diagnosis_codes = ms_drg._parse_diagnosis_index_relationships(
+        DIAGNOSIS_INDEX_HTML, frozenset(("371", "372", "373", "791", "097", "098", "099"))
+    )
 
     assert {"A000", "A4181", "A850"}.issubset(diagnosis_codes)
     assert ("MS_DRG", "371", "uses_icd10cm", "ICD10CM", "A000") in relationships

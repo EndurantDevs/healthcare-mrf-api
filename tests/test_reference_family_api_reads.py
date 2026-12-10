@@ -30,6 +30,10 @@ class _Session:
         self.refused_names, self.has_overlap, self.lock_error = set(), False, None
         self.statements = []
 
+    @asynccontextmanager
+    async def begin_nested(self):
+        yield self
+
     async def execute(self, statement, parameters=None):
         self.statements.append((str(statement), parameters))
         if str(statement).startswith("LOCK TABLE") and self.lock_error is not None:
@@ -59,9 +63,9 @@ async def test_pin_share_locks_installed_families_before_one_catalog_check(famil
     names = [name for importer in families for name in archive.reference_family_spec(importer).table_names]
     names += ["code_catalog", "code_crosswalk"]
     relations = [f'"mrf"."{name}"' for name in names]
-    lock = session.sql()[2]
-    assert lock == f"LOCK TABLE {', '.join(relations)} IN ACCESS SHARE MODE" and "_effect" not in lock
-    check_sql, check_parameters = session.statements[3]
+    lock = session.sql()[3]
+    assert lock == f"LOCK TABLE {', '.join(relations)} IN ACCESS SHARE MODE NOWAIT" and "_effect" not in lock
+    check_sql, check_parameters = session.statements[4]
     assert check_sql == reads._LOCKED_HEAPS_SQL
     assert check_parameters["names"] == names
     assert "NOT pg_catalog.row_security_active(c.oid)" in check_sql
@@ -92,7 +96,10 @@ async def test_pin_reads_only_names_never_recorded_relation_identities():
 async def test_uninstalled_pin_keeps_the_reader_snapshot_and_ordinary_tables():
     session = _Session(())
     assert await reads.pin_claims_reader(session) is None
-    assert len(session.statements) == 2 and not any(sql.startswith("LOCK") for sql in session.sql())
+    assert len(session.statements) == 3
+    assert session.sql()[0] == (
+        'LOCK TABLE "mrf"."code_catalog", "mrf"."pricing_prescription", "mrf"."pricing_provider" IN ACCESS SHARE MODE NOWAIT'
+    )
     assert "snapshot_claims_dictionary_tables" not in session.info
 
 
@@ -102,7 +109,7 @@ async def test_pin_refuses_a_writable_or_read_committed_snapshot_first(modes):
     session.modes = modes
     with pytest.raises(RuntimeError, match="read-only repeatable-read"):
         await reads.pin_claims_reader(session)
-    assert len(session.statements) == 1
+    assert len(session.statements) == 2
 
 
 async def test_pin_refuses_an_incomplete_installed_family_before_locking():
@@ -110,7 +117,7 @@ async def test_pin_refuses_an_incomplete_installed_family_before_locking():
     session.present_names.discard("pricing_prescription")
     with pytest.raises(RuntimeError, match="incomplete"):
         await reads.pin_claims_reader(session)
-    assert not any(sql.startswith("LOCK") for sql in session.sql())
+    assert sum(sql.startswith("LOCK") for sql in session.sql()) == 1
 
 
 async def test_pin_refuses_when_a_share_lock_fails():
@@ -141,7 +148,7 @@ async def test_pin_refuses_conflicting_installed_dictionary_payloads():
 async def test_dictionary_columns_are_required_by_name_and_type():
     session = _Session(("claims-pricing",))
     await reads.pin_claims_reader(session)
-    columns_by_table = reads.json.loads(session.statements[3][1]["columns"])
+    columns_by_table = reads.json.loads(session.statements[4][1]["columns"])
     assert columns_by_table["code_crosswalk"]["confidence"] == "NUMERIC(6, 4)"
     assert columns_by_table["claims_code_catalog"]["updated_at"] == "TIMESTAMP WITHOUT TIME ZONE"
     assert set(columns_by_table["code_catalog"]) == {column.name for column in CodeCatalog.__table__.columns}
