@@ -9,6 +9,7 @@ import ssl
 import time
 import zlib
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 
 import aiohttp
 
@@ -99,6 +100,15 @@ def _pool_wait_seconds(retry_not_before):
 
 class VbaVisionHTTP:
     """Execute VBA Vision GET HTML searches via rotating US proxies with AIMD pacing."""
+
+    request_headers = MappingProxyType(
+        {
+            "User-Agent": BROWSER_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Referer": REFERER_URL,
+        }
+    )
 
     def __init__(
         self,
@@ -194,12 +204,6 @@ class VbaVisionHTTP:
         return _decode_compressed(b"".join(chunks), encoding)
 
     async def _get_once(self, url, selection):
-        headers_by_name = {
-            "User-Agent": BROWSER_USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Encoding": "gzip, deflate",
-            "Referer": REFERER_URL,
-        }
         options_by_name = self._request_options(selection)
         async with self.slots.acquire_slot() as (send_epoch, send_limit):
             wait_for = await self.slots.reserve_send_delay()
@@ -210,7 +214,7 @@ class VbaVisionHTTP:
             try:
                 async with self.session.get(
                     url,
-                    headers=headers_by_name,
+                    headers=self.request_headers,
                     allow_redirects=False,
                     auto_decompress=False,
                     timeout=aiohttp.ClientTimeout(total=self.request_timeout),
