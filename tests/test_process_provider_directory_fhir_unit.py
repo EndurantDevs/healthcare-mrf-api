@@ -10598,8 +10598,8 @@ def _artifact_publish_scalar(row_count: int, statements: list[str] | None = None
 def _artifact_stage_table(status_calls: list[tuple[str, dict[str, Any]]], prefix: str) -> str:
     """Return the unique stage identifier recorded by a publisher test."""
 
-    marker = f'CREATE UNLOGGED TABLE "mrf"."{prefix}'
-    create_sql = next(sql for sql, _params in status_calls if marker in sql)
+    marker = f'TABLE "mrf"."{prefix}'
+    create_sql = next(sql for sql, _params in status_calls if sql.lstrip().startswith("CREATE") and marker in sql)
     return create_sql.split('"')[3]
 
 
@@ -29323,7 +29323,7 @@ def _assert_overlay_staged_swap_sql(status_calls):
         "npi_premise_key_idx",
     )
 
-    assert f'CREATE UNLOGGED TABLE "mrf"."{stage_table}"' in joined_sql
+    assert f'CREATE TABLE "mrf"."{stage_table}" (LIKE' in joined_sql
     assert f'CREATE UNIQUE INDEX IF NOT EXISTS "{stage_source_record_idx}"' in joined_sql
     assert f'CREATE INDEX IF NOT EXISTS "{stage_npi_idx}"' in joined_sql
     assert f'CREATE INDEX IF NOT EXISTS "{stage_npi_premise_idx}"' in joined_sql
