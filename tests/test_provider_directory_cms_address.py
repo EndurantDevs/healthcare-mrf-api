@@ -240,6 +240,9 @@ def test_retention_policy_survives_both_prepared_doctors_extension_orders(addres
         "process.provider_directory_address_overlay_components",
         "process.provider_directory_cms_overlay_projection",
         "process.provider_directory_cms_native_projection",
+        "process.address_corroboration_phase",
+        "process.address_corroboration_scoring",
+        "process.address_corroboration_aliases",
         "process.entity_address_rows_native",
         "process.entity_address_rows_preparation",
     ],
@@ -477,7 +480,8 @@ async def test_factory_cleanup_runs_before_propagating_body_cancellation(address
     cleanup.assert_awaited_once_with(prepared)
 
 
-async def test_new_context_refuses_an_occupied_stage_and_ignores_shared_import_suffix(monkeypatch):
+@pytest.mark.parametrize("occupied_suffix", ["", "_offalias"])
+async def test_new_context_refuses_an_occupied_stage_and_ignores_shared_import_suffix(monkeypatch, occupied_suffix):
     native = address._native()
     monkeypatch.setenv("HLTHPRT_IMPORT_ID_OVERRIDE", "shared")
 
@@ -485,7 +489,7 @@ async def test_new_context_refuses_an_occupied_stage_and_ignores_shared_import_s
         build_context.update(context={}, import_date="shared")
 
     monkeypatch.setattr(native, "startup", startup)
-    collision = AsyncMock(return_value=13)
+    collision = AsyncMock(side_effect=lambda _query, relation: 13 if relation.endswith(occupied_suffix) else None)
     monkeypatch.setattr(native.db, "scalar", collision)
     with pytest.raises(RuntimeError, match="stage_name_occupied"):
         await address._new_context("run_" + "2" * 32, "fixture")

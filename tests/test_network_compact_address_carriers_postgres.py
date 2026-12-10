@@ -75,8 +75,21 @@ async def _registered(fixture, revision=0, *, direct=False):
     return copy_target, approved
 
 
+async def _seed_retained_carrier(fixture, namespace, *, weighted):
+    score_by_field = {}
+    if weighted:
+        await fixture.connection.execute(
+            f'ALTER TABLE "{namespace}".entity_address_unified ADD COLUMN payer_positive_logits jsonb'
+        )
+        score_by_field["payer_positive_logits"] = {"f:TEST": 1.5}
+    await fixture.connection.execute(
+        f'INSERT INTO "{namespace}".entity_address_unified SELECT (jsonb_populate_record(NULL::"{namespace}".entity_address_unified,to_jsonb(original)||$1::jsonb)).* FROM "{fixture.source_schema}".entity_address_unified original LIMIT 1',
+        json.dumps(dict(location_key="a" * 64, first_line="123 Example Street", checksum=42, **score_by_field)),
+    )
+
+
 @asynccontextmanager
-async def _retained_office(fixture):
+async def _retained_office(fixture, *, weighted=False):
     namespace = "carrier_source_" + uuid4().hex
     source_targets, cleanup_roles = [], []
     try:
@@ -86,10 +99,7 @@ async def _retained_office(fixture):
         await fixture.connection.execute(
             f'CREATE TABLE "{namespace}".entity_address_unified(LIKE "{fixture.source_schema}".entity_address_unified INCLUDING DEFAULTS)'
         )
-        await fixture.connection.execute(
-            f'INSERT INTO "{namespace}".entity_address_unified SELECT (jsonb_populate_record(NULL::"{namespace}".entity_address_unified,to_jsonb(original)||$1::jsonb)).* FROM "{fixture.source_schema}".entity_address_unified original LIMIT 1',
-            json.dumps(dict(location_key="a" * 64, first_line="123 Example Street", checksum=42)),
-        )
+        await _seed_retained_carrier(fixture, namespace, weighted=weighted)
         for statement in (
             f'ALTER TABLE "{namespace}".entity_address_unified ADD PRIMARY KEY(location_key)',
             f'ALTER TABLE "{namespace}".entity_address_unified OWNER TO "{fixture.roles["owner"]}"',
@@ -252,9 +262,10 @@ async def _remove_retained_carrier(fixture, seed, receipt):
         )
 
 
-async def test_selected_retained_office_preserves_direct_manual_and_full_row_proof(compact_custom_db):
+@pytest.mark.parametrize("weighted", [False, True])
+async def test_selected_retained_office_preserves_direct_manual_and_full_row_proof(compact_custom_db, weighted):
     fixture = compact_custom_db
-    async with _retained_office(fixture) as (retained_source, office):
+    async with _retained_office(fixture, weighted=weighted) as (retained_source, office):
         seed = await _seed(fixture)
         revision = await _approve_retained_pair(fixture, seed, retained_source, office)
         copy_target, approved = await _registered(fixture, revision, direct=True)
@@ -266,6 +277,10 @@ async def test_selected_retained_office_preserves_direct_manual_and_full_row_pro
         # Named origin references are (generation, manifest digest, selected rows, rows digest).
         assert receipt.origin_references[0][2] == 1
         namespace = '"' + copy_target.schema_name + '"'
+        logits = await fixture.publisher.fetchval(
+            f"SELECT payer_positive_logits FROM {namespace}.entity_address_unified WHERE location_key=$1", "a" * 64
+        )
+        assert (json.loads(logits) if logits else None) == ({"f:TEST": 1.5} if weighted else None)
         assert await fixture.publisher.fetchval(f"SELECT count(*) FROM {namespace}.entity_address_unified") == 2
         assert await fixture.publisher.fetchval(f"SELECT count(*) FROM {namespace}.provider_location_binding") == 2
         await fixture.publisher.execute(

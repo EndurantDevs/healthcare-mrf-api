@@ -632,8 +632,32 @@ def test_native_test_connection_preserves_an_authenticated_dsn(monkeypatch, port
     assert environment["PGPORT"] == "5432"
 
 
+async def _seed_sentinel_weights(engine, live_schema):
+    async with engine.begin() as connection:
+        await connection.execute(
+            text(f'ALTER TABLE "{live_schema}".entity_address_unified ADD payer_positive_logits jsonb')
+        )
+        await connection.execute(
+            text(f"""UPDATE "{live_schema}".entity_address_unified
+            SET payer_positive_logits=jsonb_build_object('sample', 0.3) WHERE location_key='live-sentinel'""")
+        )
+
+
+async def _assert_restored_sentinels(engine, live_schema, stage_schema, table_name, with_payer_logits):
+    async with engine.connect() as connection:
+        await _assert_live_sentinel(connection, stage_schema, table_name)
+        if with_payer_logits:
+            copied = await connection.scalar(
+                text(f"""SELECT payer_positive_logits FROM "{stage_schema}".entity_address_unified
+                WHERE location_key='live-sentinel'""")
+            )
+            assert copied == {"sample": 0.3}
+        await _assert_live_sentinel(connection, live_schema, table_name)
+
+
 @pytest.mark.asyncio
-async def test_native_stage_archive_preserves_live_sentinel(tmp_path: Path):
+@pytest.mark.parametrize("with_payer_logits", [False, True])
+async def test_native_stage_archive_preserves_live_sentinel(tmp_path: Path, with_payer_logits):
     """The staged archive restores the owned copy without changing the live family."""
 
     async_dsn, tool_environment = _native_test_connection()
@@ -650,6 +674,8 @@ async def test_native_stage_archive_preserves_live_sentinel(tmp_path: Path):
     dump_path = tmp_path / "entity-address-stage.dump"
     try:
         sessions = await _indexed_archive_sessions(engine, live_schema, relations)
+        if with_payer_logits:
+            await _seed_sentinel_weights(engine, live_schema)
         queued_serving = await _capture_observed_serving(sessions, live_schema)
         archive_copy = _NativeStageArchiveAssertion(
             dataset_id=dataset_id,
@@ -685,9 +711,7 @@ async def test_native_stage_archive_preserves_live_sentinel(tmp_path: Path):
         _restore_archive(dump_path, pg_restore, tool_environment)
         restored_receipt = await _capture_receipt(sessions, stage_schema, "UTC")
         assert restored_receipt.as_dict() == source_receipt.as_dict()
-        async with engine.connect() as connection:
-            await _assert_live_sentinel(connection, stage_schema, relations[0].table_name)
-            await _assert_live_sentinel(connection, live_schema, relations[0].table_name)
+        await _assert_restored_sentinels(engine, live_schema, stage_schema, relations[0].table_name, with_payer_logits)
     finally:
         async with engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{stage_schema}" CASCADE'))

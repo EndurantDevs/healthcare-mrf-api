@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from uuid import UUID
 
-from process.network_address_projection import PinnedAddressSource, _identifier
+from process.network_address_projection import PinnedAddressSource, _identifier, retained_address_payload
 from process.network_approved_membership_source import ApprovedMembershipSource, pin_retained_approved_membership_source
 from process.network_approved_site_source import (
     _address_copy_columns,
@@ -21,6 +21,7 @@ from process.network_membership_candidate_lifecycle import _locked_candidate
 from process.network_membership_copy import MembershipCopyTarget
 from process.network_membership_validation import _json_object
 from process.registry_aca_address_carry import prepare_aca_address_carry
+from process.registry_network_preservation_addresses import prepare_carrier_score_column
 from process.registry_ptg_address_carry import prepare_ptg_address_carry, retained_site_origin_reference
 from process.registry_source_recipe_store import (
     _decode_source_inventory_recipes,
@@ -293,6 +294,7 @@ async def _scratch(connection, physical):
             "location_id uuid NOT NULL,location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL,"
             "PRIMARY KEY(provider_system,provider_id,location_id)) ON COMMIT DROP"
         )
+        await prepare_carrier_score_column(connection, "pg_temp.entity_address_unified")
         await connection.execute("ALTER TABLE pg_temp.entity_address_unified ADD PRIMARY KEY(location_key)")
         yield
         for name in reversed(_TEMP_NAMES):
@@ -370,7 +372,7 @@ def _projection_sql(physical, schema):
 async def _base_parity(connection, base):
     invalid = await connection.fetchval(f"""SELECT EXISTS(SELECT FROM pg_temp.entity_address_unified expected
       JOIN {base} base USING(location_key) WHERE base.row_origin<>'network_custom'
-      AND (to_jsonb(expected)-'canonical_network_ids') IS DISTINCT FROM (to_jsonb(base)-'canonical_network_ids'))""")
+      AND {retained_address_payload("expected")} IS DISTINCT FROM {retained_address_payload("base")})""")
     _require(invalid is False, "base_payload_conflict")
 
 
@@ -471,10 +473,11 @@ async def _materialize(connection, copy_target, physical, addresses, bindings, a
         )
         await connection.execute(f"ALTER TABLE {namespace}.entity_address_unified ADD PRIMARY KEY(location_key)")
     if carrier_rows:
+        await prepare_carrier_score_column(connection, namespace + ".entity_address_unified")
         conflict = await connection.fetchval(
             f"""WITH expected AS ({addresses}) SELECT EXISTS(
           SELECT FROM expected JOIN {namespace}.entity_address_unified actual USING(location_key)
-          WHERE (to_jsonb(expected)-'canonical_network_ids') IS DISTINCT FROM (to_jsonb(actual)-'canonical_network_ids'))""",
+          WHERE {retained_address_payload("expected")} IS DISTINCT FROM {retained_address_payload("actual")})""",
             approved.approved_revision,
         )
         _require(conflict is False, "target_payload_conflict")
@@ -677,7 +680,7 @@ async def verify_compact_address_carriers(
             differs = await connection.fetchval(
                 f"""WITH expected AS ({projection.materialized_address_sql})
               SELECT EXISTS(SELECT FROM expected LEFT JOIN {namespace}.entity_address_unified actual USING(location_key)
-              WHERE actual.location_key IS NULL OR (to_jsonb(actual)-'canonical_network_ids') IS DISTINCT FROM (to_jsonb(expected)-'canonical_network_ids'))""",
+              WHERE actual.location_key IS NULL OR {retained_address_payload("actual")} IS DISTINCT FROM {retained_address_payload("expected")})""",
                 *projection.arguments,
             )
             _require(differs is False, "expected_rows_differ")

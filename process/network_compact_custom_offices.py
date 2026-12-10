@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import asyncpg
 
 from db.registry_schema import registry_schema
-from process.network_address_projection import PinnedAddressSource, _identifier
+from process.network_address_projection import PinnedAddressSource, _identifier, retained_address_payload
 from process.network_compact_layout import CompactAddressRelation
 from process.network_custom_address_source import (
     _APPROVED_CTE,
@@ -326,14 +326,17 @@ async def _expected_rows(connection, receipt, address_table, binding_table, bind
             "expected_count_differs",
         )
         if address_table is not None:
-            extra = "" if carrier is None else " UNION ALL (" + carrier.materialized_address_sql + ")"
+            expected_rows = f"SELECT {retained_address_payload('a')} AS payload FROM pg_temp.{expected} a"
+            if carrier is not None:
+                expected_rows += (
+                    f" UNION ALL SELECT {retained_address_payload('a')} FROM ({carrier.materialized_address_sql}) a"
+                )
+            actual_rows = f"SELECT {retained_address_payload('a')} AS payload FROM {address_table} a"
             _require(
                 await connection.fetchval(
-                    f"WITH expected AS (SELECT * FROM pg_temp.{expected}{extra}) "
-                    f"SELECT NOT EXISTS((SELECT to_jsonb(expected)-'canonical_network_ids' FROM expected "
-                    f"EXCEPT ALL SELECT to_jsonb(actual)-'canonical_network_ids' FROM {address_table} actual) UNION ALL "
-                    f"(SELECT to_jsonb(actual)-'canonical_network_ids' FROM {address_table} actual "
-                    "EXCEPT ALL SELECT to_jsonb(expected)-'canonical_network_ids' FROM expected))",
+                    f"WITH expected AS ({expected_rows}), actual AS ({actual_rows}) "
+                    "SELECT NOT EXISTS((SELECT payload FROM expected EXCEPT ALL SELECT payload FROM actual) "
+                    "UNION ALL (SELECT payload FROM actual EXCEPT ALL SELECT payload FROM expected))",
                     *((receipt.approved_revision,) if carrier is not None else ()),
                 ),
                 "expected_rows_differ",

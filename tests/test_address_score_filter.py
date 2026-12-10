@@ -333,44 +333,26 @@ def test_replay_address_canon_v5_migration_metadata_and_no_new_functions():
 
 
 @pytest.mark.asyncio
-async def test_rust_runner_credit_swap_avoids_post_commit_retry(tmp_path):
+async def test_rust_scores_and_credits_apply_to_the_same_candidate(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+
     from process import address_corroboration_rust_runner as runner
 
-    class _Tx:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    class _FakeConn:
-        def __init__(self):
-            self.executed: list[str] = []
-
-        def transaction(self):
-            return _Tx()
-
-        async def execute(self, sql: str, *args):
-            del args
-            self.executed.append(sql)
-            if (
-                sql.startswith("DROP TABLE IF EXISTS")
-                and "_prev" in sql
-                and any('RENAME TO "npi_building_payer_credit"' in stmt for stmt in self.executed)
-            ):
-                raise RuntimeError("transient cleanup failure")
-
-        async def copy_to_table(self, *args, **kwargs):
-            del args, kwargs
-
-    conn = _FakeConn()
-    credits_file = tmp_path / "credits.tsv"
-    credits_file.write_text("1003000001\tbk\tCVS_AETNA\tf\t1.5\n", encoding="utf-8")
-    await runner._swap_full_credits(conn, "mrf", "stage_addr_1", credits_file)
-    rename_calls = [stmt for stmt in conn.executed if 'RENAME TO "npi_building_payer_credit"' in stmt]
-    assert len(rename_calls) == 1
-    index_calls = [stmt for stmt in conn.executed if stmt.startswith("CREATE INDEX")]
-    assert len(index_calls) == 1 and "_pcred_pidx" in index_calls[0]
+    connection = MagicMock()
+    connection.execute = AsyncMock()
+    connection.copy_to_table = AsyncMock(return_value="COPY 1")
+    scores = tmp_path / "scores.tsv"
+    scores.write_text("row\n")
+    await runner._apply_scores_to_stage(connection, "candidate", "offices", scores, expected_rows=1)
+    statements = [call.args[0] for call in connection.execute.await_args_list]
+    assert "ON COMMIT DROP" in statements[0]
+    assert "payer_positive_logits" in statements[-1] and "UPDATE candidate.offices" in statements[-1]
+    assert all("npi_building_payer_credit" not in sql for sql in statements)
+    assert connection.copy_to_table.await_args.kwargs["columns"][-1] == "payer_positive_logits"
+    connection.execute.reset_mock()
+    with pytest.raises(RuntimeError, match="score count differs"):
+        await runner._apply_scores_to_stage(connection, "candidate", "offices", scores, expected_rows=2)
+    assert len(connection.execute.await_args_list) == 1
 
 
 def test_provider_batch_filter_preserves_second_pass_members():

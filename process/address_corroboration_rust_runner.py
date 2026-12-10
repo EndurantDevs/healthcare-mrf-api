@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import tempfile
-import uuid
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -32,8 +31,8 @@ _SCORE_COLUMNS = (
     "global_logit",
     "confidence_score",
     "confidence_tier",
+    "payer_positive_logits",
 )
-_CREDIT_COLUMNS = ("npi", "building_key", "parent_key", "channel", "pos_logit")
 
 
 @dataclass(frozen=True)
@@ -48,6 +47,7 @@ class RustScorerCommandConfig:
     mrf_path: Path | None = None
     issuer_parents_path: Path | None = None
     hospitals_path: Path | None = None
+    aliases_path: Path | None = None
     credits_out: Path | None = None
     stats_out: Path | None = None
     recent_cutoff: str | None = None
@@ -71,11 +71,9 @@ class RustCorroborationConfig:
     has_mrf_year: bool
     has_registry: bool
     has_hospital: bool
-    has_credit_table: bool
-    has_source_stats_table: bool
+    alias_query: str
     overlay_table: str
     affected_group_table: str | None = None
-    is_unlogged: bool = True
     shards: int = 64
     threads: int | None = None
 
@@ -88,8 +86,8 @@ class _RustWorkPaths:
     mrf_path: Path | None
     issuer_parents_path: Path | None
     hospitals_path: Path | None
+    aliases_path: Path
     scores_out: Path
-    credits_out: Path | None
     stats_out: Path
     work_dir: Path
 
@@ -130,6 +128,7 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         ("--issuer-parents", config.issuer_parents_path),
         ("--hospitals", config.hospitals_path),
         ("--credits-out", config.credits_out),
+        ("--office-aliases", config.aliases_path),
         ("--stats-out", config.stats_out),
     )
     for flag, path in optional_flags:
@@ -142,92 +141,30 @@ async def _copy_query_to_file(raw_conn: Any, query: str, output_path: Path) -> N
     await raw_conn.copy_from_query(query, output=str(output_path), format="text")
 
 
-async def _copy_file_to_table(
-    raw_conn: Any,
-    db_schema: str,
-    table_name: str,
-    columns: tuple[str, ...],
-    source_path: Path,
-) -> None:
-    if not source_path.is_file() or source_path.stat().st_size == 0:
-        return
-    await raw_conn.copy_to_table(
-        table_name,
-        schema_name=db_schema,
-        columns=columns,
-        source=str(source_path),
-        format="text",
+async def publish_source_stats(database, db_schema: str, entries: list[dict]) -> None:
+    """Apply the fitted source weights in the same transaction that publishes their addresses."""
+    await database.status(
+        f"""
+        INSERT INTO "{db_schema}".address_corroboration_source_stats (
+            channel, parent_key, n_npis, avg_locs_per_npi,
+            sensitivity_p, false_positive_q, llr_pos, llr_neg, updated_at
+        )
+        SELECT channel, parent_key, n_npis, avg_locs_per_npi, p, q, llr_pos, llr_neg, now()
+          FROM jsonb_to_recordset(CAST(:entries AS jsonb)) AS s(
+            channel char(1), parent_key varchar(128), n_npis bigint, avg_locs_per_npi real,
+            p real, q real, llr_pos real, llr_neg real
+          )
+        ON CONFLICT (channel, parent_key) DO UPDATE SET
+            n_npis = EXCLUDED.n_npis,
+            avg_locs_per_npi = EXCLUDED.avg_locs_per_npi,
+            sensitivity_p = EXCLUDED.sensitivity_p,
+            false_positive_q = EXCLUDED.false_positive_q,
+            llr_pos = EXCLUDED.llr_pos,
+            llr_neg = EXCLUDED.llr_neg,
+            updated_at = EXCLUDED.updated_at
+        """,
+        entries=json.dumps(entries, allow_nan=False),
     )
-
-
-async def _swap_credit_table(
-    raw_conn: Any,
-    db_schema: str,
-    candidate_table: str,
-    *,
-    attempts: int = 15,
-) -> None:
-    """Atomically swap candidate credit table into ``npi_building_payer_credit`` under bounded lock."""
-    old_table = f"{candidate_table[:55]}_prev"
-    for attempt in range(attempts):
-        try:
-            async with raw_conn.transaction():
-                await raw_conn.execute("SET LOCAL lock_timeout = '500ms'")
-                await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{old_table}"')
-                await raw_conn.execute(
-                    f'ALTER TABLE IF EXISTS "{db_schema}"."npi_building_payer_credit" RENAME TO "{old_table}"'
-                )
-                await raw_conn.execute(
-                    f'ALTER TABLE "{db_schema}"."{candidate_table}" RENAME TO "npi_building_payer_credit"'
-                )
-            break
-        except Exception:
-            if attempt + 1 >= attempts:
-                raise
-            await asyncio.sleep(min(0.5, 0.05 * (attempt + 1)))
-    try:
-        await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{old_table}"')
-    except Exception:
-        logger.warning("Failed to drop previous credit table %s.%s after swap", db_schema, old_table, exc_info=True)
-
-
-async def _upsert_source_stats(raw_conn: Any, db_schema: str, stats_path: Path) -> dict[str, Any]:
-    report_by_field = json.loads(stats_path.read_text(encoding="utf-8"))
-    source_entries = report_by_field.get("sources") or []
-    if not source_entries:
-        return report_by_field
-    stat_tuples = [
-        (
-            str(entry["channel"])[:1],
-            str(entry["parent_key"])[:128],
-            int(entry.get("n_npis") or 0),
-            float(entry.get("avg_locs_per_npi") or 2.0),
-            float(entry["p"]),
-            float(entry["q"]),
-            float(entry["llr_pos"]),
-            float(entry["llr_neg"]),
-        )
-        for entry in source_entries
-    ]
-    async with raw_conn.transaction():
-        await raw_conn.executemany(
-            f"""
-            INSERT INTO "{db_schema}"."address_corroboration_source_stats" (
-                channel, parent_key, n_npis, avg_locs_per_npi,
-                sensitivity_p, false_positive_q, llr_pos, llr_neg, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
-            ON CONFLICT (channel, parent_key) DO UPDATE SET
-                n_npis = EXCLUDED.n_npis,
-                avg_locs_per_npi = EXCLUDED.avg_locs_per_npi,
-                sensitivity_p = EXCLUDED.sensitivity_p,
-                false_positive_q = EXCLUDED.false_positive_q,
-                llr_pos = EXCLUDED.llr_pos,
-                llr_neg = EXCLUDED.llr_neg,
-                updated_at = now()
-            """,
-            stat_tuples,
-        )
-    return report_by_field
 
 
 def _build_work_paths(temp_dir: Path, config: RustCorroborationConfig) -> _RustWorkPaths:
@@ -240,8 +177,8 @@ def _build_work_paths(temp_dir: Path, config: RustCorroborationConfig) -> _RustW
             (temp_dir / "issuer_parents.tsv") if (config.has_mrf_evidence and config.has_registry) else None
         ),
         hospitals_path=(temp_dir / "hospitals.tsv") if config.has_hospital else None,
+        aliases_path=temp_dir / "aliases.tsv",
         scores_out=temp_dir / "scores.tsv",
-        credits_out=(temp_dir / "credits.tsv") if config.has_credit_table else None,
         stats_out=temp_dir / "stats.json",
         work_dir=temp_dir / "shards",
     )
@@ -255,6 +192,7 @@ async def _export_corroboration_inputs(
     paths: _RustWorkPaths,
 ) -> None:
     export_specs: list[tuple[Path | None, str]] = [
+        (paths.aliases_path, config.alias_query),
         (
             paths.stage_path,
             scoring.copy_stage_export_sql(db_schema, stage_table, affected_group_table=config.affected_group_table),
@@ -297,14 +235,14 @@ async def _export_corroboration_inputs(
             await _copy_query_to_file(raw_conn, query, output_path)
 
 
-async def _execute_rust_scorer(command_args: list[str]) -> None:
+async def _execute_rust_scorer(command_args: list[str]) -> bytes:
     proc = await asyncio.create_subprocess_exec(
         *command_args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _stdout, stderr_bytes = await proc.communicate()
+        stdout_bytes, stderr_bytes = await proc.communicate()
     except BaseException:
         if proc.returncode is None:
             proc.kill()
@@ -315,6 +253,20 @@ async def _execute_rust_scorer(command_args: list[str]) -> None:
         raise RuntimeError(f"Rust V5 corroboration scorer failed (rc={proc.returncode}): {stderr_text}")
     if stderr_text:
         logger.info("Rust V5 corroboration scorer: %s", stderr_text.splitlines()[-1])
+    return stdout_bytes
+
+
+async def _require_scorer_protocol(binary: Path) -> None:
+    diagnostic = (
+        f"{binary} must support address-corroboration/2. Rebuild the Rust scorer or set "
+        f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
+    )
+    try:
+        stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
+    except (OSError, RuntimeError, TimeoutError) as exc:
+        raise RuntimeError(diagnostic) from exc
+    if stdout != b"address-corroboration/2\n":
+        raise RuntimeError(diagnostic)
 
 
 async def _apply_scores_to_stage(
@@ -323,85 +275,22 @@ async def _apply_scores_to_stage(
     stage_table: str,
     scores_out: Path,
     *,
-    is_unlogged: bool,
+    expected_rows: int,
 ) -> None:
     load_table = scoring.score_load_table_name(stage_table)
-    await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{load_table}"')
-    await raw_conn.execute(scoring.prepare_score_load_table_sql(db_schema, load_table, unlogged=is_unlogged))
-    try:
-        await _copy_file_to_table(raw_conn, db_schema, load_table, _SCORE_COLUMNS, scores_out)
-        await raw_conn.execute(f'ANALYZE "{db_schema}"."{load_table}"')
-        await raw_conn.execute(scoring.apply_score_load_table_sql(db_schema, stage_table, load_table))
-    finally:
-        await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{load_table}"')
-
-
-async def _replace_partial_credits(
-    raw_conn: Any,
-    db_schema: str,
-    affected_group_table: str,
-    credits_out: Path,
-) -> None:
     async with raw_conn.transaction():
+        await raw_conn.execute(scoring.prepare_score_load_table_sql("pg_temp", load_table))
+        status = await raw_conn.copy_to_table(
+            load_table, schema_name="pg_temp", columns=_SCORE_COLUMNS, source=str(scores_out), format="text"
+        )
+        if status != f"COPY {expected_rows}":
+            raise RuntimeError(f"Corroboration score count differs: expected {expected_rows}, received {status}")
+        await raw_conn.execute(f'ANALYZE pg_temp."{load_table}"')
         await raw_conn.execute(
-            f"""
-            DELETE FROM "{db_schema}"."npi_building_payer_credit" AS c
-             USING "{db_schema}"."{affected_group_table}" AS aff
-             WHERE aff.entity_npi IS NOT NULL
-               AND c.npi = aff.entity_npi
-            """
+            scoring.apply_score_load_table_sql(
+                db_schema, stage_table, load_table, load_schema="pg_temp", has_payer_logits_column=True
+            )
         )
-        await _copy_file_to_table(raw_conn, db_schema, "npi_building_payer_credit", _CREDIT_COLUMNS, credits_out)
-
-
-async def _swap_full_credits(
-    raw_conn: Any,
-    db_schema: str,
-    stage_table: str,
-    credits_out: Path,
-) -> None:
-    suffix = uuid.uuid4().hex[:10]
-    credit_cand = f"{stage_table[:40]}_{suffix}_pcred"
-    await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{credit_cand}"')
-    await raw_conn.execute(
-        f"""
-        CREATE UNLOGGED TABLE "{db_schema}"."{credit_cand}" (
-            npi bigint NOT NULL,
-            building_key varchar(128) NOT NULL,
-            parent_key varchar(128) NOT NULL,
-            channel char(1) NOT NULL CHECK (channel IN ('f', 'm')),
-            pos_logit real NOT NULL
-        )
-        """
-    )
-    try:
-        await _copy_file_to_table(raw_conn, db_schema, credit_cand, _CREDIT_COLUMNS, credits_out)
-        await raw_conn.execute(f'ALTER TABLE "{db_schema}"."{credit_cand}" SET LOGGED')
-        await raw_conn.execute(
-            f'ALTER TABLE "{db_schema}"."{credit_cand}" ADD PRIMARY KEY (npi, building_key, parent_key)'
-        )
-        await raw_conn.execute(
-            f'CREATE INDEX "{credit_cand[:54]}_pidx" ON "{db_schema}"."{credit_cand}" (npi, parent_key)'
-        )
-        await raw_conn.execute(f'ANALYZE "{db_schema}"."{credit_cand}"')
-        await _swap_credit_table(raw_conn, db_schema, credit_cand)
-    except Exception:
-        await raw_conn.execute(f'DROP TABLE IF EXISTS "{db_schema}"."{credit_cand}"')
-        raise
-
-
-async def _load_corroboration_report(
-    raw_conn: Any,
-    db_schema: str,
-    stats_out: Path,
-    config: RustCorroborationConfig,
-) -> dict[str, Any]:
-    report_by_field: dict[str, Any] = {}
-    if not stats_out.is_file():
-        return report_by_field
-    if config.has_source_stats_table and not config.affected_group_table:
-        return await _upsert_source_stats(raw_conn, db_schema, stats_out)
-    return json.loads(stats_out.read_text(encoding="utf-8"))
 
 
 def _build_scorer_config(paths: _RustWorkPaths, config: RustCorroborationConfig) -> RustScorerCommandConfig:
@@ -418,7 +307,7 @@ def _build_scorer_config(paths: _RustWorkPaths, config: RustCorroborationConfig)
         mrf_path=paths.mrf_path,
         issuer_parents_path=paths.issuer_parents_path,
         hospitals_path=paths.hospitals_path,
-        credits_out=paths.credits_out,
+        aliases_path=paths.aliases_path,
         stats_out=paths.stats_out,
         shards=max(1, min(64, 8 if is_partial else config.shards)),
         sample_mod=sample_mod,
@@ -432,26 +321,26 @@ async def run_rust_payer_corroboration(
     db_schema: str,
     stage_table: str,
     config: RustCorroborationConfig,
+    *,
+    database: Any | None = None,
 ) -> dict[str, Any]:
-    """Stream tables via PostgreSQL COPY into the Rust V5 scorer and apply results."""
+    """Score and update the caller's full candidate using its own database pool."""
+    if database is None:
+        database = db
+    await _require_scorer_protocol(binary)
     base_temp_dir = os.getenv("HLTHPRT_ADDRESS_CORROBORATION_TMPDIR") or None
     with tempfile.TemporaryDirectory(prefix="v5-corrob-", dir=base_temp_dir) as temp_dir_str:
         paths = _build_work_paths(Path(temp_dir_str), config)
-        async with db.acquire() as conn:
-            export_conn = getattr(conn.raw_connection, "driver_connection", conn.raw_connection)
-            await _export_corroboration_inputs(export_conn, db_schema, stage_table, config, paths)
+        async with database.acquire_driver() as export_conn:
+            async with export_conn.transaction(isolation="repeatable_read", readonly=True):
+                await _export_corroboration_inputs(export_conn, db_schema, stage_table, config, paths)
 
         command_args = build_rust_scorer_command(binary, _build_scorer_config(paths, config))
         await _execute_rust_scorer(command_args)
 
-        async with db.acquire() as conn:
-            raw_conn = getattr(conn.raw_connection, "driver_connection", conn.raw_connection)
+        report = json.loads(paths.stats_out.read_text(encoding="utf-8"))
+        async with database.acquire_driver() as raw_conn:
             await _apply_scores_to_stage(
-                raw_conn, db_schema, stage_table, paths.scores_out, is_unlogged=config.is_unlogged
+                raw_conn, db_schema, stage_table, paths.scores_out, expected_rows=report["total_stage_rows"]
             )
-            if paths.credits_out is not None and paths.credits_out.is_file():
-                if config.affected_group_table:
-                    await _replace_partial_credits(raw_conn, db_schema, config.affected_group_table, paths.credits_out)
-                else:
-                    await _swap_full_credits(raw_conn, db_schema, stage_table, paths.credits_out)
-            return await _load_corroboration_report(raw_conn, db_schema, paths.stats_out, config)
+        return report

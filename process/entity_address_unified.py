@@ -53,6 +53,7 @@ from process import provider_directory_named_edition as named_source_editions
 from process import provider_directory_profile as profile_artifact
 from process import provider_directory_serving_recovery as serving_recovery
 from process import provider_geo_search
+from process.address_corroboration_rust_runner import publish_source_stats
 from process.control_lifecycle import mark_control_run
 from process.entity_address_candidate_preparation import (
     _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE,
@@ -93,6 +94,14 @@ from process.entity_address_dependency_bindings import (
 )
 from process.entity_address_dependency_bindings import (
     validate_schema_name as _validate_schema_name,
+)
+from process.entity_address_replacement import address_copy_columns as _entity_address_column_names
+from process.entity_address_replacement import copy_stage_entity_rows_sql as _copy_stage_entity_rows_sql
+from process.entity_address_replacement import (
+    copy_unaffected_rows_by_location_sql as _copy_unaffected_rows_by_location_sql,
+)
+from process.entity_address_replacement import (
+    create_replacement_stage_sql as _create_provider_directory_replacement_stage_sql,
 )
 from process.entity_address_search_index_sql import partial_scope_index_sql
 from process.entity_address_serving_receipt import ordinary_address_receipt_callbacks
@@ -1131,6 +1140,8 @@ async def _rewrite_compacted_source_record_ids_stage(
 
     compact_table = _compact_stage_table_name(stage_table)
     columns = _entity_address_unified_columns()
+    if await _has_table_column(db_schema, stage_table, "payer_positive_logits"):
+        columns.append("payer_positive_logits")
     columns_sql = ", ".join(columns)
     select_sql = ", ".join(
         f"{_compacted_source_record_ids_expr()} AS source_record_ids" if column == "source_record_ids" else column
@@ -2190,11 +2201,12 @@ async def _run_entity_address_cutover(
         await lock_address_source_fence(directory, db, db_schema, context)
         await preparation_admission.read_scalar(db, address_alias_sql.alias_advisory_xact_lock_sql())
         expected_alias_generation = int(context.get("address_alias_generation") or 0)
-        current_alias_generation = await _address_alias_generation(db_schema)
-        if current_alias_generation != expected_alias_generation:
+        if await _address_alias_generation(db_schema) != expected_alias_generation:
             raise RuntimeError("address alias generation changed during entity-address-unified build")
         await _assert_provider_directory_overlay_alias_fence(db_schema, context)
         await serving_recovery.prepare_address(db, db_schema, swaps, context)
+        if source_stats := context.get("payer_source_stats"):
+            await publish_source_stats(db, db_schema, source_stats)
         await _acquire_cutover_locks(
             db_schema,
             relation_names,
@@ -4320,10 +4332,6 @@ def _provider_directory_partial_replacement_source_selects(
     )
 
 
-def _entity_address_column_names() -> list[str]:
-    return [column.name for column in EntityAddressUnified.__table__.columns]
-
-
 def _entity_address_column_list() -> str:
     return ", ".join(_entity_address_column_names())
 
@@ -4401,56 +4409,8 @@ def _index_affected_live_locations_sql(
     """
 
 
-def _copy_unaffected_rows_by_location_sql(
-    db_schema: str,
-    *,
-    live_table: str,
-    target_stage_table: str,
-    affected_location_table: str,
-) -> str:
-    columns = _entity_address_column_names()
-    column_list = ", ".join(columns)
-    select_list = ", ".join(f"live.{column}" for column in columns)
-    return f"""
-    INSERT INTO {db_schema}.{target_stage_table} ({column_list})
-    SELECT {select_list}
-      FROM {db_schema}.{live_table} AS live
-      LEFT JOIN {db_schema}.{affected_location_table} AS affected
-        ON affected.location_key = live.location_key
-     WHERE affected.location_key IS NULL;
-    """
-
-
 def _provider_directory_replacement_stage_table_name(stage_table: str) -> str:
     return _archived_identifier(stage_table, "_pd_replacement")
-
-
-def _create_provider_directory_replacement_stage_sql(
-    db_schema: str,
-    *,
-    replacement_stage_table: str,
-    stage_table: str,
-) -> str:
-    return f"""
-    CREATE UNLOGGED TABLE {db_schema}.{replacement_stage_table}
-    (LIKE {db_schema}.{stage_table} INCLUDING DEFAULTS);
-    """
-
-
-def _copy_stage_entity_rows_sql(
-    db_schema: str,
-    *,
-    source_stage_table: str,
-    target_stage_table: str,
-) -> str:
-    columns = _entity_address_column_names()
-    column_list = ", ".join(columns)
-    select_list = ", ".join(f"stage.{column}" for column in columns)
-    return f"""
-    INSERT INTO {db_schema}.{target_stage_table} ({column_list})
-    SELECT {select_list}
-      FROM {db_schema}.{source_stage_table} AS stage;
-    """
 
 
 def _integer_ranges(min_value: int | None, max_value: int | None, shards: int) -> list[tuple[int, int]]:
@@ -12542,12 +12502,21 @@ async def process_entity_address_unified_data(ctx, task=None):
         )
         context["partial_provider_directory_affected_live_locations"] = affected_live_locations
         context["partial_provider_directory_coordinate_scope_table"] = affected_live_location_table
+        stage_has_logits = await _has_table_column(db_schema, stage_table, "payer_positive_logits")
+        live_has_logits = await _has_table_column(
+            db_schema, EntityAddressUnified.__main_table__, "payer_positive_logits"
+        )
+        if live_has_logits and not stage_has_logits:
+            await preparation_admission.stage_status(
+                f"ALTER TABLE {db_schema}.{replacement_stage_table} ADD COLUMN payer_positive_logits jsonb"
+            )
         copied_rows = await _run_sql_phase(
             _copy_unaffected_rows_by_location_sql(
                 db_schema,
                 live_table=EntityAddressUnified.__main_table__,
                 target_stage_table=replacement_stage_table,
                 affected_location_table=affected_live_location_table,
+                include_payer_logits=live_has_logits,
             ),
             context=context,
             run_id=run_id,
@@ -12565,6 +12534,7 @@ async def process_entity_address_unified_data(ctx, task=None):
             _copy_stage_entity_rows_sql(
                 db_schema,
                 source_stage_table=stage_table,
+                include_payer_logits=stage_has_logits,
                 target_stage_table=replacement_stage_table,
             ),
             context=context,

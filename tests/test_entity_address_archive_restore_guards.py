@@ -231,6 +231,7 @@ async def test_restore_rejects_unavailable_named_stage_before_activation():
 
 @pytest.mark.asyncio
 async def test_restore_rejects_semantic_receipt_drift(monkeypatch):
+    monkeypatch.setattr(restore, "_restore_legacy_score_layout", AsyncMock())
     expected = receipt.validate_entity_address_archive_receipt(_receipt())
     monkeypatch.setattr(
         restore,

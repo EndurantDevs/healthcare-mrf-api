@@ -116,6 +116,10 @@ def _normalized_catalog(catalog_by_table: dict, sequence: dict) -> tuple[dict, t
         type_by_column = {
             column.name: _declared_type(column) for column in models_by_table[table_name].__table__.columns
         }
+        if table_name == "entity_address_unified" and any(
+            column["attname"] == "payer_positive_logits" for column in columns
+        ):
+            type_by_column["payer_positive_logits"] = "jsonb"
         if len(columns) != len(type_by_column) or {column["attname"] for column in columns} != set(type_by_column):
             raise RegistryCMSAddressEquivalenceError("address declared columns differ")
         ordinal_by_attnum = {0: 0}
@@ -124,6 +128,13 @@ def _normalized_catalog(catalog_by_table: dict, sequence: dict) -> tuple[dict, t
             original = column["attnum"]
             if type(original) is not int or original <= 0 or original in ordinal_by_attnum:
                 raise RegistryCMSAddressEquivalenceError("address column numbering differs")
+            if column["attname"] == "payer_positive_logits" and (
+                column["attnotnull"]
+                or column["attidentity"]
+                or column["attgenerated"]
+                or column["default_expression"] is not None
+            ):
+                raise RegistryCMSAddressEquivalenceError("address payer-weight storage differs")
             if column["type"] != type_by_column[column["attname"]]:
                 raise RegistryCMSAddressEquivalenceError("address declared column type differs")
             ordinal_by_attnum[original] = ordinal
@@ -416,6 +427,8 @@ def _decode_ordinals(document):
                 raise RegistryCMSAddressEquivalenceError("address witness column mapping differs")
             observed_names.append(column[0])
             previous = column[1]
+        if table_name == "entity_address_unified" and "payer_positive_logits" in observed_names:
+            declared_names.add("payer_positive_logits")
         if (
             len(columns) != len(declared_names)
             or set(observed_names) != declared_names

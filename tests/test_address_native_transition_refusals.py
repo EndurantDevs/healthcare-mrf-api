@@ -254,6 +254,8 @@ def _clone_session(events, equality_probes, failure):
     async def has_exact_set(statement, *_args):
         query = str(statement)
         events.append(query)
+        if query.startswith("SELECT a.atttypid=") and "payer_positive_logits" in query:
+            return True if failure is None else None
         if "FULL JOIN" in query:
             return failure != "alias"
         if query.startswith("SELECT EXISTS"):
@@ -318,6 +320,9 @@ async def test_source_clone_orders_custody_copy_indexes_and_exact_sets(failure):
     else:
         await source._clone_entity_address_archive_source(session, **copy_options_by_field)
     callback.assert_awaited_once_with(session)
+    assert ("payer_positive_logits" in copy_calls[0][1]["columns"]) == (failure is None)
+    if failure is None:
+        assert "payer_positive_logits" in equality_probes[0]
     assert events[:3] == [
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
         "SET TRANSACTION SNAPSHOT '00000003-0000001B-1'",
@@ -339,7 +344,7 @@ async def test_source_clone_orders_custody_copy_indexes_and_exact_sets(failure):
             index for index, query in enumerate(events) if "PRIMARY KEY" in query
         )
         assert max(index for index, query in enumerate(events) if "CREATE INDEX" in query) < min(
-            index for index, query in enumerate(events) if query.startswith("SELECT")
+            index for index, query in enumerate(events) if query in equality_probes
         )
         assert len(equality_probes) == (3 if failure == "set" else 7)
 

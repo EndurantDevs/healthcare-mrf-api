@@ -77,6 +77,22 @@ async def test_historical_custom_is_excluded_even_without_replacement(compact_of
 
 
 @pytest.mark.asyncio
+async def test_pin_reads_scored_custom_office_and_legacy_base_together(compact_office_db):
+    fixture = compact_office_db
+    table = '"' + fixture.target.schema_name + '".entity_address_unified'
+    await fixture.connection.execute(f"ALTER TABLE {table} ADD COLUMN payer_positive_logits jsonb")
+    await fixture.connection.execute(f"UPDATE {table} SET payer_positive_logits=$1::jsonb", '{"f:TEST":1.5}')
+    async with fixture.connection.transaction():
+        relation = await pin_compact_office_sources(fixture.connection, fixture.target, fixture.offices)
+        rows = await fixture.connection.fetch(
+            f"SELECT location_key,payer_positive_logits->>'f:TEST' AS weight FROM {relation} a"
+        )
+    weight_by_location = {row["location_key"]: row["weight"] for row in rows}
+    assert weight_by_location.pop("custom-office") == "1.5"
+    assert weight_by_location and set(weight_by_location.values()) == {None}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["namespace", "shape", "origin", "collision"])
 async def test_changed_custom_identity_or_public_collision_refuses_complete_match(compact_office_db, damage):
     fixture = compact_office_db

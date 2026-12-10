@@ -4,7 +4,7 @@
 from dataclasses import dataclass, replace
 
 from process.network_address_projection import PinnedAddressSource, _identifier, _projection_columns
-from process.network_compact_layout import CompactAddressRelation
+from process.network_compact_layout import CompactAddressRelation, with_optional_address_columns
 
 
 class CompactOfficeSourceError(ValueError):
@@ -40,15 +40,18 @@ def compact_base_relation_sql(office_sources):
     return _identifier(base.schema_name) + "." + _identifier(base.table_name)
 
 
-def compact_office_relation_sql(office_sources):
-    """Render qualified names from the pinned source and candidate contributions."""
+def compact_office_relation_sql(office_sources, *, columns=()):
+    """Render the checked column order on both sides of the base/contribution union."""
     if type(office_sources) is not CompactOfficeSources:
         raise CompactOfficeSourceError("Exact compact office sources are required")
     base = compact_base_relation_sql(office_sources)
-    query = f"SELECT * FROM {base} WHERE row_origin<>'network_custom'"
+    names = ",".join(_identifier(name) for name in columns) or "*"
+    query = f"SELECT {names} FROM {base} WHERE row_origin<>'network_custom'"
     if office_sources.custom is not None:
         custom = office_sources.custom
-        query += f" UNION ALL SELECT * FROM {_identifier(custom.schema_name)}.{_identifier(custom.table_name)}"
+        query += f" UNION ALL SELECT {names} FROM {_identifier(custom.schema_name)}.{_identifier(custom.table_name)}"
+    if "payer_positive_logits" in columns:
+        query = with_optional_address_columns(query, ("payer_positive_logits",))
     return "(" + query + ")"
 
 
@@ -93,9 +96,10 @@ async def pin_compact_office_sources(connection, copy_target, office_sources):
     if "row_origin" not in {attribute["attname"] for attribute in base_shape}:
         raise CompactOfficeSourceError("Compact offices require explicit row origin")
     custom = office_sources.custom
-    if custom is not None:
-        await _pin_custom(connection, copy_target, custom, base, base_shape, office_sources.carriers)
-    return compact_office_relation_sql(office_sources)
+    if custom is None:
+        return compact_office_relation_sql(office_sources)
+    columns = await _pin_custom(connection, copy_target, custom, base, base_shape, office_sources.carriers)
+    return compact_office_relation_sql(office_sources, columns=columns)
 
 
 async def _pin_custom(connection, copy_target, custom, base_table, base_shape, carriers):
@@ -105,7 +109,15 @@ async def _pin_custom(connection, copy_target, custom, base_table, base_shape, c
     # Unprepared on purpose: a cached plan would skip the schema USAGE check this probe relies on.
     await connection.execute(f"SELECT * FROM {table} LIMIT 0")
     await _projection_columns(connection, table)
-    if await _shape(connection, table) != base_shape:
+    custom_shape = await _shape(connection, table)
+    base_shape_by_name = {row["attname"]: row for row in base_shape}
+    custom_shape_by_name = {row["attname"]: row for row in custom_shape}
+    has_payer_weights = "payer_positive_logits" in base_shape_by_name or "payer_positive_logits" in custom_shape_by_name
+    for shape in (base_shape_by_name, custom_shape_by_name):
+        weight = shape.pop("payer_positive_logits", None)
+        if weight and (weight["type_name"] != "jsonb" or weight["attnotnull"] or weight["attgenerated"]):
+            raise CompactOfficeSourceError("Custom office payer weights require a nullable jsonb column")
+    if base_shape_by_name != custom_shape_by_name:
         raise CompactOfficeSourceError("Custom office column shape differs")
     has_carriers = False
     if carriers is not None:
@@ -118,6 +130,7 @@ async def _pin_custom(connection, copy_target, custom, base_table, base_shape, c
         has_carriers,
     ):
         raise CompactOfficeSourceError("Custom contribution contains a public row or key collision")
+    return (*base_shape_by_name, "payer_positive_logits") if has_payer_weights else tuple(base_shape_by_name)
 
 
 class OfficeRepin:

@@ -15,7 +15,8 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
-from sqlalchemy import ForeignKeyConstraint, MetaData, text
+from sqlalchemy import Column, ForeignKeyConstraint, MetaData, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from api import ptg2_geo_projection as projection
@@ -517,6 +518,8 @@ async def _require_model_catalog(session, schema, relations):
         for relation in relations:
             name = relation["table_name"]
             temporary = _model_catalog_table(models_by_name[name])
+            if name == "entity_address_unified":
+                temporary.append_column(Column("payer_positive_logits", JSONB))
             await session.execute(CreateTable(temporary))
             try:
                 await _create_catalog_indexes(session, models_by_name[name], temporary, restore)
@@ -526,7 +529,12 @@ async def _require_model_catalog(session, schema, relations):
                 expected = await _model_catalog_shape(session, receipt, expected_oid, "pg_temp")
                 actual_oid = await receipt._relation_oid(session, schema, relation.get("stage_name", name))
                 actual = await _model_catalog_shape(session, receipt, actual_oid, schema)
-                _require(actual[0] == expected[0] and actual[1] == expected[1], "model constraints differ")
+                columns = expected[0]
+                if name == "entity_address_unified" and not any(
+                    col["attname"] == "payer_positive_logits" for col in actual[0]
+                ):
+                    columns = [col for col in columns if col["attname"] != "payer_positive_logits"]
+                _require(actual[0] == columns and actual[1] == expected[1], "model constraints differ")
                 _require(not (Counter(expected[2]) - Counter(actual[2])), "model indexes differ")
             except BaseException as failure:
                 try:
@@ -711,20 +719,26 @@ async def _capture_handoff(session, ctx, handoff):
     return validate_entity_address_native_handoff(handoff)
 
 
-async def _write_handoff(session, handoff):
+async def _write_handoff(session, handoff, *, payer_source_stats=None):
     schema = handoff["schema_name"]
     changed = await session.scalar(
         text(
             f"UPDATE \"{schema}\".import_run SET status='finalizing',phase_detail=CAST(:phase AS text),"
             "metrics=(COALESCE(NULLIF(metrics::jsonb,'null'::jsonb),'{}'::jsonb) "
-            "|| jsonb_build_object('address_handoff',CAST(:handoff AS jsonb)))::json,"
+            "|| jsonb_build_object('address_handoff',CAST(:handoff AS jsonb), "
+            "'payer_source_stats',CAST(:source_stats AS jsonb)))::json,"
             "progress=(progress::jsonb || jsonb_build_object('phase',CAST(:phase AS text),'message','awaiting publication'))::json,"
             "heartbeat_at=clock_timestamp(),finished_at=NULL,error=NULL "
             "WHERE run_id=:run_id AND importer='entity-address-unified' AND status='running' "
             "AND progress->>'attempt_id'=:attempt_id AND progress->>'attempt_started_at'=:attempt_started_at "
             "AND metrics->'address_handoff' IS NULL AND finished_at IS NULL RETURNING run_id"
         ),
-        {**handoff, "phase": HANDOFF_PHASE, "handoff": _json(handoff)},
+        {
+            **handoff,
+            "phase": HANDOFF_PHASE,
+            "handoff": _json(handoff),
+            "source_stats": json.dumps(payer_source_stats or [], allow_nan=False),
+        },
     )
     _require(changed == handoff["run_id"], "attempt changed during handoff")
 
@@ -769,7 +783,7 @@ async def handoff_entity_address_generation(ctx, *, schema_name, import_date, de
             async with native.db.transaction() as session:
                 await native.lock_selected_publication_dependencies(native.db, schema_name)
                 captured = await _capture_handoff(session, ctx, handoff_by_field)
-                await _write_handoff(session, captured)
+                await _write_handoff(session, captured, payer_source_stats=ctx["context"].get("payer_source_stats"))
         except Exception, asyncio.CancelledError:
             if captured is None:
                 raise
@@ -894,6 +908,7 @@ async def _require_native_attempt(session, handoff):
     _require(
         _source_contract(handoff, run["params"] or {}) == handoff["source_contract_sha256"], "source contract changed"
     )
+    return (run["metrics"] or {}).get("payer_source_stats")
 
 
 async def _receipt_inventory(session, handoff):
@@ -1013,7 +1028,7 @@ async def _publish_prepared(session, handoff, prepared, receipt, continuation):
             session, schema_name=handoff["schema_name"]
         )
         _require(_logical_authority(current.as_dict()) == _logical_authority(handoff["incumbent"]), "incumbent changed")
-        await _require_native_attempt(session, handoff)
+        prepared.context["payer_source_stats"] = await _require_native_attempt(session, handoff)
         callbacks = native.ordinary_address_receipt_callbacks(native.db, handoff["schema_name"], native._sql_literal)
         await native._run_entity_address_cutover(
             prepared.db_schema,

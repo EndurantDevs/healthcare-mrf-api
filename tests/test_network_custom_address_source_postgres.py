@@ -426,12 +426,92 @@ async def test_exact_replay_is_read_only_and_changed_recipe_rejected(custom_db):
     assert await _verify(fixture, receipt) == receipt
 
 
+async def test_named_composition_keeps_fitted_carry_on_an_older_base(custom_db):
+    from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout
+    from process.network_custom_address_source import CustomAddressSourceArguments, prepare_recipe_address_source
+    from process.registry_fhir_serving_preservation import _compact_carry_addresses
+    from tests.test_registry_fhir_serving_preservation import receipt as fhir_receipt
+
+    fixture = custom_db
+    seed = await _seed(fixture)
+    arguments = CustomAddressSourceArguments(**_arguments(fixture, seed.revision))
+    base = f'"{fixture.source_schema}".entity_address_unified'
+    async with fixture.connection.transaction(isolation="repeatable_read"):
+        await fixture.connection.execute(f"CREATE TEMP TABLE carried_office ON COMMIT DROP AS SELECT * FROM {base}")
+        await fixture.connection.execute("""ALTER TABLE carried_office ADD COLUMN payer_positive_logits jsonb;
+          UPDATE carried_office SET location_key=repeat('b',64), payer_positive_logits='{"payer": 3}'::jsonb""")
+        layout = CompactNetworkLayout(
+            CompactAddressRelation("pg_temp", "network_slice_ref"),
+            CompactAddressRelation(fixture.source_schema, fixture.base.table_name),
+            (),
+            CompactAddressRelation("pg_temp", "carried_office"),
+        )
+        logical, parameters = await _compact_carry_addresses(fixture.connection, layout, 1)
+        assert not parameters
+        assert await fixture.connection.fetchval(
+            f"SELECT payer_positive_logits IS NULL FROM {logical} office WHERE location_key=repeat('a',64)"
+        )
+        proof = SimpleNamespace(
+            address_query=f"SELECT * FROM {logical} office WHERE location_key=repeat('b',64)",
+            binding_query="""SELECT 'npi'::text AS provider_system, entity_id AS provider_id,
+                '11111111-1111-1111-1111-111111111111'::uuid AS location_id, location_key, entity_type, entity_id
+                FROM carried_office""",
+            address_arguments=(),
+            receipt=fhir_receipt(),
+        )
+        composed = await prepare_recipe_address_source(fixture.connection, fixture.base, arguments, ((), None, proof))
+        address_table = f'"{composed.address_source.schema_name}".entity_address_unified'
+        assert (
+            await fixture.connection.fetchval(
+                f"SELECT payer_positive_logits->>'payer' FROM {address_table} WHERE location_key=repeat('b',64)"
+            )
+            == "3"
+        )
+        assert not await fixture.connection.fetchval(
+            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=$1::regclass "
+            "AND attname='payer_positive_logits' AND NOT attisdropped)",
+            base,
+        )
+        assert (
+            await prepare_recipe_address_source(fixture.connection, fixture.base, arguments, ((), None, proof))
+            == composed
+        )
+        await fixture.connection.execute(
+            f"""UPDATE {address_table} SET payer_positive_logits='{{"payer": 4}}' WHERE location_key=repeat('b',64)"""
+        )
+        with pytest.raises(ValueError, match="address_version_conflict"):
+            await prepare_recipe_address_source(fixture.connection, fixture.base, arguments, ((), None, proof))
+
+
+async def test_historical_named_composition_still_verifies_without_weights(custom_db):
+    from process.network_custom_address_source import _generation
+
+    seed = await _seed(custom_db)
+    arguments = _arguments(custom_db, seed.revision)
+    composed = await _prepare(custom_db, seed.revision, arguments=arguments)
+    schema = f'"{composed.address_source.schema_name}"'
+    await custom_db.connection.execute(f"ALTER TABLE {schema}.entity_address_unified DROP COLUMN payer_positive_logits")
+    with pytest.raises(NetworkCustomAddressSourceError, match="address shape differs"):
+        await _verify(custom_db, composed)
+    legacy = replace(composed, revision=7)
+    generation = _generation(legacy)
+    legacy = replace(
+        legacy, generation_sha256=generation, address_source=replace(legacy.address_source, generation_id=generation)
+    )
+    document = await custom_db.connection.fetchval("SELECT quote_literal($1::text)", json.dumps(legacy.as_dict()))
+    await custom_db.connection.execute(f"COMMENT ON SCHEMA {schema} IS {document}")
+    assert await _verify(custom_db, legacy) == legacy
+    assert await _prepare(custom_db, seed.revision, arguments=arguments) == legacy
+
+
 async def _tampered_address_receipt(fixture, receipt, seed, tamper):
     """Apply one selected native corruption before the unchanged refusal assertion."""
     namespace = '"' + receipt.address_source.schema_name + '"'
     statements_by_tamper = {
         "comment": f"COMMENT ON SCHEMA {namespace} IS '{{}}'",
         "shape": f"ALTER TABLE {namespace}.entity_address_unified ADD COLUMN unexpected text",
+        "weight_default": f"ALTER TABLE {namespace}.entity_address_unified ALTER COLUMN payer_positive_logits SET DEFAULT '{{}}'::jsonb",
+        "manual_weights": f"UPDATE {namespace}.entity_address_unified SET payer_positive_logits='{{}}'::jsonb WHERE row_origin='network_custom'",
         "approved": f"UPDATE \"{fixture.control_schema}\".registry_approved_record SET record_json=jsonb_set(record_json,'{{display_name}}','\"Changed approved\"') WHERE record_kind='provider' AND approved_revision={seed.revision}",
     }
     if tamper.startswith("lookup_"):
@@ -489,6 +569,8 @@ async def _tampered_address_receipt(fixture, receipt, seed, tamper):
         "edition",
         "comment",
         "shape",
+        "weight_default",
+        "manual_weights",
         "approved",
         "lookup_missing",
         "lookup_shape",
@@ -517,7 +599,7 @@ async def test_exact_office_lookup_prepared_before_freeze_uses_native_index(cust
     from process.network_custom_address_source import _office_lookup_shape
 
     await _office_lookup_shape(fixture.connection, receipt.address_source.schema_name)
-    assert receipt.as_dict()["revision"] == 7
+    assert receipt.as_dict()["revision"] == 8
     plan = await fixture.connection.fetchval(
         f'''EXPLAIN(FORMAT JSON) SELECT location_key FROM "{receipt.address_source.schema_name}".entity_address_unified
         WHERE npi=$1 AND address_key=$2 AND entity_type='npi' AND entity_id=$3
@@ -1553,11 +1635,10 @@ async def test_custom_retained_binary_copy_bounds_and_full_row_parity(custom_db,
     assert all(copy_file.closed for copy_file in spools)
     assert all("OFFSET" not in query and "ORDER BY a.location_key" in query for query, _ in proxy.exports)
     address_table = '"' + receipt.address_source.schema_name + '".entity_address_unified'
-    assert await fixture.connection.fetchval(f"""SELECT NOT EXISTS(
-      (SELECT * FROM "{fixture.source_schema}".entity_address_unified WHERE row_origin<>'network_custom'
-       EXCEPT ALL SELECT * FROM {address_table} WHERE row_origin<>'network_custom') UNION ALL
-      (SELECT * FROM {address_table} WHERE row_origin<>'network_custom' EXCEPT ALL
-       SELECT * FROM "{fixture.source_schema}".entity_address_unified WHERE row_origin<>'network_custom'))""")
+    assert await fixture.connection.fetchval(f"""WITH expected AS (
+        SELECT old.*,NULL::jsonb AS payer_positive_logits FROM "{fixture.source_schema}".entity_address_unified old
+        WHERE row_origin<>'network_custom'), actual AS (SELECT * FROM {address_table} WHERE row_origin<>'network_custom')
+      SELECT NOT EXISTS((TABLE expected EXCEPT ALL TABLE actual) UNION ALL (TABLE actual EXCEPT ALL TABLE expected))""")
     assert await fixture.connection.fetchval(f"SELECT count(*) FROM {address_table}") == 6
     assert not await fixture.connection.fetchval(
         f"SELECT EXISTS(SELECT 1 FROM {address_table} WHERE location_key=$1)", "a" * 64
@@ -1702,7 +1783,7 @@ async def test_aca_carry_adds_only_new_exact_office_and_replays_readonly(aca_off
             receipt = await prepare_recipe_address_source(
                 fixture.connection, fixture.address_source, arguments, (recipes, None)
             )
-            assert receipt.aca_carry_sha256 is not None and receipt.as_dict()["revision"] == 7
+            assert receipt.aca_carry_sha256 is not None and receipt.as_dict()["revision"] == 8
             sites = await fixture.connection.fetch(
                 f'SELECT npi,address_key,row_origin,type,address_precision FROM "{target_schema}".entity_address_unified'
             )

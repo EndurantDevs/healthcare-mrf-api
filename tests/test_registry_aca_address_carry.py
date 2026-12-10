@@ -68,7 +68,7 @@ def test_aca_carry_keeps_legacy_generation_and_binds_new_logical_recipe():
     for ptg_digest in (None, "a" * 64):
         original = _mint(replace(_artifact(), ptg_carry_sha256=ptg_digest))
         added = _mint(replace(original, aca_carry_sha256="b" * 64))
-        assert added.as_dict()["revision"] == 7
+        assert added.as_dict()["revision"] == 8
         assert custom._from_document(json.dumps(added.as_dict())) == added
         assert custom._generation(added) != custom._generation(original)
         legacy = _legacy_artifact_document(ptg=ptg_digest, aca="b" * 64, generation="e" * 64)
@@ -239,6 +239,13 @@ async def test_new_rows_are_setwise_and_existing_offices_are_never_overwritten(m
     assert checked.await_args.kwargs == {"writing": False}
 
 
+@pytest.fixture
+def copy_columns(monkeypatch):
+    projection = AsyncMock(return_value='a."location_key",a."payer_positive_logits"')
+    monkeypatch.setattr(carry, "retained_address_copy_columns", projection)
+    return projection
+
+
 def _existing_address_connection():
     return SimpleNamespace(
         is_in_transaction=lambda: True,
@@ -249,13 +256,17 @@ def _existing_address_connection():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retained", [False, True])
-async def test_existing_office_copy_preserves_qualified_origin_and_bounded_set_query(recipe, retained):
+async def test_existing_office_copy_preserves_qualified_origin_and_bounded_set_query(recipe, retained, copy_columns):
     table_name = "entity_address_unified_retained_7b" if retained else "entity_address_unified"
     connection = _existing_address_connection()
     origin = CompactAddressRelation("base_fixture", table_name)
     await carry._copy_existing_offices(connection, _batch(recipe), "target_fixture", origin)
     query = connection.fetchrow.await_args.args[0]
     assert f'FROM "base_fixture"."{table_name}" address' in query
+    copy_columns.assert_awaited_once_with(
+        connection, f'SELECT * FROM "base_fixture"."{table_name}"', '"target_fixture".entity_address_unified'
+    )
+    assert 'SELECT a."location_key",a."payer_positive_logits" FROM selected a' in query
     assert "ON CONFLICT(location_key) DO NOTHING" in query
     assert "address.address_key=pairs.location_id" in query
     assert "count(*)<=5000" in query and "<=8388608" in query
@@ -264,7 +275,7 @@ async def test_existing_office_copy_preserves_qualified_origin_and_bounded_set_q
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["logical_pin", "transaction", "bounds"])
-async def test_existing_office_copy_refuses_invalid_scope_or_page_bounds(recipe, fault):
+async def test_existing_office_copy_refuses_invalid_scope_or_page_bounds(recipe, fault, copy_columns):
     origin = CompactAddressRelation("base_fixture", "entity_address_unified_retained_7b")
     connection = _existing_address_connection()
     if fault == "logical_pin":

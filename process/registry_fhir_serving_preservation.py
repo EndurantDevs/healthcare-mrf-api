@@ -12,8 +12,13 @@ from dataclasses import asdict, dataclass, replace
 from typing import NamedTuple
 from uuid import UUID, uuid4, uuid5
 
-from db.plan_release_storage import storage_identifier
-from process.network_address_projection import copy_network_address_projection_rows
+from db.plan_release_storage import storage_identifier, storage_relation
+from process.network_address_projection import (
+    NetworkAddressProjectionError,
+    copy_network_address_projection_rows,
+    retained_address_copy_columns,
+    retained_address_payload,
+)
 from process.network_approved_membership_source import pin_retained_approved_membership_source
 from process.network_approved_source_bindings import require_retained_approved_network_source_bindings
 from process.network_fhir_membership_source import PinnedFHIRMembershipSource, fhir_physical_source
@@ -814,12 +819,31 @@ def _carry_queries(predecessor, missing, raw, address_relation=None):
 
 async def _predecessor_addresses(connection, predecessor):
     """Read every named logical address, including carriers hidden by ordinary API visibility."""
-    from api.network_compact_address import compact_address_native_sql
-
     if predecessor.compact_layout is not None:
-        return compact_address_native_sql(predecessor.compact_layout, first_parameter=1, visible_membership_sql="TRUE")
+        return await _compact_carry_addresses(connection, predecessor.compact_layout, 1)
     relation = predecessor.address_relation
-    return storage_identifier(relation.schema_name) + "." + storage_identifier(relation.table_name), ()
+    return storage_relation(relation.schema_name, relation.table_name), ()
+
+
+async def _compact_carry_addresses(connection, layout, first_parameter):
+    """Keep legacy receipt shape and include fitted weights on newer named heaps."""
+    from api.network_compact_address import compact_address_native_sql
+    from db.models.entity_address_unified import EntityAddressUnified
+
+    relations = [storage_relation(heap.schema_name, heap.table_name) for heap in (layout.base, layout.custom) if heap]
+    has_weights = await connection.fetchval(
+        """SELECT bool_and(a.atttypid='pg_catalog.jsonb'::regtype AND NOT a.attnotnull AND NOT a.atthasdef
+                     AND a.attidentity='' AND a.attgenerated='') FROM unnest($1::text[]) r(name)
+           JOIN pg_attribute a ON a.attrelid=to_regclass(r.name)
+           WHERE a.attname='payer_positive_logits' AND a.attnum>0 AND NOT a.attisdropped""",
+        relations,
+    )
+    if has_weights is False:
+        _fail("address_shape")
+    columns = (*EntityAddressUnified.__table__.columns.keys(), "payer_positive_logits") if has_weights else None
+    return compact_address_native_sql(
+        layout, first_parameter=first_parameter, visible_membership_sql="TRUE", columns=columns
+    )
 
 
 async def _coverage_digest(connection, coverage):
@@ -1061,15 +1085,19 @@ async def carry_fhir_preservation_addresses(
     if await connection.fetchval(
         f"""SELECT EXISTS(SELECT FROM ({addresses}) old
       JOIN {actual_addresses} current USING(location_key)
-      WHERE to_jsonb(old)-'canonical_network_ids' IS DISTINCT FROM to_jsonb(current)-'canonical_network_ids')""",
+      WHERE {retained_address_payload("old")} IS DISTINCT FROM {retained_address_payload("current")})""",
         *arguments,
     ):
         _fail("address_version_conflict")
     if writing:
+        try:
+            projection = await retained_address_copy_columns(connection, addresses, actual_addresses)
+        except NetworkAddressProjectionError as error:
+            raise FHIRServingPreservationError("registry_fhir_serving_preservation_address_shape") from error
         await _copy_carry_address_rows(
             connection,
             target_schema,
-            f"SELECT a.* FROM (SELECT old.* FROM ({addresses}) old WHERE NOT EXISTS(SELECT FROM {target_namespace}.entity_address_unified current WHERE current.location_key=old.location_key)) a",
+            f"SELECT {projection} FROM (SELECT old.* FROM ({addresses}) old WHERE NOT EXISTS(SELECT FROM {target_namespace}.entity_address_unified current WHERE current.location_key=old.location_key)) a",
             preservation.address_arguments,
         )
         await connection.execute(
@@ -1081,8 +1109,8 @@ async def carry_fhir_preservation_addresses(
       WHERE actual.location_key IS NULL OR (expected.location_key,expected.entity_type,expected.entity_id)
         IS DISTINCT FROM (actual.location_key,actual.entity_type,actual.entity_id))
       OR EXISTS(SELECT FROM ({addresses}) expected LEFT JOIN {actual_addresses} actual USING(location_key)
-        WHERE actual.location_key IS NULL OR to_jsonb(expected)-'canonical_network_ids'
-          IS DISTINCT FROM to_jsonb(actual)-'canonical_network_ids')""",
+        WHERE actual.location_key IS NULL OR {retained_address_payload("expected")}
+          IS DISTINCT FROM {retained_address_payload("actual")})""",
         *arguments,
     ):
         _fail("address_parity")
@@ -1315,12 +1343,11 @@ async def verify_fhir_preservation_target_rows(connection, copy_target, candidat
 
     relation, arguments = None, ()
     if is_compact_candidate(candidate):
-        from api.network_compact_address import compact_address_native_sql
         from process.network_compact_dependencies import capture_compact_dependencies
 
         layout = await capture_compact_dependencies(connection, candidate, control_schema=control_schema)
-        relation, arguments = compact_address_native_sql(
-            layout, first_parameter=len(preservation.address_arguments) + 1, visible_membership_sql="TRUE"
+        relation, arguments = await _compact_carry_addresses(
+            connection, layout, len(preservation.address_arguments) + 1
         )
     await carry_fhir_preservation_addresses(
         connection,

@@ -257,7 +257,7 @@ async def test_ptg_only_alias_artifact_prepare_replay_and_authentication(alias_m
             "SELECT obj_description(to_regnamespace($1),'pg_namespace')", addresses.schema_name
         )
         receipt = custom._from_document(stored)
-        assert receipt.source_aliases and receipt.as_dict()["revision"] == 7 and receipt.ptg_carry_sha256 is not None
+        assert receipt.source_aliases and receipt.as_dict()["revision"] == 8 and receipt.ptg_carry_sha256 is not None
         async with connection.transaction(isolation="repeatable_read", readonly=True):
             assert await custom.verify_custom_address_source(connection, receipt) == receipt
             assert (

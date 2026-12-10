@@ -197,7 +197,8 @@ async def test_coverage_reads_authenticated_physical_successor_dataset_with_orig
     assert inserted.args[2] == preservation._canonical(preservation._slot(recipe))
 
 
-async def test_compact_predecessor_uses_all_logical_addresses_and_native_artifact_arguments():
+@pytest.mark.parametrize("has_weights", [None, True, False])
+async def test_compact_predecessor_uses_all_logical_addresses_and_native_artifact_arguments(has_weights):
     artifact = CompactEdgeArtifact(str(UUID(int=1)), "network_candidate_" + UUID(int=1).hex)
     layout = CompactNetworkLayout(
         CompactAddressRelation("previous", "network_slice_ref"),
@@ -205,13 +206,21 @@ async def test_compact_predecessor_uses_all_logical_addresses_and_native_artifac
         (artifact,),
         CompactAddressRelation("previous", "entity_address_unified"),
     )
-    connection = SimpleNamespace(execute=AsyncMock(), fetchval=AsyncMock())
+    connection = SimpleNamespace(execute=AsyncMock(), fetchval=AsyncMock(return_value=has_weights))
+    if has_weights is False:
+        with pytest.raises(preservation.FHIRServingPreservationError, match="address_shape"):
+            await preservation._predecessor_addresses(connection, SimpleNamespace(compact_layout=layout))
+        return
     relation, arguments = await preservation._predecessor_addresses(connection, SimpleNamespace(compact_layout=layout))
     assert arguments == (str(UUID(int=1)),) and "$1" in relation
     assert '"base"."retained_addresses"' in relation and '"previous"."entity_address_unified"' in relation
     assert "OR (TRUE)" in relation and "canonical_network_ids" in relation
     connection.execute.assert_not_awaited()
-    connection.fetchval.assert_not_awaited()
+    assert connection.fetchval.await_args.args[1] == [
+        '"base"."retained_addresses"',
+        '"previous"."entity_address_unified"',
+    ]
+    assert ("payer_positive_logits" in relation) == bool(has_weights)
     membership, bindings, addresses = preservation._carry_queries(
         SimpleNamespace(schema_name="previous"), "missing", "raw", relation
     )

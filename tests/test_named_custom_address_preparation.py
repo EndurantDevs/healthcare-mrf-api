@@ -177,8 +177,11 @@ async def test_reuse_compares_logical_recipe_and_actual_data_layout(monkeypatch,
     monkeypatch.setattr(custom, "_approved_identity", AsyncMock(return_value=summary_by_field))
     monkeypatch.setattr(custom, "verify_approved_site_sources", AsyncMock(return_value=()))
     monkeypatch.setattr(custom, "_source_alias_layout", AsyncMock(return_value=False))
-    shape = ({"name": "location_key", "type": "varchar(64)"},)
-    columns = AsyncMock(side_effect=[shape, () if damage == "columns" else shape])
+    base_columns = ({"attname": "location_key", "type": "varchar(64)"},)
+    artifact_columns = base_columns if legacy else (*base_columns, custom._PAYER_COLUMN)
+    if damage == "columns":
+        artifact_columns = artifact_columns[:-1]
+    columns = AsyncMock(side_effect=[base_columns, artifact_columns])
     monkeypatch.setattr(custom, "_source_columns", columns)
     monkeypatch.setattr(custom, "_binding_shape", AsyncMock())
     monkeypatch.setattr(custom, "_office_lookup_shape", AsyncMock())

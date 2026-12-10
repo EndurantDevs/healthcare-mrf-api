@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from uuid import UUID
 
-from process.network_address_projection import PinnedAddressSource, _identifier
+from process.network_address_projection import PinnedAddressSource, _identifier, retained_address_copy_columns
 from process.network_compact_layout import CompactAddressRelation
 from process.network_initial_source_office_bindings import _canonical_bindings, _canonical_source, _office_records
 from process.network_legacy_membership_source import ACAMembershipBatch, PinnedACAMembershipSource, _require_archive
@@ -208,6 +208,7 @@ async def _copy_existing_offices(connection, batch, target_schema, existing_sour
         raise ValueError("registry_aca_address_carry_existing_source_invalid")
     source_relation = _identifier(existing_source.schema_name) + "." + _identifier(existing_source.table_name)
     target_relation = _identifier(target_schema) + ".entity_address_unified"
+    columns = await retained_address_copy_columns(connection, f"SELECT * FROM {source_relation}", target_relation)
     summary = await connection.fetchrow(
         f"""WITH pairs AS MATERIALIZED (
           SELECT DISTINCT provider_id::bigint AS npi,location_id FROM jsonb_to_recordset($1::jsonb)
@@ -222,7 +223,7 @@ async def _copy_existing_offices(connection, batch, target_schema, existing_sour
           SELECT count(*)<=5000 AND coalesce(sum(octet_length(to_jsonb(selected)::text)),0)<=8388608 AS bounded
           FROM selected
         ), copied AS (
-          INSERT INTO {target_relation} SELECT selected.* FROM selected CROSS JOIN bounds WHERE bounds.bounded
+          INSERT INTO {target_relation} SELECT {columns} FROM selected a CROSS JOIN bounds WHERE bounds.bounded
           ON CONFLICT(location_key) DO NOTHING RETURNING 1
         ) SELECT bounded,(SELECT count(*) FROM copied) AS copied_rows FROM bounds""",
         batch.input_bytes.decode(),
@@ -238,7 +239,7 @@ async def _page(connection, batch, target_schema, *, writing, existing_source=No
             await _copy_existing_offices(connection, batch, target_schema, existing_source)
         await connection.execute(_INSERT_SQL.format(target=_identifier(target_schema)), _canonical(documents).decode())
     records = await _office_records(
-        connection, batch, PinnedAddressSource(target_schema, "entity_address_unified", "aca-carry")
+        connection, batch, PinnedAddressSource(target_schema, "entity_address_unified", "aca-carry"), carry_receipt=True
     )
     encoded, bindings, expected_bindings = await _expected_bindings(connection, records)
     if writing and await _canonical_bindings(connection, records) != expected_bindings:

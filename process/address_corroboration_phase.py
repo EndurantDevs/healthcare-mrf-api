@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +14,7 @@ from process import address_corroboration_rust_runner as payer_corroboration_rus
 from process import address_corroboration_scoring as payer_corroboration
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
+from process import entity_address_ordinary_preparation as ordinary_preparation
 from process import entity_address_preparation_admission as preparation_admission
 
 
@@ -57,7 +59,6 @@ class _CorroborationAvailability:
     archive_physical: str
     has_overlay_premise: bool
     has_eligible_col: bool
-    has_credit_table: bool
     has_source_stats_table: bool
     has_global_logit_col: bool
     has_building_key_col: bool
@@ -69,6 +70,7 @@ class _CorroborationRuntime:
     concurrency: int
     is_unlogged: bool
     corrob_table: str
+    alias_table: str
 
 
 def _evidence_keyed_cte_sql(db_schema: str, evidence_table: str, evidence_shard: int) -> str:
@@ -263,7 +265,6 @@ async def _resolve_corroboration_availability(
         and await callbacks.has_table_column(db_schema, "provider_directory_address_overlay", "premise_key"),
         has_eligible_col=has_source
         and await callbacks.has_table_column(db_schema, "provider_directory_source", "corroboration_eligible"),
-        has_credit_table=await _is_table_readable(db_schema, "npi_building_payer_credit", callbacks),
         has_source_stats_table=await _is_table_readable(db_schema, "address_corroboration_source_stats", callbacks),
         has_global_logit_col=await callbacks.has_table_column(db_schema, request.stage_table, "global_logit"),
         has_building_key_col=await callbacks.has_table_column(db_schema, request.stage_table, "building_key"),
@@ -273,8 +274,16 @@ async def _resolve_corroboration_availability(
 def _resolve_rust_binary(
     callbacks: PayerCorroborationCallbacks,
     availability: _CorroborationAvailability,
+    affected_group_table: str | None,
 ) -> Any:
-    if preparation_admission._ADMISSION.get() is not None:
+    # Partial refreshes need the published calibration. The standalone scorer fits its
+    # own sample and uses an independent writer, a file spool and session-local scratch.
+    if (
+        affected_group_table is not None
+        or preparation_admission._ADMISSION.get() is not None
+        or ordinary_preparation.current() is not None
+        or callbacks.database._transaction_binding() is not None
+    ):
         return None
     is_rust_enabled = (
         callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", True)
@@ -282,6 +291,40 @@ def _resolve_rust_binary(
         and availability.has_building_key_col
     )
     return payer_corroboration.resolve_rust_scorer_binary() if is_rust_enabled else None
+
+
+def _office_alias_query(request: PayerCorroborationRequest, availability: _CorroborationAvailability) -> str:
+    config = payer_corroboration.AliasSqlConfig(
+        overlay_table=availability.overlay_physical if availability.has_overlay else None,
+        has_overlay_premise_key=availability.has_overlay_premise,
+        has_mrf_evidence=availability.has_mrf_evidence,
+        archive_table=availability.archive_physical if availability.has_archive else None,
+        affected_group_table=request.affected_group_table,
+    )
+    return payer_corroboration.score_aliases_sql(request.db_schema, request.stage_table, config=config)
+
+
+@asynccontextmanager
+async def _office_alias_table(request, availability, runtime):
+    schema, name = request.db_schema, runtime.alias_table
+    mode = "UNLOGGED " if runtime.is_unlogged else ""
+    await preparation_admission.create_stage_sql(
+        schema,
+        name,
+        f"CREATE {mode}TABLE {schema}.{name} (npi bigint NOT NULL, legacy_key text NOT NULL, "
+        "building_key text NOT NULL, PRIMARY KEY (npi,legacy_key))",
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase="entity-address-unified creating office alias table",
+    )
+    try:
+        # Keep the national scan outside the bounded candidate-name registration transaction.
+        query = _office_alias_query(request, availability)
+        await preparation_admission.tuned_status(f"INSERT INTO {schema}.{name} (npi,legacy_key,building_key) {query}")
+        await preparation_admission.tuned_status(f"ANALYZE {schema}.{name}")
+        yield
+    finally:
+        await preparation_admission.drop_stage(schema, name)
 
 
 async def _run_rust_corroboration(
@@ -302,11 +345,9 @@ async def _run_rust_corroboration(
         has_mrf_year=availability.has_mrf_year,
         has_registry=availability.has_registry,
         has_hospital=availability.has_hospital,
-        has_credit_table=availability.has_credit_table,
-        has_source_stats_table=availability.has_source_stats_table,
+        alias_query=_office_alias_query(request, availability),
         overlay_table=availability.overlay_physical,
         affected_group_table=request.affected_group_table,
-        is_unlogged=runtime.is_unlogged,
         shards=runtime.shards,
     )
     report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
@@ -314,7 +355,10 @@ async def _run_rust_corroboration(
         request.db_schema,
         request.stage_table,
         rust_config,
+        database=callbacks.database,
     )
+    if availability.has_source_stats_table and request.affected_group_table is None:
+        request.context_by_key["payer_source_stats"] = report_by_field.get("sources") or []
     callbacks.record_phase_timing(
         request.context_by_key,
         "entity-address-unified rust v5 payer corroboration",
@@ -338,6 +382,7 @@ async def _load_corroboration_pairs(
             has_overlay_premise_key=availability.has_overlay_premise,
             affected_group_table=request.affected_group_table,
             overlay_table=availability.overlay_physical,
+            alias_table=runtime.alias_table,
         )
         await callbacks.run_sql_phase(
             payer_corroboration.load_fhir_payer_corroboration_sql(
@@ -354,17 +399,15 @@ async def _load_corroboration_pairs(
             emit_done=True,
         )
     if availability.has_mrf_evidence:
+        mrf_config = payer_corroboration.MrfCorroborationSqlConfig(
+            shards=runtime.shards,
+            has_registry_tables=availability.has_registry,
+            has_year_column=availability.has_mrf_year,
+            affected_group_table=request.affected_group_table,
+            alias_table=runtime.alias_table,
+        )
         await callbacks.run_sql_phase(
-            payer_corroboration.load_mrf_payer_corroboration_sql(
-                request.db_schema,
-                runtime.corrob_table,
-                shards=runtime.shards,
-                has_archive_table=availability.has_archive,
-                has_registry_tables=availability.has_registry,
-                has_year_column=availability.has_mrf_year,
-                affected_group_table=request.affected_group_table,
-                archive_table=availability.archive_physical,
-            ),
+            payer_corroboration.mrf_payer_evidence_insert_sql(request.db_schema, runtime.corrob_table, mrf_config),
             context=request.context_by_key,
             run_id=request.run_id,
             phase="entity-address-unified loading mrf payer corroboration",
@@ -472,6 +515,8 @@ async def _apply_corroboration_shards(
             has_source_stats_table=availability.has_source_stats_table,
             has_global_logit_column=availability.has_global_logit_col,
             has_building_key_column=availability.has_building_key_col,
+            has_payer_logits_column=True,
+            alias_table=runtime.alias_table,
             affected_group_table=request.affected_group_table,
         )
         await callbacks.run_sql_phase(
@@ -488,7 +533,7 @@ async def _apply_corroboration_shards(
             emit_start=True,
         )
 
-    if runtime.shards > 1:
+    if runtime.shards > 1 and callbacks.database._transaction_binding() is None:
         sem = asyncio.Semaphore(runtime.concurrency)
 
         async def _guarded(remainder: int) -> None:
@@ -497,7 +542,8 @@ async def _apply_corroboration_shards(
 
         await address_batches.gather(*(_guarded(i) for i in range(runtime.shards)))
     else:
-        await _apply_shard(0)
+        for remainder in range(runtime.shards):
+            await _apply_shard(remainder)
 
 
 def _build_corroboration_runtime(
@@ -523,6 +569,7 @@ def _build_corroboration_runtime(
         concurrency=concurrency,
         is_unlogged=is_unlogged,
         corrob_table=payer_corroboration.payer_corroboration_table_name(stage_table),
+        alias_table=payer_corroboration.corroboration_alias_table_name(stage_table),
     )
 
 
@@ -531,6 +578,7 @@ async def run_payer_corroboration_phase(
     callbacks: PayerCorroborationCallbacks,
 ) -> None:
     """Compute building-level cross-payer corroboration and inverse-fanout confidence scores."""
+    request.context_by_key.pop("payer_source_stats", None)
     if not callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION", True):
         return
     if not await callbacks.has_table_column(request.db_schema, request.stage_table, "distinct_payer_count"):
@@ -538,11 +586,21 @@ async def run_payer_corroboration_phase(
 
     runtime = _build_corroboration_runtime(request.stage_table, callbacks)
     availability = await _resolve_corroboration_availability(request, callbacks)
-    rust_binary = _resolve_rust_binary(callbacks, availability)
+    # The weights belong to this address snapshot, including after a partial refresh or rollback.
+    if not await callbacks.has_table_column(request.db_schema, request.stage_table, "payer_positive_logits"):
+        await preparation_admission.stage_status(
+            f"ALTER TABLE {request.db_schema}.{request.stage_table} ADD COLUMN payer_positive_logits jsonb"
+        )
+    rust_binary = _resolve_rust_binary(callbacks, availability, request.affected_group_table)
     if rust_binary is not None:
         await _run_rust_corroboration(rust_binary, request, callbacks, availability, runtime)
         return
 
+    async with _office_alias_table(request, availability, runtime):
+        await _run_sql_corroboration(request, callbacks, availability, runtime)
+
+
+async def _run_sql_corroboration(request, callbacks, availability, runtime) -> None:
     hospital_table: str | None = None
     await preparation_admission.create_stage_sql(
         request.db_schema,

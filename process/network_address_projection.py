@@ -183,6 +183,39 @@ async def _projection_columns(connection, address_table):
     return ",".join(expressions)
 
 
+async def retained_address_copy_columns(connection, source_query, target_relation):
+    """Use the destination's binary field order and fill only the known nullable addition."""
+    source = (await connection.prepare(f"SELECT * FROM ({source_query}) source LIMIT 0")).get_attributes()
+    destination = (await connection.prepare(f"SELECT * FROM {target_relation} LIMIT 0")).get_attributes()
+    source_type_by_name = {field.name: field.type.oid for field in source}
+    target_type_by_name = {field.name: field.type.oid for field in destination}
+    expected_type_by_name = dict(target_type_by_name)
+    if "payer_positive_logits" not in source_type_by_name:
+        expected_type_by_name.pop("payer_positive_logits", None)
+    if (
+        source_type_by_name != expected_type_by_name
+        or len(source_type_by_name) != len(source)
+        or len(target_type_by_name) != len(destination)
+    ):
+        raise NetworkAddressProjectionError("Retained address column types differ")
+    if any(
+        field.name == "payer_positive_logits" and (field.type.schema, field.type.name) != ("pg_catalog", "jsonb")
+        for field in destination
+    ):
+        raise NetworkAddressProjectionError("Retained address column types differ")
+    return ",".join(
+        "a." + _identifier(field.name) if field.name in source_type_by_name else "NULL::jsonb AS payer_positive_logits"
+        for field in destination
+    )
+
+
+def retained_address_payload(alias):
+    """Compare every field except the projected network array, treating absent historical weights as NULL."""
+    return (
+        f"""(('{{"payer_positive_logits":null}}'::jsonb || to_jsonb({_identifier(alias)}))-'canonical_network_ids')"""
+    )
+
+
 async def copy_network_address_projection_rows(connection, schema_name, projected_query):
     """Copy a stable location-key query with bounded adaptive native COPY pages."""
     # Import at the call site: bootstrap sources reuse the pinned source DTO above.

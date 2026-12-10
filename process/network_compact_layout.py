@@ -29,6 +29,7 @@ OPTIONAL_ADDRESS_COLUMN_DEFAULTS: tuple[tuple[str, str], ...] = (
     ("county_fips", "NULL::text"),
     ("building_key", "NULL::varchar(128)"),
     ("global_logit", "NULL::real"),
+    ("payer_positive_logits", "NULL::jsonb"),
     ("confidence_tier", "NULL::smallint"),
     ("distinct_payer_count", "0::integer"),
     ("distinct_fhir_payer_count", "0::integer"),

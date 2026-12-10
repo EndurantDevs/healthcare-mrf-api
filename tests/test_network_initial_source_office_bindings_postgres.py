@@ -309,6 +309,23 @@ async def _copy(fixture, copy_target, **changes):
     )
 
 
+async def test_carry_hash_preserves_legacy_rows_and_distinguishes_populated_weights(office_db):
+    from process.network_initial_source_office_bindings import _office_records
+
+    fixture = office_db
+    relation = f'"{fixture.address_schema}".entity_address_unified'
+    args = fixture.connection, fixture.batch, fixture.address_source
+    async with fixture.connection.transaction():
+        original = await _office_records(*args)
+        assert original
+        await fixture.connection.execute(f"ALTER TABLE {relation} ADD COLUMN payer_positive_logits jsonb")
+        assert await _office_records(*args, carry_receipt=True) == original
+        await fixture.connection.execute(f"UPDATE {relation} SET payer_positive_logits=$1::jsonb", '{"f:TEST":1.5}')
+        current = await _office_records(*args)
+        assert await _office_records(*args, carry_receipt=True) == current
+        assert {row["address_row_sha256"] for row in current}.isdisjoint(row["address_row_sha256"] for row in original)
+
+
 async def test_exact_two_units_retry_and_caller_rollback(office_db):
     fixture = office_db
     async with fixture.connection.transaction(isolation="repeatable_read"):
