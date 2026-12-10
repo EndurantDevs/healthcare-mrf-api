@@ -1,13 +1,27 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Keep a pricing worker claim and its reserved-run refusal in one owned transaction."""
+"""Validate a persisted pricing run in the transaction that claims its worker."""
 
 from contextlib import asynccontextmanager
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 
-from db.models import db
+from db.models import ImportRun, db
 from db.plan_release_storage import plan_release_schema, storage_relation
-from process.plan_pricing_admission import require_unreserved_pricing_run
+from process.plan_pricing_admission import require_pricing_admission, require_pricing_retry_lineage
+
+
+async def _read_pricing_retry_parent(run_id):
+    """Use durable request and terminal state without reconciling another run."""
+    result = await db.execute(
+        select(ImportRun.__table__).where(ImportRun.run_id == run_id, ImportRun.importer == "plan-pricing-projection")
+    )
+    return result.mappings().one_or_none()
+
+
+async def admit_pricing_request(request):
+    """Check release admission and durable ancestry before reuse or insertion."""
+    require_pricing_admission(request)
+    await require_pricing_retry_lineage(request, _read_pricing_retry_parent)
 
 
 async def pricing_driver(session):
@@ -30,5 +44,5 @@ async def pricing_worker_claim_transaction(control_task):
             control_task["run_id"],
         )
         if row is not None:
-            require_unreserved_pricing_run(dict(row))
+            require_pricing_admission(dict(row))
         yield

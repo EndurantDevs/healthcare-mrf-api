@@ -60,6 +60,7 @@ from api.control_workers import (
 from api.scoped_catalog_publisher_worker import request_cancel as request_catalog_stop
 from db.models import ImportRun, PTG2ImportRun, PTG2Snapshot, db
 from process import mrf_discovery_acquisition_guard as mrf_acquisition
+from process import plan_pricing_admission as pricing_admission
 from process.cms_npd_typed_schema import CONTROL_ADAPTER as CMS_NPD_CONTROL_ADAPTER
 from process.control_cancel import (
     _cancel_attempt_pair,
@@ -92,7 +93,6 @@ from process.live_progress import (
     read_live_progress,
 )
 from process.places_zcta_handoff import HANDOFF_FORMAT, is_protected_places_publication_enabled
-from process.plan_pricing_admission import require_unreserved_pricing_run
 from process.plan_pricing_control import (
     DELIVERY_FIELD,
     PRICING_IMPORTERS,
@@ -101,6 +101,7 @@ from process.plan_pricing_control import (
     preserve_delivery,
     require_pricing_replay,
 )
+from process.plan_pricing_control_transaction import admit_pricing_request
 from process.provider_directory_fhir_census_contract import (
     ProviderDirectoryFHIRAcquisitionStrategy,
     is_retained_pagination_reset_allowed,
@@ -3522,7 +3523,7 @@ async def _admit_import_row(
         return await _admit_npi_import_run(import_run_values_by_name)
     if importer == "massachusetts-borim-profile":
         return await _admit_massachusetts_import_run(import_run_values_by_name)
-    require_unreserved_pricing_run(import_run_values_by_name)
+    pricing_admission.require_pricing_admission(import_run_values_by_name)
     await db.execute(insert(ImportRun).values(**import_run_values_by_name))
     return None
 
@@ -3650,6 +3651,7 @@ async def create_import_run(
         "idempotency_key": idempotency_key,
         "retry_of_run_id": str(request_payload_map.get("retry_of_run_id") or "").strip() or None,
     }
+    await admit_pricing_request(pricing_request_by_field)
     if (
         idempotency_key
         and importer not in {"provider-directory-fhir", "hospital-prices"}
@@ -3658,7 +3660,7 @@ async def create_import_run(
         replayed_run = await _idempotent_import_run(importer, idempotency_key, params=normalized_params_by_name)
         if replayed_run:
             require_pricing_replay(replayed_run, pricing_request_by_field)
-            require_unreserved_pricing_run(replayed_run)
+            pricing_admission.require_pricing_admission(replayed_run)
             _validate_massachusetts_request(importer, normalized_params_by_name, replayed_run)
             return normalize_run(replayed_run), False
     if (
@@ -3670,9 +3672,9 @@ async def create_import_run(
             idempotency_key,
         )
     ):
-        require_unreserved_pricing_run(pricing_request_by_field)
         active_importer = await find_earliest_active_run_by_importer(importer)
         if active_importer:
+            pricing_admission.require_release_pricing_replay(active_importer, pricing_request_by_field)
             await recheck_collection_replay(normalized_params_by_name, active_importer)
             _validate_massachusetts_request(importer, normalized_params_by_name, active_importer)
             _validate_registry_cms_source_params(importer, normalized_params_by_name, active_importer)
@@ -3756,7 +3758,7 @@ async def create_import_run(
                     replayed_run,
                 ):
                     raise ValueError("hospital-price idempotency key belongs to a different import request")
-                require_unreserved_pricing_run(replayed_run)
+                pricing_admission.require_pricing_admission(replayed_run)
                 return normalize_run(replayed_run), False
         raise
     if importer == "nucc":

@@ -13,8 +13,7 @@ from api.plan_pricing_projection_materialize import digest_row
 from api.plan_pricing_projection_source import projection_provider_rows_for_npis
 from api.plan_pricing_projection_v3_types import _BuildState, _insert_batches
 
-
-PROVIDER_NPI_BATCH_SIZE = 5_000
+PROVIDER_NPI_BATCH_SIZE = 250
 MAX_PROVIDER_CELLS_PER_BATCH = 100_000
 MAX_PROJECTION_PROVIDER_CELLS = 8_000_000
 MAX_PROJECTION_PROVIDER_FRAGMENT_BYTES = 16 * 1024 * 1024 * 1024
@@ -27,12 +26,28 @@ _EVIDENCE_SOURCE_ID = {
 }
 _STATE_ADDRESS_FIELDS = frozenset(
     {
-        "npi", "type", "first_line", "second_line", "city", "state",
-        "postal_code", "country_code", "address_key", "location_key",
-        "address_precision", "address_sources", "source_record_ids",
-        "source_count", "multi_source_confirmed", "source_mask",
-        "address_source_mask", "location_confidence_id",
-        "geo_evidence_level", "address_provenance", "lat", "long",
+        "npi",
+        "type",
+        "first_line",
+        "second_line",
+        "city",
+        "state",
+        "postal_code",
+        "country_code",
+        "address_key",
+        "location_key",
+        "address_precision",
+        "address_sources",
+        "source_record_ids",
+        "source_count",
+        "multi_source_confirmed",
+        "source_mask",
+        "address_source_mask",
+        "location_confidence_id",
+        "geo_evidence_level",
+        "address_provenance",
+        "lat",
+        "long",
     }
 )
 _PROVENANCE_FIELDS = (
@@ -82,8 +97,7 @@ def _provider_fragment(
     return orjson.dumps(
         {
             "npi": int(provider_by_field["npi"]),
-            "provider_name": provider_by_field.get("provider_name")
-            or "TiC provider",
+            "provider_name": provider_by_field.get("provider_name") or "TiC provider",
             "entity_type_code": provider_by_field.get("entity_type_code"),
             "credential": provider_by_field.get("credential"),
             "taxonomy_code": taxonomy_codes[0] if taxonomy_codes else None,
@@ -97,18 +111,12 @@ def _provider_fragment(
 
 
 def _normalized_strings(values: Any) -> list[str]:
-    return list(
-        dict.fromkeys(
-            normalized
-            for value in values or ()
-            if (normalized := str(value).strip())
-        )
-    )
+    return list(dict.fromkeys(normalized for value in values or () if (normalized := str(value).strip())))
 
 
 def _is_string_list(value: Any) -> bool:
-    return isinstance(value, list) and bool(value) and all(
-        isinstance(item, str) and bool(item.strip()) for item in value
+    return (
+        isinstance(value, list) and bool(value) and all(isinstance(item, str) and bool(item.strip()) for item in value)
     )
 
 
@@ -116,13 +124,8 @@ def _has_valid_state_address_shape(address: Mapping[str, Any]) -> bool:
     address_key = address.get("address_key")
     return bool(
         _STATE_ADDRESS_FIELDS.issubset(address)
-        and str(address.get("type") or "")
-        in {"practice", "primary", "secondary", "site"}
-        and (
-            address_key is None
-            or isinstance(address_key, str)
-            and bool(address_key.strip())
-        )
+        and str(address.get("type") or "") in {"practice", "primary", "secondary", "site"}
+        and (address_key is None or isinstance(address_key, str) and bool(address_key.strip()))
         and str(address.get("location_key") or "")
         and type(address.get("source_count")) is int
         and address.get("source_count") > 0
@@ -182,13 +185,10 @@ def _has_valid_coordinates(address: Mapping[str, Any]) -> bool:
     try:
         lat_value = float(latitude)
         long_value = float(longitude)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return False
     return (
-        math.isfinite(lat_value)
-        and math.isfinite(long_value)
-        and -90 <= lat_value <= 90
-        and -180 <= long_value <= 180
+        math.isfinite(lat_value) and math.isfinite(long_value) and -90 <= lat_value <= 90 and -180 <= long_value <= 180
     )
 
 
@@ -199,20 +199,14 @@ def _validated_state_address(
     state: str,
 ) -> None:
     zip5 = str(provider_by_field.get("zip5") or "")
-    postal_code = "".join(
-        character
-        for character in str(address.get("postal_code") or "")
-        if character.isdigit()
-    )[:5]
+    postal_code = "".join(character for character in str(address.get("postal_code") or "") if character.isdigit())[:5]
     location_key = str(address.get("location_key") or "")
     evidence_level = str(address.get("geo_evidence_level") or "")
     admitted_source_id = _EVIDENCE_SOURCE_ID.get(evidence_level)
     provenance = address.get("address_provenance")
     complete_provenance = (
         provenance
-        if isinstance(provenance, list)
-        and provenance
-        and all(_is_complete_provenance(entry) for entry in provenance)
+        if isinstance(provenance, list) and provenance and all(_is_complete_provenance(entry) for entry in provenance)
         else ()
     )
     if (
@@ -223,16 +217,11 @@ def _validated_state_address(
         or postal_code != zip5
         or address.get("city") != provider_by_field.get("city")
         or not location_key
-        or provider_by_field.get("location_hash")
-        != f"entity_address_unified:{location_key}"
+        or provider_by_field.get("location_hash") != f"entity_address_unified:{location_key}"
         or provider_by_field.get("location_source") != "entity_address_unified"
-        or provider_by_field.get("location_confidence_code")
-        != "entity_address_unified"
+        or provider_by_field.get("location_confidence_code") != "entity_address_unified"
         or admitted_source_id is None
-        or not any(
-            _source_id(entry.get("source_id")) == admitted_source_id
-            for entry in complete_provenance
-        )
+        or not any(_source_id(entry.get("source_id")) == admitted_source_id for entry in complete_provenance)
         or not _has_valid_coordinates(address)
     ):
         raise ValueError("pricing projection provider-state address is inconsistent")
@@ -306,11 +295,7 @@ def _state_fragment(
         return None
     if type(raw_rank) is not int or raw_rank <= 0:
         raise ValueError("pricing projection provider-state rank is invalid")
-    return (
-        _provider_state_fragment(provider_by_field, taxonomy_codes)
-        if raw_rank == 1
-        else None
-    )
+    return _provider_state_fragment(provider_by_field, taxonomy_codes) if raw_rank == 1 else None
 
 
 def _materialized_provider_cell(
@@ -335,8 +320,7 @@ def _materialized_provider_cell(
     fragment_bytes = len(fragment) + len(state_fragment or b"")
     if (
         state.provider_cell_count >= MAX_PROJECTION_PROVIDER_CELLS
-        or state.provider_fragment_byte_count + fragment_bytes
-        > MAX_PROJECTION_PROVIDER_FRAGMENT_BYTES
+        or state.provider_fragment_byte_count + fragment_bytes > MAX_PROJECTION_PROVIDER_FRAGMENT_BYTES
     ):
         raise ValueError("pricing projection provider-cell bound exceeded")
     digest_row(
@@ -381,8 +365,7 @@ def _provider_cell_rows(
 ) -> list[dict[str, Any]]:
     if (
         set(providers_by_npi) - set(npi_batch)
-        or sum(map(len, providers_by_npi.values()))
-        > MAX_PROVIDER_CELLS_PER_BATCH
+        or sum(map(len, providers_by_npi.values())) > MAX_PROVIDER_CELLS_PER_BATCH
     ):
         raise ValueError("pricing projection provider-cell bound exceeded")
     provider_cell_rows: list[dict[str, Any]] = []
@@ -421,9 +404,7 @@ async def _materialize_provider_cells(
         if not npi_batch:
             break
         providers_by_npi = await provider_rows_for_npis(session, npi_batch)
-        cell_rows = provider_cell_rows(
-            projection_id, state, npi_batch, providers_by_npi
-        )
+        cell_rows = provider_cell_rows(projection_id, state, npi_batch, providers_by_npi)
         await insert_batches(
             session,
             """

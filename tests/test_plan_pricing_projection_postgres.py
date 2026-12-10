@@ -13,20 +13,23 @@ from pathlib import Path
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy import event
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.util import await_only
 
 from api import plan_pricing_projection_contract as projection_contract
+from api.plan_pricing_projection_v3_provider import MAX_PROVIDER_NPIS_PER_SET
 
 asyncpg = pytest.importorskip("asyncpg")
 
 POSTGRES_DSN_ENV = "HLTHPRT_PLAN_PRICING_PROJECTION_POSTGRES_DSN"
 TEST_DATABASE_PATTERN = re.compile(r"(?:^|[_-])test(?:[_-]|$)", re.IGNORECASE)
 MIGRATION_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "alembic"
-    / "versions"
-    / "20260825150000_plan_pricing_card_projection.py"
+    Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20260825150000_plan_pricing_card_projection.py"
 )
+
+
 def _load_projection_migration(label: str):
     module_spec = importlib.util.spec_from_file_location(
         f"plan_pricing_projection_migration_{label}",
@@ -50,13 +53,9 @@ def _migration_statements(monkeypatch, schema: str) -> list[str]:
 
 def _sqlalchemy_async_dsn(database_dsn: str) -> str:
     if database_dsn.startswith("postgresql://"):
-        return database_dsn.replace(
-            "postgresql://", "postgresql+asyncpg://", 1
-        )
+        return database_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
     if database_dsn.startswith("postgres://"):
-        return database_dsn.replace(
-            "postgres://", "postgresql+asyncpg://", 1
-        )
+        return database_dsn.replace("postgres://", "postgresql+asyncpg://", 1)
     return database_dsn
 
 
@@ -67,6 +66,7 @@ async def _run_zip_index_upgrade(
     schema: str,
 ) -> None:
     async with async_engine.connect() as async_connection:
+
         def upgrade(sync_connection):
             context = MigrationContext.configure(sync_connection)
             monkeypatch.setattr(migration, "op", Operations(context))
@@ -114,13 +114,11 @@ async def _create_interrupted_zip_index(
         """
     )
     await connection.execute(
-        f"INSERT INTO {quoted_schema}.geo_zip_lookup VALUES "
-        "('10001', 40.1, -73.1), ('10001', 40.2, -73.2)"
+        f"INSERT INTO {quoted_schema}.geo_zip_lookup VALUES ('10001', 40.1, -73.1), ('10001', 40.2, -73.2)"
     )
     with pytest.raises(asyncpg.UniqueViolationError):
         await connection.execute(
-            f'CREATE UNIQUE INDEX CONCURRENTLY "{index_name}" ON '
-            f"{quoted_schema}.geo_zip_lookup (zip_code)"
+            f'CREATE UNIQUE INDEX CONCURRENTLY "{index_name}" ON {quoted_schema}.geo_zip_lookup (zip_code)'
         )
 
 
@@ -290,12 +288,8 @@ async def test_ready_seal_serializes_against_child_writes(monkeypatch):
         for statement in _migration_statements(monkeypatch, schema):
             await admin.execute(statement)
 
-        await _assert_seal_blocks_later_child(
-            admin, dsn, schema, connections, tasks
-        )
-        await _assert_child_blocks_incorrect_seal(
-            admin, dsn, schema, connections, tasks
-        )
+        await _assert_seal_blocks_later_child(admin, dsn, schema, connections, tasks)
+        await _assert_child_blocks_incorrect_seal(admin, dsn, schema, connections, tasks)
         await _assert_direct_ready_insert_rechecks_counts(admin, schema)
     finally:
         for task in tasks:
@@ -310,9 +304,7 @@ async def test_ready_seal_serializes_against_child_writes(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "replacement_relation", ("geo_zip_lookup", "entity_address_evidence")
-)
+@pytest.mark.parametrize("replacement_relation", ("geo_zip_lookup", "entity_address_evidence"))
 async def test_provider_generation_lock_blocks_relation_replacement(
     monkeypatch,
     replacement_relation,
@@ -334,9 +326,7 @@ async def test_provider_generation_lock_blocks_relation_replacement(
     try:
         await admin.execute(f"CREATE SCHEMA {quoted_schema}")
         for relation in projection_contract.PROVIDER_RELATIONS:
-            await admin.execute(
-                f'CREATE TABLE {quoted_schema}."{relation}" (value integer)'
-            )
+            await admin.execute(f'CREATE TABLE {quoted_schema}."{relation}" (value integer)')
         monkeypatch.setattr(projection_contract, "SCHEMA", schema)
         monkeypatch.setattr(
             projection_contract.geo_projection,
@@ -349,8 +339,7 @@ async def test_provider_generation_lock_blocks_relation_replacement(
             await projection_contract.lock_provider_generation(lock_connection)
             replacement_task = asyncio.create_task(
                 replacement.execute(
-                    f"ALTER TABLE {quoted_schema}.{replacement_relation} "
-                    "ADD COLUMN replacement_marker integer"
+                    f"ALTER TABLE {quoted_schema}.{replacement_relation} ADD COLUMN replacement_marker integer"
                 )
             )
             await asyncio.sleep(0.05)
@@ -388,9 +377,7 @@ async def test_interrupted_zip_index_is_rebuilt_concurrently(monkeypatch):
             schema,
             migration.ZIP_INDEX_NAME,
         )
-        assert await _zip_index_is_valid(
-            admin, schema, migration.ZIP_INDEX_NAME
-        ) is False
+        assert await _zip_index_is_valid(admin, schema, migration.ZIP_INDEX_NAME) is False
 
         await _run_zip_index_upgrade(
             async_engine,
@@ -399,9 +386,7 @@ async def test_interrupted_zip_index_is_rebuilt_concurrently(monkeypatch):
             schema,
         )
 
-        assert await _zip_index_is_valid(
-            admin, schema, migration.ZIP_INDEX_NAME
-        ) is True
+        assert await _zip_index_is_valid(admin, schema, migration.ZIP_INDEX_NAME) is True
         index_definition = await admin.fetchval(
             "SELECT pg_get_indexdef(to_regclass($1))",
             f"{schema}.{migration.ZIP_INDEX_NAME}",
@@ -430,10 +415,7 @@ async def test_zip_index_skips_relation_without_required_columns(monkeypatch):
     async_engine = create_async_engine(_sqlalchemy_async_dsn(dsn))
     try:
         await admin.execute(f"CREATE SCHEMA {quoted_schema}")
-        await admin.execute(
-            f"CREATE TABLE {quoted_schema}.geo_zip_lookup "
-            "(zip_code varchar(5) NOT NULL)"
-        )
+        await admin.execute(f"CREATE TABLE {quoted_schema}.geo_zip_lookup (zip_code varchar(5) NOT NULL)")
 
         await _run_zip_index_upgrade(
             async_engine,
@@ -442,10 +424,111 @@ async def test_zip_index_skips_relation_without_required_columns(monkeypatch):
             schema,
         )
 
-        assert await _zip_index_is_valid(
-            admin, schema, migration.ZIP_INDEX_NAME
-        ) is None
+        assert await _zip_index_is_valid(admin, schema, migration.ZIP_INDEX_NAME) is None
     finally:
         await async_engine.dispose()
         await admin.execute(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
+        await admin.close()
+
+
+def _membership_migration():
+    path = MIGRATION_PATH.with_name("20261210030000_pricing_membership_bound.py")
+    spec = importlib.util.spec_from_file_location("pricing_membership_migration", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    return migration
+
+
+async def _apply_membership_migration(engine, monkeypatch, migration, operation):
+    async with engine.connect() as connection:
+
+        def apply(sync_connection):
+            context = MigrationContext.configure(sync_connection)
+            monkeypatch.setattr(migration, "op", Operations(context))
+            with context.begin_transaction():
+                operation()
+
+        await connection.run_sync(apply)
+
+
+async def _check_incomplete_membership_upgrade(admin, engine, monkeypatch, migration, table):
+    constraint = "plan_pricing_rate_profile_membership_ck"
+    await admin.execute(f"ALTER TABLE {table} DROP CONSTRAINT {constraint}")
+    await admin.execute(f"INSERT INTO {table} VALUES ($1)", MAX_PROVIDER_NPIS_PER_SET + 1)
+    await admin.execute(
+        f"ALTER TABLE {table} ADD CONSTRAINT {constraint} "
+        f"CHECK (membership_count BETWEEN 1 AND {MAX_PROVIDER_NPIS_PER_SET}) NOT VALID"
+    )
+    async with admin.transaction():
+        await admin.fetchval(f"SELECT count(*) FROM {table}")
+        with pytest.raises(DBAPIError) as invalid:
+            await _apply_membership_migration(engine, monkeypatch, migration, migration.upgrade)
+        assert invalid.value.orig.sqlstate == "23514"
+    await admin.execute(f"DELETE FROM {table} WHERE membership_count > $1", MAX_PROVIDER_NPIS_PER_SET)
+    async with admin.transaction():
+        await admin.fetchval(f"SELECT count(*) FROM {table}")
+        await _apply_membership_migration(engine, monkeypatch, migration, migration.upgrade)
+    assert await admin.fetchval(
+        "SELECT convalidated FROM pg_constraint WHERE conrelid = $1::regclass AND conname = $2", table, constraint
+    )
+
+
+@pytest.mark.asyncio
+async def test_rate_profile_membership_upgrade_preserves_readers(monkeypatch):
+    dsn = os.getenv(POSTGRES_DSN_ENV)
+    if not dsn:
+        pytest.skip(f"set {POSTGRES_DSN_ENV} for the PostgreSQL proof")
+    admin = await asyncpg.connect(dsn)
+    schema = f"pricing_membership_{uuid.uuid4().hex[:12]}"
+    table = f"{schema}.plan_pricing_rate_profile"
+    engine = create_async_engine(_sqlalchemy_async_dsn(dsn))
+    migration = _membership_migration()
+    reader = admin.transaction()
+    reader_started = asyncio.Event()
+    is_schema_created = False
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def enter_reader(_conn, _cursor, statement, _params, _ctx, _many):
+        if " VALIDATE CONSTRAINT " in statement and not reader_started.is_set():
+            await_only(reader.start())
+            await_only(admin.execute("SET LOCAL statement_timeout='500ms'"))
+            await_only(admin.fetchval(f"SELECT count(*) FROM {table}"))
+            reader_started.set()
+
+    try:
+        assert TEST_DATABASE_PATTERN.search(await admin.fetchval("SELECT current_database()"))
+        monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema)
+        await admin.execute(f"CREATE SCHEMA {schema}")
+        is_schema_created = True
+        await admin.execute(
+            f"CREATE TABLE {table} (membership_count int NOT NULL CONSTRAINT "
+            "plan_pricing_rate_profile_membership_ck CHECK (membership_count BETWEEN 1 AND 16384))"
+        )
+        async with admin.transaction():
+            await admin.fetchval(f"SELECT count(*) FROM {table}")
+            with pytest.raises(DBAPIError) as busy:
+                await _apply_membership_migration(engine, monkeypatch, migration, migration.upgrade)
+            assert busy.value.orig.sqlstate == "55P03"
+        await _apply_membership_migration(engine, monkeypatch, migration, migration.upgrade)
+        assert reader_started.is_set()
+        await _apply_membership_migration(engine, monkeypatch, migration, migration.upgrade)
+        await reader.rollback()
+        await _check_incomplete_membership_upgrade(admin, engine, monkeypatch, migration, table)
+        await admin.execute(f"INSERT INTO {table} VALUES ($1)", MAX_PROVIDER_NPIS_PER_SET)
+        with pytest.raises(asyncpg.CheckViolationError):
+            await admin.execute(f"INSERT INTO {table} VALUES ($1)", MAX_PROVIDER_NPIS_PER_SET + 1)
+        with pytest.raises(DBAPIError) as too_large:
+            await _apply_membership_migration(engine, monkeypatch, migration, migration.downgrade)
+        assert too_large.value.orig.sqlstate == "23514"
+        assert await admin.fetchval(f"SELECT membership_count FROM {table}") == MAX_PROVIDER_NPIS_PER_SET
+        await admin.execute(f"DELETE FROM {table}")
+        await _apply_membership_migration(engine, monkeypatch, migration, migration.downgrade)
+        with pytest.raises(asyncpg.CheckViolationError):
+            await admin.execute(f"INSERT INTO {table} VALUES (16385)")
+    finally:
+        await engine.dispose()
+        if admin.is_in_transaction():
+            await admin.execute("ROLLBACK")
+        if is_schema_created:
+            await admin.execute(f"DROP SCHEMA {schema} CASCADE")
         await admin.close()

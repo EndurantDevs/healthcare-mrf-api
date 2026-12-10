@@ -29,9 +29,10 @@ def _migration(revision=REVISION):
     return migration
 
 
-_INVENTORY_HEAD = "20261210020000_ptg_code_dict_and_storage_external"
+_INVENTORY_HEAD = "20261210030000_pricing_membership_bound"
 _INVENTORY_HEAD_LINEAGE_PAIRS = (
-    (_INVENTORY_HEAD, "20261210013000_ptg_v4_pack_only_finalizer_targets"),
+    (_INVENTORY_HEAD, "20261210020000_ptg_code_dict_and_storage_external"),
+    ("20261210020000_ptg_code_dict_and_storage_external", "20261210013000_ptg_v4_pack_only_finalizer_targets"),
     ("20261210013000_ptg_v4_pack_only_finalizer_targets", "20261210010000_serving_read_path_concurrent_indexes"),
     ("20261210010000_serving_read_path_concurrent_indexes", "20261209173000_refresh_serving_zip5_visibility"),
     ("20261209173000_refresh_serving_zip5_visibility", "20261209140000_plain_serving_zip5_npi_index"),
@@ -366,7 +367,7 @@ def test_native_fixture_head_checks_preserve_history_without_database_work():
     from tests.test_provider_directory_profile_capacity_adoption_postgres import _assert_registry_migration_lineage
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert _assert_registry_migration_lineage() == {"20261210020000_ptg_code_dict_and_storage_external"}
+    assert _assert_registry_migration_lineage() == {"20261210030000_pricing_membership_bound"}
     assert _assert_address_migration_chain(script) is None
 
 

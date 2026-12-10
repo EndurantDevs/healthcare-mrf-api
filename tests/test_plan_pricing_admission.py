@@ -1,7 +1,9 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Reserved release pricing runs stay refused; no deployment configures a managed control schema."""
+"""Release pricing admission, replay, and worker claim contracts."""
 
+import json
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -11,6 +13,8 @@ from sanic import Sanic
 
 from api import control, control_imports
 from db.models import db
+from process import plan_pricing_admission as admission
+from process.plan_pricing_control import pricing_control_digest
 from process.plan_pricing_control_transaction import pricing_worker_claim_transaction
 from tests.test_plan_pricing_idempotency import _durable_import_request
 
@@ -197,3 +201,120 @@ async def test_ordinary_get_keeps_original_service(monkeypatch):
     )
     assert returned.status == 200 and returned.json == {"run_id": "ordinary"}
     service.assert_awaited_once_with("ordinary")
+
+
+@pytest.fixture
+def calibrated_release(monkeypatch):
+    limits_by_field = {
+        "code_membership_probes": 3,
+        "projection_membership_probes": 7,
+        "code_member_cells": 2,
+        "projection_member_cells": 5,
+    }
+    monkeypatch.setenv(admission.WORK_LIMITS_SETTING, json.dumps(limits_by_field))
+    return {
+        **_durable_import_request("plan-pricing-projection", "reserved-root"),
+        "engine": control_imports.ENGINE_NAME,
+        "node_id": control_imports.os.getenv("HLTHPRT_IMPORT_NODE_ID"),
+        "triggered_by": "release",
+        "idempotency_key": RESERVED,
+        "status": "failed",
+    }
+
+
+@pytest.mark.asyncio
+async def test_calibrated_release_admits_insert_replay_and_claim(monkeypatch, calibrated_release):
+    from api.plan_pricing_projection_v3_types import _BuildState
+    from api.plan_pricing_projection_v3_work import _work_limits
+
+    run = calibrated_release
+    events = _database(monkeypatch, run)
+    monkeypatch.setattr(db, "execute", AsyncMock())
+    await control_imports._admit_import_row("plan-pricing-projection", run, is_ptg_source_file_admission=False)
+    db.execute.assert_awaited_once()
+    monkeypatch.setattr(control_imports, "find_importer_run_by_idempotency_key", AsyncMock(return_value=run))
+    replay, created = await control_imports.create_import_run(run)
+    assert not created and replay["run_id"] == run["run_id"]
+    async with pricing_worker_claim_transaction(run):
+        events.append("claim")
+    assert events == ["begin", "claim", "commit"]
+    limits = _work_limits(_BuildState(sha256()))
+    assert (
+        limits.code_membership_probes,
+        limits.projection_membership_probes,
+        limits.code_member_cells,
+        limits.projection_member_cells,
+    ) == (3, 7, 2, 5)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"triggered_by": "api"},
+        {"idempotency_key": "plan-pricing-projection:invalid"},
+        {"retry_of_run_id": "unrelated"},
+        {"idempotency_key": "plan-pricing-projection-retry:" + "f" * 64},
+    ],
+)
+def test_calibrated_release_refuses_malformed_reserved_identity(calibrated_release, changes):
+    with pytest.raises(ValueError, match="release_key_invalid"):
+        admission.require_pricing_admission({**calibrated_release, **changes})
+
+
+@pytest.mark.parametrize("value", ["{}", "[]", "0", "x", '{"code_membership_probes": 10}'])
+def test_incomplete_work_limits_fail_closed(monkeypatch, calibrated_release, value):
+    monkeypatch.setenv(admission.WORK_LIMITS_SETTING, value)
+    with pytest.raises(ValueError, match="limits are invalid"):
+        admission.require_pricing_admission(calibrated_release)
+
+
+def test_work_limits_require_room_for_the_overflow_probe(monkeypatch, calibrated_release):
+    limits_by_field = dict.fromkeys(admission._LIMIT_FIELDS, 2**63 - 1)
+    monkeypatch.setenv(admission.WORK_LIMITS_SETTING, json.dumps(limits_by_field))
+    with pytest.raises(ValueError, match="limits are invalid"):
+        admission.require_pricing_admission(calibrated_release)
+
+
+def _retry_of(root, parent):
+    key = "plan-pricing-projection-retry:" + pricing_control_digest(
+        {"admission_key": root["idempotency_key"], "retry_of_run_id": parent["run_id"]},
+        domain="plan_pricing_projection_retry_v1",
+    )
+    return {**root, "run_id": parent["run_id"] + "-retry", "idempotency_key": key, "retry_of_run_id": parent["run_id"]}
+
+
+@pytest.mark.asyncio
+async def test_calibrated_release_validates_terminal_retry_lineage(calibrated_release):
+    root = calibrated_release
+    first = _retry_of(root, root)
+    second = _retry_of(root, first)
+    rows_by_id = {run["run_id"]: run for run in (root, first, second)}
+    get_run = AsyncMock(side_effect=rows_by_id.get)
+    await admission.require_pricing_retry_lineage(second, get_run)
+    with pytest.raises(ValueError, match="retry_key_invalid"):
+        await admission.require_pricing_retry_lineage({**second, "idempotency_key": first["idempotency_key"]}, get_run)
+    with pytest.raises(ValueError, match="different request"):
+        await admission.require_pricing_retry_lineage({**second, "params": {}}, get_run)
+    with pytest.raises(ValueError, match="retry_lineage_invalid"):
+        await admission.require_pricing_retry_lineage(_retry_of(root, second), get_run)
+    first["status"] = "running"
+    with pytest.raises(ValueError, match="retry_parent_not_terminal"):
+        await admission.require_pricing_retry_lineage(second, get_run)
+
+
+@pytest.mark.asyncio
+async def test_release_retry_reads_durable_parent_without_reconciliation(monkeypatch, calibrated_release):
+    parent = calibrated_release
+    child = _retry_of(parent, parent)
+    result = Mock()
+    result.mappings.return_value.one_or_none.return_value = parent
+    read = AsyncMock(return_value=result)
+    monkeypatch.setattr(db, "execute", read)
+    monkeypatch.setattr(
+        control_imports, "get_import_run", AsyncMock(side_effect=AssertionError("unexpected reconciliation"))
+    )
+    monkeypatch.setattr(control_imports, "find_importer_run_by_idempotency_key", AsyncMock(return_value=child))
+    replay, created = await control_imports.create_import_run(child)
+    assert not created and replay["run_id"] == child["run_id"]
+    read.assert_awaited_once()
+    assert parent["run_id"] in read.await_args.args[0].compile().params.values()
