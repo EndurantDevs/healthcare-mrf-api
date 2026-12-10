@@ -1,4 +1,4 @@
-//! V5 cross-payer building-level address corroboration and echo-guarded
+//! Cross-payer building-level address corroboration and echo-guarded
 //! Empirical-Bayes (Dawid-Skene) log-odds scoring engine.
 //!
 //! Shared between the streaming `address_corroboration_score` CLI binary and
@@ -7,20 +7,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub const SCORING_VERSION: u32 = 5;
+pub const SCORING_VERSION: u32 = 6;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
 pub const DEFAULT_HIGH_RECALL_THRESHOLD: i16 = 10;
 pub const DEFAULT_STRICT_THRESHOLD: i16 = 85;
 
-// Centered logit bias so address_score = 45 is the calibrated balanced cutpoint.
-pub const V5_LOGIT_BIAS: f64 = -0.72;
-pub const ALPHA_FHIR_POS: f64 = 0.65;
-pub const ALPHA_FHIR_NEG: f64 = 0.24;
-pub const ALPHA_MRF_POS: f64 = 0.42;
-pub const ALPHA_MRF_NEG: f64 = 0.14;
+// A source's fitted evidence counts in full, for a listing and for silence, so
+// this bias puts address_score = 45 at one unit of net evidence.
+pub const V5_LOGIT_BIAS: f64 = -1.20;
 pub const FANOUT_EXP: f64 = 0.50;
+// An office this far below the provider's best office stays under the default cut.
+pub const BEST_OFFICE_MARGIN: f64 = 1.5;
+// Highest logit that still rounds to address_score = 44.
+pub const BELOW_DEFAULT_LOGIT: f64 = -0.2412;
 
 pub const W_CMS_DOCTORS: f64 = 1.35;
 pub const W_CMS_DOCTORS_ABSENT: f64 = -0.30;
@@ -536,26 +537,6 @@ impl SourceReliability {
             llr_neg,
         }
     }
-
-    #[inline]
-    pub fn pos_logit(&self, channel: u8, n_locs: u32) -> f64 {
-        let alpha = if channel == b'f' {
-            ALPHA_FHIR_POS
-        } else {
-            ALPHA_MRF_POS
-        };
-        alpha * self.llr_pos * per_npi_fanout_credit(n_locs)
-    }
-
-    #[inline]
-    pub fn neg_logit(&self, channel: u8) -> f64 {
-        let alpha = if channel == b'f' {
-            ALPHA_FHIR_NEG
-        } else {
-            ALPHA_MRF_NEG
-        };
-        alpha * self.llr_neg
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1038,6 +1019,25 @@ pub fn compute_building_global_logit(input: &BuildingScoreInput) -> f64 {
     z.clamp(-LOGIT_CLAMP, LOGIT_CLAMP)
 }
 
+/// Hold an office well below the provider's best office under the default cut.
+#[inline]
+pub fn cap_below_best_office(logit: f64, best_logit: f64) -> f64 {
+    if logit < best_logit - BEST_OFFICE_MARGIN {
+        logit.min(BELOW_DEFAULT_LOGIT)
+    } else {
+        logit
+    }
+}
+
+/// Best logit among offices that have a street-precision row. An office known only at
+/// city or unknown precision is published at 10 or 0, so it must not set the bar.
+pub fn best_street_office_logit(offices: impl Iterator<Item = (f64, bool)>) -> f64 {
+    offices
+        .filter(|(_, has_street_row)| *has_street_row)
+        .map(|(logit, _)| logit)
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
 /// Compute exact O(1) leave-one-payer-out score from persisted `global_logit`
 /// when `self_pos_logit` is listed at this building.
 pub fn compute_loo_logit(
@@ -1160,7 +1160,7 @@ mod tests {
         let aetna = SourceReliability::from_pq(0.82, 0.22, 2.06, 1000);
         let cigna = SourceReliability::from_pq(0.83, 0.35, 2.84, 1000);
 
-        let total_neg = uhc.neg_logit(b'f') + aetna.neg_logit(b'f') + cigna.neg_logit(b'f');
+        let total_neg = uhc.llr_neg + aetna.llr_neg + cigna.llr_neg;
         let z_global = compute_building_global_logit(&BuildingScoreInput {
             has_cms_doctors: true,
             has_nppes_primary: false,
@@ -1171,8 +1171,8 @@ mod tests {
             is_distance_anchor: false,
             moved_out_of_state: false,
             npi_total_absence_logit: total_neg,
-            present_fhir_pos_sum: uhc.pos_logit(b'f', 1) + aetna.pos_logit(b'f', 2),
-            present_fhir_neg_sum: uhc.neg_logit(b'f') + aetna.neg_logit(b'f'),
+            present_fhir_pos_sum: uhc.llr_pos + aetna.llr_pos,
+            present_fhir_neg_sum: uhc.llr_neg + aetna.llr_neg,
             present_mrf_pos_sum: 0.0,
             present_mrf_neg_sum: 0.0,
             distinct_fhir_count: 2,
@@ -1188,17 +1188,46 @@ mod tests {
             distance_to_anchor_miles: Some(4.5),
             is_distance_anchor: false,
             moved_out_of_state: false,
-            npi_total_absence_logit: aetna.neg_logit(b'f') + cigna.neg_logit(b'f'),
-            present_fhir_pos_sum: aetna.pos_logit(b'f', 2),
-            present_fhir_neg_sum: aetna.neg_logit(b'f'),
+            npi_total_absence_logit: aetna.llr_neg + cigna.llr_neg,
+            present_fhir_pos_sum: aetna.llr_pos,
+            present_fhir_neg_sum: aetna.llr_neg,
             present_mrf_pos_sum: 0.0,
             present_mrf_neg_sum: 0.0,
             distinct_fhir_count: 1,
             distinct_mrf_only_count: 0,
         });
 
-        let z_sub = compute_loo_logit(z_global, uhc.pos_logit(b'f', 1), false, 0.0);
+        let z_sub = compute_loo_logit(z_global, uhc.llr_pos, false, 0.0);
         assert!((z_direct_no_uhc - z_sub).abs() < 1e-12);
+    }
+
+    #[test]
+    fn office_far_below_the_best_office_stays_under_the_default_cut() {
+        assert_eq!(score_from_logit(V5_LOGIT_BIAS + 1.0), 45);
+        assert_eq!(cap_below_best_office(2.0, 3.0), 2.0);
+        assert_eq!(score_from_logit(cap_below_best_office(1.0, 3.0)), 44);
+        assert_eq!(cap_below_best_office(-4.0, 3.0), -4.0);
+    }
+
+    #[test]
+    fn office_without_a_street_row_does_not_set_the_best_office() {
+        let city_only_primary = (2.33, false);
+        let street_office = (0.53, true);
+        let best = best_street_office_logit([city_only_primary, street_office].into_iter());
+        assert_eq!(cap_below_best_office(street_office.0, best), 0.53);
+        let best_with_street_primary =
+            best_street_office_logit([(2.33, true), street_office].into_iter());
+        assert_eq!(
+            score_from_logit(cap_below_best_office(
+                street_office.0,
+                best_with_street_primary
+            )),
+            44
+        );
+        assert_eq!(
+            cap_below_best_office(0.53, best_street_office_logit(std::iter::empty())),
+            0.53
+        );
     }
 
     #[test]

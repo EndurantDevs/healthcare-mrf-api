@@ -20,10 +20,10 @@ use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
 
 use ptg2_scanner::address_corroboration::{
-    cluster_clone_sources, compute_building_global_logit, detect_high_rho_pairs,
-    finalize_row_score, fit_dawid_skene_em, haversine_miles, normalize_building_key,
-    normalize_payer_parent_key, per_npi_fanout_credit, BuildingScoreInput, EmBuildingSample,
-    EmModel, EmNpiSample, SourceReliability, SCORING_VERSION,
+    best_street_office_logit, cap_below_best_office, cluster_clone_sources,
+    compute_building_global_logit, detect_high_rho_pairs, finalize_row_score, fit_dawid_skene_em,
+    haversine_miles, normalize_building_key, normalize_payer_parent_key, per_npi_fanout_credit,
+    BuildingScoreInput, EmBuildingSample, EmModel, EmNpiSample, SourceReliability, SCORING_VERSION,
 };
 
 const COPY_PROTOCOL: &str = "address-corroboration/2";
@@ -1243,6 +1243,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     has_doc: bool,
                     has_pri: bool,
                     has_recent_pri: bool,
+                    has_street_row: bool,
                     state: [u8; 2],
                     geo: Option<(f64, f64)>,
                 }
@@ -1259,6 +1260,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut has_doc = false;
                     let mut has_pri = false;
                     let mut has_recent_pri = false;
+                    let mut has_street_row = false;
                     let mut state = [0u8; 2];
                     let mut geo = None;
                     let mut any_non_mail = false;
@@ -1275,6 +1277,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             if (r.flags & FLAG_IS_RECENT_PRI) != 0 {
                                 has_recent_pri = true;
+                            }
+                            if (r.flags & (FLAG_PREC_UNKNOWN | FLAG_PREC_CITY_ZIP)) == 0 {
+                                has_street_row = true;
                             }
                             if state == [0, 0] && r.state != [0, 0] {
                                 state = r.state;
@@ -1307,6 +1312,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             has_doc,
                             has_pri,
                             has_recent_pri,
+                            has_street_row,
                             state,
                             geo,
                         });
@@ -1334,7 +1340,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .get(&pid)
                         .copied()
                         .unwrap_or_else(SourceReliability::default_fhir);
-                    total_absence += rel.neg_logit(b'f');
+                    total_absence += rel.llr_neg;
                 }
                 for &pid in mrf_nlocs.keys() {
                     let rel = em
@@ -1342,7 +1348,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .get(&pid)
                         .copied()
                         .unwrap_or_else(SourceReliability::default_mrf);
-                    total_absence += rel.neg_logit(b'm');
+                    total_absence += rel.llr_neg;
                 }
 
                 // Per-building payer sums indexed parallel to bmetas (bmetas sorted by bh!).
@@ -1373,21 +1379,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let nl = fhir_nlocs[&p.parent_id];
                         let rel = em.fhir.get(&p.parent_id).copied()
                             .unwrap_or_else(SourceReliability::default_fhir);
-                        let pos = rel.pos_logit(b'f', nl);
+                        let pos = rel.llr_pos;
                         agg.f_cnt += 1;
                         agg.f_cred += per_npi_fanout_credit(nl);
                         agg.f_pos += pos;
-                        agg.f_neg += rel.neg_logit(b'f');
+                        agg.f_neg += rel.llr_neg;
                         (nl, pos)
                     } else {
                         let nl = mrf_nlocs[&p.parent_id];
                         let rel = em.mrf.get(&p.parent_id).copied()
                             .unwrap_or_else(SourceReliability::default_mrf);
-                        let pos = rel.pos_logit(b'm', nl);
+                        let pos = rel.llr_pos;
                         agg.m_cnt += 1;
                         agg.m_cred += per_npi_fanout_credit(nl);
                         agg.m_pos += pos;
-                        agg.m_neg += rel.neg_logit(b'm');
+                        agg.m_neg += rel.llr_neg;
                         (nl, pos)
                     };
                     agg.min_nlocs = if agg.min_nlocs == 0 { nl } else { agg.min_nlocs.min(nl) };
@@ -1462,6 +1468,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         distinct_fhir_count: agg.f_cnt,
                         distinct_mrf_only_count: agg.m_cnt,
                     });
+                }
+                let best_logit = best_street_office_logit(
+                    b_logits.iter().copied().zip(bmetas.iter().map(|bm| bm.has_street_row)),
+                );
+                for logit in &mut b_logits {
+                    *logit = cap_below_best_office(*logit, best_logit);
                 }
 
                 // Emit one COPY TSV line per stage row (including explicit reset on type='mail').

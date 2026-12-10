@@ -113,7 +113,7 @@ def test_exact_additive_loo_matches_direct_recomputation():
     )
     sub_logit = scoring.compute_loo_logit(
         glob.global_logit,
-        reliability_by_parent["UNITEDHEALTH_GROUP"].pos_logit("f", 1),
+        reliability_by_parent["UNITEDHEALTH_GROUP"].llr_pos,
     )
     assert abs(sub_logit - direct_loo.global_logit) < 1e-4
     assert scoring.score_from_logit(sub_logit) == direct_loo.score
@@ -136,10 +136,45 @@ def test_exact_additive_loo_matches_direct_recomputation():
     )
     solo_sub = scoring.compute_loo_logit(
         solo_glob.global_logit,
-        reliability_by_parent["CIGNA_GROUP"].pos_logit("f", 2),
+        reliability_by_parent["CIGNA_GROUP"].llr_pos,
         becomes_zero_evidence=True,
     )
     assert abs(solo_sub - solo_loo.global_logit) < 1e-4
+
+
+def test_listing_and_silence_count_in_full():
+    reliability = scoring.SourceReliability(p=0.8, q=0.2)
+    options = scoring.CorroborationScoreOptions(
+        npi_all_fhir_parents={"PAYER_ONE"}, fhir_reliability={"PAYER_ONE": reliability}
+    )
+    listed = scoring.score_address_corroboration(fhir_parent_n_locs={"PAYER_ONE": 3}, options=options)
+    silent = scoring.score_address_corroboration(
+        fhir_parent_n_locs={}, anchor=scoring.AnchorEvidence(has_cms_doctors=True), options=options
+    )
+    assert listed.global_logit == pytest.approx(scoring.V5_LOGIT_BIAS + reliability.llr_pos, abs=1e-5)
+    assert silent.global_logit == pytest.approx(
+        scoring.V5_LOGIT_BIAS + reliability.llr_neg + scoring.W_CMS_DOCTORS, abs=1e-5
+    )
+
+
+def test_office_far_below_the_best_office_stays_under_the_default_cut():
+    assert scoring.score_from_logit(scoring.V5_LOGIT_BIAS + 1.0) == 45
+    assert scoring.cap_below_best_office(2.0, 3.0) == 2.0
+    assert scoring.score_from_logit(scoring.cap_below_best_office(1.0, 3.0)) == 44
+    assert scoring.cap_below_best_office(-4.0, 3.0) == -4.0
+    reliability_by_parent = {"PAYER_ONE": scoring.SourceReliability(p=0.8, q=0.2)}
+    alone = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"PAYER_ONE": 1},
+        options=scoring.CorroborationScoreOptions(fhir_reliability=reliability_by_parent),
+    )
+    beside_a_better_office = scoring.score_address_corroboration(
+        fhir_parent_n_locs={"PAYER_ONE": 1},
+        options=scoring.CorroborationScoreOptions(
+            fhir_reliability=reliability_by_parent, npi_best_logit=alone.global_logit + 2.0
+        ),
+    )
+    assert alone.score >= 45
+    assert beside_a_better_office.score == 44
 
 
 def test_continuous_geo_distance_and_oos_fallback():
@@ -237,6 +272,8 @@ def test_sql_builders_include_all_v5_dedup_fixes():
     assert "is_mail" in shard_sql
     assert "global_logit" in shard_sql
     assert "building_key" in shard_sql
+    assert "MAX(br.raw_logit) FILTER (WHERE br.has_street_row) OVER (PARTITION BY br.npi)" in shard_sql
+    assert "- 1.5000" in shard_sql
     assert "sr.is_mail" not in shard_sql.split("UPDATE mrf.stage_t", 1)[1]
 
 
@@ -477,6 +514,13 @@ def _assert_rust_python_parity(
     assert abs(float(rows_by_key["lk_stale"][9]) - py_stale.global_logit) < 1e-3
     assert int(rows_by_key["lk_stale"][10]) == py_stale.score
     _assert_rust_credit_rows(credits_out, rows_by_key)
+
+
+def test_scores_from_a_scorer_built_for_another_formula_are_refused():
+    rust_runner._require_scoring_version({"scoring_version": scoring.SCORING_VERSION}, Path("scorer"))
+    for stale_report in ({"scoring_version": scoring.SCORING_VERSION - 1}, {}):
+        with pytest.raises(RuntimeError, match=f"expected {scoring.SCORING_VERSION}. Rebuild the Rust scorer"):
+            rust_runner._require_scoring_version(stale_report, Path("scorer"))
 
 
 @pytest.mark.asyncio
