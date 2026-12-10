@@ -19,6 +19,13 @@ counts. The reviewed NPI identities can supply canonical display names or
 confirm the entity type. The parser compares actual exclusions with the review
 before it emits memberships and preserves the plan's original site scope.
 
+The Alliance demographics file names no network. Its crosswalk needs one entry
+for every active, publishable listing: either the exact network code supported
+by publisher evidence for that listing, or an empty code that excludes it. Do
+not infer a Premier tier from an in-network file whose provider list is the same
+for every network. `NOPUBLISH` applies to one listing, so a practitioner can be
+hidden at some sites only. Exclude a listing whose rows disagree on that flag.
+
 The CSV requires `network_id`, `provider_type`, `npi`, `site_id`,
 `address_line1`, `city`, `state`, and `postal_code`. Practitioners need
 `first_name` and `last_name`, and facilities need `organization_name`.

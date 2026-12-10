@@ -22,7 +22,6 @@ _DEMOGRAPHIC_COLUMNS = frozenset(
         "GRP_NPI",
         "GRP_EFF",
         "GRP_TERM",
-        "CLINICNAME",
         "ADDR1",
         "ADDR2",
         "CITY",
@@ -48,6 +47,7 @@ class AllianceRosterError(ValueError):
 class _MembershipApproval:
     networks: set[str] = field(default_factory=set)
     encountered: bool = False
+    is_suppressed: bool | None = None
     fingerprint: bytes | None = None
 
 
@@ -113,8 +113,7 @@ def _roster_date(value: str, context: str) -> date | None:
 def _is_active(fields: dict[str, str], prefix: str, as_of: date, context: str) -> bool:
     effective = _roster_date(fields[f"{prefix}_EFF"], context)
     terminated = _roster_date(fields[f"{prefix}_TERM"], context)
-    if effective and terminated and terminated < effective:
-        raise AllianceRosterError(f"{context} has a termination before its effective date")
+    # A listing terminated before it took effect was withdrawn, so no date can satisfy both bounds.
     return (effective is None or effective <= as_of) and (terminated is None or as_of < terminated)
 
 
@@ -146,7 +145,8 @@ def _directory_fields(fields: dict[str, str], key: _SiteProviderKey, context: st
         provider_by_field = {
             "provider_type": "facility",
             "npi": fields["GRP_NPI"],
-            "organization_name": fields["CLINICNAME"] or fields["GROUPNAME"],
+            # GRP_NPI identifies the group; its clinic names differ between locations.
+            "organization_name": fields["GROUPNAME"],
         }
     else:
         provider_by_field = {
@@ -163,7 +163,6 @@ def _directory_fields(fields: dict[str, str], key: _SiteProviderKey, context: st
 def _approved_rows(
     demographics: TextIO, approvals_by_key: dict[_SiteProviderKey, _MembershipApproval], as_of: date
 ) -> Iterator[dict[str, str]]:
-    suppression_by_practitioner: dict[str, bool] = {}
     for line, fields in _read_csv(demographics, _DEMOGRAPHIC_COLUMNS, "demographics"):
         context = f"Alliance demographics line {line}"
         key = _site_provider_key(fields, context)
@@ -173,13 +172,17 @@ def _approved_rows(
         if not _is_active_entry(fields, key[2], as_of, context):
             continue
         is_suppressed = _is_suppressed(fields, context)
-        if key[2] != "0" and suppression_by_practitioner.setdefault(key[2], is_suppressed) != is_suppressed:
-            raise AllianceRosterError(f"{context} has conflicting NOPUBLISH flags for one practitioner")
-        if is_suppressed:
-            continue
         if approval is None:
+            if is_suppressed:
+                continue
             raise AllianceRosterError(f"{context} has no approved scope for this site and provider")
         if "" in approval.networks:
+            continue
+        # The publisher sets NOPUBLISH per listing, so one practitioner may be hidden at some sites only.
+        if approval.is_suppressed not in {None, is_suppressed}:
+            raise AllianceRosterError(f"{context} has conflicting NOPUBLISH flags for one site and provider")
+        approval.is_suppressed = is_suppressed
+        if is_suppressed:
             continue
         directory_fields = _directory_fields(fields, key, context)
         fingerprint = hashlib.sha256(json.dumps(directory_fields, sort_keys=True).encode()).digest()

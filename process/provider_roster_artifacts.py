@@ -155,7 +155,7 @@ def prepare_roster_from_args(argv=None):
             networks = _named_networks(args.network)
             if args.kind == "alliance":
                 source_id = "wps-alliance-roster-directory"
-                demographics = stack.enter_context(args.demographics.open(newline="", encoding="utf-8"))
+                demographics = stack.enter_context(args.demographics.open(newline="", encoding="cp1252"))
                 approvals = stack.enter_context(args.approvals.open(newline="", encoding="utf-8"))
                 memberships = iter_alliance_roster(
                     demographics, approvals, as_of=date.fromisoformat(args.snapshot_date)
