@@ -107,3 +107,19 @@ async def test_rate_review_csv_preserves_names_and_row_count_across_read_boundar
     assert {key: issuer["issuer_name"] for key, issuer in issuers.items()} == {
         int(attribute_row["ISSUER_ID"]): attribute_row["COMPANY"].strip() for attribute_row in attribute_rows
     }
+
+
+@pytest.mark.asyncio
+async def test_rate_review_only_accepts_filings_effective_in_selected_year(tmp_path):
+    source = tmp_path / "PUF_WKSH1_synthetic.csv"
+    source.write_text(
+        "ISSUER_ID,STATE,COMPANY,EFF_DT\n"
+        "20001,AA,Synthetic current,01/01/2032\n"
+        "20002,AA,Synthetic previous,10/01/2031\n",
+        encoding="utf-8",
+    )
+
+    issuers, row_count = await initial._read_rate_review_issuer_names([str(source)], None, plan_year=2032)
+
+    assert row_count == 1
+    assert list(issuers) == [20001]

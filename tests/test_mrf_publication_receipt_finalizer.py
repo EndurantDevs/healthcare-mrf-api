@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from asyncpg.exceptions import LockNotAvailableError
 
 from tests.test_process_mrf_file_shutdown import (
     _install_mrf_shutdown_finalizer_mocks,
@@ -90,4 +91,27 @@ async def test_success_records_actual_address_resolution_branch(monkeypatch, ena
     await process_initial.publish_initial_generation({}, task_by_field)
     assert resolver.await_count == int(enabled)
     assert summary.await_args.kwargs["publication"] == ("attempt", "generation", enabled)
+    assert mark_run.await_args.kwargs["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_live_reader_contention_keeps_the_same_pending_publication(monkeypatch):
+    mark_run = AsyncMock()
+    _install_mrf_shutdown_finalizer_mocks(monkeypatch, [], mark_run, AsyncMock())
+    monkeypatch.setattr(process_initial.db, "scalar", AsyncMock(return_value=500))
+    monkeypatch.setattr(process_initial, "source_enabled", lambda _source: False)
+    claim = AsyncMock(return_value="attempt")
+    rotate = AsyncMock(side_effect=[LockNotAvailableError("reader holds the relation")] * 4 + ["generation"])
+    summary = AsyncMock(return_value=1)
+    monkeypatch.setattr(process_initial, "begin_publication", claim)
+    monkeypatch.setattr(process_initial, "_publish_mrf_table_generation", rotate)
+    monkeypatch.setattr(process_initial, "rebuild_plan_search_summary", summary)
+
+    await process_initial.publish_initial_generation(
+        {}, {"context": {"import_date": "synthetic", "control_run_id": "tracked", "test_mode": False}}
+    )
+
+    claim.assert_awaited_once()
+    assert rotate.await_count == 5
+    assert summary.await_args.kwargs["publication"] == ("attempt", "generation", False)
     assert mark_run.await_args.kwargs["status"] == "succeeded"

@@ -8,6 +8,7 @@ and rerunning a complete import. Removing a row never makes export admissible.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from uuid import uuid4
@@ -15,6 +16,7 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from db.connection import db
+from process.entity_address_cutover_contract import postgres_sqlstate
 from process.mrf_address_publication import (
     ADDRESS_COVERAGE_CONTRACT,
     capture_address_content,
@@ -29,6 +31,19 @@ from process.reference_family_result_generation import (
 
 TABLE = "mrf_publication_receipt"
 SUMMARY_INPUTS = ("plan", "plan_attributes", "plan_benefits", "plan_prices")
+
+
+async def retry_mrf_publication_lock(operation, *args):
+    """Keep the same finish job and pending claim through transient lock contention."""
+    while True:
+        try:
+            return await operation(*args)
+        except Exception as error:
+            if postgres_sqlstate(error) != "55P03":
+                raise
+        # The finish worker deadline bounds the total wait. No cutover lock
+        # remains held while this job waits to retry.
+        await asyncio.sleep(0.5)
 
 
 def qualified(schema: str, name: str) -> str:

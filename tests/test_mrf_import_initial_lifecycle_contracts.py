@@ -313,6 +313,7 @@ async def test_initial_import_stages_catalog_rows_and_enqueues_bounded_index_job
     current_headers,
 ):
     """Stage catalog records before enqueuing a bounded, deterministic URL set."""
+    monkeypatch.delenv("HLTHPRT_MRF_PLAN_YEAR", raising=False)
     workbook_by_path = _initial_import_workbooks()
     transparency_rows = workbook_by_path["/tmp/transparency.xlsx"]._rows
     if current_headers is True:
@@ -347,6 +348,26 @@ async def test_initial_import_stages_catalog_rows_and_enqueues_bounded_index_job
     )
     _assert_initial_import_queue_result(progress_events, redis)
     initial._purge_other_mrf_runs.assert_awaited_once_with(redis, "run-contract")
+
+
+@pytest.mark.asyncio
+async def test_initial_import_passes_configured_plan_year_to_index_jobs(monkeypatch):
+    """Keep the plan year with the queued work even across worker processes."""
+    workbook_by_path = _initial_import_workbooks()
+    progress_events = []
+    _install_initial_import_mocks(monkeypatch, workbook_by_path, [], progress_events)
+    _install_initial_import_catalog_mocks(monkeypatch, progress_events)
+    monkeypatch.setenv("HLTHPRT_MRF_PLAN_YEAR", "2026")
+    redis = SimpleNamespace(enqueue_job=AsyncMock(return_value=SimpleNamespace()))
+    context_by_field = {"redis": redis, "context": {"import_date": "20260724", "run": 0}}
+
+    await initial.init_file(context_by_field, {"test_mode": True, "run_id": "run-contract"})
+
+    _assert_initial_import_queue_result(progress_events, redis)
+    index_calls = [call for call in redis.enqueue_job.await_args_list if call.args[0] == "process_json_index"]
+    assert all(call.args[1]["context"]["mrf_plan_year"] == 2026 for call in index_calls)
+    initial.import_unknown_state_issuers_data.assert_awaited_once_with(test_mode=True, plan_year=2026)
+    initial.update_issuer_names_data.assert_awaited_once_with(test_mode=True, plan_year=2026)
 
 
 @pytest.mark.parametrize("invalid_row", ["missing_header", "blank_issuer", "invalid_issuer"])

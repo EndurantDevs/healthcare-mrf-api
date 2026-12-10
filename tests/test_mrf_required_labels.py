@@ -218,7 +218,8 @@ async def test_provider_network_preserves_valid_siblings_of_invalid_plans(monkey
 
 
 @pytest.mark.asyncio
-async def test_provider_network_skips_invalid_year_values_without_losing_valid_years(monkeypatch):
+@pytest.mark.parametrize("configured", [False, True])
+async def test_provider_network_skips_invalid_year_values_without_losing_valid_years(monkeypatch, configured):
     year = datetime.datetime.now().year
     plan_by_field = {
         "plan_id": "12345AA0000000",
@@ -231,10 +232,14 @@ async def test_provider_network_skips_invalid_year_values_without_losing_valid_y
     monkeypatch.setattr(initial, "_build_mrf_address_rows", lambda *_args, **_kwargs: ([], []))
     monkeypatch.setattr(initial, "_mark_mrf_provider_file_progress", AsyncMock())
 
-    assert await initial.process_provider(_import_context(), _import_task("providers")) == 1
+    ctx = _import_context()
+    if configured:
+        ctx["context"]["mrf_plan_year"] = year + 1
+    assert await initial.process_provider(ctx, _import_task("providers")) == 1
 
-    assert {row["year"] for row in _stage_rows(batches, "PlanNPIRaw")} == {year, year + 1}
-    assert {row["year"] for row in _stage_rows(batches, "PlanNetworkTierRaw")} == {year, year + 1}
+    expected_years = {year + 1} if configured else {year, year + 1}
+    assert {row["year"] for row in _stage_rows(batches, "PlanNPIRaw")} == expected_years
+    assert {row["year"] for row in _stage_rows(batches, "PlanNetworkTierRaw")} == expected_years
     _assert_invalid_label_logged("years")
 
 
@@ -263,15 +268,20 @@ async def test_provider_file_skips_non_ascii_npi_without_losing_other_records(mo
 async def test_provider_plan_rejections_identify_links_and_bound_source_values(monkeypatch):
     monkeypatch.setattr(initial, "log_error", AsyncMock())
     year = datetime.datetime.now().year
+    supported_years = (year, year + 1)
     plan_by_field = {"plan_id": "x" * 1024, "network_tier": "Source-Tier", "years": [year]}
-    assert await initial._mrf_provider_plan_scope(plan_by_field, _import_task("providers"), None, year) is None
+    assert (
+        await initial._mrf_provider_plan_scope(plan_by_field, _import_task("providers"), None, supported_years) is None
+    )
     rejection_message = initial.log_error.await_args.args[1]
     assert "x" * 16 in rejection_message
     assert len(rejection_message) < 256
 
     for plan_id in ("12345AA0000000", "12345BB0000000"):
         plan_by_field = {"plan_id": plan_id, "network_tier": "Source-Tier", "years": ["bad-year-" * 128, year]}
-        assert await initial._mrf_provider_plan_scope(plan_by_field, _import_task("providers"), None, year) == (
+        assert await initial._mrf_provider_plan_scope(
+            plan_by_field, _import_task("providers"), None, supported_years
+        ) == (
             plan_id,
             12345,
             {year},
@@ -282,3 +292,33 @@ async def test_provider_plan_rejections_identify_links_and_bound_source_values(m
     assert all(
         "bad-year-" in rejection_message and len(rejection_message) < 256 for rejection_message in year_error_messages
     )
+
+
+@pytest.mark.asyncio
+async def test_plan_and_formulary_respect_configured_year(monkeypatch):
+    ctx = _import_context()
+    ctx["context"]["mrf_plan_year"] = 2032
+    source_rows = [
+        _source_plan(years=[2031, "2032", 2033]),
+        _source_plan(plan_id="12345AA0000001", years=[2031]),
+    ]
+    pushed, duplicate_tolerant = _configure_import_boundary(monkeypatch, source_rows)
+    assert await initial.process_plan(ctx, _import_task("plans")) == 1
+    plans = _stage_rows(pushed + duplicate_tolerant, "Plan")
+    assert [(row["plan_id"], row["year"]) for row in plans] == [("12345AA0000000", 2032)]
+
+    drug_rows = []
+    record_by_field = {
+        "rxnorm_id": "123",
+        "drug_name": "Synthetic drug",
+        "plans": [
+            {"plan_id": plan_id, "plan_id_type": "CMS-HIOS-PLAN-ID", **years}
+            for plan_id, years in (
+                ("12345AA0000000", {"years": [2031, "2032", 2033]}),
+                ("12345AA0000001", {"years": [2031]}),
+                ("12345AA0000002", {}),
+            )
+        ],
+    }
+    await initial._append_formulary_record_rows({"context": ctx["context"]}, None, record_by_field, drug_rows)
+    assert [row["plan_id"] for row in drug_rows] == ["12345AA0000000"]

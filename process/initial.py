@@ -74,7 +74,7 @@ from process.ext.utils import (
 )
 from process.live_progress import enqueue_live_progress
 from process.mrf_network_identity import publish_network_identities, record_fragments
-from process.mrf_publication_receipt import begin_publication
+from process.mrf_publication_receipt import begin_publication, retry_mrf_publication_lock
 from process.mrf_workbook import read_mrf_workbook
 from process.openaddresses import refresh_archive_geocodes_from_openaddresses
 from process.plan_summary import rebuild_plan_search_summary
@@ -1573,6 +1573,7 @@ async def process_plan(ctx, task):
     is_test_mode_enabled = is_test_mode(ctx)
     plan_limit = TEST_PLAN_RECORDS if is_test_mode_enabled else None
     plan_flush_rows = _mrf_plan_flush_rows(is_test_mode_enabled)
+    plan_year = ctx["context"].get("mrf_plan_year")
     source_url = str(task.get("source_url") or task.get("url") or "")
     download_url = str(task.get("input_url") or source_url)
     await ensure_database(is_test_mode_enabled)
@@ -1639,6 +1640,10 @@ async def process_plan(ctx, task):
                             myimportlog,
                         )
                         continue
+                    if plan_year is not None:
+                        if plan_year not in years:
+                            continue
+                        years = [plan_year]
                     if PLAN_ID_MAX_LENGTH and len(plan_id_value) > PLAN_ID_MAX_LENGTH:
                         for year in years:
                             await log_error(
@@ -1899,7 +1904,7 @@ async def process_plan(ctx, task):
     return 1
 
 
-async def _mrf_provider_plan_scope(plan, task, import_log, current_year):
+async def _mrf_provider_plan_scope(plan, task, import_log, supported_years):
     """Reject one malformed link while preserving valid sibling memberships."""
     if not await _has_valid_mrf_label(plan, "network_tier", task, "providers", import_log):
         return None
@@ -1939,7 +1944,7 @@ async def _mrf_provider_plan_scope(plan, task, import_log, current_year):
         if parsed_year is None:
             if len(invalid_year_labels) < 5:
                 invalid_year_labels.append(repr(raw_year)[:32])
-        elif current_year <= parsed_year <= current_year + 1:
+        elif parsed_year in supported_years:
             years.add(parsed_year)
     if invalid_year_labels:
         await log_error(
@@ -1979,6 +1984,8 @@ async def process_provider(ctx, task):
     await ensure_database(is_test_mode_enabled)
 
     current_year = datetime.datetime.now().year
+    plan_year = ctx["context"].get("mrf_plan_year")
+    supported_years = (plan_year,) if plan_year is not None else (current_year, current_year + 1)
     db_schema = get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", is_test_mode_enabled)
     myimportlog = make_class(ImportLog, import_date, schema_override=db_schema)
     myissuer = make_class(Issuer, import_date, schema_override=db_schema)
@@ -2054,7 +2061,7 @@ async def process_provider(ctx, task):
                         continue
                     provider_plan_links = []
                     for plan in provider_record["plans"]:
-                        scope = await _mrf_provider_plan_scope(plan, task, myimportlog, current_year)
+                        scope = await _mrf_provider_plan_scope(plan, task, myimportlog, supported_years)
                         if scope is None:
                             continue
                         plan_id, issuer_id, my_years = scope
@@ -2485,7 +2492,13 @@ async def _append_formulary_record_rows(
         )
         return 0
     rxnorm_id, drug_name, plan_entry_list = record_identity
+    plan_year = task.get("context", {}).get("mrf_plan_year")
     for plan_entry in plan_entry_list:
+        if not isinstance(plan_entry, dict):
+            await _log_formulary_row_error(task, import_log, f"Malformed plan entry for rxnorm_id={rxnorm_id}")
+            continue
+        if plan_year is not None and plan_year not in _extract_plan_years(plan_entry):
+            continue
         drug_row = _formulary_plan_row(
             formulary_record,
             plan_entry,
@@ -2874,7 +2887,7 @@ def _unknown_federal_issuer_row(attribute_row):
     }
 
 
-async def _read_unknown_federal_attribute_file(source_url, plans_by_key, issuers_by_id):
+async def _read_unknown_federal_attribute_file(source_url, plans_by_key, issuers_by_id, *, plan_year=None):
     """Merge one federal plan-attributes archive into identity maps."""
     with tempfile.TemporaryDirectory() as tmpdirname:
         archive_path = str(PurePath(str(tmpdirname), "attr.csv.zip"))
@@ -2883,6 +2896,8 @@ async def _read_unknown_federal_attribute_file(source_url, plans_by_key, issuers
         csv_path = glob.glob(f"{tmpdirname}/*.csv")[0]
         async with async_text_open(csv_path, "r", encoding="utf-8-sig", newline="") as stream:
             async for attribute_row in AsyncDictReader(stream, delimiter=","):
+                if plan_year is not None and _coerce_plan_year(attribute_row["BusinessYear"]) != plan_year:
+                    continue
                 if not attribute_row["StandardComponentId"] or not attribute_row["PlanId"]:
                     continue
                 plan_key = f"{attribute_row['StandardComponentId']}_{attribute_row['BusinessYear']}"
@@ -2958,7 +2973,9 @@ def _unknown_state_issuer_row(attribute_row, field_name_map):
     }
 
 
-async def _read_unknown_state_attribute_file(source_url, plans_by_key, issuers_by_id, processed_rows, row_limit):
+async def _read_unknown_state_attribute_file(
+    source_url, plans_by_key, issuers_by_id, processed_rows, row_limit, *, plan_year=None
+):
     """Merge one state plan-attributes archive and return its bounded row count."""
     with tempfile.TemporaryDirectory() as tmpdirname:
         archive_path = str(PurePath(str(tmpdirname), "attr.csv.zip"))
@@ -2972,6 +2989,8 @@ async def _read_unknown_state_attribute_file(source_url, plans_by_key, issuers_b
                 plan_id = attribute_row.get(field_name_map["STANDARD COMPONENT ID"])
                 plan_identifier = attribute_row.get(field_name_map["PLAN ID"])
                 business_year = attribute_row.get(field_name_map["BUSINESS YEAR"])
+                if plan_year is not None and _coerce_plan_year(business_year) != plan_year:
+                    continue
                 if plan_id and plan_identifier:
                     continue
                 if not plan_id or business_year is None:
@@ -2988,36 +3007,48 @@ async def _read_unknown_state_attribute_file(source_url, plans_by_key, issuers_b
     return processed_rows
 
 
-async def import_unknown_state_issuers_data(test_mode: bool = False):
+async def import_unknown_state_issuers_data(test_mode: bool = False, *, plan_year: int | None = None):
     """Import issuer and plan identities missing explicit state attribution."""
     plans_by_key = {}
     issuers_by_id = {}
     attribute_files = json.loads(os.environ["HLTHPRT_CMSGOV_PLAN_ATTRIBUTES_URL_PUF"])
     for source in attribute_files:
-        await _read_unknown_federal_attribute_file(source["url"], plans_by_key, issuers_by_id)
+        if plan_year is not None and _coerce_plan_year(source["year"]) != plan_year:
+            continue
+        await _read_unknown_federal_attribute_file(source["url"], plans_by_key, issuers_by_id, plan_year=plan_year)
 
     processed_rows = 0
     row_limit = TEST_UNKNOWN_STATE_ROWS if test_mode else None
     state_attribute_files = json.loads(os.environ["HLTHPRT_CMSGOV_STATE_PLAN_ATTRIBUTES_URL_PUF"])
     for source in state_attribute_files:
+        if plan_year is not None and _coerce_plan_year(source["year"]) != plan_year:
+            continue
         processed_rows = await _read_unknown_state_attribute_file(
             source["url"],
             plans_by_key,
             issuers_by_id,
             processed_rows,
             row_limit,
+            plan_year=plan_year,
         )
         if row_limit and processed_rows >= row_limit:
             break
     return issuers_by_id, plans_by_key
 
 
-async def _read_rate_review_issuer_names(csv_files: list[str], row_limit: int | None) -> tuple[dict, int]:
+async def _read_rate_review_issuer_names(
+    csv_files: list[str], row_limit: int | None, *, plan_year: int | None = None
+) -> tuple[dict, int]:
     issuers_by_id = {}
     processed_rows = 0
     for csv_path in csv_files:
         async with async_text_open(csv_path, "r", encoding="utf-8-sig", newline="") as afp:
             async for rate_row in AsyncDictReader(afp, delimiter=","):
+                if (
+                    plan_year is not None
+                    and datetime.datetime.strptime(rate_row["EFF_DT"], "%m/%d/%Y").year != plan_year
+                ):
+                    continue
                 issuers_by_id[int(rate_row["ISSUER_ID"])] = {
                     "state": str(rate_row["STATE"]).upper(),
                     "issuer_id": int(rate_row["ISSUER_ID"]),
@@ -3034,7 +3065,7 @@ async def _read_rate_review_issuer_names(csv_files: list[str], row_limit: int | 
     return issuers_by_id, processed_rows
 
 
-async def update_issuer_names_data(test_mode: bool = False):
+async def update_issuer_names_data(test_mode: bool = False, *, plan_year: int | None = None):
     """Refresh issuer names from bounded federal rate-review sources."""
 
     issuers_by_id = {}
@@ -3042,6 +3073,8 @@ async def update_issuer_names_data(test_mode: bool = False):
     processed_rows = 0
     row_limit = TEST_UNKNOWN_STATE_ROWS if test_mode else None
     for file in rate_review_files:
+        if plan_year is not None and _coerce_plan_year(file["year"]) != plan_year:
+            continue
         with tempfile.TemporaryDirectory() as tmpdirname:
             archive_name = "some_file"
             tmp_filename = str(PurePath(str(tmpdirname), archive_name + ".zip"))
@@ -3054,11 +3087,17 @@ async def update_issuer_names_data(test_mode: bool = False):
 
             print(glob.glob(f"{tmpdirname}/*PUF*.csv"))
 
-            csv_files = glob.glob(f"{tmpdirname}/*PUF*.csv")
+            # Worksheet 1 has the issuer identifiers and filing effective dates.
+            csv_files = glob.glob(
+                f"{tmpdirname}/PUF_WKSH1_*.csv" if plan_year is not None else f"{tmpdirname}/*PUF*.csv"
+            )
+            if plan_year is not None and not csv_files:
+                raise ValueError("Rate review archive is missing Worksheet 1")
             remaining_rows = row_limit - processed_rows if row_limit else None
             file_issuers, file_row_count = await _read_rate_review_issuer_names(
                 csv_files,
                 remaining_rows,
+                plan_year=plan_year,
             )
             issuers_by_id.update(file_issuers)
             processed_rows += file_row_count
@@ -3085,6 +3124,14 @@ async def init_file(ctx, task=None):
     redis = ctx["redis"]
     ctx.setdefault("context", {})
     ctx["context"]["test_mode"] = is_test_mode_enabled
+    configured_year = os.getenv("HLTHPRT_MRF_PLAN_YEAR")
+    plan_year = _coerce_plan_year(configured_year)
+    if configured_year is not None and plan_year is None:
+        raise ValueError("Invalid HLTHPRT_MRF_PLAN_YEAR")
+    if plan_year is None:
+        ctx["context"].pop("mrf_plan_year", None)
+    else:
+        ctx["context"]["mrf_plan_year"] = plan_year
     if run_id:
         ctx["context"]["control_run_id"] = run_id
     if "mrf_file_chunking" in task:
@@ -3209,8 +3256,10 @@ async def init_file(ctx, task=None):
                 if is_test_mode_enabled and len(obj_list) >= TEST_PLAN_TRANSPARENCY_ROWS:
                     break
 
-        (issuers_by_id, plans_by_key) = await import_unknown_state_issuers_data(test_mode=is_test_mode_enabled)
-        issuers_by_id.update(await update_issuer_names_data(test_mode=is_test_mode_enabled))
+        issuers_by_id, plans_by_key = await import_unknown_state_issuers_data(
+            test_mode=is_test_mode_enabled, plan_year=plan_year
+        )
+        issuers_by_id.update(await update_issuer_names_data(test_mode=is_test_mode_enabled, plan_year=plan_year))
         if is_test_mode_enabled:
             issuers_by_id = dict(list(issuers_by_id.items())[:TEST_UNKNOWN_STATE_ROWS])
             plans_by_key = dict(list(plans_by_key.items())[:TEST_UNKNOWN_STATE_ROWS])
@@ -3320,6 +3369,7 @@ async def init_file(ctx, task=None):
             progress_message=f"enqueuing {len(selected_urls)} index job(s)",
             metrics={
                 "index_url_count": len(selected_urls),
+                **({"plan_year": plan_year} if plan_year is not None else {}),
                 "issuer_count": len(issuers_by_id),
                 "plan_count": len(plans_by_key),
             },
@@ -3404,6 +3454,7 @@ async def _publish_mrf_table_generation(import_date: str, db_schema: str):
             ledger_schema=db_schema,
             relations=tuple((name, stage.__tablename__) for name, stage in staging_tables_by_main_name.items()),
         )
+        await db.status("SET LOCAL lock_timeout = '100ms'")
         for cls in _MRF_PUBLICATION_MODELS:
             staging_cls = staging_tables_by_main_name[cls.__main_table__]
             table = staging_cls.__main_table__
@@ -3732,7 +3783,7 @@ async def publish_initial_generation(ctx, task):
     record_finalize_phase("mrf_serving_indexes", serving_indexes_started)
 
     publication_started = time.monotonic()
-    publication_generation = await _publish_mrf_table_generation(import_date, db_schema)
+    publication_generation = await retry_mrf_publication_lock(_publish_mrf_table_generation, import_date, db_schema)
     record_finalize_phase("mrf_table_publication", publication_started)
 
     upsert_history = (

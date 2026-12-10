@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -98,13 +99,18 @@ async def test_summary_schema_helpers_emit_bounded_idempotent_ddl(monkeypatch):
         index_specs,
         raising=False,
     )
-    monkeypatch.setattr(plan_summary.db, "status", record_status)
-
     session = SimpleNamespace(execute=lambda statement: record_status(str(statement)))
+
+    @asynccontextmanager
+    async def transaction():
+        yield session
+
+    monkeypatch.setattr(plan_summary.db, "transaction", transaction)
     await plan_summary._ensure_summary_indexes(session, "mrf", "summary_candidate")
     await plan_summary._ensure_summary_columns()
 
-    assert len(emitted_statements) == 8
+    assert len(emitted_statements) == 9
+    assert emitted_statements[3] == "SET LOCAL lock_timeout = '100ms'"
     assert [entry[1] for entry in plan_summary._summary_index_specs("summary_candidate")] == [
         "plan_search_summary_year_idx",
         "plan_search_summary_state_partial_idx",

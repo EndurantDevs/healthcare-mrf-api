@@ -72,6 +72,15 @@ python main.py finish mrf
 python main.py start mrf --test
 ```
 
+## Single plan year
+
+Set `HLTHPRT_MRF_PLAN_YEAR` to the required plan year and configure
+`HLTHPRT_CMSGOV_MRF_URL_PUF` with that year's issuer index. The importer keeps
+matching plan, provider, and formulary entries, and selects matching plan
+attributes and rate-review filings. Configure the transparency sources separately
+because their release year can differ from the year covered by the data. Use an
+empty transparency source list when no in-scope release is available.
+
 ## Main Outputs
 Examples of canonical outputs populated by this pipeline include:
 
