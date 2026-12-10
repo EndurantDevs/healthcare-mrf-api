@@ -372,13 +372,7 @@ _LOCATOR_SOURCE_SPECS = (
 def _append_locator_sources(catalog_items):
     """Expose search directories only when their named routes are available."""
     roster_specs = (
-        (
-            adapter,
-            adapter.OWNER_ID,
-            adapter.ORG_NAME,
-            "Membership comes from complete authorized provider-site rosters.",
-        )
-        for adapter in ROSTER_ADAPTERS
+        (adapter, adapter.OWNER_ID, adapter.ORG_NAME, adapter.COVERAGE_WARNING) for adapter in ROSTER_ADAPTERS
     )
     for adapter, owner, name, warning in (*_LOCATOR_SOURCE_SPECS, *roster_specs):
         if has_fresh_source_route(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):

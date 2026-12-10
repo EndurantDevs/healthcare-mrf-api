@@ -19,6 +19,7 @@ _PLANNET = "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/"
 _ORG_CODING = "http://hl7.org/fhir/us/davinci-pdex-plan-net/CodeSystem/OrgTypeCS"
 _NPI = "http://hl7.org/fhir/sid/us-npi"
 _MEMBERSHIP_TYPES = ("PractitionerRole", "OrganizationAffiliation")
+_SITE_FIELDS = ("site_id", "address_line1", "address_line2", "city", "state", "postal_code")
 
 
 def _text(value, label, *, optional=False, limit=200):
@@ -104,12 +105,14 @@ def _membership_resources(membership, network_id):
     npi = _key(membership.get("npi"), "npi")
     if not is_valid_npi(npi):
         raise ValueError("provider_roster_npi_invalid")
-    site_id = _key(membership.get("site_id"), "site_id")
-    location_id = _id("site", site_id)
-    location = _location(membership, location_id)
+    site_id, locations, site_by_field = "", [], {}
+    if any(membership.get(field) for field in _SITE_FIELDS):
+        site_id = _key(membership.get("site_id"), "site_id")
+        location_id = _id("site", site_id)
+        locations = [_location(membership, location_id)]
+        site_by_field = {"location": [_reference("Location", location_id)]}
     network = _reference("Organization", _id("network", network_id))
     identifiers = [{"system": _NPI, "value": npi}]
-    location_refs = [_reference("Location", location_id)]
     period = _period_fields(membership)
     provider_type = membership.get("provider_type")
     if provider_type == "practitioner":
@@ -130,11 +133,11 @@ def _membership_resources(membership, network_id):
             _id("role", npi, site_id, network_id),
             active=True,
             practitioner=_reference("Practitioner", practitioner["id"]),
-            location=location_refs,
             extension=[{"url": _PLANNET + "network-reference", "valueReference": network}],
+            **site_by_field,
             **period,
         )
-        return location, practitioner, role
+        return *locations, practitioner, role
     if provider_type != "facility":
         raise ValueError("provider_roster_provider_type_invalid")
     organization = _organization(
@@ -145,11 +148,11 @@ def _membership_resources(membership, network_id):
         _id("affiliation", npi, site_id, network_id),
         active=True,
         participatingOrganization=_reference("Organization", organization["id"]),
-        location=location_refs,
         network=[network],
+        **site_by_field,
         **period,
     )
-    return location, organization, affiliation
+    return *locations, organization, affiliation
 
 
 def _insert_resources(db, resources):
@@ -181,6 +184,7 @@ class RosterCapture:
 def _stage_memberships(db, memberships, networks):
     """Store complete unique membership edges in a private bounded disk spool."""
     counts = Counter(dict.fromkeys(networks, 0))
+    sited_count = 0
     for batch in batched(memberships, 512):
         resources = []
         for membership in batch:
@@ -193,12 +197,18 @@ def _stage_memberships(db, memberships, networks):
             _insert_resources(db, resources)
         except sqlite3.IntegrityError as exc:
             raise ValueError("provider_roster_duplicate_membership_or_conflicting_resource") from exc
-        db.executemany(
-            "INSERT OR IGNORE INTO sites VALUES (?, ?, ?)",
-            ((membership["provider_type"], membership["npi"], membership["site_id"]) for membership in batch),
-        )
+        sites = [
+            (membership["provider_type"], membership["npi"], membership["site_id"])
+            for membership in batch
+            if membership.get("site_id")
+        ]
+        sited_count += len(sites)
+        db.executemany("INSERT OR IGNORE INTO sites VALUES (?, ?, ?)", sites)
     if not all(counts.values()):
         raise ValueError("provider_roster_empty_network")
+    # A blank site in a roster that names sites is missing evidence, not provider-level membership.
+    if sited_count not in (0, sum(counts.values())):
+        raise ValueError("provider_roster_site_missing")
     if db.execute("""
         SELECT 1 FROM resources practitioner
         JOIN resources facility USING (resource_id)
