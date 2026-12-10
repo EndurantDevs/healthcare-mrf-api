@@ -269,6 +269,16 @@ async def _require_scorer_protocol(binary: Path) -> None:
         raise RuntimeError(diagnostic)
 
 
+def _require_scoring_version(report: dict[str, Any], binary: Path) -> None:
+    """Refuse scores written by a scorer built for another formula."""
+    found = report.get("scoring_version")
+    if found != scoring.SCORING_VERSION:
+        raise RuntimeError(
+            f"{binary} wrote scoring version {found}, expected {scoring.SCORING_VERSION}. Rebuild the Rust scorer "
+            f"or set {scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
+        )
+
+
 async def _apply_scores_to_stage(
     raw_conn: Any,
     db_schema: str,
@@ -339,6 +349,7 @@ async def run_rust_payer_corroboration(
         await _execute_rust_scorer(command_args)
 
         report = json.loads(paths.stats_out.read_text(encoding="utf-8"))
+        _require_scoring_version(report, binary)
         async with database.acquire_driver() as raw_conn:
             await _apply_scores_to_stage(
                 raw_conn, db_schema, stage_table, paths.scores_out, expected_rows=report["total_stage_rows"]

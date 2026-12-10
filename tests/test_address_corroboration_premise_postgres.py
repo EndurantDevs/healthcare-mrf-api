@@ -96,6 +96,62 @@ async def _seed_office_evidence(conn):
         [(40, _key(3)), (46, _key(4))],
     )
     await conn.execute("UPDATE offices SET premise_key=$1 WHERE location_key='47-practice'", _key(50))
+    await _seed_two_office_provider(conn)
+    await _seed_city_only_primary_provider(conn)
+
+
+async def _seed_two_office_provider(conn):
+    """Provider 49: both payers list both offices; only the first is the registry primary."""
+    await conn.execute(
+        """INSERT INTO offices(location_key,entity_type,npi,first_line,zip5,
+        address_key,premise_key,type,address_source_mask,address_precision)
+        VALUES ('49-best','npi',49,'200 MAIN ST','10001',$1,$2,'primary',1,'street'),
+               ('49-weaker','npi',49,'300 OAK AVE','10001',$3,$4,'practice',0,'street')""",
+        _key(60),
+        _key(61),
+        _key(62),
+        _key(63),
+    )
+    await conn.execute(
+        """INSERT INTO overlay VALUES (49,'200 MAIN ST','10001',$1,'payer-one'),
+                                      (49,'300 OAK AVE','10001',$2,'payer-one')""",
+        _key(60),
+        _key(62),
+    )
+    await conn.execute(
+        """INSERT INTO mrf_address_evidence(npi,first_line,postal_code,address_key,type,issuer_name)
+        VALUES (49,'200 MAIN ST','10001',$1,'practice','payer-two'),
+               (49,'300 OAK AVE','10001',$2,'practice','payer-two')""",
+        _key(60),
+        _key(62),
+    )
+
+
+async def _seed_city_only_primary_provider(conn):
+    """Provider 50: as provider 49, but the registry primary is known only to city precision."""
+    await conn.execute(
+        """INSERT INTO offices(location_key,entity_type,npi,first_line,zip5,
+        address_key,premise_key,type,address_source_mask,address_precision)
+        VALUES ('50-city','npi',50,'400 ELM ST','10001',$1,$2,'primary',1,'city_zip'),
+               ('50-street','npi',50,'500 PINE RD','10001',$3,$4,'practice',0,'street')""",
+        _key(64),
+        _key(65),
+        _key(66),
+        _key(67),
+    )
+    await conn.execute(
+        """INSERT INTO overlay VALUES (50,'400 ELM ST','10001',$1,'payer-one'),
+                                      (50,'500 PINE RD','10001',$2,'payer-one')""",
+        _key(64),
+        _key(66),
+    )
+    await conn.execute(
+        """INSERT INTO mrf_address_evidence(npi,first_line,postal_code,address_key,type,issuer_name)
+        VALUES (50,'400 ELM ST','10001',$1,'practice','payer-two'),
+               (50,'500 PINE RD','10001',$2,'practice','payer-two')""",
+        _key(64),
+        _key(66),
+    )
 
 
 async def _create_confirmed_aliases(conn, schema):
@@ -153,6 +209,25 @@ async def _score_fixture(conn):
     return {office["location_key"]: office for office in await conn.fetch("SELECT * FROM offices")}
 
 
+def _assert_office_below_best_is_capped(best_office, weaker_office):
+    listed_twice = scoring.DEFAULT_FHIR_RELIABILITY.llr_pos + scoring.DEFAULT_MRF_RELIABILITY.llr_pos
+    assert best_office["global_logit"] == pytest.approx(
+        scoring.V5_LOGIT_BIAS + listed_twice + scoring.W_NPPES_PRIMARY, abs=1e-4
+    )
+    # Uncapped, the second office would sit above the default cut.
+    assert scoring.V5_LOGIT_BIAS + listed_twice + scoring.W_NPPES_PRIMARY_ABSENT > scoring.BELOW_DEFAULT_LOGIT
+    assert weaker_office["global_logit"] == pytest.approx(scoring.BELOW_DEFAULT_LOGIT, abs=1e-4)
+    assert weaker_office["confidence_score"] == 44
+
+
+def _assert_city_only_sets_no_bar(city_office, street_office):
+    listed_twice = scoring.DEFAULT_FHIR_RELIABILITY.llr_pos + scoring.DEFAULT_MRF_RELIABILITY.llr_pos
+    assert city_office["confidence_score"] == 10
+    street_logit = scoring.V5_LOGIT_BIAS + listed_twice + scoring.W_NPPES_PRIMARY_ABSENT
+    assert street_office["global_logit"] == pytest.approx(street_logit, abs=1e-4)
+    assert street_office["confidence_score"] == scoring.score_from_logit(street_logit) >= 45
+
+
 @pytest.mark.asyncio
 async def test_exact_office_aliases_credit_and_exclusions():
     dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
@@ -170,10 +245,12 @@ async def test_exact_office_aliases_credit_and_exclusions():
                 assert rows[tag]["is_hospital_facility"]
                 assert json.loads(rows[tag]["payer_positive_logits"]) == pytest.approx(
                     {
-                        "ORG:PAYER_ONE": scoring.ALPHA_FHIR_POS * scoring.DEFAULT_FHIR_RELIABILITY.llr_pos,
-                        "ORG:PAYER_TWO": scoring.ALPHA_MRF_POS * scoring.DEFAULT_MRF_RELIABILITY.llr_pos,
+                        "ORG:PAYER_ONE": scoring.DEFAULT_FHIR_RELIABILITY.llr_pos,
+                        "ORG:PAYER_TWO": scoring.DEFAULT_MRF_RELIABILITY.llr_pos,
                     }
                 )
+            _assert_office_below_best_is_capped(rows["49-best"], rows["49-weaker"])
+            _assert_city_only_sets_no_bar(rows["50-city"], rows["50-street"])
             assert rows["40-mail"]["building_key"] == "100|CTR|10001"
             assert rows["40-mail"]["confidence_score"] == 0
             assert json.loads(rows["40-mail"]["payer_positive_logits"]) == {}
@@ -281,6 +358,10 @@ async def _seed_native_candidate(writer, schema):
             CREATE TABLE {schema}.address_corroboration_source_stats(channel text,parent_key text,
                 llr_pos float8,llr_neg float8);
             INSERT INTO {schema}.address_corroboration_source_stats VALUES ('m','ORG:PAYER_TWO',4.25,-0.5);
+            -- A second listing lifts the weaker offices of providers 49 and 50 above the default cut.
+            INSERT INTO {schema}.mrf_address_evidence(npi,first_line,postal_code,address_key,type,issuer_name)
+            SELECT npi,first_line,postal_code,address_key,type,'payer-three'
+              FROM {schema}.mrf_address_evidence WHERE npi IN (49,50);
             """)
 
 
@@ -308,11 +389,16 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
             schema, "offices", context=context_by_key, affected_group_table=None, **options_by_name
         )
         assert context_by_key["phase_timings"]["entity-address-unified rust v5 payer corroboration"]["rows"] > 0
-        published_weight = scoring.ALPHA_MRF_POS * 4.25
+        published_weight = 4.25
         first_weight = await writer.scalar(read_weight, location="40-practice")
         other_weight = await writer.scalar(read_weight, location="46-practice")
         assert first_weight > 0 and first_weight != pytest.approx(published_weight)
         assert other_weight > 0
+        # A city-only primary sets no bar, so this office keeps the logit its twin at provider 49 loses.
+        read_logit = f"SELECT global_logit FROM {schema}.offices WHERE location_key=:location"
+        street_logit = await writer.scalar(read_logit, location="50-street")
+        assert street_logit > scoring.BELOW_DEFAULT_LOGIT
+        assert await writer.scalar(read_logit, location="49-weaker") == pytest.approx(scoring.BELOW_DEFAULT_LOGIT)
         async with writer.transaction() if bound else nullcontext():
             await native._run_payer_corroboration_phase(
                 schema, "offices", context={}, affected_group_table="affected", **options_by_name
