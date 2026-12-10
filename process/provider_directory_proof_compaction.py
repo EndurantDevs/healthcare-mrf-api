@@ -338,7 +338,7 @@ async def _rewrite_compacted_shards(
     while True:
         overflow_dir = directory / f"overflow-{pass_ordinal:06d}"
         overflow_dir.mkdir()
-        overflow_spool = proof_store._RecordSpool(overflow_dir, should_deduplicate=True)
+        overflow_spool = proof_store._RecordSpool(overflow_dir, should_deduplicate=True, sort_by_identity=True)
         emitted_shards, overflow_records = await _compact_single_pass(
             write_conn,
             table_ref,
@@ -374,7 +374,7 @@ async def _run_compaction_rewrite(
     )
     with tempfile.TemporaryDirectory(prefix="healthporta-provider-proof-compact-") as temporary:
         directory = Path(temporary)
-        record_spool = proof_store._RecordSpool(directory / "records", should_deduplicate=True)
+        record_spool = proof_store._RecordSpool(directory / "records", should_deduplicate=True, sort_by_identity=True)
         record_spool.directory.mkdir()
         loaded_shards = await _load_compaction_spool(
             write_conn,

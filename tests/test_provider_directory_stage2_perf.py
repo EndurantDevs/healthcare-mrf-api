@@ -378,3 +378,76 @@ async def test_run_cancellable_thread_drains_worker_across_repeated_cancellation
     with pytest.raises(asyncio.CancelledError):
         await runner
     assert finished_event.is_set() is True
+
+
+def test_identity_ordered_spool_handles_quotes_spaces_backslashes_and_unicode(monkeypatch, tmp_path):
+    """Merge proof records in exact (resource_type, resource_id) order even when JSON escapes invert raw bytes."""
+    monkeypatch.setattr(proof_store, "_SPOOL_ROWS", 2)
+    monkeypatch.setattr(proof_store, "_MERGE_FAN_IN", 2)
+    digest = "b" * 64
+    tricky_identities = [
+        ("Location", 'LOC"ALPHA","2026"'),
+        ("Location", "LOC0"),
+        ("Location", "LOCW-1"),
+        ("Location", "LOC\\BACKSLASH"),
+        ("Location", "LOC\nLINE"),
+        ("Location", "LOC\x00NUL"),
+        ("Location", "LOC\x01SOH"),
+        ("Location", "LOC\x0bVT"),
+        ("Location", "LOCcaf\u00e9"),
+        ("Location", "LOCcafe"),
+        ("Location", "LOCcafz"),
+        ("Organization", "1001-EXAMPLE"),
+        ("Organization", "1001-EXAMPLE HEALTH-1"),
+        ("Organization", "1001-EXAMPLE!1"),
+        ("PractitionerRole", "100-ROLE"),
+        ("PractitionerRole", "100-ROLE SUB"),
+    ]
+    encoded_lines = [
+        json.dumps([rt, rid, digest, "", 0, 0, 0], separators=(",", ":"), ensure_ascii=True).encode()
+        for rt, rid in tricky_identities
+    ]
+
+    fast_record_spool = proof_store._RecordSpool(
+        tmp_path / "fast-records", should_deduplicate=True, sort_by_identity=True
+    )
+    fast_npi_spool = proof_store._RecordSpool(tmp_path / "fast-npis", should_deduplicate=True)
+    fast_record_spool.directory.mkdir()
+    fast_npi_spool.directory.mkdir()
+    for line in reversed(encoded_lines):
+        fast_record_spool.add(line)
+    fast_merged = proof_fast.complete_spools_verified_sync(
+        proof_store, fast_record_spool, fast_npi_spool, threading.Event(), is_spool_prevalidated=True
+    )
+
+    slow_record_spool = proof_store._RecordSpool(
+        tmp_path / "slow-records", should_deduplicate=True, sort_by_identity=True
+    )
+    slow_npi_spool = proof_store._RecordSpool(tmp_path / "slow-npis", should_deduplicate=True)
+    slow_record_spool.directory.mkdir()
+    slow_npi_spool.directory.mkdir()
+    for line in reversed(encoded_lines):
+        slow_record_spool.add(line)
+    slow_merged = proof_store._complete_spools(slow_record_spool, slow_npi_spool)
+
+    assert fast_merged == slow_merged
+    assert fast_merged[1] == len(tricky_identities)
+    assert fast_merged[3] == {"Location": 11, "Organization": 3, "PractitionerRole": 2}
+
+
+def test_identity_ordered_spool_still_detects_on_disk_tampering(tmp_path):
+    """Per-file SHA-256 verification still rejects modified identity-framed spool files."""
+    record_spool = proof_store._RecordSpool(tmp_path / "records", should_deduplicate=True, sort_by_identity=True)
+    npi_spool = proof_store._RecordSpool(tmp_path / "npis", should_deduplicate=True)
+    record_spool.directory.mkdir()
+    npi_spool.directory.mkdir()
+    line = json.dumps(["Location", 'LOC"QUOTE"', "c" * 64, "", 0, 0, 0], separators=(",", ":")).encode()
+    record_spool.add(line)
+    record_spool.flush()
+    spool_file = record_spool.paths[0]
+    spool_file.write_bytes(spool_file.read_bytes().replace(b"QUOTE", b"ALTER"))
+
+    with pytest.raises(proof_store.ProviderDirectoryProofStoreError, match="spool framing changed"):
+        proof_fast.complete_spools_verified_sync(
+            proof_store, record_spool, npi_spool, threading.Event(), is_spool_prevalidated=True
+        )
