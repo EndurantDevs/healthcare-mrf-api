@@ -52,6 +52,7 @@ from process.provider_directory_source_coverage import (
     MICHIGAN_COVERAGE_WARNING,
     acquisition_coverage_blocked_reason,
 )
+from process.provider_roster_directory_integration import ROSTER_ADAPTERS
 from process.vsp_directory_contract import SOURCE_ID as VSP_DIRECTORY_SOURCE_ID
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -356,7 +357,16 @@ _LOCATOR_SOURCE_SPECS = (
 
 def _append_locator_sources(catalog_items):
     """Expose search directories only when their named routes are available."""
-    for adapter, owner, name, warning in _LOCATOR_SOURCE_SPECS:
+    roster_specs = (
+        (
+            adapter,
+            adapter.OWNER_ID,
+            adapter.ORG_NAME,
+            "Membership comes from complete authorized provider-site rosters.",
+        )
+        for adapter in ROSTER_ADAPTERS
+    )
+    for adapter, owner, name, warning in (*_LOCATOR_SOURCE_SPECS, *roster_specs):
         if has_fresh_source_route(adapter.SOURCE_ID, adapter.ENDPOINT_SCOPE):
             catalog_entry_map = {
                 "entry_id": adapter.ENTRY_ID,

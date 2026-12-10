@@ -89,6 +89,7 @@ from process import vba_vision_directory_integration as vba_vision_directory
 from process import vsp_directory_integration as vsp_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
 from process import zelis_directory_integration as zelis_directory
+from process.provider_roster_directory_integration import ROSTER_ADAPTERS
 
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)
 CREDENTIAL_REQUEST_LOCKS = contextvars.ContextVar("provider_directory_credential_request_locks", default=None)
@@ -898,9 +899,11 @@ LOCATOR_ADAPTERS = (
     phpkc_directory,
     apn_namci_directory,
     zelis_directory,
+    *ROSTER_ADAPTERS,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
 DIRECTORY_FETCH_MODES = frozenset(a.TRANSPORT for a in (vsp_directory, *LOCATOR_ADAPTERS))
+ROSTER_SOURCE_IDS = frozenset(adapter.SOURCE_ID for adapter in ROSTER_ADAPTERS)
 
 
 def search_directory_adapter(source_record):
