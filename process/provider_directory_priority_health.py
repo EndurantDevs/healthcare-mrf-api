@@ -398,7 +398,7 @@ def _from_network_refs(extension_by_field: dict[str, Any]) -> list[str]:
     return refs
 
 
-def _normalize_practitioner_role(resource: dict[str, Any]) -> dict[str, Any]:
+def promote_new_patient_networks(resource: dict[str, Any]) -> dict[str, Any]:
     """Promote PractitionerRole newpatients.fromNetwork references into Plan-Net network-reference extensions."""
     raw_extensions = resource.get("extension")
     if not isinstance(raw_extensions, list):
@@ -496,7 +496,7 @@ def normalize_resource_and_url(
             )
         return resource, resource_url
     if resource_type == "PractitionerRole":
-        return _normalize_practitioner_role(resource), resource_url
+        return promote_new_patient_networks(resource), resource_url
     if resource_type == "OrganizationAffiliation":
         return _normalize_organization_affiliation(resource), resource_url
     return resource, resource_url

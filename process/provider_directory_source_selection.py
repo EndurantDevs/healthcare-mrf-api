@@ -49,6 +49,7 @@ from process import provider_directory_blue_kc as blue_kc
 from process import provider_directory_blue_shield_ca as blue_shield_ca
 from process import provider_directory_capital_health_plan as capital_health_plan
 from process import provider_directory_carefirst as carefirst
+from process import provider_directory_caresource as caresource
 from process import provider_directory_cascade as cascade
 from process import provider_directory_centene as centene
 from process import provider_directory_christus as christus
@@ -1983,6 +1984,7 @@ _SINGLE_SOURCE_NORMALIZER_MODULES = (
     bcbs_mi,
     blue_kc,
     blue_shield_ca,
+    caresource,
     centene,
     bcbs_ne,
     bcbs_idaho,

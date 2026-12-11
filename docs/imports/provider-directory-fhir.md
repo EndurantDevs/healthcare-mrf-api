@@ -1921,6 +1921,11 @@ are promoted into standard Plan-Net `network-reference` extensions,
 identifier-only `OrganizationAffiliation.network` references, and typed FHIR
 cell projection enables the verified primary-organization fallback when
 `OrganizationAffiliation` omits `participatingOrganization`.
+
+CareSource (`caresource`) also names the networks of a `PractitionerRole` only in
+`newpatients.fromNetwork`. Each of these networks counts as membership, whether
+or not the role accepts new patients.
+
 The Empower Healthcare Solutions (`empower`) public 1upHealth Plan-Net FHIR R4
 directory scans only `Organization`, `Practitioner`, and `PractitionerRole`.
 Its `PractitionerRole` resources reference a practitioner and a practice-site
