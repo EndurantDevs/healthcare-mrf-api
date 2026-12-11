@@ -299,7 +299,7 @@ async def _recipe_case(monkeypatch, *, archive_complete):
 
 
 async def _seed_replacement_archive(case):
-    """Supply canonical archive membership as a real, separate preparation prerequisite."""
+    """Supply canonical archive membership ahead of the build, as an earlier import would."""
     for unit in ("2", "3"):
         await case.database.first(
             _INSERT_ARCHIVE_ADDRESS_SQL.format(schema=case.schema),
@@ -310,6 +310,16 @@ async def _seed_replacement_archive(case):
             postal_code="90210",
             strict_source_bits=1,
         )
+
+
+async def _replacement_archive_keys(case):
+    """Read the archive key of each replacement office that is archived under its canonical key."""
+    archived = await case.database.all(
+        f"SELECT second_line, address_key::text FROM {case.schema}.address_archive_v2 "
+        f"WHERE second_line IN ('Suite 2', 'Suite 3') AND address_key = {case.schema}.addr_key_v1("
+        "first_line, second_line, city_name, state_name, postal_code, 'US')"
+    )
+    return {office[0]: office[1] for office in archived}
 
 
 async def _rows(case, table):
@@ -342,7 +352,7 @@ async def _publish(case, markers):
     )
 
 
-async def _assert_addresses(case, unrelated, *, archive_complete):
+async def _assert_addresses(case, unrelated):
     """Preserve the full same-NPI peer, exact unrelated row and canonical input semantics."""
     serving_rows = await _rows(case, "entity_address_unified")
     offices = [address_row for address_row in serving_rows if address_row["npi"] == 1234567893]
@@ -352,13 +362,15 @@ async def _assert_addresses(case, unrelated, *, archive_complete):
     expected = {"payer_positive_logits": None, **unrelated} if "payer_positive_logits" in retained else unrelated
     assert retained == expected
     assert all(address_row["formatted_address"] for address_row in offices)
-    if archive_complete:
-        assert all(address_row["address_key"] for address_row in offices)
-    else:
-        assert {address_row["second_line"] for address_row in offices if address_row["address_key"] is None} == {
-            "Suite 2",
-            "Suite 3",
-        }
+    # Each new office is served with the canonical key of its archive row, seeded or added by the overlay build.
+    keys_by_unit = await _replacement_archive_keys(case)
+    assert set(keys_by_unit) == {"Suite 2", "Suite 3"}
+    assert all(address_row["address_key"] for address_row in offices)
+    assert {
+        address_row["second_line"]: address_row["address_key"]
+        for address_row in offices
+        if address_row["second_line"] in keys_by_unit
+    } == keys_by_unit
     assert all(address_row["geo_assurance_version"] is not None for address_row in serving_rows)
 
 
@@ -387,10 +399,11 @@ async def test_native_published_replacement_runs_real_partial_recipe_and_recover
         support = await _support(case)
         unrelated = next(address_row for address_row in before_rows if address_row["npi"] == 1000000004)
         markers = _markers()
+        assert len(await _replacement_archive_keys(case)) == (2 if archive_complete else 0)
         publication_metrics = await _publish(case, markers)
         assert publication_metrics["serving_recovery"]["phase"] == "published"
         assert await _alias(case.database, case.schema) == "endpoint_shared"
-        await _assert_addresses(case, unrelated, archive_complete=archive_complete)
+        await _assert_addresses(case, unrelated)
         after = await _state(case)
         assert after["metadata"]["address"]["local_generation"] == before["metadata"]["address"]["local_generation"] + 1
         assert (

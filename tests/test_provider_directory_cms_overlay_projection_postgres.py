@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from process import provider_directory_address_overlay_archive as overlay_archive
 from process import provider_directory_cms_overlay_projection as projection
 from tests.provider_directory_profile_delta_test_support import _delta_database
 from tests.test_address_format_db import _load_migration
@@ -264,6 +265,8 @@ async def _seed_archive(database, schema):
 
 async def _setup(database, schema, monkeypatch):
     monkeypatch.setattr(fhir, "db", database)
+    # Parity is defined over one fixed archive, and this reduced archive fixture cannot take new rows.
+    monkeypatch.setattr(overlay_archive, "archive_missing", AsyncMock(return_value={"skipped": True}))
     await _install_canonical_functions(database, schema)
     formatter = _load_migration()
     await database.status(formatter._humanize_component_function_sql(schema))

@@ -70287,14 +70287,9 @@ def _address_overlay_publish_result(
         "address_alias_generation": stage_metric_dict.get("address_alias_generation", 0),
         "alias_candidates": stage_metric_dict.get("alias_candidates", 0),
         "aliases_materialized": stage_metric_dict.get("aliases_materialized", 0),
-        "alias_residual_source_keys": stage_metric_dict.get(
-            "alias_residual_source_keys",
-            0,
-        ),
-        "archive_premise_key_backfill_rows": stage_metric_dict.get(
-            "archive_premise_key_backfill_rows",
-            0,
-        ),
+        "alias_residual_source_keys": stage_metric_dict.get("alias_residual_source_keys", 0),
+        "archive_missing_addresses": stage_metric_dict.get("archive_missing_addresses", {}),
+        "archive_premise_key_backfill_rows": stage_metric_dict.get("archive_premise_key_backfill_rows", 0),
         "archive_coordinate_backfill_rows": stage_metric_dict.get("archive_coordinate_backfill_rows", 0),
         "duplicates_removed": stage_metric_dict["duplicates_removed"],
         "copied_existing": stage_metric_dict["copied_existing"],

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from api.endpoint import npi
+from process import provider_directory_address_overlay_archive as overlay_archive
 
 unified = importlib.import_module("process.entity_address_unified")
 directory = importlib.import_module("process.provider_directory_fhir")
@@ -129,6 +130,11 @@ def _stub_overlay_population_dependencies(monkeypatch, events):
         "_materialize_address_overlay_aliases",
         AsyncMock(side_effect=_record_overlay_event(events, "aliases", {})),
     )
+    monkeypatch.setattr(
+        overlay_archive,
+        "archive_missing",
+        AsyncMock(side_effect=_record_overlay_event(events, "archive", {"staged": 0, "inserted": 0})),
+    )
     for function_name, event_name, changed_rows in (
         ("_backfill_address_overlay_stage_premise_keys", "premise", 1),
         ("_backfill_address_overlay_stage_formatted_addresses", "formatted", 2),
@@ -167,7 +173,9 @@ async def test_overlay_population_hydrates_after_alias_rewrite(monkeypatch):
         {},
     )
 
-    assert events == ["aliases", "premise", "formatted", "coordinates", "dedupe"]
+    # The archive must gain the missing addresses before the stage is hydrated from it.
+    assert events == ["aliases", "archive", "premise", "formatted", "coordinates", "dedupe"]
+    assert metrics["archive_missing_addresses"] == {"staged": 0, "inserted": 0}
     assert metrics["archive_premise_key_backfill_rows"] == 1
     assert metrics["archive_formatted_address_backfill_rows"] == 2
     formatted = directory._backfill_address_overlay_stage_formatted_addresses

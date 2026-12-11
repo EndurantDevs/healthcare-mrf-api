@@ -5,6 +5,7 @@
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
+from process import provider_directory_address_overlay_archive as overlay_archive
 from process.ext import address_batch_stage as batches
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE, ADDRESS_FORMAT_VERSION
 
@@ -194,6 +195,7 @@ def _fallback_formatted_sql(fhir, schema, stage_ref, relation, scope):
 async def _finish_stage(fhir, schema, stage_table, stage_ref, source_ids, metrics):
     metrics["countries_normalized"] = await fhir._normalize_address_overlay_stage_countries(stage_ref)
     metrics.update(await fhir._materialize_address_overlay_aliases(schema, stage_ref))
+    metrics["archive_missing_addresses"] = await overlay_archive.archive_missing(fhir, schema, stage_ref)
     metrics.update(await fhir._hydrate_address_overlay_stage_from_archive(schema, stage_ref, source_ids=source_ids))
     selected = metrics["components"]
     resources = (

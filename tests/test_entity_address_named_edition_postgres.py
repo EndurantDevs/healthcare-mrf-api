@@ -211,7 +211,7 @@ async def _assert_named_followup_through_cutover(monkeypatch, edition_factory):
             await native.publish_entity_address_unified_generation(job_by_field)
             assert cached == [False]
             assert observed_by_field == {"writer_locked": False}
-            await _assert_addresses(case, unrelated, archive_complete=True)
+            await _assert_addresses(case, unrelated)
 
 
 async def _assert_replacement_keeps_named_peer(monkeypatch, edition_factory):
@@ -244,7 +244,7 @@ async def _assert_replacement_keeps_named_peer(monkeypatch, edition_factory):
             assert metrics["serving_recovery"]["phase"] == "published"
             assert cached == [True]
             assert observed_by_field == {"writer_sqlstate": "55P03"}
-            await _assert_addresses(case, unrelated, archive_complete=True)
+            await _assert_addresses(case, unrelated)
 
 
 async def test_named_followup_runs_overlay_and_partial_address_through_cutover(monkeypatch):
