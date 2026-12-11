@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""SQL shared by prescription autocomplete migration and staged publication."""
+"""SQL for prepared prescription tables and their autocomplete rollups."""
 
 from __future__ import annotations
 
@@ -96,4 +96,32 @@ def prescription_autocomplete_rollup_insert_sql(
             "rx_name,generic_name,brand_name,total_claims,total_drug_cost,total_benes,source_relation_fingerprint)"
         ),
         fingerprint=fingerprint,
+    )
+
+
+async def order_staged_provider_prescriptions(database, schema, stage) -> None:
+    """Order a completed input without changing the indexes an earlier writer prepared."""
+    table = stage.__tablename__
+    prefix = "pricing_provider_prescription_"
+    if stage.__main_table__ != "pricing_provider_prescription" or not table.startswith(prefix) or table == prefix:
+        raise ValueError("provider prescription ordering requires a private stage")
+    index = "rx_order_" + table.removeprefix(prefix)
+    async with database.transaction():
+        indexscan = await database.scalar("SHOW enable_indexscan")
+        for statement in provider_prescription_order_sql(schema, table, index, indexscan):
+            await database.status(statement)
+        await database.status(f"ANALYZE {_table(schema, table)}")
+
+
+def provider_prescription_order_sql(schema: str, table: str, index: str, indexscan: str) -> tuple[str, ...]:
+    """Order a private heap in one transaction, leaving its declared indexes intact."""
+    if indexscan not in ("on", "off"):
+        raise ValueError("unexpected PostgreSQL enable_indexscan setting")
+    return (
+        f"CREATE INDEX {_quote(index)} ON {_table(schema, table)} (year, rx_code_system, rx_code)",
+        # A cold index walk can reread the entire heap many times. Sort it sequentially.
+        "SET LOCAL enable_indexscan = off",
+        f"CLUSTER {_table(schema, table)} USING {_quote(index)}",
+        f"SET LOCAL enable_indexscan = {indexscan}",
+        f"DROP INDEX {_table(schema, index)}",
     )

@@ -32,6 +32,8 @@ class _PublishDatabase:
         return 1
 
     async def scalar(self, statement):
+        if str(statement) == "SHOW enable_indexscan":
+            return "on"
         assert "extension_record.extname = 'pg_trgm'" in str(statement)
         return "mrf"
 
@@ -47,9 +49,10 @@ def _assert_publish_contract(publish_database):
     assert "provider_stage RENAME TO pricing_provider_prescription" in sql_statements
     assert ("provider_stage_rx_ac_gin RENAME TO pricing_provider_rx_autocomplete_trgm_idx") in sql_statements
     assert "autocomplete_stage RENAME TO pricing_provider_rx_rollup" in sql_statements
-    assert publish_database.statements[-1] == (
-        "UPDATE mrf.pricing_provider_rx_rollup SET source_relation_fingerprint='mrf.pricing_provider_prescription';"
+    assert publish_database.statements[0] == (
+        "UPDATE mrf.autocomplete_stage SET source_relation_fingerprint='mrf.pricing_provider_prescription';"
     )
+    assert publish_database.statements[1] == "SET LOCAL lock_timeout='75ms'"
 
 
 @pytest.mark.asyncio
@@ -128,6 +131,59 @@ async def test_staging_build_declares_autocomplete_trigram_index(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_ordering_a_closed_provider_heap_preserves_all_existing_index_names():
+    model = drug_claims.PricingProviderPrescription
+    stage = drug_claims.make_class(model, "sample_76543210", schema_override="input_schema")
+    database = _PublishDatabase()
+    await drug_claims.order_staged_provider_prescriptions(database, "input_schema", stage)
+    name = stage.__tablename__
+    index = "rx_order_sample_76543210"
+    assert database.transaction_entries == 1
+    assert database.statements == [
+        f'CREATE INDEX "{index}" ON "input_schema"."{name}" (year, rx_code_system, rx_code)',
+        "SET LOCAL enable_indexscan = off",
+        f'CLUSTER "input_schema"."{name}" USING "{index}"',
+        "SET LOCAL enable_indexscan = on",
+        f'DROP INDEX "input_schema"."{index}"',
+        f'ANALYZE "input_schema"."{name}"',
+    ]
+    with pytest.raises(ValueError, match="private stage"):
+        await drug_claims.order_staged_provider_prescriptions(database, "input_schema", model)
+
+
+@pytest.mark.asyncio
+async def test_archive_orders_its_private_drug_heap_before_restoring_source_indexes(monkeypatch):
+    from process import reference_family_archive as archive
+
+    spec = archive.reference_family_receive_spec("drug-claims")
+    ownership = SimpleNamespace(schema_name="restored")
+    steps = []
+    monkeypatch.setattr(
+        archive,
+        "verify_model_family_stage_ownership",
+        AsyncMock(side_effect=lambda *_a, **_kw: steps.append("validated")),
+    )
+    monkeypatch.setattr(
+        archive, "_execute_model_statement", AsyncMock(side_effect=lambda _s, stmt: steps.append(str(stmt)))
+    )
+    monkeypatch.setattr(
+        archive, "_create_model_indexes", AsyncMock(side_effect=lambda *_a, **_kw: steps.append("indexed"))
+    )
+    session = SimpleNamespace(scalar=AsyncMock(return_value="off"))
+    await archive.complete_model_family_stage(session, spec, ownership)
+    assert str(session.scalar.await_args.args[0]) == "SHOW enable_indexscan"
+    assert steps == [
+        "validated",
+        'CREATE INDEX "restore_rx_order" ON "restored"."pricing_provider_prescription" (year, rx_code_system, rx_code)',
+        "SET LOCAL enable_indexscan = off",
+        'CLUSTER "restored"."pricing_provider_prescription" USING "restore_rx_order"',
+        "SET LOCAL enable_indexscan = off",
+        'DROP INDEX "restored"."restore_rx_order"',
+        "indexed",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_staging_build_requires_pg_trgm_extension(monkeypatch):
     staging_model = drug_claims.make_class(
         drug_claims.PricingProviderPrescription,
@@ -162,7 +218,12 @@ async def test_finalize_materialization_orders_publish_steps(
     monkeypatch.setattr(
         drug_claims,
         "_staging_classes",
-        lambda suffix, schema: {"PricingPrescription": "stage"},
+        lambda suffix, schema: {"PricingProviderPrescription": "stage"},
+    )
+    monkeypatch.setattr(
+        drug_claims,
+        "order_staged_provider_prescriptions",
+        AsyncMock(side_effect=lambda *_args: calls.append("order provider heap")),
     )
     monkeypatch.setattr(
         drug_claims,
@@ -193,7 +254,7 @@ async def test_finalize_materialization_orders_publish_steps(
     )
 
     await drug_claims._materialize_and_publish_drug_claims(request)
-    expected_calls = ["live", "materialize"]
+    expected_calls = ["order provider heap", "live", "materialize"]
     if should_defer_indexes:
         expected_calls.append("indexes")
     expected_calls.append("publish")

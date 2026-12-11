@@ -34,6 +34,49 @@ class _TransactionalAsyncpgDatabase(_AsyncpgDatabase):
             yield
 
 
+@pytest.mark.asyncio
+async def test_ordering_a_resumed_drug_stage_preserves_its_rows_and_indexes():
+    dsn = os.getenv("HLTHPRT_PRESCRIPTION_AUTOCOMPLETE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("requires disposable PostgreSQL")
+    schema = f"drug_stage_order_{uuid.uuid4().hex[:12]}"
+    stage = drug_claims.make_class(drug_claims.PricingProviderPrescription, "sample_01234567", schema_override=schema)
+    table = stage.__tablename__
+    relation = f'"{schema}"."{table}"'
+    connection = await asyncpg.connect(dsn)
+    database = _TransactionalAsyncpgDatabase(connection)
+    try:
+        await connection.execute(f'CREATE SCHEMA "{schema}"')
+        await connection.execute(f"CREATE TABLE {relation} (year int, rx_code_system text, rx_code text, npi bigint)")
+        await connection.execute(f"INSERT INTO {relation} VALUES (2023,'RX','B',1),(2023,'RX','A',2)")
+        await connection.execute(
+            f'CREATE INDEX "{table}_pricing_provider_rx_year_code_idx" ON {relation} (year,rx_code_system,rx_code)'
+        )
+        await connection.execute(f'CREATE INDEX "by_provider" ON {relation} (npi)')
+        inventory = "SELECT indexdef FROM pg_indexes WHERE schemaname=$1 AND tablename=$2 ORDER BY indexname"
+        indexes = await connection.fetch(inventory, schema, table)
+        contents = f"SELECT array_agg(rx_code||npi::text ORDER BY ctid) FROM {relation}"
+        trial = connection.transaction()
+        await trial.start()
+        try:
+            await connection.execute("SET LOCAL enable_indexscan = on")
+            await drug_claims.order_staged_provider_prescriptions(database, schema, stage)
+            assert await connection.fetchval("SHOW enable_indexscan") == "on"
+            assert await connection.fetchval(contents) == ["A2", "B1"]
+        finally:
+            await trial.rollback()
+        assert await connection.fetchval(contents) == ["B1", "A2"]
+        async with connection.transaction():
+            await connection.execute("SET LOCAL enable_indexscan = off")
+            await drug_claims.order_staged_provider_prescriptions(database, schema, stage)
+            assert await connection.fetchval("SHOW enable_indexscan") == "off"
+        assert await connection.fetchval(contents) == ["A2", "B1"]
+        assert await connection.fetch(inventory, schema, table) == indexes
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await connection.close()
+
+
 def _load_rollup_migration():
     specification = importlib.util.spec_from_file_location(
         "prescription_autocomplete_rollup_postgres_migration",
@@ -186,44 +229,31 @@ async def _publication_generation(connection, schema):
     return tuple(publication_row) if publication_row else None
 
 
-async def _wait_for_publication_lock(connection, writer_pid):
-    for _attempt in range(100):
-        wait_type = await connection.fetchval(
-            "SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1",
-            writer_pid,
-        )
-        if wait_type == "Lock":
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("publication did not wait for the active reader")
+async def _assert_atomic_publication_reader(reader, observer, staged, schema, monkeypatch):
+    retry_started = asyncio.Event()
+    release_retry = asyncio.Event()
+    retry = drug_claims.wait_for_publication_lock
 
+    async def observe_retry(error, attempt, *, max_attempts):
+        await retry(error, attempt, max_attempts=max_attempts)
+        retry_started.set()
+        await asyncio.wait_for(release_retry.wait(), timeout=5)
 
-async def _assert_atomic_publication_reader(
-    reader,
-    writer,
-    staged,
-    schema,
-):
-    async with reader.transaction():
-        assert await _publication_generation(reader, schema) == (
-            "Prior name",
-            "Prior name",
-            True,
-        )
-        publication = asyncio.create_task(drug_claims._publish_by_table_rename(staged, schema))
-        await _wait_for_publication_lock(reader, writer.get_server_pid())
-        assert not publication.done()
-        assert await _publication_generation(reader, schema) == (
-            "Prior name",
-            "Prior name",
-            True,
-        )
-    await asyncio.wait_for(publication, timeout=5)
-    assert await _publication_generation(reader, schema) == (
-        "Aspirin",
-        "Aspirin",
-        True,
-    )
+    monkeypatch.setattr(drug_claims, "wait_for_publication_lock", observe_retry)
+    previous = ("Prior name", "Prior name", True)
+    publication = None
+    try:
+        async with reader.transaction():
+            assert await _publication_generation(reader, schema) == previous
+            publication = asyncio.create_task(drug_claims._publish_by_table_rename(staged, schema))
+            await asyncio.wait_for(retry_started.wait(), timeout=5)
+            assert await _publication_generation(reader, schema) == previous
+            assert await asyncio.wait_for(_publication_generation(observer, schema), timeout=1) == previous
+    finally:
+        release_retry.set()
+        if publication is not None:
+            await asyncio.wait_for(publication, timeout=5)
+    assert await _publication_generation(reader, schema) == ("Aspirin", "Aspirin", True)
 
 
 @pytest.mark.asyncio
@@ -335,6 +365,28 @@ async def test_rollup_migration_rejects_incompatible_existing_table(
         await connection.close()
 
 
+async def _assert_published_rollup(connection, schema):
+    assert (
+        await connection.fetchval(
+            f'SELECT COUNT(*) FROM "{schema}".{ROLLUP_TABLE} '
+            "WHERE source_relation_fingerprint = "
+            f"'{schema}.pricing_provider_prescription'"
+        )
+        == 1
+    )
+    primary_key = await connection.fetchval(
+        """
+        SELECT pg_get_constraintdef(c.oid)
+        FROM pg_constraint AS c
+        JOIN pg_index AS i ON i.indexrelid = c.conindid
+        WHERE c.conrelid = $1::regclass AND c.contype = 'p'
+          AND i.indisvalid AND i.indisready AND i.indisunique
+        """,
+        f"{schema}.{ROLLUP_TABLE}",
+    )
+    assert primary_key == "PRIMARY KEY (year, rx_code_system, rx_code, variant_id)"
+
+
 @pytest.mark.asyncio
 async def test_staged_drug_claims_publication_keeps_current_rollup(monkeypatch):
     """Create and atomically rename the model-declared import rollup."""
@@ -347,6 +399,7 @@ async def test_staged_drug_claims_publication_keeps_current_rollup(monkeypatch):
     schema = f"prescription_rollup_publish_{uuid.uuid4().hex[:12]}"
     connection = await asyncpg.connect(dsn)
     reader = await asyncpg.connect(dsn)
+    observer = await asyncpg.connect(dsn)
     staged = drug_claims._staging_classes(
         "abcdefghijkl_12345678",
         schema,
@@ -369,26 +422,11 @@ async def test_staged_drug_claims_publication_keeps_current_rollup(monkeypatch):
             staged["PricingProviderPrescriptionAutocomplete"],
             schema,
         )
-        await _assert_atomic_publication_reader(
-            reader,
-            connection,
-            staged,
-            schema,
-        )
+        await _assert_atomic_publication_reader(reader, observer, staged, schema, monkeypatch)
 
-        assert (
-            await connection.fetchval(
-                f'SELECT COUNT(*) FROM "{schema}".{ROLLUP_TABLE} '
-                "WHERE source_relation_fingerprint = "
-                f"'{schema}.pricing_provider_prescription'"
-            )
-            == 1
-        )
-        assert await connection.fetchval(
-            "SELECT to_regclass($1)",
-            f"{schema}.{ROLLUP_TABLE}_idx_primary",
-        )
+        await _assert_published_rollup(connection, schema)
     finally:
+        await observer.close()
         await reader.close()
         await connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await connection.close()

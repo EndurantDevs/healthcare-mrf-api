@@ -186,6 +186,9 @@ from process.reference_family_model_indexes import (
 from process.reference_family_model_indexes import (
     _witness_index_element as _witness_index_element,
 )
+from process.reference_family_model_indexes import (
+    complete_model_family_stage as complete_model_family_stage,
+)
 from process.reference_family_mrf_receipts import _AUX_NATIVE_SET_CONTRACT as _AUX_NATIVE_SET_CONTRACT
 from process.reference_family_mrf_receipts import _AUX_SCHEMA as _AUX_SCHEMA
 from process.reference_family_mrf_receipts import _canonical_model_receipt as _canonical_model_receipt
@@ -4024,19 +4027,6 @@ async def complete_reference_family_restore(
     await complete_model_family_stage(session, _ownership_spec(ownership), ownership)
     if ownership.importer_id == "drug-claims":
         await prepare_reference_dictionary_effects(session, ownership, max_bytes=max_bytes)
-
-
-async def complete_model_family_stage(
-    session: Any,
-    spec: ReferenceFamilySpec,
-    ownership: ReferenceFamilyStageOwnership,
-    *,
-    include_identity: bool = False,
-) -> None:
-    """Verify custody, then finish native indexes and indexed set relationship checks."""
-
-    await verify_model_family_stage_ownership(session, spec, ownership, include_identity=include_identity)
-    await _create_model_indexes(session, spec, ownership.schema_name, create_constraints=True)
 
 
 async def _execute_model_statement(session, statement):
