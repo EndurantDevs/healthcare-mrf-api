@@ -297,6 +297,10 @@ async def _assert_copied_metadata(actors, settings, importer):
         assert await session.scalar(text(f'SELECT count(*) FROM "{schema}".code_catalog')) == 1 + len(
             _payload(importer)["code_catalog"]
         )
+        assert await session.scalar(
+            text("SELECT EXISTS(SELECT FROM pg_stats WHERE schemaname=:schema AND tablename='code_catalog')"),
+            {"schema": schema},
+        )
         with pytest.raises(DBAPIError):
             async with session.begin_nested():
                 await session.execute(text(f'DELETE FROM "{schema}".code_catalog'))
