@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from db.models import EntityAddressUnified, db
+from process import entity_address_archive_fill as archive_fill
+from process.ext import address_batch_stage as stage
 from process.ext import address_canon
 from process.ext.address_canon import migrate_legacy_archive_to_v2, resolve_into_archive, stamp_address_keys
 from process.ext.utils import make_class
@@ -1907,3 +1909,168 @@ async def test_overlay_build_archives_keyed_addresses_the_archive_lacks(monkeypa
     ]
     # A copy keeps its old key until its own source is rebuilt, so it is staged again and changes nothing.
     assert (rerun_metrics["staged"], rerun_metrics["inserted"]) == (1, 0)
+
+
+OLD_KEYS_BY_STREET = {
+    "110 Refresh Fill Way": "00000000-0000-4000-8000-0000000000c1",
+    "220 Refresh Fill Way": "00000000-0000-4000-8000-0000000000c2",
+    "330 Refresh Fill Way": "00000000-0000-4000-8000-0000000000c3",
+}
+
+
+def _refresh_fill_key_sql(schema, street):
+    return f"{schema}.addr_key_v1('{street}', NULL, 'Austin', 'TX', '78701', 'US')"
+
+
+async def _seed_refresh_fill(schema, raw_table, cache_table):
+    """Seed raw rows with outdated keys, their old archive rows, and the native key cache of the refresh."""
+    await _drop_refresh_fill(schema, raw_table, cache_table)
+    await db.status(entity_address_unified._prepare_raw_stage_sql(schema, raw_table))
+    raw_rows = [
+        ("nppes", "110 Refresh Fill Way", "TX", OLD_KEYS_BY_STREET["110 Refresh Fill Way"]),
+        ("cms_doctors", "110 Refresh Fill Way", "TX", OLD_KEYS_BY_STREET["110 Refresh Fill Way"]),
+        ("mrf", "220 Refresh Fill Way", "TX", OLD_KEYS_BY_STREET["220 Refresh Fill Way"]),
+        ("facility_anchor:hospital", "330 Refresh Fill Way", "TX", OLD_KEYS_BY_STREET["330 Refresh Fill Way"]),
+        ("ptg", "440 Refresh Fill Way", "TX", None),
+        ("nppes", "550 Refresh Fill Way", "ZZ", None),
+    ]
+    for number, (source_name, street, state, stored_key) in enumerate(raw_rows):
+        await db.status(
+            f"""
+            INSERT INTO {schema}.{raw_table}
+                (entity_type, entity_id, npi, type, taxonomy_array, plans_network_array, procedures_array,
+                 medications_array, first_line, city_name, state_name, postal_code, country_code,
+                 source_priority, address_source, source_record_id, address_key, checksum)
+            VALUES ('npi', '{number}', {1000000000 + number}, 'practice', '{{}}', '{{}}', '{{}}', '{{}}',
+                    '{street}', 'Austin', '{state}', '78701', 'US', 1, '{source_name}', 'row-{number}',
+                    {f"'{stored_key}'" if stored_key else "NULL"}, {number});
+            """
+        )
+    # The 330 row's old archive entry lies in another ZIP code, so its point must not be copied.
+    for street, old_key in OLD_KEYS_BY_STREET.items():
+        await db.status(
+            f"""
+            INSERT INTO {schema}.address_archive_v2
+                (address_key, identity_key, identity_version, precision, first_line, state_code, zip5,
+                 country_code, lat, long, source_bits)
+            VALUES ('{old_key}', 'refresh-fill-{old_key}', 2, 'street', '{street}', 'TX',
+                    '{"78799" if street.startswith("330") else "78701"}', 'US', 30.25, -97.75, 1);
+            """
+        )
+    # The current key of the 220 row is archived already, but without a point.
+    await db.status(
+        f"""
+        INSERT INTO {schema}.address_archive_v2
+            (address_key, identity_key, identity_version, precision, first_line, state_code, zip5,
+             country_code, source_bits)
+        VALUES ({_refresh_fill_key_sql(schema, "220 Refresh Fill Way")},
+                {schema}.addr_identity_key_v1('220 Refresh Fill Way', NULL, 'Austin', 'TX', '78701', 'US'),
+                2, 'street', '220 Refresh Fill Way', 'TX', '78701', 'US', 128);
+        """
+    )
+    lookup = stage.lookup_key_sql(stage.ADDRESS_FIELDS)
+    fields = ",".join(stage.ADDRESS_FIELDS)
+    await db.status(
+        f"CREATE UNLOGGED TABLE {schema}.{cache_table} AS SELECT DISTINCT {lookup} AS lookup_key, "
+        f"jsonb_build_object('address_key', {schema}.addr_key_v1({fields})) AS native_fields "
+        f"FROM {schema}.{raw_table};"
+    )
+
+
+async def _drop_refresh_fill(schema, raw_table, cache_table):
+    await db.status(f"DROP TABLE IF EXISTS {schema}.{raw_table}, {schema}.{cache_table};")
+    await db.status(f"DELETE FROM {schema}.address_archive_v2 WHERE first_line LIKE '%Refresh Fill Way';")
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_refresh_archives_current_keys_of_every_source(monkeypatch):
+    """A row whose stored key is outdated must get its current key and keep its point, whatever its source."""
+    _requires_test_database()
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TRUST_SOURCE_ADDRESS_KEY", "false")
+    schema = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
+    raw_table, cache_table = "refresh_fill_raw_test", "refresh_fill_cache_test"
+    await _seed_refresh_fill(schema, raw_table, cache_table)
+    token = archive_fill.batches._TABLE.set(f"{schema}.{cache_table}")
+    context, rerun_context = {}, {}
+    try:
+        await archive_fill.archive_missing_addresses(
+            entity_address_unified, schema, raw_table, context=context, run_id=None
+        )
+        await archive_fill.archive_missing_addresses(
+            entity_address_unified, schema, raw_table, context=rerun_context, run_id=None
+        )
+        archive_fill.batches._TABLE.reset(token)
+        token = None
+        await db.status(entity_address_unified._enrich_raw_stage_sql(schema, raw_table))
+        served_rows = await db.all(
+            f"""
+            SELECT raw.address_source, raw.lat::float, archived.source_bits, archived.strict_source_bits,
+                   raw.address_key = {schema}.addr_key_v1(raw.first_line, NULL, 'Austin', 'TX', '78701', 'US')
+              FROM {schema}.{raw_table} AS raw
+              LEFT JOIN {schema}.address_archive_v2 AS archived ON archived.address_key = raw.address_key
+             ORDER BY raw.entity_id;
+            """
+        )
+        scratch_count = await db.scalar(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = :schema AND tablename LIKE '%archive_fill%';",
+            schema=schema,
+        )
+    finally:
+        if token is not None:
+            archive_fill.batches._TABLE.reset(token)
+        await _drop_refresh_fill(schema, raw_table, cache_table)
+
+    # Whether the native canonicalizer is installed depends on the environment that runs this test.
+    assert set(context["address_archive_fill"].pop("sql_keyed_sources")) <= {"nppes", "cms_doctors", "facility_anchor"}
+    assert context["address_archive_fill"] == {
+        "missing": {"cms_doctors": 1, "facility_anchor": 1, "nppes": 1},
+        # The second source of an address only adds its source bit.
+        "inserted": {"nppes": 1, "cms_doctors": 0, "facility_anchor": 1},
+        "coordinates_copied": 2,
+        "still_missing": {},
+        "failed_sources": [],
+        "unchecked": 0,
+    }
+    assert [tuple(served_row) for served_row in served_rows] == [
+        ("nppes", 30.25, 3, 0, True),
+        ("cms_doctors", 30.25, 3, 0, True),
+        ("mrf", 30.25, 128, 0, True),
+        ("facility_anchor:hospital", None, 8, 0, True),
+        ("ptg", None, None, None, None),
+        ("nppes", None, None, None, None),
+    ]
+    assert rerun_context["address_archive_fill"]["missing"] == {}
+    assert rerun_context["address_archive_fill"]["coordinates_copied"] == 0
+    assert scratch_count == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_refresh_reports_a_source_it_cannot_archive(monkeypatch, caplog):
+    """One bad address costs its source the current keys, not the whole refresh."""
+    _requires_test_database()
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TRUST_SOURCE_ADDRESS_KEY", "false")
+    schema = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
+    raw_table, cache_table = "refresh_fill_raw_test", "refresh_fill_cache_test"
+    resolve = archive_fill.resolve_into_archive
+
+    async def resolve_or_fail(*args, source_bit, **kwargs):
+        if source_bit == 8:
+            raise RuntimeError("Canonical address key collision")
+        return await resolve(*args, source_bit=source_bit, **kwargs)
+
+    monkeypatch.setattr(archive_fill, "resolve_into_archive", resolve_or_fail)
+    await _seed_refresh_fill(schema, raw_table, cache_table)
+    token = archive_fill.batches._TABLE.set(f"{schema}.{cache_table}")
+    context_map = {}
+    try:
+        await archive_fill.archive_missing_addresses(
+            entity_address_unified, schema, raw_table, context=context_map, run_id=None
+        )
+    finally:
+        archive_fill.batches._TABLE.reset(token)
+        await _drop_refresh_fill(schema, raw_table, cache_table)
+
+    assert context_map["address_archive_fill"]["failed_sources"] == ["facility_anchor"]
+    assert context_map["address_archive_fill"]["still_missing"] == {"facility_anchor": 1}
+    assert context_map["address_archive_fill"]["inserted"] == {"nppes": 1, "cms_doctors": 0}
+    assert "addresses without a current archive row" in caplog.text

@@ -12,6 +12,8 @@ ADDRESS_COLUMNS_BY_FIELD = {
 }
 # One run may catch up a whole backlog, so each archive statement gets more than the resolver's 10 minutes.
 RESOLVE_TIMEOUT = "60min"
+# The Location archive's state rule: these stand for an unknown state.
+JUNK_STATES_SQL = "'UN', 'XX', 'ZZ', 'NULL', 'N/A'"
 
 
 def _is_archive_writable(fhir):
@@ -44,7 +46,7 @@ def missing_addresses_sql(stage_ref, archive_ref, missing_ref):
          WHERE NOT EXISTS (
                 SELECT 1 FROM {archive_ref} AS archived WHERE archived.address_key = stage_row.address_key
            )
-           AND UPPER(BTRIM({state})) NOT IN ('UN', 'XX', 'ZZ', 'NULL', 'N/A')
+           AND UPPER(BTRIM({state})) NOT IN ({JUNK_STATES_SQL})
          ORDER BY stage_row.address_key, stage_row.source_record_id;
     """
 
