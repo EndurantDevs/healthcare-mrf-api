@@ -12,6 +12,7 @@ from process import network_fhir_typed_hyperedge as hyperedge
 from process import network_fhir_typed_hyperedge_mapping as hyperedge_mapping
 from process import network_fhir_typed_mapping as mapping
 from process import network_fhir_typed_source as typed_source
+from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION
 from process.network_fhir_plan_tier_graph import PLAN_EVIDENCE_DDL
 from process.network_fhir_typed_capture import LEGACY_TABLES, TABLES, _create_typed_capture_stage
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, CELL_COLUMNS, HYPEREDGE_KINDS
@@ -384,6 +385,12 @@ async def test_cumulative_delta_positive_check_across_layout_transitions(old_tab
             assert not await hyperedge.has_lost_cumulative_delta_positives(connection, old_stage, superset_stage)
             assert await hyperedge.has_lost_cumulative_delta_positives(connection, old_stage, missing_net_stage)
             assert await hyperedge.has_lost_cumulative_delta_positives(connection, old_stage, altered_addr_stage)
+
+            # A new address ruleset renames office keys, but a missing network is still a loss.
+            for successor in (missing_net_stage, altered_addr_stage):
+                successor.document = {"address_ruleset": CURRENT_ADDRESS_CANON_RULESET_VERSION}
+            assert await hyperedge.has_lost_cumulative_delta_positives(connection, old_stage, missing_net_stage)
+            assert not await hyperedge.has_lost_cumulative_delta_positives(connection, old_stage, altered_addr_stage)
     finally:
         for schema in schemas:
             await connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

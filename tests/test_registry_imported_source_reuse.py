@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import sys
 from copy import deepcopy
 from dataclasses import replace
 from time import perf_counter
@@ -16,8 +17,21 @@ import pytest
 
 from process import registry_imported_source_preparation as preparation
 from process import registry_imported_source_reuse as reuse
+from process.ext import address_fast
+from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION, current_canon_version
 from process.network_fhir_source_witness_contract import canonical, digest
-from process.network_fhir_typed_capture import COMPONENT, PREFIX
+from process.network_fhir_typed_capture import (
+    COMPONENT,
+    PREFIX,
+    TypedGraphAnchor,
+    TypedGraphCaptureOptions,
+    capture_typed_source_graph,
+)
+from process.network_fhir_typed_contract import (
+    KEPT_ADDRESS_RULESET_SOURCE_IDS,
+    TypedFHIRGraphError,
+    validate_graph_document,
+)
 from process.uhc_flex_practitioner_contract import UHC_FLEX_PRACTITIONER_SOURCE_ID
 from tests.test_registry_imported_source_preparation import prepare, refresh_receipt
 from tests.test_registry_imported_source_preparation import prepared_case as prepared_case
@@ -339,3 +353,60 @@ async def test_committed_preparation_recovers_after_new_connection_without_recap
             "SELECT EXISTS(SELECT FROM pg_namespace WHERE nspname=ANY($1::text[]))", created_schemas
         )
         await case.connection.close()
+
+
+@pytest.mark.parametrize("captured_ruleset", (None, CURRENT_ADDRESS_CANON_RULESET_VERSION - 1))
+def test_capture_keyed_by_another_address_ruleset_is_valid_but_not_reused(captured_ruleset):
+    """A capture keeps its stored keys, so only the ruleset that wrote them may reuse it."""
+    recipe = _recipe()
+    descriptor = recipe.source_pin.catalog_descriptor
+    capture = deepcopy(recipe.source_pin.capture)
+    assert capture["graph"].pop("address_ruleset") == CURRENT_ADDRESS_CANON_RULESET_VERSION
+    if captured_ruleset is not None:
+        capture["graph"]["address_ruleset"] = captured_ruleset
+    assert validate_graph_document(capture["graph"]) == capture["graph"]
+    del capture["capture_sha256"]
+    capture["capture_sha256"] = digest(capture)
+    historical = replace(recipe, source_pin=replace(recipe.source_pin, capture=capture))
+    assert reuse.is_compatible_typed_recipe(recipe, descriptor, None)
+    assert not reuse.is_compatible_typed_recipe(historical, descriptor, None)
+
+
+def test_kept_sources_have_no_address_ruleset_in_their_policy():
+    """The largest captures stay reusable after a ruleset change."""
+    for source_id in KEPT_ADDRESS_RULESET_SOURCE_IDS:
+        assert "address_ruleset" not in reuse.graph_policy(source_id)
+    assert reuse.graph_policy("source-a")["address_ruleset"] == CURRENT_ADDRESS_CANON_RULESET_VERSION
+
+
+@pytest.mark.parametrize("address_ruleset", (None, True, 0, "6"))
+def test_capture_document_rejects_a_malformed_address_ruleset(address_ruleset):
+    graph = _recipe().source_pin.capture["graph"]
+    with pytest.raises(TypedFHIRGraphError):
+        validate_graph_document({**graph, "address_ruleset": address_ruleset})
+
+
+@pytest.mark.asyncio
+async def test_capture_refuses_a_native_module_with_another_address_ruleset(monkeypatch):
+    """The stamp names the Python ruleset, so the module that writes the keys must match it."""
+    stale_version = current_canon_version() | {"ruleset_version": CURRENT_ADDRESS_CANON_RULESET_VERSION - 1}
+    monkeypatch.setitem(sys.modules, "ptg2_address_canon", SimpleNamespace(canon_version=lambda: stale_version))
+    address_fast._fast_module.cache_clear()
+    source_export, writer = Mock(), Mock()
+    try:
+        with pytest.raises(TypedFHIRGraphError, match="address_ruleset"):
+            await capture_typed_source_graph(
+                source_export,
+                writer,
+                source_profile=None,
+                reviewed_origin=None,
+                membership_as_of="2026-10-01",
+                capture_options=TypedGraphCaptureOptions(
+                    TypedGraphAnchor(str(uuid4()), "2026-10-01T00:00:00.000000+00:00"), "owner", ("reader",)
+                ),
+                catalog_descriptor=None,
+            )
+    finally:
+        address_fast._fast_module.cache_clear()
+    source_export.assert_not_called()
+    assert writer.mock_calls == []

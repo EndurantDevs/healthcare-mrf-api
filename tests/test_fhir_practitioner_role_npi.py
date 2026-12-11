@@ -306,7 +306,12 @@ def test_role_npi_policy_invalidates_only_registered_legacy_source_and_preserves
     refresh_receipt(affected_descriptor)
 
     affected_coordinates = replace(recipe.binding_coordinates, source_id=AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID)
-    legacy_graph = graph_document(affected_origin, original_graph["membership_as_of"], original_graph["counts"])
+    legacy_graph = graph_document(
+        affected_origin,
+        original_graph["membership_as_of"],
+        original_graph["counts"],
+        address_ruleset=original_graph["address_ruleset"],
+    )
     legacy_capture = _rehashed_capture(
         {**deepcopy(recipe.source_pin.capture), "graph": legacy_graph, "catalog_descriptor": affected_descriptor}
     )
@@ -317,12 +322,8 @@ def test_role_npi_policy_invalidates_only_registered_legacy_source_and_preserves
     )
     assert not reuse.is_compatible_typed_recipe(legacy_recipe, affected_descriptor, None)
 
-    upgraded_graph = graph_document(
-        affected_origin,
-        original_graph["membership_as_of"],
-        original_graph["counts"],
-        role_npi_policy=ROLE_NPI_POLICY,
-    )
+    upgraded_graph = deepcopy(legacy_graph)
+    upgraded_graph["role_npi_policy"] = ROLE_NPI_POLICY
     new_capture_id = str(reuse.imported_source_capture_id(affected_descriptor, upgraded_graph["membership_as_of"]))
     new_schema_name = "registry_fhir_typed_" + new_capture_id.replace("-", "")
     upgraded_capture = _rehashed_capture(

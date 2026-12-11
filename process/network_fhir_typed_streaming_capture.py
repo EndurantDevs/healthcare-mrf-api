@@ -31,6 +31,7 @@ from process.network_fhir_typed_contract import (
     HYPEREDGE_KINDS,
     ROLE_NPI_POLICY,
     V7_KINDS,
+    capture_address_ruleset,
     graph_document,
     policy_date,
     require,
@@ -411,6 +412,7 @@ async def stream_typed_source_hyperedges(source_export, *, source_profile, revie
         plan_tiers=has_plan_tiers,
         role_npi_policy=ROLE_NPI_POLICY if has_role_npi_policy else None,
         affiliation_subject_policy=AFFILIATION_SUBJECT_POLICY if has_primary_org_fallback else None,
+        address_ruleset=capture_address_ruleset(origin.source_id),
     )
     return capture, document
 

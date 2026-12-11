@@ -549,6 +549,14 @@ def _positive_edges_sql(stage):
     JOIN {stage.relation("locations")} l ON l.location_seq=lseq.location_seq"""
 
 
+def _office_keys_match_sql(old_stage, new_stage, old, new):
+    """Compare office keys only between captures keyed by the same address ruleset."""
+    rulesets = {(stage.document or {}).get("address_ruleset") for stage in (old_stage, new_stage)}
+    if len(rulesets) > 1:
+        return ""
+    return f"AND ({new}.address_key,{new}.canonical_identity)=({old}.address_key,{old}.canonical_identity)"
+
+
 async def has_lost_cumulative_delta_positives(connection, old_stage, new_stage):
     """Check whether any positive role-network-location tuple in `old_stage` is missing or altered in `new_stage`."""
     old_names = _stage_names(old_stage)
@@ -585,7 +593,7 @@ async def has_lost_cumulative_delta_positives(connection, old_stage, new_stage):
                          ON new_l.location_resource_id=old_l.location_resource_id
                        WHERE new_ls.location_set_id=new_r.location_set_id
                          AND new_l.location_seq=ANY(new_ls.location_seqs)
-                         AND (new_l.address_key,new_l.canonical_identity)=(old_l.address_key,old_l.canonical_identity)
+                         {_office_keys_match_sql(old_stage, new_stage, "old_l", "new_l")}
                      )
                  )
             )"""
@@ -597,6 +605,6 @@ async def has_lost_cumulative_delta_positives(connection, old_stage, new_stage):
             WHERE NOT EXISTS (SELECT 1 FROM ({after}) AS new
               WHERE (new.resource_type,new.resource_id,new.network_source_key,new.location_resource_id)
                   = (old.resource_type,old.resource_id,old.network_source_key,old.location_resource_id)
-                AND (new.provider_system,new.provider_id,new.address_key,new.canonical_identity)
-                  = (old.provider_system,old.provider_id,old.address_key,old.canonical_identity)))"""
+                AND (new.provider_system,new.provider_id)=(old.provider_system,old.provider_id)
+                {_office_keys_match_sql(old_stage, new_stage, "old", "new")}))"""
     )

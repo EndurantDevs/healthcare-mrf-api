@@ -12,7 +12,7 @@ import pytest
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_fhir_source_witness_contract import canonical, digest
 from process.network_fhir_typed_capture import PREFIX, TypedGraphAnchor
-from process.network_fhir_typed_contract import graph_document
+from process.network_fhir_typed_contract import capture_address_ruleset, graph_document
 from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
 from process.registry_initial_source_composition import validate_initial_source_recipes
 from process.registry_source_contribution_store import (
@@ -75,6 +75,7 @@ def _recipe(*, capture_id=5, tables=None, descriptor_version=6):
         origin,
         "2026-10-01",
         {"source_rows": 1, "projected_rows": 1, "pair_rows": 1, "reference_rows": 1, "provider_only_roles": 0},
+        address_ruleset=capture_address_ruleset(origin["source_id"]),
     )
     anchor = TypedGraphAnchor(str(UUID(int=capture_id)), "2026-10-01T00:00:00.000000+00:00")
     schema = PREFIX + UUID(anchor.capture_id).hex
