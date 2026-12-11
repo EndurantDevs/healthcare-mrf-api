@@ -636,9 +636,26 @@ async def test_ordinary_complete_page_has_finite_per_provider_envelope(monkeypat
             assert "hydrate" not in session.events
 
 
-def test_grouped_query_projection_keeps_legacy_envelope():
+def test_grouped_query_projection_bound_grows_with_rows():
     parsed = provider_http._parse_provider_request(_body(grouped_entity_selection=grouped_fixture.selection_document()))
-    assert provider_http._provider_response_limit(parsed, 200) == transport._MAX_RESPONSE_BYTES
+    assert provider_http._provider_response_limit(parsed, 200) == 201 * transport._MAX_RESPONSE_BYTES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("include_filter", [False, True])
+async def test_wide_native_rows_fill_a_complete_page(monkeypatch, grouped, include_filter):
+    session = _Session()
+    rows = [{"npi": str(1000000000 + index), "notes": "x" * 6000} for index in range(50)]
+    _install(monkeypatch, session, page_rows=rows)
+    body_map = {"include_filter": include_filter}
+    if grouped:
+        body_map["grouped_entity_selection"] = grouped_fixture.selection_document()
+
+    reply = await provider_http.serve_custom_import_providers(_request(_body(**body_map)), session)
+
+    assert reply.status == 200 and len(reply.body) > transport._MAX_RESPONSE_BYTES
+    assert len(json.loads(reply.body)["rows"]) == 50
 
 
 @pytest.mark.asyncio

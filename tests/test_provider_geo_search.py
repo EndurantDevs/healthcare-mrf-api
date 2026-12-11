@@ -174,18 +174,21 @@ def test_nearby_query_prefers_the_network_projection(monkeypatch):
         "search_provider_facts": True,
         "search_has_entity_type_code": False,
         "search_has_address_score": False,
+        "search_has_npi_index": False,
     }
     assert nearby_search_fields(None, _PROJECTION) == {
         "search_table_sql": _PROJECTION.table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": False,
         "search_has_address_score": False,
+        "search_has_npi_index": False,
     }
     assert nearby_search_fields(None, typed, "AND a.entity_type_code = :type") == {
         "search_table_sql": typed.table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": True,
         "search_has_address_score": False,
+        "search_has_npi_index": False,
     }
     assert nearby_search_fields(None, typed, "AND a.procedures_array && :codes") == {"search_table_sql": None}
     monkeypatch.setattr(npi, "scoped_geo_search_relation_sql", lambda *_args: None)
@@ -444,7 +447,34 @@ def test_projected_name_search_materializes_matched_npis_for_page_and_plan_count
     assert "FULL JOIN matched_npis" in unscoped_page and "OFFSET 0" in unscoped_page
 
 
-def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool):
+def test_few_matched_names_use_npi_lookups():
+    ilike = "\n AND LOWER(COALESCE(d.provider_last_name, '')) LIKE :q"
+    named = replace(
+        _nearby(extra_clause="\n AND a.confidence_score >= 45", ilike_clause=ilike),
+        search_has_address_score=True,
+        search_has_npi_index=True,
+    )
+    looked_up = "WHERE a.npi = named.npi"
+
+    for sql in (
+        build_native_nearby_count_sql(named),
+        build_native_nearby_sql(named, use_search_page=True),
+        build_native_nearby_sql(named, cursor_clause="\n AND a.cursor_distance_meters > :cursor"),
+    ):
+        assert looked_up in sql and "AND a.address_score >= 45\n" in sql
+        assert "(SELECT COUNT(*) FROM matched_npis) > :radius * 2000.0" in sql
+        assert "(SELECT COUNT(*) FROM matched_npis) <= :radius * 2000.0" in sql
+    for other in (
+        replace(named, search_has_npi_index=False),
+        replace(named, extra_clause="\n AND a.confidence_score >= 44"),
+        replace(named, extra_clause=""),
+        replace(named, use_taxonomy_filter=True),
+        replace(named, ilike_clause=""),
+    ):
+        assert looked_up not in build_native_nearby_count_sql(other)
+
+
+def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool, page_rows=()):
     """Stub nearby dependencies to verify claims-code projection eligibility and fallback."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -457,7 +487,7 @@ def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool):
         async def all(self, statement, **_params):
             sql = str(statement)
             recorded_statements.append(sql)
-            return [(0,)] if "AS total_count" in sql else []
+            return [(0,)] if "AS total_count" in sql else list(page_rows)
 
     @asynccontextmanager
     async def _acquire():
@@ -529,3 +559,19 @@ async def test_near_claims_filters_projection_and_array_fallback(monkeypatch):
         assert "a.medications_array @> ARRAY[:medication_code_0]::INTEGER[]" in sql
         assert "AND pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year)" in sql
         assert "AND pr.year = :filter_year AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END" in sql
+
+
+@pytest.mark.asyncio
+async def test_name_page_carries_its_total(monkeypatch):
+    """Match the name once: no separate count statement when the page already counted its rows."""
+    import json
+    from types import SimpleNamespace
+
+    row_by_name = {"npi_code": 8, "address_key": "key-8", "cursor_distance_meters": 1.0, "_geo_total": 3}
+    page_rows = [SimpleNamespace(_mapping=row_by_name)]
+    statements, _ = _install_claims_projection_fakes(monkeypatch, has_arrays=False, page_rows=page_rows)
+    query_args_by_name = {"lat": "41.8", "long": "-87.6", "q": "dental", "include_total": "1", "limit": "10"}
+    reply = await npi.get_near_npi(SimpleNamespace(args=query_args_by_name, app=SimpleNamespace()))
+    body = json.loads(reply.body)
+    assert body["total_count"] == 3 and [item["npi"] for item in body["items"]] == [8]
+    assert not [sql for sql in statements if "AS total_count" in sql]

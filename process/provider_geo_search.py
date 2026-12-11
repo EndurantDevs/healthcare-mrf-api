@@ -44,6 +44,7 @@ SEARCH_COLUMNS = LEGACY_SEARCH_COLUMNS | {"zip5", "postal_code"}
 ENTITY_TYPE_COLUMN = "entity_type_code"
 ADDRESS_SCORE_COLUMN = "address_score"
 DEFAULT_MIN_ADDRESS_SCORE = 45
+NPI_INDEX_SUFFIX = "_npi_def45"
 # Same switch as api.endpoint.npi.GEO_SERVICE_LOCATIONS_ENV; a test keeps them equal.
 GEO_SERVICE_LOCATIONS_ENV = "HLTHPRT_GEO_INCLUDE_SERVICE_LOCATIONS"
 _SERVICE_LOCATION_TYPES = ("primary", "secondary", "practice", "site")
@@ -125,6 +126,14 @@ def geo_address_score_column_available(relation: str) -> str:
         "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
         f"WHERE attrelid = {relation} AND attname = '{ADDRESS_SCORE_COLUMN}' "
         "AND attnum > 0 AND NOT attisdropped AND atttypid = 'pg_catalog.int2'::pg_catalog.regtype)"
+    )
+
+
+def geo_npi_index_available(relation: str) -> str:
+    """Check for the valid NPI lookup index on a trusted regclass expression."""
+    return (
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_index AS i JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid "
+        f"WHERE i.indrelid = {relation} AND i.indisvalid AND c.relname LIKE '%{NPI_INDEX_SUFFIX}')"
     )
 
 
@@ -371,6 +380,8 @@ async def _finish_generation(connection, schema: str, load_table: str, table: st
     relation = storage_relation(schema, table)
     await connection.execute(f"DROP TABLE IF EXISTS {relation}")
     await connection.execute(_projection_sql(schema, load_table, table))
+    # Index-only lookups need the visibility map from the first read, not from the first autovacuum.
+    await connection.execute(f"VACUUM {relation}")
     for name in _stage_tables(load_table).values():
         await connection.execute(f"DROP TABLE {storage_relation(schema, name)}")
     await connection.execute(
@@ -388,6 +399,11 @@ async def _finish_generation(connection, schema: str, load_table: str, table: st
         f"CREATE INDEX {table}_geo_taxonomy_def45 ON {relation} "
         f"USING gist (geo, taxonomy_array public.gist__intbig_ops) "
         f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}"
+    )
+    await connection.execute(
+        f"CREATE INDEX {table}{NPI_INDEX_SUFFIX} ON {relation} (npi) INCLUDE (geo, address_key, location_key, type, "
+        f"zip5, state_name, lat, long, address_precision, shares_identity, {ENTITY_TYPE_COLUMN}, "
+        f"{ADDRESS_SCORE_COLUMN}) WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}"
     )
     await connection.execute(f"ANALYZE {relation}")
     counts = await connection.fetchrow(

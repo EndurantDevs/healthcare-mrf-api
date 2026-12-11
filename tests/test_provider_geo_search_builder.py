@@ -188,6 +188,20 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
 
 
 @pytest.mark.asyncio
+async def test_build_covers_npi_lookups_without_heap_reads():
+    connection = _Connection(generation=3)
+    await builder.rebuild_provider_geo_search(connection, uses_service_locations=False)
+    executed_statements = [sql for sql, _args in connection.statements]
+    npi_index = executed_statements.index(
+        'CREATE INDEX provider_geo_search_g3_npi_def45 ON "mrf"."provider_geo_search_g3" (npi) INCLUDE (geo, '
+        "address_key, location_key, type, zip5, state_name, lat, long, address_precision, shares_identity, "
+        "entity_type_code, address_score) WHERE address_score >= 45"
+    )
+    vacuum = executed_statements.index('VACUUM "mrf"."provider_geo_search_g3"')
+    assert vacuum < npi_index < executed_statements.index('ANALYZE "mrf"."provider_geo_search_g3"')
+
+
+@pytest.mark.asyncio
 async def test_a_state_table_from_before_layouts_gains_the_column_once():
     connection = _Connection(is_current=[True], has_layout=False)
     await builder.rebuild_provider_geo_search(connection, uses_service_locations=True)

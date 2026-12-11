@@ -253,9 +253,11 @@ async def _read_geo_payload(request, session, parsed, verified, cursor_secret, t
     )
     if reply.status != 200 and parsed.managed_collection is not None:
         raise SanicException("Provider data is unavailable.", status_code=reply.status)
-    if reply.status != 200 or len(reply.body) > transport._MAX_RESPONSE_BYTES:
+    if reply.status != 200:
         raise CustomImportReadUnavailableError("provider geo response is unavailable")
     geo_payload = _geo_payload(reply.body, int(parsed.native_args.get("limit", "5")))
+    if len(reply.body) > _provider_response_limit(parsed, len(geo_payload["items"])):
+        raise CustomImportReadUnavailableError("provider geo response is unavailable")
     geo_payload["next_cursor"] = binding.next_cursor(geo_payload.pop("_custom_import_next_anchor"))
     await _hydrate_provider_rows(
         session, service, authorization, pinned_target, scope_preparer.prepared, parsed, query, geo_payload["items"]
