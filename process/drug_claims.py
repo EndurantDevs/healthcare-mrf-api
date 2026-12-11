@@ -44,6 +44,7 @@ from db.prescription_autocomplete_rollup_sql import (
     prescription_autocomplete_rollup_insert_sql,
     prescription_autocomplete_source_fingerprint_sql,
 )
+from process.claims_pricing import _find_dataset
 from process.control_lifecycle import mark_control_run
 from process.entity_address_cutover_contract import wait_for_publication_lock
 from process.ext.utils import (
@@ -601,13 +602,6 @@ def _build_stage_suffix(import_id: str, run_id: str) -> str:
     return f"{base}_{checksum:08x}"
 
 
-def _normalize_landing_page(url: str) -> str:
-    normalized = (url or "").strip().rstrip("/")
-    if normalized.endswith("/data"):
-        normalized = normalized[:-5]
-    return normalized
-
-
 def _extract_reporting_year(url: str) -> int:
     patterns = (
         r"DY(\d{2})(?:_|\.|$)",
@@ -657,15 +651,6 @@ def _select_csv_distributions_by_year(dataset: dict[str, Any], years: set[int]) 
         if candidate_key > previous_key:
             selected_by_year[year] = distribution
     return selected_by_year
-
-
-def _find_dataset(catalog: dict[str, Any], landing_page: str) -> dict[str, Any]:
-    wanted = _normalize_landing_page(landing_page)
-    for dataset in catalog.get("dataset", []):
-        candidate = _normalize_landing_page(str(dataset.get("landingPage") or ""))
-        if candidate == wanted:
-            return dataset
-    raise LookupError(f"CMS dataset not found for landing page: {landing_page}")
 
 
 def _to_float(value: Any) -> float | None:
@@ -942,6 +927,16 @@ def _resolve_sources(catalog: dict[str, Any], test_mode: bool = False) -> dict[s
         dataset = _find_dataset(catalog, config.landing_page)
         distributions_by_year = _select_csv_distributions_by_year(dataset, requested_years)
         missing = sorted(requested_years.difference(distributions_by_year.keys()))
+        if missing and config.key == "drug_spending":
+            # Each spending file covers its own year and the 4 before it; CMS drops the older files.
+            later_files = _select_csv_distributions_by_year(
+                dataset, {y + step for y in missing for step in range(1, 5)}
+            )
+            for year in missing:
+                covering_years = [later for later in sorted(later_files) if year < later <= year + 4]
+                if covering_years:
+                    distributions_by_year[year] = later_files[covering_years[0]]
+            missing = sorted(requested_years.difference(distributions_by_year.keys()))
         if missing:
             raise LookupError(
                 f"Missing CSV distributions for dataset {config.key}: years={missing} "
