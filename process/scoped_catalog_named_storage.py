@@ -164,12 +164,15 @@ async def _build_remaining_indexes(session, live, stage, models):
 
 
 async def complete_stage(session, schema, models, *, preserve_from=None):
-    """Build native model indexes and constraints before accepting a candidate."""
+    """Build native model indexes, constraints and planner statistics before accepting a candidate."""
     await native._create_model_indexes(
         session, native.ReferenceFamilySpec("scoped-catalog", models), schema, create_constraints=True
     )
     if preserve_from is not None:
         await _build_remaining_indexes(session, preserve_from, schema, models)
+    for model in models:
+        # Without statistics the row comparison can join on a skewed code index and never finish.
+        await session.execute(text(f"ANALYZE {qualified(schema, model.__tablename__)}"))
     return await require_tables(session, schema, models, lock="ACCESS EXCLUSIVE")
 
 
