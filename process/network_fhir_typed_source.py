@@ -34,6 +34,7 @@ from process.network_fhir_typed_contract import (
     ROLE_NPI_POLICY,
     V7_KINDS,
     TypedFHIRGraphStage,
+    capture_address_ruleset,
     graph_document,
     policy_date,
     require,
@@ -1518,6 +1519,7 @@ async def produce_typed_source_graph(
         plan_tiers=has_plan_tiers,
         role_npi_policy=role_npi_policy,
         affiliation_subject_policy=affiliation_subject_policy,
+        address_ruleset=capture_address_ruleset(origin.source_id),
     )
     return stage.document
 

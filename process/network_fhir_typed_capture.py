@@ -8,6 +8,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from uuid import UUID
 
+from process.ext.address_fast import _fast_module
 from process.network_address_projection import _identifier
 from process.network_fhir_source_witness_contract import canonical, canonical_timestamp, digest, source_origin
 from process.network_fhir_typed_contract import (
@@ -323,6 +324,8 @@ def _capture_document_fields(anchor, schema, table_names, content_by_kind, graph
 
 
 def _validated_capture_options(capture_options):
+    # The native module writes the keys; a stale one would store old keys under the current ruleset.
+    require(_fast_module() is not None, "address_ruleset")
     anchor = capture_options.expected_anchor
     require(type(anchor) is TypedGraphAnchor, "anchor")
     anchor.__post_init__()

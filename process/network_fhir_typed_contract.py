@@ -5,6 +5,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import date
 
+from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION
 from process.network_address_projection import _identifier
 from process.network_fhir_source_witness_contract import source_origin
 from process.provider_directory_anthem import SOURCE_ID as ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID
@@ -62,6 +63,15 @@ PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
     }
 )
 ROLE_NPI_POLICY_SOURCE_IDS = frozenset({AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID})
+# shortcut: the largest captures keep their stored keys because ruleset 6 changes under 0.1% of them;
+# empty this set when a later ruleset changes more.
+KEPT_ADDRESS_RULESET_SOURCE_IDS = frozenset(
+    {
+        ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID,
+        "pdfhir_0b5cfd565c53364a73981dcb",  # uhc-community-plan-la
+        "pdfhir_2754e999dd691175821ec26e",  # uhc-provider-files
+    }
+)
 
 
 def uses_primary_organization_affiliation(source_id):
@@ -72,6 +82,11 @@ def uses_primary_organization_affiliation(source_id):
 def uses_role_npi_policy(source_id):
     """Force a fresh named typed capture for sources whose historical editions stored organization NPIs on PractitionerRole."""
     return type(source_id) is str and source_id in ROLE_NPI_POLICY_SOURCE_IDS
+
+
+def capture_address_ruleset(source_id):
+    """Name the canonical address ruleset a capture must be keyed with; None keeps any stored keys."""
+    return None if source_id in KEPT_ADDRESS_RULESET_SOURCE_IDS else CURRENT_ADDRESS_CANON_RULESET_VERSION
 
 
 KINDS = ("Location", "Organization", "OrganizationAffiliation", "Practitioner", "PractitionerRole")
@@ -146,6 +161,7 @@ def graph_document(
     plan_tiers=False,
     role_npi_policy=None,
     affiliation_subject_policy=None,
+    address_ruleset=None,
 ):
     """Describe the logical Source edition and the complete graph accounting."""
     policy_date(membership_as_of)
@@ -162,6 +178,8 @@ def graph_document(
         require(role_npi_policy == ROLE_NPI_POLICY, "role_npi_policy")
     if affiliation_subject_policy is not None:
         require(affiliation_subject_policy == AFFILIATION_SUBJECT_POLICY, "affiliation_subject_policy")
+    if address_ruleset is not None:
+        require(type(address_ruleset) is int and address_ruleset > 0, "address_ruleset")
     return {
         "contract": PLAN_TIER_CONTRACT if plan_tiers else CONTRACT,
         "derivation_version": 4 if plan_tiers else DERIVATION_VERSION,
@@ -175,6 +193,7 @@ def graph_document(
         **(
             {"affiliation_subject_policy": AFFILIATION_SUBJECT_POLICY} if affiliation_subject_policy is not None else {}
         ),
+        **({"address_ruleset": address_ruleset} if address_ruleset is not None else {}),
     }
 
 
@@ -183,6 +202,7 @@ def validate_graph_document(document):
     has_plan_tiers = type(document) is dict and document.get("contract") == PLAN_TIER_CONTRACT
     has_role_npi_policy = type(document) is dict and "role_npi_policy" in document
     has_affiliation_policy = type(document) is dict and "affiliation_subject_policy" in document
+    has_address_ruleset = type(document) is dict and "address_ruleset" in document
     fields = (
         {
             "contract",
@@ -196,12 +216,15 @@ def validate_graph_document(document):
         | ({"network_policy"} if has_plan_tiers else set())
         | ({"role_npi_policy"} if has_role_npi_policy else set())
         | ({"affiliation_subject_policy"} if has_affiliation_policy else set())
+        | ({"address_ruleset"} if has_address_ruleset else set())
     )
     require(type(document) is dict and set(document) in (fields, fields | {"database_identity"}))
     if has_role_npi_policy:
         require(document["role_npi_policy"] == ROLE_NPI_POLICY, "role_npi_policy")
     if has_affiliation_policy:
         require(document["affiliation_subject_policy"] == AFFILIATION_SUBJECT_POLICY, "affiliation_subject_policy")
+    if has_address_ruleset:
+        require(type(document["address_ruleset"]) is int, "address_ruleset")
     rebuilt = graph_document(
         document["origin"],
         document["membership_as_of"],
@@ -209,6 +232,7 @@ def validate_graph_document(document):
         plan_tiers=has_plan_tiers,
         role_npi_policy=document["role_npi_policy"] if has_role_npi_policy else None,
         affiliation_subject_policy=document["affiliation_subject_policy"] if has_affiliation_policy else None,
+        address_ruleset=document["address_ruleset"] if has_address_ruleset else None,
     )
     require(
         all(document[field] == rebuilt[field] for field in fields - {"origin"})

@@ -61,6 +61,7 @@ async def _capture_document(case, factory, writer, **arguments):
         arguments["reviewed_origin"],
         arguments["membership_as_of"],
         template.capture["graph"]["counts"],
+        address_ruleset=template.capture["graph"]["address_ruleset"],
     )
     document.pop("capture_sha256")
     document["capture_sha256"] = digest(document)
@@ -345,7 +346,7 @@ async def test_delta_registry_guard_runs_only_for_diverged_generation(
 
     async def graph_stage(_connection, capture, *, expected_anchor):
         assert expected_anchor in {published.anchor, candidate.anchor}
-        return SimpleNamespace(relation=lambda kind: capture["capture_sha256"] + "_" + kind)
+        return SimpleNamespace(document={}, relation=lambda kind: capture["capture_sha256"] + "_" + kind)
 
     monkeypatch.setattr(preparation, "require_typed_graph_capture", graph_stage)
     previous = [SimpleNamespace(source_pin=published)]

@@ -119,13 +119,11 @@ def _rebound_recipe(source_id, *, policy_value=None):
         original_graph["membership_as_of"],
         original_graph["counts"],
         affiliation_subject_policy=policy_value,
+        address_ruleset=original_graph["address_ruleset"],
     )
-    policy_by_field = {
-        name: graph[name] for name in ("contract", "derivation_version", "office_policy", "canonicalizer_version")
-    }
-    if policy_value is not None:
-        policy_by_field["affiliation_subject_policy"] = policy_value
-    capture_id = str(reuse._imported_capture_identity(descriptor, graph["membership_as_of"], policy_by_field))
+    capture_id = str(
+        reuse._imported_capture_identity(descriptor, graph["membership_as_of"], reuse._declared_graph_policy(graph))
+    )
     schema_name = "registry_fhir_typed_" + capture_id.replace("-", "")
     capture = _rehashed_capture(
         {

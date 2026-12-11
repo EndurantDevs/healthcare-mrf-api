@@ -20,6 +20,7 @@ from process.network_fhir_typed_contract import (
     PLAN_TIER_NETWORK_POLICY,
     POLICY,
     ROLE_NPI_POLICY,
+    capture_address_ruleset,
     policy_date,
     uses_primary_organization_affiliation,
     uses_role_npi_policy,
@@ -68,7 +69,7 @@ def source_edition(descriptor):
     return logical_by_field
 
 
-_OPTIONAL_GRAPH_POLICY_FIELDS = ("network_policy", "role_npi_policy", "affiliation_subject_policy")
+_OPTIONAL_GRAPH_POLICY_FIELDS = ("network_policy", "role_npi_policy", "affiliation_subject_policy", "address_ruleset")
 
 
 def _declared_graph_policy(graph):
@@ -84,6 +85,7 @@ def _declared_graph_policy(graph):
 def graph_policy(source_id):
     """A new semantic derivation must choose a new named preparation."""
     is_plan_tier_graph = source_id == UHC_PROVIDER_FILE_SOURCE_ID
+    address_ruleset = capture_address_ruleset(source_id)
     return {
         "contract": PLAN_TIER_CONTRACT if is_plan_tier_graph else CONTRACT,
         "derivation_version": 4 if is_plan_tier_graph else DERIVATION_VERSION,
@@ -96,6 +98,7 @@ def graph_policy(source_id):
             if uses_primary_organization_affiliation(source_id)
             else {}
         ),
+        **({"address_ruleset": address_ruleset} if address_ruleset is not None else {}),
     }
 
 
