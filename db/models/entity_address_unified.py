@@ -38,6 +38,7 @@ ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES = {
     "primary_npi",
     "coalesced_npi",
     "service_coalesced_npi",
+    "service_scored_npi",
     "primary_state_city_npi",
     "primary_zip5_npi",
     ENTITY_ADDRESS_SERVING_ZIP5_NPI_INDEX,
@@ -95,6 +96,16 @@ class EntityAddressUnified(Base, JSONOutputMixin):
             "name": "service_coalesced_npi",
             "where": (
                 "type IN ('primary', 'secondary', 'practice', 'site') AND COALESCE(npi, inferred_npi) IS NOT NULL"
+            ),
+        },
+        # Counts of large specialties check every matched provider; this answers without reading the wide heap.
+        {
+            "index_elements": ("coalesce(npi, inferred_npi)",),
+            "include": ("npi", "inferred_npi"),
+            "name": "service_scored_npi",
+            "where": (
+                "type IN ('primary', 'secondary', 'practice', 'site') "
+                "AND (confidence_score IS NULL OR confidence_score >= 45)"
             ),
         },
         {"index_elements": ("entity_type", "coalesce(npi, inferred_npi)"), "name": "entity_type_coalesced_npi"},

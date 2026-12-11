@@ -319,7 +319,8 @@ async def test_managed_geo_checks_entire_presented_response_bound(geo_boundary, 
     if bound == "collection":
         monkeypatch.setattr(managed, "MAX_COLLECTION_BYTES", 300)
     else:
-        monkeypatch.setattr(geo, "_provider_response_limit", lambda *args: 300)
+        bounds = iter([transport._MAX_RESPONSE_BYTES, 300])
+        monkeypatch.setattr(geo, "_provider_response_limit", lambda *args: next(bounds))
     reply = await _post(_document())
     assert reply.status == 503 and set(reply.json) == {"error"}
     assert len(geo_boundary.observed["hydration"]) == 1

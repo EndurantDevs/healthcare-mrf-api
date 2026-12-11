@@ -376,7 +376,8 @@ async def test_service_inclusion_keeps_native_page_under_one_signed_snapshot(mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "native_byte_count,include_filter,status", [(400000, True, 200), (524288, True, 503), (400000, False, 503)]
+    "native_byte_count,include_filter,status",
+    [(400000, True, 200), (524288, True, 503), (400000, False, 200), (524288, False, 503)],
 )
 async def test_native_service_page_uses_existing_complete_response_bound(
     monkeypatch, native_byte_count, include_filter, status
@@ -391,7 +392,7 @@ async def test_native_service_page_uses_existing_complete_response_bound(
     if status == 200:
         response_by_field = json.loads(reply.body)
         assert response_by_field["items"][0]["evidence"] == provider_by_field["evidence"]
-        assert response_by_field["items"][0]["custom_import"] is not None
+        assert (response_by_field["items"][0].get("custom_import") is not None) is include_filter
         assert transport._MAX_RESPONSE_BYTES < len(reply.body) <= 2 * transport._MAX_RESPONSE_BYTES
     else:
         assert session.rolled_back and "hydrate" not in session.events

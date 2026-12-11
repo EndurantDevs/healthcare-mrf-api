@@ -384,9 +384,11 @@ async def _read_provider_payload(request, session, parsed, verified):
         from sanic.exceptions import SanicException
 
         raise SanicException("Provider data is unavailable.", status_code=reply.status)
-    if reply.status != 200 or len(reply.body) > transport._MAX_RESPONSE_BYTES:
+    if reply.status != 200:
         raise CustomImportReadUnavailableError("provider response is unavailable")
     provider_payload = _provider_payload(reply.body)
+    if len(reply.body) > _provider_response_limit(parsed, len(provider_payload["rows"])):
+        raise CustomImportReadUnavailableError("provider response is unavailable")
     await _hydrate_provider_rows(
         session, service, authorization, pinned_target, scope_preparer.prepared, parsed, query, provider_payload["rows"]
     )
@@ -441,15 +443,14 @@ async def _hydrate_provider_rows(
 
 
 def _provider_response_limit(parsed, row_count, *, maximum_rows=MAX_FULL_FAMILY_PAGE_SIZE):
-    """One bounded native envelope plus one unchanged bound per full-family row."""
+    """One bounded native envelope plus one unchanged bound per row."""
 
     if not 0 <= row_count <= MAX_NPI_PAGE_SIZE:
         raise CustomImportReadUnavailableError("provider page exceeds its bound")
-    if not parsed.include_filter or (
-        parsed.grouped_entity_selection is not None and parsed.family_entitlement != "full_family"
-    ):
-        return transport._MAX_RESPONSE_BYTES
-    if row_count > maximum_rows:
+    has_full_families = parsed.include_filter and (
+        parsed.grouped_entity_selection is None or parsed.family_entitlement == "full_family"
+    )
+    if has_full_families and row_count > maximum_rows:
         raise CustomImportReadUnavailableError("full-family provider page exceeds its bound")
     return (row_count + 1) * transport._MAX_RESPONSE_BYTES
 

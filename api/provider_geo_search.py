@@ -25,6 +25,7 @@ from process.provider_geo_search import (
     TABLE_NAME_PATTERN,
     geo_address_score_column_available,
     geo_entity_type_column_available,
+    geo_npi_index_available,
     input_keys_sql,
 )
 
@@ -50,6 +51,7 @@ class ProviderGeoSearch:
     layout: int = LAYOUT
     has_entity_type_code: bool = False
     has_address_score: bool = False
+    has_npi_index: bool = False
 
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
@@ -69,6 +71,7 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
         layout,
         layout in (LAYOUT, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
         layout == LAYOUT and has_address_score,
+        len(state_record) > 5 and bool(state_record[5]),
     )
 
 
@@ -107,7 +110,8 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
                             OR (({address_sql}) IS NOT NULL AND ({npi_sql}) IS NOT NULL AND {_REBUILDING}))
                        AS is_servable,
                        {geo_entity_type_column_available(relation)} AS has_entity_type_code,
-                       {geo_address_score_column_available(relation)} AS has_address_score
+                       {geo_address_score_column_available(relation)} AS has_address_score,
+                       {geo_npi_index_available(relation)} AS has_npi_index
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
@@ -157,6 +161,7 @@ def nearby_search_fields(network_search_sql, search: ProviderGeoSearch | None, *
         "search_provider_facts": True,
         "search_has_entity_type_code": search.has_entity_type_code,
         "search_has_address_score": search.has_address_score,
+        "search_has_npi_index": search.has_npi_index,
     }
 
 

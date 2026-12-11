@@ -16,7 +16,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from api.provider_geo_search import ProviderGeoSearch, current_provider_geo_search
-from api.provider_geo_sql import NearbySqlQuery, build_native_nearby_count_sql, build_native_nearby_sql
+from api.provider_geo_sql import NearbySqlQuery, build_native_nearby_count_sql, build_native_nearby_sql, page_total
 from api.provider_list_sql import _address_zip5_filter
 from process import provider_geo_search as builder
 
@@ -141,6 +141,8 @@ def _query(search: ProviderGeoSearch | None, **options) -> NearbySqlQuery:
         search_table_sql=search.table_sql if search else None,
         search_provider_facts=search is not None,
         search_has_entity_type_code=bool(search and search.has_entity_type_code),
+        search_has_address_score=bool(search and search.has_address_score),
+        search_has_npi_index=bool(search and search.has_npi_index),
     )
 
 
@@ -178,7 +180,7 @@ async def test_projection_answers_exactly_like_the_address_table(geo_db):
         read = _ReadConnection(connection)
         search = await _lookup(read)
         assert search == ProviderGeoSearch(
-            '"mrf".provider_geo_search_g1', has_entity_type_code=True, has_address_score=True
+            '"mrf".provider_geo_search_g1', has_entity_type_code=True, has_address_score=True, has_npi_index=True
         )
         shared_rows = await geo_db.connection.fetch(
             "SELECT npi, state_name FROM mrf.provider_geo_search_g1 WHERE shares_identity ORDER BY state_name"
@@ -238,21 +240,34 @@ async def test_network_projection_groups_offices_and_requires_current_providers(
 
 
 @pytest.mark.asyncio
-async def test_named_projection_count_preserves_distinct_offices_and_empty_results(geo_db):
-    """Count matching projected offices with exact name, radius and identity rules."""
+@pytest.mark.parametrize("lookups_per_mile", [0, 1_000.0])
+async def test_named_projection_count_preserves_distinct_offices_and_empty_results(
+    geo_db, monkeypatch, lookups_per_mile
+):
+    """Match the address table by name, radius and identity, both by scanning the radius and by NPI lookup."""
+    from api import provider_geo_scope_sql
     from api.endpoint.npi import _name_like_clause
+
+    monkeypatch.setattr(provider_geo_scope_sql, "_NPI_LOOKUPS_PER_MILE", lookups_per_mile)
 
     await geo_db.connection.execute("""
         INSERT INTO mrf.entity_address_unified (location_key, npi, address_key, lat, long, state_name, type)
         VALUES ('named-second-office', 8, '00000000-0000-0000-0000-000000000101', 41.88, -87.63, 'IL', 'primary'),
-               ('named-outside-radius', 8, '00000000-0000-0000-0000-000000000102', 42.88, -87.63, 'IL', 'primary')
+               ('named-outside-radius', 8, '00000000-0000-0000-0000-000000000102', 42.88, -87.63, 'IL', 'primary'),
+               ('named-low-score', 8, '00000000-0000-0000-0000-000000000103', 41.88, -87.63, 'IL', 'primary')
     """)
+    await geo_db.connection.execute(
+        "UPDATE mrf.entity_address_unified SET confidence_score = 44 WHERE location_key = 'named-low-score'"
+    )
     await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
-    options_by_name = {"ilike_clause": "\n AND " + _name_like_clause("d", "q")}
+    options_by_name = {
+        "ilike_clause": "\n AND " + _name_like_clause("d", "q"),
+        "extra_clause": "\n AND a.confidence_score >= 45",
+    }
     async with geo_db.engine.connect() as connection:
         read = _ReadConnection(connection)
         search = await _lookup(read)
-        assert search is not None
+        assert search is not None and search.has_npi_index
         for term, total in (("%provider 8%", 2), ("%no such name%", 0)):
             parameters_by_name = {**_CHICAGO, "radius": 25.0, "q": term}
             expected = await _answers(read, None, parameters_by_name, **options_by_name)
@@ -295,7 +310,7 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
         read = _ReadConnection(connection)
         successor = await _lookup(read)
         assert successor == ProviderGeoSearch(
-            '"mrf".provider_geo_search_g2', has_entity_type_code=True, has_address_score=True
+            '"mrf".provider_geo_search_g2', has_entity_type_code=True, has_address_score=True, has_npi_index=True
         )
         assert await _answers(read, successor, parameters_by_name, **options_by_name) == expected
 
@@ -645,6 +660,7 @@ async def _assert_projected_plan_case(read, search, member_sql, filters, ilike, 
     live_ids = list(dict.fromkeys((row._mapping["npi_code"], row._mapping["address_key"]) for row in live_rows))
     proj_ids = list(dict.fromkeys((row._mapping["npi_code"], row._mapping["address_key"]) for row in proj_rows))
     assert proj_ids == live_ids, (filters, ilike, extra_parameters)
+    assert page_total(proj_rows) == (live_count if ilike and proj_rows else None), (filters, ilike, extra_parameters)
 
 
 @pytest.mark.asyncio

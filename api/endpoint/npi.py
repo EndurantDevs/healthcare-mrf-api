@@ -186,6 +186,7 @@ from api.provider_geo_sql import (
     nearby_batch_identities,
     nearby_claims_code_filters,
     nearby_extra_clauses,
+    page_total,
 )
 from api.provider_geo_sql import normalize_state_filter as _normalize_state_filter
 from api.provider_list_sql import (
@@ -10442,24 +10443,23 @@ async def get_near_npi(
         counted_with = plan_scope_parameters, dynamic_code_parameters_by_name
         carried_total = carried_cursor_total(cursor_raw, counted_with) if initial_cursor is not None else None
 
-        async def fetch_page_total() -> int:
-            """Reuse the total a cursor carries; count for an opening page."""
-            return carried_total if carried_total is not None else await fetch_exact_total()
+        async def fetch_page_total(page_rows=()) -> int:
+            """Reuse the total a cursor or the page itself carries; count otherwise."""
+            known_total = carried_total if carried_total is not None else page_total(page_rows)
+            return known_total if known_total is not None else await fetch_exact_total()
 
         if imported_statements is not None:
             res_q = await fetch_nearby_rows()
-            total_mapping = getattr(res_q[0], "_mapping", {}) if res_q else {}
-            if total_mapping.get("_geo_total") is None:
+            total_count = page_total(res_q)
+            if total_count is None:
                 raise RuntimeError("custom-import geo count is required")
-            total_count = int(total_mapping["_geo_total"])
-        elif is_pagination_requested and current_network_address_scope() is not None:
+        elif is_pagination_requested and (nearby_query.ilike_clause or current_network_address_scope() is not None):
             res_q = await fetch_nearby_rows()
-            total_count = await fetch_page_total()
+            total_count = await fetch_page_total(res_q)
         elif is_pagination_requested:
             res_q, total_count = await gather_reader_calls(db, fetch_nearby_rows(), fetch_page_total())
         else:
-            res_q = await fetch_nearby_rows()
-            total_count = None
+            res_q, total_count = await fetch_nearby_rows(), None
 
         for provider_record in res_q:
             row_mapping = getattr(provider_record, "_mapping", None)

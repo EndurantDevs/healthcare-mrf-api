@@ -8,8 +8,17 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from process.provider_geo_search import DEFAULT_MIN_ADDRESS_SCORE
+
 _PROVIDER_COLUMN = re.compile(r"(?<![\w.])d\s*\.")
 _SEARCH_ADDRESS_COLUMN = re.compile(r"(?<![\w.])a\s*\.\s*([a-z_][a-z0-9_]*)", re.IGNORECASE)
+_MIN_ADDRESS_SCORE = re.compile(r"(?<![\w.])a\.address_score >= (\d+)")
+# A wider radius holds more rows to scan, so it pays to look up more matched names instead.
+_NPI_LOOKUPS_PER_MILE = 2_000.0
+PROJECTED_TOTAL_SQL = (
+    "COUNT(*) FILTER (WHERE NOT a.shares_identity) "
+    "+ COUNT(DISTINCT (a.npi, a.address_key)) FILTER (WHERE a.shares_identity)"
+)
 _GEO_CENTER = "Geography(ST_MakePoint(CAST(:in_long AS double precision), CAST(:in_lat AS double precision)))"
 
 
@@ -106,6 +115,41 @@ def search_scope_cte(nearby: Any) -> tuple[str, str, str, str, bool]:
     return cte_sql, "plan_members", local_extra, deferred_exists, False
 
 
+def _radius_rows_sql(nearby: Any, scope_name: str, columns: str, source_sql: str, predicates: str) -> str:
+    """Read the rows in the radius, or only those of the matched providers when few names match."""
+    min_score = _MIN_ADDRESS_SCORE.search(nearby.search_extra_clause)
+    can_look_up = (
+        nearby.search_has_npi_index
+        and scope_name == "matched_npis"
+        and not nearby.use_taxonomy_filter
+        and source_sql == f"{nearby.search_table_sql} AS a"
+        and min_score is not None
+        and int(min_score[1]) >= DEFAULT_MIN_ADDRESS_SCORE
+    )
+    if not can_look_up:
+        return f"""SELECT {columns}
+              FROM {source_sql}
+             WHERE EXISTS (SELECT 1 FROM {scope_name})
+               AND {predicates}"""
+    # OFFSET 0 keeps the radius out of the lookup, so the planner cannot scan the radius once per provider.
+    return f"""SELECT {columns}
+              FROM {source_sql}
+             WHERE (SELECT COUNT(*) FROM {scope_name}) > :radius * {_NPI_LOOKUPS_PER_MILE}
+               AND {predicates}
+            UNION ALL
+            SELECT {columns}
+              FROM {scope_name} AS named
+             CROSS JOIN LATERAL (
+                SELECT *
+                  FROM {source_sql}
+                 WHERE a.npi = named.npi
+                   AND a.address_score >= {DEFAULT_MIN_ADDRESS_SCORE}
+                OFFSET 0
+             ) AS a
+             WHERE (SELECT COUNT(*) FROM {scope_name}) <= :radius * {_NPI_LOOKUPS_PER_MILE}
+               AND {predicates}"""
+
+
 def _inline_plan_full_join_count_sql(
     *,
     total_expr: str,
@@ -177,15 +221,14 @@ def projected_full_join_count_sql(
             predicates=predicates,
             deferred_exists=deferred_exists,
         )
+    source_sql = f"{nearby.search_table_sql} AS a{join_sql}"
+    radius_rows = _radius_rows_sql(nearby, scope_name, inner_cols, source_sql, predicates)
     return f"""WITH {scope_cte}
 SELECT {total_expr} AS total_count
   FROM (
       SELECT {local_cols}, {scope_name}.npi AS _scope_npi
         FROM (
-            SELECT {inner_cols}
-              FROM {nearby.search_table_sql} AS a{join_sql}
-             WHERE EXISTS (SELECT 1 FROM {scope_name})
-               AND {predicates}
+            {radius_rows}
         ) AS local_a
    FULL JOIN {scope_name}
           ON {scope_name}.npi = local_a.npi
@@ -203,22 +246,19 @@ def projected_full_join_page_sql(
     search_geo_predicates,
     hydrated_geo_cte,
 ) -> str:
-    """Build a name-filtered projected first page via a hash-forced FULL JOIN."""
+    """Build a name-filtered projected first page, with the total, via a hash-forced FULL JOIN."""
     scope_cte, scope_name, local_extra, deferred_exists = scope
     scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
     predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
+    page_columns = "a.npi, a.address_key, a.location_key, a.type, a.geo, a.shares_identity"
+    radius_rows = _radius_rows_sql(nearby, scope_name, page_columns, f"{nearby.search_table_sql} AS a", predicates)
     return f"""WITH {scope_cte},
-page_geo AS MATERIALIZED (
-    SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+named_geo AS MATERIALIZED (
+    SELECT a.*
       FROM (
-          SELECT local_a.npi, local_a.address_key, local_a.location_key, local_a.type, local_a.geo,
-                 {scope_name}.npi AS _scope_npi
+          SELECT local_a.*, {scope_name}.npi AS _scope_npi
             FROM (
-                SELECT a.npi, a.address_key, a.location_key, a.type, a.geo
-                  FROM {nearby.search_table_sql} AS a
-                 WHERE EXISTS (SELECT 1 FROM {scope_name})
-                   AND {predicates}
+            {radius_rows}
             ) AS local_a
        FULL JOIN {scope_name}
               ON {scope_name}.npi = local_a.npi
@@ -226,6 +266,11 @@ page_geo AS MATERIALIZED (
       ) AS a
      WHERE a.npi IS NOT NULL
        AND a._scope_npi IS NOT NULL{deferred_exists}
+),
+page_geo AS MATERIALIZED (
+    SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
+           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters
+      FROM named_geo AS a
      ORDER BY a.geo <-> {_GEO_CENTER},
               a.npi, a.address_key,
               CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
@@ -233,7 +278,8 @@ page_geo AS MATERIALIZED (
      LIMIT :limit
 ),
 {hydrated_geo_cte(None, nearby, include_position=False)}
-SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display,
+       (SELECT {PROJECTED_TOTAL_SQL} FROM named_geo AS a) AS _geo_total
   FROM hydrated_geo
   LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
   LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
@@ -243,6 +289,7 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
 
 
 def projected_full_join_eligible_cte(
+    nearby: Any,
     scope: tuple[str, str, str],
     *,
     relation_name: str,
@@ -250,7 +297,6 @@ def projected_full_join_eligible_cte(
     filters: str,
     radius: str,
     row_keys: tuple[str, ...],
-    geography: str,
     tiebreaker: str,
 ) -> str:
     """Build the eligible-geo CTE with a hash-forced FULL JOIN on provider_geo_search."""
@@ -259,20 +305,19 @@ def projected_full_join_eligible_cte(
     projected_columns = tuple(dict.fromkeys(("npi", "address_key", "geo", "type", *row_keys)))
     local_columns = ", ".join(f"a.{column}" for column in projected_columns)
     joined_columns = ", ".join(f"local_a.{column}" for column in projected_columns)
+    predicates = f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){filters}"
+    radius_rows = _radius_rows_sql(nearby, scope_name, local_columns, geo_source, predicates)
     return f"""{scope_cte},
 {relation_name} AS MATERIALIZED (
     SELECT DISTINCT ON (a.npi, a.address_key)
            a.npi AS npi_code,
            a.address_key,
-           {geography} <-> {_GEO_CENTER} AS cursor_distance_meters,
+           a.geo <-> {_GEO_CENTER} AS cursor_distance_meters,
            {address_key_columns}
       FROM (
           SELECT {joined_columns}, {scope_name}.npi AS _scope_npi
             FROM (
-                SELECT {local_columns}
-                  FROM {geo_source}
-                 WHERE EXISTS (SELECT 1 FROM {scope_name})
-                   AND ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}
+            {radius_rows}
             ) AS local_a
        FULL JOIN {scope_name}
               ON {scope_name}.npi = local_a.npi
@@ -282,7 +327,7 @@ def projected_full_join_eligible_cte(
        AND a._scope_npi IS NOT NULL{deferred_exists}
      ORDER BY a.npi ASC,
               a.address_key ASC,
-              {geography} <-> {_GEO_CENTER} ASC,
+              a.geo <-> {_GEO_CENTER} ASC,
               CASE a.type
                   WHEN 'primary' THEN 0
                   WHEN 'practice' THEN 1

@@ -15,6 +15,7 @@ from sqlalchemy import BigInteger, bindparam, column, select, table, text
 
 from api.custom_import_provider_sql import ProviderImportQuery
 from api.provider_geo_scope_sql import (
+    PROJECTED_TOTAL_SQL,
     nearby_claims_code_filters,
     projected_full_join_count_sql,
     projected_full_join_eligible_cte,
@@ -112,6 +113,7 @@ class NearbySqlQuery:
     search_provider_facts: bool = False
     search_has_entity_type_code: bool = False
     search_has_address_score: bool = False
+    search_has_npi_index: bool = False
     plan_member_sql: str | None = None
 
     @property
@@ -408,13 +410,13 @@ def _projected_eligible_geo_cte(
         )
         _npi_column, geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
         return projected_full_join_eligible_cte(
+            nearby,
             (scope_cte, scope_name, deferred_exists),
             relation_name=_NATIVE_GEO_RELATION,
             geo_source=geo_source,
             filters=filters,
             radius=radius,
             row_keys=_address_row_key_columns(nearby.address_table_sql),
-            geography=_nearby_geography(nearby),
             tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
         )
     scoped_nearby = replace(
@@ -995,6 +997,12 @@ def build_native_nearby_sql(
     return _native_fallback_page(nearby, extra_clause, cursor_clause)
 
 
+def page_total(page_rows: Sequence[Any]) -> int | None:
+    """Return the total that a page statement counted along with its rows."""
+    total = getattr(page_rows[0], "_mapping", {}).get("_geo_total") if page_rows else None
+    return None if total is None else int(total)
+
+
 async def fetch_nearby_batch(
     connection,
     nearby: NearbySqlQuery,
@@ -1149,12 +1157,7 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
                 defer_primary=can_defer_primary,
             )
     taxonomy_where = _taxonomy_filter_where(nearby, on_search=True)
-    total = (
-        "COUNT(*) FILTER (WHERE NOT a.shares_identity) "
-        "+ COUNT(DISTINCT (a.npi, a.address_key)) FILTER (WHERE a.shares_identity)"
-        if nearby.search_provider_facts
-        else "COUNT(DISTINCT (a.npi, a.address_key))"
-    )
+    total = PROJECTED_TOTAL_SQL if nearby.search_provider_facts else "COUNT(DISTINCT (a.npi, a.address_key))"
     # A plain IN lets the planner pick a nested loop: it underestimates the rows in the radius by orders of magnitude.
     if search_scope_cte(nearby)[0]:
         return projected_full_join_count_sql(

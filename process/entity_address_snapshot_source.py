@@ -561,6 +561,11 @@ _SOURCE_INDEX_PREDICATES = {
         "'practice'::character varying, 'site'::character varying])::text[])) AND "
         "(COALESCE(npi, inferred_npi) IS NOT NULL))"
     ),
+    ("service_scored_npi",): (
+        "(((type)::text = ANY ((ARRAY['primary'::character varying, 'secondary'::character varying, "
+        "'practice'::character varying, 'site'::character varying])::text[])) AND "
+        "((confidence_score IS NULL) OR (confidence_score >= 45)))"
+    ),
     ("service_phone_lookup_npi",): (
         "(((type)::text = ANY ((ARRAY['primary'::character varying, 'secondary'::character varying, "
         "'practice'::character varying, 'site'::character varying])::text[])) AND "
