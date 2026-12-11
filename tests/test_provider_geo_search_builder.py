@@ -202,6 +202,20 @@ async def test_build_covers_npi_lookups_without_heap_reads():
 
 
 @pytest.mark.asyncio
+async def test_build_covers_zip_and_state_member_reads_without_heap_reads():
+    connection = _Connection(generation=3)
+    await builder.rebuild_provider_geo_search(connection, uses_service_locations=False)
+    executed_statements = [sql for sql, _args in connection.statements]
+    analyze = executed_statements.index('ANALYZE "mrf"."provider_geo_search_g3"')
+    for suffix, key in (("zip_def45", "zip5"), ("state_def45", "state_name")):
+        index = executed_statements.index(
+            f'CREATE INDEX provider_geo_search_g3_{suffix} ON "mrf"."provider_geo_search_g3" ({key}, npi) '
+            "INCLUDE (entity_type_code, taxonomy_array) WHERE address_score >= 45"
+        )
+        assert index < analyze
+
+
+@pytest.mark.asyncio
 async def test_a_state_table_from_before_layouts_gains_the_column_once():
     connection = _Connection(is_current=[True], has_layout=False)
     await builder.rebuild_provider_geo_search(connection, uses_service_locations=True)
