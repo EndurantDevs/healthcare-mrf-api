@@ -533,6 +533,19 @@ async def _apply_corroboration_shards(
             emit_start=True,
         )
 
+    # The stage table has autovacuum off; without statistics a small refresh plans each shard for one row.
+    await callbacks.run_sql_phase(
+        f"ANALYZE {request.db_schema}.{request.stage_table};",
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase="entity-address-unified analyzing corroboration stage",
+        unit="tables",
+        done=0,
+        total=1,
+        message="analyzing staged addresses before payer corroboration",
+        emit_start=True,
+        emit_done=True,
+    )
     if runtime.shards > 1 and callbacks.database._transaction_binding() is None:
         sem = asyncio.Semaphore(runtime.concurrency)
 

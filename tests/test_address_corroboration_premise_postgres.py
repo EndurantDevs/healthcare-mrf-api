@@ -346,6 +346,23 @@ def test_owned_full_preparation_uses_its_sql_scratch(monkeypatch, owner):
     assert phase._resolve_rust_binary(callbacks, availability, None) is None
 
 
+@pytest.mark.asyncio
+async def test_stage_is_analyzed_before_the_first_scoring_shard(monkeypatch):
+    """Autovacuum is off for the stage table, so only this step gives the shard plans row estimates."""
+    statements = []
+
+    async def record(statement, **_kwargs):
+        statements.append(statement)
+
+    monkeypatch.setattr(scoring, "apply_payer_corroboration_shard_sql", lambda *_args, **_kwargs: "SHARD")
+    request = phase.PayerCorroborationRequest("mrf", "offices", {}, "affected", {}, None)
+    callbacks = SimpleNamespace(run_sql_phase=record, database=SimpleNamespace(_transaction_binding=lambda: None))
+    availability = SimpleNamespace(has_source_stats_table=True, has_global_logit_col=True, has_building_key_col=True)
+    runtime = SimpleNamespace(shards=3, concurrency=2, corrob_table="pairs", alias_table=None)
+    await phase._apply_corroboration_shards(request, callbacks, availability, runtime, None)
+    assert statements == ["ANALYZE mrf.offices;", "SHARD", "SHARD", "SHARD"]
+
+
 async def _seed_native_candidate(writer, schema):
     async with writer.acquire_driver() as conn, conn.transaction():
         await conn.execute(f"CREATE SCHEMA {schema}")
