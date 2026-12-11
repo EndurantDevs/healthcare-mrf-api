@@ -30,6 +30,17 @@ def test_source_id_matches_the_source_catalog():
     assert entry["canonical_base"] == directory.CARESOURCE_PROVIDER_DIRECTORY_BASE
 
 
+def test_enrollment_registry_resolves_the_catalog_source():
+    entry = next(row for row in provider_directory_source_catalog()["items"] if row["entry_id"] == "caresource")
+    seed_rows, _ = directory.source_selection.baked_seed_rows(directory)
+    sources = [directory._source_row_from_seed(seed_row) for seed_row in seed_rows]
+    matching_sources = [source for source in sources if source["source_id"] == caresource.SOURCE_ID]
+    assert len(matching_sources) == 1
+    assert directory._resource_acquisition_blocked_reason(matching_sources[0]) is None
+    endpoint = directory._provider_directory_api_endpoint_row(matching_sources[0])
+    assert endpoint["canonical_api_base"] == entry["canonical_base"]
+
+
 @pytest.mark.parametrize(
     ("source_id", "expected_networks"),
     [

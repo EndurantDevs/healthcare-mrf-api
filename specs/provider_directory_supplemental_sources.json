@@ -412,6 +412,25 @@
     "source_detail": "Identity fields adapted from the Provider Directory DB, Mullan Institute for Health Workforce Equity, George Washington University (https://github.com/hltiunn/provider-directory-db/blob/1d55eebea5688258cc2b4a0b0b10855b8d8b9f15/data/provider_directory.db), licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). The public directory endpoint is normalized to Cigna."
   },
   {
+    "id": "caresource-provider-directory",
+    "org_tin": "31-1703368",
+    "org_name": "CareSource",
+    "plan_name": "Medicare Advantage, Medicaid MCO",
+    "api_base": "https://orchestrateserver.caresource.careevolution.com/api/fhir/provider-directory",
+    "portal_url": "https://developer.caresource.com/",
+    "fhir_version": "4.0.1",
+    "is_medicare_advantage": true,
+    "is_medicaid_mco": true,
+    "is_chip": false,
+    "is_qhp": true,
+    "source": "defacto_2024",
+    "source_url": "https://defacto.health/2024/06/24/state-of-provider-directory-apis-2024/",
+    "requires_registration": false,
+    "auth_type": "none",
+    "last_validated_status": "valid",
+    "source_detail": "Identity fields adapted from the Provider Directory DB, Mullan Institute for Health Workforce Equity, George Washington University (https://github.com/hltiunn/provider-directory-db/blob/1d55eebea5688258cc2b4a0b0b10855b8d8b9f15/data/provider_directory.db), licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)."
+  },
+  {
     "id": "selecthealth-provider-directory",
     "org_name": "SelectHealth",
     "plan_name": null,
