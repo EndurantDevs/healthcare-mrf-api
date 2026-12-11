@@ -637,6 +637,7 @@ _RESTORE_CONTEXT_FIELDS = {
     "protected_stage_oids",
     "geo_assurance_candidate_relation",
     "geo_assurance_projected_rows",
+    "geo_assurance_changed_rows",
     "geo_assurance_version",
     "geo_assurance_relation_signature",
     "geo_assurance_active_version",
@@ -668,7 +669,7 @@ def _rehydrated_context(stored_context: Any, *, db_schema: str) -> dict[str, Any
         and type(context["geo_assurance_forced_full_projection"]) is not bool
     ):
         raise EntityAddressSnapshotRestoreError("entity-address restore context is invalid")
-    for field in ("geo_assurance_projected_rows", "invalid_geo_assurance_rows"):
+    for field in ("geo_assurance_projected_rows", "geo_assurance_changed_rows", "invalid_geo_assurance_rows"):
         if field in context and (type(context[field]) is not int or context[field] < 0):
             raise EntityAddressSnapshotRestoreError("entity-address restore context is invalid")
     generation_fields = set(context) & allowed_generation_fields

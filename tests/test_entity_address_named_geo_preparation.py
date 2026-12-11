@@ -92,11 +92,11 @@ async def test_named_projection_recomputes_and_validates_without_global_state(na
             yield session
 
     monkeypatch.setattr(native.preparation_admission, "native_transaction", transaction)
-    reads = AsyncMock(side_effect=[fault != "shape", 41])
+    reads = AsyncMock(side_effect=[fault != "shape", 9, 41])
     monkeypatch.setattr(native.preparation_admission, "read_scalar", reads)
-    sql = Mock(return_value="UPDATE prepared_projection SET geo_assurance_version=1")
+    sql = Mock(return_value="CREATE TEMPORARY TABLE geo_assurance_changes AS SELECT 1")
     monkeypatch.setattr(native, "_materialize_geo_assurance_sql", sql)
-    case.database.status.return_value = 9
+    case.database.status.return_value = 2
     validate = AsyncMock(
         side_effect=RuntimeError("incomplete geo assurance") if fault == "data" else None, return_value=0
     )

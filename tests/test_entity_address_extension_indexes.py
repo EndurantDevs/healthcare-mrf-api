@@ -67,3 +67,14 @@ def test_primary_covering_index_is_prepared_before_publication():
     assert "(lat, long) INCLUDE (npi) WHERE type = 'primary'" in staged_by_name[name]
     assert name not in dict(live_statements)
     assert not skipped_indexes
+
+
+def test_spatial_stage_indexes_start_first():
+    """The slowest builds must not wait for a free slot behind the short ones."""
+    statements = address._stage_index_statements(
+        address.EntityAddressUnified,
+        "index_schema",
+        address.EntityAddressUnified.__my_additional_indexes__,
+        {"complete_stage_indexes": True},
+    )
+    assert {name for name, _statement in statements[:2]} == {"geo_idx", "geo_taxonomy"}

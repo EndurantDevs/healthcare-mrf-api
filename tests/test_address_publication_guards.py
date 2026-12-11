@@ -330,12 +330,13 @@ async def test_geo_projection_refusal_propagates_into_the_transaction_context(mo
         address.geo_projection, "projection_dependency_bindings_match_sql", lambda *_: "dependencies_match"
     )
     monkeypatch.setattr(address.geo_projection, "projection_state_available_sql", lambda *_: "projection_available")
-    monkeypatch.setattr(address, "_materialize_geo_assurance_sql", lambda *_args, **_kw: "PROJECT STAGE")
+    project = AsyncMock(return_value=2)
+    monkeypatch.setattr(address, "_apply_geo_assurance_projection", project)
     monkeypatch.setattr(address, "_validate_geo_assurance_projection", AsyncMock(return_value=0))
     monkeypatch.setattr(
         address.prepared_doctors, "_geo_assurance_candidate_receipt_sql", lambda *_args, **_kw: "READ STAGE VERSION"
     )
-    reads = [False] if changed_binding else [None]
+    reads = [False] if changed_binding else [2, None]
     monkeypatch.setattr(address.preparation_admission, "read_scalar", AsyncMock(side_effect=reads))
     message = "dependency binding changed" if changed_binding else "stage disappeared before receipt"
     with pytest.raises(RuntimeError, match=message):
@@ -343,9 +344,8 @@ async def test_geo_projection_refusal_propagates_into_the_transaction_context(mo
             "sample", "stage", force=False, dependency_bindings={"generation": 1} if changed_binding else None
         )
     assert exits == ["rollback"]
-    assert [statement.args[0] for statement in database.status.await_args_list] == (
-        ["LOCK DEPENDENCIES"] if changed_binding else ["LOCK DEPENDENCIES", "PROJECT STAGE"]
-    )
+    assert [statement.args[0] for statement in database.status.await_args_list] == ["LOCK DEPENDENCIES"]
+    assert project.await_count == int(not changed_binding)
 
 
 @pytest.mark.asyncio

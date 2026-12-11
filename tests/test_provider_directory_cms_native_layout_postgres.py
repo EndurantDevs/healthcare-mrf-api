@@ -754,7 +754,9 @@ def _refuse_retained_index_mutations(original, actual, clone):
         index = next(
             entry
             for entry in changed["indexes"]
-            if entry["relation_oid"] == actual["relation"]["relation_oid"] and not entry["indisprimary"]
+            if entry["relation_oid"] == actual["relation"]["relation_oid"]
+            and not entry["indisprimary"]
+            and entry["indkey"] != "0"  # An expression index has no column list to alter.
         )
         index[field] = altered
         with pytest.raises(RuntimeError, match="native_storage_shape_unsupported"):

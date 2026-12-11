@@ -54,14 +54,15 @@ def test_projection_is_nullable_for_rollout_and_materialized_setwise():
     )
 
     assert "WITH projection_targets AS MATERIALIZED" in sql
-    assert "projection_identity_admitted AS MATERIALIZED" in sql
-    assert "projection_point_admitted AS MATERIALIZED" in sql
-    assert "projection_nppes AS MATERIALIZED" in sql
-    assert "projection_mrf AS MATERIALIZED" in sql
-    assert "projection_cms AS MATERIALIZED" in sql
-    assert "JOIN mrf.entity_address_unified_stage AS candidate" in sql
-    assert sql.count("UPDATE mrf.entity_address_unified_stage AS target") == 1
+    assert "projection_evidence AS MATERIALIZED" in sql
+    assert "projection_nppes_anchors AS MATERIALIZED" in sql
+    assert "FROM mrf.entity_address_unified_stage AS candidate" in sql
+    # The classification stays free of writes to the stage, so PostgreSQL may run it in parallel.
+    assert "UPDATE" not in sql and "IS DISTINCT FROM" in sql
     assert "geo_assurance_version = 1" in sql
+    update_sql = entity_address_unified._apply_geo_assurance_changes_sql("mrf", "entity_address_unified_stage")
+    assert update_sql.count("UPDATE mrf.entity_address_unified_stage AS target") == 1
+    assert "geo_assurance_version = 1" in update_sql
     assert ") IS NOT TRUE" in sql
     assert "WHERE TRUE" in entity_address_unified._materialize_geo_assurance_sql(
         "mrf",
@@ -351,8 +352,25 @@ async def _assert_stored_projection(
     )
 
 
+async def _project(database, schema: str, *, force: bool = False) -> int:
+    """Run both projection statements in one transaction and return the rewritten rows."""
+
+    async with database.transaction():
+        await database.status(
+            _schema_sql(
+                entity_address_unified._materialize_geo_assurance_sql(schema, "entity_address_unified", force=force),
+                schema,
+            )
+        )
+        changed_rows = await database.status(
+            entity_address_unified._apply_geo_assurance_changes_sql(schema, "entity_address_unified")
+        )
+        await database.status(f"DROP TABLE pg_temp.{entity_address_unified.GEO_ASSURANCE_CHANGES_TABLE}")
+    return changed_rows
+
+
 async def _assert_forced_projection_refresh(database, schema: str) -> None:
-    """Assert reused-stage forcing refreshes coherent point state."""
+    """Assert reused-stage forcing refreshes coherent point state and rewrites no other row."""
 
     await database.status(
         f"""
@@ -362,15 +380,8 @@ async def _assert_forced_projection_refresh(database, schema: str) -> None:
          WHERE location_key = 'nppes'
         """
     )
-    forced_materialize_sql = _schema_sql(
-        entity_address_unified._materialize_geo_assurance_sql(
-            schema,
-            "entity_address_unified",
-            force=True,
-        ),
-        schema,
-    )
-    assert await database.status(forced_materialize_sql) == 5
+    assert await _project(database, schema) == 0
+    assert await _project(database, schema, force=True) == 1
     assert (
         await database.scalar(
             f"""
@@ -383,11 +394,7 @@ async def _assert_forced_projection_refresh(database, schema: str) -> None:
     )
 
 
-async def _assert_stale_projection_refresh(
-    database,
-    schema: str,
-    materialize_sql: str,
-) -> None:
+async def _assert_stale_projection_refresh(database, schema: str) -> None:
     """Assert a transitional NULL row is selectively reprojected."""
 
     await database.status(
@@ -400,7 +407,7 @@ async def _assert_stale_projection_refresh(
          WHERE location_key = 'mrf'
         """
     )
-    assert await database.status(materialize_sql) == 1
+    assert await _project(database, schema) == 1
     assert (
         await database.scalar(
             f"""
@@ -468,16 +475,9 @@ async def test_postgres_projection_matches_legacy_for_every_evidence_class(
         await _insert_projection_addresses(database, schema)
         await _insert_projection_evidence(database, schema)
         legacy_by_key = await _legacy_assurance_by_key(database, schema)
-        materialize_sql = _schema_sql(
-            entity_address_unified._materialize_geo_assurance_sql(
-                schema,
-                "entity_address_unified",
-            ),
-            schema,
-        )
-        await database.status(materialize_sql)
+        assert await _project(database, schema) == 5
         await _assert_stored_projection(database, schema, legacy_by_key)
-        assert await database.status(materialize_sql) == 0
+        assert await _project(database, schema, force=True) == 0
         await _assert_forced_projection_refresh(database, schema)
-        await _assert_stale_projection_refresh(database, schema, materialize_sql)
+        await _assert_stale_projection_refresh(database, schema)
         await _assert_validation_and_runtime_fallback(database, schema, monkeypatch)

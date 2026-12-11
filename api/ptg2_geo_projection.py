@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from functools import partial
 from uuid import UUID
 
 GEO_ASSURANCE_VERSION = 1
@@ -368,85 +369,45 @@ def projection_state_available_sql(schema_name: str, *, dependency_bindings=None
           AND live.relkind='r' AND live.relpersistence='p' AND NOT live.relrowsecurity AND NOT live.relforcerowsecurity))"""
 
 
-def projection_external_evidence_ctes_sql(schema_name: str, *, dependency_bindings=None) -> str:
-    """Build set-wise NPPES and MRF evidence against canonical or held inputs."""
-
-    npi_relation = projection_dependency_relation_sql(
-        schema_name, f"{schema_name}.npi_address", dependency_bindings=dependency_bindings
-    )
-    mrf_relation = projection_dependency_relation_sql(
-        schema_name, f"{schema_name}.mrf_address", dependency_bindings=dependency_bindings
-    )
-    return f""" projection_nppes AS MATERIALIZED (
-        SELECT DISTINCT projection_target.npi, projection_target.address_key
-          FROM projection_targets AS projection_target
-          JOIN {npi_relation} AS source_nppes
-            ON source_nppes.npi = projection_target.npi
-           AND source_nppes.address_key = projection_target.address_key
-           AND source_nppes.date_added IS NOT NULL
-         WHERE (projection_target.address_source_mask & 1) <> 0
-           AND projection_target.address_key IS NOT NULL
-    ), projection_mrf AS MATERIALIZED (
-        SELECT DISTINCT projection_target.npi, projection_target.address_key
-          FROM projection_targets AS projection_target
-          JOIN {mrf_relation} AS source_mrf
-            ON source_mrf.npi = projection_target.npi
-           AND source_mrf.address_key = projection_target.address_key
-           AND {independent_issuer_sql("source_mrf.source_issuer_names")}
-           AND {mrf_lineage_complete_sql("source_mrf")}
-         WHERE projection_target.address_key IS NOT NULL
-    ),"""
-
-
-def projection_cms_anchor_ctes_sql(schema_name: str, stage_table: str, *, dependency_bindings=None) -> str:
-    """Build CMS target premises and their durable NPPES anchors."""
+def projection_evidence_ctes_sql(schema_name: str, stage_table: str, *, dependency_bindings=None) -> str:
+    """Build the admitted evidence keys, with address_source_mask bits, and the NPPES premises that anchor CMS rows."""
 
     schema_name = _sql_identifier(schema_name, field_name="address schema")
     stage_table = _sql_identifier(stage_table, field_name="address stage")
-    npi_relation = projection_dependency_relation_sql(
-        schema_name, f"{schema_name}.npi_address", dependency_bindings=dependency_bindings
-    )
-    return f""" projection_cms_premises AS MATERIALIZED (
-        SELECT DISTINCT projection_target.npi, projection_target.premise_key
-          FROM projection_targets AS projection_target
-         WHERE (projection_target.address_source_mask & 4) <> 0
-           AND projection_target.address_key IS NOT NULL
-           AND projection_target.premise_key IS NOT NULL
+    relation_sql = partial(projection_dependency_relation_sql, schema_name, dependency_bindings=dependency_bindings)
+    return f""" projection_evidence AS MATERIALIZED (
+        SELECT npi, address_key, BIT_OR(source_bit) AS source_bits
+          FROM (
+                SELECT npi, address_key, 1 AS source_bit
+                  FROM {relation_sql(f"{schema_name}.npi_address")}
+                 WHERE date_added IS NOT NULL
+                UNION ALL
+                SELECT npi, address_key, 2
+                  FROM {relation_sql(f"{schema_name}.mrf_address")} AS source_mrf
+                 WHERE {independent_issuer_sql("source_mrf.source_issuer_names")}
+                   AND {mrf_lineage_complete_sql("source_mrf")}
+                UNION ALL
+                SELECT npi, address_key, 4
+                  FROM {relation_sql(f"{schema_name}.doctor_clinician_address")}
+                 WHERE updated_at IS NOT NULL
+          ) AS evidence_keys
+         WHERE npi IS NOT NULL
+           AND address_key IS NOT NULL
+         GROUP BY npi, address_key
     ), projection_nppes_anchors AS MATERIALIZED (
-        SELECT DISTINCT requested.npi, requested.premise_key
-          FROM projection_cms_premises AS requested
-          JOIN {schema_name}.{stage_table} AS candidate
-            ON candidate.npi = requested.npi
-           AND candidate.premise_key = requested.premise_key
-           AND (candidate.address_source_mask & 1) <> 0
-           AND candidate.type IN ('primary', 'secondary', 'practice', 'site')
-          JOIN {npi_relation} AS anchor_source
+        SELECT DISTINCT candidate.npi, candidate.premise_key
+          FROM {schema_name}.{stage_table} AS candidate
+          JOIN projection_evidence AS anchor_source
             ON anchor_source.npi = candidate.npi
            AND anchor_source.address_key = candidate.address_key
-           AND anchor_source.date_added IS NOT NULL
-    ),"""
-
-
-def projection_cms_evidence_cte_sql(schema_name: str, *, dependency_bindings=None) -> str:
-    """Build CMS evidence admitted keys from source rows and anchors."""
-
-    cms_relation = projection_dependency_relation_sql(
-        schema_name, f"{schema_name}.doctor_clinician_address", dependency_bindings=dependency_bindings
-    )
-    return f""" projection_cms AS MATERIALIZED (
-        SELECT DISTINCT projection_target.location_key
-          FROM projection_targets AS projection_target
-          JOIN {cms_relation} AS source_doctor
-            ON source_doctor.npi = projection_target.npi
-           AND source_doctor.address_key = projection_target.address_key
-           AND source_doctor.updated_at IS NOT NULL
-          JOIN projection_nppes_anchors AS anchor
-            ON anchor.npi = projection_target.npi
-           AND anchor.premise_key = projection_target.premise_key
-         WHERE (projection_target.address_source_mask & 4) <> 0
-           AND projection_target.address_key IS NOT NULL
-           AND projection_target.premise_key IS NOT NULL
-    ),"""
+           AND (anchor_source.source_bits & 1) <> 0
+         WHERE (candidate.address_source_mask & 1) <> 0
+           AND candidate.type IN ('primary', 'secondary', 'practice', 'site')
+           AND candidate.premise_key IS NOT NULL
+           AND candidate.npi IN (
+               SELECT npi FROM projection_evidence WHERE (source_bits & 4) <> 0
+           )
+    )"""
 
 
 def nonblank_array_value_sql(array_sql: str) -> str:
@@ -710,9 +671,7 @@ __all__ = [
     "projection_dependency_relation_sql",
     "projection_named_dependency_lock_sql",
     "projection_named_dependency_match_sql",
-    "projection_external_evidence_ctes_sql",
-    "projection_cms_anchor_ctes_sql",
-    "projection_cms_evidence_cte_sql",
+    "projection_evidence_ctes_sql",
     "projection_relation_signature_sql",
     "projection_state_available_sql",
     "validate_projection_dependency_bindings",
