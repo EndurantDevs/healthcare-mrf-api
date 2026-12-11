@@ -186,6 +186,10 @@ from process.provider_directory_artifact_scope_projection import (
     payload_column_sql as _provider_directory_artifact_payload_column_sql,
 )
 from process.provider_directory_backend_wal_diagnostic import BackendWalDiagnosticResult
+from process.provider_directory_caresource import COUNT_REFUSED as CARESOURCE_COUNT_REFUSED
+from process.provider_directory_caresource import census_url as _caresource_census_url
+from process.provider_directory_caresource import is_count_refused as _is_caresource_count_refused
+from process.provider_directory_caresource import proof_failure as _caresource_proof_failure
 from process.provider_directory_cms_npd_recovery import candidate_available_sql
 from process.provider_directory_compact_source_migration import initialize_source_candidate, prepare_retained_prefix
 from process.provider_directory_dataset_rehydrate import (
@@ -50328,45 +50332,20 @@ def _is_caresource_opaque_cursor_census(
     source_record: dict[str, Any],
     checkpoint_context: PaginationCheckpointContext | None,
 ) -> bool:
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
     return bool(
         checkpoint_context is not None
         and checkpoint_context.dataset_id
         and current_version_census_contract(source_record) is None
         and (
-            api_base == CARESOURCE_PROVIDER_DIRECTORY_BASE
+            _is_caresource_base(source_record)
             or _source_metadata(source_record).get("provider_directory_opaque_cursor_census") is True
         )
     )
 
 
-def _caresource_census_url(start_url: str) -> str:
-    parsed = urllib.parse.urlsplit(start_url)
-    removed_names = {
-        "_count",
-        "_page",
-        "_searchid",
-        "_summary",
-        "_total",
-    }
-    query_items = [
-        (name, value)
-        for name, value in urllib.parse.parse_qsl(
-            parsed.query,
-            keep_blank_values=True,
-        )
-        if name.lower() not in removed_names
-    ]
-    query_items.append(("_summary", "count"))
-    return urllib.parse.urlunsplit(
-        (
-            parsed.scheme,
-            parsed.netloc,
-            parsed.path,
-            urllib.parse.urlencode(query_items, doseq=True),
-            parsed.fragment,
-        )
-    )
+def _is_caresource_base(source_record: dict[str, Any]) -> bool:
+    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
+    return api_base == CARESOURCE_PROVIDER_DIRECTORY_BASE
 
 
 async def _fetch_caresource_census_count(
@@ -50451,6 +50430,8 @@ def _caresource_persisted_pre_count(
         return None, None
     if completeness.get("strategy_version") != CARESOURCE_OPAQUE_CURSOR_STRATEGY_VERSION:
         return None, "checkpoint_strategy_mismatch"
+    if _is_caresource_count_refused(completeness):
+        return None, None
     pre_count = completeness.get("pre_count")
     if isinstance(pre_count, bool) or not isinstance(pre_count, int) or pre_count < 0:
         return None, "checkpoint_pre_count_invalid"
@@ -50481,7 +50462,7 @@ async def _prepare_caresource_pre_census(
             pages_processed=resume_state.pages_processed,
             retryable=False,
         )
-    if persisted_pre_count is not None:
+    if persisted_pre_count is not None or _is_caresource_count_refused(resume_state.completeness):
         return dict(resume_state.completeness)
     census_fetch = await _fetch_caresource_census_count(
         source_record,
@@ -50489,7 +50470,8 @@ async def _prepare_caresource_pre_census(
         timeout=timeout,
         deadline_at=deadline_at,
     )
-    if census_fetch.count is None:
+    is_count_refused = census_fetch.error == CARESOURCE_COUNT_REFUSED and _is_caresource_base(source_record)
+    if census_fetch.count is None and not is_count_refused:
         proof_by_field = {
             "strategy_version": CARESOURCE_OPAQUE_CURSOR_STRATEGY_VERSION,
             "verified": False,
@@ -50506,7 +50488,7 @@ async def _prepare_caresource_pre_census(
     proof_by_field = {
         "strategy_version": CARESOURCE_OPAQUE_CURSOR_STRATEGY_VERSION,
         "verified": False,
-        "pre_count": census_fetch.count,
+        **({"count_refused": CARESOURCE_COUNT_REFUSED} if is_count_refused else {"pre_count": census_fetch.count}),
     }
     await _save_pagination_checkpoint_completeness(
         checkpoint_context,
@@ -50527,24 +50509,6 @@ async def _caresource_unique_candidate_count(
     return await candidate_resource_count(sys.modules[__name__], context, resource_type)
 
 
-def _caresource_proof_failure(proof_by_field: dict[str, Any]) -> str | None:
-    pre_count = proof_by_field["pre_count"]
-    post_count = proof_by_field["post_count"]
-    rows_processed = proof_by_field["processed_rows"]
-    unique_candidate_rows = proof_by_field["unique_candidate_rows"]
-    if post_count != pre_count:
-        return "census_drift"
-    if rows_processed < pre_count:
-        return "cursor_loss"
-    if rows_processed != unique_candidate_rows:
-        return "duplicate_resource_ids"
-    if rows_processed != pre_count:
-        return "processed_count_mismatch"
-    # The equality checks above also prove the candidate count.
-    # No independent candidate-count branch remains reachable here.
-    return None
-
-
 async def _finish_caresource_opaque_cursor_census(
     source_record: dict[str, Any],
     resource_type: str,
@@ -50556,13 +50520,13 @@ async def _finish_caresource_opaque_cursor_census(
     deadline_at: float | None = None,
     rows_processed: int,
 ) -> CareSourceOpaqueCursorOutcome:
-    post_census = await _fetch_caresource_census_count(
-        source_record,
-        start_url,
-        timeout=timeout,
-        deadline_at=deadline_at,
-    )
-    if post_census.count is None:
+    is_count_refused = _is_caresource_count_refused(proof_by_field)
+    post_census = CareSourceCensusFetch(count=None)
+    if not is_count_refused:
+        post_census = await _fetch_caresource_census_count(
+            source_record, start_url, timeout=timeout, deadline_at=deadline_at
+        )
+    if post_census.count is None and not is_count_refused:
         failed_proof_by_field = {
             **proof_by_field,
             "verified": False,
@@ -50585,11 +50549,12 @@ async def _finish_caresource_opaque_cursor_census(
     )
     completed_proof_by_field = {
         **proof_by_field,
-        "post_count": post_census.count,
         "processed_rows": rows_processed,
         "unique_candidate_rows": unique_candidate_rows,
         "verified": False,
     }
+    if post_census.count is not None:
+        completed_proof_by_field["post_count"] = post_census.count
     proof_failure = _caresource_proof_failure(completed_proof_by_field)
     completed_proof_by_field["verified"] = proof_failure is None
     if proof_failure:
