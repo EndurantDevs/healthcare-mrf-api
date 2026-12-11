@@ -1,9 +1,9 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
+import csv
 import os
 import sys
 import tempfile
-import csv
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +51,23 @@ def test_find_dataset_normalizes_landing_page():
 
     result = _find_dataset(catalog_map, "https://data.cms.gov/x/y")
     assert result["title"] == "dataset-1"
+
+
+def test_find_dataset_pools_yearly_entries_with_document_landing_page():
+    def entry(year: int) -> dict:
+        return {
+            "landingPage": {"@type": "Document", "accessURL": "https://data.cms.gov/x/y"},
+            "title": f"dataset : {year}",
+            "distribution": [{"downloadURL": f"https://example.com/file_D{year % 100}.csv", "format": "CSV"}],
+        }
+
+    catalog_map = {"dataset": [entry(2023), entry(2024), {"landingPage": "https://data.cms.gov/x/z"}]}
+
+    result = _find_dataset(catalog_map, "https://data.cms.gov/x/y")
+    assert [item["downloadURL"] for item in result["distribution"]] == [
+        "https://example.com/file_D23.csv",
+        "https://example.com/file_D24.csv",
+    ]
 
 
 def test_select_csv_distribution_prefers_latest_reporting_year():
@@ -165,9 +182,7 @@ async def test_materialize_code_rows_marks_source_observed_cdt(monkeypatch):
 
     monkeypatch.setattr(claims_pricing.db, "status", fake_status)
 
-    class_by_name = {
-        "PricingProcedure": SimpleNamespace(__tablename__="pricing_procedure_stage")
-    }
+    class_by_name = {"PricingProcedure": SimpleNamespace(__tablename__="pricing_procedure_stage")}
     await claims_pricing._materialize_code_and_crosswalk_rows(class_by_name, "mrf")
 
     sql_text = "\n".join(sql for sql, _params in database_calls)
@@ -319,22 +334,21 @@ async def test_finish_main_enqueues_finalize(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_split_provider_service_chunks_partition_by_npi(monkeypatch):
+    """Every row of one NPI lands in the same chunk."""
     monkeypatch.setattr(claims_pricing, "CLAIMS_CHUNK_TARGET_BYTES", 64)
     monkeypatch.setattr(claims_pricing, "CLAIMS_PROVIDER_DRUG_MAX_BUCKETS", 8)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         source_path = Path(tmpdir) / "provider_service.csv"
         chunks_dir = Path(tmpdir) / "chunks"
-        with open(source_path, "w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=["Rndrng_NPI", "HCPCS_Cd", "HCPCS_Desc", "Rndrng_Prvdr_City", "Rndrng_Prvdr_State_Abrvtn"],
-            )
-            writer.writeheader()
-            writer.writerow({"Rndrng_NPI": "1000000001", "HCPCS_Cd": "99213", "HCPCS_Desc": "A", "Rndrng_Prvdr_City": "X", "Rndrng_Prvdr_State_Abrvtn": "CA"})
-            writer.writerow({"Rndrng_NPI": "1000000002", "HCPCS_Cd": "99214", "HCPCS_Desc": "B", "Rndrng_Prvdr_City": "X", "Rndrng_Prvdr_State_Abrvtn": "CA"})
-            writer.writerow({"Rndrng_NPI": "1000000001", "HCPCS_Cd": "99215", "HCPCS_Desc": "C", "Rndrng_Prvdr_City": "Y", "Rndrng_Prvdr_State_Abrvtn": "CA"})
-            writer.writerow({"Rndrng_NPI": "1000000003", "HCPCS_Cd": "G0008", "HCPCS_Desc": "D", "Rndrng_Prvdr_City": "Z", "Rndrng_Prvdr_State_Abrvtn": "NY"})
+        source_path.write_text(
+            "Rndrng_NPI,HCPCS_Cd,HCPCS_Desc,Rndrng_Prvdr_City,Rndrng_Prvdr_State_Abrvtn\n"
+            "1000000001,99213,A,X,CA\n"
+            "1000000002,99214,B,X,CA\n"
+            "1000000001,99215,C,Y,CA\n"
+            "1000000003,G0008,D,Z,NY\n",
+            encoding="utf-8",
+        )
 
         chunks = await _split_source_into_chunks(
             dataset_key="provider_service",

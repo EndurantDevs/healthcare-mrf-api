@@ -520,13 +520,27 @@ def _select_csv_distributions_by_year(
     return distribution_by_year
 
 
+def _landing_page_url(dataset: dict[str, Any]) -> str:
+    landing_page = dataset.get("landingPage")
+    if isinstance(landing_page, dict):
+        # data.cms.gov now publishes the landing page as a Document object.
+        landing_page = landing_page.get("accessURL")
+    return str(landing_page or "")
+
+
 def _find_dataset(catalog: dict[str, Any], landing_page: str) -> dict[str, Any]:
     wanted = _normalize_landing_page(landing_page)
-    for dataset in catalog.get("dataset", []):
-        candidate = _normalize_landing_page(str(dataset.get("landingPage") or ""))
-        if candidate == wanted:
-            return dataset
-    raise LookupError(f"CMS dataset not found for landing page: {landing_page}")
+    matches = [
+        dataset
+        for dataset in catalog.get("dataset", [])
+        if _normalize_landing_page(_landing_page_url(dataset)) == wanted
+    ]
+    if not matches:
+        raise LookupError(f"CMS dataset not found for landing page: {landing_page}")
+    if len(matches) == 1:
+        return matches[0]
+    # The catalog lists one entry per reporting year; pool their files so year selection sees all of them.
+    return {**matches[0], "distribution": [item for dataset in matches for item in dataset.get("distribution", [])]}
 
 
 def _to_float(value: Any) -> float | None:

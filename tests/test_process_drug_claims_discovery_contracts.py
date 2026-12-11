@@ -98,9 +98,7 @@ def test_distribution_selection_and_test_mode_contract(monkeypatch):
 
 
 def test_source_resolution_reports_missing_contracts(monkeypatch):
-    dataset_configs = (
-        drug_claims.DatasetConfig("provider_drug", "https://catalog.invalid/provider", 10),
-    )
+    dataset_configs = (drug_claims.DatasetConfig("provider_drug", "https://catalog.invalid/provider", 10),)
     monkeypatch.setattr(drug_claims, "DATASETS", dataset_configs)
     monkeypatch.setattr(drug_claims, "DRUG_CLAIMS_YEAR_WINDOW", (2021, 2023))
 
@@ -117,6 +115,36 @@ def test_source_resolution_reports_missing_contracts(monkeypatch):
     monkeypatch.setattr(drug_claims, "DRUG_CLAIMS_YEAR_WINDOW", (2021,))
     with pytest.raises(LookupError, match="Missing downloadURL"):
         drug_claims._resolve_sources(_synthetic_catalog())
+
+
+def test_spending_year_uses_later_file_that_covers_it(monkeypatch):
+    catalog_map = {
+        "dataset": [
+            {
+                "landingPage": "https://catalog.invalid/spending",
+                "title": "Synthetic drug spending",
+                "distribution": [{"downloadURL": "https://files.invalid/spending_DY24.csv", "format": "CSV"}],
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        drug_claims,
+        "DATASETS",
+        (drug_claims.DatasetConfig("drug_spending", "https://catalog.invalid/spending", 5),),
+    )
+    monkeypatch.setattr(drug_claims, "DRUG_CLAIMS_YEAR_WINDOW", (2023,))
+
+    assert drug_claims._resolve_sources(catalog_map)["drug_spending"] == [
+        {
+            "url": "https://files.invalid/spending_DY24.csv",
+            "reporting_year": 2023,
+            "dataset_title": "Synthetic drug spending",
+        }
+    ]
+
+    monkeypatch.setattr(drug_claims, "DRUG_CLAIMS_YEAR_WINDOW", (2019,))
+    with pytest.raises(LookupError, match=r"years=\[2019\]"):
+        drug_claims._resolve_sources(catalog_map)
 
 
 @pytest.mark.parametrize(
