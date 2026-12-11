@@ -30,6 +30,7 @@ from tests.test_geo_assurance_projection import (
     _insert_projection_addresses,
     _insert_projection_evidence,
     _insert_projection_references,
+    _project,
     entity_address_unified,
 )
 
@@ -38,14 +39,20 @@ def _assert_projection_receipt_order(events, projection_context_by_field, expect
     """Keep lock ordering, complete work and row accounting assertions together."""
     settings_at = next(i for i, sql in enumerate(events) if "SET LOCAL lock_timeout" in sql)
     lock_at = next(i for i, sql in enumerate(events) if sql.startswith("LOCK TABLE"))
-    update_sql = next(sql for sql in events if "UPDATE fixture.stage AS target" in sql)
-    assert settings_at < lock_at
+    classify_at = next(i for i, sql in enumerate(events) if "CREATE TEMPORARY TABLE geo_assurance_changes" in sql)
+    update_at = next(i for i, sql in enumerate(events) if "UPDATE fixture.stage AS target" in sql)
+    assert settings_at < lock_at < classify_at < update_at
+    assert events[classify_at - 1 : classify_at + 2 : 2] == [
+        "SET LOCAL enable_nestloop = off;",
+        "SET LOCAL enable_nestloop TO DEFAULT;",
+    ]
     assert "fixture.npi_address" in events[lock_at]
     assert "tiger.zcta5" in events[lock_at]
-    assert ("WHERE TRUE" in update_sql) is expected_force
+    assert ("WHERE TRUE" in events[classify_at]) is expected_force
     forced = projection_context_by_field["geo_assurance_forced_full_projection"]
     assert forced is expected_force
     assert projection_context_by_field["invalid_geo_assurance_rows"] == 0
+    assert projection_context_by_field["geo_assurance_changed_rows"] == 1
     assert [call.kwargs["done"] for call in progress.call_args_list] == [0, 1]
     assert all(call.kwargs["total"] == 1 and call.kwargs["unit"] == "operations" for call in progress.call_args_list)
     assert (
@@ -76,7 +83,7 @@ def _receipt_database(current_projection_available, events, projected_rows):
         async def status(self, statement):
             assert self._transaction_binding() is not None
             events.append(str(statement))
-            return projected_rows if "UPDATE fixture.stage AS target" in str(statement) else 0
+            return 1 if "UPDATE fixture.stage AS target" in str(statement) else 0
 
         async def scalar(self, statement):
             assert self._transaction_binding() is not None
@@ -85,7 +92,7 @@ def _receipt_database(current_projection_available, events, projected_rows):
             if statement.lstrip().startswith("SELECT EXISTS"):
                 return current_projection_available
             if "SELECT COUNT(*)" in statement:
-                return 0
+                return projected_rows if statement == "SELECT COUNT(*) FROM fixture.stage;" else 0
             if "INSERT INTO fixture.entity_address_geo_assurance_state" in statement:
                 return 42
             raise AssertionError(f"unexpected scalar SQL: {statement}")
@@ -219,6 +226,17 @@ async def test_projection_stage_housekeeping_is_fail_closed(monkeypatch):
     execute_ddl.assert_awaited_once_with("VACUUM (FULL, ANALYZE) fixture.entity_address_unified_stage;")
 
 
+@pytest.mark.asyncio
+async def test_mostly_unchanged_stage_is_vacuumed_without_a_rewrite(monkeypatch):
+    """A stage that kept almost every row needs no second heap copy."""
+    execute_ddl = AsyncMock()
+    monkeypatch.setattr(entity_address_unified, "db", SimpleNamespace(execute_ddl=execute_ddl))
+    monkeypatch.setattr(entity_address_unified, "_stage_table_persistence", AsyncMock(return_value="p"))
+    compaction = await entity_address_unified._compact_geo_assurance_stage("fixture", "stage", mostly_unchanged=True)
+    assert compaction == "vacuum"
+    execute_ddl.assert_awaited_once_with("VACUUM (ANALYZE) fixture.stage;")
+
+
 @asynccontextmanager
 async def _temporary_schema():
     """Publish the genuine NPI generation used by each projection signature."""
@@ -289,15 +307,7 @@ async def _materialize_active_projection(database, schema: str) -> None:
     await database.status(
         f"UPDATE {schema}.entity_address_unified SET lat = 42.0, long = -83.0 WHERE location_key = 'nppes'"
     )
-    materialize_sql = _schema_sql(
-        entity_address_unified._materialize_geo_assurance_sql(
-            schema,
-            "entity_address_unified",
-            force=True,
-        ),
-        schema,
-    )
-    assert await database.status(materialize_sql) == 5
+    await _project(database, schema, force=True)
     await _activate_projection_state(database, schema, 5)
 
 
@@ -380,10 +390,9 @@ def _patch_failed_projection(monkeypatch, database, schema: str) -> None:
         entity_address_unified,
         "_materialize_geo_assurance_sql",
         lambda *_args, **_kwargs: (
-            f"UPDATE {schema}.entity_address_unified "
-            "SET geo_evidence_source_id = 0, geo_identity_coherent = false, "
-            "geo_point_coherent = false, geo_assurance_version = 1 "
-            "WHERE location_key = 'rollback'"
+            f"CREATE TEMPORARY TABLE {entity_address_unified.GEO_ASSURANCE_CHANGES_TABLE} AS "
+            "SELECT location_key, 0::smallint AS geo_evidence_source_id, false AS geo_identity_coherent, "
+            f"false AS geo_point_coherent FROM {schema}.entity_address_unified WHERE location_key = 'rollback'"
         ),
     )
     monkeypatch.setattr(
