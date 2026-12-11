@@ -6204,10 +6204,7 @@ async def _validate_publish_integrity(
     )
     practice_null_address_key_rows = int(practice_null_address_key_rows_raw or 0)
     integrity_metric_map["practice_null_address_key_rows"] = practice_null_address_key_rows
-    integrity_metric_map["practice_null_address_key_by_source"] = {
-        str(count_row._mapping["source"]): int(count_row._mapping["rows"] or 0)
-        for count_row in practice_null_address_key_by_source_rows
-    }
+    integrity_metric_map.update(address_batches.null_key_metrics(practice_null_address_key_by_source_rows))
 
     integrity_metric_map["archive_identity_mismatch_rows"] = archive_identity_mismatch_rows
     if archive_identity_mismatch_rows:

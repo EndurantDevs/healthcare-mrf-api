@@ -1832,3 +1832,78 @@ async def test_entity_shared_batch_direct_completion_protocol(monkeypatch, activ
     from tests.entity_address_aggregation_batch_support import assert_direct_completion_protocol
 
     await assert_direct_completion_protocol(monkeypatch, active=active, admitted=admitted)
+
+
+async def _seed_overlay_archive_stage(schema, stage_table, directory):
+    """Stage three made-up offices: a new address, a copy keyed by an older ruleset, and a junk state."""
+    stage_ref = f"{schema}.{stage_table}"
+    await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
+    await db.status(directory.provider_directory_address_overlay_table_sql(schema, stage_table))
+    await db.status(f"DELETE FROM {schema}.address_archive_v2 WHERE first_line LIKE '%Overlay Archive Way';")
+    await db.status(
+        f"""
+        INSERT INTO {stage_ref}
+            (source_record_id, source_id, resource_type, resource_id, npi, address_key,
+             first_line, second_line, city_name, state_name, state_code, postal_code, country_code)
+        VALUES
+            ('office-new', 'source-a', 'Location', 'location-1', 1000000001,
+             {schema}.addr_key_v1('410 Overlay Archive Way', 'Suite 5', 'Austin', 'TX', '78701', 'US'),
+             '410 Overlay Archive Way', 'Suite 5', 'Austin', 'TX', 'TX', '78701', 'US'),
+            ('office-older-ruleset', 'source-b', 'Location', 'location-2', 1000000002,
+             '00000000-0000-4000-8000-00000000000a',
+             '520 Overlay Archive Way', NULL, 'Austin', 'TX', 'TX', '78702', 'US'),
+            ('office-junk-state', 'source-b', 'Location', 'location-3', 1000000003,
+             '00000000-0000-4000-8000-00000000000b',
+             '630 Overlay Archive Way', NULL, 'Austin', 'ZZ', NULL, '78703', 'US');
+        """
+    )
+    return stage_ref
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_overlay_build_archives_keyed_addresses_the_archive_lacks(monkeypatch):
+    """Serving drops an office key that has no archive row, so the overlay build must add the row."""
+    _requires_test_database()
+    # The rows must land in the archive serving reads even when the resolver's default is another table.
+    monkeypatch.setenv("HLTHPRT_ADDRESS_ARCHIVE_TABLE", "address_archive_elsewhere")
+    schema = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
+    directory = importlib.import_module("process.provider_directory_fhir")
+    overlay_batch = importlib.import_module("process.provider_directory_address_batch")
+    overlay_archive = importlib.import_module("process.provider_directory_address_overlay_archive")
+    stage_table = "overlay_archive_stage_test"
+    stage_ref = await _seed_overlay_archive_stage(schema, stage_table, directory)
+    try:
+        # Only source-a is in scope, yet the copied source-b rows must reach the archive as well.
+        metrics = await overlay_batch._finish_stage(
+            directory,
+            schema,
+            stage_table,
+            stage_ref,
+            ["source-a"],
+            {"components": list(directory.ADDRESS_OVERLAY_COMPONENTS)},
+        )
+        archived_rows = await db.all(
+            f"""
+            SELECT archive.first_line, archive.source_bits, archive.premise_key IS NOT NULL AS has_premise_key,
+                   stage_row.source_record_id, stage_row.premise_key = archive.premise_key AS is_stage_hydrated
+              FROM {schema}.address_archive_v2 AS archive
+              LEFT JOIN {stage_ref} AS stage_row ON stage_row.address_key = archive.address_key
+             WHERE archive.first_line LIKE '%Overlay Archive Way'
+             ORDER BY archive.first_line;
+            """
+        )
+        rerun_metrics = await overlay_archive.archive_missing(directory, schema, stage_ref)
+    finally:
+        await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
+        await db.status(f"DELETE FROM {schema}.address_archive_v2 WHERE first_line LIKE '%Overlay Archive Way';")
+
+    assert metrics["archive_missing_addresses"]["staged"] == 2
+    assert metrics["archive_missing_addresses"]["inserted"] == 2
+    assert metrics["archive_missing_addresses"]["keys_computed_by"] in {"rust", "sql"}
+    # The junk state stays out; the older-ruleset copy is archived under the key the current rules compute.
+    assert [tuple(archived_row) for archived_row in archived_rows] == [
+        ("410 Overlay Archive Way", 128, True, "office-new", True),
+        ("520 Overlay Archive Way", 128, True, None, None),
+    ]
+    # A copy keeps its old key until its own source is rebuilt, so it is staged again and changes nothing.
+    assert (rerun_metrics["staged"], rerun_metrics["inserted"]) == (1, 0)

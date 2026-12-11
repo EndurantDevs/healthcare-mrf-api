@@ -531,6 +531,15 @@ def direct_materialize_select_sql(db_schema: str, *, defer_labels=False) -> str:
     """
 
 
+def null_key_metrics(by_source_rows):
+    """Count practice rows without a key; a directory row always arrives keyed, so its count is keys dropped."""
+    rows_by_source = {str(counted._mapping["source"]): int(counted._mapping["rows"] or 0) for counted in by_source_rows}
+    return {
+        "practice_null_address_key_by_source": rows_by_source,
+        "dropped_directory_address_key_rows": rows_by_source.get("provider_directory_fhir", 0),
+    }
+
+
 ALIAS_INTEGRITY_SQL = """
     WITH raw_candidates AS (
         SELECT DISTINCT
