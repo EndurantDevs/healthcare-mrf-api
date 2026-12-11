@@ -94,7 +94,7 @@ def test_projected_entity_type_filters_count_and_both_page_paths():
     named = replace(nearby, ilike_clause="\n AND d.provider_last_name ILIKE :q")
     named_count = build_native_nearby_count_sql(named)
     assert "WITH matched_npis AS MATERIALIZED" in named_count
-    assert "a.npi IN (SELECT npi FROM matched_npis)" in named_count
+    assert "FULL JOIN matched_npis" in named_count and "a.npi IN (SELECT" not in named_count
     assert "d.provider_last_name ILIKE :q" in named_count and "JOIN mrf.npi AS d" not in named_count
     needs_live_provider = build_native_nearby_count_sql(replace(named, search_has_entity_type_code=False))
     assert "JOIN mrf.npi AS d" in needs_live_provider and "matched_npis" not in needs_live_provider
