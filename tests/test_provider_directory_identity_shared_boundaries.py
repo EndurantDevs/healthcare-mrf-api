@@ -314,6 +314,48 @@ async def test_caresource_post_proofs_fail_closed(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_caresource_count_refusal_rests_on_last_page_and_unique_ids(monkeypatch):
+    start_url = "https://example.test/fhir/Organization"
+    caresource_by_field = {"api_base": fhir.CARESOURCE_PROVIDER_DIRECTORY_BASE}
+    refused = AsyncMock(return_value=fhir.CareSourceCensusFetch(None, fhir.CARESOURCE_COUNT_REFUSED))
+    monkeypatch.setattr(fhir, "_fetch_caresource_census_count", refused)
+    monkeypatch.setattr(fhir, "_save_pagination_checkpoint_completeness", AsyncMock())
+
+    async def prepare(source_record, completeness):
+        resume = fhir.PaginationResumeState("https://example.test/next", 2, 3, (), completeness=completeness)
+        return await fhir._prepare_caresource_pre_census(
+            source_record,
+            "Organization",
+            fhir.ProviderDirectoryOrganization,
+            _checkpoint_context(),
+            resume,
+            start_url,
+            timeout=1,
+        )
+
+    proof = await prepare(caresource_by_field, {})
+    assert proof == {
+        "strategy_version": fhir.CARESOURCE_OPAQUE_CURSOR_STRATEGY_VERSION,
+        "verified": False,
+        "count_refused": fhir.CARESOURCE_COUNT_REFUSED,
+    }
+    opted_in_by_field = {"metadata_json": {"provider_directory_opaque_cursor_census": True}}
+    assert (await prepare(opted_in_by_field, {})).error.endswith("pre_census_http_403")
+    assert await prepare(caresource_by_field, proof) == proof
+    assert refused.await_count == 2
+
+    monkeypatch.setattr(fhir, "_caresource_unique_candidate_count", AsyncMock(side_effect=[3, 2]))
+    for expected_error in (None, "duplicate_resource_ids"):
+        outcome = await fhir._finish_caresource_opaque_cursor_census(
+            caresource_by_field, "Organization", _checkpoint_context(), start_url, proof, timeout=1, rows_processed=3
+        )
+        assert outcome.error == expected_error
+        assert outcome.proof["verified"] is (expected_error is None)
+        assert "post_count" not in outcome.proof
+    assert refused.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_partition_page_protocol_failures_are_bounded(monkeypatch):
     request = _partition_page_request()
     bounded_outcome = fhir._partition_page_bounded_outcome
