@@ -1,8 +1,9 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Native logical artifact revisions and candidate closure in disposable storage."""
+"""Native logical artifact revisions, candidate closure and batched address follow-ups in disposable storage."""
 
 import asyncio
 import importlib
+import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,10 +16,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from db.connection import Database
 from process import provider_directory_artifact_bundle_preparation as artifacts
+from process import provider_directory_generic_source_artifacts as source_artifacts
 from process.entity_address_cutover_contract import postgres_sqlstate
 from tests.provider_directory_entities_postgres_support import _database_url
+from tests.test_entity_address_named_edition_postgres import _hold_named_source_on_its_endpoint, _named_edition
+from tests.test_provider_directory_published_replacement_recipe_postgres import (
+    _assert_addresses,
+    _recipe_case,
+    _rows,
+)
 
 fhir = importlib.import_module("process.provider_directory_fhir")
+native = importlib.import_module("process.entity_address_unified")
 
 
 def _database(url):
@@ -338,3 +347,157 @@ async def test_native_owner_can_lock_and_publish_frozen_candidate_without_reopen
             assert await database.scalar(f'SELECT marker FROM "{schema}".provider_directory_network') == "replacement"
         assert await database.scalar(f'SELECT marker FROM "{schema}".previous') == "original"
         await _denied(database, f"UPDATE \"{schema}\".provider_directory_network SET marker='late'")
+
+
+_FOLLOWUP_PREFIX = "provider_directory_dataset_followup_"
+_PUBLICATION_FIELDS = ("source_id", "endpoint_id", "dataset_id", "dataset_hash", "parent_run_id")
+_PUBLICATIONS = [
+    dict(zip(_PUBLICATION_FIELDS, identity, strict=True))
+    for identity in (
+        ("source_no_current", "endpoint_unpublished", "dataset_unpublished", "c" * 64, "peer_location_by_field-root"),
+        ("source_primary", "endpoint_shared", "dataset_shared", "b" * 64, "root-shared"),
+    )
+]
+_SOURCE_IDS = [publication["source_id"] for publication in _PUBLICATIONS]
+
+
+def _batch(stage, publications=_PUBLICATIONS):
+    return {
+        _FOLLOWUP_PREFIX + "version": 1,
+        _FOLLOWUP_PREFIX + "stage": stage,
+        _FOLLOWUP_PREFIX + "attempt": 1,
+        _FOLLOWUP_PREFIX + "publications": publications,
+    }
+
+
+def _refresh_task():
+    return {
+        **_batch(
+            "entity_address_unified",
+            [{**publication, "overlay_run_id": "overlay-batch"} for publication in _PUBLICATIONS],
+        ),
+        "refresh_mode": "provider-directory-partial",
+        "provider_directory_source_ids": _SOURCE_IDS,
+        "provider_directory_partial_scope": "latest-run",
+        "serving_only_refresh": True,
+        "publish": True,
+        "test_mode": False,
+        "run_id": "address-batch",
+    }
+
+
+async def _publish_batch(case):
+    return await case.directory._publish_provider_directory_dataset_artifacts(
+        run_id=None,
+        metrics=_batch("address_overlay"),
+        source_ids=_SOURCE_IDS,
+        publish_corroboration=False,
+        publish_artifacts_targets={"address_overlay"},
+    )
+
+
+async def _overlay_runs_by_source(case):
+    return await case.database.scalar(
+        "SELECT jsonb_object_agg(source_id,runs) FROM (SELECT source_id,array_agg(DISTINCT last_seen_run_id) runs "
+        f"FROM {case.schema}.provider_directory_address_overlay GROUP BY source_id) sources"
+    )
+
+
+async def _refresh_batch(case):
+    job_by_field = {}
+    await native.startup(job_by_field)
+    job_by_field["import_date"] = "pdn" + uuid4().hex[:20]
+    await native.process_entity_address_unified_data(job_by_field, _refresh_task())
+    return job_by_field
+
+
+async def _bind_second_publication(case):
+    """Describe the peer dataset as its own source's publication, ready to move into an edition."""
+    resource_types = ["Location", "Organization", "Practitioner", "PractitionerRole"]
+    metadata = dict(
+        source_ids=["source_no_current"], selected_resources=resource_types, expected_resources=resource_types
+    )
+    await case.database.status(
+        f"UPDATE {case.schema}.provider_directory_endpoint_dataset SET is_current=true,"
+        "publication_metadata_json=CAST(:metadata AS json) WHERE dataset_id='dataset_unpublished'",
+        metadata=json.dumps(metadata),
+    )
+    await case.database.status(
+        f"UPDATE {case.schema}.provider_directory_source SET metadata_json=(metadata_json::jsonb || "
+        "CAST(:metadata AS jsonb))::json WHERE source_id='source_no_current'",
+        metadata=json.dumps(
+            dict(
+                provider_directory_supported_resources=resource_types,
+                provider_directory_fully_enumerable_resources=resource_types,
+            )
+        ),
+    )
+    # A stale serving row proves that the second source is rebuilt too, not only carried over.
+    await case.database.status(
+        f"UPDATE {case.schema}.provider_directory_address_overlay SET last_seen_run_id='superseded-root' "
+        "WHERE source_id='source_no_current'"
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_publications_share_one_overlay_and_one_refresh(monkeypatch):
+    """Both sources are rebuilt, and the refresh holds each one's publication until its commit."""
+    async with _recipe_case(monkeypatch, archive_complete=True) as case:
+        served_rows = await _rows(case, "entity_address_unified")
+        unrelated = next(address for address in served_rows if address["npi"] == 1000000004)
+        await _hold_named_source_on_its_endpoint(case)
+        await _bind_second_publication(case)
+        async with (
+            _named_edition(case, "dataset_shared", "endpoint_shared", legacy_dataset_id="dataset_serving"),
+            _named_edition(case, "dataset_unpublished", "endpoint_unpublished", legacy_dataset_id="none"),
+        ):
+            metrics = await _publish_batch(case)
+            assert metrics["address_overlay"]["source_ids"] == _SOURCE_IDS
+            assert metrics["artifact_dataset_ids"] == ["dataset_shared", "dataset_unpublished"]
+            assert metrics["artifact_dataset_evidence_run_ids"] == ["peer_location_by_field-root", "root-shared"]
+            assert await _overlay_runs_by_source(case) == {
+                "source_primary": ["root-shared"],
+                "source_no_current": ["peer_location_by_field-root"],
+            }
+
+            job_by_field = await _refresh_batch(case)
+            context = job_by_field["context"]
+            publications = context["partial_provider_directory_publications"]
+            assert [publication["dataset_id"] for publication in publications] == [
+                "dataset_unpublished",
+                "dataset_shared",
+            ]
+            changed_publications = [dict(publications[0], dataset_id="dataset_serving"), publications[1]]
+            with pytest.raises(RuntimeError, match="address_source_fence_changed"):
+                async with case.database.transaction():
+                    await source_artifacts.lock_address_source_fence(
+                        case.directory,
+                        case.database,
+                        case.schema,
+                        {**context, "partial_provider_directory_publications": changed_publications},
+                    )
+            await native.publish_entity_address_unified_generation(job_by_field)
+            await _assert_addresses(case, unrelated)
+
+
+@pytest.mark.asyncio
+async def test_one_superseded_publication_stops_the_whole_batch(monkeypatch):
+    """A batch never publishes when one of its sources has moved on; the overlay stays as it was."""
+    async with _recipe_case(monkeypatch, archive_complete=True) as case:
+        await _hold_named_source_on_its_endpoint(case)
+        await _bind_second_publication(case)
+        before = await _rows(case, "provider_directory_address_overlay")
+        stale_publications = [dict(_PUBLICATIONS[0], dataset_hash="d" * 64), _PUBLICATIONS[1]]
+        async with (
+            _named_edition(case, "dataset_shared", "endpoint_shared", legacy_dataset_id="dataset_serving"),
+            _named_edition(case, "dataset_unpublished", "endpoint_unpublished", legacy_dataset_id="none"),
+        ):
+            with pytest.raises(case.directory.ProviderDirectoryArtifactBuildStale, match="selection_changed"):
+                await case.directory._publish_provider_directory_dataset_artifacts(
+                    run_id=None,
+                    metrics=_batch("address_overlay", stale_publications),
+                    source_ids=_SOURCE_IDS,
+                    publish_corroboration=False,
+                    publish_artifacts_targets={"address_overlay"},
+                )
+        assert await _rows(case, "provider_directory_address_overlay") == before

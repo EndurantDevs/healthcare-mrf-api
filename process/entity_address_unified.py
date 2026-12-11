@@ -114,7 +114,14 @@ from process.ext.address_format import (
 from process.ext.utils import ensure_database, make_class, my_init_db, print_time_info
 from process.live_progress import enqueue_live_progress, write_live_progress
 from process.live_progress import write_phase_progress as _emit_phase_progress
-from process.provider_directory_generic_source_artifacts import lock_address_source_fence
+from process.provider_directory_generic_source_artifacts import (
+    address_batch_publications,
+    assert_address_batch_current,
+    lock_address_source_fence,
+)
+from process.provider_directory_generic_source_artifacts import (
+    validate_dataset_fence_scope as _validate_provider_directory_dataset_fence_scope,
+)
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
 
@@ -394,24 +401,6 @@ def _entity_address_provider_directory_run_id(task: dict) -> str | None:
 
 def _entity_address_provider_directory_dataset_id(task: dict) -> str | None:
     return _clean_optional(task.get("provider_directory_dataset_id"))
-
-
-def _validate_provider_directory_dataset_fence_scope(
-    *,
-    dataset_id: str | None,
-    source_ids: list[str],
-    run_id: str | None,
-    partial_scope: str | None,
-) -> None:
-    """Require an exact source and overlay run for an explicit dataset fence."""
-
-    if dataset_id is None:
-        return
-    if len(source_ids) != 1 or run_id is None or partial_scope != "latest-run":
-        raise ValueError(
-            "provider_directory_dataset_id requires one explicit source, "
-            "provider_directory_run_id, and provider_directory_partial_scope=latest-run"
-        )
 
 
 def _provider_directory_current_dataset_fence_query(db_schema: str, named_editions=()) -> str:
@@ -11097,6 +11086,9 @@ async def process_entity_address_unified_data(ctx, task=None):
         run_id=provider_directory_run_id,
         partial_scope=provider_directory_partial_scope,
     )
+    context["partial_provider_directory_publications"] = address_batch_publications(
+        task, provider_directory_source_ids, provider_directory_run_id, provider_directory_partial_scope
+    )
     should_aggregate_source_record_ids = _should_aggregate_source_record_ids()
     context["aggregate_source_record_ids"] = should_aggregate_source_record_ids
     serving_only_refresh = is_partial_provider_directory_refresh or (
@@ -11326,6 +11318,9 @@ async def process_entity_address_unified_data(ctx, task=None):
             expected_dataset_id=provider_directory_dataset_id,
             expected_root_run_id=provider_directory_run_id,
         )
+    await assert_address_batch_current(
+        importlib.import_module(__name__), db_schema, context["partial_provider_directory_publications"]
+    )
     directory = importlib.import_module("process.provider_directory_fhir")
     # Literal edition names keep scope discovery and every source select on the editions current here.
     editions = () if candidate_preparation.current() else await named_source_editions.selected_editions(directory)
@@ -13072,6 +13067,7 @@ async def publish_entity_address_unified_generation(
             "partial_provider_directory_run_id": context.get("partial_provider_directory_run_id"),
             "partial_provider_directory_dataset_id": context.get("partial_provider_directory_dataset_id"),
             "partial_provider_directory_source_count": int(context.get("partial_provider_directory_source_count") or 0),
+            "partial_provider_directory_publications": context.get("partial_provider_directory_publications") or [],
             "partial_provider_directory_scope_sources": (context.get("partial_provider_directory_scope_sources") or []),
             "npi_rows": int(context.get("npi_rows") or 0),
             "inferred_rows": int(context.get("inferred_rows") or 0),
