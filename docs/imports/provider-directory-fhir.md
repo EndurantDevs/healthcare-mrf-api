@@ -187,6 +187,16 @@ concurrent source refresh cannot invalidate its selected dataset during cutover.
 The partial Address job retains the same source fence through its own commit.
 Other sources remain available while that replacement is prepared.
 
+Several publications can share one overlay run and one partial Address job.
+Both requests then replace the single-source follow-up markers with
+`provider_directory_dataset_followup_publications`, a list sorted by source with
+the source, endpoint, dataset, dataset hash and publishing run of each member.
+The refresh entries also name the overlay run. Every member dataset must be
+stored in its own named edition and must still be current. One superseded member
+stops the whole run before it changes a served table, and the caller repeats the
+members one by one. The overlay result lists every published source; the refresh
+result lists its members in `partial_provider_directory_publications`.
+
 Ordinary nearby-provider queries keep page results, totals, late metadata reads
 and response encoding inside one authenticated read-only snapshot. Publication
 waits for that request's serving-table locks; the next request can then use the

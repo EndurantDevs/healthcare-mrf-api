@@ -82,6 +82,9 @@ async def publish_if_required(directory, request):
     """Consume the unchanged exact V1 overlay descriptor before the default alias fence."""
     if artifacts._FOLLOWUP_PREFIX + "version" not in request.metrics or source.is_source_storage_required():
         return None
+    if artifacts.FOLLOWUP_BATCH in request.metrics:
+        # A source that needs a coupled replacement fails the batch fence and runs alone afterwards.
+        return None
     require_output(
         source._FACTORY.get() is None
         and request.publish_artifacts_targets == {"address_overlay"}

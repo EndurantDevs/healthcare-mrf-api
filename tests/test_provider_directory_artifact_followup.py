@@ -421,3 +421,118 @@ async def test_full_artifact_publication_requires_current_descriptor(monkeypatch
                 "publish_corroboration": False,
             },
         )
+
+
+def _batch_publications(*source_ids, **extra_fields):
+    return [
+        {
+            "source_id": source_id,
+            "endpoint_id": "endpoint-" + source_id,
+            "dataset_id": "dataset-" + source_id,
+            "dataset_hash": "a" * 64,
+            "parent_run_id": "run-" + source_id,
+            **extra_fields,
+        }
+        for source_id in source_ids
+    ]
+
+
+def _batch_markers(stage, publications):
+    prefix = "provider_directory_dataset_followup_"
+    return {
+        prefix + "version": 1,
+        prefix + "stage": stage,
+        prefix + "attempt": 1,
+        prefix + "publications": publications,
+    }
+
+
+def _batch_overlay_params(publications):
+    return {
+        "publish_artifacts_only": True,
+        "publish_artifacts_targets": "address_overlay",
+        "source_ids": [publication["source_id"] for publication in publications],
+        "publish_corroboration": False,
+        "probe": False,
+        "import_resources": False,
+        **_batch_markers("address_overlay", publications),
+    }
+
+
+def test_overlay_batch_keeps_its_markers_for_the_run_metrics():
+    """The result of a shared run names every publication it covered."""
+    publications = _batch_publications("source-a", "source-b")
+    markers = source_artifacts.ordinary_overlay_followup(importer, _batch_overlay_params(publications))
+    assert markers == _batch_markers("address_overlay", publications)
+
+
+@pytest.mark.parametrize(
+    "changed_fields",
+    [
+        {"provider_directory_dataset_followup_publications": _batch_publications("source-a")},
+        {"provider_directory_dataset_followup_publications": _batch_publications("source-b", "source-a")},
+        {"provider_directory_dataset_followup_publications": _batch_publications("source-a", "source-a")},
+        {"provider_directory_dataset_followup_publications": _batch_publications("source-a", "source-b", extra="x")},
+        {"provider_directory_dataset_followup_source_id": "source-a"},
+        {"provider_directory_dataset_followup_attempt": 0},
+        {"source_ids": ["source-a"]},
+    ],
+)
+def test_overlay_batch_refuses_any_other_request_shape(changed_fields):
+    """A batch is sorted, unique, larger than one and never mixed with the single-source markers."""
+    task_by_name = {**_batch_overlay_params(_batch_publications("source-a", "source-b")), **changed_fields}
+    with pytest.raises(RuntimeError, match="followup_batch_invalid|ordinary_overlay_request_invalid"):
+        source_artifacts.ordinary_overlay_followup(importer, task_by_name)
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "moved", "unpublished", "catalog_stored"])
+def test_overlay_batch_fence_requires_every_publication(damage):
+    """One source that moved on, or that is not stored in its own edition, stops the shared run."""
+    publications = _batch_publications("source-a", "source-b")
+    datasets = [
+        importer.ProviderDirectoryArtifactDataset(
+            publication["source_id"],
+            publication["endpoint_id"],
+            publication["dataset_id"],
+            publication["parent_run_id"],
+            dataset_hash=publication["dataset_hash"],
+            storage_schema="edition_" + publication["source_id"][-1],
+        )
+        for publication in publications
+    ]
+    if damage == "missing":
+        datasets.pop()
+    elif damage is not None:
+        changed_fields = {
+            "moved": {"dataset_id": "dataset-newer"},
+            "unpublished": {"status": "validated"},
+            "catalog_stored": {"storage_schema": None},
+        }[damage]
+        datasets[1] = replace(datasets[1], **changed_fields)
+    fence = importer.ProviderDirectoryArtifactDatasetFence(tuple(datasets))
+    metrics = _batch_markers("address_overlay", publications)
+    if damage is None:
+        source_artifacts.require_overlay_followup_fence(importer, fence, metrics)
+        return
+    with pytest.raises(importer.ProviderDirectoryArtifactBuildStale, match="selection_changed"):
+        source_artifacts.require_overlay_followup_fence(importer, fence, metrics)
+
+
+def test_address_batch_requires_exactly_its_publications_sources():
+    """The shared refresh reads the current overlay of exactly the listed sources."""
+    publications = _batch_publications("source-a", "source-b", overlay_run_id="run-overlay")
+    task_by_name = _batch_markers("entity_address_unified", publications)
+    source_ids = ["source-a", "source-b"]
+    assert source_artifacts.address_batch_publications({}, source_ids, None, "latest-run") == []
+    assert source_artifacts.address_batch_publications(task_by_name, source_ids, None, "latest-run") == publications
+    for changed_arguments in (
+        (["source-a"], None, "latest-run"),
+        (source_ids, "run-root", "latest-run"),
+        (source_ids, None, "all"),
+    ):
+        with pytest.raises(ValueError, match="exactly its publications' sources"):
+            source_artifacts.address_batch_publications(task_by_name, *changed_arguments)
+    with pytest.raises(ValueError, match="exactly its publications' sources"):
+        source_artifacts.address_batch_publications(
+            {**task_by_name, "provider_directory_dataset_id": "dataset-source-a"}, source_ids, None, "latest-run"
+        )

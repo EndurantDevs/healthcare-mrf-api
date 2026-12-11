@@ -68,8 +68,12 @@ async def resume_address(database, ctx, task):
     from process import provider_directory_published_replacement_inputs as serving_inputs
     from process import provider_directory_published_replacement_journal as journal
     from process import provider_directory_serving_recovery as recovery
+    from process.provider_directory_generic_source_artifacts import followup_batch
 
     if source.is_source_storage_required():
+        return None
+    if followup_batch(task, "entity_address_unified") is not None:
+        # A batch always rebuilds; a source whose replacement already served it is only refreshed again.
         return None
     pin = _request(task)
     receipts = recovery.receipts

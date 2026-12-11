@@ -44,6 +44,7 @@ _TERMINAL = ContextVar("provider_directory_rest_artifact_terminal", default=None
 _SOURCE_ONLY = ContextVar("provider_directory_rest_source_publication", default=None)
 _FOLLOWUP_PREFIX = "provider_directory_dataset_followup_"
 _FOLLOWUP_IDENTITIES = ("source_id", "endpoint_id", "dataset_id", "dataset_hash", "parent_run_id")
+FOLLOWUP_BATCH = _FOLLOWUP_PREFIX + "publications"
 
 
 def _supports_overlay_source(directory, source_id, dataset_id):
@@ -73,13 +74,89 @@ async def prepare_job_tables(directory, ctx, profile_execution, *, overlay_follo
     ctx["context"]["provider_directory_tables_ready"] = True
 
 
+def _is_exact_text(value):
+    return type(value) is str and bool(value) and value == value.strip()
+
+
+def _is_exact_publication(publication, fields):
+    return (
+        type(publication) is dict
+        and set(publication) == set(fields)
+        and all(_is_exact_text(publication[name]) for name in fields)
+        and len(publication["dataset_hash"]) == 64
+        and set(publication["dataset_hash"]) <= set("0123456789abcdef")
+    )
+
+
+def followup_batch(task, stage):
+    """Return the publications that share one address run, or None for a single-source request."""
+    if FOLLOWUP_BATCH not in task:
+        return None
+    publications = task[FOLLOWUP_BATCH]
+    fields = (*_FOLLOWUP_IDENTITIES, "overlay_run_id") if stage == "entity_address_unified" else _FOLLOWUP_IDENTITIES
+    require_output(
+        task.get(_FOLLOWUP_PREFIX + "stage") == stage
+        and type(task.get(_FOLLOWUP_PREFIX + "version")) is int
+        and task[_FOLLOWUP_PREFIX + "version"] == 1
+        and type(task.get(_FOLLOWUP_PREFIX + "attempt")) is int
+        and task[_FOLLOWUP_PREFIX + "attempt"] > 0
+        and {name for name in task if name.startswith(_FOLLOWUP_PREFIX)}
+        == {_FOLLOWUP_PREFIX + name for name in ("version", "stage", "attempt", "publications")}
+        and recovery.GENERATION_PARAM not in task
+        and type(publications) is list
+        and len(publications) > 1
+        and all(_is_exact_publication(publication, fields) for publication in publications),
+        "followup_batch_invalid",
+    )
+    source_ids = [publication["source_id"] for publication in publications]
+    require_output(source_ids == sorted(set(source_ids)), "followup_batch_invalid")
+    return publications
+
+
+def address_batch_publications(task, source_ids, run_id, partial_scope):
+    """Return the exact publications of one batched refresh, or none for a single-source request."""
+    publications = followup_batch(task, "entity_address_unified")
+    if publications is None:
+        return []
+    # One root run cannot describe several sources; each overlay row is matched to its current dataset's run.
+    if (
+        source_ids != [publication["source_id"] for publication in publications]
+        or run_id is not None
+        or task.get("provider_directory_dataset_id") is not None
+        or partial_scope != "latest-run"
+    ):
+        raise ValueError("a batched Provider Directory refresh requires exactly its publications' sources")
+    return publications
+
+
+def validate_dataset_fence_scope(
+    *,
+    dataset_id: str | None,
+    source_ids: list[str],
+    run_id: str | None,
+    partial_scope: str | None,
+) -> None:
+    """Require an exact source and overlay run for an explicit dataset fence."""
+
+    if dataset_id is None:
+        return
+    if len(source_ids) != 1 or run_id is None or partial_scope != "latest-run":
+        raise ValueError(
+            "provider_directory_dataset_id requires one explicit source, "
+            "provider_directory_run_id, and provider_directory_partial_scope=latest-run"
+        )
+
+
 def ordinary_overlay_followup(directory, task):
     """Recognize only the closed ordinary overlay request, without granting database authority."""
     if source.is_source_storage_required() or task.get(_FOLLOWUP_PREFIX + "stage") != "address_overlay":
         return None
+    publications = followup_batch(task, "address_overlay")
+    marker_names = ("publications",) if publications is not None else _FOLLOWUP_IDENTITIES
     markers_by_field = {
-        name: task.get(_FOLLOWUP_PREFIX + name) for name in (*_FOLLOWUP_IDENTITIES, "version", "stage", "attempt")
+        name: task.get(_FOLLOWUP_PREFIX + name) for name in (*marker_names, "version", "stage", "attempt")
     }
+    publications = publications or [{name: markers_by_field[name] for name in _FOLLOWUP_IDENTITIES}]
     flags_by_name = {
         "publish_artifacts_only": True,
         "publish_corroboration": False,
@@ -100,26 +177,21 @@ def ordinary_overlay_followup(directory, task):
         )
         and all(task.get(name) is enabled for name, enabled in flags_by_name.items())
         and task.get("publish_artifacts_targets") == "address_overlay"
-        and all(
-            type(markers_by_field[name]) is str
-            and bool(markers_by_field[name])
-            and markers_by_field[name] == markers_by_field[name].strip()
-            for name in _FOLLOWUP_IDENTITIES
-        )
-        and len(markers_by_field["dataset_hash"]) == 64
-        and set(markers_by_field["dataset_hash"]) <= set("0123456789abcdef")
+        and all(_is_exact_publication(publication, _FOLLOWUP_IDENTITIES) for publication in publications)
         and type(markers_by_field["version"]) is int
         and markers_by_field["version"] == 1
         and type(markers_by_field["attempt"]) is int
         and markers_by_field["attempt"] > 0
-        and task.get("source_ids") == [markers_by_field["source_id"]]
-        and _supports_overlay_source(directory, markers_by_field["source_id"], markers_by_field["dataset_id"]),
+        and task.get("source_ids") == [publication["source_id"] for publication in publications]
+        and all(
+            _supports_overlay_source(directory, publication["source_id"], publication["dataset_id"])
+            for publication in publications
+        ),
         "ordinary_overlay_request_invalid",
     )
     if recovery.GENERATION_PARAM in task:
         require_output(
-            task[recovery.GENERATION_PARAM]
-            == recovery.publication_generation({name: markers_by_field[name] for name in _FOLLOWUP_IDENTITIES}),
+            task[recovery.GENERATION_PARAM] == recovery.publication_generation(publications[0]),
             "ordinary_overlay_request_invalid",
         )
     return {_FOLLOWUP_PREFIX + name: marker for name, marker in markers_by_field.items()}
@@ -129,21 +201,25 @@ def require_overlay_followup_fence(directory, fence, metrics):
     """Bind ordinary followup markers to the current selection before any staging."""
     if _FOLLOWUP_PREFIX + "version" not in metrics:
         return
-    if len(fence.datasets) != 1 or fence.promotion_datasets:
-        raise directory.ProviderDirectoryArtifactBuildStale("provider_directory_overlay_followup_selection_changed")
-    dataset = fence.datasets[0]
-    expected_by_field = {name: metrics.get(_FOLLOWUP_PREFIX + name) for name in _FOLLOWUP_IDENTITIES}
-    actual_by_field = dict(
-        source_id=dataset.source_id,
-        endpoint_id=dataset.endpoint_id,
-        dataset_id=dataset.dataset_id,
-        dataset_hash=dataset.dataset_hash,
-        parent_run_id=dataset.evidence_run_id,
-    )
+    batch = metrics.get(FOLLOWUP_BATCH)
+    expected_publications = batch or [{name: metrics.get(_FOLLOWUP_PREFIX + name) for name in _FOLLOWUP_IDENTITIES}]
+    selected_publications = [
+        dict(
+            source_id=dataset.source_id,
+            endpoint_id=dataset.endpoint_id,
+            dataset_id=dataset.dataset_id,
+            dataset_hash=dataset.dataset_hash,
+            parent_run_id=dataset.evidence_run_id,
+        )
+        for dataset in sorted(fence.datasets, key=lambda dataset: dataset.source_id)
+    ]
     if (
-        actual_by_field != expected_by_field
-        or dataset.status != "published"
-        or dataset.is_current is not True
+        selected_publications != expected_publications
+        or fence.promotion_datasets
+        or any(dataset.status != "published" or dataset.is_current is not True for dataset in fence.datasets)
+        # shortcut: a batch reads only named editions; older catalog-stored datasets run one at a time.
+        or batch is not None
+        and any(getattr(dataset, "storage_schema", None) is None for dataset in fence.datasets)
         or replacement.selected(directory, fence) is None
         and any(
             (alias.serving_endpoint_id or alias.endpoint_id) != alias.endpoint_id
@@ -676,9 +752,28 @@ async def _copy(
     return total
 
 
+def _resource_projection(directory, admission, model, dataset):
+    """Return one dataset's input, expected rows, parameters and repair kind for a typed heap."""
+    if admission.factory is None:
+        statement = directory._provider_directory_artifact_resource_select_sql(
+            model, directory._schema(), dataset=dataset
+        )
+        params_by_name = dict(
+            source_ids=[dataset.source_id],
+            dataset_ids=[dataset.dataset_id],
+            evidence_run_ids=[dataset.evidence_run_id],
+            resource_type=directory.RESOURCE_TYPES_BY_MODEL[model],
+        )
+    else:
+        statement, params_by_name = typed_input_projection(
+            directory, model, dataset, inputs.binding(directory, dataset)
+        )
+    return _loading_projection(directory, model.__tablename__, statement, params_by_name, admission.prepared)[:4]
+
+
 async def _prepare_model(directory, admission, model, name, created_by_relation):
     """Prepare indexes before validating every expected tuple in one private heap."""
-    root, schema, dataset = model.__tablename__, directory._schema(), admission.fence.datasets[0]
+    schema, datasets = directory._schema(), admission.fence.datasets
     async with directory.db.transaction() as session:
         require_output(await _catalog(directory, name) is None, "rest_artifact_stage_exists")
         await directory._create_provider_directory_artifact_scope_layout(
@@ -689,36 +784,22 @@ async def _prepare_model(directory, admission, model, name, created_by_relation)
         require_output(layout_values == ("r", "u"), "rest_artifact_stage_changed")
         if model is directory.ProviderDirectorySource:
             statement = directory._provider_directory_artifact_source_select_sql(model, schema)
-            params_by_name = {"source_ids": [dataset.source_id]}
-            expected, kind = statement, None
+            projections = [(statement, statement, {"source_ids": [dataset.source_id for dataset in datasets]}, None)]
         else:
-            if admission.factory is None:
-                statement = directory._provider_directory_artifact_resource_select_sql(model, schema, dataset=dataset)
-                params_by_name = dict(
-                    source_ids=[dataset.source_id],
-                    dataset_ids=[dataset.dataset_id],
-                    evidence_run_ids=[dataset.evidence_run_id],
-                    resource_type=directory.RESOURCE_TYPES_BY_MODEL[model],
-                )
-            else:
-                statement, params_by_name = typed_input_projection(
-                    directory, model, dataset, inputs.binding(directory, dataset)
-                )
-            statement, expected, params_by_name, kind, _counts = _loading_projection(
-                directory, root, statement, params_by_name, admission.prepared
-            )
+            projections = [_resource_projection(directory, admission, model, dataset) for dataset in datasets]
         is_selected = (
             model is directory.ProviderDirectorySource
             or directory.RESOURCE_TYPES_BY_MODEL[model] in admission.resource_types
         )
         # Ordinary resource heaps are filled inside PostgreSQL; only transported copies need tuple parity.
         is_inserted = model is not directory.ProviderDirectorySource and admission.factory is None
-        if is_selected and is_inserted:
-            await _insert_projection(
-                directory, model, name, statement, expected, params_by_name, kind, admission.prepared
-            )
-        elif is_selected:
-            await _copy(directory, session, model, name, statement, params_by_name, admission=admission, kind=kind)
+        for statement, expected, params_by_name, kind in projections if is_selected else ():
+            if is_inserted:
+                await _insert_projection(
+                    directory, model, name, statement, expected, params_by_name, kind, admission.prepared
+                )
+            else:
+                await _copy(directory, session, model, name, statement, params_by_name, admission=admission, kind=kind)
         await directory._build_artifact_scope_pk(model, schema, name, status_executor=directory.db.status)
         if model in {
             directory.ProviderDirectoryPractitionerRole,
@@ -727,7 +808,7 @@ async def _prepare_model(directory, admission, model, name, created_by_relation)
             _index, sql = directory._provider_directory_profile_bucket_index_sql(schema, name)
             await directory.db.status(sql)
         await directory.db.status(f"ANALYZE {directory._unscoped_qt(schema, name)}")
-        if is_selected and not is_inserted:
+        for _statement, expected, params_by_name, _kind in projections if is_selected and not is_inserted else ():
             await _verify_set_parity(session, expected, directory._unscoped_qt(schema, name), params_by_name)
 
 
@@ -850,11 +931,14 @@ def _require_published_overlay(directory, fence, request):
         _ACTIVE.get() is None
         and request.publish_artifacts_targets == {"address_overlay"}
         and not request.publish_corroboration
-        and len(fence.datasets) == 1
+        and (len(fence.datasets) == 1 or FOLLOWUP_BATCH in request.metrics)
         and not fence.promotion_datasets
-        and _supports_overlay_source(directory, fence.datasets[0].source_id, fence.datasets[0].dataset_id)
-        and fence.datasets[0].status == "published"
-        and fence.datasets[0].is_current is True
+        and all(
+            _supports_overlay_source(directory, dataset.source_id, dataset.dataset_id)
+            and dataset.status == "published"
+            and dataset.is_current is True
+            for dataset in fence.datasets
+        )
         and (
             replacement.selected(directory, fence) is not None
             or all(
@@ -995,8 +1079,21 @@ async def _verify_header(directory, fence, executor, *, for_update):
     await directory._assert_uhc_flex_profile_fence_ready(fence, executor)
 
 
+async def assert_address_batch_current(address, schema, publications):
+    """Require every publication of one batched refresh to still be its source's current dataset."""
+    for publication in publications:
+        await address._assert_current_provider_directory_dataset(
+            schema,
+            source_id=publication["source_id"],
+            expected_dataset_id=publication["dataset_id"],
+            expected_root_run_id=publication["parent_run_id"],
+        )
+
+
 async def assert_address_source_current(address, schema, context):
     """Preserve the original prepublish scope and current-pointer checks."""
+    if publications := context.get("partial_provider_directory_publications"):
+        return await assert_address_batch_current(address, schema, publications)
     dataset_id = address._clean_optional(context.get("partial_provider_directory_dataset_id"))
     if dataset_id is None:
         return
@@ -1017,7 +1114,21 @@ async def assert_address_source_current(address, schema, context):
 
 
 async def lock_address_source_fence(directory, database, schema, context):
-    """Keep the requested partial Address source current through its own commit."""
+    """Keep the requested partial Address sources current through their own commit."""
+    if publications := context.get("partial_provider_directory_publications"):
+        require_output(
+            schema == directory._schema() and directory.db is database and current(directory) is None,
+            "address_source_fence_invalid",
+        )
+        _publication_session(database)
+        return await _lock_address_publications(
+            directory,
+            database,
+            [
+                (publication["source_id"], publication["dataset_id"], publication["parent_run_id"])
+                for publication in publications
+            ],
+        )
     dataset_id = context.get("partial_provider_directory_dataset_id")
     if dataset_id is None:
         return
@@ -1048,18 +1159,21 @@ async def lock_address_source_fence(directory, database, schema, context):
         )
         await journal.check(directory, selected["source"], selected.get(journal.FIELD))
         return
+    await _lock_address_publications(directory, database, [(source_ids[0], dataset_id, root_run_id)])
+
+
+async def _lock_address_publications(directory, database, expected):
+    """Lock and recheck the exact (source, dataset, root run) triples on the committing connection."""
     from process import provider_directory_named_edition as named
 
+    source_ids = [source_id for source_id, _dataset_id, _root_run_id in expected]
     editions = await named.locked_source_editions(directory, source_ids)
     fence = await named.resolve_artifact_datasets(directory, source_ids, named_editions=editions)
     require_output(
-        len(fence.datasets) == 1
+        sorted((dataset.source_id, dataset.dataset_id, dataset.evidence_run_id) for dataset in fence.datasets)
+        == expected
         and not fence.promotion_datasets
-        and fence.datasets[0].dataset_id == dataset_id
-        and fence.datasets[0].evidence_run_id == root_run_id
-        and fence.datasets[0].source_id == source_ids[0]
-        and fence.datasets[0].status == "published"
-        and fence.datasets[0].is_current is True,
+        and all(dataset.status == "published" and dataset.is_current is True for dataset in fence.datasets),
         "address_source_fence_changed",
     )
     await _lock_ordinary_controls(directory, fence, database)
