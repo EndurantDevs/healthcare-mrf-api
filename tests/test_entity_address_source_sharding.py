@@ -233,3 +233,17 @@ async def test_maybe_shard_source_selects_expands_partial_and_full_ranges(monkey
         affected_group_table=None,
     )
     assert len(full_sharded) == 6
+
+
+@pytest.mark.asyncio
+async def test_optional_npi_ranges_keep_shards_on_issued_npis(monkeypatch):
+    """A stray NPI above the issued range gets one tail shard instead of stretching every shard."""
+    stretched = native._integer_ranges(1003000126, 9999999999, 4)
+    monkeypatch.setattr(native, "_npi_table_ranges", AsyncMock(return_value=stretched))
+    ranges = await source_sharding._optional_npi_ranges(native, "mrf", "overlay", 4, is_enabled=True)
+    assert ranges == [*native._integer_ranges(1003000126, 1999999999, 3), (2000000000, 10000000000)]
+    assert [low for low, _high in ranges[1:]] == [high for _low, high in ranges[:-1]]
+
+    issued_only = native._integer_ranges(1003000126, 1992999031, 4)
+    monkeypatch.setattr(native, "_npi_table_ranges", AsyncMock(return_value=issued_only))
+    assert await source_sharding._optional_npi_ranges(native, "mrf", "overlay", 4, is_enabled=True) == issued_only

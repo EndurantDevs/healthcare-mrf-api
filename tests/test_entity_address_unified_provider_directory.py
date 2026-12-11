@@ -310,6 +310,8 @@ def test_full_projection_replaces_compatibility_fhir_with_current_overlay():
     assert "dataset.published_at IS NOT NULL" in sql
     assert "overlay.last_seen_run_id = dataset.run_id" in sql
     assert "dataset_resource.resource_id = overlay.resource_id" in sql
+    # Without the fence the planner turns the check into a semi join over every edition's resources.
+    assert "overlay.resource_id\n            OFFSET 0\n" in sql
     assert "LIMIT 17" in sql
 
 
