@@ -20,7 +20,6 @@ from api.provider_geo_scope_sql import (
     projected_full_join_eligible_cte,
     projected_full_join_page_sql,
     search_scope_cte,
-    strip_plan_membership_clause,
 )
 from api.provider_geo_search import nearest_first_pages
 from api.provider_list_sql import _address_zip5_filter, _provider_list_connection, _provider_list_parameters
@@ -1156,10 +1155,8 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
         if nearby.search_provider_facts
         else "COUNT(DISTINCT (a.npi, a.address_key))"
     )
-    if (
-        nearby.search_provider_facts
-        and strip_plan_membership_clause(nearby.search_extra_clause, nearby.plan_member_sql)[1]
-    ):
+    # A plain IN lets the planner pick a nested loop: it underestimates the rows in the radius by orders of magnitude.
+    if search_scope_cte(nearby)[0]:
         return projected_full_join_count_sql(
             nearby,
             taxonomy_where=taxonomy_where,
@@ -1168,17 +1165,8 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
             search_geo_predicates=_search_geo_predicates,
             search_npi_source=_search_npi_source,
         )
-    name_scope = name_filter = ""
-    if nearby.search_provider_facts and nearby.ilike_clause and not _PROVIDER_COLUMN.search(nearby.search_extra_clause):
-        # Let the trigram index select names once before matching projected offices.
-        name_scope = f"""WITH matched_npis AS MATERIALIZED (
-    SELECT d.npi FROM mrf.npi AS d WHERE TRUE{nearby.ilike_clause}
-)
-"""
-        name_filter = "\n   AND a.npi IN (SELECT npi FROM matched_npis)"
-        nearby = replace(nearby, ilike_clause="")
-    predicates = _search_geo_predicates(nearby, taxonomy_where) + name_filter + "\n   " + bbox_clause
-    return f"""{name_scope}SELECT {total} AS total_count
+    predicates = _search_geo_predicates(nearby, taxonomy_where) + "\n   " + bbox_clause
+    return f"""SELECT {total} AS total_count
   FROM {nearby.search_table_sql} AS a{_search_npi_source(nearby)[1]}
  WHERE {predicates};"""
 

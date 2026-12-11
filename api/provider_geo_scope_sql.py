@@ -145,7 +145,7 @@ def projected_full_join_count_sql(
     search_geo_predicates,
     search_npi_source,
 ) -> str:
-    """Count plan-scoped projected offices via a hash-forced FULL JOIN."""
+    """Count plan- or name-scoped projected offices via a hash-forced FULL JOIN."""
     scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = search_scope_cte(nearby)
     scoped_nearby = replace(
         nearby,
