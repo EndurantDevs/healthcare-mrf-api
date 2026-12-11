@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from process import entity_address_partial_projection as partial_projection
 
+# shortcut: every NPI issued so far starts with 1; once 2-prefixed NPIs exist they share one shard, so widen this.
+_ISSUED_NPI_END = 2_000_000_000
+
 
 def live_source_filter_sql(native, db_schema: str, alias: str, *, source_ids=None) -> str:
     """Filter live unified-address rows to selected Provider Directory endpoint siblings."""
@@ -263,7 +266,12 @@ async def _optional_npi_ranges(
     """Compute NPI shard bounds only when the underlying source relation is available."""
     if not is_enabled:
         return []
-    return await native._npi_table_ranges(db_schema, table_name, source_table_shards)
+    ranges = await native._npi_table_ranges(db_schema, table_name, source_table_shards)
+    if source_table_shards < 3 or not ranges or not ranges[0][0] < _ISSUED_NPI_END < ranges[-1][1]:
+        return ranges
+    # A stray value above the issued range would leave most equal-width shards empty; one tail shard still loads it.
+    issued = native._integer_ranges(ranges[0][0], _ISSUED_NPI_END - 1, source_table_shards - 1)
+    return [*issued, (_ISSUED_NPI_END, ranges[-1][1])]
 
 
 async def _full_source_shards(

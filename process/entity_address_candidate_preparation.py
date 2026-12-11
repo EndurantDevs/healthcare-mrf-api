@@ -991,6 +991,7 @@ async def _drop_owned_stage(db_schema, stage, *, source_input=None):
         await native.db.status(f"DROP TABLE {relation} RESTRICT")
 
 
+# OFFSET 0 keeps membership a per-row index probe; as a semi join every NPI shard walks all edition resources.
 _PROVIDER_DIRECTORY_CURRENT_OVERLAY_CTES_TEMPLATE = """
 WITH requested_sources AS MATERIALIZED (
     SELECT
@@ -1048,6 +1049,7 @@ WITH requested_sources AS MATERIALIZED (
              WHERE dataset_resource.dataset_id = dataset.dataset_id
                AND dataset_resource.resource_type = overlay.resource_type
                AND dataset_resource.resource_id = overlay.resource_id
+            OFFSET 0
        )
 )
 """
