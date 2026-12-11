@@ -40,10 +40,12 @@ from db.models import (
     PricingProviderPrescriptionAutocomplete,
 )
 from db.prescription_autocomplete_rollup_sql import (
+    order_staged_provider_prescriptions,
     prescription_autocomplete_rollup_insert_sql,
     prescription_autocomplete_source_fingerprint_sql,
 )
 from process.control_lifecycle import mark_control_run
+from process.entity_address_cutover_contract import wait_for_publication_lock
 from process.ext.utils import (
     download_it_and_save,
     ensure_database,
@@ -2747,48 +2749,59 @@ async def _enrich_rx_crosswalk_from_live(
     return {"attempted": attempted, "mapped_codes": mapped_codes, "edges": total_edges}
 
 
+async def _mark_staged_prescription_rollup(classes, schema, serving_schema):
+    rollup = classes["PricingProviderPrescriptionAutocomplete"].__tablename__
+    provider_name = prescription_autocomplete_source_fingerprint_sql(
+        schema=serving_schema, provider_table=PricingProviderPrescription.__main_table__
+    )
+    await db.status(f"UPDATE {schema}.{rollup} SET source_relation_fingerprint={provider_name};")
+
+
 async def _publish_by_table_rename(classes: dict[str, type], schema: str) -> None:
+    """Finish the private rollup before retrying the short serving-name switch."""
+    await _mark_staged_prescription_rollup(classes, schema, schema)
+    for attempt in range(1, 31):
+        try:
+            async with db.transaction():
+                await db.status("SET LOCAL lock_timeout='75ms'")
+                await _replace_drug_tables(classes, schema)
+            return
+        except Exception as error:
+            await wait_for_publication_lock(error, attempt, max_attempts=30)
+
+
+async def _replace_drug_tables(classes, schema):
     final_classes = (
         PricingPrescription,
         PricingProviderPrescription,
         PricingProviderPrescriptionAutocomplete,
     )
 
-    async with db.transaction():
-        for cls in final_classes:
-            staging_class = classes[cls.__name__]
-            table = cls.__main_table__
-            await db.status(f"DROP TABLE IF EXISTS {schema}.{table};")
-            await db.status(f"ALTER TABLE {schema}.{staging_class.__tablename__} RENAME TO {table};")
+    for cls in final_classes:
+        staging_class = classes[cls.__name__]
+        table = cls.__main_table__
+        await db.status(f"DROP TABLE IF EXISTS {schema}.{table};")
+        await db.status(f"ALTER TABLE {schema}.{staging_class.__tablename__} RENAME TO {table};")
 
-            await db.status(
-                f"ALTER INDEX IF EXISTS {schema}.{staging_class.__tablename__}_idx_primary "
-                f"RENAME TO {table}_idx_primary;"
-            )
-
-            move_indexes = []
-            if hasattr(cls, "__my_initial_indexes__") and cls.__my_initial_indexes__:
-                move_indexes += cls.__my_initial_indexes__
-            if hasattr(cls, "__my_additional_indexes__") and cls.__my_additional_indexes__:
-                move_indexes += cls.__my_additional_indexes__
-
-            for index in move_indexes:
-                elements = index.get("index_elements")
-                if not elements:
-                    continue
-                base_name = index.get("name") or f"{table}_{'_'.join(elements)}_idx"
-                staging_name = index.get("staging_name") or base_name
-                await db.status(
-                    f"ALTER INDEX IF EXISTS {schema}.{staging_class.__tablename__}_{staging_name} RENAME TO {base_name};"
-                )
-
-        provider_name = prescription_autocomplete_source_fingerprint_sql(
-            schema=schema, provider_table=PricingProviderPrescription.__main_table__
-        )
         await db.status(
-            f"UPDATE {schema}.{PricingProviderPrescriptionAutocomplete.__main_table__} "
-            f"SET source_relation_fingerprint={provider_name};"
+            f"ALTER INDEX IF EXISTS {schema}.{staging_class.__tablename__}_idx_primary RENAME TO {table}_idx_primary;"
         )
+
+        move_indexes = []
+        if hasattr(cls, "__my_initial_indexes__") and cls.__my_initial_indexes__:
+            move_indexes += cls.__my_initial_indexes__
+        if hasattr(cls, "__my_additional_indexes__") and cls.__my_additional_indexes__:
+            move_indexes += cls.__my_additional_indexes__
+
+        for index in move_indexes:
+            elements = index.get("index_elements")
+            if not elements:
+                continue
+            base_name = index.get("name") or f"{table}_{'_'.join(elements)}_idx"
+            staging_name = index.get("staging_name") or base_name
+            await db.status(
+                f"ALTER INDEX IF EXISTS {schema}.{staging_class.__tablename__}_{staging_name} RENAME TO {base_name};"
+            )
 
 
 def _drug_claims_start_request(
@@ -3331,6 +3344,7 @@ async def _materialize_and_publish_drug_claims(
     """Materialize dimensions, build deferred indexes, and publish atomically."""
 
     classes = _staging_classes(request.stage_suffix, request.schema)
+    await order_staged_provider_prescriptions(db, request.schema, classes["PricingProviderPrescription"])
     live_tables_started_at = _step_start("ensure live code tables")
     await _ensure_live_code_tables(request.schema)
     _step_end("ensure live code tables", live_tables_started_at)
@@ -3353,17 +3367,13 @@ async def _prepare_drug_writer(request):
 
     async def prepare(_session, target):
         """Build prescription dimensions and collect the corresponding dictionary changes."""
+        await order_staged_provider_prescriptions(db, request.schema, classes["PricingProviderPrescription"])
         await _materialize_prescription_and_code_rows(
             classes, request.schema, target, serving_schema=stage.serving_schema()
         )
         if DRUG_CLAIMS_DEFER_STAGE_INDEXES:
             await _build_staging_indexes(classes, request.schema)
-        # Bind the finished rollup to the stable name that the heap will have after the swap.
-        name = classes["PricingProviderPrescriptionAutocomplete"].__tablename__
-        fingerprint = prescription_autocomplete_source_fingerprint_sql(
-            schema=stage.serving_schema(), provider_table=PricingProviderPrescription.__main_table__
-        )
-        await db.status(f"UPDATE {request.schema}.{name} SET source_relation_fingerprint={fingerprint}")
+        await _mark_staged_prescription_rollup(classes, request.schema, stage.serving_schema())
         return {"stage_suffix": request.stage_suffix, "schema": stage.serving_schema(), "import_id": request.import_id}
 
     return await stage.prepare_source(

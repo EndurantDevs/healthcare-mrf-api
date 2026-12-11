@@ -23,7 +23,7 @@ from db.maintenance import has_matching_primary_key
 from process.mrf_address_publication import canonical_spatial_index
 
 if TYPE_CHECKING:
-    from process.reference_family_archive import ReferenceFamilySpec
+    from process.reference_family_archive import ReferenceFamilySpec, ReferenceFamilyStageOwnership
 
 
 def uses_catalog_read_index_name(table_name: str, index_name: str) -> bool:
@@ -109,6 +109,28 @@ def _model_additional_indexes(spec, model_type):
             else ()
         )
     return indexes
+
+
+async def complete_model_family_stage(
+    session: Any,
+    spec: ReferenceFamilySpec,
+    ownership: ReferenceFamilyStageOwnership,
+    *,
+    include_identity: bool = False,
+) -> None:
+    """Prepare the validated private input before building its native indexes."""
+    from process import reference_family_archive as native
+
+    await native.verify_model_family_stage_ownership(session, spec, ownership, include_identity=include_identity)
+    if spec.importer_id == "drug-claims":
+        from db.prescription_autocomplete_rollup_sql import provider_prescription_order_sql
+
+        indexscan = await session.scalar(text("SHOW enable_indexscan"))
+        for statement in provider_prescription_order_sql(
+            ownership.schema_name, "pricing_provider_prescription", "restore_rx_order", indexscan
+        ):
+            await native._execute_model_statement(session, text(statement))
+    await native._create_model_indexes(session, spec, ownership.schema_name, create_constraints=True)
 
 
 async def _create_model_indexes(

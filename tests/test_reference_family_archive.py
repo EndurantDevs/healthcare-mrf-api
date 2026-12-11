@@ -1374,7 +1374,7 @@ def _assert_restore_ddl_parity(spec, ordinary, heaps, completed):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("importer_id", archive._SPECS)
 async def test_restore_defers_all_index_backing_constraints_with_family_ddl_parity(monkeypatch, importer_id):
-    session = SimpleNamespace(in_transaction=lambda: True, execute=AsyncMock())
+    session = SimpleNamespace(in_transaction=lambda: True, execute=AsyncMock(), scalar=AsyncMock(return_value="on"))
     spec = archive.reference_family_receive_spec(importer_id)
     ownership = archive.ReferenceFamilyStageOwnership(
         importer_id,
@@ -1403,11 +1403,23 @@ async def test_restore_defers_all_index_backing_constraints_with_family_ddl_pari
     table_statements = _model_ddl(session)
     session.execute.reset_mock()
     await archive.complete_reference_family_restore(session, ownership)
-    _assert_restore_ddl_parity(spec, complete_statements, table_statements, _model_ddl(session))
+    completed = _model_ddl(session)
     if importer_id == "drug-claims":
+        schema = ownership.schema_name
+        relation = f"{schema}.pricing_provider_prescription"
+        preparation_statements = [
+            f"CREATE INDEX restore_rx_order ON {relation} (year, rx_code_system, rx_code)",
+            "SET LOCAL enable_indexscan = off",
+            f"CLUSTER {relation} USING restore_rx_order",
+            "SET LOCAL enable_indexscan = on",
+            f"DROP INDEX {schema}.restore_rx_order",
+        ]
+        assert completed[: len(preparation_statements)] == preparation_statements
+        completed = completed[len(preparation_statements) :]
         effects.assert_awaited_once_with(session, ownership, max_bytes=None)
     else:
         effects.assert_not_awaited()
+    _assert_restore_ddl_parity(spec, complete_statements, table_statements, completed)
 
 
 @pytest.mark.asyncio
