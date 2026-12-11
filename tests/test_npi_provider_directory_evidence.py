@@ -125,10 +125,10 @@ def test_role_evidence_sql_uses_indexed_catalog_lookup_and_active_resources():
     assert "resource.resource_type = 'PractitionerRole'" in sql
     assert "unnest(CAST(:source_ids AS varchar[]), CAST(:role_ids AS varchar[]))" in sql
     assert "role.source_id = requested.source_id AND role.resource_id = requested.role_id" in sql
-    assert "JOIN current_roles AS role" in sql
+    assert "CROSS JOIN LATERAL (SELECT * FROM current_roles AS role" in sql
     assert "provider_directory_practitioner_role AS role" not in sql
     assert "current_insurance_plans AS NOT MATERIALIZED" in sql
-    assert "JOIN current_insurance_plans AS insurance_plan" in sql
+    assert "CROSS JOIN LATERAL (SELECT * FROM current_insurance_plans AS insurance_plan" in sql
     assert "insurance_plan.last_seen_run_id" not in sql
     assert "role.active IS DISTINCT FROM false" in sql
     assert "role_organization.active IS DISTINCT FROM false" in sql
@@ -139,7 +139,7 @@ def test_role_evidence_sql_uses_indexed_catalog_lookup_and_active_resources():
     assert "'Organization/' || role_organization.organization_resource_id" in sql
     assert "affiliation_locator.source_id = organization_candidate.source_id" in sql
     assert "affiliation_locator.participating_organization_ref = organization_candidate.reference" in sql
-    assert "JOIN current_affiliations AS affiliation" in sql
+    assert "LATERAL (SELECT * FROM current_affiliations AS affiliation" in sql
     assert "regexp_replace(affiliation.participating_organization_ref" not in sql
     assert "network_catalog.refs" not in sql
     assert "jsonb_array_elements(network_catalog.refs" not in sql
@@ -169,9 +169,11 @@ def test_role_reference_details_use_one_keyed_lookup_per_reference(alias, relati
     assert f"JOIN {relation} AS {alias}" not in sql
     assert (
         f"CROSS JOIN LATERAL (SELECT * FROM {relation} AS {alias} WHERE {alias}.dataset_id = role.dataset_id "
-        f"AND {alias}.source_id = role.source_id AND {alias}.resource_id = "
+        f"AND {alias}.source_id = role.source_id AND {alias}.resource_id = {alias}_key.resource_id "
     ) in sql
-    assert f"OFFSET 0) AS {alias} ORDER BY {alias}.resource_id LIMIT 32" in sql
+    # Sorting the references first lets the LIMIT stop the lookups instead of resolving every reference.
+    assert f"AS {alias}_ref(value) ORDER BY 1 OFFSET 0) AS {alias}_key" in sql
+    assert f"OFFSET 0) AS {alias} ORDER BY {alias}_key.resource_id LIMIT 32" in sql
 
 
 def test_role_plan_cap_prioritizes_direct_plans_and_reports_both_bounds():

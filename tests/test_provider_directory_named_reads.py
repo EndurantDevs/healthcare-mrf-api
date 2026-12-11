@@ -2,8 +2,10 @@
 """Read published directory payloads through portable logical edition names."""
 
 import json
+import re
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -232,6 +234,69 @@ async def test_payload_phone_and_overlay_queries_use_the_same_named_edition():
         assert 'FROM "directory_edition_example"."provider_directory_dataset_resource"' in query
         assert 'FROM "mrf"."provider_directory_source"' in query
         assert "WHERE dataset_id='" + DATASET_ID + "'" in query
+
+
+async def test_edition_without_summary_column_reads_its_full_document():
+    connection = _connection()
+    connection.pointer["has_metadata_summary"] = True
+    (with_summary,) = await named.named_current_editions(connection, "mrf")
+    without_summary = replace(
+        with_summary,
+        endpoint_id="endpoint-without-summary",
+        dataset_id="dataset-without-summary",
+        schema_name="directory_edition_without_summary",
+        has_metadata_summary=False,
+    )
+    sql = named.source_relation_sql(
+        "mrf",
+        named.HEADER,
+        (with_summary, without_summary),
+        columns=("dataset_id", "publication_metadata_json"),
+        use_summary=True,
+    )
+    _catalog_arm, summary_arm, full_arm = sql.split(" UNION ALL ")
+    assert "coalesce(publication_metadata_summary_json," in summary_arm
+    assert "publication_metadata_summary_json" not in full_arm
+    assert '"publication_metadata_json"::jsonb AS "publication_metadata_json"' in full_arm
+
+
+@pytest.mark.parametrize("affiliation", [False, True])
+async def test_named_evidence_probes_every_relation_by_key(affiliation):
+    """A plain join cannot push its keys into the edition arms, so it reads every resource of that type."""
+    connection = _connection()
+    connection.pointer["has_metadata_summary"] = True
+    editions = await named.named_current_editions(connection, "mrf")
+    plan_table = npi.PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE
+    flags = dict.fromkeys(
+        (
+            "provider_directory_network_catalog",
+            "provider_directory_organization_affiliation",
+            npi.PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE,
+            npi.PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE,
+            plan_table,
+            f"{plan_table}.plan_active",
+            f"{plan_table}.plan_identifier",
+        ),
+        True,
+    )
+    query = (
+        npi._provider_directory_affiliation_evidence_sql("mrf", True, True, True, True, editions=editions)
+        if affiliation
+        else npi._named_role_evidence_sql("mrf", flags, editions=editions)
+    )
+    query = " ".join(query.split())
+    evidence_body = query.split("requested_affiliations AS (" if affiliation else "requested_roles AS (", 1)[1]
+    joined_relations = set(re.findall(r"JOIN (current_\w+|\(SELECT \"\w+\")", evidence_body))
+    # The whole-plan read serves only datasets without complete plan edges.
+    assert joined_relations == {"current_insurance_plans"}
+    assert evidence_body.count("JOIN current_insurance_plans AS current_plan") == 1
+    assert "insurance_plan.plan_active OFFSET 0) AS insurance_plan" in evidence_body
+    edition = '"directory_edition_example".'
+    assert f'"payload_json"::jsonb AS "payload_json" FROM {edition}"provider_directory_dataset_resource"' in query
+    assert (
+        'coalesce(publication_metadata_summary_json,"publication_metadata_json"::jsonb) '
+        f'AS "publication_metadata_json" FROM {edition}"provider_directory_endpoint_dataset"'
+    ) in query
 
 
 @pytest.mark.parametrize("affiliation", [False, True])

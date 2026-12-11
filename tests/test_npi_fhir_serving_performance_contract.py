@@ -26,10 +26,7 @@ async def test_npi_detail_preaggregates_children_after_direct_npi_lookup(
         "npi_procedures_array_available": True,
         "npi_medications_array_available": True,
     }
-    address_columns = {
-        column.key
-        for column in npi_module.EntityAddressUnified.__table__.columns
-    }
+    address_columns = {column.key for column in npi_module.EntityAddressUnified.__table__.columns}
     monkeypatch.setattr(
         npi_module,
         "_resolve_npi_filter_capabilities",
@@ -63,9 +60,7 @@ async def test_npi_detail_preaggregates_children_after_direct_npi_lookup(
     ):
         assert "entity_address_unified.npi" in statement_sql
         assert "entity_address_unified.inferred_npi" in statement_sql
-        assert statement_sql.index("entity_address_unified.npi") < statement_sql.index(
-            serving_filter
-        )
+        assert statement_sql.index("entity_address_unified.npi") < statement_sql.index(serving_filter)
     for aggregate_name in (
         "taxonomy_aggregate",
         "taxonomy_group_aggregate",
@@ -96,30 +91,23 @@ def test_relation_evidence_deduplicates_before_payload_projection():
         assert "CROSS JOIN evidence_count" in evidence_sql
         assert "COUNT(*) OVER ()" not in evidence_sql
         assert "plan.payload_json::jsonb - ARRAY[" in evidence_sql
-        assert "LEFT JOIN current_plan_resources AS plan" in evidence_sql
+        assert "LEFT JOIN LATERAL (SELECT * FROM current_plan_resources AS plan" in evidence_sql
         assert "provider_directory_dataset_insurance_plan" in evidence_sql
-        assert (
-            "JOIN mrf.provider_directory_dataset_resource AS insurance_plan"
-            not in evidence_sql
-        )
+        assert "mrf.provider_directory_dataset_resource AS insurance_plan" not in evidence_sql
+        assert "array_agg(resource_id) AS resource_ids" in evidence_sql
+        assert "insurance_plan.dataset_id = owner.dataset_id" in evidence_sql
+        assert "insurance_plan.resource_id = ANY(owner.resource_ids)" in evidence_sql
     assert "dataset_network_plan_candidates AS MATERIALIZED" in role_sql
     assert "dataset_network_plan_resource_keys AS MATERIALIZED" in role_sql
-    assert "SELECT DISTINCT candidate.dataset_id, candidate.resource_id" in role_sql
-    assert "dataset_network_plan_resources AS MATERIALIZED" in role_sql
     assert "dataset_network_eligible_plan_candidates AS MATERIALIZED" in role_sql
     assert "dataset_network_derived_plan_keys AS MATERIALIZED" in role_sql
     assert "dataset_network_ranked_plan_candidates AS MATERIALIZED" in role_sql
     assert "network_derived_plan_keys AS MATERIALIZED" in role_sql
     assert "unique_plan_keys AS MATERIALIZED" in role_sql
-    assert (
-        f"WHERE plan_rank <= {npi_module.MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE}"
-        in role_sql
-    )
+    assert f"WHERE plan_rank <= {npi_module.MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE}" in role_sql
     assert "dataset_affiliation_plan_candidates AS MATERIALIZED" in affiliation_sql
     assert "dataset_affiliation_plan_resource_keys AS MATERIALIZED" in affiliation_sql
-    assert "dataset_affiliation_plan_resources AS MATERIALIZED" in affiliation_sql
-    assert "insurance_plan.dataset_id = candidate.dataset_id" in role_sql
-    assert "insurance_plan.dataset_id = candidate.dataset_id" in affiliation_sql
+    assert "dataset_affiliation_plans AS MATERIALIZED" in affiliation_sql
     assert npi_module.MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE == 100
 
 
@@ -166,20 +154,15 @@ def test_plan_scalar_capability_requires_both_generated_columns():
         f"{table_name}.plan_identifier": True,
     }
 
-    assert npi_module._has_provider_directory_plan_scalars(
-        capability_by_name
-    )
-    assert not npi_module._has_provider_directory_plan_scalars(
-        {f"{table_name}.plan_active": True}
-    )
+    assert npi_module._has_provider_directory_plan_scalars(capability_by_name)
+    assert not npi_module._has_provider_directory_plan_scalars({f"{table_name}.plan_active": True})
 
 
 def test_immutable_plan_lookup_index_matches_model_and_migration():
     index_spec = next(
         item
         for item in ProviderDirectoryDatasetResource.__my_additional_indexes__
-        if item["name"]
-        == "provider_directory_dataset_resource_plan_lookup_idx"
+        if item["name"] == "provider_directory_dataset_resource_plan_lookup_idx"
     )
     assert index_spec["index_elements"] == ("dataset_id", "resource_id")
     assert index_spec["where"] == "resource_type = 'InsurancePlan'"

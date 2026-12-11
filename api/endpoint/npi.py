@@ -142,6 +142,7 @@ from api.provider_directory_dataset_sql import (
     PROVIDER_DIRECTORY_EVIDENCE_CAPABILITY_SQL,
     _provider_directory_current_resource_ctes_sql,
     current_geo_evidence_sql,
+    current_resource_lookup_sql,
     directory_current_dataset_ctes_sql,
     directory_location_status_sql,
     extract_overlay_rows_by_npi,
@@ -1529,7 +1530,13 @@ def _provider_directory_affiliation_keys_from_addresses(
 
 
 def _provider_directory_reference_resource_id_sql(reference: str, resource_type: str) -> str:
-    return profile_artifact.fhir_reference_resource_id_sql(reference, resource_type)
+    resource_id = profile_artifact.fhir_reference_resource_id_sql(reference, resource_type)
+    # Nearly every reference is a plain "Type/id"; the shared capturing form costs about ten times more.
+    return (
+        f"CASE WHEN BTRIM({reference}) ~ '^{resource_type}/[A-Za-z0-9.-]+$' "
+        f"AND LENGTH(BTRIM({reference})) <= {len(resource_type) + 65} "
+        f"THEN SUBSTR(BTRIM({reference}), {len(resource_type) + 2}) ELSE {resource_id} END"
+    )
 
 
 def _provider_directory_plan_network_match_sql(
@@ -1659,6 +1666,9 @@ def _dataset_affiliation_network_sql(
          WHERE false
     )
         """
+    affiliation_lookup = current_resource_lookup_sql(
+        "current_affiliations", "affiliation", "role_organization", "affiliation_locator.affiliation_resource_id"
+    )
     return f"""
     dataset_affiliation_networks AS MATERIALIZED (
         SELECT DISTINCT role_organization.dataset_id,
@@ -1669,16 +1679,13 @@ def _dataset_affiliation_network_sql(
                'organization-affiliation-network-derived'::varchar AS plan_provenance,
                'provider_directory_organization_affiliation'::varchar AS evidence_provenance
           FROM role_organizations AS role_organization
-          JOIN {schema}.{PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE}
-               AS affiliation_locator
-            ON affiliation_locator.dataset_id = role_organization.dataset_id
-           AND affiliation_locator.participating_organization_resource_id =
-               role_organization.organization_resource_id
-          JOIN current_affiliations AS affiliation
-            ON affiliation.dataset_id = affiliation_locator.dataset_id
-           AND affiliation.source_id = role_organization.source_id
-           AND affiliation.resource_id = affiliation_locator.affiliation_resource_id
-           AND affiliation.active IS DISTINCT FROM false
+         CROSS JOIN LATERAL (
+               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE} AS affiliation_locator
+                WHERE affiliation_locator.dataset_id = role_organization.dataset_id
+                  AND affiliation_locator.participating_organization_resource_id =
+                      role_organization.organization_resource_id
+               OFFSET 0) AS affiliation_locator
+          JOIN {affiliation_lookup} ON affiliation.active IS DISTINCT FROM false
          CROSS JOIN LATERAL jsonb_array_elements_text(
                COALESCE(affiliation.network_refs::jsonb, '[]'::jsonb)
          ) AS affiliation_network_ref(value)
@@ -1706,6 +1713,9 @@ def _legacy_affiliation_network_sql(schema: str, has_affiliations: bool) -> str:
         "affiliation_network_ref.value",
         "Organization",
     )
+    affiliation_lookup = current_resource_lookup_sql(
+        "current_affiliations", "affiliation", "organization_candidate", "affiliation_locator.resource_id"
+    )
     return f"""
     legacy_affiliation_networks AS MATERIALIZED (
         SELECT DISTINCT organization_candidate.dataset_id,
@@ -1719,11 +1729,8 @@ def _legacy_affiliation_network_sql(schema: str, has_affiliations: bool) -> str:
           JOIN {schema}.provider_directory_organization_affiliation AS affiliation_locator
             ON affiliation_locator.source_id = organization_candidate.source_id
            AND affiliation_locator.participating_organization_ref = organization_candidate.reference
-          JOIN current_affiliations AS affiliation
-            ON affiliation.dataset_id = organization_candidate.dataset_id
-           AND affiliation.source_id = affiliation_locator.source_id
-           AND affiliation.resource_id = affiliation_locator.resource_id
-           AND affiliation.participating_organization_ref = organization_candidate.reference
+          JOIN {affiliation_lookup}
+            ON affiliation.participating_organization_ref = organization_candidate.reference
            AND affiliation.active IS DISTINCT FROM false
          CROSS JOIN LATERAL jsonb_array_elements_text(
                COALESCE(affiliation.network_refs::jsonb, '[]'::jsonb)
@@ -1764,11 +1771,8 @@ def _provider_directory_affiliation_network_ctes_sql(
                role.dataset_affiliation_organization_complete,
                role_organization.resource_id AS organization_resource_id
           FROM roles AS role
-          JOIN current_organizations AS role_organization
-            ON role_organization.dataset_id = role.dataset_id
-           AND role_organization.source_id = role.source_id
-           AND role_organization.resource_id = {role_organization_id}
-           AND role_organization.active IS DISTINCT FROM false
+          JOIN {current_resource_lookup_sql("current_organizations", "role_organization", "role", role_organization_id)}
+            ON role_organization.active IS DISTINCT FROM false
     ), {dataset_cte_sql}, {legacy_candidates_sql}, {legacy_network_sql},
     affiliation_networks AS MATERIALIZED (
         SELECT dataset_id, source_id, role_id, dataset_network_plan_complete,
@@ -1867,9 +1871,10 @@ def _dataset_role_plan_candidates_sql(schema: str) -> str:
            AND catalog_status.source_id = role_network.source_id
            AND catalog_status.role_id = role_network.role_id
            AND catalog_status.catalog_complete
-          JOIN {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
-            ON network_plan.dataset_id = role_network.dataset_id
-           AND network_plan.network_resource_id = role_network.resource_id
+         CROSS JOIN LATERAL (
+               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
+                WHERE network_plan.dataset_id = role_network.dataset_id
+                  AND network_plan.network_resource_id = role_network.resource_id OFFSET 0) AS network_plan
          WHERE role_network.dataset_network_plan_complete
            AND NOT EXISTS (
                SELECT 1
@@ -1919,25 +1924,18 @@ def _dataset_role_plan_resources_sql(
     )
     return f"""
     dataset_network_plan_resource_keys AS MATERIALIZED (
-        SELECT DISTINCT candidate.dataset_id, candidate.resource_id
-          FROM dataset_network_plan_candidates AS candidate
-    ), dataset_network_plan_resources AS MATERIALIZED (
-        SELECT candidate.dataset_id, insurance_plan.resource_id,
-               NULLIF(BTRIM({selected_identifier}), '')::varchar AS identifier
-          FROM dataset_network_plan_resource_keys AS candidate
-          JOIN {schema}.{resource_table} AS insurance_plan
-            ON insurance_plan.dataset_id = candidate.dataset_id
-           AND insurance_plan.resource_id = candidate.resource_id
-           {resource_type_filter}
-           AND {active_filter}
+        SELECT dataset_id, source_id, role_id, provenance, array_agg(resource_id) AS resource_ids
+          FROM dataset_network_plan_candidates GROUP BY dataset_id, source_id, role_id, provenance
     ), dataset_network_eligible_plan_candidates AS MATERIALIZED (
-        SELECT candidate.source_id, candidate.role_id,
-               insurance_plan.resource_id, insurance_plan.identifier,
-               candidate.provenance
-          FROM dataset_network_plan_candidates AS candidate
-          JOIN dataset_network_plan_resources AS insurance_plan
-            ON insurance_plan.dataset_id = candidate.dataset_id
-           AND insurance_plan.resource_id = candidate.resource_id
+        SELECT owner.source_id, owner.role_id, insurance_plan.resource_id,
+               NULLIF(BTRIM(insurance_plan.identifier), '')::varchar AS identifier, owner.provenance
+          FROM dataset_network_plan_resource_keys AS owner
+         CROSS JOIN LATERAL (
+               SELECT insurance_plan.resource_id, {selected_identifier} AS identifier
+                 FROM {schema}.{resource_table} AS insurance_plan
+                WHERE insurance_plan.dataset_id = owner.dataset_id
+                  AND insurance_plan.resource_id = ANY(owner.resource_ids) {resource_type_filter}
+                  AND {active_filter} OFFSET 0) AS insurance_plan
     ), dataset_network_derived_plan_keys AS MATERIALIZED (
         SELECT source_id, role_id, resource_id
           FROM dataset_network_eligible_plan_candidates
@@ -2155,11 +2153,8 @@ def _provider_directory_network_plan_ctes_sql(
                role_network.reference, role_network.resource_id,
                role_network.plan_provenance, role_network.evidence_provenance
           FROM role_networks AS role_network
-          JOIN current_organizations AS role_network_organization
-            ON role_network_organization.dataset_id = role_network.dataset_id
-           AND role_network_organization.source_id = role_network.source_id
-           AND role_network_organization.resource_id = role_network.resource_id
-           AND role_network_organization.active IS DISTINCT FROM false
+          JOIN {current_resource_lookup_sql("current_organizations", "role_network_organization", "role_network")}
+            ON role_network_organization.active IS DISTINCT FROM false
          WHERE role_network.resource_id IS NOT NULL
     ), {plan_ctes_sql}
     """
@@ -2227,13 +2222,13 @@ _PROVIDER_DIRECTORY_REQUESTED_ROLE_CTES_TEMPLATE = """
                                         'fhir_fetch_mode', endpoint.fhir_fetch_mode
                                     )
                                 ) AS endpoint_detail
-                           FROM jsonb_array_elements_text(
+                           FROM (SELECT {endpoint_id} AS resource_id FROM jsonb_array_elements_text(
                                     COALESCE(role.endpoint_refs::jsonb, '[]'::jsonb)
-                                ) AS endpoint_ref(value)
+                                ) AS endpoint_ref(value) ORDER BY 1 OFFSET 0) AS endpoint_key
                           CROSS JOIN LATERAL (SELECT * FROM current_endpoints AS endpoint
                                WHERE endpoint.dataset_id = role.dataset_id AND endpoint.source_id = role.source_id
-                                 AND endpoint.resource_id = {endpoint_id} OFFSET 0) AS endpoint
-                          ORDER BY endpoint.resource_id
+                                 AND endpoint.resource_id = endpoint_key.resource_id OFFSET 0) AS endpoint
+                          ORDER BY endpoint_key.resource_id
                           LIMIT {role_reference_limit}
                      ) AS resolved_endpoint
                ), '[]'::jsonb) AS role_endpoints,
@@ -2266,19 +2261,19 @@ _PROVIDER_DIRECTORY_REQUESTED_ROLE_CTES_TEMPLATE = """
                                         'fhir_fetch_mode', service.fhir_fetch_mode
                                     )
                                 ) AS service_detail
-                           FROM jsonb_array_elements_text(
+                           FROM (SELECT {service_id} AS resource_id FROM jsonb_array_elements_text(
                                     COALESCE(role.healthcare_service_refs::jsonb, '[]'::jsonb)
-                                ) AS service_ref(value)
+                                ) AS service_ref(value) ORDER BY 1 OFFSET 0) AS service_key
                           CROSS JOIN LATERAL (SELECT * FROM current_healthcare_services AS service
                                WHERE service.dataset_id = role.dataset_id AND service.source_id = role.source_id
-                                 AND service.resource_id = {service_id} OFFSET 0) AS service
-                          ORDER BY service.resource_id
+                                 AND service.resource_id = service_key.resource_id OFFSET 0) AS service
+                          ORDER BY service_key.resource_id
                           LIMIT {role_reference_limit}
                      ) AS resolved_service
                ), '[]'::jsonb) AS role_healthcare_services
           FROM requested_roles AS requested
-          JOIN current_roles AS role
-            ON role.source_id = requested.source_id AND role.resource_id = requested.role_id
+         CROSS JOIN LATERAL (SELECT * FROM current_roles AS role
+               WHERE role.source_id = requested.source_id AND role.resource_id = requested.role_id OFFSET 0) AS role
          WHERE role.active IS DISTINCT FROM false
     ), direct_plans AS MATERIALIZED (
         SELECT role.dataset_id, role.source_id, role.role_id,
@@ -2290,11 +2285,10 @@ _PROVIDER_DIRECTORY_REQUESTED_ROLE_CTES_TEMPLATE = """
          CROSS JOIN LATERAL jsonb_array_elements_text(
                COALESCE(role.insurance_plan_refs, '[]'::jsonb)
          ) AS plan_ref(value)
-          JOIN current_insurance_plans AS insurance_plan
-            ON insurance_plan.dataset_id = role.dataset_id
-           AND insurance_plan.source_id = role.source_id
-           AND insurance_plan.resource_id = {plan_id}
-           AND {insurance_plan_active}
+         CROSS JOIN LATERAL (SELECT * FROM current_insurance_plans AS insurance_plan
+               WHERE insurance_plan.dataset_id = role.dataset_id AND insurance_plan.source_id = role.source_id
+                 AND insurance_plan.resource_id = {plan_id} OFFSET 0) AS insurance_plan
+         WHERE {insurance_plan_active}
     )
 """
 
@@ -2386,9 +2380,10 @@ def _direct_plan_network_sql(
                    AS reference,
                NULL::varchar AS evidence_provenance
           FROM direct_plans AS direct_plan
-          JOIN {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
-            ON network_plan.dataset_id = direct_plan.dataset_id
-           AND network_plan.insurance_plan_resource_id = direct_plan.resource_id
+         CROSS JOIN LATERAL (
+               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
+                WHERE network_plan.dataset_id = direct_plan.dataset_id
+                  AND network_plan.insurance_plan_resource_id = direct_plan.resource_id OFFSET 0) AS network_plan
          WHERE direct_plan.dataset_network_plan_complete
         UNION
         """
@@ -2534,11 +2529,9 @@ _PROVIDER_DIRECTORY_ROLE_EVIDENCE_SQL_TEMPLATE = """
         ON evidence.evidence_type = 'role'
        AND role.source_id = evidence.source_id
        AND role.role_id = evidence.role_id
- LEFT JOIN current_plan_resources AS plan
-        ON evidence.evidence_type = 'insurance_plan'
-       AND plan.source_id = evidence.source_id
-       AND plan.resource_type = 'InsurancePlan'
-       AND plan.resource_id = evidence.resource_id
+ LEFT JOIN (SELECT DISTINCT source_id, dataset_id FROM roles) AS plan_dataset
+        ON evidence.evidence_type = 'insurance_plan' AND plan_dataset.source_id = evidence.source_id
+ LEFT JOIN {plan_lookup_sql} ON true
   ORDER BY CASE WHEN evidence_type = 'role' THEN 0 ELSE 1 END,
            evidence.source_id, evidence.role_id, evidence.evidence_type, evidence.resource_id
      LIMIT {max_evidence_rows};
@@ -2577,13 +2570,16 @@ def _provider_directory_role_evidence_sql(
             has_catalog,
         ),
         plan_payload_sql=_provider_directory_plan_evidence_payload_sql("plan"),
+        plan_lookup_sql=current_resource_lookup_sql(
+            "current_plan_resources", "plan", "plan_dataset", "evidence.resource_id"
+        ),
         max_evidence_rows=MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_ROWS,
     )
 
 
 def _named_role_evidence_sql(schema, table_flags, editions=()):
     """Bind role evidence to the selected logical editions and capabilities."""
-    has_plan_scalars = _has_provider_directory_plan_scalars(table_flags) and not editions
+    has_plan_scalars = _has_provider_directory_plan_scalars(table_flags)
     query = _provider_directory_role_evidence_sql(
         schema,
         table_flags.get("provider_directory_network_catalog", False),
@@ -2594,7 +2590,7 @@ def _named_role_evidence_sql(schema, table_flags, editions=()):
         has_plan_scalars,
         all(table_flags.get(index_name, False) for _key, index_name in READINESS_INDEXES),
     )
-    return named_source_data_sql(query, schema, editions, plan_scalars=has_plan_scalars)
+    return named_source_data_sql(query, schema, editions, plan_scalars=has_plan_scalars, parse_payload=True)
 
 
 def _provider_directory_plan_metadata(mapping: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -3145,9 +3141,9 @@ def _provider_directory_requested_affiliation_ctes_sql(schema: str) -> str:
                affiliation.dataset_network_plan_complete,
                affiliation.network_refs::jsonb
           FROM requested_affiliations AS requested
-          JOIN current_affiliations AS affiliation
-            ON affiliation.source_id = requested.source_id
-           AND affiliation.resource_id = requested.affiliation_id
+         CROSS JOIN LATERAL (SELECT * FROM current_affiliations AS affiliation
+               WHERE affiliation.source_id = requested.source_id
+                 AND affiliation.resource_id = requested.affiliation_id OFFSET 0) AS affiliation
          WHERE affiliation.active IS DISTINCT FROM false
     ), affiliation_networks AS MATERIALIZED (
         SELECT DISTINCT affiliation.dataset_id, affiliation.source_id,
@@ -3162,11 +3158,8 @@ def _provider_directory_requested_affiliation_ctes_sql(schema: str) -> str:
     ), valid_affiliation_networks AS MATERIALIZED (
         SELECT affiliation_network.*
           FROM affiliation_networks AS affiliation_network
-          JOIN current_organizations AS network_organization
-            ON network_organization.dataset_id = affiliation_network.dataset_id
-           AND network_organization.source_id = affiliation_network.source_id
-           AND network_organization.resource_id = affiliation_network.resource_id
-           AND network_organization.active IS DISTINCT FROM false
+          JOIN {current_resource_lookup_sql("current_organizations", "network_organization", "affiliation_network")}
+            ON network_organization.active IS DISTINCT FROM false
          WHERE affiliation_network.resource_id IS NOT NULL
     )
     """
@@ -3199,30 +3192,25 @@ def _dataset_affiliation_plan_sql(
                affiliation_network.affiliation_id,
                network_plan.insurance_plan_resource_id AS resource_id
           FROM valid_affiliation_networks AS affiliation_network
-          JOIN {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
-            ON network_plan.dataset_id = affiliation_network.dataset_id
-           AND network_plan.network_resource_id = affiliation_network.resource_id
+         CROSS JOIN LATERAL (
+               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
+                WHERE network_plan.dataset_id = affiliation_network.dataset_id
+                  AND network_plan.network_resource_id = affiliation_network.resource_id OFFSET 0) AS network_plan
          WHERE affiliation_network.dataset_network_plan_complete
     ), dataset_affiliation_plan_resource_keys AS MATERIALIZED (
-        SELECT DISTINCT candidate.dataset_id, candidate.resource_id
-          FROM dataset_affiliation_plan_candidates AS candidate
-    ), dataset_affiliation_plan_resources AS MATERIALIZED (
-        SELECT candidate.dataset_id, insurance_plan.resource_id,
-               NULLIF(BTRIM({selected_identifier}), '')::varchar AS identifier
-          FROM dataset_affiliation_plan_resource_keys AS candidate
-          JOIN {schema}.{resource_table} AS insurance_plan
-            ON insurance_plan.dataset_id = candidate.dataset_id
-           AND insurance_plan.resource_id = candidate.resource_id
-           {resource_type_filter}
-           AND {active_filter}
+        SELECT dataset_id, source_id, affiliation_id, array_agg(resource_id) AS resource_ids
+          FROM dataset_affiliation_plan_candidates GROUP BY dataset_id, source_id, affiliation_id
     ), dataset_affiliation_plans AS MATERIALIZED (
-        SELECT candidate.source_id, candidate.affiliation_id,
-               insurance_plan.resource_id, insurance_plan.identifier,
+        SELECT owner.source_id, owner.affiliation_id, insurance_plan.resource_id,
+               NULLIF(BTRIM(insurance_plan.identifier), '')::varchar AS identifier,
                'organization-affiliation-network-derived'::varchar AS provenance
-          FROM dataset_affiliation_plan_candidates AS candidate
-          JOIN dataset_affiliation_plan_resources AS insurance_plan
-            ON insurance_plan.dataset_id = candidate.dataset_id
-           AND insurance_plan.resource_id = candidate.resource_id
+          FROM dataset_affiliation_plan_resource_keys AS owner
+         CROSS JOIN LATERAL (
+               SELECT insurance_plan.resource_id, {selected_identifier} AS identifier
+                 FROM {schema}.{resource_table} AS insurance_plan
+                WHERE insurance_plan.dataset_id = owner.dataset_id
+                  AND insurance_plan.resource_id = ANY(owner.resource_ids) {resource_type_filter}
+                  AND {active_filter} OFFSET 0) AS insurance_plan
     )
     """
 
@@ -3386,7 +3374,6 @@ def _provider_directory_affiliation_evidence_sql(
     editions=(),
 ) -> str:
     """Resolve exact affiliation network and plan evidence from current resources."""
-    has_dataset_insurance_plan_scalars = has_dataset_insurance_plan_scalars and not editions
     current_resource_ctes_sql = _provider_directory_current_resource_ctes_sql(
         schema,
         has_dataset_insurance_plan,
@@ -3423,11 +3410,10 @@ def _provider_directory_affiliation_evidence_sql(
            evidence_count.evidence_row_total
       FROM evidence
  CROSS JOIN evidence_count
- LEFT JOIN current_plan_resources AS plan
-        ON evidence.evidence_type = 'insurance_plan'
-       AND plan.source_id = evidence.source_id
-       AND plan.resource_type = 'InsurancePlan'
-       AND plan.resource_id = evidence.resource_id
+ LEFT JOIN (SELECT DISTINCT source_id, dataset_id FROM affiliations) AS plan_dataset
+        ON evidence.evidence_type = 'insurance_plan' AND plan_dataset.source_id = evidence.source_id
+ LEFT JOIN {current_resource_lookup_sql("current_plan_resources", "plan", "plan_dataset", "evidence.resource_id")}
+        ON true
   ORDER BY CASE WHEN evidence.evidence_type = 'affiliation' THEN 0 ELSE 1 END,
            evidence.source_id, evidence.affiliation_id, evidence.evidence_type, evidence.resource_id
      LIMIT {MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_ROWS};
@@ -3435,6 +3421,7 @@ def _provider_directory_affiliation_evidence_sql(
         schema,
         editions,
         plan_scalars=has_dataset_insurance_plan_scalars,
+        parse_payload=True,
     )
 
 

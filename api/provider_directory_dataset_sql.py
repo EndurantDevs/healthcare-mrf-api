@@ -30,8 +30,11 @@ _SOURCE_COLUMNS = {
 }
 
 
-def named_source_data_sql(query, schema, editions=(), *, plan_scalars=False):
-    """Bind the closed data-relation operands in an existing generated query."""
+def named_source_data_sql(query, schema, editions=(), *, plan_scalars=False, parse_payload=False):
+    """Bind the closed data-relation operands in an existing generated query.
+
+    parse_payload parses each payload once inside its arm, for readers that project many payload fields.
+    """
     if not editions:
         return query
     import re
@@ -42,7 +45,9 @@ def named_source_data_sql(query, schema, editions=(), *, plan_scalars=False):
             continue
         if table == "provider_directory_dataset_insurance_plan" and plan_scalars:
             columns = (*columns, "plan_active", "plan_identifier")
-        relation = source_relation_sql(schema, table, editions, columns=columns)
+        relation = source_relation_sql(
+            schema, table, editions, columns=columns, use_summary=True, parse_payload=parse_payload
+        )
         query = re.sub(pattern, lambda match: match[1] + " " + relation, query)
     pattern = r"\b(FROM|JOIN)\s+" + re.escape(schema + ".provider_directory_source") + r"(?=\s)"
     registration = source_registration_sql(schema, editions)
@@ -230,14 +235,24 @@ def provider_directory_current_resource_join_sql(
     """
 
 
+def current_resource_lookup_sql(relation: str, alias: str, owner: str, resource_id: str = "") -> str:
+    """Probe one current resource by key for each owner row.
+
+    Every arm of a named-edition union filters its own dataset, so the planner cannot pass a plain
+    join's keys into the arms and reads the whole resource type. OFFSET 0 keeps the probe keyed.
+    """
+    return (
+        f"LATERAL (SELECT * FROM {relation} AS {alias} WHERE {alias}.dataset_id = {owner}.dataset_id "
+        f"AND {alias}.source_id = {owner}.source_id "
+        f"AND {alias}.resource_id = {resource_id or f'{owner}.resource_id'} OFFSET 0) AS {alias}"
+    )
+
+
 def provider_directory_network_resolution_sql(schema: str, has_catalog: bool) -> tuple[str, str, str]:
     """Build network-name joins and provenance for catalog-aware and legacy readers."""
     organization_join = (
-        "LEFT JOIN current_organizations AS network_organization "
-        "ON network_organization.dataset_id = network.dataset_id "
-        "AND network_organization.source_id = network.source_id "
-        "AND network_organization.resource_id = network.resource_id "
-        "AND network_organization.active IS DISTINCT FROM false"
+        f"LEFT JOIN {current_resource_lookup_sql('current_organizations', 'network_organization', 'network')} "
+        "ON network_organization.active IS DISTINCT FROM false"
     )
     if not has_catalog:
         return organization_join, "network_organization.name", "'provider_directory_organization'::varchar"

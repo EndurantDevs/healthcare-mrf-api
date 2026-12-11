@@ -187,6 +187,7 @@ async def test_geo_evidence_uses_the_named_request_edition(monkeypatch):
         dataset_id="selected-dataset",
         endpoint_id="selected-endpoint",
         source_ids=(SOURCE_ID,),
+        has_metadata_summary=False,
     )
     session = object()
     resolve = AsyncMock(return_value=(edition,))
