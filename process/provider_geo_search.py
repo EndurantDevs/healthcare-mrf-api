@@ -45,9 +45,9 @@ ENTITY_TYPE_COLUMN = "entity_type_code"
 ADDRESS_SCORE_COLUMN = "address_score"
 DEFAULT_MIN_ADDRESS_SCORE = 45
 NPI_INDEX_SUFFIX = "_npi_def45"
-# Price pages read plan members by ZIP or state without a per-plan copy of provider addresses.
-ZIP_INDEX_SUFFIX = "_zip_def45"
-STATE_INDEX_SUFFIX = "_state_def45"
+# Price pages read plan members by ZIP or state without a per-plan copy of provider addresses, at any score floor.
+ZIP_INDEX_SUFFIX = "_zip_npi"
+STATE_INDEX_SUFFIX = "_state_npi"
 # Same switch as api.endpoint.npi.GEO_SERVICE_LOCATIONS_ENV; a test keeps them equal.
 GEO_SERVICE_LOCATIONS_ENV = "HLTHPRT_GEO_INCLUDE_SERVICE_LOCATIONS"
 _SERVICE_LOCATION_TYPES = ("primary", "secondary", "practice", "site")
@@ -410,8 +410,8 @@ async def _finish_generation(connection, schema: str, load_table: str, table: st
     )
     for suffix, key in ((ZIP_INDEX_SUFFIX, "zip5"), (STATE_INDEX_SUFFIX, "state_name")):
         await connection.execute(
-            f"CREATE INDEX {table}{suffix} ON {relation} ({key}, npi) INCLUDE ({ENTITY_TYPE_COLUMN}, taxonomy_array) "
-            f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}"
+            f"CREATE INDEX {table}{suffix} ON {relation} ({key}, npi) "
+            f"INCLUDE ({ENTITY_TYPE_COLUMN}, taxonomy_array, {ADDRESS_SCORE_COLUMN})"
         )
     await connection.execute(f"ANALYZE {relation}")
     counts = await connection.fetchrow(
