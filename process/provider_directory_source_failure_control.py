@@ -31,6 +31,7 @@ from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
 from process import three_rivers_preferred_directory_capture as three_rivers_preferred
 from process import trilogy_directory_capture as trilogy
+from process import trinity_health_michigan_directory_capture as trinity_health_michigan
 from process import truassure_dental_directory_capture as truassure_dental
 from process import uha_directory_capture as uha
 from process import united_concordia_dental_directory_capture as united_concordia_dental
@@ -84,6 +85,7 @@ def retry_locator(checkpoint):
         apn_namci,
         zelis,
         ohio_health_choice,
+        trinity_health_michigan,
         *ROSTER_ADAPTERS,
     ):
         if (

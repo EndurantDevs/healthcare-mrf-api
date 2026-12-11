@@ -41,6 +41,7 @@ from process import sunlife_dental_directory_integration as sunlife_dental_direc
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import three_rivers_preferred_directory_integration as three_rivers_preferred_directory
 from process import trilogy_directory_integration as trilogy_directory
+from process import trinity_health_michigan_directory_integration as trinity_health_michigan_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import uha_directory_integration as uha_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
@@ -394,6 +395,12 @@ _LOCATOR_SOURCE_SPECS = (
         "Ohio Health Choice",
         "Ohio PPO directory for Preferred Health Choice, SummaCare, Summa Health 100, and NWOHP Choice. "
         "Membership comes from complete public network exports.",
+    ),
+    (
+        trinity_health_michigan_directory,
+        "trinity-health-michigan",
+        "Trinity Health Michigan",
+        "Health system directory of clinicians and their offices. It states no insurance network membership.",
     ),
 )
 

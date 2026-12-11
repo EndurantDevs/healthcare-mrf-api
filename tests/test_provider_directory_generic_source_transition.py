@@ -45,6 +45,7 @@ from process import sunlife_dental_directory_capture as sunlife_dental
 from process import superior_vision_directory_capture as superior_vision
 from process import three_rivers_preferred_directory_capture as three_rivers_preferred
 from process import trilogy_directory_capture as trilogy
+from process import trinity_health_michigan_directory_capture as trinity_health_michigan
 from process import truassure_dental_directory_capture as truassure_dental
 from process import uha_directory_capture as uha
 from process import unum_vision_directory_capture as unum_vision
@@ -2116,6 +2117,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         apn_namci,
         zelis,
         ohio_health_choice,
+        trinity_health_michigan,
     ],
     ids=[
         "generic",
@@ -2152,6 +2154,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "apn_namci",
         "zelis",
         "ohio_health_choice",
+        "trinity_health_michigan",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):

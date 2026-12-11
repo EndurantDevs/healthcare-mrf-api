@@ -87,6 +87,7 @@ from process import sunlife_dental_directory_integration as sunlife_dental_direc
 from process import superior_vision_directory_integration as superior_vision_directory
 from process import three_rivers_preferred_directory_integration as three_rivers_preferred_directory
 from process import trilogy_directory_integration as trilogy_directory
+from process import trinity_health_michigan_directory_integration as trinity_health_michigan_directory
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import uha_directory_integration as uha_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
@@ -914,6 +915,7 @@ LOCATOR_ADAPTERS = (
     apn_namci_directory,
     zelis_directory,
     ohio_health_choice_directory,
+    trinity_health_michigan_directory,
     *ROSTER_ADAPTERS,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
