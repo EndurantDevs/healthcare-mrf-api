@@ -67,9 +67,9 @@ def test_role_sql_uses_dataset_relations():
     assert "network_plan.network_resource_id = role_network.resource_id" in sql
     assert "dataset_network_plan_candidates AS MATERIALIZED" in sql
     assert "network_plan.insurance_plan_resource_id AS resource_id" in sql
-    assert "JOIN mrf.provider_directory_dataset_resource AS insurance_plan" in sql
-    assert "insurance_plan.dataset_id = candidate.dataset_id" in sql
-    assert "insurance_plan.resource_id = candidate.resource_id" in sql
+    assert "FROM mrf.provider_directory_dataset_resource AS insurance_plan" in sql
+    assert "insurance_plan.dataset_id = owner.dataset_id" in sql
+    assert "insurance_plan.resource_id = ANY(owner.resource_ids)" in sql
     assert "direct_plan.resource_id =" in sql
     assert "network_plan.insurance_plan_resource_id" in sql
     assert "provider_directory_dataset_affiliation_organization" in sql

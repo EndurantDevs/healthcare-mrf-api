@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from api.endpoint import npi
 from db.connection import Database
 from process import provider_directory_profile as profile
 from scripts.research import provider_directory_api_evidence_db as evidence_db
@@ -109,9 +110,7 @@ async def _build_incremental_profile_artifacts(
     retained_source_ids: list[str],
 ) -> tuple[list[Any], list[Any]]:
     """Build one incremental stage and return its evidence and profiles."""
-    evidence_stage_ref, profile_stage_ref = (
-        await _create_incremental_profile_stages(database, schema, suffix)
-    )
+    evidence_stage_ref, profile_stage_ref = await _create_incremental_profile_stages(database, schema, suffix)
     profile_params_by_name = {
         "source_ids": [],
         "retained_source_ids": retained_source_ids,
@@ -143,13 +142,9 @@ async def _build_incremental_profile_artifacts(
         generation_id=f"new-{suffix}",
         **profile_params_by_name,
     )
-    evidence_rows = await database.all(
-        f"SELECT npi, source_id FROM {evidence_stage_ref} "
-        "ORDER BY npi, source_id;"
-    )
+    evidence_rows = await database.all(f"SELECT npi, source_id FROM {evidence_stage_ref} ORDER BY npi, source_id;")
     profile_rows = await database.all(
-        f"SELECT npi, source_ids, source_count, generation_id "
-        f"FROM {profile_stage_ref} ORDER BY npi;"
+        f"SELECT npi, source_ids, source_count, generation_id FROM {profile_stage_ref} ORDER BY npi;"
     )
     return evidence_rows, profile_rows
 
@@ -161,10 +156,7 @@ def _assert_incremental_trust_results(
     removed_profile_rows: list[Any],
 ) -> None:
     """Require deconfiguration and currentness to revoke profile facts."""
-    assert [
-        (evidence_row.npi, evidence_row.source_id)
-        for evidence_row in retained_evidence_rows
-    ] == [
+    assert [(evidence_row.npi, evidence_row.source_id) for evidence_row in retained_evidence_rows] == [
         (1234567893, "source-keep"),
         (1588616783, "source-keep"),
     ]
@@ -190,18 +182,20 @@ async def test_incremental_profile_build_revokes_removed_and_noncurrent_evidence
         retained_artifacts = await _build_incremental_profile_artifacts(
             database, schema, *old_refs, "retained", ["source-keep"]
         )
-        removed_artifacts = await _build_incremental_profile_artifacts(
-            database, schema, *old_refs, "removed", []
-        )
+        removed_artifacts = await _build_incremental_profile_artifacts(database, schema, *old_refs, "removed", [])
 
     _assert_incremental_trust_results(*retained_artifacts, *removed_artifacts)
 
 
 @pytest.mark.asyncio
-async def test_fhir_reference_normalization_executes_in_postgresql(monkeypatch):
+@pytest.mark.parametrize(
+    "reference_resource_id_sql",
+    [profile.fhir_reference_resource_id_sql, npi._provider_directory_reference_resource_id_sql],
+)
+async def test_fhir_reference_normalization_executes_in_postgresql(monkeypatch, reference_resource_id_sql):
     """Prove bare, absolute, query, and versioned references share one ID."""
     async with _profile_database(monkeypatch) as (database, _schema):
-        reference_sql = profile.fhir_reference_resource_id_sql(
+        reference_sql = reference_resource_id_sql(
             "refs.reference",
             "Organization",
         )
@@ -211,6 +205,10 @@ async def test_fhir_reference_normalization_executes_in_postgresql(monkeypatch):
               FROM (VALUES
                     ('org-1'),
                     ('Organization/org-1'),
+                    ('organization/org-1/'),
+                    ('Organization/' || repeat('a', 64)),
+                    ('Organization/' || repeat('a', 65)),
+                    ('Organization/org_1'),
                     ('https://payer.test/fhir/Organization/org-1'),
                     ('Organization/org-1/_history/7'),
                     ('https://payer.test/fhir/Organization/org-1/_history/7?_format=json#top'),
@@ -220,17 +218,16 @@ async def test_fhir_reference_normalization_executes_in_postgresql(monkeypatch):
             """
         )
 
-    resource_id_by_reference = {
-        reference_row.reference: reference_row.resource_id
-        for reference_row in reference_rows
-    }
+    resource_id_by_reference = {reference_row.reference: reference_row.resource_id for reference_row in reference_rows}
     assert resource_id_by_reference["org-1"] == "org-1"
     assert resource_id_by_reference["Organization/org-1"] == "org-1"
+    assert resource_id_by_reference["organization/org-1/"] == "org-1"
+    assert resource_id_by_reference["Organization/" + "a" * 64] == "a" * 64
+    assert resource_id_by_reference["Organization/" + "a" * 65] is None
+    assert resource_id_by_reference["Organization/org_1"] is None
     absolute_ref = "https://payer.test/fhir/Organization/org-1"
     versioned_ref = "Organization/org-1/_history/7"
-    absolute_versioned_ref = (
-        "https://payer.test/fhir/Organization/org-1/_history/7?_format=json#top"
-    )
+    absolute_versioned_ref = "https://payer.test/fhir/Organization/org-1/_history/7?_format=json#top"
     assert resource_id_by_reference[absolute_ref] == "org-1"
     assert resource_id_by_reference[versioned_ref] == "org-1"
     assert resource_id_by_reference[absolute_versioned_ref] == "org-1"
@@ -330,10 +327,14 @@ async def test_overlay_profile_evidence_query_executes_in_postgresql(monkeypatch
     async with _profile_database(monkeypatch) as (database, schema):
         fixture_refs = await _create_overlay_evidence_tables(database, schema)
         await _insert_overlay_evidence_fixture(database, *fixture_refs)
-        sample_sql = evidence_db.overlay_sample_sql(schema).replace(
-            "$1::varchar[]",
-            "CAST(:source_ids AS varchar[])",
-        ).replace("$2", ":sample_limit")
+        sample_sql = (
+            evidence_db.overlay_sample_sql(schema)
+            .replace(
+                "$1::varchar[]",
+                "CAST(:source_ids AS varchar[])",
+            )
+            .replace("$2", ":sample_limit")
+        )
         overlay_samples = await database.all(
             sample_sql,
             source_ids=["profile-source-a"],

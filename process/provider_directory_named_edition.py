@@ -43,6 +43,7 @@ class NamedDirectoryEdition:
     source_ids: tuple[str, ...]
     header: dict
     last_probed_at: object = None
+    has_metadata_summary: bool = False
 
 
 def _require(condition):
@@ -188,6 +189,7 @@ def _build_named_edition(catalog_schema, pointer_record, header_record):
         tuple(sorted(header_source_ids)),
         header_by_field,
         last_probed_at=last_probed_at,
+        has_metadata_summary=_has_metadata_summary(pointer_record),
     )
 
 
@@ -291,7 +293,9 @@ def source_registration_sql(catalog_schema, editions, *, only=False):
     return "(SELECT * FROM " + relation + " WHERE " + " OR ".join(predicates) + ")"
 
 
-def source_relation_sql(catalog_schema, table_name, editions=(), *, columns, only=False):
+def source_relation_sql(
+    catalog_schema, table_name, editions=(), *, columns, only=False, use_summary=False, parse_payload=False
+):
     """Project a closed published relation set using portable schema names."""
     _require(table_name in {HEADER, *PAYLOAD_TABLES} and bool(columns))
     relation = ("ONLY " if only else "") + storage_relation(catalog_schema, table_name)
@@ -301,6 +305,17 @@ def source_relation_sql(catalog_schema, table_name, editions=(), *, columns, onl
     _require(all(edition.catalog_schema == catalog_schema for edition in editions))
     _require(all(_text(edition.dataset_id, 96) for edition in editions))
     projection = ",".join(storage_identifier(column) for column in columns)
+    if parse_payload:
+        payload_column = storage_identifier("payload_json")
+        projection = projection.replace(payload_column, f"{payload_column}::jsonb AS {payload_column}")
+    summary_projection = projection
+    if use_summary:
+        # Parsing an edition's full publication document can take longer than the whole read.
+        document = storage_identifier("publication_metadata_json")
+        projection = projection.replace(document, f"{document}::jsonb AS {document}")
+        summary_projection = summary_projection.replace(
+            document, f"coalesce(publication_metadata_summary_json,{document}::jsonb) AS {document}"
+        )
     datasets = ",".join(_literal(edition.dataset_id) for edition in editions)
     predicate = f"dataset_id NOT IN ({datasets})"
     if table_name == HEADER:
@@ -320,7 +335,8 @@ def source_relation_sql(catalog_schema, table_name, editions=(), *, columns, onl
         )
     selects = [f"SELECT {projection} FROM {relation} WHERE {predicate}"]
     selects.extend(
-        f"SELECT {projection} FROM {storage_relation(edition.schema_name, table_name)} "
+        f"SELECT {summary_projection if use_summary and edition.has_metadata_summary else projection} "
+        f"FROM {storage_relation(edition.schema_name, table_name)} "
         f"WHERE dataset_id={_literal(edition.dataset_id)}"
         for edition in editions
     )
