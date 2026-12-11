@@ -39,6 +39,7 @@ from db.models import entity_address_unified as address_model
 from process import address_corroboration_phase as payer_corroboration_phase
 from process import cms_npd_typed_address_source as cms_npd_source
 from process import entity_address_aggregation_batch as aggregate_batches
+from process import entity_address_archive_fill as archive_fill
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_cutover_blockers as cutover_blockers
@@ -165,7 +166,6 @@ DEFAULT_COMPACT_SOURCE_RECORD_IDS = True
 DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE = False
 DEFAULT_FINAL_SUMMARY_COUNTS = True
 DEFAULT_KEEP_RAW_STAGE = False
-DEFAULT_TRUST_SOURCE_ADDRESS_KEY = True
 DEFAULT_SQL_WORK_MEM = "256MB"
 DEFAULT_SQL_MAINTENANCE_WORK_MEM = "2GB"
 DEFAULT_SQL_TEMP_FILE_LIMIT = "128GB"
@@ -4864,10 +4864,7 @@ def _available_archive_enrichment_sql(
         address_source="r.address_source",
         table_alias="r",
     )
-    should_trust_source_key = _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_TRUST_SOURCE_ADDRESS_KEY",
-        DEFAULT_TRUST_SOURCE_ADDRESS_KEY,
-    )
+    should_trust_source_key = archive_fill.is_stored_key_preferred()
     source_identity_key = address_batches.identity_sql(db_schema, "r")
     computed_address_key = address_batches.key_sql(computed_address_key, "r.address_source", is_address_canon_available)
     candidate_values = (
@@ -5734,15 +5731,6 @@ async def _inherit_archive_coordinates(
     return {
         "inherited_rows": int(metrics.get("inherited_rows") or 0),
         "ambiguous_rows": int(metrics.get("ambiguous_rows") or 0),
-    }
-
-
-def _archive_coordinate_publish_metrics(context: dict) -> dict[str, int]:
-    return {
-        "archive_coordinate_backfill_rows": int(context.get("archive_coordinate_backfill_rows") or 0),
-        "archive_coordinate_same_key_backfill_rows": int(context.get("archive_coordinate_same_key_backfill_rows") or 0),
-        "archive_coordinate_inherited_rows": int(context.get("archive_coordinate_inherited_rows") or 0),
-        "archive_coordinate_ambiguous_rows": int(context.get("archive_coordinate_ambiguous_rows") or 0),
     }
 
 
@@ -11736,6 +11724,9 @@ async def process_entity_address_unified_data(ctx, task=None):
                     await _load_source(select_sql)
 
             await address_batches.prepare_raw(importlib.import_module(__name__), db_schema, raw_table)
+            await archive_fill.archive_missing_addresses(
+                importlib.import_module(__name__), db_schema, raw_table, context=context, run_id=run_id
+            )
             if enrich_shards > 1:
                 await _run_sql_phase(
                     f"CREATE INDEX IF NOT EXISTS {_stage_index_name(raw_table, 'checksum')} "
@@ -13075,7 +13066,7 @@ async def publish_entity_address_unified_generation(
             "support_counts": context.get("support_counts") or {},
             "serving_only_refresh": serving_only_refresh,
             "support_stage_skipped": bool(context.get("support_stage_skipped")),
-            **_archive_coordinate_publish_metrics(context),
+            **archive_fill.publish_metrics(context),
             "same_provider_address_backfill_rows": int(context.get("same_provider_address_backfill_rows") or 0),
             "invalid_coordinate_clear_rows": int(context.get("invalid_coordinate_clear_rows") or 0),
             "geo_assurance_projected_rows": int(context.get("geo_assurance_projected_rows") or 0),
