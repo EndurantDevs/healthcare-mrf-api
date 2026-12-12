@@ -121,7 +121,7 @@ async def test_normal_finish_request_uses_only_persisted_publication(monkeypatch
     "change",
     ["attempt", "node", "generation", "boolean", "job", "queue", "class", "resource", "role", "extra", "missing"],
 )
-async def test_finish_repair_rejects_changed_bindings_without_any_worker(monkeypatch, importer, change):
+async def test_finish_repair_rejects_changed_bindings_without_any_worker(monkeypatch, caplog, importer, change):
     run = _run(importer)
     request = _repair_request(run)
     changes_by_name = {
@@ -139,13 +139,34 @@ async def test_finish_repair_rejects_changed_bindings_without_any_worker(monkeyp
     if change == "missing":
         run["metrics"].pop("scoped_catalog_handoff")
     else:
-        key, value = changes_by_name[change]
-        request[key] = value
+        key, changed_value = changes_by_name[change]
+        request[key] = changed_value
     _database(monkeypatch, run)
     api, jobs = _transport(monkeypatch)
-    assert (await workers.guarded_ensure_worker(request))["status"] == "failed"
+    response = await workers.guarded_ensure_worker(request)
+    assert response["status"] == "failed"
+    assert response["message"].startswith("catalog publisher admission failed")
+    if change != "missing":
+        reason = "catalog repair selector differs from the managed run"
+        assert response["message"] == "catalog publisher admission failed: " + reason
+        assert reason in caplog.text
     api.assert_not_called()
     assert not jobs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [KeyError("private_key"), ValueError("invalid literal: private-value"), RuntimeError("catalog run 42 differs")],
+)
+async def test_unexpected_refusal_stays_generic(monkeypatch, caplog, error):
+    run = _run("code-sets")
+    _database(monkeypatch, run)
+    monkeypatch.setattr(launcher, "_admit", AsyncMock(side_effect=error))
+    response = await workers.guarded_ensure_worker(_repair_request(run))
+    assert (response["status"], response["message"]) == ("failed", "catalog publisher admission failed")
+    assert type(error).__name__ in caplog.text
+    assert str(error) not in caplog.text
 
 
 @pytest.mark.asyncio
