@@ -34,7 +34,7 @@ from db.models import (
     PartDPharmacyActivity,
     PartDPharmacyActivityStage,
 )
-from process.control_lifecycle import mark_control_run
+from process.control_lifecycle import control_run_failure_guard, mark_control_run
 from process.ext.address_canon import resolve_into_archive, source_enabled, stamp_address_keys
 from process.ext.utils import db_startup, download_it, download_it_and_save, push_objects
 from process.live_progress import enqueue_live_progress
@@ -2418,23 +2418,25 @@ async def partd_formulary_network_start(ctx, task=None):  # pragma: no cover
         progress_message="running",
     )
 
-    schema = await _ensure_tables()
-    await _truncate_stage_tables(schema)
-    if not test_mode and PARTD_DEFER_ADDITIONAL_INDEXES and PARTD_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT:
-        await _drop_partd_secondary_indexes(schema)
+    # The try below records its own failures.
+    async with control_run_failure_guard(run_id, "partd-formulary-network failed"):
+        schema = await _ensure_tables()
+        await _truncate_stage_tables(schema)
+        if not test_mode and PARTD_DEFER_ADDITIONAL_INDEXES and PARTD_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT:
+            await _drop_partd_secondary_indexes(schema)
 
-    now = datetime.datetime.utcnow()
-    await _upsert_run(
-        {
-            "run_id": run_id,
-            "import_id": import_id,
-            "status": "running",
-            "started_at": now,
-            "finished_at": None,
-            "source_summary": {"test_mode": test_mode, "datasets": []},
-            "error_text": None,
-        }
-    )
+        now = datetime.datetime.utcnow()
+        await _upsert_run(
+            {
+                "run_id": run_id,
+                "import_id": import_id,
+                "status": "running",
+                "started_at": now,
+                "finished_at": None,
+                "source_summary": {"test_mode": test_mode, "datasets": []},
+                "error_text": None,
+            }
+        )
 
     try:
         artifacts = _explicit_artifacts(task)
