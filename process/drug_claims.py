@@ -45,7 +45,7 @@ from db.prescription_autocomplete_rollup_sql import (
     prescription_autocomplete_source_fingerprint_sql,
 )
 from process.claims_pricing import _find_dataset
-from process.control_lifecycle import mark_control_run
+from process.control_lifecycle import ControlRunFailureRecorded, control_run_failure_guard, mark_control_run
 from process.entity_address_cutover_contract import wait_for_publication_lock
 from process.ext.utils import (
     download_it_and_save,
@@ -3118,32 +3118,34 @@ async def drug_claims_start(ctx, task: dict[str, Any] | None = None) -> dict[str
         phase_detail="drug-claims split running",
         progress_message="splitting source files",
     )
-    schema, source_descriptors_by_dataset, workspace = await _prepare_drug_claims_sources(request)
-    chunk_enqueue_started_at = _step_start("download+split+enqueue chunks (streaming)")
-    chunks = await _collect_and_enqueue_source_chunks(
-        request,
-        schema,
-        source_descriptors_by_dataset,
-        workspace,
-    )
-    _step_end("download+split+enqueue chunks (streaming)", chunk_enqueue_started_at)
-    missing_sources = _find_missing_drug_claim_sources(
-        source_descriptors_by_dataset,
-        chunks,
-    )
-    if missing_sources:
-        await _fail_empty_drug_claims_sources(request, missing_sources)
-        raise RuntimeError(
-            f"Drug claims import produced no processable rows for required sources: {', '.join(missing_sources)}"
+    # Finalize owns the run once it is enqueued.
+    async with control_run_failure_guard(request.run_id, "drug-claims start failed"):
+        schema, source_descriptors_by_dataset, workspace = await _prepare_drug_claims_sources(request)
+        chunk_enqueue_started_at = _step_start("download+split+enqueue chunks (streaming)")
+        chunks = await _collect_and_enqueue_source_chunks(
+            request,
+            schema,
+            source_descriptors_by_dataset,
+            workspace,
         )
-    manifest_path = _persist_drug_claims_manifest(
-        request,
-        schema,
-        workspace,
-        source_descriptors_by_dataset,
-        chunks,
-    )
-    await _enqueue_drug_claims_finalize(request, schema, manifest_path)
+        _step_end("download+split+enqueue chunks (streaming)", chunk_enqueue_started_at)
+        missing_sources = _find_missing_drug_claim_sources(
+            source_descriptors_by_dataset,
+            chunks,
+        )
+        if missing_sources:
+            await _fail_empty_drug_claims_sources(request, missing_sources)
+            raise ControlRunFailureRecorded(
+                f"Drug claims import produced no processable rows for required sources: {', '.join(missing_sources)}"
+            )
+        manifest_path = _persist_drug_claims_manifest(
+            request,
+            schema,
+            workspace,
+            source_descriptors_by_dataset,
+            chunks,
+        )
+        await _enqueue_drug_claims_finalize(request, schema, manifest_path)
     _step_end(
         "drug-claims enqueue+split "
         f"(test_mode={request.test_mode}, import_id={request.import_id}, "

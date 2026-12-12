@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from process import control_lifecycle
+
 MODULE_PATH = Path(__file__).resolve().parents[1] / "process" / "drug_claims.py"
 MODULE_SPEC = spec_from_file_location("drug_claims_lifecycle_contracts", MODULE_PATH)
 drug_claims = module_from_spec(MODULE_SPEC)
@@ -71,9 +73,7 @@ async def test_prepare_sources_builds_workspace_and_state(tmp_path, monkeypatch)
     monkeypatch.setattr(drug_claims, "_step_start", lambda label: 0.0)
     monkeypatch.setattr(drug_claims, "_step_end", lambda label, started_at: None)
 
-    schema, sources_by_dataset, workspace = await drug_claims._prepare_drug_claims_sources(
-        request
-    )
+    schema, sources_by_dataset, workspace = await drug_claims._prepare_drug_claims_sources(request)
     assert schema == "synthetic"
     assert sources_by_dataset == resolved_sources_by_dataset
     assert workspace.chunks_root.is_dir()
@@ -367,9 +367,34 @@ async def test_start_refuses_finalize_when_a_required_source_has_no_rows(
     persist_manifest.assert_not_awaited()
     enqueue_finalize.assert_not_awaited()
     assert mark_control.await_args.kwargs["status"] == "failed"
-    assert mark_control.await_args.kwargs["metrics"] == {
-        "missing_sources": ["drug_spending:0"]
+    assert mark_control.await_args.kwargs["metrics"] == {"missing_sources": ["drug_spending:0"]}
+
+
+@pytest.mark.asyncio
+async def test_start_failure_after_running_mark_fails_the_run(monkeypatch):
+    redis = SimpleNamespace(enqueue_job=AsyncMock())
+    request = _start_request(redis)
+    running_mark, terminal_mark = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(drug_claims, "_drug_claims_start_request", lambda _ctx, _task: request)
+    monkeypatch.setattr(drug_claims, "mark_control_run", running_mark)
+    monkeypatch.setattr(
+        drug_claims,
+        "_prepare_drug_claims_sources",
+        AsyncMock(side_effect=LookupError("catalog entry has no landing page")),
+    )
+    monkeypatch.setattr(control_lifecycle, "mark_control_run", terminal_mark)
+    monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+
+    with pytest.raises(LookupError):
+        await drug_claims.drug_claims_start({"redis": redis}, {})
+
+    assert running_mark.await_args.kwargs["status"] == "running"
+    assert terminal_mark.await_args.kwargs["status"] == "failed"
+    assert terminal_mark.await_args.kwargs["error"] == {
+        "code": "import_failed",
+        "message": "catalog entry has no landing page",
     }
+    redis.enqueue_job.assert_not_awaited()
 
 
 @pytest.mark.asyncio

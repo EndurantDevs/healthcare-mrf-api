@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from arq import Retry
 
 from db import connection as db_connection
 from process import control_lifecycle
@@ -1559,3 +1560,30 @@ async def test_plain_terminal_commit_survives_late_worker_errors(monkeypatch, la
         return {"incorrect_later_result": True}
 
     await _assert_terminal_projection(monkeypatch, target, result_by_field, importer, module, heartbeat_at, finished_at)
+
+
+@pytest.mark.asyncio
+async def test_failure_guard_keeps_a_recorded_failure(monkeypatch):
+    mark = AsyncMock()
+    monkeypatch.setattr(control_lifecycle, "mark_control_run", mark)
+
+    with pytest.raises(control_lifecycle.ControlRunFailureRecorded):
+        async with control_lifecycle.control_run_failure_guard("run-a", "start failed"):
+            raise control_lifecycle.ControlRunFailureRecorded("already failed")
+
+    mark.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failure_guard_ends_a_retry_as_failed(monkeypatch):
+    mark = AsyncMock()
+    monkeypatch.setattr(control_lifecycle, "mark_control_run", mark)
+    monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+
+    with pytest.raises(RuntimeError, match="retry requested") as raised:
+        async with control_lifecycle.control_run_failure_guard("run-a", "start failed"):
+            raise Retry(defer=1)
+
+    assert not isinstance(raised.value, Retry)
+    assert mark.await_args.kwargs["status"] == "failed"
+    assert mark.await_args.kwargs["error"]["message"].startswith("retry requested")
