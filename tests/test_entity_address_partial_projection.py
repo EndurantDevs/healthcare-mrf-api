@@ -41,6 +41,58 @@ async def test_partial_projection_preserves_scoped_and_all_source_rows(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_other_sources_exclude_only_the_refreshed_tuple(monkeypatch):
+    async with projection_database(monkeypatch) as (database, schema):
+        relation = f'"{schema}".scope'
+        await database.status(
+            f"CREATE TABLE {relation} AS SELECT 'selected' AS source_id, 'endpoint' AS endpoint_id, "
+            "'run' AS run_id, 'current' AS dataset_id"
+        )
+        exclude = SimpleNamespace(scope_relation=relation, source_ids=("selected",), run_id="run")
+        selected = """SELECT * FROM (VALUES
+            ('selected','run','current'), ('selected','run','other'), ('selected','run','other'),
+            ('sibling','run','current'), ('selected','previous','current')
+        ) s(source_id,run_id,dataset_id)"""
+        ctes = projection._scope_ctes(native, selected, exclude)
+        remaining = await database.all(f"WITH {','.join(ctes)} SELECT * FROM dataset_scope")
+        assert sorted(tuple(row) for row in remaining) == [
+            ("selected", "previous", "current"),
+            ("selected", "run", "other"),
+            ("selected", "run", "other"),
+            ("sibling", "run", "current"),
+        ]
+        empty = projection._scope_ctes(native, f"SELECT * FROM {relation}", exclude)
+        assert await database.scalar(f"WITH {','.join(empty)} SELECT count(*) FROM dataset_scope") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_context", [False, True])
+async def test_overlay_shards_keep_cached_and_other_sources_at_bounds(monkeypatch, with_context):
+    from tests.entity_address_partial_projection_support import selected_rows
+
+    async with projection_database(monkeypatch) as (database, schema):
+        await database.status(f'INSERT INTO "{schema}".affected_groups VALUES(2222222222),(2222222222)')
+        expected = native._provider_directory_partial_overlay_source_select(
+            schema, AVAILABLE, affected_group_table="affected_groups"
+        )
+        async with projection.scoped_projection(
+            native, schema, "shard_run", AVAILABLE, source_ids=["selected"], run_id="run-a"
+        ):
+            if with_context:
+                await projection.prepare_load(native, schema, AVAILABLE, "affected_groups")
+            source = projection.cached_overlay_source(native, schema, AVAILABLE, affected_group_table="affected_groups")
+            ranges = [(1111111111, 2222222222), (2222222222, 2222222223)]
+            shards = projection.expand_overlay_shards(source, ranges)
+            assert len(shards) == 2
+            if with_context:
+                for alias in ("affected", "npi_context"):
+                    assert f"{alias}.npi >= 2222222222 AND {alias}.npi < 2222222223" in shards[1]
+            first_rows, second_rows = [await selected_rows(database, shard) for shard in shards]
+            assert (len(first_rows), len(second_rows)) == (3, 1)
+            assert sorted(first_rows + second_rows) == await selected_rows(database, expected)
+
+
+@pytest.mark.asyncio
 async def test_partial_projection_rolls_back_create_and_cleans_cancelled_consumer(monkeypatch):
     async with projection_database(monkeypatch) as (database, schema):
         with pytest.raises(asyncio.CancelledError):

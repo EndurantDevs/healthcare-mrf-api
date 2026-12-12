@@ -159,6 +159,37 @@ def _initial_membership(native, schema, editions, dataset_ids):
     return f"(SELECT dataset_id,resource_type,resource_id FROM {members} member WHERE {selected})"
 
 
+def _scope_ctes(native, selected, exclude):
+    """Remove only complete refreshed tuples before probing any resource memberships."""
+    if exclude is None:
+        return [f"dataset_scope AS MATERIALIZED ({selected})"]
+    refreshed = _selected_scope(native, exclude.scope_relation, exclude.source_ids, exclude.run_id)
+    return [
+        f"refresh_scope AS MATERIALIZED ({refreshed})",
+        f"""dataset_scope AS MATERIALIZED (
+            SELECT s.* FROM ({selected}) s WHERE NOT EXISTS (
+                SELECT FROM refresh_scope r WHERE r.source_id=s.source_id
+                    AND r.run_id=s.run_id AND r.dataset_id=s.dataset_id
+            )
+        )""",
+    ]
+
+
+def _overlay_join(overlay, affected):
+    """Let one scope hash serve the shard while preserving the parameterized index lookup."""
+    scope_match = "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id"
+    driving = "affected_npis affected" if affected else "dataset_scope scope"
+    lookup = "overlay.npi=affected.entity_npi" if affected else scope_match
+    rows = f"""{driving} JOIN LATERAL (
+        SELECT {",".join("overlay." + field for field in _FIELDS)} FROM {overlay} overlay
+        WHERE {lookup} AND overlay.npi BETWEEN 1000000000 AND 9999999999 OFFSET 0
+    ) overlay ON TRUE"""
+    if not affected:
+        return rows
+    # Keep the scope join outside the per-NPI loop without materializing the overlay.
+    return f"(SELECT overlay.* FROM {rows} OFFSET 0) overlay JOIN dataset_scope scope ON {scope_match}"
+
+
 def _raw_sql(
     native,
     schema,
@@ -179,12 +210,8 @@ def _raw_sql(
         if active
         else _scope_sql(native, schema, source_ids, run_id)
     )
-    ctes = [f"dataset_scope AS MATERIALIZED ({selected})"]
-    excluded = ""
-    if exclude is not None:
-        refreshed = _selected_scope(native, exclude.scope_relation, exclude.source_ids, exclude.run_id)
-        ctes.append(f"refresh_scope AS MATERIALIZED ({refreshed})")
-        excluded = "AND NOT EXISTS(SELECT FROM refresh_scope refreshed WHERE refreshed.source_id=overlay.source_id AND refreshed.run_id=overlay.last_seen_run_id AND refreshed.dataset_id=scope.dataset_id)"
+    ctes = _scope_ctes(native, selected, exclude)
+    keyable_filter = ""
     if include_keyable_filter:
         keyable = native._address_source_keyable_predicate(
             first_line="overlay.first_line",
@@ -193,21 +220,12 @@ def _raw_sql(
             zip_code="overlay.postal_code",
             country="COALESCE(NULLIF(overlay.country_code,''),'US')",
         )
-        excluded = f"{excluded} AND ({keyable})"
-    scope_match = "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id"
+        keyable_filter = f"AND ({keyable})"
     if affected_group_table:
         ctes.append(_affected_npis_cte(schema, affected_group_table))
-        driving = "affected_npis affected"
-        lookup = "overlay.npi=affected.entity_npi"
-        scope_join = f"JOIN dataset_scope scope ON {scope_match}"
-    else:
-        driving, lookup, scope_join = "dataset_scope scope", scope_match, ""
     statement = f"""WITH {",".join(ctes)} SELECT {_projected_fields("overlay")},scope.dataset_id,scope.run_id AS dataset_run_id
-        FROM {driving} JOIN LATERAL (
-            SELECT {",".join("overlay." + field for field in _FIELDS)} FROM {overlay} overlay
-            WHERE {lookup} AND overlay.npi BETWEEN 1000000000 AND 9999999999 OFFSET 0
-        ) overlay ON TRUE {scope_join}"""
-    if initial_dataset_ids is not None and not affected_group_table and not excluded:
+        FROM {_overlay_join(overlay, affected_group_table)}"""
+    if initial_dataset_ids is not None and not affected_group_table and exclude is None and not include_keyable_filter:
         members = _initial_membership(native, schema, editions, initial_dataset_ids)
     else:
         members = named_source_editions.address_source_relations(schema, editions)[2]
@@ -216,7 +234,7 @@ def _raw_sql(
         JOIN LATERAL (SELECT 1 FROM {members} member
             WHERE member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type
                 AND member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE
-        WHERE TRUE {excluded}"""
+        WHERE TRUE {keyable_filter}"""
     return native.candidate_preparation.source_sql(schema, statement)
 
 
@@ -387,6 +405,9 @@ def expand_overlay_shards(select_sql: str, npi_ranges: list[tuple[int, int]]) ->
                 f"{cached_marker} AND overlay.npi >= {low} AND overlay.npi < {high}",
                 1,
             )
+            for alias in ("affected", "npi_context"):
+                lookup = f" {alias}.npi=overlay.npi"
+                shard = shard.replace(lookup, f"{lookup} AND {alias}.npi >= {low} AND {alias}.npi < {high}", 1)
             if context_marker in shard:
                 shard = shard.replace(
                     context_marker,
