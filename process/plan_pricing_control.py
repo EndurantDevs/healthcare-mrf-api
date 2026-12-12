@@ -51,8 +51,11 @@ def initial_delivery(run_id):
     return {"run_id": run_id, "state": "pending"}
 
 
+PRODUCER_FIELDS = ("enqueue_adapter", "queue", "function", "job_id")
+
+
 def _producer_state(current):
-    fields = (DELIVERY_FIELD, "enqueue_adapter", "queue", "function", "job_id")
+    fields = (DELIVERY_FIELD, *PRODUCER_FIELDS)
     producer = func.jsonb_build_object(*(value for name in fields for value in (name, current[name])))
     cancel = func.jsonb_strip_nulls(func.jsonb_build_object(CANCEL_FIELD, current[CANCEL_FIELD]))
     return producer.op("||")(cancel)
@@ -62,11 +65,16 @@ def preserve_delivery(model, metrics):
     """Worker, cancellation and reconciliation writes cannot erase producer state."""
     current = func.coalesce(cast(model.metrics, JSONB), literal({}, type_=JSONB))
     supplied = cast(literal(metrics, type_=JSONB), JSONB)
+    enqueue_identity = func.jsonb_strip_nulls(
+        func.jsonb_build_object(*(value for name in PRODUCER_FIELDS for value in (name, current[name])))
+    )
     return case(
         (
             and_(model.importer.in_(sorted(PRICING_IMPORTERS)), current.has_key(DELIVERY_FIELD)),
             supplied.op("||")(_producer_state(current)),
         ),
+        # Worker repair checks its job hint against the stored run, so a worker write must not erase it.
+        (current.has_key("job_id"), enqueue_identity.op("||")(supplied)),
         else_=supplied,
     )
 

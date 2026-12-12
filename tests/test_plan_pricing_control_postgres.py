@@ -152,3 +152,35 @@ async def test_native_cancel_keeps_current_producer_settlement(pricing_control_d
     stored = await _raw(request["run_id"])
     assert stored["status"] == "canceled"
     assert stored["metrics"][DELIVERY_FIELD] == settled
+
+
+async def test_worker_metrics_keep_enqueue_identity_for_any_importer(pricing_control_db, monkeypatch):
+    """A worker metrics write keeps the producer's job identity that worker repair checks against."""
+
+    async def enqueue(run_by_field):
+        queued_by_field = await _fake_enqueue(run_by_field)
+        queued_by_field["metrics"] = {
+            **queued_by_field["metrics"],
+            "function": "claims_pricing_start",
+            "job_id": "claims_start_" + run_by_field["run_id"],
+        }
+        return queued_by_field
+
+    monkeypatch.setattr(control_imports, "_enqueue_import_start", enqueue)
+    run_id = "claims_identity_run"
+    await control_imports.create_import_run(
+        {"run_id": run_id, "importer": "claims-pricing", "idempotency_key": run_id, "params": {"test_mode": False}}
+    )
+    assert await control_lifecycle.mark_control_run(
+        run_id,
+        status="running",
+        phase_detail="claims-pricing chunks queued",
+        progress_message="chunks queued",
+        metrics={"total_chunks": 3, "queue": "arq:ClaimsPricingWorker"},
+    )
+
+    metrics = (await _raw(run_id))["metrics"]
+    assert metrics["job_id"] == "claims_start_" + run_id
+    assert metrics["function"] == "claims_pricing_start"
+    assert metrics["total_chunks"] == 3
+    assert metrics["queue"] == "arq:ClaimsPricingWorker"
