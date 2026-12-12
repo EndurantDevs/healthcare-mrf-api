@@ -145,6 +145,20 @@ def _affected_npis_cte(schema, affected_group_table):
     )
 
 
+def _initial_membership(native, schema, editions, dataset_ids):
+    """Limit the indexed lookup to the pinned datasets, including the legacy relation."""
+    if editions is None:
+        editions = named_source_editions._ADDRESS_EDITIONS.get()
+    members = named_source_editions.source_relation_sql(
+        schema,
+        "provider_directory_dataset_resource",
+        tuple(edition for edition in editions if edition.dataset_id in dataset_ids),
+        columns=("dataset_id", "resource_type", "resource_id"),
+    )
+    selected = f"member.dataset_id=ANY({native._string_array_literal(dataset_ids)})" if dataset_ids else "FALSE"
+    return f"(SELECT dataset_id,resource_type,resource_id FROM {members} member WHERE {selected})"
+
+
 def _raw_sql(
     native,
     schema,
@@ -154,11 +168,11 @@ def _raw_sql(
     affected_group_table=None,
     exclude=None,
     include_keyable_filter=False,
+    initial_dataset_ids=None,
 ):
     overlay = storage_relation(schema, native.candidate_preparation.table_name("provider_directory_address_overlay"))
     preparation = native.candidate_preparation
     editions = preparation._NAMED_EDITIONS.get() if preparation.current() is not None else None
-    _sources, _datasets, members = named_source_editions.address_source_relations(schema, editions)
     active = _ACTIVE.get()
     selected = (
         _selected_scope(native, active.scope_relation, source_ids, run_id)
@@ -192,7 +206,13 @@ def _raw_sql(
         FROM {driving} JOIN LATERAL (
             SELECT {",".join("overlay." + field for field in _FIELDS)} FROM {overlay} overlay
             WHERE {lookup} AND overlay.npi BETWEEN 1000000000 AND 9999999999 OFFSET 0
-        ) overlay ON TRUE {scope_join}
+        ) overlay ON TRUE {scope_join}"""
+    if initial_dataset_ids is not None and not affected_group_table and not excluded:
+        members = _initial_membership(native, schema, editions, initial_dataset_ids)
+    else:
+        members = named_source_editions.address_source_relations(schema, editions)[2]
+    # Keep lookups correlated. A bulk join can reconstruct every resource in a compact edition.
+    statement += f"""
         JOIN LATERAL (SELECT 1 FROM {members} member
             WHERE member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type
                 AND member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE
@@ -253,7 +273,15 @@ async def scoped_projection(native, schema, stage_table, available, *, source_id
             await native.db.status(f"CREATE UNLOGGED TABLE {scope_relation} AS {selected_scope}")
             projection.created_relations.append(scope_relation)
             await native.db.status(f"ANALYZE {scope_relation}")
-            selected = _raw_sql(native, schema, source_ids=source_ids, run_id=run_id)
+            dataset_ids = None
+            if source_ids or run_id:
+                # Resolve siblings and run filters against the same pinned scope used by the projection.
+                scope = _selected_scope(native, scope_relation, source_ids, run_id)
+                dataset_ids = await native.db.scalar(
+                    f"SELECT ARRAY(SELECT DISTINCT dataset_id FROM ({scope}) selected "
+                    "WHERE dataset_id IS NOT NULL ORDER BY dataset_id)"
+                )
+            selected = _raw_sql(native, schema, source_ids=source_ids, run_id=run_id, initial_dataset_ids=dataset_ids)
             key = lookup_key_sql([f"projected.{field}" for field in _RAW_FIELDS])
             await native.db.status(
                 f"CREATE UNLOGGED TABLE {relation} AS SELECT projected.*,{key} AS address_lookup_key FROM ({selected}) projected"

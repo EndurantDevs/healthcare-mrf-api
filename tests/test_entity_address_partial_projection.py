@@ -56,12 +56,74 @@ async def test_partial_projection_rolls_back_create_and_cleans_cancelled_consume
                 assert declined is None
 
 
-def test_projection_plan_drives_existing_scope_and_membership_indexes():
-    statement = projection._raw_sql(native, "sample", source_ids=["selected"], run_id="run-a")
+@pytest.mark.parametrize("dataset_ids", [None, ["dataset-a"]])
+def test_projection_plan_drives_existing_scope_and_membership_indexes(dataset_ids):
+    statement = projection._raw_sql(
+        native, "sample", source_ids=["selected"], run_id="run-a", initial_dataset_ids=dataset_ids
+    )
     assert "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id" in statement
-    assert "OFFSET 0" in statement and "LIMIT 1" in statement
+    assert "OFFSET 0" in statement and "JOIN LATERAL (SELECT 1 FROM" in statement
+    assert "member.dataset_id=scope.dataset_id AND member.resource_type=overlay.resource_type" in statement
+    assert "member.resource_id=overlay.resource_id LIMIT 1) membership ON TRUE" in statement
     assert "SELECT overlay.*" not in statement and "npi_address" not in statement
     assert "HAVING count(*)=1" in statement
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_initial_membership_limits_only_resource_branches(prepared):
+    from process import provider_directory_named_edition as editions
+
+    named_editions = tuple(
+        SimpleNamespace(catalog_schema="sample", schema_name=schema, dataset_id=dataset)
+        for schema, dataset in (("chosen", "dataset-a"), ("unrelated", "dataset-b"))
+    )
+    with editions.address_editions(() if prepared else named_editions):
+        selected = projection._initial_membership(
+            native, "sample", named_editions if prepared else None, ["dataset-a", "legacy"]
+        )
+    assert '"chosen"."provider_directory_dataset_resource"' in selected
+    assert '"unrelated"' not in selected and "payload_json" not in selected
+    assert '"sample"."provider_directory_dataset_resource"' in selected
+    assert "dataset_id NOT IN ('dataset-a')" in selected
+    assert "member.dataset_id=ANY(ARRAY['dataset-a', 'legacy']" in selected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("desired", [False, True])
+async def test_initial_membership_keeps_every_location_once(monkeypatch, desired):
+    async with projection_database(monkeypatch, desired=desired) as (database, schema):
+        overlay = native.candidate_preparation.table_name("provider_directory_address_overlay")
+        original = projection._initial_membership
+        pinned_ids = []
+
+        def capture_pins(builder, catalog, editions, dataset_ids):
+            pinned_ids.append(dataset_ids)
+            return original(builder, catalog, editions, dataset_ids)
+
+        monkeypatch.setattr(projection, "_initial_membership", capture_pins)
+        # Preserve duplicate overlay rows without multiplying them by duplicate memberships.
+        await database.status(
+            f'INSERT INTO "{schema}".{overlay} SELECT * FROM "{schema}".{overlay} WHERE resource_id=\'one\''
+        )
+        await database.status(
+            f'INSERT INTO "{schema}".provider_directory_dataset_resource VALUES '
+            "('dataset-a','PractitionerRole','one'),('dataset-b','PractitionerRole','missing'),"
+            "('dataset-a','Location','missing')"
+        )
+        for source_ids, run, expected in (
+            (["selected"], "run-a", ["one", "one", "two"]),
+            (["selected"], "absent", []),
+            (None, "run-b", ["four", "three"]),
+            (["selected", "other"], None, ["four", "one", "one", "three", "two"]),
+        ):
+            async with projection.scoped_projection(
+                native, schema, "multiple_run", AVAILABLE, source_ids=source_ids, run_id=run
+            ) as relation:
+                assert (
+                    await database.scalar(f"SELECT ARRAY(SELECT resource_id FROM {relation} ORDER BY resource_id)")
+                    == expected
+                )
+        assert pinned_ids == [["dataset-a"], [], ["dataset-b"], ["dataset-a", "dataset-b"]]
 
 
 @pytest.mark.asyncio
