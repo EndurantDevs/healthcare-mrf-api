@@ -10,6 +10,12 @@ from tests.claims_pricing_contract_fakes import RecordingRedis
 claims_pricing = importlib.import_module("process.claims_pricing")
 
 
+@pytest.fixture(autouse=True)
+def run_still_active(monkeypatch):
+    # The finalize wait reads the control row; these contracts run without a database.
+    monkeypatch.setattr(claims_pricing, "has_control_run_ended", AsyncMock(return_value=False))
+
+
 @pytest.mark.asyncio
 async def test_start_requires_arq_redis_context():
     with pytest.raises(RuntimeError, match="redis context"):

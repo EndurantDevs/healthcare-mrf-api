@@ -8,7 +8,7 @@ import os
 from copy import deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select, text, update
@@ -38,6 +38,7 @@ from tests.test_provider_directory_source_worker_launch import secret_selection 
 from tests.test_provider_directory_source_worker_launch import source_runtime_mount as source_runtime_mount
 
 claims_pricing = importlib.import_module("process.claims_pricing")
+drug_claims = importlib.import_module("process.drug_claims")
 pharmacy_license = importlib.import_module("process.pharmacy_license")
 
 pytestmark = [
@@ -515,6 +516,66 @@ async def test_pharmacy_license_setup_failure_fails_the_run(monkeypatch):
         await _assert_start_failure_recorded(
             "run_pharmacy_start", "pharmacy-license failed", "license schema is missing"
         )
+    finally:
+        await _drop_import_run_schema()
+
+
+def _claims_finalize_wait(importer: str, run_id: str):
+    redis = SimpleNamespace(get=AsyncMock(return_value=None))
+    if importer == "claims-pricing":
+        spec = claims_pricing._ClaimsFinalizeSpec("import-a", run_id, False, "mrf", "stage", 2)
+        return claims_pricing._wait_for_claims_finalize_turn(redis, spec)
+    request = drug_claims.DrugClaimsFinalizeRequest(False, "import-a", run_id, "stage", "mrf", redis, {}, 2)
+    return drug_claims._await_drug_claims_finalize_permission(request)
+
+
+@pytest.mark.parametrize("importer", ["claims-pricing", "drug-claims"])
+async def test_claims_chunk_failure_fails_the_run_and_stops_finalize(monkeypatch, tmp_path, importer):
+    """A raising chunk fails its run; finalize stops waiting and cannot reopen it as finalizing."""
+    module = claims_pricing if importer == "claims-pricing" else drug_claims
+    await _reset_import_run_schema()
+    try:
+        monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "0")
+        monkeypatch.setattr(control_lifecycle, "write_live_progress", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+        monkeypatch.setattr(module, "ensure_database", AsyncMock(side_effect=LookupError("staging table is gone")))
+        live_progress = Mock()
+        monkeypatch.setattr(module, "enqueue_live_progress", live_progress)
+        started_at = control_imports.utc_now()
+        await db.execute(
+            control_imports.insert(ImportRun).values(
+                run_id="run_claims_chunk",
+                engine=control_imports.ENGINE_NAME,
+                importer=importer,
+                family="pricing",
+                status="running",
+                phase_detail=f"{importer} chunks running",
+                params={},
+                created_at=started_at,
+                heartbeat_at=started_at,
+                started_at=started_at,
+                progress={"unit": "chunks", "total": 2, "done": 1, "pct": 50, "message": "running"},
+            )
+        )
+        chunk_path = tmp_path / "chunk.csv"
+        chunk_path.write_text("header\n")
+        chunk_by_field = {"dataset_key": "provider_drug", "chunk_id": "c1", "chunk_path": str(chunk_path)}
+
+        with pytest.raises(LookupError):
+            await getattr(module, f"{importer.replace('-', '_')}_process_chunk")(
+                {}, {**chunk_by_field, "run_id": "run_claims_chunk"}
+            )
+        marked = await mark_control_run(
+            "run_claims_chunk", status="finalizing", phase_detail="finalizing", progress_message="finalizing"
+        )
+        finalize_response = await _claims_finalize_wait(importer, "run_claims_chunk")
+
+        stored_run = (await db.execute(select(ImportRun).where(ImportRun.run_id == "run_claims_chunk"))).scalar_one()
+        assert (stored_run.status, stored_run.phase_detail) == ("failed", f"{importer} chunk failed")
+        assert stored_run.error == {"code": "import_failed", "message": "staging table is gone"}
+        assert not marked
+        assert finalize_response["run_ended"] is True
+        live_progress.assert_not_called()
     finally:
         await _drop_import_run_schema()
 

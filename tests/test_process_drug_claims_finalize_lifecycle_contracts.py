@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-
 MODULE_PATH = Path(__file__).resolve().parents[1] / "process" / "drug_claims.py"
 MODULE_SPEC = spec_from_file_location(
     "drug_claims_finalize_lifecycle_contracts",
@@ -19,6 +18,12 @@ drug_claims = module_from_spec(MODULE_SPEC)
 assert MODULE_SPEC and MODULE_SPEC.loader
 sys.modules["drug_claims_finalize_lifecycle_contracts"] = drug_claims
 MODULE_SPEC.loader.exec_module(drug_claims)
+
+
+@pytest.fixture(autouse=True)
+def run_still_active(monkeypatch):
+    # The finalize wait reads the control row; these contracts run without a database.
+    monkeypatch.setattr(drug_claims, "has_control_run_ended", AsyncMock(return_value=False))
 
 
 def _finalize_request(redis=None, manifest=None) -> object:
@@ -105,9 +110,7 @@ def test_finalize_manifest_rejects_empty_and_partial_source_handoffs(
         ),
     )
     with pytest.raises(RuntimeError, match="nonempty chunk manifest"):
-        drug_claims._validate_drug_claims_finalize_manifest(
-            _finalize_request()
-        )
+        drug_claims._validate_drug_claims_finalize_manifest(_finalize_request())
 
     partial_request = _finalize_request(
         manifest={
@@ -116,12 +119,8 @@ def test_finalize_manifest_rejects_empty_and_partial_source_handoffs(
             "stage_suffix": "stage-one",
             "total_chunks": 1,
             "sources": {
-                "provider_drug": [
-                    {"url": "https://files.invalid/provider.csv"}
-                ],
-                "drug_spending": [
-                    {"url": "https://files.invalid/spending.csv"}
-                ],
+                "provider_drug": [{"url": "https://files.invalid/provider.csv"}],
+                "drug_spending": [{"url": "https://files.invalid/spending.csv"}],
             },
             "chunks": [
                 {
@@ -132,26 +131,20 @@ def test_finalize_manifest_rejects_empty_and_partial_source_handoffs(
         }
     )
     with pytest.raises(RuntimeError, match="drug_spending:0"):
-        drug_claims._validate_drug_claims_finalize_manifest(
-            partial_request
-        )
+        drug_claims._validate_drug_claims_finalize_manifest(partial_request)
 
 
 @pytest.mark.asyncio
 async def test_finalize_permission_retry_and_idempotency(monkeypatch):
     already_redis = SimpleNamespace(get=AsyncMock(return_value=b"1"))
-    assert await drug_claims._await_drug_claims_finalize_permission(
-        _finalize_request(already_redis)
-    ) == {
+    assert await drug_claims._await_drug_claims_finalize_permission(_finalize_request(already_redis)) == {
         "ok": True,
         "already_finalized": True,
         "run_id": "run-one",
         "import_id": "import-one",
     }
     with pytest.raises(RuntimeError, match="redis context"):
-        await drug_claims._await_drug_claims_finalize_permission(
-            _finalize_request(None)
-        )
+        await drug_claims._await_drug_claims_finalize_permission(_finalize_request(None))
 
     waiting_redis = SimpleNamespace(get=AsyncMock(return_value=None))
     monkeypatch.setattr(
@@ -160,9 +153,7 @@ async def test_finalize_permission_retry_and_idempotency(monkeypatch):
         AsyncMock(return_value=(2, 1)),
     )
     with pytest.raises(drug_claims.Retry):
-        await drug_claims._await_drug_claims_finalize_permission(
-            _finalize_request(waiting_redis)
-        )
+        await drug_claims._await_drug_claims_finalize_permission(_finalize_request(waiting_redis))
 
     monkeypatch.setattr(
         drug_claims,
@@ -175,9 +166,7 @@ async def test_finalize_permission_retry_and_idempotency(monkeypatch):
         AsyncMock(return_value=False),
     )
     with pytest.raises(drug_claims.Retry):
-        await drug_claims._await_drug_claims_finalize_permission(
-            _finalize_request(waiting_redis)
-        )
+        await drug_claims._await_drug_claims_finalize_permission(_finalize_request(waiting_redis))
 
 
 @pytest.mark.asyncio
@@ -196,9 +185,7 @@ async def test_finalize_permission_marks_finalizing(monkeypatch):
     )
     monkeypatch.setattr(drug_claims, "mark_control_run", mark_control)
 
-    assert await drug_claims._await_drug_claims_finalize_permission(
-        _finalize_request(redis)
-    ) is None
+    assert await drug_claims._await_drug_claims_finalize_permission(_finalize_request(redis)) is None
     assert mark_control.await_args.kwargs["progress"]["pct"] == 99
 
 
@@ -206,9 +193,7 @@ async def test_finalize_permission_marks_finalizing(monkeypatch):
 async def test_finalize_permission_releases_lock_when_status_update_fails(
     monkeypatch,
 ):
-    request = _finalize_request(
-        SimpleNamespace(get=AsyncMock(return_value=None))
-    )
+    request = _finalize_request(SimpleNamespace(get=AsyncMock(return_value=None)))
     release_lock = AsyncMock()
     monkeypatch.setattr(
         drug_claims,
