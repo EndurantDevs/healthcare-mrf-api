@@ -275,6 +275,20 @@ def test_partial_groups_require_an_available_provider_directory_source(sources):
         native._prepare_partial_affected_groups_sql("data", "affected", sources, source_ids=["selected"])
 
 
+def test_partial_groups_read_cached_inputs_without_member_lookup():
+    """Affected groups read the projection as built; the build already kept member rows only."""
+    native = importlib.import_module("process.entity_address_unified")
+    active = batch.projection._Projection('"data"."inputs"', '"data"."scope"', '"data"."context"', ("selected",), "run")
+    token = batch.projection._ACTIVE.set(active)
+    try:
+        current = batch.projection.group_input_sql(native, "data")
+        groups = batch.prepare_partial_groups_sql(native, "data", "affected", [current], source_ids=["selected"])
+    finally:
+        batch.projection._ACTIVE.reset(token)
+    assert 'FROM "data"."inputs" AS overlay' in groups
+    assert "provider_directory_dataset_resource" not in groups and "LATERAL" not in groups
+
+
 def test_current_group_wrapper_preserves_entity_and_address_admission():
     """The ordinary wrapper keeps SQL fallback and filters incomplete source rows."""
     native = importlib.import_module("process.entity_address_unified")
