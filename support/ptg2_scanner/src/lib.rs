@@ -148,6 +148,7 @@ mod python_api {
     include!("python_custom_import_graph_projection.rs");
     include!("python_registry.rs");
     include!("python_entity_address_rows.rs");
+    include!("python_payer_evidence.rs");
     include!("python_provider_directory_rows.rs");
     include!("python_provider_directory_proof.rs");
     include!("python_address_batch.rs");
@@ -807,6 +808,7 @@ mod python_api {
         m.add_function(wrap_pyfunction!(canonicalize_location_batch, m)?)?;
         m.add_function(wrap_pyfunction!(canonicalize_contact_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_entity_address_rows, m)?)?;
+        m.add_function(wrap_pyfunction!(prepare_payer_evidence_v1, m)?)?;
         m.add_function(wrap_pyfunction!(entity_address_rows_version, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_provider_directory_rows_v1, m)?)?;
         m.add_function(wrap_pyfunction!(

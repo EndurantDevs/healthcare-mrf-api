@@ -1357,15 +1357,28 @@ def prepare_payer_corroboration_table_sql(
     """
 
 
+@dataclass(frozen=True)
+class PayerObservations:
+    """One eligibility query shared by SQL scoring and native partial preparation."""
+
+    channel: str
+    alias: str
+    ctes: str
+    relations: str
+    filters: str
+    fallback: str
+    parent_fields: tuple[str, str, str]
+
+
 def _fhir_source_clauses_sql(
     db_schema: str,
     *,
     has_source_table: bool,
     has_dataset_table: bool,
     has_eligible_column: bool,
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, tuple[str, str, str]]:
     if not has_source_table:
-        return "", "", "", payer_parent_key_sql("overlay.source_id", "''")
+        return "", "", "", ("overlay.source_id", "''", "NULL::text")
     src_cte = "WITH " + _active_fhir_sources_cte_sql(
         db_schema,
         has_dataset_table=has_dataset_table,
@@ -1380,25 +1393,19 @@ def _fhir_source_clauses_sql(
         "\n       AND (src.published_at IS NULL OR sbest.max_published_at IS NULL "
         "OR src.published_at = sbest.max_published_at)"
     )
-    parent_expr = payer_parent_key_sql(
+    parent_fields = (
         "COALESCE(NULLIF(BTRIM(src.org_name), ''), overlay.source_id)",
         "COALESCE(src.api_base, '')",
+        "NULL::text",
     )
-    return src_cte, source_join, stale_endpoint_filter, parent_expr
+    return src_cte, source_join, stale_endpoint_filter, parent_fields
 
 
-def load_fhir_payer_corroboration_sql(
-    db_schema: str,
-    corrob_table: str,
-    *,
-    config: FhirCorroborationSqlConfig,
-) -> str:
-    """Seed distinct ``(npi, building_key, 'f', parent_key)`` rows from active FHIR overlays."""
+def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> PayerObservations:
+    """Keep endpoint, run and provider selection in the source database."""
     _validate_identifier(db_schema, "db_schema")
-    _validate_identifier(corrob_table, "corrob_table")
     _validate_identifier(config.overlay_table, "overlay_table")
-
-    src_cte, source_join, stale_endpoint_filter, parent_expr = _fhir_source_clauses_sql(
+    src_cte, source_join, stale_endpoint_filter, parent_fields = _fhir_source_clauses_sql(
         db_schema,
         has_source_table=config.has_source_table,
         has_dataset_table=config.has_dataset_table,
@@ -1411,24 +1418,25 @@ def load_fhir_payer_corroboration_sql(
         if config.has_overlay_premise_key
         else "overlay.address_key"
     )
-    bldg_expr = building_key_sql("overlay.first_line", "overlay.postal_code", fallback_uuid)
-    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, "overlay.npi")
-    return f"""{src_cte}
-    INSERT INTO {db_schema}.{corrob_table} (shard, npi, building_key, channel, parent_key)
-    SELECT DISTINCT
-        {_shard_expr("overlay.npi", config.shards)} AS shard,
-        overlay.npi::bigint AS npi,
-        {key} AS building_key,
-        'f'::char(1) AS channel,
-        {parent_expr} AS parent_key
-      FROM {db_schema}.{config.overlay_table} AS overlay
-      {affected_join}
-      {source_join}
-      CROSS JOIN LATERAL (SELECT {bldg_expr} AS building_key) AS computed
-      {alias_join}
-     WHERE overlay.npi IS NOT NULL
-       AND computed.building_key IS NOT NULL{stale_endpoint_filter}{superseded_run_filter};
-    """
+    return PayerObservations(
+        "f",
+        "overlay",
+        src_cte,
+        f"{db_schema}.{config.overlay_table} AS overlay {affected_join} {source_join}",
+        stale_endpoint_filter + superseded_run_filter,
+        fallback_uuid,
+        parent_fields,
+    )
+
+
+def load_fhir_payer_corroboration_sql(
+    db_schema: str,
+    corrob_table: str,
+    *,
+    config: FhirCorroborationSqlConfig,
+) -> str:
+    """Seed distinct pairs from active FHIR overlays."""
+    return insert_payer_observations_sql(db_schema, corrob_table, config, fhir_observations(db_schema, config))
 
 
 def _mrf_registry_clauses_sql(db_schema: str, *, has_registry_tables: bool) -> tuple[str, str, str, str]:
@@ -1464,8 +1472,12 @@ def load_mrf_payer_corroboration_sql(
 
 def mrf_payer_evidence_insert_sql(db_schema: str, corrob_table: str, config: MrfCorroborationSqlConfig) -> str:
     """Assign each marketplace observation to its confirmed clinician and office before payer deduplication."""
+    return insert_payer_observations_sql(db_schema, corrob_table, config, mrf_observations(db_schema, config))
+
+
+def mrf_observations(db_schema: str, config: MrfCorroborationSqlConfig) -> PayerObservations:
+    """Resolve the latest year across all observations, including unaffected providers."""
     _validate_identifier(db_schema, "db_schema")
-    _validate_identifier(corrob_table, "corrob_table")
     reg_cte, issuer_join, org_expr, group_expr = _mrf_registry_clauses_sql(
         db_schema, has_registry_tables=config.has_registry_tables
     )
@@ -1473,27 +1485,46 @@ def mrf_payer_evidence_insert_sql(db_schema: str, corrob_table: str, config: Mrf
     ctes = [cte for cte in (reg_cte, year_cte) if cte]
     cte_sql = ("WITH " + ", ".join(ctes)) if ctes else ""
     year_clause = f"\n      {year_pred}" if year_pred else ""
-    bldg_expr = building_key_sql("m.first_line", "m.postal_code", "m.address_key")
-    parent_expr = payer_parent_key_sql(org_expr, "COALESCE(m.source_url, '')", group_expr)
     affected_join = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "m.npi")
-    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, "m.npi")
-    return f"""{cte_sql}
+    return PayerObservations(
+        "m",
+        "m",
+        cte_sql,
+        f"{db_schema}.mrf_address_evidence AS m {affected_join} {issuer_join} {year_join}",
+        f" AND COALESCE(LOWER(m.type), '') <> 'mail'{year_clause}",
+        "m.address_key",
+        (org_expr, "COALESCE(m.source_url, '')", group_expr),
+    )
+
+
+def insert_payer_observations_sql(db_schema, corrob_table, config, source, *, prepared=None):
+    """Apply the same clinician-scoped aliases and global deduplication to both paths."""
+    _validate_identifier(db_schema, "db_schema")
+    _validate_identifier(corrob_table, "corrob_table")
+    if prepared:
+        _validate_identifier(prepared)
+        ctes, filters = "", ""
+        relations = f"pg_temp.{prepared} AS computed"
+        npi, parent = "computed.npi", "computed.parent_key"
+    else:
+        ctes, filters = source.ctes, source.filters
+        npi = f"{source.alias}.npi"
+        building = building_key_sql(f"{source.alias}.first_line", f"{source.alias}.postal_code", source.fallback)
+        parent = payer_parent_key_sql(*source.parent_fields)
+        relations = f"{source.relations} CROSS JOIN LATERAL (SELECT {building} AS building_key) AS computed"
+    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, npi)
+    return f"""{ctes}
     INSERT INTO {db_schema}.{corrob_table} (shard, npi, building_key, channel, parent_key)
     SELECT DISTINCT
-        {_shard_expr("m.npi", config.shards)} AS shard,
-        m.npi::bigint AS npi,
+        {_shard_expr(npi, config.shards)} AS shard,
+        {npi}::bigint AS npi,
         {key} AS building_key,
-        'm'::char(1) AS channel,
-        {parent_expr} AS parent_key
-      FROM {db_schema}.mrf_address_evidence AS m
-      {affected_join}
-      {issuer_join}
-      {year_join}
-      CROSS JOIN LATERAL (SELECT {bldg_expr} AS building_key) AS computed
+        '{source.channel}'::char(1) AS channel,
+        {parent} AS parent_key
+      FROM {relations}
       {alias_join}
-     WHERE m.npi IS NOT NULL
-       AND computed.building_key IS NOT NULL
-       AND COALESCE(LOWER(m.type), '') <> 'mail'{year_clause};
+     WHERE {npi} IS NOT NULL
+       AND computed.building_key IS NOT NULL{filters};
     """
 
 

@@ -31,6 +31,8 @@ def _configure_database_harness(monkeypatch, sql_events):
     async def scalar(statement, **_params):
         statement_text = str(statement)
         sql_events.append(statement_text)
+        if statement_text.startswith("SELECT ARRAY(SELECT DISTINCT dataset_id FROM"):
+            return ["synthetic-dataset"]
         if "base_address_version IS DISTINCT FROM" in statement_text or (
             "address_alias_v1" in statement_text and "WHERE revoked_at IS NULL" in statement_text
         ):
@@ -464,7 +466,7 @@ async def test_partial_refresh_builds_an_atomic_replacement_stage_without_patchi
 
 @pytest.mark.asyncio
 async def test_partial_refresh_checks_exact_dataset_before_materialization(monkeypatch):
-    _configure_materialization_harness(monkeypatch)
+    sql_events, *_ = _configure_materialization_harness(monkeypatch)
     monkeypatch.setattr(
         entity_address,
         "_provider_directory_partial_replacement_source_selects",
@@ -508,6 +510,7 @@ async def test_partial_refresh_checks_exact_dataset_before_materialization(monke
         expected_dataset_id="synthetic-dataset",
         expected_root_run_id="synthetic-root-run",
     )
+    assert any("member.dataset_id=ANY(ARRAY['synthetic-dataset']" in sql for sql in sql_events)
 
 
 @pytest.mark.asyncio

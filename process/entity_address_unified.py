@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Iterable, Mapping
 
@@ -707,6 +708,7 @@ async def _run_sql_phase(
     message: str | None = None,
     emit_start: bool = False,
     emit_done: bool = False,
+    execute: Callable[[str], Awaitable[int | None]] | None = None,
 ) -> int | None:
     started = time.monotonic()
     progress_by_field = dict(
@@ -723,7 +725,7 @@ async def _run_sql_phase(
     )
     if run_id and emit_start:
         await _emit_sql_progress(context, **progress_by_field)
-    rowcount = await _status_with_entity_address_tuning(statement)
+    rowcount = await (execute or _status_with_entity_address_tuning)(statement)
     elapsed = time.monotonic() - started
     _record_phase_timing(context, phase, elapsed, rowcount)
     if run_id and emit_done:
@@ -7363,17 +7365,7 @@ async def _run_payer_corroboration_phase(
         context_by_key=context,
         run_id=run_id,
     )
-    callbacks = payer_corroboration_phase.PayerCorroborationCallbacks(
-        is_env_enabled=_is_env_enabled,
-        env_int=_env_int,
-        has_table=_has_table,
-        has_table_column=_has_table_column,
-        run_sql_phase=_run_sql_phase,
-        record_phase_timing=_record_phase_timing,
-        default_evidence_shards=DEFAULT_EVIDENCE_SHARDS,
-        default_evidence_concurrency=DEFAULT_EVIDENCE_CONCURRENCY,
-        database=db,
-    )
+    callbacks = payer_corroboration_phase.PayerCorroborationCallbacks.from_native(importlib.import_module(__name__))
     await payer_corroboration_phase.run_payer_corroboration_phase(request, callbacks)
 
 

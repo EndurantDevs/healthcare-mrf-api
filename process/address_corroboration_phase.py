@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from process import address_corroboration_partial as partial_pairs
 from process import address_corroboration_rust_runner as payer_corroboration_rust
 from process import address_corroboration_scoring as payer_corroboration
 from process import entity_address_batch as address_batches
@@ -31,6 +32,21 @@ class PayerCorroborationCallbacks:
     default_evidence_shards: int
     default_evidence_concurrency: int
     database: Any
+
+    @classmethod
+    def from_native(cls, native):
+        """Bind progress, query execution and writer selection to the same host."""
+        return cls(
+            is_env_enabled=native._is_env_enabled,
+            env_int=native._env_int,
+            has_table=native._has_table,
+            has_table_column=native._has_table_column,
+            run_sql_phase=native._run_sql_phase,
+            record_phase_timing=native._record_phase_timing,
+            default_evidence_shards=native.DEFAULT_EVIDENCE_SHARDS,
+            default_evidence_concurrency=native.DEFAULT_EVIDENCE_CONCURRENCY,
+            database=native.db,
+        )
 
 
 @dataclass(frozen=True)
@@ -377,7 +393,7 @@ async def _load_corroboration_pairs(
     runtime: _CorroborationRuntime,
 ) -> None:
     if availability.has_overlay:
-        fhir_config = payer_corroboration.FhirCorroborationSqlConfig(
+        config = payer_corroboration.FhirCorroborationSqlConfig(
             shards=runtime.shards,
             has_source_table=availability.has_source,
             has_dataset_table=availability.has_dataset,
@@ -387,40 +403,36 @@ async def _load_corroboration_pairs(
             overlay_table=availability.overlay_physical,
             alias_table=runtime.alias_table,
         )
-        await callbacks.run_sql_phase(
-            payer_corroboration.load_fhir_payer_corroboration_sql(
-                request.db_schema, runtime.corrob_table, config=fhir_config
-            ),
-            context=request.context_by_key,
-            run_id=request.run_id,
-            phase="entity-address-unified loading fhir payer corroboration",
-            unit="rows",
-            done=0,
-            total=1,
-            message="loading distinct FHIR payer-building pairs",
-            emit_start=True,
-            emit_done=True,
-        )
+        source = payer_corroboration.fhir_observations(request.db_schema, config)
+        await _load_channel(request, callbacks, runtime, config, source)
     if availability.has_mrf_evidence:
-        mrf_config = payer_corroboration.MrfCorroborationSqlConfig(
+        config = payer_corroboration.MrfCorroborationSqlConfig(
             shards=runtime.shards,
             has_registry_tables=availability.has_registry,
             has_year_column=availability.has_mrf_year,
             affected_group_table=request.affected_group_table,
             alias_table=runtime.alias_table,
         )
-        await callbacks.run_sql_phase(
-            payer_corroboration.mrf_payer_evidence_insert_sql(request.db_schema, runtime.corrob_table, mrf_config),
-            context=request.context_by_key,
-            run_id=request.run_id,
-            phase="entity-address-unified loading mrf payer corroboration",
-            unit="rows",
-            done=0,
-            total=1,
-            message="loading distinct ACA MRF payer-building pairs",
-            emit_start=True,
-            emit_done=True,
-        )
+        source = payer_corroboration.mrf_observations(request.db_schema, config)
+        await _load_channel(request, callbacks, runtime, config, source)
+
+
+async def _load_channel(request, callbacks, runtime, config, source):
+    schema, table = request.db_schema, runtime.corrob_table
+    phase, label = ("fhir", "FHIR") if source.channel == "f" else ("mrf", "ACA MRF")
+    await callbacks.run_sql_phase(
+        payer_corroboration.insert_payer_observations_sql(schema, table, config, source),
+        context=request.context_by_key,
+        run_id=request.run_id,
+        phase=f"entity-address-unified loading {phase} payer corroboration",
+        unit="rows",
+        done=0,
+        total=1,
+        message=f"loading distinct {label} payer-building pairs",
+        emit_start=True,
+        emit_done=True,
+        **partial_pairs.phase_options(callbacks, schema, table, config, source),
+    )
 
 
 async def _index_corroboration_pairs(
