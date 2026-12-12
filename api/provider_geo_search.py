@@ -21,8 +21,10 @@ from process.provider_geo_search import (
     LEGACY_SEARCH_COLUMNS,
     RETIRE_LOCK_ID,
     SEARCH_COLUMNS,
+    STATE_INDEX_SUFFIX,
     STATE_TABLE,
     TABLE_NAME_PATTERN,
+    ZIP_INDEX_SUFFIX,
     geo_address_score_column_available,
     geo_entity_type_column_available,
     geo_npi_index_available,
@@ -52,6 +54,8 @@ class ProviderGeoSearch:
     has_entity_type_code: bool = False
     has_address_score: bool = False
     has_npi_index: bool = False
+    has_zip_index: bool = False
+    has_state_index: bool = False
 
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
@@ -72,14 +76,19 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
         layout in (LAYOUT, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
         layout == LAYOUT and has_address_score,
         len(state_record) > 5 and bool(state_record[5]),
+        len(state_record) > 6 and bool(state_record[6]),
+        len(state_record) > 7 and bool(state_record[7]),
     )
 
 
-async def current_provider_geo_search(connection, schema: str, *, include_service_locations: bool):
+async def current_provider_geo_search(
+    connection, schema: str, *, include_service_locations: bool, allow_lagging: bool = False
+):
     """Return the current generation while it matches the published inputs or its replacement is being built.
 
     During a rebuild the previous generation lags the newly published addresses or providers by that one
-    publication. Without a running rebuild a generation that no longer matches is not used (address table).
+    publication. Without a running rebuild a generation that no longer matches is not used (address table),
+    unless allow_lagging: readers with no address-table fallback serve it until the next generation.
     """
     state = storage_relation(schema, STATE_TABLE)
     # The pin comes first and is held for the read's transaction, so no table checked below can be retired before
@@ -100,18 +109,23 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
         return None
     address_sql, npi_sql = input_keys_sql(schema)
     relation = "to_regclass(format('%I.%I', CAST(:schema AS text), s.table_name))"
+    freshness = (
+        f"(s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql})) "
+        f"OR (({address_sql}) IS NOT NULL AND ({npi_sql}) IS NOT NULL AND {_REBUILDING})"
+    )
     current_rows = await connection.all(
         text(
             f"""SELECT s.table_name, s.layout,
                        s.layout IN (:layout, :layout_with_zip, :legacy_layout)
                        AND s.include_service_locations = :include_service_locations
                        AND COALESCE(has_table_privilege({relation}, 'SELECT'), false)
-                       AND ((s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql}))
-                            OR (({address_sql}) IS NOT NULL AND ({npi_sql}) IS NOT NULL AND {_REBUILDING}))
+                       AND ({"TRUE" if allow_lagging else freshness})
                        AS is_servable,
                        {geo_entity_type_column_available(relation)} AS has_entity_type_code,
                        {geo_address_score_column_available(relation)} AS has_address_score,
-                       {geo_npi_index_available(relation)} AS has_npi_index
+                       {geo_npi_index_available(relation)} AS has_npi_index,
+                       {geo_npi_index_available(relation, ZIP_INDEX_SUFFIX)} AS has_zip_index,
+                       {geo_npi_index_available(relation, STATE_INDEX_SUFFIX)} AS has_state_index
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
