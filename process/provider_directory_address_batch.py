@@ -6,10 +6,13 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
 from process import provider_directory_address_overlay_archive as overlay_archive
+from process.ext import address_alias_sql
 from process.ext import address_batch_stage as batches
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE, ADDRESS_FORMAT_VERSION
+from process.provider_directory_address_overlay_components import address_overlay_archive_coordinate_predicate
 
 _ACTIVE = ContextVar("provider_directory_address_batch", default=None)
+_ARCHIVE = ContextVar("provider_directory_address_batch_archive", default=None)
 
 
 def current():
@@ -102,23 +105,62 @@ def key_fields_context(quoted_schema):
     }
 
 
-def component_insert_sql(fhir, context, select_sql):
-    """Write prepared labels during the component INSERT instead of rewriting each row."""
-    relation = current()
-    if relation is None:
-        return f"INSERT INTO {context['stage_ref']} ({context['columns']}) {select_sql};"
-    columns = context["columns"] + ", formatted_address, formatted_address_version, formatted_address_source"
-    fallback = (
-        f"{context['qschema']}.{fhir.ADDRESS_FORMAT_FUNCTION}("
-        + ",".join(f"address_rows.{name}" for name in batches.ADDRESS_FIELDS)
-        + ")"
-    )
-    label = batches.field_sql("address_fields", "formatted_address", fallback)
+@asynccontextmanager
+async def archive_scope(fhir, schema):
+    """Let component INSERTs read the archive; without it the hydrate UPDATEs fill every field as before."""
+    names = (overlay_archive.ARCHIVE_TABLE, address_alias_sql.ADDRESS_ALIAS_TABLE)
+    is_present = all([await fhir._is_table_present(schema, name) for name in names])
+    token = _ARCHIVE.set(tuple(fhir._qt(schema, name) for name in names) if is_present else None)
+    try:
+        yield
+    finally:
+        _ARCHIVE.reset(token)
+
+
+def _archive_parts(columns, expressions):
+    """Copy archive premise keys and coordinates under the hydrate UPDATEs' own rules."""
+    archive_ref, aliases_ref = _ARCHIVE.get()
+    eligible = address_overlay_archive_coordinate_predicate()
+    for axis in ("lat", "long"):
+        expressions[columns.index(axis)] = (
+            f"CASE WHEN {eligible} THEN COALESCE(stage_row.{axis}, archive.{axis}) ELSE stage_row.{axis} END"
+        )
+    columns.append("premise_key")
+    expressions.append("archive.premise_key")
+    # An active alias source takes its target's fields in the alias rewrite, so it reads nothing here.
     return (
-        f"INSERT INTO {context['stage_ref']} ({columns}) SELECT address_rows.*, {label}, "
-        f"{ADDRESS_FORMAT_VERSION}::smallint, '{ADDRESS_FORMAT_SOURCE}'::varchar "
-        f"FROM ({select_sql}) address_rows LEFT JOIN {relation} address_fields "
-        f"ON address_fields.lookup_key={_lookup('address_rows')};"
+        f" LEFT JOIN {archive_ref} archive ON archive.address_key=stage_row.address_key "
+        f"AND archive.merged_into IS NULL AND NOT EXISTS (SELECT FROM {aliases_ref} active "
+        "WHERE active.source_address_key=archive.address_key AND active.revoked_at IS NULL)"
+    )
+
+
+def component_insert_sql(fhir, context, select_sql):
+    """Write prepared labels and archive fields during the component INSERT instead of rewriting each row."""
+    relation = current()
+    if relation is None and _ARCHIVE.get() is None:
+        return f"INSERT INTO {context['stage_ref']} ({context['columns']}) {select_sql};"
+    columns = context["columns"].split(", ")
+    expressions = [f"stage_row.{name}" for name in columns]
+    joins = ""
+    if relation is not None:
+        fallback = (
+            f"{context['qschema']}.{fhir.ADDRESS_FORMAT_FUNCTION}("
+            + ",".join(f"stage_row.{name}" for name in batches.ADDRESS_FIELDS)
+            + ")"
+        )
+        columns += ["formatted_address", "formatted_address_version", "formatted_address_source"]
+        expressions += [
+            batches.field_sql("address_fields", "formatted_address", fallback),
+            f"{ADDRESS_FORMAT_VERSION}::smallint",
+            f"'{ADDRESS_FORMAT_SOURCE}'::varchar",
+        ]
+        joins += f" LEFT JOIN {relation} address_fields ON address_fields.lookup_key={_lookup('stage_row')}"
+    if _ARCHIVE.get() is not None:
+        joins += _archive_parts(columns, expressions)
+    return (
+        f"INSERT INTO {context['stage_ref']} ({', '.join(columns)}) "
+        f"SELECT {', '.join(expressions)} FROM ({select_sql}) stage_row{joins};"
     )
 
 
@@ -220,7 +262,7 @@ async def populate(fhir, schema, stage_table, stage_ref, run_id, source_ids, que
         if set(selected) == set(fhir.ADDRESS_OVERLAY_COMPONENTS)
         else [fhir.ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES[component] for component in selected]
     )
-    async with scope(fhir, schema, run_id, source_ids, selected):
+    async with archive_scope(fhir, schema), scope(fhir, schema, run_id, source_ids, selected):
         copied = await fhir._copy_existing_address_overlay(
             stage_ref,
             fhir._qt(schema, fhir.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
