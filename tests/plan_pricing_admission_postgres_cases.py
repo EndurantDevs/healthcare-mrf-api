@@ -10,6 +10,7 @@ import pytest_asyncio
 from sanic import Sanic
 from sanic.exceptions import SanicException, ServiceUnavailable
 from sqlalchemy import select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql.dml import Insert
 
 from api import control, control_imports
@@ -53,10 +54,12 @@ def _pricing_client():
 
 
 def _race_at_native_insert(monkeypatch):
-    """Both PostgreSQL transactions have observed the slot before either writes."""
+    """Race both inserts, then let the losing transaction retry against a committed slot."""
     both_read = asyncio.Barrier(2)
     original = ConnectionProxy.status
     released = asyncio.Event()
+    admit = policy._admit_in_transaction
+    committed = asyncio.Event()
 
     async def synchronized(connection, statement, **params):
         if isinstance(statement, Insert) and not released.is_set():
@@ -64,7 +67,20 @@ def _race_at_native_insert(monkeypatch):
             released.set()
         return await original(connection, statement, **params)
 
+    async def retry_after_commit(*args, **kwargs):
+        try:
+            result = await admit(*args, **kwargs)
+        except DBAPIError as error:
+            # A serialization failure can arrive before the other commit is visible.
+            if getattr(error.orig, "sqlstate", None) == "40001":
+                await asyncio.wait_for(committed.wait(), 10)
+            raise
+        if result is None:
+            committed.set()
+        return result
+
     monkeypatch.setattr(ConnectionProxy, "status", synchronized)
+    monkeypatch.setattr(policy, "_admit_in_transaction", retry_after_commit)
 
 
 async def test_two_controllers_admit_one_release_and_replay_its_exact_key(pricing_admission_enqueue, monkeypatch):

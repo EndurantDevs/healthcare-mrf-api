@@ -16,6 +16,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Iterator
+from itertools import batched, chain, repeat
 from pathlib import Path, PurePath
 from urllib.parse import unquote, urlparse
 
@@ -1204,22 +1205,53 @@ def _mrf_rows_for_normalized_address(
     return address_row_entry, evidence_rows_by_checksum
 
 
+def _mrf_address_input(row):
+    """Return the exact address fields used for canonicalization, independent of provider and contact."""
+    return (
+        row["first_line"],
+        row["second_line"],
+        row["city_name"],
+        row["state_name"],
+        row["postal_code"],
+        row["country_code"] or "US",
+    )
+
+
 def _canonicalize_mrf_address_keys(normalized_addresses):
     """Compute canonical address UUID keys in one Rust batch for normalized MRF addresses."""
     if not normalized_addresses:
         return []
-    canonical_entries = canonicalize_address_batch(
-        (
-            normalized["first_line"],
-            normalized["second_line"],
-            normalized["city_name"],
-            normalized["state_name"],
-            normalized["postal_code"],
-            normalized["country_code"] or "US",
-        )
-        for normalized in normalized_addresses
-    )
+    canonical_entries = canonicalize_address_batch(_mrf_address_input(row) for row in normalized_addresses)
     return [uuid.UUID(entry["address_key"]) if entry["address_key"] else None for entry in canonical_entries]
+
+
+def _fill_mrf_address_keys(pending_rows):
+    """Share a key only across identical inputs, without collapsing evidence or changing write order."""
+    for batch in batched(pending_rows, 512):
+        rows_by_input = {}
+        for row in batch:
+            rows_by_input.setdefault(_mrf_address_input(row), []).append(row)
+        keys = _canonicalize_mrf_address_keys([rows[0] for rows in rows_by_input.values()])
+        for rows, key in zip(rows_by_input.values(), keys, strict=True):
+            for row in rows:
+                row["address_key"] = key
+
+
+def _prepare_mrf_addresses(addresses, *, defer_address_keys):
+    """Keep contacts aligned with valid addresses, even when the file importer defers key generation."""
+    normalized_addresses = [
+        normalized for address in addresses if (normalized := _normalize_marketplace_address_entry_base(address))
+    ]
+    canonical_contacts = canonicalize_contact_batch(
+        _marketplace_contact_row(normalized) for normalized in normalized_addresses
+    )
+    # Neither checksum uses the UUID. File imports can resolve just the rows that survive deduplication.
+    computed_keys = (
+        repeat(None, len(normalized_addresses))
+        if defer_address_keys
+        else _canonicalize_mrf_address_keys(normalized_addresses)
+    )
+    return zip(normalized_addresses, canonical_contacts, computed_keys, strict=True)
 
 
 def _build_mrf_address_rows(
@@ -1231,6 +1263,7 @@ def _build_mrf_address_rows(
     issuer_lookup=None,
     *,
     include_address_rows=True,
+    defer_address_keys=False,
 ):
     """Build canonical address and evidence rows from one MRF provider record."""
     addresses = provider_record.get("addresses", []) or []
@@ -1245,14 +1278,7 @@ def _build_mrf_address_rows(
     except TypeError, ValueError:
         import_date_value = None
 
-    normalized_addresses = [
-        normalized for address in addresses if (normalized := _normalize_marketplace_address_entry_base(address))
-    ]
-    canonical_contacts = canonicalize_contact_batch(
-        _marketplace_contact_row(normalized) for normalized in normalized_addresses
-    )
-    computed_keys = _canonicalize_mrf_address_keys(normalized_addresses)
-
+    prepared_addresses = _prepare_mrf_addresses(addresses, defer_address_keys=defer_address_keys)
     shared_evidence_value_by_field = {
         "npi": int(provider_record["npi"]),
         "address_type": "practice",
@@ -1262,9 +1288,7 @@ def _build_mrf_address_rows(
         "last_updated_on": last_updated_on,
         "issuer_lookup": issuer_lookup,
     }
-    for normalized_address, canonical_contact, computed_key in zip(
-        normalized_addresses, canonical_contacts, computed_keys, strict=True
-    ):
+    for normalized_address, canonical_contact, computed_key in prepared_addresses:
         address_row_entry, address_evidence_rows_by_checksum = _mrf_rows_for_normalized_address(
             normalized_address,
             canonical_contact,
@@ -2043,6 +2067,21 @@ async def process_provider(ctx, task):
             plan_networks_by_checksum = {}
             mrf_address_obj_dict = {}
             mrf_address_evidence_dict = {}
+
+            async def flush_provider_rows():
+                """Resolve both address projections before starting any write for this batch."""
+                _fill_mrf_address_keys(chain(mrf_address_evidence_dict.values(), mrf_address_obj_dict.values()))
+                await asyncio.gather(
+                    _push_mrf_duplicate_tolerant_rows(list(plan_npi_obj_dict.values()), myplan_npi),
+                    _push_mrf_duplicate_tolerant_rows(list(plan_networks_by_checksum.values()), myplan_networktier),
+                    _push_mrf_address_rows(list(mrf_address_obj_dict.values()), mymrfaddress),
+                    _push_mrf_duplicate_tolerant_rows(list(mrf_address_evidence_dict.values()), mymrfaddressevidence),
+                )
+                plan_npi_obj_dict.clear()
+                plan_networks_by_checksum.clear()
+                mrf_address_obj_dict.clear()
+                mrf_address_evidence_dict.clear()
+
             processed_providers = 0
             try:
                 async for provider_record in ijson.items(afp, "item", use_float=True):
@@ -2189,6 +2228,7 @@ async def process_provider(ctx, task):
                         last_updated_on,
                         issuer_lookup=issuer_lookup,
                         include_address_rows=should_aggregate_addresses_during_ingest,
+                        defer_address_keys=True,
                     )
                     for address_row in address_rows:
                         mrf_address_obj_dict[
@@ -2212,35 +2252,9 @@ async def process_provider(ctx, task):
                         + len(mrf_address_evidence_dict)
                     )
                     if staged_row_count >= provider_flush_rows:
-                        await asyncio.gather(
-                            _push_mrf_duplicate_tolerant_rows(list(plan_npi_obj_dict.values()), myplan_npi),
-                            _push_mrf_duplicate_tolerant_rows(
-                                list(plan_networks_by_checksum.values()), myplan_networktier
-                            ),
-                            _push_mrf_address_rows(list(mrf_address_obj_dict.values()), mymrfaddress),
-                            _push_mrf_duplicate_tolerant_rows(
-                                list(mrf_address_evidence_dict.values()),
-                                mymrfaddressevidence,
-                            ),
-                        )
-                        plan_npi_obj_dict.clear()
-                        plan_networks_by_checksum.clear()
-                        mrf_address_obj_dict.clear()
-                        mrf_address_evidence_dict.clear()
+                        await flush_provider_rows()
 
-                await asyncio.gather(
-                    _push_mrf_duplicate_tolerant_rows(list(plan_npi_obj_dict.values()), myplan_npi),
-                    _push_mrf_duplicate_tolerant_rows(list(plan_networks_by_checksum.values()), myplan_networktier),
-                    _push_mrf_address_rows(list(mrf_address_obj_dict.values()), mymrfaddress),
-                    _push_mrf_duplicate_tolerant_rows(
-                        list(mrf_address_evidence_dict.values()),
-                        mymrfaddressevidence,
-                    ),
-                )
-                plan_npi_obj_dict.clear()
-                plan_networks_by_checksum.clear()
-                mrf_address_obj_dict.clear()
-                mrf_address_evidence_dict.clear()
+                await flush_provider_rows()
 
             except ijson.IncompleteJSONError as exc:
                 await log_error(

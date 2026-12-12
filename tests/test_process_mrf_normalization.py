@@ -286,6 +286,29 @@ def test_build_mrf_address_rows_can_skip_deferred_aggregate_rows():
     assert len(evidence_rows) == 2
 
 
+def test_mrf_key_batch_boundaries(monkeypatch):
+    """Split a single large flush without losing or reordering addresses."""
+    sizes = []
+
+    def canonicalize(rows):
+        entries = list(rows)
+        sizes.append(len(entries))
+        return [{"address_key": f"{int(fields[0]):032x}"} for fields in entries]
+
+    monkeypatch.setattr(process_initial, "canonicalize_address_batch", canonicalize)
+    office_by_field = {
+        "second_line": None,
+        "city_name": "AUSTIN",
+        "state_name": "TX",
+        "postal_code": "78701",
+        "country_code": None,
+    }
+    rows = [{**office_by_field, "first_line": str(index)} for index in range(513)]
+    process_initial._fill_mrf_address_keys(iter(rows))
+    assert sizes == [512, 1]
+    assert [row["address_key"].int for row in rows] == list(range(513))
+
+
 @pytest.mark.asyncio
 async def test_push_mrf_address_rows_skips_aggregate_ingest_by_default(monkeypatch):
     calls = []
