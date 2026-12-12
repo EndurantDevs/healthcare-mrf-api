@@ -5716,18 +5716,12 @@ def _clear_invalid_coordinates_sql(
 ) -> str:
     if coordinate_scope_table:
         return f"""
-        WITH scoped_targets AS MATERIALIZED (
-            SELECT t.ctid AS target_row_id
-              FROM {db_schema}.{coordinate_scope_table} AS scope
-              JOIN {db_schema}.{table_name} AS t
-                ON t.location_key = scope.location_key
-        )
         UPDATE {db_schema}.{table_name} AS t
            SET lat = NULL,
                long = NULL
-          FROM scoped_targets AS scoped
-         WHERE t.ctid = scoped.target_row_id
-           AND {_coordinate_invalid_sql("t")};
+          FROM {db_schema}.{coordinate_scope_table} AS scope
+         WHERE t.location_key = scope.location_key
+           AND ({_coordinate_invalid_sql("t")});
         """
     return f"""
     UPDATE {db_schema}.{table_name} AS t

@@ -1,15 +1,14 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-from contextlib import asynccontextmanager
-from collections.abc import AsyncIterator
 import importlib
 import os
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import pytest
 
 from db.connection import Database
-
 
 entity_address_unified = importlib.import_module("process.entity_address_unified")
 
@@ -183,9 +182,7 @@ async def _prepare_same_provider_fixtures(database: Database, schema_name: str) 
 
 
 async def _archive_snapshot(database: Database, schema_name: str) -> list[tuple]:
-    archive_records = await database.all(
-        f"SELECT * FROM {schema_name}.address_archive_v2 ORDER BY address_key;"
-    )
+    archive_records = await database.all(f"SELECT * FROM {schema_name}.address_archive_v2 ORDER BY address_key;")
     return [tuple(archive_record) for archive_record in archive_records]
 
 
@@ -332,6 +329,35 @@ async def test_partial_archive_coordinate_backfill_excludes_unchanged_live_group
 
 
 @pytest.mark.asyncio
+async def test_partial_coordinate_cleanup_only_clears_invalid_pairs_in_scope():
+    async with _temporary_schema() as (database, schema_name):
+        await _prepare_same_provider_fixtures(database, schema_name)
+        replacement = "entity_address_unified_replacement"
+        await database.status(
+            f"""
+            UPDATE {schema_name}.{replacement}
+               SET lat = CASE WHEN location_key = 'fhir-affected' THEN 91 ELSE 0 END,
+                   long = CASE WHEN location_key = 'fhir-unaffected' THEN 181 ELSE 0 END;
+            """
+        )
+        cleanup = entity_address_unified._clear_invalid_coordinates_sql(
+            schema_name,
+            replacement,
+            coordinate_scope_table="provider_directory_coordinate_scope",
+        )
+        assert await database.status(cleanup) == 1
+        rows = await database.all(f"SELECT location_key, lat, long FROM {schema_name}.{replacement}")
+        assert {key: (latitude, longitude) for key, latitude, longitude in rows} == {
+            "fhir-affected": (None, None),
+            "fhir-unaffected": (0, 181),
+            "nppes-unchanged": (0, 0),
+        }
+        assert await database.status(cleanup) == 0
+        full_cleanup = entity_address_unified._clear_invalid_coordinates_sql(schema_name, replacement)
+        assert await database.status(full_cleanup) == 2
+
+
+@pytest.mark.asyncio
 async def test_partial_same_provider_backfill_uses_unaffected_cross_source_donor():
     """An affected FHIR target may inherit from an unchanged non-FHIR stage row."""
     async with _temporary_schema() as (database, schema_name):
@@ -351,9 +377,7 @@ async def test_partial_same_provider_backfill_uses_unaffected_cross_source_donor
           ORDER BY location_key;
             """
         )
-        rows_by_location = {
-            stage_record[0]: tuple(stage_record[1:]) for stage_record in stage_records
-        }
+        rows_by_location = {stage_record[0]: tuple(stage_record[1:]) for stage_record in stage_records}
 
         assert int(updated_rows or 0) == 1
         assert rows_by_location["fhir-affected"][:2] == (
