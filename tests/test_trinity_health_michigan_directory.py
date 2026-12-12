@@ -14,7 +14,7 @@ from process import trinity_health_michigan_directory_integration as integration
 from process.ext.source_http_proxy import SourceProxyError, SourceProxyUnavailable
 from process.trinity_health_michigan_directory_normalization import normalize, parse_person_name
 
-NPI_A, NPI_B = "1234567893", "1003000126"
+NPI_A, NPI_B, NPI_C, NPI_D = "1234567893", "1003000126", "1234506784", "1357924681"
 SourceError = contract.TrinityHealthMichiganDirectoryError
 MAIN_OFFICE = ("Example Clinic &amp; Lab", ["100 Test St ", "Ste 5", "Exampleville, MI 48000"], "(555) 555-0100")
 NORTH_OFFICE = ("Example North", ["O&#039;Test Rd 7", "Sampleton, MI 48001 1234"], "")
@@ -161,6 +161,8 @@ def test_page_gives_the_clinician_and_every_street_office():
     assert profile.unusable_offices == 2
     assert contract.parse_profile(_page(offices=(NORTH_OFFICE,))).offices[0].phone == "(555) 555-0199"
     assert contract.parse_profile(_page("1000000062")).npi == contract.parse_profile(_page(None)).npi == ""
+    # Placeholders the site prints for clinicians without an NPI pass the check digit.
+    assert contract.parse_profile(_page("1000000020")).npi == contract.parse_profile(_page("1110000050")).npi == ""
     assert contract.parse_profile(_page()[:-20]) is None
     assert contract.parse_profile(b"<html>Checking your browser</html>") is None
 
@@ -271,6 +273,52 @@ async def test_hold_stops_the_source_and_the_retry_reads_only_missing_pages(publ
     async with _acquire(tmp_path, require_retained=True) as (capture, proof):
         assert await _prepare(capture, proof) == resources
     assert publisher.requests == []
+
+
+@pytest.mark.asyncio
+async def test_pages_without_an_npi_are_looked_up_once(publisher, tmp_path, monkeypatch):
+    """Match pages without an NPI or with a placeholder in NPPES, and replay the answer on a retry."""
+    monkeypatch.setattr(capture_module, "_MIN_USED_PERCENT", 50)
+    both_offices = (MAIN_OFFICE, NORTH_OFFICE)
+    publisher.page_by_slug |= {
+        "sam": _page("1000000020", "Sam Sample, PT", (NORTH_OFFICE,)),
+        "jordan": _page(None, "Jordan Split, PA", both_offices),
+        "lee": _page(None, "Lee Partial, MD", both_offices),
+    }
+    # Robin matches; Lee matches at one office only; Jordan matches two different NPIs; Sam matches nothing.
+    npi_by_match = {("robin", "100 Test St"): NPI_C, ("lee", "100 Test St"): NPI_D, ("jordan", "100 Test St"): NPI_C}
+    npi_by_match[("jordan", "O'Test Rd 7")] = NPI_D
+    lookups = []
+
+    async def reference_index(*_arguments):
+        return {}
+
+    def resolve(offices_by_id, entries, _keys, _index):
+        lookups.append(sorted({(slug, fields["ProviderLastName"]) for _office, slug, _state, fields in entries}))
+        resolutions = []
+        for office, slug, _state, _fields in entries:
+            npi = npi_by_match.get((slug, offices_by_id[office]["Address1"]))
+            resolutions.append((office, slug, npi, "tier_1a_address_key" if npi else "unmatched"))
+        return resolutions
+
+    monkeypatch.setattr(capture_module, "load_reference_index_from_db", reference_index)
+    monkeypatch.setattr(capture_module, "resolve_clinicians_from_reference_index", resolve)
+    async with _acquire(tmp_path) as (capture, proof):
+        resources = await _prepare(capture, proof)
+    assert lookups == [[("jordan", "Split"), ("lee", "Partial"), ("robin", "Test"), ("sam", "Sample")]]
+    assert (proof["profiles_npi_resolved"], proof["profiles_without_npi"], proof["practitioners_with_npi"]) == (2, 2, 4)
+    assert proof["npi_resolution_by_tier"] == {"tier_1a_address_key": 4, "unmatched": 2}
+    names_by_id = {
+        resource["id"]: resource["name"][0]["text"]
+        for resource in resources
+        if resource["resourceType"] == "Practitioner"
+    }
+    assert set(names_by_id) == {f"npi-{npi}" for npi in (NPI_A, NPI_B, NPI_C, NPI_D)}
+    assert (names_by_id[f"npi-{NPI_C}"], names_by_id[f"npi-{NPI_D}"]) == ("Robin Test, PT", "Lee Partial, MD")
+
+    async with _acquire(tmp_path, require_retained=True) as (capture, proof):
+        assert await _prepare(capture, proof) == resources
+    assert len(lookups) == 1
 
 
 @pytest.mark.asyncio

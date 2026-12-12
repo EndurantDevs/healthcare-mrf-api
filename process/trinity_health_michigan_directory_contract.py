@@ -37,6 +37,9 @@ _ADDRESS = re.compile(r"<address>(.*?)</address>", re.S)
 _PHONE = re.compile(r'href="tel:([^"]*)"')
 _CITY_LINE = re.compile(r"(.+?),\s*([A-Z]{2})\s+(\d{5})(?:[- ]?\d{4})?")
 _PO_BOX = re.compile(r"P\.?\s*O\.?\s*Box\b", re.I)
+# The site prints numbers such as 1000000020 for clinicians without an NPI. They pass the check
+# digit, but no NPI in NPPES (9.9 million in December 2026) has a digit four times in a row.
+_PLACEHOLDER_NPI = re.compile(r"(\d)\1{3}")
 
 
 class TrinityHealthMichiganDirectoryError(ValueError):
@@ -136,7 +139,7 @@ def parse_profile(document):
         # The clinician's own number can only belong to the one office the page lists.
         offices = [offices[0]._replace(phone=str(record.get("telephone") or "").strip())]
     return Profile(
-        npi if is_valid_npi(npi) else "",
+        npi if is_valid_npi(npi) and not _PLACEHOLDER_NPI.search(npi) else "",
         _text(str(record.get("name") or "")),
         tuple(dict.fromkeys(filter(None, labels))),
         tuple(dict.fromkeys(filter(None, offices))),

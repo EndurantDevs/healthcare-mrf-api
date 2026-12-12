@@ -10,6 +10,7 @@ import re
 import sqlite3
 import ssl
 import tempfile
+from collections import Counter
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import NamedTuple
@@ -20,7 +21,13 @@ import aiohttp
 from process.delta_dental_directory_http import _retry_boundary
 from process.delta_dental_directory_worker import FinderAdmission
 from process.ext.source_http_proxy import SourceProxyError, SourceProxyUnavailable
+from process.medical_directory_npi_resolution import (
+    compute_office_address_keys,
+    load_reference_index_from_db,
+    resolve_clinicians_from_reference_index,
+)
 from process.provider_directory_generic_source_policy import source_transaction as candidate_write_scope
+from process.provider_roster_directory_normalization import _id
 from process.ptg_parts.artifacts import PTG2ArtifactStore
 from process.trinity_health_michigan_directory_contract import (
     ADAPTER_ID,
@@ -41,7 +48,7 @@ from process.trinity_health_michigan_directory_contract import (
     provider_url,
     require,
 )
-from process.trinity_health_michigan_directory_normalization import normalize
+from process.trinity_health_michigan_directory_normalization import normalize, parse_person_name
 from process.vsp_directory_store import _directory
 
 __all__ = [
@@ -179,6 +186,10 @@ class TrinityHealthMichiganCapture:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS pages (slug TEXT PRIMARY KEY, is_read INTEGER NOT NULL DEFAULT 0, body BLOB)"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS npi_resolutions "
+                "(slug TEXT NOT NULL, office TEXT NOT NULL, npi TEXT, tier TEXT NOT NULL, PRIMARY KEY (slug, office))"
+            )
 
     def iter_resources(self):
         """Stream the resources built from the retained pages."""
@@ -223,11 +234,24 @@ class TrinityHealthMichiganCapture:
                 await progress({f"{PREFIX}_{name}": count for name, count in self.counts().items()})
 
     async def profiles(self):
-        """Parse the retained pages in a stable order."""
-        bodies = self._connection.execute("SELECT body FROM pages WHERE body IS NOT NULL ORDER BY slug").fetchall()
-        profiles = await asyncio.to_thread(lambda: [parse_profile(gzip.decompress(body)) for (body,) in bodies])
-        require(all(profiles), "retained_page_invalid")
-        return profiles
+        """Parse the retained pages in a stable order, each with its page slug."""
+        rows = self._connection.execute("SELECT slug, body FROM pages WHERE body IS NOT NULL ORDER BY slug").fetchall()
+        pages = await asyncio.to_thread(lambda: [(slug, parse_profile(gzip.decompress(body))) for slug, body in rows])
+        require(all(profile for _slug, profile in pages), "retained_page_invalid")
+        return pages
+
+    async def npi_resolutions(self, entries, resolve):
+        """Resolve once per acquisition, so a retry rebuilds exactly the same candidate."""
+        rows = self._connection.execute("SELECT slug, office, npi, tier FROM npi_resolutions").fetchall()
+        if not rows and entries:
+            rows = await resolve()
+            with self._connection:
+                self._connection.executemany("INSERT INTO npi_resolutions VALUES (?, ?, ?, ?)", rows)
+        expected_pairs = {(slug, office_id) for office_id, slug, *_entry in entries}
+        require(
+            {(slug, office_id) for slug, office_id, *_row in rows} == expected_pairs, "retained_resolutions_changed"
+        )
+        return rows
 
 
 @asynccontextmanager
@@ -278,11 +302,53 @@ async def acquire_directory(plan, root_run_id, binding, *, cancel_check, progres
         lock.release()
 
 
-async def prepare_capture(_directory_module, capture, proof, *, progress, cancel_check):
+def _resolver_input(pages):
+    """Describe each office of every clinician whose page prints no usable NPI, for the shared NPPES resolver."""
+    offices_by_id, entries = {}, []
+    for slug, profile in pages:
+        if profile.npi or not profile.name:
+            continue
+        name, _credentials = parse_person_name(profile.name)
+        clinician_by_field = {
+            "ProviderLastName": name.get("family", ""),
+            "ProviderFirstName": " ".join(name.get("given", ())),
+            "ProviderSex": "",
+        }
+        for office in profile.offices:
+            office_id = _id("office", *office)
+            fields = ("Address1", "Address2", "City", "State", "Zip", "ContactPhone")
+            values = (office.street, office.suite, office.city, office.state, office.zip_code, office.phone)
+            offices_by_id[office_id] = dict(zip(fields, values, strict=True))
+            entries.append((office_id, slug, office.state, clinician_by_field))
+    return offices_by_id, tuple(entries)
+
+
+async def prepare_capture(directory, capture, proof, *, progress, cancel_check):
     """Build the resources of this edition, or stop when the pages no longer hold what they used to."""
     await cancel_check()
-    profiles = await capture.profiles()
+    pages = await capture.profiles()
+    offices_by_id, entries = _resolver_input(pages)
+
+    async def resolve():
+        """Match each office of these clinicians against NPPES and the served address table."""
+        address_keys = compute_office_address_keys(offices_by_id)
+        index = await load_reference_index_from_db(directory, offices_by_id, entries, address_keys, cancel_check)
+        await cancel_check()
+        resolutions = resolve_clinicians_from_reference_index(offices_by_id, entries, address_keys, index)
+        return [(slug, office_id, npi, tier) for office_id, slug, npi, tier in resolutions]
+
+    resolutions = await capture.npi_resolutions(entries, resolve)
+    npis_by_slug = {}
+    for slug, _office_id, npi, _tier in resolutions:
+        npis_by_slug.setdefault(slug, set()).update(filter(None, [npi]))
+    # Offices without evidence do not contradict a match; two different NPIs for one clinician do.
+    npi_by_slug = {slug: min(npis) for slug, npis in npis_by_slug.items() if len(npis) == 1}
+    listed_npis = {profile.npi for _slug, profile in pages if profile.npi}
+    profiles = [profile._replace(npi=npi_by_slug.get(slug, profile.npi)) for slug, profile in pages]
     capture.resources, facts_by_name = normalize(profiles)
+    facts_by_name["profiles_npi_resolved"] = len(npi_by_slug)
+    facts_by_name["npi_resolved_already_listed"] = sum(npi in listed_npis for npi in npi_by_slug.values())
+    facts_by_name["npi_resolution_by_tier"] = dict(sorted(Counter(resolution[3] for resolution in resolutions).items()))
     office_count = facts_by_name["offices_listed"]
     require(facts_by_name["profiles_used"] * 100 >= len(profiles) * _MIN_USED_PERCENT, "profiles_incomplete")
     require(
