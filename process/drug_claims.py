@@ -45,7 +45,12 @@ from db.prescription_autocomplete_rollup_sql import (
     prescription_autocomplete_source_fingerprint_sql,
 )
 from process.claims_pricing import _find_dataset
-from process.control_lifecycle import ControlRunFailureRecorded, control_run_failure_guard, mark_control_run
+from process.control_lifecycle import (
+    ControlRunFailureRecorded,
+    control_run_failure_guard,
+    has_control_run_ended,
+    mark_control_run,
+)
 from process.entity_address_cutover_contract import wait_for_publication_lock
 from process.ext.utils import (
     download_it_and_save,
@@ -3172,6 +3177,12 @@ async def drug_claims_process_chunk(ctx, task: dict[str, Any] | None = None) -> 
     """Process one validated drug-claims chunk and record progress."""
 
     task = task or {}
+    # arq never reruns a job that raised, so finalize would wait for this chunk forever.
+    async with control_run_failure_guard(str(task.get("run_id") or ""), "drug-claims chunk failed"):
+        return await _process_drug_claims_chunk(ctx, task)
+
+
+async def _process_drug_claims_chunk(ctx, task: dict[str, Any]) -> dict[str, Any]:
     dataset_key = str(task.get("dataset_key") or "")
     chunk_id = str(task.get("chunk_id") or "")
     chunk_path = str(task.get("chunk_path") or "")
@@ -3277,6 +3288,8 @@ async def _await_drug_claims_finalize_permission(
             "run_id": request.run_id,
             "import_id": request.import_id,
         }
+    if await has_control_run_ended(request.run_id):
+        return {"ok": False, "run_ended": True, "run_id": request.run_id, "import_id": request.import_id}
     total_chunks, done_chunks = await _get_run_progress(
         request.redis,
         request.run_id,

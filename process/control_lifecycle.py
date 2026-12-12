@@ -20,7 +20,7 @@ import redis
 from arq.worker import Retry as ArqRetry
 from redis.backoff import NoBackoff
 from redis.retry import Retry
-from sqlalchemy import func, or_, text, update
+from sqlalchemy import func, or_, select, text, update
 
 from db.models import ImportRun, db
 from process.control_cancel import ImportCancelledError, _where_control_attempt, _where_newer_control_attempt_claim
@@ -881,6 +881,16 @@ async def control_run_failure_guard(run_id: str, phase_detail: str) -> AsyncIter
         raise failure from exc
 
 
+async def has_control_run_ended(run_id: str) -> bool:
+    """Tell a job that waits on the run's other tasks that the run is already over."""
+    ended = select(ImportRun.run_id).where(
+        ImportRun.run_id == run_id,
+        ImportRun.status.in_(sorted(_TERMINAL_STATUSES)),
+    )
+    # Read through the control writes' base-database path, which ensure_database(test_mode) does not move.
+    return await _execute_control_run_update(ended) == 1
+
+
 async def _flush_terminal_status_events(run_id: str) -> None:
     timeout = float(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS", "2.25"))
     if timeout <= 0:
@@ -1123,6 +1133,9 @@ async def mark_control_run(
             )
             if status in {"succeeded", "failed", "dead_letter"}:
                 stmt = stmt.where(ImportRun.status != "canceling")
+        else:
+            # A later phase mark such as finalizing never reopens an ended run.
+            stmt = stmt.where(ImportRun.status.notin_(sorted(_TERMINAL_STATUSES)))
         if status == "running" and attempt_id and attempt_started_at:
             stmt = _where_newer_control_attempt_claim(
                 stmt,

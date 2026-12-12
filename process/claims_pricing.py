@@ -42,7 +42,12 @@ from db.models import (
     PricingProviderProcedureCostProfile,
     PricingProviderProcedureLocation,
 )
-from process.control_lifecycle import ControlRunFailureRecorded, control_run_failure_guard, mark_control_run
+from process.control_lifecycle import (
+    ControlRunFailureRecorded,
+    control_run_failure_guard,
+    has_control_run_ended,
+    mark_control_run,
+)
 from process.ext.utils import (
     download_it_and_save,
     ensure_database,
@@ -2955,14 +2960,16 @@ async def claims_pricing_process_chunk(ctx, task: dict[str, Any] | None = None) 
     """Process one validated claims-pricing chunk and record progress."""
 
     chunk_spec = _claims_chunk_spec(task or {})
-    if not chunk_spec.dataset_key or not chunk_spec.chunk_id or not chunk_spec.chunk_path:
-        raise RuntimeError("Chunk payload is missing required fields: dataset_key/chunk_id/chunk_path.")
-    if not Path(chunk_spec.chunk_path).exists():
-        raise RuntimeError(f"Chunk file does not exist: {chunk_spec.chunk_path}")
-    await _load_claims_chunk(chunk_spec)
-    redis = ctx.get("redis")
-    if redis is not None and chunk_spec.run_id:
-        await _record_claims_chunk_complete(redis, chunk_spec)
+    # arq never reruns a job that raised, so finalize would wait for this chunk forever.
+    async with control_run_failure_guard(chunk_spec.run_id, "claims-pricing chunk failed"):
+        if not chunk_spec.dataset_key or not chunk_spec.chunk_id or not chunk_spec.chunk_path:
+            raise RuntimeError("Chunk payload is missing required fields: dataset_key/chunk_id/chunk_path.")
+        if not Path(chunk_spec.chunk_path).exists():
+            raise RuntimeError(f"Chunk file does not exist: {chunk_spec.chunk_path}")
+        await _load_claims_chunk(chunk_spec)
+        redis = ctx.get("redis")
+        if redis is not None and chunk_spec.run_id:
+            await _record_claims_chunk_complete(redis, chunk_spec)
     return {
         "ok": True,
         "chunk_id": chunk_spec.chunk_id,
@@ -3028,6 +3035,8 @@ async def _wait_for_claims_finalize_turn(
             "run_id": finalize_spec.run_id,
             "import_id": finalize_spec.import_id,
         }
+    if await has_control_run_ended(finalize_spec.run_id):
+        return {"ok": False, "run_ended": True, "run_id": finalize_spec.run_id, "import_id": finalize_spec.import_id}
     total_chunks, done_chunks = await _get_run_progress(
         redis,
         finalize_spec.run_id,
