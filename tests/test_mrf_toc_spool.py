@@ -6,11 +6,13 @@ import asyncio
 import datetime as dt
 import gzip
 import json
+import sqlite3
 import sys
+from contextlib import closing
 
 import pytest
 
-from process.mrf_toc_spool import DecodedTocBudget, IncompleteToc, open_toc_spool, open_toc_store
+from process.mrf_toc_spool import DecodedTocBudget, IncompleteToc, TocSpool, open_toc_spool, open_toc_store
 from process.ptg_parts.source_jobs import parse_toc_catalog_entries
 
 URL = "https://catalog.example.test/index.json"
@@ -185,6 +187,58 @@ async def test_large_healthsparq_plan_array_cannot_bypass_row_budget(tmp_path):
         ) as spool:
             unexpected_files = [entry async for entry in spool.healthsparq_files()]
             assert unexpected_files
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_file_plans_fit_bounded_spool(tmp_path):
+    """Keep ordered duplicates without storing a second copy of each file plan."""
+    plans = [{"planId": str(index % 100), "planName": "x" * 250} for index in range(1000)]
+    files = [{"filePath": "rates.json", "reportingPlans": plans}]
+    async with open_toc_spool(
+        _Reader(_body({"files": files}), chunk_size=4096),
+        URL,
+        max_bytes=500_000,
+        row_bytes=2 * 1024**2,
+        spool_bytes=5 * 1024**2,
+        temporary_parent=tmp_path,
+    ) as spool:
+        assert [row async for row in spool.healthsparq_files()] == files
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["budget", "adapter", "cancel"])
+async def test_spool_releases_interrupted_readers(tmp_path, monkeypatch, failure):
+    """A retained reader can keep SQLite locked after the connection closes."""
+    close = TocSpool.close
+    release_checks = []
+
+    def check_release(spool):
+        close(spool)
+        with closing(sqlite3.connect(spool.directory / "catalog.sqlite", timeout=0)) as probe:
+            probe.execute("BEGIN EXCLUSIVE")
+            release_checks.append(probe.in_transaction)
+
+    monkeypatch.setattr(TocSpool, "close", check_release)
+    plans = [{"planId": str(index)} for index in range(100)]
+    files = [{"filePath": f"{index}.json", "reportingPlans": plans} for index in range(3)]
+    error = asyncio.CancelledError if failure == "cancel" else IncompleteToc
+    message = {"budget": "file plan metadata", "adapter": "adapter failed", "cancel": "canceled"}[failure]
+    with pytest.raises(error, match=message):
+        async with open_toc_spool(
+            _Reader(_body({"files": files})),
+            URL,
+            max_bytes=20_000,
+            row_bytes=3000 if failure == "budget" else 500_000,
+            spool_bytes=32 * 1024**2,
+            temporary_parent=tmp_path,
+        ) as spool:
+            async for _ in spool.healthsparq_files():
+                if failure == "budget":
+                    pytest.fail("oversized plan list was accepted")
+                raise error(message)
+    assert release_checks == [True]
     assert not list(tmp_path.iterdir())
 
 
