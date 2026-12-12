@@ -1837,7 +1837,7 @@ async def test_entity_shared_batch_direct_completion_protocol(monkeypatch, activ
 
 
 async def _seed_overlay_archive_stage(schema, stage_table, directory):
-    """Stage three made-up offices: a new address, a copy keyed by an older ruleset, and a junk state."""
+    """Stage made-up offices: new, older-ruleset copy, junk state, and a copy sharing the key of a new office."""
     stage_ref = f"{schema}.{stage_table}"
     await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
     await db.status(directory.provider_directory_address_overlay_table_sql(schema, stage_table))
@@ -1856,7 +1856,13 @@ async def _seed_overlay_archive_stage(schema, stage_table, directory):
              '520 Overlay Archive Way', NULL, 'Austin', 'TX', 'TX', '78702', 'US'),
             ('office-junk-state', 'source-b', 'Location', 'location-3', 1000000003,
              '00000000-0000-4000-8000-00000000000b',
-             '630 Overlay Archive Way', NULL, 'Austin', 'ZZ', NULL, '78703', 'US');
+             '630 Overlay Archive Way', NULL, 'Austin', 'ZZ', NULL, '78703', 'US'),
+            ('office-shared-key-copy', 'source-b', 'Location', 'location-4', 1000000004,
+             {schema}.addr_key_v1('740 Overlay Archive Way', NULL, 'Austin', 'TX', '78704', 'US'),
+             '410 Overlay Archive Way', 'Suite 5', 'Austin', 'TX', 'TX', '78701', 'US'),
+            ('office-shared-key-new', 'source-a', 'Location', 'location-5', 1000000005,
+             {schema}.addr_key_v1('740 Overlay Archive Way', NULL, 'Austin', 'TX', '78704', 'US'),
+             '740 Overlay Archive Way', NULL, 'Austin', 'TX', 'TX', '78704', 'US');
         """
     )
     return stage_ref
@@ -1891,7 +1897,7 @@ async def test_overlay_build_archives_keyed_addresses_the_archive_lacks(monkeypa
               FROM {schema}.address_archive_v2 AS archive
               LEFT JOIN {stage_ref} AS stage_row ON stage_row.address_key = archive.address_key
              WHERE archive.first_line LIKE '%Overlay Archive Way'
-             ORDER BY archive.first_line;
+             ORDER BY archive.first_line, stage_row.source_record_id;
             """
         )
         rerun_metrics = await overlay_archive.archive_missing(directory, schema, stage_ref)
@@ -1899,13 +1905,16 @@ async def test_overlay_build_archives_keyed_addresses_the_archive_lacks(monkeypa
         await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
         await db.status(f"DELETE FROM {schema}.address_archive_v2 WHERE first_line LIKE '%Overlay Archive Way';")
 
-    assert metrics["archive_missing_addresses"]["staged"] == 2
-    assert metrics["archive_missing_addresses"]["inserted"] == 2
+    assert metrics["archive_missing_addresses"]["staged"] == 4
+    assert metrics["archive_missing_addresses"]["inserted"] == 3
     assert metrics["archive_missing_addresses"]["keys_computed_by"] in {"rust", "sql"}
     # The junk state stays out; the older-ruleset copy is archived under the key the current rules compute.
+    # The office at 740 is archived although a copy that sorts first stores the same key for another address.
     assert [tuple(archived_row) for archived_row in archived_rows] == [
         ("410 Overlay Archive Way", 128, True, "office-new", True),
         ("520 Overlay Archive Way", 128, True, None, None),
+        ("740 Overlay Archive Way", 128, True, "office-shared-key-copy", True),
+        ("740 Overlay Archive Way", 128, True, "office-shared-key-new", True),
     ]
     # A copy keeps its old key until its own source is rebuilt, so it is staged again and changes nothing.
     assert (rerun_metrics["staged"], rerun_metrics["inserted"]) == (1, 0)
