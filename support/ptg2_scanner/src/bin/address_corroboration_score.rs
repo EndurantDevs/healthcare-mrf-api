@@ -747,10 +747,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 state[0] = sb[0].to_ascii_uppercase();
                 state[1] = sb[1].to_ascii_uppercase();
             }
-            let lat_opt = pg_field_fast(cols[10]).and_then(|s| s.parse::<f32>().ok());
-            let lon_opt = pg_field_fast(cols[11]).and_then(|s| s.parse::<f32>().ok());
+            let lat_opt = pg_field_fast(cols[10]).and_then(|s| s.parse::<f64>().ok());
+            let lon_opt = pg_field_fast(cols[11]).and_then(|s| s.parse::<f64>().ok());
             let (lat, lon, has_geo) = match (lat_opt, lon_opt) {
-                (Some(la), Some(lo)) if la.is_finite() && lo.is_finite() => (la, lo, true),
+                (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => {
+                    (la as f32, lo as f32, true)
+                }
                 _ => (0.0, 0.0, false),
             };
             let prec = pg_field_fast(cols[12]).unwrap_or("");
@@ -1307,11 +1309,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             if (r.flags & (FLAG_PREC_UNKNOWN | FLAG_PREC_CITY_ZIP)) == 0 {
                                 has_street_row = true;
                             }
-                            if state == [0, 0] && r.state != [0, 0] {
-                                state = r.state;
-                            }
-                            if geo.is_none() && (r.flags & FLAG_HAS_GEO) != 0 {
-                                geo = Some((r.lat as f64, r.lon as f64));
+                            state = state.max(r.state);
+                            // Equal building keys have no stable row order. Match SQL's
+                            // lexicographic minimum and keep both coordinates from one row.
+                            if (r.flags & FLAG_HAS_GEO) != 0 {
+                                let point = (r.lat as f64, r.lon as f64);
+                                if geo.is_none_or(|current| point < current) {
+                                    geo = Some(point);
+                                }
                             }
                         }
                         bi += 1;
@@ -1459,7 +1464,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let is_anchor = if use_pri_anchor {
                         bm.has_pri
                     } else {
-                        bm.has_doc && !doc_geos.is_empty()
+                        bm.has_doc && bm.geo.is_some()
                     };
                     let dist = if is_anchor {
                         Some(0.0)

@@ -1709,13 +1709,17 @@ def _shard_office_ctes_sql() -> str:
            AND ((address_source_mask & {CMS_DOCTORS_SOURCE_BIT}) <> 0
                 OR ((address_source_mask & {NPPES_SOURCE_BIT}) <> 0 AND LOWER(type) IN ('primary', 'secondary')))
     ),
-    stage_buildings_raw AS (
+    building_observations AS (
         SELECT
             sr.npi,
             sr.building_key,
-            MAX(sr.norm_state)::varchar(2) AS bldg_state,
-            MIN(sr.lat) FILTER (WHERE sr.lat IS NOT NULL AND sr.lon IS NOT NULL) AS lat,
-            MIN(sr.lon) FILTER (WHERE sr.lat IS NOT NULL AND sr.lon IS NOT NULL) AS lon,
+            MAX(sr.norm_state COLLATE "C") FILTER (
+                WHERE sr.norm_state COLLATE "C" ~ '^[A-Z][A-Z]$'
+            )::varchar(2) AS bldg_state,
+            -- Compare whole points at the precision stored by the native scorer.
+            MIN(ARRAY[sr.lat::real, sr.lon::real]) FILTER (
+                WHERE sr.lat BETWEEN -90 AND 90 AND sr.lon BETWEEN -180 AND 180
+            ) AS geo,
             bool_or(
                 LOWER(COALESCE(sr.type, '')) = 'primary'
                 AND (COALESCE(sr.address_source_mask, 0) & {NPPES_SOURCE_BIT}) <> 0
@@ -1733,6 +1737,12 @@ def _shard_office_ctes_sql() -> str:
           FROM stage_rows AS sr
          WHERE NOT sr.is_mail
          GROUP BY sr.npi, sr.building_key
+    ),
+    stage_buildings_raw AS (
+        SELECT npi, building_key, bldg_state,
+               geo[1]::double precision AS lat, geo[2]::double precision AS lon,
+               has_nppes_primary, has_recent_nppes_primary, has_cms_doctors, has_street_row
+          FROM building_observations
     ),"""
 
 

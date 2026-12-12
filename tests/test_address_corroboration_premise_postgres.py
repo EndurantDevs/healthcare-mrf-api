@@ -619,16 +619,32 @@ _GEO_OFFICES = (
     # Provider 70: the registry primary has coordinates, so only it anchors distances.
     ("70-primary", 70, "1 MAIN ST", "primary", _PRIMARY, 40.0, -75.0, "PA"),
     ("70-near", 70, "2 MAIN ST", "practice", 0, 40.05, -75.0, "PA"),
+    # No row has (40.05, -82). Resolve equal latitudes by longitude.
+    ("70-cross", 70, "2 MAIN ST", "practice", 0, 41.5, -82.0, "NY"),
+    ("70-tie", 70, "2 MAIN ST", "practice", 0, 40.05, -72.0, "PA"),
+    ("70-mail-copy", 70, "2 MAIN ST", "mail", 0, 35.0, -90.0, "WY"),
     ("70-mid", 70, "3 MAIN ST", "practice", 0, 40.5, -75.0, "PA"),
     ("70-far", 70, "4 MAIN ST", "practice", _DOCTORS, 41.5, -75.0, "NY"),
     ("70-beyond", 70, "5 MAIN ST", "practice", 0, 43.0, -75.0, "NY"),
     ("70-no-coordinates", 70, "6 MAIN ST", "practice", 0, None, None, "NY"),
     ("70-mail", 70, "7 MAIN ST", "mail", 0, 40.0, -75.0, "PA"),
+    # No complete point. Only valid non-mail states contribute to the fallback.
+    ("70-lat", 70, "8 MAIN ST", "practice", 0, 41.0, None, "OH"),
+    ("70-lon", 70, "8 MAIN ST", "practice", 0, None, -75.0, "pa"),
+    ("70-outside-lat", 70, "8 MAIN ST", "practice", 0, -91.0, -75.0, "PA"),
+    ("70-outside-lon", 70, "8 MAIN ST", "practice", 0, 40.0, 181.0, "PA"),
+    ("70-not-a-point", 70, "8 MAIN ST", "practice", 0, float("nan"), -75.0, "PA"),
+    ("70-invalid", 70, "8 MAIN ST", "practice", 0, None, None, "Z!"),
+    ("70-blank", 70, "8 MAIN ST", "practice", 0, None, None, " "),
+    ("70-state-mail", 70, "8 MAIN ST", "mail", 0, None, None, "WY"),
+    ("70-no-state", 70, "9 MAIN ST", "practice", 0, None, None, None),
+    ("70-short-state", 70, "9 MAIN ST", "practice", 0, None, None, "Z"),
     # Provider 71: the primary has no coordinates, so CMS doctors offices anchor instead.
     ("71-primary", 71, "10 OAK AVE", "primary", _PRIMARY, None, None, "OH"),
     ("71-doctors-a", 71, "11 OAK AVE", "practice", _DOCTORS, 39.0, -82.0, "OH"),
     ("71-doctors-b", 71, "12 OAK AVE", "practice", _DOCTORS, 39.8, -82.0, "OH"),
     ("71-other", 71, "13 OAK AVE", "practice", 0, 39.5, -82.0, "OH"),
+    ("71-doctors-missing", 71, "14 OAK AVE", "practice", _DOCTORS, None, None, "NY"),
     # Provider 72: no anchor at all.
     ("72-a", 72, "20 ELM ST", "practice", 0, 35.0, -90.0, "TN"),
     ("72-b", 72, "21 ELM ST", "practice", 0, None, None, "TN"),
@@ -646,7 +662,16 @@ def _stage_buildings_sql(anchor_ctes_sql):
         scoring._shard_stage_rows_cte_sql("pg_temp", "offices", config)
         + scoring._shard_office_ctes_sql()
         + anchor_ctes_sql(haversine_sql)
-        + " probe AS (SELECT 1) SELECT npi, building_key, is_anchor, min_dist_mi FROM stage_buildings ORDER BY 1, 2"
+        + " probe AS (SELECT 1) SELECT npi, building_key, is_anchor, min_dist_mi, lat, lon, bldg_state "
+        + "FROM stage_buildings ORDER BY 1, 2"
+    )
+
+
+async def _load_geo_offices(conn, rows):
+    await conn.executemany(
+        """INSERT INTO offices(location_key,entity_type,npi,first_line,zip5,type,address_source_mask,
+        lat,long,state_code,address_precision) VALUES ($1,'npi',$2,$3,'10001',$4,$5,$6,$7,$8,'street')""",
+        rows,
     )
 
 
@@ -665,16 +690,19 @@ async def test_set_based_anchor_distance_matches_correlated_reference(monkeypatc
     try:
         async with conn.transaction():
             await conn.execute(_OFFICES_DDL)
-            await conn.executemany(
-                """INSERT INTO offices(location_key,entity_type,npi,first_line,zip5,type,address_source_mask,
-                lat,long,state_code,address_precision) VALUES ($1,'npi',$2,$3,'10001',$4,$5,$6,$7,$8,'street')""",
-                _GEO_OFFICES,
-            )
+            await _load_geo_offices(conn, _GEO_OFFICES)
             await conn.execute(scoring.prepare_payer_corroboration_table_sql("pg_temp", "credits", unlogged=False))
             buildings = await conn.fetch(_stage_buildings_sql(scoring._shard_anchor_ctes_sql))
             assert buildings == await conn.fetch(_stage_buildings_sql(_correlated_anchor_ctes_sql))
             distance_by_building = {building["building_key"]: building["min_dist_mi"] for building in buildings}
-            assert sum(distance is None for distance in distance_by_building.values()) == 4
+            by_key = {building["building_key"]: building for building in buildings}
+            point = by_key["2|MAIN|10001"]
+            assert (point["lat"], point["lon"]) == pytest.approx((40.05, -75.0))
+            fallback = by_key["8|MAIN|10001"]
+            assert (fallback["lat"], fallback["lon"], fallback["bldg_state"]) == (None, None, "PA")
+            assert by_key["9|MAIN|10001"]["bldg_state"] is None
+            assert by_key["14|OAK|10001"]["is_anchor"] is False
+            assert sum(distance is None for distance in distance_by_building.values()) == 7
             assert distance_by_building["1|MAIN|10001"] == 0.0
             assert distance_by_building["13|OAK|10001"] == pytest.approx(0.3 * 69.09, rel=1e-3)
             assert distance_by_building["31|PINE|10001"] > 1000
@@ -685,8 +713,58 @@ async def test_set_based_anchor_distance_matches_correlated_reference(monkeypatc
             await conn.execute(update_sql)
             await conn.execute("ALTER TABLE offices RENAME TO scored; CREATE TEMP TABLE offices AS TABLE unscored")
             await conn.execute(reference_sql)
-            scored = await conn.fetch("SELECT * FROM scored ORDER BY location_key")
-            assert scored == await conn.fetch("SELECT * FROM offices ORDER BY location_key")
-            assert len({office["global_logit"] for office in scored}) > 5
+            # Compare every column with PostgreSQL's equality for NaN inputs.
+            assert not await conn.fetch(
+                """(TABLE scored EXCEPT ALL TABLE offices)
+                   UNION ALL (TABLE offices EXCEPT ALL TABLE scored)"""
+            )
+            assert await conn.fetchval("SELECT count(DISTINCT global_logit) FROM scored") > 5
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_geo_scores_match_rust_across_input_orders_and_shards(tmp_path):
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
+    binary = scoring.resolve_rust_scorer_binary()
+    if not dsn or binary is None:
+        pytest.skip("requires a PostgreSQL test DSN and address scorer")
+    await rust_runner._require_scorer_protocol(binary)
+    config = scoring.ShardCorroborationSqlConfig(shards=1, shard=0)
+    update = scoring.apply_payer_corroboration_shard_sql("pg_temp", "offices", "credits", config=config)
+    export = scoring.copy_stage_export_sql("pg_temp", "offices")
+    conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        async with conn.transaction():
+            await conn.execute(_OFFICES_DDL)
+            await conn.execute(scoring.prepare_payer_corroboration_table_sql("pg_temp", "credits", unlogged=False))
+            expected = None
+            for order, shards in (("ASC", 1), ("DESC", 2)):
+                await conn.execute("TRUNCATE offices")
+                await _load_geo_offices(conn, sorted(_GEO_OFFICES, reverse=order == "DESC"))
+                command = rust_runner.RustScorerCommandConfig(
+                    stage_path=tmp_path / f"{order}.tsv",
+                    work_dir=tmp_path / order,
+                    scores_out=tmp_path / f"{order}-scores.tsv",
+                    shards=shards,
+                    threads=1,
+                )
+                await rust_runner._copy_query_to_file(
+                    conn, f"{export} ORDER BY t.location_key {order}", command.stage_path
+                )
+                await rust_runner._execute_rust_scorer(rust_runner.build_rust_scorer_command(binary, command))
+                await conn.execute(update)
+                scores = await conn.fetch(
+                    """SELECT location_key, building_key, confidence_score, confidence_tier, global_logit
+                       FROM offices ORDER BY location_key COLLATE "C" """
+                )
+                if expected is not None:
+                    assert scores == expected
+                expected = scores
+                lines = command.scores_out.read_text(encoding="utf-8").splitlines()
+                for sql_score, line in zip(scores, sorted(lines), strict=True):
+                    fields = line.split("\t")
+                    assert (fields[0], fields[1], int(fields[10]), int(fields[11])) == tuple(sql_score)[:4]
+                    assert float(fields[9]) == pytest.approx(sql_score["global_logit"], abs=1e-5)
     finally:
         await conn.close()
