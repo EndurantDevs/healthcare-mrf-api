@@ -11,8 +11,9 @@ import json
 import sqlite3
 import sys
 import tempfile
+import weakref
 import zlib
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, fields
 from decimal import Decimal
 from pathlib import Path
@@ -261,6 +262,7 @@ class TocSpool:
         self.row_bytes = max(1, row_bytes)
         self.plan_predicate = plan_predicate
         self.storage = storage
+        self._readers: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
         self.connection = sqlite3.connect(directory / "catalog.sqlite")
         self.storage.connection = self.connection
         try:
@@ -290,7 +292,6 @@ class TocSpool:
             PRAGMA temp_store=FILE;
             CREATE TABLE plans (group_id TEXT, field TEXT, ordinal INTEGER, identity TEXT, payload TEXT);
             CREATE INDEX plans_group ON plans(group_id,field,ordinal);
-            CREATE INDEX plans_identity ON plans(group_id,field,identity,ordinal);
             CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, kind TEXT, section TEXT, group_id TEXT,
                                  scope INTEGER, key_order INTEGER, payload TEXT);
             CREATE INDEX blocks_order ON blocks((CASE kind WHEN 'metadata' THEN 0 WHEN 'flat' THEN 1 ELSE 2 END),scope,key_order,ordinal);
@@ -319,7 +320,13 @@ class TocSpool:
 
     def close(self) -> None:
         """Close local SQLite handles before removing their temporary directory."""
-        self.connection.close()
+        # A suspended iterator or traceback can keep a statement alive past connection.close().
+        try:
+            for reader in self._readers:
+                reader.close()
+            self._readers.clear()
+        finally:
+            self.connection.close()
 
     def _plans(self, group_id: str, field: str) -> list[dict[str, Any]]:
         query = "SELECT payload FROM plans p WHERE group_id=? AND field=?"
@@ -336,10 +343,12 @@ class TocSpool:
 
     def _ordered(self, query: str, parameters: tuple = ()):
         """Reject unaccounted temporary sort/index files before running a query."""
-        plan = self.connection.execute("EXPLAIN QUERY PLAN " + query, parameters)
-        if any("TEMP B-TREE" in step[3] or "AUTOMATIC" in step[3] for step in plan):
-            raise IncompleteToc("TOC query requires unsupported temporary storage")
-        return self.connection.execute(query, parameters)
+        with closing(self.connection.execute("EXPLAIN QUERY PLAN " + query, parameters)) as plan:
+            if any("TEMP B-TREE" in step[3] or "AUTOMATIC" in step[3] for step in plan):
+                raise IncompleteToc("TOC query requires unsupported temporary storage")
+        reader = self.connection.execute(query, parameters)
+        self._readers.add(reader)
+        return reader
 
     def _metadata_path(self) -> str | None:
         return next((path for path in _METADATA_LISTS if path in self.arrays), None)
@@ -749,10 +758,12 @@ class _TocEventParser:
         plan_dict = self.plan_capture.captured_value()
         if is_structure_plan:
             plan_dict = _normalize_plan_payload(plan_dict)
+        # Validate every plan, but only reporting structures use the canonical value for deduplication.
+        identity = canonical_json_dumps(plan_dict)
         self.plan_ordinal += 1
         self.spool.connection.execute(
             "INSERT INTO plans VALUES (?,?,?,?,?)",
-            (group_id, field, self.plan_ordinal, canonical_json_dumps(plan_dict), _json(plan_dict)),
+            (group_id, field, self.plan_ordinal, identity if is_structure_plan else None, _json(plan_dict)),
         )
         self.plan_capture = self.plan_context = None
 
