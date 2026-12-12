@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 from copy import deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select, text, update
@@ -34,6 +36,8 @@ from tests.test_provider_directory_source_worker_launch import (
 )
 from tests.test_provider_directory_source_worker_launch import secret_selection as secret_selection
 from tests.test_provider_directory_source_worker_launch import source_runtime_mount as source_runtime_mount
+
+claims_pricing = importlib.import_module("process.claims_pricing")
 
 pytestmark = [
     pytest.mark.asyncio(loop_scope="module"),
@@ -438,6 +442,49 @@ async def test_running_status_clears_previous_finished_at(monkeypatch):
         assert stored_run.phase_detail == "ptg import running"
         assert stored_run.finished_at is None
         assert stored_run.error is None
+    finally:
+        await _drop_import_run_schema()
+
+
+async def test_claims_start_failure_after_running_mark_fails_the_run(monkeypatch):
+    """A start task that raises after its running mark leaves the run failed with the error."""
+    await _reset_import_run_schema()
+    try:
+        monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "0")
+        monkeypatch.setattr(control_lifecycle, "write_live_progress", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+        monkeypatch.setattr(claims_pricing, "ensure_database", AsyncMock())
+        monkeypatch.setattr(claims_pricing, "_prepare_split_tables", AsyncMock(return_value=({}, "mrf")))
+        monkeypatch.setattr(claims_pricing, "_fetch_catalog", AsyncMock(return_value={"dataset": []}))
+        monkeypatch.setattr(
+            claims_pricing,
+            "_resolve_sources_async",
+            AsyncMock(side_effect=LookupError("catalog entry has no landing page")),
+        )
+        queued_at = control_imports.utc_now()
+        await db.execute(
+            control_imports.insert(ImportRun).values(
+                run_id="run_claims_start",
+                engine=control_imports.ENGINE_NAME,
+                importer="claims-pricing",
+                family="pricing",
+                status="queued",
+                phase_detail="enqueued",
+                params={},
+                created_at=queued_at,
+                heartbeat_at=queued_at,
+                progress={"unit": "run", "total": 1, "done": 0, "pct": 0, "message": "queued"},
+            )
+        )
+
+        with pytest.raises(LookupError):
+            await claims_pricing.claims_pricing_start({"redis": object()}, {"run_id": "run_claims_start"})
+
+        stored_run = (await db.execute(select(ImportRun).where(ImportRun.run_id == "run_claims_start"))).scalar_one()
+        assert (stored_run.status, stored_run.phase_detail) == ("failed", "claims-pricing start failed")
+        assert stored_run.error == {"code": "import_failed", "message": "catalog entry has no landing page"}
+        assert stored_run.started_at is not None
+        assert stored_run.finished_at is not None
     finally:
         await _drop_import_run_schema()
 

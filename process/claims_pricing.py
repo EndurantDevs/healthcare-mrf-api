@@ -42,7 +42,7 @@ from db.models import (
     PricingProviderProcedureCostProfile,
     PricingProviderProcedureLocation,
 )
-from process.control_lifecycle import mark_control_run
+from process.control_lifecycle import ControlRunFailureRecorded, control_run_failure_guard, mark_control_run
 from process.ext.utils import (
     download_it_and_save,
     ensure_database,
@@ -2835,32 +2835,34 @@ async def claims_pricing_start(ctx, task: dict[str, Any] | None = None) -> dict[
         phase_detail="claims-pricing split running",
         progress_message="splitting source files",
     )
-    await ensure_database(run_identity.test_mode)
-    _classes_by_name, schema = await _prepare_split_tables(run_identity)
-    catalog_by_field = await _timed_value("fetch CMS catalog", _fetch_catalog())
-    sources_by_dataset = await _timed_value(
-        "resolve CMS sources",
-        _resolve_sources_async(catalog_by_field, run_identity.test_mode),
-    )
-    run_identity.chunks_root.mkdir(parents=True, exist_ok=True)
-    await _init_run_state(redis, run_identity.run_id, 0)
-    chunk_entries = await _timed_value(
-        "download+split+enqueue chunks (streaming)",
-        _stream_claim_chunks(redis, run_identity, schema, sources_by_dataset),
-    )
-    missing_sources = _find_missing_claim_sources(
-        sources_by_dataset,
-        chunk_entries,
-    )
-    if missing_sources:
-        await _fail_empty_claim_sources(run_identity, missing_sources)
-        raise RuntimeError(
-            f"Claims pricing import produced no processable rows for required sources: {', '.join(missing_sources)}"
+    # Finalize owns the run once it is enqueued.
+    async with control_run_failure_guard(run_identity.run_id, "claims-pricing start failed"):
+        await ensure_database(run_identity.test_mode)
+        _classes_by_name, schema = await _prepare_split_tables(run_identity)
+        catalog_by_field = await _timed_value("fetch CMS catalog", _fetch_catalog())
+        sources_by_dataset = await _timed_value(
+            "resolve CMS sources",
+            _resolve_sources_async(catalog_by_field, run_identity.test_mode),
         )
-    manifest_by_field = _claims_manifest_by_field(run_identity, schema, sources_by_dataset, chunk_entries)
-    manifest_path = _manifest_path(run_identity.work_dir)
-    _write_manifest(manifest_path, manifest_by_field)
-    await _enqueue_claims_finalize(redis, run_identity, schema, manifest_path)
+        run_identity.chunks_root.mkdir(parents=True, exist_ok=True)
+        await _init_run_state(redis, run_identity.run_id, 0)
+        chunk_entries = await _timed_value(
+            "download+split+enqueue chunks (streaming)",
+            _stream_claim_chunks(redis, run_identity, schema, sources_by_dataset),
+        )
+        missing_sources = _find_missing_claim_sources(
+            sources_by_dataset,
+            chunk_entries,
+        )
+        if missing_sources:
+            await _fail_empty_claim_sources(run_identity, missing_sources)
+            raise ControlRunFailureRecorded(
+                f"Claims pricing import produced no processable rows for required sources: {', '.join(missing_sources)}"
+            )
+        manifest_by_field = _claims_manifest_by_field(run_identity, schema, sources_by_dataset, chunk_entries)
+        manifest_path = _manifest_path(run_identity.work_dir)
+        _write_manifest(manifest_path, manifest_by_field)
+        await _enqueue_claims_finalize(redis, run_identity, schema, manifest_path)
     _step_end(total_label, total_started_at)
     await _mark_claim_chunks_queued(run_identity, len(chunk_entries))
     return {

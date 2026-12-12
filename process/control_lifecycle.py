@@ -17,6 +17,7 @@ from inspect import signature
 from typing import Any, AsyncIterator
 
 import redis
+from arq.worker import Retry as ArqRetry
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 from sqlalchemy import func, or_, text, update
@@ -849,6 +850,35 @@ def _terminal_metrics_from_context(context: Any) -> dict[str, Any] | None:
     if "rows" not in metrics_by_name and isinstance(staged_rows, int):
         metrics_by_name["rows"] = staged_rows
     return metrics_by_name or None
+
+
+class ControlRunFailureRecorded(RuntimeError):
+    """A task raised after recording its own terminal failure."""
+
+
+@asynccontextmanager
+async def control_run_failure_guard(run_id: str, phase_detail: str) -> AsyncIterator[None]:
+    """End the run failed, keeping the error, when a task outside the control wrapper raises."""
+    try:
+        yield
+    except ControlRunFailureRecorded:
+        raise
+    except Exception as exc:
+        failure = exc
+        if isinstance(exc, ArqRetry):
+            # Rerunning a half-done task is unsafe, and arq's last try would leave the run active.
+            failure = RuntimeError(f"retry requested after the task's own retries: {exc!r}")
+        await mark_control_run(
+            run_id,
+            status="failed",
+            phase_detail=phase_detail,
+            progress_message="failed",
+            error=_control_failure_error(failure),
+        )
+        await _flush_terminal_status_events(run_id)
+        if failure is exc:
+            raise
+        raise failure from exc
 
 
 async def _flush_terminal_status_events(run_id: str) -> None:
