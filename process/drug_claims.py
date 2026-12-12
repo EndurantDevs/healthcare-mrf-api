@@ -1546,6 +1546,9 @@ def _spending_prescription_from_row(
 ) -> dict[str, Any] | None:
     """Normalize one spending CSV row into the prescription contract."""
 
+    # Each drug has an "Overall" row plus one row per manufacturer; only Overall carries the drug total.
+    if (_to_str(spending_row.get("Mftr_Name")) or "").casefold() != "overall":
+        return None
     generic_name = _to_str(_row_value(spending_row, "Gnrc_Name", "GNRC_NAME", "generic_name"))
     brand_name = _to_str(_row_value(spending_row, "Brnd_Name", "BRND_NAME", "brand_name"))
     rx_name = generic_name or brand_name
@@ -1557,13 +1560,12 @@ def _spending_prescription_from_row(
         "rx_name": rx_name,
         "generic_name": generic_name,
         "brand_name": brand_name,
-        "total_claims": _to_float(_row_value(spending_row, "Tot_Clms", "TOT_CLAIMS", "Tot_Rx")),
-        "total_30day_fills": _to_float(_row_value(spending_row, "Tot_30day_Fills", "TOT_30DAY_FILLS")),
-        "total_day_supply": _to_float(_row_value(spending_row, "Tot_Day_Suply", "TOT_DAY_SUPLY", "Tot_Day_Supply")),
-        "total_drug_cost": _to_float(
-            _row_value(spending_row, "Tot_Drug_Cst", "TOT_DRUG_CST", "Tot_Spndng", "TOT_SPNDG")
-        ),
-        "total_benes": _to_float(_row_value(spending_row, "Tot_Benes", "TOT_BENES", "Bene_Cnt", "BENE_CNT")),
+        # The file carries several years side by side, as Tot_Spndng_2023, Tot_Spndng_2024, ...
+        "total_claims": _to_float(spending_row.get(f"Tot_Clms_{year}")),
+        "total_30day_fills": None,
+        "total_day_supply": None,
+        "total_drug_cost": _to_float(spending_row.get(f"Tot_Spndng_{year}")),
+        "total_benes": _to_float(spending_row.get(f"Tot_Benes_{year}")),
         "source_year": year,
     }
 
@@ -1617,6 +1619,8 @@ async def _read_drug_spending_rows(
         row_number = 0
         async for spending_row in reader:
             row_number += 1
+            if row_number == 1 and f"Tot_Spndng_{year}" not in spending_row:
+                raise RuntimeError(f"Drug spending file has no Tot_Spndng_{year} column")
             now = time.monotonic()
             if now - progress_last >= ROW_PROGRESS_INTERVAL_SECONDS:
                 _print_row_progress("drug_spending", row_number, accepted, progress_start)
