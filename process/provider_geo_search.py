@@ -132,11 +132,11 @@ def geo_address_score_column_available(relation: str) -> str:
     )
 
 
-def geo_npi_index_available(relation: str) -> str:
-    """Check for the valid NPI lookup index on a trusted regclass expression."""
+def geo_npi_index_available(relation: str, suffix: str = NPI_INDEX_SUFFIX) -> str:
+    """Check for a valid lookup index with this name suffix on a trusted regclass expression."""
     return (
         "EXISTS (SELECT 1 FROM pg_catalog.pg_index AS i JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid "
-        f"WHERE i.indrelid = {relation} AND i.indisvalid AND c.relname LIKE '%{NPI_INDEX_SUFFIX}')"
+        f"WHERE i.indrelid = {relation} AND i.indisvalid AND c.relname LIKE '%{suffix}')"
     )
 
 

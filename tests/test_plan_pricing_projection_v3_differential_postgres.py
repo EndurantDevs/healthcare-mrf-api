@@ -114,6 +114,9 @@ from tests.plan_pricing_geographic_factors_postgres_cases import (
 from tests.plan_pricing_geographic_factors_postgres_cases import (
     test_named_prewarm_shapes_keep_rank as test_named_prewarm_shapes_keep_rank,
 )
+from tests.plan_pricing_geographic_factors_postgres_cases import (
+    test_shared_provider_reads_match_the_frozen_copy as test_shared_provider_reads_match_the_frozen_copy,
+)
 from tests.plan_pricing_legacy_factors_postgres_cases import (
     test_factor_copy_bounds_correlated_and_empty_owners as test_factor_copy_bounds_correlated_and_empty_owners,
 )

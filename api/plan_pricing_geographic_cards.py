@@ -6,19 +6,22 @@ from sqlalchemy import text
 from api.address_source_filter import parse_min_address_sources
 from api.network_address_scope import scoped_address_parameters
 from api.plan_pricing_geographic_factors import geographic_prices
+from api.plan_pricing_geographic_membership import positions
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
 from api.plan_pricing_projection_factor_storage import factor_schema
+from api.plan_pricing_shared_providers import nearest_cards, shared_card_rows, uses_nearest_order
 from api.pricing_address_source_filter import qualifying_compact_offices
 
 
 async def geographic_cards(session, selection, identity, cells, ordinals, args, window):
     """Read an exact provider-card prefix and complete its selected addresses."""
-    from api.ptg2_serving import (
-        _factorized_card_frozen_taxonomy,
-        _factorized_card_payload,
-        _FactorizedCardCandidateSelection,
-    )
+    from api.ptg2_serving import _factorized_card_frozen_taxonomy, _FactorizedCardCandidateSelection
 
+    # The nearest scan does not count address sources; a source threshold keeps the copy path.
+    if uses_nearest_order(args) and not parse_min_address_sources(args):
+        nearest = await nearest_cards(session, selection, identity, cells, ordinals, args, window)
+        if nearest is not None:
+            return nearest
     projection_id = selection.pricing_projection_id
     prices = await geographic_prices(session, projection_id, identity, cells, ordinals, args)
     minimum = prices.minimum_by_npi
@@ -28,6 +31,10 @@ async def geographic_cards(session, selection, identity, cells, ordinals, args, 
         return candidates, []
     schema = factor_schema(projection_id)
     statistics_by_npi = await prices.selected_card_prices(session, schema, ordered)
+    if prices.shared:
+        offices = [(npi, prices.cells[min(positions(prices.cells_by_npi[npi]))], None) for npi in ordered]
+        rows_by_npi = await shared_card_rows(session, offices)
+        return candidates, _cards(ordered, [rows_by_npi[npi] for npi in ordered], statistics_by_npi, minimum)
     eligibility, filters = _factorized_card_frozen_taxonomy(args)
     cell_result = await session.execute(
         text(f"""
@@ -44,8 +51,15 @@ async def geographic_cards(session, selection, identity, cells, ordinals, args, 
             {"projection_id": projection_id, "cells": list(prices.cells), "selected": ordered, **filters}
         ),
     )
+    cards = _cards(ordered, cell_result.mappings(), statistics_by_npi, minimum)
+    return candidates, await qualifying_compact_offices(session, cards, parse_min_address_sources(args))
+
+
+def _cards(ordered, cell_records, statistics_by_npi, minimum):
+    from api.ptg2_serving import _factorized_card_payload
+
     cards_by_npi = {}
-    for cell_record in cell_result.mappings():
+    for cell_record in cell_records:
         npi = cell_record["npi"]
         low, high, count = statistics_by_npi[npi]
         if low != minimum[npi]:
@@ -55,9 +69,7 @@ async def geographic_cards(session, selection, identity, cells, ordinals, args, 
         )
     if cards_by_npi.keys() != statistics_by_npi.keys() or len(cards_by_npi) != len(ordered):
         raise PlanPricingProjectionUnavailable("selected provider cells are incomplete")
-    return candidates, await qualifying_compact_offices(
-        session, [cards_by_npi[npi] for npi in ordered], parse_min_address_sources(args)
-    )
+    return [cards_by_npi[npi] for npi in ordered]
 
 
 async def legacy_factorized_cards(

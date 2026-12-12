@@ -267,6 +267,23 @@ async def test_lookup_serves_only_a_fresh_current_generation(caplog):
 
 @pytest.mark.provider_geo_search
 @pytest.mark.asyncio
+async def test_lookup_reports_member_indexes():
+    row = ("provider_geo_search_g6", provider_geo_search.LAYOUT, True, True, True, True, True, False)
+    lookup = _Rows([(True,)], [row])
+    assert await current_provider_geo_search(lookup, "mrf", include_service_locations=True) == ProviderGeoSearch(
+        '"mrf".provider_geo_search_g6',
+        has_entity_type_code=True,
+        has_address_score=True,
+        has_npi_index=True,
+        has_zip_index=True,
+    )
+    guard_sql = lookup.statements[1][0]
+    assert "s.address_input = (" in guard_sql
+    assert "LIKE '%_zip_npi'" in guard_sql and "LIKE '%_state_npi'" in guard_sql
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
 async def test_lookup_checks_running_rebuild():
     """A generation behind the published inputs stays servable only while the builder holds its lock."""
     lookup = _Rows([(True,)], [("provider_geo_search_g4", provider_geo_search.LAYOUT, True, True)])
