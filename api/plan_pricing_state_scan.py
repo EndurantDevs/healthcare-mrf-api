@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import text
 
+from api.address_score_filter import default_min_address_score, parse_min_address_score
 from api.address_source_filter import parse_min_address_sources
 from api.billing_search_cursor import (
     BILLING_SEARCH_CURSOR_MAX_TTL_SECONDS,
@@ -120,6 +121,12 @@ def _request_fingerprint(
             "code": code,
             "code_system": code_system,
             **({"min_address_sources": parse_min_address_sources(args)} if parse_min_address_sources(args) else {}),
+            # Only a non-default floor joins the fingerprint, so cursors issued before it existed stay valid.
+            **(
+                {"min_address_score": parse_min_address_score(args)}
+                if parse_min_address_score(args) != default_min_address_score()
+                else {}
+            ),
             "include_code_details": _is_request_flag_enabled(args.get("include_code_details"), default=False),
             "include_debug": _is_request_flag_enabled(args.get("include_debug"), default=False),
             "include_details": _is_request_flag_enabled(args.get("include_details"), default=False),
@@ -283,6 +290,19 @@ async def _read_state_npis(
 
         fragments_by_npi = await qualifying_state_fragments(session, selected_rows, state, min_address_sources)
     return selected_npis, fragments_by_npi, has_more
+
+
+async def _provider_page(session, projection_id, state, after_npi, limit, args, provider_options):
+    """Read one NPI page from the shared geo search when it can serve it, else from the release's state copy."""
+    factor_projection = provider_options.get("factor_projection")
+    if factor_projection is not None and not provider_options.get("min_address_sources"):
+        from api.plan_pricing_shared_state import shared_state_page
+
+        ordinals = provider_options["binding_ordinals"]
+        page = await shared_state_page(session, factor_projection, ordinals, state, after_npi, limit, args)
+        if page is not None:
+            return page
+    return (*await _read_state_npis(session, projection_id, state, after_npi, limit, **provider_options), None)
 
 
 async def _read_projected_occurrences(
@@ -497,7 +517,7 @@ async def _prefix_response(
 ) -> dict[str, Any]:
     """Build one complete bounded prefix response."""
 
-    candidate_npis, provider_fragments, state_has_more, eligible_candidates, read_scope = provider_page
+    candidate_npis, provider_fragments, state_has_more, eligible_candidates, read_scope, scan_position = provider_page
     eligible_npis = tuple(npi for npi in selected_npis if npi in eligible_candidates)
     response_items = await _prefix_pricing_items(
         session, selection, args, code_identity, provider_fragments, eligible_npis, read_scope
@@ -506,8 +526,10 @@ async def _prefix_response(
     emitted_after = cursor_context[5] + len(response_items)
     page_number = cursor_context[6] + 1
     has_more = state_has_more or len(selected_npis) < len(candidate_npis)
+    # A full page stopped by its read cap continues where reading stopped, past members with no office there.
+    is_full_page = scan_position is not None and selected_npis == candidate_npis
     next_cursor = _next_page_cursor(
-        selected_npis,
+        (*selected_npis, scan_position) if is_full_page else selected_npis,
         scanned_after,
         emitted_after,
         page_number,
@@ -540,7 +562,7 @@ async def _adaptive_page_response(
     selection: PlanReleaseServingSelection,
     args: Mapping[str, Any],
     code_identity: tuple[str, str, str],
-    provider_page: tuple[tuple[int, ...], dict[int, Any], bool],
+    provider_page: tuple[tuple[int, ...], dict[int, Any], bool, int | None],
     cursor_context: tuple[Any, ...],
     requested_limit: int,
     *,
@@ -548,13 +570,14 @@ async def _adaptive_page_response(
 ) -> dict[str, Any]:
     """Return the largest attempted complete NPI prefix or refuse one NPI."""
 
-    candidate_npis, provider_fragments, state_has_more = provider_page
+    candidate_npis, provider_fragments, state_has_more, scan_position = provider_page
     attempt_page = (
         candidate_npis,
         provider_fragments,
         state_has_more,
         frozenset(_eligible_provider_npis(provider_fragments, args)),
         read_scope,
+        scan_position,
     )
     selected_npis = candidate_npis
     while True:
@@ -607,16 +630,17 @@ async def search_plan_pricing_state_scan(
     scope = current_code_projection()
     with code_projection_scope(scope.contributors(contributing_bindings)) if scope is not None else nullcontext():
         provider_page = (
-            await _read_state_npis(
+            await _provider_page(
                 session,
                 selection.pricing_projection_id,
                 state,
                 cursor_context[3],
                 requested_limit,
-                **read_scope.provider_options,
+                args,
+                read_scope.provider_options,
             )
             if contributing_bindings != ()
-            else ((), {}, False)
+            else ((), {}, False, None)
         )
         return await _adaptive_page_response(
             session,
