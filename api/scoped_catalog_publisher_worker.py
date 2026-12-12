@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 from dataclasses import replace
 
@@ -26,6 +27,9 @@ SERVICE_ACCOUNT = "scoped-catalog-publisher"
 SELECTORS = ("run_id", "attempt_id", "attempt_started_at", "node_id", "expected_lineage_id", "expected_generation")
 _FIELDS = frozenset((*SELECTORS, "role", "importer", "status", "reason"))
 _IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}\Z")
+# Fixed refusal literals carry no data; any other error text stays out of the response.
+_REFUSAL = re.compile(r"(?:catalog|code-set) [a-z ]{1,80}")
+logger = logging.getLogger(__name__)
 
 
 def is_publisher_request(request):
@@ -401,6 +405,13 @@ def stop_publisher(run):
         return {"deleted": 0, "error": "publisher stop admission failed"}
 
 
+def _refusal_message(error, run_id):
+    """Name a fixed admission refusal without echoing text from an unexpected error."""
+    reason = str(error) if _REFUSAL.fullmatch(str(error)) else None
+    logger.warning("catalog publisher refused run %s: %s", run_id, reason or type(error).__name__)
+    return "catalog publisher admission failed" + (f": {reason}" if reason else "")
+
+
 async def guarded_ensure(request):
     """Hold the native run action lock through admission and Job creation."""
     from api import control_workers as workers
@@ -439,9 +450,9 @@ async def guarded_ensure(request):
                     asyncio.create_task(asyncio.to_thread(ensure, spec, request))
                 )
         return workers._worker_ensure_response(request, status=item_by_field["status"], items=[item_by_field])
-    except ValueError, KeyError, TypeError, RuntimeError:
+    except (ValueError, KeyError, TypeError, RuntimeError) as error:
         return workers._worker_ensure_response(
-            request, status="failed", items=[], message="catalog publisher admission failed"
+            request, status="failed", items=[], message=_refusal_message(error, request.get("run_id"))
         )
 
 
