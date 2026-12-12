@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock
+from uuid import UUID
 
 import pytest
 
@@ -174,6 +175,7 @@ async def test_plan_import_preserves_below_threshold_cost_sharing_and_year_contr
 
 
 def _provider_contract_fixture(current_year):
+    office_by_field = {"address": "1 Example Way", "city": "Austin", "state": "TX", "zip": "78701"}
     valid_plan_by_field = {
         "plan_id": "12345AA0000000",
         "network_tier": "PREFERRED",
@@ -199,7 +201,7 @@ def _provider_contract_fixture(current_year):
             },
             "specialty": ["Synthetic Specialty"],
             "languages": ["en", 2],
-            "addresses": [{"address": "1 Example Way"}],
+            "addresses": [{**office_by_field, "phone": "512-555-0101 x12"}],
             "accepting": True,
             "gender": "X",
             "plans": [valid_plan_by_field],
@@ -210,6 +212,7 @@ def _provider_contract_fixture(current_year):
             "type": "FACILITY",
             "facility_name": "Synthetic Clinic",
             "facility_type": ["CLINIC"],
+            "addresses": [{**office_by_field, "country": "US", "phone": "512-555-0102"}],
             "plans": [valid_plan_by_field],
             "last_updated_on": "2026-07-02",
         },
@@ -259,15 +262,6 @@ async def test_provider_import_preserves_person_facility_and_network_contracts(
         ),
     )
 
-    def address_rows(record, *_args, **_kwargs):
-        npi = int(record["npi"])
-        return (
-            [{"npi": npi, "checksum": npi, "type": "PRIMARY"}],
-            [{"evidence_checksum": npi, "npi": npi}],
-        )
-
-    monkeypatch.setattr(initial, "_build_mrf_address_rows", address_rows)
-    monkeypatch.setattr(initial, "_push_mrf_address_rows", AsyncMock())
     monkeypatch.setattr(initial, "_mark_mrf_provider_file_progress", AsyncMock())
 
     outcome = await initial.process_provider(_import_context(), _import_task("providers"))
@@ -279,6 +273,62 @@ async def test_provider_import_preserves_person_facility_and_network_contracts(
         url="https://data.example.invalid/providers.json",
         processed_providers=2,
     )
+    initial._mark_mrf_work_done.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_provider_key_batching(monkeypatch):
+    """Share identical addresses across providers while retaining contacts, suites and network evidence."""
+    providers = _provider_contract_fixture(datetime.datetime.now().year)[-2:]
+    office = providers[1]["addresses"][0]
+    providers[1]["addresses"].extend([None, {"address": "Incomplete"}, {**office, "address_2": "Suite 2"}])
+    pushed, batches = _configure_import_boundary(monkeypatch, providers)
+    monkeypatch.setattr(initial.db, "select", lambda *_args: SimpleNamespace(all=AsyncMock(return_value=[])))
+    monkeypatch.setattr(initial, "_mark_mrf_provider_file_progress", AsyncMock())
+    monkeypatch.setenv("HLTHPRT_MRF_ADDRESS_AGGREGATE_DURING_INGEST", "true")
+    monkeypatch.setattr(initial, "_mrf_provider_flush_rows", lambda _test_mode: 100)
+    inputs = []
+
+    def canonicalize(entries):
+        inputs.append(list(entries))
+        return [{"address_key": str(UUID(int=1))}, {"address_key": None}]
+
+    monkeypatch.setattr(initial, "canonicalize_address_batch", canonicalize)
+    monkeypatch.setattr(initial, "address_key_v1", lambda *_args: pytest.fail("unexpected scalar key lookup"))
+    assert await initial.process_provider(_import_context(), _import_task("providers")) == 1
+
+    assert inputs == [
+        [
+            ("1 Example Way", None, "AUSTIN", "TX", "78701", "US"),
+            ("1 Example Way", "Suite 2", "AUSTIN", "TX", "78701", "US"),
+        ]
+    ]
+    addresses = [entry for label, entries in pushed if label == "MRFAddress" for entry in entries]
+    evidence_rows = [entry for label, entries in batches if label == "MRFAddressEvidence" for entry in entries]
+    assert [entry["address_key"] for entry in addresses] == [UUID(int=1), UUID(int=1), None]
+    assert [entry["address_key"] for entry in evidence_rows] == [UUID(int=1)] * 4 + [None] * 2
+    assert [entry["phone_number"] for entry in addresses] == ["5125550101", "5125550102", "5125550102"]
+    assert [entry["phone_extension"] for entry in evidence_rows] == ["12", "12", None, None, None, None]
+    assert len({entry["evidence_checksum"] for entry in evidence_rows}) == 6
+
+
+@pytest.mark.asyncio
+async def test_provider_key_failure_precedes_writes(monkeypatch):
+    """An incomplete result must fail the whole flush, leaving the input retryable."""
+    providers = _provider_contract_fixture(datetime.datetime.now().year)[-2:]
+    pushed, batches = _configure_import_boundary(monkeypatch, providers)
+    monkeypatch.setattr(initial.db, "select", lambda *_args: SimpleNamespace(all=AsyncMock(return_value=[])))
+    monkeypatch.setattr(initial, "_mark_mrf_provider_file_progress", AsyncMock())
+    monkeypatch.setattr(initial, "_mrf_provider_flush_rows", lambda _test_mode: 1)
+    with monkeypatch.context() as broken:
+        broken.setattr(initial, "canonicalize_address_batch", lambda _rows: [])
+        with pytest.raises(ValueError, match="zip"):
+            await initial.process_provider(_import_context(), _import_task("providers"))
+    assert not pushed and not batches
+    initial._mark_mrf_work_done.assert_not_awaited()
+    assert await initial.process_provider(_import_context(), _import_task("providers")) == 1
+    evidence_rows = [entry for label, entries in batches if label == "MRFAddressEvidence" for entry in entries]
+    assert len(evidence_rows) == 4 and all(entry["address_key"] for entry in evidence_rows)
     initial._mark_mrf_work_done.assert_awaited_once()
 
 
@@ -461,15 +511,11 @@ async def test_provider_import_flushes_on_buffered_rows_not_records(monkeypatch)
 
     current_year = datetime.datetime.now().year
     _pushed, duplicate_tolerant = _configure_import_boundary(monkeypatch, _provider_contract_fixture(current_year))
-    monkeypatch.setattr(initial, "_mrf_provider_flush_rows", lambda _test_mode: 4)
+    # Two provider links, two network rows, two evidence rows and one aggregate per record.
+    monkeypatch.setenv("HLTHPRT_MRF_ADDRESS_AGGREGATE_DURING_INGEST", "true")
+    monkeypatch.setattr(initial, "_mrf_provider_flush_rows", lambda _test_mode: 7)
     monkeypatch.setattr(initial.db, "select", lambda *_args: SimpleNamespace(all=AsyncMock(return_value=[])))
 
-    def address_rows(record, *_args, **_kwargs):
-        # Two plan rows, two plan-network rows and one address row per record: every buffer counts.
-        return [{"npi": int(record["npi"]), "checksum": 1, "type": "practice"}], []
-
-    monkeypatch.setattr(initial, "_build_mrf_address_rows", address_rows)
-    monkeypatch.setattr(initial, "_push_mrf_address_rows", AsyncMock())
     monkeypatch.setattr(initial, "_mark_mrf_provider_file_progress", AsyncMock())
 
     assert await initial.process_provider(_import_context(), _import_task("providers")) == 1
