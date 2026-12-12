@@ -21,8 +21,10 @@ from process.provider_geo_search import (
     LEGACY_SEARCH_COLUMNS,
     RETIRE_LOCK_ID,
     SEARCH_COLUMNS,
+    STATE_INDEX_SUFFIX,
     STATE_TABLE,
     TABLE_NAME_PATTERN,
+    ZIP_INDEX_SUFFIX,
     geo_address_score_column_available,
     geo_entity_type_column_available,
     geo_npi_index_available,
@@ -52,6 +54,8 @@ class ProviderGeoSearch:
     has_entity_type_code: bool = False
     has_address_score: bool = False
     has_npi_index: bool = False
+    has_zip_index: bool = False
+    has_state_index: bool = False
 
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
@@ -72,6 +76,8 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
         layout in (LAYOUT, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
         layout == LAYOUT and has_address_score,
         len(state_record) > 5 and bool(state_record[5]),
+        len(state_record) > 6 and bool(state_record[6]),
+        len(state_record) > 7 and bool(state_record[7]),
     )
 
 
@@ -111,7 +117,9 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
                        AS is_servable,
                        {geo_entity_type_column_available(relation)} AS has_entity_type_code,
                        {geo_address_score_column_available(relation)} AS has_address_score,
-                       {geo_npi_index_available(relation)} AS has_npi_index
+                       {geo_npi_index_available(relation)} AS has_npi_index,
+                       {geo_npi_index_available(relation, ZIP_INDEX_SUFFIX)} AS has_zip_index,
+                       {geo_npi_index_available(relation, STATE_INDEX_SUFFIX)} AS has_state_index
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),

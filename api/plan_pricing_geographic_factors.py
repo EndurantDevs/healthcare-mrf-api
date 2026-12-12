@@ -8,6 +8,7 @@ from itertools import batched
 import numpy as np
 from sqlalchemy import text
 
+from api.address_source_filter import parse_min_address_sources
 from api.network_address_scope import scoped_address_parameters
 from api.plan_pricing_aggregate_pack import AggregateZipRecord
 from api.plan_pricing_geographic_membership import (
@@ -52,6 +53,7 @@ class GeographicPrices:
     edges: int = 0
     payload_bytes: int = 0
     matched_visits: int = 0
+    shared: bool = False
 
     def record_provider(self, npi, factors, cell_mask, membership):
         """Combine the cheapest rate and eligible cells across admitted bindings."""
@@ -204,28 +206,10 @@ async def _read_providers(session, schema, prices, parameters, eligibility):
         await result.close()
 
 
-async def geographic_prices(session, projection_id, identity, cells, ordinals, args):
-    """Read admitted bindings and eligible offices from one named pricing generation."""
-    from api.ptg2_serving import _factorized_card_frozen_taxonomy
-
+async def priced_bindings(session, projection_id, identity, cells, ordinals):
+    """Read each admitted binding's priced provider sets for the code, before any provider is read."""
     schema = factor_schema(projection_id)
     prices = GeographicPrices(tuple(dict.fromkeys(cells)))
-    if not prices.cells or not ordinals:
-        return prices
-    eligibility, filters = _factorized_card_frozen_taxonomy(args)
-    parameters = scoped_address_parameters(
-        {"projection_id": projection_id, "cells": list(prices.cells), "probe": _MAX_PROVIDER_CELLS + 1, **filters}
-    )
-    exists = await session.scalar(
-        text(f"""
-        SELECT EXISTS (SELECT 1 FROM "{schema}".plan_pricing_provider_cell provider
-            WHERE provider.projection_id=:projection_id AND provider.geo_cell=ANY(CAST(:cells AS varchar[]))
-              {eligibility})
-    """),
-        parameters,
-    )
-    if not exists:
-        return prices
     rates = await read_code_rates(session, projection_id, identity, ordinals)
     set_edges = 0
     remaining_map_bytes = MAX_CELL_WORD_BYTES
@@ -255,8 +239,62 @@ async def geographic_prices(session, projection_id, identity, cells, ordinals, a
             {"schema": schema},
         )
     )
-    parameters["ordinals"] = list(prices.bindings)
-    await _read_providers(session, schema, prices, parameters, eligibility)
+    return prices
+
+
+async def _read_member_vectors(session, schema, prices, cells_by_npi):
+    """Stream the factor vectors of plan members already placed in the requested ZIPs."""
+    statement = text(f"""
+        SELECT p.binding_ordinal, p.npi, {_provider_vector(prices.packed)} AS payload
+          FROM "{schema}".plan_pricing_factor_provider p
+         WHERE p.binding_ordinal = ANY(CAST(:ordinals AS integer[])) AND p.npi = ANY(CAST(:npis AS bigint[]))
+    """).execution_options(yield_per=32 if prices.packed else 8)
+    result = await session.stream(statement, {"ordinals": list(prices.bindings), "npis": list(cells_by_npi)})
+    try:
+        async for ordinal, npi, payload in result:
+            prices.record_provider(npi, prices.decode(payload), cells_by_npi[npi], prices.bindings[ordinal])
+    finally:
+        await result.close()
+
+
+async def geographic_prices(session, projection_id, identity, cells, ordinals, args):
+    """Read admitted bindings and eligible offices from one named pricing generation."""
+    from api.plan_pricing_shared_providers import shared_area_cells, shared_geo_search
+    from api.ptg2_serving import _factorized_card_frozen_taxonomy
+
+    schema = factor_schema(projection_id)
+    cells = tuple(dict.fromkeys(cells))
+    if not cells or not ordinals:
+        return GeographicPrices(cells)
+    search = await shared_geo_search(session) if not parse_min_address_sources(args) else None
+    if search is not None and search.has_zip_index:
+        cells_by_npi = await shared_area_cells(session, search, projection_id, cells, ordinals, args)
+        check_bound(sum(mask.bit_count() for mask in cells_by_npi.values()), _MAX_PROVIDER_CELLS)
+        prices = await priced_bindings(session, projection_id, identity, cells, ordinals) if cells_by_npi else None
+        if prices is None or not prices.bindings:
+            return GeographicPrices(cells, shared=True)
+        prices.shared = True
+        await _read_member_vectors(session, schema, prices, cells_by_npi)
+    else:
+        eligibility, filters = _factorized_card_frozen_taxonomy(args)
+        parameters = scoped_address_parameters(
+            {"projection_id": projection_id, "cells": list(cells), "probe": _MAX_PROVIDER_CELLS + 1, **filters}
+        )
+        exists = await session.scalar(
+            text(f"""
+            SELECT EXISTS (SELECT 1 FROM "{schema}".plan_pricing_provider_cell provider
+                WHERE provider.projection_id=:projection_id AND provider.geo_cell=ANY(CAST(:cells AS varchar[]))
+                  {eligibility})
+        """),
+            parameters,
+        )
+        if not exists:
+            return GeographicPrices(cells)
+        prices = await priced_bindings(session, projection_id, identity, cells, ordinals)
+        if not prices.bindings:
+            return prices
+        parameters["ordinals"] = list(prices.bindings)
+        await _read_providers(session, schema, prices, parameters, eligibility)
     for membership in prices.bindings.values():
         prices.matched_sets.extend(membership.matching_sets())
     return prices
