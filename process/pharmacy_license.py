@@ -44,7 +44,7 @@ from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
 
 logger = logging.getLogger(__name__)
-from process.control_lifecycle import mark_control_run
+from process.control_lifecycle import control_run_failure_guard, mark_control_run
 from process.live_progress import enqueue_live_progress
 
 FDA_STATE_BOARD_URL = (
@@ -3281,25 +3281,27 @@ async def pharmacy_license_start(ctx, task=None):
         phase_detail="pharmacy-license running",
         progress_message="running",
     )
-    await ensure_database(test_mode)
+    # The try below records its own failures.
+    async with control_run_failure_guard(run_id, "pharmacy-license failed"):
+        await ensure_database(test_mode)
 
-    schema = await _ensure_tables()
-    await _truncate_stage_table(schema)
-    if PHARM_LICENSE_DEFER_ADDITIONAL_INDEXES and PHARM_LICENSE_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT:
-        await _drop_secondary_indexes(schema)
+        schema = await _ensure_tables()
+        await _truncate_stage_table(schema)
+        if PHARM_LICENSE_DEFER_ADDITIONAL_INDEXES and PHARM_LICENSE_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT:
+            await _drop_secondary_indexes(schema)
 
-    now = datetime.datetime.utcnow()
-    await _upsert_run(
-        {
-            "run_id": run_id,
-            "import_id": import_id,
-            "status": "running",
-            "started_at": now,
-            "finished_at": None,
-            "source_summary": {"test_mode": test_mode, "states": []},
-            "error_text": None,
-        }
-    )
+        now = datetime.datetime.utcnow()
+        await _upsert_run(
+            {
+                "run_id": run_id,
+                "import_id": import_id,
+                "status": "running",
+                "started_at": now,
+                "finished_at": None,
+                "source_summary": {"test_mode": test_mode, "states": []},
+                "error_text": None,
+            }
+        )
 
     try:
         fda_html = await download_it(FDA_STATE_BOARD_URL, local_timeout=120)

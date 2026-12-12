@@ -6,6 +6,9 @@ import importlib
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import pytest
+
+from process import control_lifecycle
 
 module = importlib.import_module("process.partd_formulary_network")
 
@@ -167,3 +170,19 @@ def test_import_artifact_preserves_materialization_order(tmp_path, monkeypatch):
         "materialize_activity",
         "materialize_pricing",
     ]
+
+
+async def test_start_setup_failure_after_running_mark_fails_the_run(monkeypatch):
+    running_mark, terminal_mark = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(module, "mark_control_run", running_mark)
+    monkeypatch.setattr(module, "_ensure_tables", AsyncMock(side_effect=LookupError("stage schema is missing")))
+    monkeypatch.setattr(control_lifecycle, "mark_control_run", terminal_mark)
+    monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+
+    with pytest.raises(LookupError):
+        await module.partd_formulary_network_start({}, {"run_id": "run_partd_start"})
+
+    assert running_mark.await_args.kwargs["status"] == "running"
+    assert terminal_mark.await_args.kwargs["status"] == "failed"
+    assert terminal_mark.await_args.kwargs["phase_detail"] == "partd-formulary-network failed"
+    assert terminal_mark.await_args.kwargs["error"] == {"code": "import_failed", "message": "stage schema is missing"}

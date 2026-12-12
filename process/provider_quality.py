@@ -38,7 +38,7 @@ from db.models import (
     PricingSviZcta,
     ProviderEnrichmentSummary,
 )
-from process.control_lifecycle import mark_control_run
+from process.control_lifecycle import control_run_failure_guard, mark_control_run
 from process.ext.utils import (
     download_it_and_save,
     ensure_database,
@@ -1775,61 +1775,62 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
         progress_message="splitting source files",
     )
 
-    await ensure_database(test_mode)
+    # Finalize owns the run once it is enqueued.
+    async with control_run_failure_guard(run_id, "provider-quality start failed"):
+        await ensure_database(test_mode)
 
-    step_started_at = _step_start("prepare staging tables")
-    _classes, schema = await _prepare_tables(stage_suffix, test_mode)
-    _step_end("prepare staging tables", step_started_at)
+        step_started_at = _step_start("prepare staging tables")
+        _classes, schema = await _prepare_tables(stage_suffix, test_mode)
+        _step_end("prepare staging tables", step_started_at)
 
-    step_started_at = _step_start("resolve provider quality sources")
-    source_specs_by_dataset = _resolve_sources(test_mode=test_mode)
-    _step_end("resolve provider quality sources", step_started_at)
+        step_started_at = _step_start("resolve provider quality sources")
+        source_specs_by_dataset = _resolve_sources(test_mode=test_mode)
+        _step_end("resolve provider quality sources", step_started_at)
 
-    work_dir = _run_dir(import_id_val, run_id)
-    downloads_dir = work_dir / "downloads"
-    chunks_root = work_dir / "chunks"
-    chunks_root.mkdir(parents=True, exist_ok=True)
+        work_dir = _run_dir(import_id_val, run_id)
+        downloads_dir = work_dir / "downloads"
+        chunks_root = work_dir / "chunks"
+        chunks_root.mkdir(parents=True, exist_ok=True)
 
-    chunks: list[dict[str, Any]] = []
-    local_paths_by_dataset: dict[str, list[str]] = {}
-    degraded_sources: list[dict[str, Any]] = []
+        chunks: list[dict[str, Any]] = []
+        local_paths_by_dataset: dict[str, list[str]] = {}
+        degraded_sources: list[dict[str, Any]] = []
 
-    await _init_run_state(redis, run_id, 0)
+        await _init_run_state(redis, run_id, 0)
 
-    semaphore = asyncio.Semaphore(PROVIDER_QUALITY_DOWNLOAD_CONCURRENCY)
+        semaphore = asyncio.Semaphore(PROVIDER_QUALITY_DOWNLOAD_CONCURRENCY)
 
-    async def _download_split_source(dataset_key: str, source_spec: dict[str, Any], source_index: int):
-        async with semaphore:
-            reporting_year = max(_safe_int(source_spec.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
-            step = _step_start(f"download+split {dataset_key} year={reporting_year}")
-            try:
-                local_path, degraded = await _download_source_file(
-                    dataset_key,
-                    source_spec,
-                    str(downloads_dir),
-                    test_mode,
-                )
-                split_chunks = await _split_source_into_chunks(
-                    dataset_key=dataset_key,
-                    source_path=local_path,
-                    chunks_dir=chunks_root / dataset_key,
-                    test_mode=test_mode,
-                )
-                for chunk in split_chunks:
-                    chunk["reporting_year"] = reporting_year
-                    chunk["source_index"] = source_index
-                return dataset_key, local_path, split_chunks, degraded, reporting_year
-            finally:
-                _step_end(f"download+split {dataset_key} year={reporting_year}", step)
+        async def _download_split_source(dataset_key: str, source_spec: dict[str, Any], source_index: int):
+            async with semaphore:
+                reporting_year = max(_safe_int(source_spec.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
+                step = _step_start(f"download+split {dataset_key} year={reporting_year}")
+                try:
+                    local_path, degraded = await _download_source_file(
+                        dataset_key,
+                        source_spec,
+                        str(downloads_dir),
+                        test_mode,
+                    )
+                    split_chunks = await _split_source_into_chunks(
+                        dataset_key=dataset_key,
+                        source_path=local_path,
+                        chunks_dir=chunks_root / dataset_key,
+                        test_mode=test_mode,
+                    )
+                    for chunk in split_chunks:
+                        chunk["reporting_year"] = reporting_year
+                        chunk["source_index"] = source_index
+                    return dataset_key, local_path, split_chunks, degraded, reporting_year
+                finally:
+                    _step_end(f"download+split {dataset_key} year={reporting_year}", step)
 
-    dataset_tasks = [
-        asyncio.create_task(_download_split_source(dataset.key, source_spec, idx))
-        for dataset in DATASETS
-        for idx, source_spec in enumerate(source_specs_by_dataset.get(dataset.key, []))
-    ]
+        dataset_tasks = [
+            asyncio.create_task(_download_split_source(dataset.key, source_spec, idx))
+            for dataset in DATASETS
+            for idx, source_spec in enumerate(source_specs_by_dataset.get(dataset.key, []))
+        ]
 
-    step_started_at = _step_start("download+split+enqueue chunks (streaming)")
-    try:
+        step_started_at = _step_start("download+split+enqueue chunks (streaming)")
         try:
             for completed in asyncio.as_completed(dataset_tasks):
                 dataset_key, local_path, split_chunks, degraded, reporting_year = await completed
@@ -1879,45 +1880,45 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
             except Exception as metadata_exc:
                 logger.warning("Failed to write provider-quality failed_source metadata: %r", metadata_exc)
             raise
-    finally:
-        for task_ref in dataset_tasks:
-            if not task_ref.done():
-                task_ref.cancel()
-    _step_end("download+split+enqueue chunks (streaming)", step_started_at)
+        finally:
+            for task_ref in dataset_tasks:
+                if not task_ref.done():
+                    task_ref.cancel()
+        _step_end("download+split+enqueue chunks (streaming)", step_started_at)
 
-    run_manifest_map = {
-        "import_id": import_id_val,
-        "run_id": run_id,
-        "stage_suffix": stage_suffix,
-        "schema": schema,
-        "test_mode": test_mode,
-        "sources": source_specs_by_dataset,
-        "local_paths": local_paths_by_dataset,
-        "degraded_sources": degraded_sources,
-        "chunks": chunks,
-        "total_chunks": len(chunks),
-        "total_rows": 0,
-        "year": max(PROVIDER_QUALITY_YEAR_WINDOW) if PROVIDER_QUALITY_YEAR_WINDOW else PROVIDER_QUALITY_MIN_YEAR,
-        "created_at": datetime.datetime.utcnow().isoformat(),
-        "work_dir": str(work_dir),
-    }
-
-    manifest_path = _manifest_path(work_dir)
-    _write_manifest(manifest_path, run_manifest_map)
-
-    await redis.enqueue_job(
-        "provider_quality_finalize",
-        {
+        run_manifest_map = {
             "import_id": import_id_val,
             "run_id": run_id,
             "stage_suffix": stage_suffix,
             "schema": schema,
-            "manifest_path": str(manifest_path),
             "test_mode": test_mode,
-        },
-        _queue_name=PROVIDER_QUALITY_FINISH_QUEUE_NAME,
-        _job_id=f"provider_quality_finalize_{run_id}",
-    )
+            "sources": source_specs_by_dataset,
+            "local_paths": local_paths_by_dataset,
+            "degraded_sources": degraded_sources,
+            "chunks": chunks,
+            "total_chunks": len(chunks),
+            "total_rows": 0,
+            "year": max(PROVIDER_QUALITY_YEAR_WINDOW) if PROVIDER_QUALITY_YEAR_WINDOW else PROVIDER_QUALITY_MIN_YEAR,
+            "created_at": datetime.datetime.utcnow().isoformat(),
+            "work_dir": str(work_dir),
+        }
+
+        manifest_path = _manifest_path(work_dir)
+        _write_manifest(manifest_path, run_manifest_map)
+
+        await redis.enqueue_job(
+            "provider_quality_finalize",
+            {
+                "import_id": import_id_val,
+                "run_id": run_id,
+                "stage_suffix": stage_suffix,
+                "schema": schema,
+                "manifest_path": str(manifest_path),
+                "test_mode": test_mode,
+            },
+            _queue_name=PROVIDER_QUALITY_FINISH_QUEUE_NAME,
+            _job_id=f"provider_quality_finalize_{run_id}",
+        )
 
     _step_end(
         "provider-quality enqueue+split "

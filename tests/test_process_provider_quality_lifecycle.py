@@ -1,11 +1,15 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
+from unittest.mock import AsyncMock
+
 import pytest
 
+from process import control_lifecycle
 from tests.test_process_provider_quality_unit import (
     _FakeRedis,
     provider_quality,
 )
+
 
 @pytest.mark.asyncio
 async def test_enqueue_materialize_phase_shards_sets_progress_and_jobs(monkeypatch):
@@ -206,8 +210,43 @@ async def test_ensure_provider_quality_rx_agg_table_builds_once(monkeypatch):
     )
 
     assert scalar_calls_by_metric["total"] == 1
-    assert any("CREATE TABLE IF NOT EXISTS mrf.pricing_provider_quality_rx_agg_stage_test" in statement_sql for statement_sql in statements)
+    assert any(
+        "CREATE TABLE IF NOT EXISTS mrf.pricing_provider_quality_rx_agg_stage_test" in statement_sql
+        for statement_sql in statements
+    )
     assert any("FROM mrf.pricing_provider_prescription r" in statement_sql for statement_sql in statements)
     assert any("WHERE r.year IN (2023)" in statement_sql for statement_sql in statements)
     assert any("CREATE UNIQUE INDEX IF NOT EXISTS" in statement_sql for statement_sql in statements)
     assert statements[-1] == "ANALYZE mrf.pricing_provider_quality_rx_agg_stage_test;"
+
+
+@pytest.mark.asyncio
+async def test_start_source_failure_after_running_mark_fails_the_run(tmp_path, monkeypatch):
+    running_mark, terminal_mark, metadata_write = AsyncMock(), AsyncMock(), AsyncMock()
+    dataset_key = provider_quality.DATASETS[0].key
+    monkeypatch.setattr(provider_quality, "mark_control_run", running_mark)
+    monkeypatch.setattr(provider_quality, "ensure_database", AsyncMock())
+    monkeypatch.setattr(provider_quality, "_prepare_tables", AsyncMock(return_value=({}, "mrf")))
+    monkeypatch.setattr(
+        provider_quality, "_resolve_sources", lambda **_kwargs: {dataset_key: [{"reporting_year": 2024}]}
+    )
+    monkeypatch.setattr(provider_quality, "_run_dir", lambda *_args: tmp_path)
+    monkeypatch.setattr(provider_quality, "_init_run_state", AsyncMock())
+    monkeypatch.setattr(
+        provider_quality, "_download_source_file", AsyncMock(side_effect=LookupError("source file is unavailable"))
+    )
+    monkeypatch.setattr(provider_quality, "_insert_run_metadata", metadata_write)
+    monkeypatch.setattr(control_lifecycle, "mark_control_run", terminal_mark)
+    monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+
+    with pytest.raises(LookupError):
+        await provider_quality.provider_quality_start({"redis": _FakeRedis()}, {"run_id": "run_quality_start"})
+
+    assert running_mark.await_args.kwargs["status"] == "running"
+    assert metadata_write.await_args.kwargs["status"] == "failed_source"
+    assert terminal_mark.await_args.kwargs["status"] == "failed"
+    assert terminal_mark.await_args.kwargs["phase_detail"] == "provider-quality start failed"
+    assert terminal_mark.await_args.kwargs["error"] == {
+        "code": "import_failed",
+        "message": "source file is unavailable",
+    }

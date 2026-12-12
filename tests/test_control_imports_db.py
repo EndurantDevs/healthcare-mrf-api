@@ -38,6 +38,7 @@ from tests.test_provider_directory_source_worker_launch import secret_selection 
 from tests.test_provider_directory_source_worker_launch import source_runtime_mount as source_runtime_mount
 
 claims_pricing = importlib.import_module("process.claims_pricing")
+pharmacy_license = importlib.import_module("process.pharmacy_license")
 
 pytestmark = [
     pytest.mark.asyncio(loop_scope="module"),
@@ -446,13 +447,40 @@ async def test_running_status_clears_previous_finished_at(monkeypatch):
         await _drop_import_run_schema()
 
 
+async def _queue_start_failure_run(monkeypatch, run_id: str, importer: str, family: str) -> None:
+    monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "0")
+    monkeypatch.setattr(control_lifecycle, "write_live_progress", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+    queued_at = control_imports.utc_now()
+    await db.execute(
+        control_imports.insert(ImportRun).values(
+            run_id=run_id,
+            engine=control_imports.ENGINE_NAME,
+            importer=importer,
+            family=family,
+            status="queued",
+            phase_detail="enqueued",
+            params={},
+            created_at=queued_at,
+            heartbeat_at=queued_at,
+            progress={"unit": "run", "total": 1, "done": 0, "pct": 0, "message": "queued"},
+        )
+    )
+
+
+async def _assert_start_failure_recorded(run_id: str, phase_detail: str, message: str) -> None:
+    stored_run = (await db.execute(select(ImportRun).where(ImportRun.run_id == run_id))).scalar_one()
+    assert (stored_run.status, stored_run.phase_detail) == ("failed", phase_detail)
+    assert stored_run.error == {"code": "import_failed", "message": message}
+    assert stored_run.started_at is not None
+    assert stored_run.finished_at is not None
+
+
 async def test_claims_start_failure_after_running_mark_fails_the_run(monkeypatch):
     """A start task that raises after its running mark leaves the run failed with the error."""
     await _reset_import_run_schema()
     try:
-        monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "0")
-        monkeypatch.setattr(control_lifecycle, "write_live_progress", lambda *_args, **_kwargs: None)
-        monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
+        await _queue_start_failure_run(monkeypatch, "run_claims_start", "claims-pricing", "pricing")
         monkeypatch.setattr(claims_pricing, "ensure_database", AsyncMock())
         monkeypatch.setattr(claims_pricing, "_prepare_split_tables", AsyncMock(return_value=({}, "mrf")))
         monkeypatch.setattr(claims_pricing, "_fetch_catalog", AsyncMock(return_value={"dataset": []}))
@@ -461,30 +489,32 @@ async def test_claims_start_failure_after_running_mark_fails_the_run(monkeypatch
             "_resolve_sources_async",
             AsyncMock(side_effect=LookupError("catalog entry has no landing page")),
         )
-        queued_at = control_imports.utc_now()
-        await db.execute(
-            control_imports.insert(ImportRun).values(
-                run_id="run_claims_start",
-                engine=control_imports.ENGINE_NAME,
-                importer="claims-pricing",
-                family="pricing",
-                status="queued",
-                phase_detail="enqueued",
-                params={},
-                created_at=queued_at,
-                heartbeat_at=queued_at,
-                progress={"unit": "run", "total": 1, "done": 0, "pct": 0, "message": "queued"},
-            )
-        )
 
         with pytest.raises(LookupError):
             await claims_pricing.claims_pricing_start({"redis": object()}, {"run_id": "run_claims_start"})
 
-        stored_run = (await db.execute(select(ImportRun).where(ImportRun.run_id == "run_claims_start"))).scalar_one()
-        assert (stored_run.status, stored_run.phase_detail) == ("failed", "claims-pricing start failed")
-        assert stored_run.error == {"code": "import_failed", "message": "catalog entry has no landing page"}
-        assert stored_run.started_at is not None
-        assert stored_run.finished_at is not None
+        await _assert_start_failure_recorded(
+            "run_claims_start", "claims-pricing start failed", "catalog entry has no landing page"
+        )
+    finally:
+        await _drop_import_run_schema()
+
+
+async def test_pharmacy_license_setup_failure_fails_the_run(monkeypatch):
+    """A raise between the running mark and the import's own handler leaves the run failed."""
+    await _reset_import_run_schema()
+    try:
+        await _queue_start_failure_run(monkeypatch, "run_pharmacy_start", "pharmacy-license", "pharmacy")
+        monkeypatch.setattr(
+            pharmacy_license, "ensure_database", AsyncMock(side_effect=LookupError("license schema is missing"))
+        )
+
+        with pytest.raises(LookupError):
+            await pharmacy_license.pharmacy_license_start({}, {"run_id": "run_pharmacy_start"})
+
+        await _assert_start_failure_recorded(
+            "run_pharmacy_start", "pharmacy-license failed", "license schema is missing"
+        )
     finally:
         await _drop_import_run_schema()
 
