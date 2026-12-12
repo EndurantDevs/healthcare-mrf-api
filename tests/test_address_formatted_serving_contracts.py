@@ -307,3 +307,20 @@ def test_shared_public_redaction_renders_every_nested_address_locally():
 
     assert payload["address_list"][0]["formatted_address"] == ("3800 South Whitney Avenue, Independence, MO 64055")
     assert payload["address_list"][1]["formatted_address"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_present", [True, False])
+async def test_component_insert_reads_archive_fields_only_when_present(monkeypatch, is_present):
+    monkeypatch.setattr(directory, "_is_table_present", AsyncMock(return_value=is_present))
+
+    async with directory.overlay_batch.archive_scope(directory, "mrf"):
+        sql = directory._address_overlay_component_insert_sql(
+            "mrf", "overlay_stage", component="practitioner_address", source_ids=["source-a"]
+        )
+
+    assert ("premise_key" in sql) is is_present
+    assert ('LEFT JOIN "mrf"."address_archive_v2" archive' in sql) is is_present
+    assert ('NOT EXISTS (SELECT FROM "mrf"."address_alias_v1" active' in sql) is is_present
+    assert ("COALESCE(stage_row.lat, archive.lat)" in sql) is is_present
+    assert directory.overlay_batch._ARCHIVE.get() is None

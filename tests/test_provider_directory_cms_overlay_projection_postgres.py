@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from process import provider_directory_address_batch as address_batch
 from process import provider_directory_address_overlay_archive as overlay_archive
 from process import provider_directory_cms_overlay_projection as projection
 from tests.provider_directory_profile_delta_test_support import _delta_database
@@ -291,16 +293,67 @@ async def _setup(database, schema, monkeypatch):
     return fence
 
 
-async def _physical(database, schema, fence):
+async def _physical(database, schema, fence, table="physical_overlay"):
     sources = [item.source_id for item in fence.datasets]
+    if table != "physical_overlay":
+        await database.status(f"CREATE UNLOGGED TABLE {schema}.{table} (LIKE {schema}.physical_overlay)")
     return await fhir._populate_address_overlay_stage(
         schema,
-        "physical_overlay",
-        f"{schema}.physical_overlay",
+        table,
+        f"{schema}.{table}",
         None,
         sources,
         {"source_ids": sources},
     )
+
+
+async def _archive_every_inserted_address(database, schema, fence):
+    """Give each inserted row an archive row, and the alias source fields its target must replace."""
+    await _physical(database, schema, fence, "probe_overlay")
+    await database.status(
+        f"""INSERT INTO {schema}.address_archive_v2 (address_key,premise_key,lat,long)
+        SELECT DISTINCT built.address_key,built.address_key,45,-70 FROM {schema}.probe_overlay built
+        WHERE built.source_id = ANY(CAST(:sources AS varchar[])) AND NOT EXISTS (
+            SELECT FROM {schema}.address_archive_v2 archived WHERE archived.address_key = built.address_key)
+        UNION ALL SELECT CAST(:source AS uuid),CAST(:source AS uuid),50,-80""",
+        sources=[item.source_id for item in fence.datasets],
+        source=SOURCE_KEY,
+    )
+
+
+@pytest.mark.asyncio
+async def test_inserted_rows_take_archive_fields_without_a_rewrite(monkeypatch):
+    async with _delta_database(monkeypatch) as (database, schema):
+        fence = await _setup(database, schema, monkeypatch)
+        await _archive_every_inserted_address(database, schema, fence)
+        with monkeypatch.context() as patch:
+            patch.setattr(address_batch, "archive_scope", lambda *_args: nullcontext())
+            rewritten = await _physical(database, schema, fence, "rewritten_overlay")
+        written_once = await _physical(database, schema, fence)
+        assert (
+            await database.scalar(f"""SELECT count(*) FROM (
+            (SELECT to_jsonb(built)-'published_at' FROM {schema}.physical_overlay built
+             EXCEPT ALL SELECT to_jsonb(built)-'published_at' FROM {schema}.rewritten_overlay built)
+            UNION ALL
+            (SELECT to_jsonb(built)-'published_at' FROM {schema}.rewritten_overlay built
+             EXCEPT ALL SELECT to_jsonb(built)-'published_at' FROM {schema}.physical_overlay built)) difference""")
+            == 0
+        )
+        copied_fixes = await database.first(f"""SELECT
+            count(*) FILTER (WHERE incumbent.premise_key IS DISTINCT FROM built.premise_key) AS premise_rows,
+            count(*) FILTER (WHERE (incumbent.lat,incumbent.long) IS DISTINCT FROM (built.lat,built.long)) AS coordinate_rows
+            FROM {schema}.provider_directory_address_overlay incumbent
+            JOIN {schema}.physical_overlay built USING (source_record_id)""")
+        # Only copied incumbent rows still need the hydrate UPDATEs; every inserted row is written once.
+        assert written_once["archive_premise_key_backfill_rows"] == copied_fixes.premise_rows
+        assert written_once["archive_coordinate_backfill_rows"] == copied_fixes.coordinate_rows
+        assert rewritten["archive_premise_key_backfill_rows"] > copied_fixes.premise_rows
+        assert rewritten["archive_coordinate_backfill_rows"] > copied_fixes.coordinate_rows
+        alias = await database.first(
+            f"SELECT premise_key,lat,long FROM {schema}.physical_overlay WHERE source_record_id=:id",
+            id="provider_directory_fhir:practitioner_role:cms-npd:role:site",
+        )
+        assert (str(alias.premise_key), alias.lat, alias.long) == (PREMISE_KEY, 40, -75)
 
 
 @pytest.mark.asyncio
