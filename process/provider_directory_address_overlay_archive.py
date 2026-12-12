@@ -28,12 +28,13 @@ def _is_archive_writable(fhir):
 
 
 def missing_addresses_sql(stage_ref, archive_ref, missing_ref):
-    """Stage one unkeyed address per overlay key without an archive row, under the Location archive's state rule."""
+    """Stage every address text whose overlay key has no archive row, under the Location archive's state rule."""
     state = "COALESCE(NULLIF(stage_row.state_name, ''), stage_row.state_code)"
     # The key stays empty so the resolver computes it: a copied row may carry an older ruleset's key.
+    # Every text is staged, not one per key: such a copy can share its key with an address the current rules key apart.
     return f"""
         CREATE UNLOGGED TABLE {missing_ref} AS
-        SELECT DISTINCT ON (stage_row.address_key)
+        SELECT DISTINCT
                NULL::uuid AS address_key,
                stage_row.address_key AS overlay_address_key,
                stage_row.first_line,
@@ -46,8 +47,7 @@ def missing_addresses_sql(stage_ref, archive_ref, missing_ref):
          WHERE NOT EXISTS (
                 SELECT 1 FROM {archive_ref} AS archived WHERE archived.address_key = stage_row.address_key
            )
-           AND UPPER(BTRIM({state})) NOT IN ({JUNK_STATES_SQL})
-         ORDER BY stage_row.address_key, stage_row.source_record_id;
+           AND UPPER(BTRIM({state})) NOT IN ({JUNK_STATES_SQL});
     """
 
 

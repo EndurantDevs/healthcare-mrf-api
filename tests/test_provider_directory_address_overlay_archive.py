@@ -131,7 +131,9 @@ def test_missing_address_stage_keeps_the_location_archive_state_rule():
 
     assert "COALESCE(NULLIF(stage_row.state_name, ''), stage_row.state_code) AS state_name" in stage_sql
     assert "NOT IN ('UN', 'XX', 'ZZ', 'NULL', 'N/A')" in stage_sql
-    assert "SELECT DISTINCT ON (stage_row.address_key)" in stage_sql
+    # Not one row per key: a copied row can share its stored key with an address the current rules key apart.
+    assert "SELECT DISTINCT\n" in stage_sql
+    assert "DISTINCT ON" not in stage_sql
 
 
 def test_null_key_metrics_count_dropped_directory_keys():
