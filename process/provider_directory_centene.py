@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import logging
 import os
 import re
@@ -178,6 +179,8 @@ _SECONDARY_PUNCTUATION_CHARS = ("'", "-", " ", ".")
 _ORG_TYPE_CODES = ("ntwk", "prov", "pay", "bus", "prvgrp", "fac", "payer", "3", "4", "5", "6")
 
 _FHIR_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_R4_ID_RE = re.compile(r"[A-Za-z0-9.-]{1,64}")
+_NON_R4_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9.-]+")
 _PARSED_API_BASE = urlsplit(API_BASE)
 _API_BASE_PATH = _PARSED_API_BASE.path.rstrip("/")
 _UTC_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
@@ -689,15 +692,56 @@ def _normalize_identifiers(resource: dict[str, Any]) -> dict[str, Any]:
     return {**resource, "identifier": normalized_identifiers}
 
 
+def normalize_id(raw_id: str) -> str:
+    """Map an upstream id outside FHIR R4 id syntax to a stable valid id: cleaned prefix plus a hash suffix."""
+    if _R4_ID_RE.fullmatch(raw_id):
+        return raw_id
+    digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:10]
+    prefix = _NON_R4_ID_CHARS_RE.sub("-", raw_id).strip("-")[:53].rstrip("-")
+    return f"{prefix}-{digest}" if prefix else digest
+
+
+def _mapped_reference(reference: str) -> str:
+    head, separator, raw_id = reference.rpartition("/")
+    if not raw_id or reference.startswith("#"):  # empty target or a contained-resource reference
+        return reference
+    normalized_id = normalize_id(raw_id)
+    return reference if normalized_id == raw_id else f"{head}{separator}{normalized_id}"
+
+
+def _with_mapped_references(node: Any) -> Any:
+    """Rewrite every nested reference target to its normalized id, returning unchanged nodes as-is."""
+    if isinstance(node, list):
+        items = [_with_mapped_references(item) for item in node]
+        return node if all(new is old for new, old in zip(items, node, strict=True)) else items
+    if not isinstance(node, dict):
+        return node
+    changed_by_key = {}
+    for key, value in node.items():
+        is_reference = key == "reference" and isinstance(value, str)
+        updated = _mapped_reference(value) if is_reference else _with_mapped_references(value)
+        if updated is not value:
+            changed_by_key[key] = updated
+    return {**node, **changed_by_key} if changed_by_key else node
+
+
 def normalize_resource_and_url(
     source_id: str,
     resource: dict[str, Any],
     resource_url: str | None,
 ) -> tuple[dict[str, Any], str | None]:
-    """Strip valueless Centene identifier stubs and quarantine non-Luhn us-npi values."""
+    """Strip valueless identifier stubs, quarantine non-Luhn us-npi values, and map ids to FHIR R4 syntax."""
     if source_id != SOURCE_ID or not isinstance(resource, dict):
         return resource, resource_url
-    return _normalize_identifiers(resource), resource_url
+    # Centene publishes ids such as "#" + code, free text with spaces, and ids over 64 characters;
+    # the network worker only accepts FHIR R4 ids, so ids and every reference to them are mapped together.
+    # shortcut: reference repair GETs a normalized id as-is, so a missing target with a mapped id stays
+    # unresolved; keep a raw-id map (as Medica does) if such references ever appear.
+    normalized_by_field = _with_mapped_references(_normalize_identifiers(resource))
+    raw_id = normalized_by_field.get("id")
+    if isinstance(raw_id, str) and raw_id and normalize_id(raw_id) != raw_id:
+        normalized_by_field = {**normalized_by_field, "id": normalize_id(raw_id)}
+    return normalized_by_field, resource_url
 
 
 def _parse_single_resource(

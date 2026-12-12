@@ -8,6 +8,7 @@ import dataclasses
 import datetime
 import importlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -347,6 +348,41 @@ def test_centene_normalize_strips_valueless_stubs_and_quarantines_bad_npi():
         centene.SOURCE_ID, _synthetic_practitioner("p-ok", "2026-12-07T00:00:00.000Z")
     )
     assert parsed_good is not None and parsed_good[1]["npi"] == 1234567893
+
+
+def test_centene_normalize_maps_ids_and_references_to_fhir_r4_syntax():
+    """Map hash-prefixed, free-text and overlong upstream ids, and every reference to them, to stable R4 ids."""
+    long_id = "a1-" + "b" * 68
+    raw_by_field = {
+        "resourceType": "PractitionerRole",
+        "id": "Example, Alex 12 & Co",
+        "practitioner": {"reference": "Practitioner/#0A1B2C3D4"},
+        "organization": {"reference": "Organization/org-1"},
+        "location": [{"reference": f"{centene.API_BASE}/Location/{long_id}"}, {"reference": "#contained-1"}],
+        "healthcareService": [{"reference": "HealthcareService/12-#AB3"}],
+        "extension": [{"extension": [{"valueReference": {"reference": "Organization/#0A1B2C3D5"}}]}],
+    }
+    normalized, url = centene.normalize_resource_and_url(centene.SOURCE_ID, raw_by_field, "kept-url")
+
+    assert url == "kept-url"
+    assert normalized["id"] == centene.normalize_id("Example, Alex 12 & Co")
+    assert normalized["id"].startswith("Example-Alex-12-Co-")
+    assert normalized["practitioner"]["reference"] == f"Practitioner/{centene.normalize_id('#0A1B2C3D4')}"
+    assert normalized["organization"] is raw_by_field["organization"]
+    assert normalized["location"][0]["reference"] == f"{centene.API_BASE}/Location/{centene.normalize_id(long_id)}"
+    assert normalized["location"][1] is raw_by_field["location"][1]
+    assert normalized["healthcareService"][0]["reference"] == f"HealthcareService/{centene.normalize_id('12-#AB3')}"
+    nested = normalized["extension"][0]["extension"][0]["valueReference"]["reference"]
+    assert nested == f"Organization/{centene.normalize_id('#0A1B2C3D5')}"
+    for raw_id in ("#0A1B2C3D4", "Example, Alex 12 & Co", long_id, "12-#AB3", "#", "a_b"):
+        mapped = centene.normalize_id(raw_id)
+        assert re.fullmatch(r"[A-Za-z0-9.-]{1,64}", mapped) and mapped == centene.normalize_id(raw_id)
+    assert centene.normalize_id("#0A1B2C3D4") != centene.normalize_id("0A1B2C3D4")
+    assert raw_by_field["id"] == "Example, Alex 12 & Co"
+    assert raw_by_field["practitioner"] == {"reference": "Practitioner/#0A1B2C3D4"}
+
+    clean_by_field = {"resourceType": "Organization", "id": "org-1", "partOf": {"reference": "Organization/org-0"}}
+    assert centene.normalize_resource_and_url(centene.SOURCE_ID, clean_by_field, None)[0] is clean_by_field
 
 
 def test_centene_initial_intervals_cover_full_range_without_gaps():
