@@ -1065,3 +1065,12 @@ async def test_overlay_skips_healthcare_service_locations_when_direct_locations_
             ("entry-direct", "100 Direct Way"),
             ("entry-fallback", "200 Service Blvd"),
         ]
+
+
+@pytest.mark.asyncio
+async def test_payer_corroboration_anchor_distance_matches_correlated_reference(monkeypatch):
+    from tests.test_address_corroboration_premise_postgres import (
+        test_set_based_anchor_distance_matches_correlated_reference,
+    )
+
+    await test_set_based_anchor_distance_matches_correlated_reference(monkeypatch)

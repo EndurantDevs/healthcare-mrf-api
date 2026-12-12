@@ -24,22 +24,25 @@ def _key(number):
     return UUID(int=number)
 
 
+_OFFICES_DDL = """CREATE TEMP TABLE offices (location_key text, npi bigint, inferred_npi bigint, entity_type text,
+            first_line text, zip5 text, postal_code text, premise_key uuid, address_key uuid, type text,
+            address_source_mask int, date_added date, state_name text, state_code text, lat float8, long float8,
+            address_precision text, building_key text, distinct_payer_count int, distinct_fhir_payer_count int,
+            distinct_mrf_only_payer_count int, fhir_payer_credit numeric, mrf_only_payer_credit numeric,
+            is_hospital_facility boolean, min_payer_npi_location_count int, global_logit real,
+            confidence_score smallint, confidence_tier smallint, payer_positive_logits jsonb);"""
+
+
 async def _create_inputs(conn):
     """Create temporary scorer inputs with redirect, conflicting-premise and mail cases."""
-    await conn.execute("""
+    await conn.execute(f"""
         SET LOCAL jit = off;
         CREATE TEMP TABLE archive_snapshot (address_key uuid PRIMARY KEY, premise_key uuid, merged_into uuid);
         CREATE TEMP TABLE overlay (npi bigint, first_line text, postal_code text, address_key uuid, source_id text);
         CREATE TEMP TABLE mrf_address_evidence
             (LIKE overlay, type text, issuer_id int, issuer_name text, source_url text);
         CREATE TEMP TABLE provider_enrollment_hospital(address_line_1 text,zip_code text);
-        CREATE TEMP TABLE offices (location_key text, npi bigint, inferred_npi bigint, entity_type text,
-            first_line text, zip5 text, postal_code text, premise_key uuid, address_key uuid, type text,
-            address_source_mask int, date_added date, state_name text, state_code text, lat float8, long float8,
-            address_precision text, building_key text, distinct_payer_count int, distinct_fhir_payer_count int,
-            distinct_mrf_only_payer_count int, fhir_payer_credit numeric, mrf_only_payer_credit numeric,
-            is_hospital_facility boolean, min_payer_npi_location_count int, global_logit real,
-            confidence_score smallint, confidence_tier smallint, payer_positive_logits jsonb);
+        {_OFFICES_DDL}
         INSERT INTO provider_enrollment_hospital VALUES ('100 N CTR RD','10001');
         """)
     await conn.executemany(
@@ -560,5 +563,130 @@ async def test_sql_legacy_keys_preserve_number_words_raw_streets_and_null_fallba
     try:
         actual_keys = [office[0] for office in await conn.fetch(sql, *zip(*keys))]
         assert actual_keys == [scoring.normalize_building_key(*spelling) for spelling in keys]
+    finally:
+        await conn.close()
+
+
+def _correlated_anchor_ctes_sql(haversine_sql):
+    """The per-building correlated lookup the shard query used before; kept here as the reference."""
+    return f"""
+    npi_anchors AS (
+        SELECT
+            npi,
+            COUNT(*) FILTER (WHERE has_cms_doctors)::int AS n_doc_bldgs,
+            bool_or(has_nppes_primary) AS has_pri_any,
+            bool_or(has_nppes_primary AND lat IS NOT NULL AND lon IS NOT NULL) AS has_pri_geo
+          FROM stage_buildings_raw
+         GROUP BY npi
+    ),
+    anchor_geos AS (
+        SELECT
+            s.npi,
+            s.lat AS alat,
+            s.lon AS alon
+          FROM stage_buildings_raw AS s
+          JOIN npi_anchors AS na ON na.npi = s.npi
+         WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL
+           AND ((na.has_pri_geo AND s.has_nppes_primary) OR (NOT na.has_pri_geo AND s.has_cms_doctors))
+    ),
+    stage_buildings AS (
+        SELECT
+            sb.*,
+            CASE WHEN COALESCE(na.has_pri_geo, false) THEN sb.has_nppes_primary
+                 ELSE (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) END AS is_anchor,
+            (
+                SELECT MIN({haversine_sql})
+                  FROM anchor_geos AS ag
+                 WHERE ag.npi = sb.npi
+                   AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL
+            ) AS min_dist_mi
+          FROM stage_buildings_raw AS sb
+          LEFT JOIN npi_anchors AS na ON na.npi = sb.npi
+    ),
+    npi_primary_states AS (
+        SELECT
+            npi,
+            ARRAY_AGG(DISTINCT bldg_state) FILTER (WHERE bldg_state IS NOT NULL) AS primary_states
+          FROM stage_buildings_raw
+         WHERE has_nppes_primary
+         GROUP BY npi
+    ),"""
+
+
+_PRIMARY, _DOCTORS = scoring.NPPES_SOURCE_BIT, scoring.CMS_DOCTORS_SOURCE_BIT
+# One degree of latitude is about 69.09 miles; offsets put offices in every distance band.
+_GEO_OFFICES = (
+    # Provider 70: the registry primary has coordinates, so only it anchors distances.
+    ("70-primary", 70, "1 MAIN ST", "primary", _PRIMARY, 40.0, -75.0, "PA"),
+    ("70-near", 70, "2 MAIN ST", "practice", 0, 40.05, -75.0, "PA"),
+    ("70-mid", 70, "3 MAIN ST", "practice", 0, 40.5, -75.0, "PA"),
+    ("70-far", 70, "4 MAIN ST", "practice", _DOCTORS, 41.5, -75.0, "NY"),
+    ("70-beyond", 70, "5 MAIN ST", "practice", 0, 43.0, -75.0, "NY"),
+    ("70-no-coordinates", 70, "6 MAIN ST", "practice", 0, None, None, "NY"),
+    ("70-mail", 70, "7 MAIN ST", "mail", 0, 40.0, -75.0, "PA"),
+    # Provider 71: the primary has no coordinates, so CMS doctors offices anchor instead.
+    ("71-primary", 71, "10 OAK AVE", "primary", _PRIMARY, None, None, "OH"),
+    ("71-doctors-a", 71, "11 OAK AVE", "practice", _DOCTORS, 39.0, -82.0, "OH"),
+    ("71-doctors-b", 71, "12 OAK AVE", "practice", _DOCTORS, 39.8, -82.0, "OH"),
+    ("71-other", 71, "13 OAK AVE", "practice", 0, 39.5, -82.0, "OH"),
+    # Provider 72: no anchor at all.
+    ("72-a", 72, "20 ELM ST", "practice", 0, 35.0, -90.0, "TN"),
+    ("72-b", 72, "21 ELM ST", "practice", 0, None, None, "TN"),
+    # Provider 73: its only anchor is far away, while provider 70's anchor is next door.
+    ("73-primary", 73, "30 PINE RD", "primary", _PRIMARY, 30.0, -100.0, "TX"),
+    ("73-primary-copy", 73, "30 PINE RD", "practice", 0, None, None, "TX"),
+    ("73-other", 73, "31 PINE RD", "practice", 0, 40.0, -75.01, "PA"),
+)
+
+
+def _stage_buildings_sql(anchor_ctes_sql):
+    config = scoring.ShardCorroborationSqlConfig(shards=1, shard=0)
+    haversine_sql, _geo_logit_sql = scoring._shard_geo_logit_sql()
+    return (
+        scoring._shard_stage_rows_cte_sql("pg_temp", "offices", config)
+        + scoring._shard_office_ctes_sql()
+        + anchor_ctes_sql(haversine_sql)
+        + " probe AS (SELECT 1) SELECT npi, building_key, is_anchor, min_dist_mi FROM stage_buildings ORDER BY 1, 2"
+    )
+
+
+@pytest.mark.asyncio
+async def test_set_based_anchor_distance_matches_correlated_reference(monkeypatch):
+    """One grouped join per shard gives every office the distance the per-office lookup gave."""
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("requires a PostgreSQL test DSN")
+    config = scoring.ShardCorroborationSqlConfig(shards=1, shard=0)
+    update_sql = scoring.apply_payer_corroboration_shard_sql("pg_temp", "offices", "credits", config=config)
+    with monkeypatch.context() as patched:
+        patched.setattr(scoring, "_shard_anchor_ctes_sql", _correlated_anchor_ctes_sql)
+        reference_sql = scoring.apply_payer_corroboration_shard_sql("pg_temp", "offices", "credits", config=config)
+    conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        async with conn.transaction():
+            await conn.execute(_OFFICES_DDL)
+            await conn.executemany(
+                """INSERT INTO offices(location_key,entity_type,npi,first_line,zip5,type,address_source_mask,
+                lat,long,state_code,address_precision) VALUES ($1,'npi',$2,$3,'10001',$4,$5,$6,$7,$8,'street')""",
+                _GEO_OFFICES,
+            )
+            await conn.execute(scoring.prepare_payer_corroboration_table_sql("pg_temp", "credits", unlogged=False))
+            buildings = await conn.fetch(_stage_buildings_sql(scoring._shard_anchor_ctes_sql))
+            assert buildings == await conn.fetch(_stage_buildings_sql(_correlated_anchor_ctes_sql))
+            distance_by_building = {building["building_key"]: building["min_dist_mi"] for building in buildings}
+            assert sum(distance is None for distance in distance_by_building.values()) == 4
+            assert distance_by_building["1|MAIN|10001"] == 0.0
+            assert distance_by_building["13|OAK|10001"] == pytest.approx(0.3 * 69.09, rel=1e-3)
+            assert distance_by_building["31|PINE|10001"] > 1000
+
+            plan = "\n".join(line[0] for line in await conn.fetch("EXPLAIN (COSTS OFF) " + update_sql))
+            assert "SubPlan" not in plan
+            await conn.execute("CREATE TEMP TABLE unscored AS TABLE offices")
+            await conn.execute(update_sql)
+            await conn.execute("ALTER TABLE offices RENAME TO scored; CREATE TEMP TABLE offices AS TABLE unscored")
+            await conn.execute(reference_sql)
+            scored = await conn.fetch("SELECT * FROM scored ORDER BY location_key")
+            assert scored == await conn.fetch("SELECT * FROM offices ORDER BY location_key")
+            assert len({office["global_logit"] for office in scored}) > 5
     finally:
         await conn.close()
