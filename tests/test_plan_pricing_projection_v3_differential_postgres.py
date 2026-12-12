@@ -123,6 +123,12 @@ from tests.plan_pricing_legacy_factors_postgres_cases import (
 from tests.plan_pricing_legacy_factors_postgres_cases import (
     test_sparse_legacy_memberships_round_trip_with_overlap_and_empty_set as test_sparse_legacy_memberships_round_trip_with_overlap_and_empty_set,
 )
+from tests.plan_pricing_shared_state_postgres_cases import (
+    test_shared_state_walk_reads_eligible_offices as test_shared_state_walk_reads_eligible_offices,
+)
+from tests.plan_pricing_shared_state_postgres_cases import (
+    test_state_witness_matches_the_build_at_a_zero_floor as test_state_witness_matches_the_build_at_a_zero_floor,
+)
 from tests.plan_pricing_state_scan_factors_postgres_cases import (
     test_factorized_state_scan_matches_pages_and_respects_admitted_work as test_factorized_state_scan_matches_pages_and_respects_admitted_work,
 )
