@@ -19,17 +19,21 @@ def retained_address_name(table_name, serving_generation):
     return table_name[:29] + "_retained_" + suffix
 
 
+# A replacement renamed after the read snapshot began still has its staging name in that snapshot.
+LIVE_ADDRESS_NAME_IN_SNAPSHOT = """EXISTS (SELECT FROM pg_catalog.pg_class relation
+ JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace
+ WHERE relation.oid=pg_catalog.to_regclass({qualified})
+ AND relation.relname={table} AND namespace.nspname={schema})"""
+
+
 async def has_matching_live_address_generation(connection, schema_name, table_name, serving_generation):
     """Bind a locked live fallback to its logical origin in the reader's snapshot."""
     expected = validate_entity_address_serving_generation(serving_generation)
     schema, table = _identifier(schema_name), _identifier(table_name)
-    # A replacement renamed after RR began still has its stage name in that snapshot.
+    named = LIVE_ADDRESS_NAME_IN_SNAPSHOT.format(qualified="$1::text", table="$2::text", schema="$3::text")
     origin_by_field = await connection.fetchrow(
         f"SELECT origin_lineage_id,origin_generation,published_at FROM {schema}.entity_address_result_generation "
-        "WHERE singleton IS TRUE AND EXISTS(SELECT FROM pg_catalog.pg_class relation "
-        "JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace "
-        "WHERE relation.oid=pg_catalog.to_regclass($1::text) "
-        "AND relation.relname=$2::text AND namespace.nspname=$3::text)",
+        f"WHERE singleton IS TRUE AND {named}",
         schema + "." + table,
         table_name,
         schema_name,

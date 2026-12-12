@@ -1,4 +1,4 @@
-//! Bounded-memory, Rayon-parallel streaming V5 address corroboration scorer.
+//! Bounded-memory, Rayon-parallel streaming address corroboration scorer.
 //!
 //! Consumes PostgreSQL `COPY TO STDOUT` TSV exports (or named FIFOs), radix-shards
 //! rows by `npi % shards` into compact binary temp files, runs unsupervised clone
@@ -22,8 +22,9 @@ use xxhash_rust::xxh3::xxh3_64;
 use ptg2_scanner::address_corroboration::{
     best_street_office_logit, cap_below_best_office, cluster_clone_sources,
     compute_building_global_logit, detect_high_rho_pairs, finalize_row_score, fit_dawid_skene_em,
-    haversine_miles, normalize_building_key, normalize_payer_parent_key, per_npi_fanout_credit,
-    BuildingScoreInput, EmBuildingSample, EmModel, EmNpiSample, SourceReliability, SCORING_VERSION,
+    haversine_miles, independently_supported, normalize_building_key, normalize_payer_parent_key,
+    per_npi_fanout_credit, street_office_key, BuildingScoreInput, EmBuildingSample, EmModel,
+    EmNpiSample, SourceReliability, SCORING_VERSION,
 };
 
 const COPY_PROTOCOL: &str = "address-corroboration/2";
@@ -35,6 +36,7 @@ const FLAG_IS_CMS_DOC: u8 = 1 << 3;
 const FLAG_PREC_UNKNOWN: u8 = 1 << 4;
 const FLAG_PREC_CITY_ZIP: u8 = 1 << 5;
 const FLAG_HAS_GEO: u8 = 1 << 6;
+const FLAG_IS_NPPES_SECONDARY: u8 = 1 << 7;
 
 const NPPES_SOURCE_BIT: i64 = 1;
 const CMS_DOCTORS_SOURCE_BIT: i64 = 4;
@@ -266,11 +268,16 @@ impl ParentInterner {
     }
 }
 
+// The private shard carries the full UUID separately from the coarser building hash.
+// A presence byte distinguishes a missing key from a valid all-zero UUID.
+const STAGE_HEADER_LEN: usize = 47;
+
 /// Binary packed stage row: fixed header + variable location_key + building_key.
 #[derive(Clone)]
 struct StageRec {
     npi: u64,
     bldg_hash: u64,
+    office_key: Option<[u8; 16]>,
     flags: u8,
     state: [u8; 2],
     lat: f32,
@@ -282,6 +289,7 @@ struct StageRec {
 struct StageRecRef<'a> {
     npi: u64,
     bldg_hash: u64,
+    office_key: Option<[u8; 16]>,
     flags: u8,
     state: [u8; 2],
     lat: f32,
@@ -293,7 +301,7 @@ struct StageRecRef<'a> {
 fn write_stage_rec<W: Write>(w: &mut W, rec: &StageRecRef<'_>) -> io::Result<()> {
     let lk = rec.location_key.as_bytes();
     let bk = rec.building_key.as_bytes();
-    let mut hdr = [0u8; 30];
+    let mut hdr = [0u8; STAGE_HEADER_LEN];
     hdr[0..8].copy_from_slice(&rec.npi.to_le_bytes());
     hdr[8..16].copy_from_slice(&rec.bldg_hash.to_le_bytes());
     hdr[16] = rec.flags;
@@ -303,6 +311,10 @@ fn write_stage_rec<W: Write>(w: &mut W, rec: &StageRecRef<'_>) -> io::Result<()>
     hdr[23..27].copy_from_slice(&rec.lon.to_le_bytes());
     hdr[27..29].copy_from_slice(&(lk.len().min(u16::MAX as usize) as u16).to_le_bytes());
     hdr[29] = bk.len().min(u8::MAX as usize) as u8;
+    if let Some(key) = rec.office_key {
+        hdr[30] = 1;
+        hdr[31..].copy_from_slice(&key);
+    }
     w.write_all(&hdr)?;
     w.write_all(&lk[..lk.len().min(u16::MAX as usize)])?;
     w.write_all(&bk[..bk.len().min(u8::MAX as usize)])
@@ -316,8 +328,9 @@ fn read_stage_shard(path: &Path) -> io::Result<Vec<StageRec>> {
     };
     let len = file.metadata()?.len() as usize;
     let mut r = BufReader::with_capacity(256 * 1024, file);
-    let mut out = Vec::with_capacity(len / 56);
-    let mut hdr = [0u8; 30];
+    // The location key alone normally uses 64 bytes.
+    let mut out = Vec::with_capacity(len / (STAGE_HEADER_LEN + 64));
+    let mut hdr = [0u8; STAGE_HEADER_LEN];
     loop {
         match r.read_exact(&mut hdr) {
             Ok(()) => {}
@@ -339,6 +352,7 @@ fn read_stage_shard(path: &Path) -> io::Result<Vec<StageRec>> {
         out.push(StageRec {
             npi,
             bldg_hash,
+            office_key: (hdr[30] != 0).then(|| hdr[31..].try_into().unwrap()),
             flags,
             state,
             lat,
@@ -753,6 +767,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if is_primary {
                 flags |= FLAG_IS_PRIMARY;
             }
+            if is_nppes && typ.eq_ignore_ascii_case("secondary") {
+                flags |= FLAG_IS_NPPES_SECONDARY;
+            }
             if is_recent_pri {
                 flags |= FLAG_IS_RECENT_PRI;
             }
@@ -774,6 +791,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &StageRecRef {
                     npi,
                     bldg_hash,
+                    office_key: street_office_key(cols[5], prec, is_mail),
                     flags,
                     state,
                     lat,
@@ -1218,6 +1236,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut ge_45 = 0u64;
             let mut credit_rows = 0u64;
 
+            let mut confirmed_offices = HashSet::new();
             let mut si = 0usize;
             let mut pi = 0usize;
             while si < srows.len() {
@@ -1236,6 +1255,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let npi_payer = &prows[p_start..pi];
 
+                // Exact office keys can span multiple spellings within this NPI.
+                confirmed_offices.clear();
                 // Build per-building summary for non-mail stage rows.
                 struct BldgMeta<'a> {
                     bh: u64,
@@ -1269,6 +1290,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let r = &npi_stage[bi];
                         if (r.flags & FLAG_IS_MAIL) == 0 {
                             any_non_mail = true;
+                            if r.flags & (FLAG_IS_CMS_DOC | FLAG_IS_PRIMARY | FLAG_IS_NPPES_SECONDARY) != 0
+                                && let Some(key) = r.office_key
+                            {
+                                confirmed_offices.insert(key);
+                            }
                             if (r.flags & FLAG_IS_CMS_DOC) != 0 {
                                 has_doc = true;
                             }
@@ -1363,6 +1389,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     m_pos: f64,
                     m_neg: f64,
                     min_nlocs: u32,
+                    strongest_vote: f64,
                 }
                 let mut baggs = vec![BldgPayerAgg::default(); bmetas.len()];
 
@@ -1396,6 +1423,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agg.m_neg += rel.llr_neg;
                         (nl, pos)
                     };
+                    agg.strongest_vote = agg.strongest_vote.max(pos);
                     agg.min_nlocs = if agg.min_nlocs == 0 { nl } else { agg.min_nlocs.min(nl) };
                     let pname = &parent_names[p.parent_id as usize];
                     let credit = (pos * 100_000.0).round_ties_even() / 100_000.0;
@@ -1472,9 +1500,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let best_logit = best_street_office_logit(
                     b_logits.iter().copied().zip(bmetas.iter().map(|bm| bm.has_street_row)),
                 );
-                for logit in &mut b_logits {
-                    *logit = cap_below_best_office(*logit, best_logit);
-                }
 
                 // Emit one COPY TSV line per stage row (including explicit reset on type='mail').
                 for r in npi_stage {
@@ -1488,8 +1513,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .binary_search_by_key(&r.bldg_hash, |m| m.bh)
                             .unwrap();
                         let agg = baggs[bidx];
+                        // Apply the exception per office so another suite cannot inherit it.
+                        let raw = b_logits[bidx];
+                        let logit = if r.office_key.is_some_and(|key| confirmed_offices.contains(&key))
+                            && independently_supported(raw, agg.f_cnt + agg.m_cnt, agg.strongest_vote)
+                        {
+                            raw
+                        } else {
+                            cap_below_best_office(raw, best_logit)
+                        };
                         let (gl, sc, tr) = finalize_row_score(
-                            b_logits[bidx],
+                            logit,
                             false,
                             (r.flags & FLAG_PREC_UNKNOWN) != 0,
                             (r.flags & FLAG_PREC_CITY_ZIP) != 0,

@@ -177,6 +177,50 @@ def test_office_far_below_the_best_office_stays_under_the_default_cut():
     assert beside_a_better_office.score == 44
 
 
+@pytest.mark.parametrize(
+    ("exact_anchor", "payer_count", "remaining_logit", "expected"),
+    [
+        (True, 2, 1.70, 4.0),
+        (False, 2, 1.70, scoring.BELOW_DEFAULT_LOGIT),
+        (True, 1, 1.70, scoring.BELOW_DEFAULT_LOGIT),
+        (True, 2, 1.69, scoring.BELOW_DEFAULT_LOGIT),
+    ],
+)
+def test_office_cap_requires_independent_support(exact_anchor, payer_count, remaining_logit, expected):
+    # The remaining evidence rounds to 85 at 1.70 and 84 at 1.69.
+    assert (
+        scoring.cap_below_best_office(
+            4.0, 7.0, exact_anchor=exact_anchor, payer_count=payer_count, strongest_vote=4.0 - remaining_logit
+        )
+        == expected
+    )
+
+
+def test_office_cap_excludes_the_strongest_payer_across_both_channels():
+    strong = scoring.SourceReliability(p=0.9, q=0.01)
+    weak = scoring.SourceReliability(p=0.6, q=0.4)
+
+    def score(fhir, marketplace):
+        return scoring.score_address_corroboration(
+            fhir_parent_n_locs={"A": 1},
+            mrf_parent_n_locs={"A": 1, "B": 1},
+            anchor=scoring.AnchorEvidence(has_exact_office_anchor=True),
+            options=scoring.CorroborationScoreOptions(
+                fhir_reliability={"A": fhir},
+                mrf_reliability={"A": strong, "B": marketplace},
+                npi_best_logit=12.0,
+                address_precision="street",
+            ),
+        )
+
+    assert score(strong, weak).score == 44
+    assert score(weak, strong).score == 44
+    protected = score(strong, strong)
+    assert protected.distinct_payer_count == 2
+    assert protected.global_logit == pytest.approx(scoring.V5_LOGIT_BIAS + 2 * strong.llr_pos, abs=1e-5)
+    assert protected.score == 100
+
+
 def test_continuous_geo_distance_and_oos_fallback():
     near = scoring.geo_distance_logit(4.2, is_anchor=False, moved_out_of_state=True)
     mid = scoring.geo_distance_logit(25.0, is_anchor=False, moved_out_of_state=True)

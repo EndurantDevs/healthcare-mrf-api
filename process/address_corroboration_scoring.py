@@ -20,8 +20,9 @@ Design properties:
 - Pure additive log-odds (centered at ``V5_LOGIT_BIAS = -1.20`` so ``45`` sits at
   one unit of net evidence) enable exact O(1) leave-one-payer-out subtraction
   during per-network publication: ``z_net = global_logit - self_pos_logit + delta``.
-- An office more than ``BEST_OFFICE_MARGIN`` below the provider's best office is
-  held under the default cut.
+- An office far below the provider's best office stays under the default cut
+  unless its exact address is anchored and still strongly supported without
+  its largest payer contribution.
 - Deduplicates stale duplicate FHIR endpoints by latest ``published_at`` per
   ``canonical_api_base`` / ``api_base``, filters ACA MRF evidence to each issuer's
   latest active plan year, resolves corporate parents via ``LEFT JOIN`` fallback
@@ -52,13 +53,13 @@ from typing import Any
 from process import address_corroboration_aliases as office_aliases
 from process.address_corroboration_aliases import AliasSqlConfig
 
-SCORING_VERSION = 6
+SCORING_VERSION = 7
 
 # A source's fitted evidence counts in full, for a listing and for silence, so
 # this bias puts address_score = 45 at one unit of net evidence.
 V5_LOGIT_BIAS = -1.20
 FANOUT_EXP = 0.50
-# An office this far below the provider's best office stays under the default cut.
+# Below this margin an office needs independent evidence to escape the cap.
 BEST_OFFICE_MARGIN = 1.5
 # Highest logit that still rounds to address_score = 44.
 BELOW_DEFAULT_LOGIT = -0.2412
@@ -384,6 +385,8 @@ class AnchorEvidence:
     distance_to_anchor_miles: float | None = None
     is_distance_anchor: bool | None = None
     is_moved_out_of_state: bool = False
+    # CMS Doctors or NPPES primary/secondary at this NPI and exact street address key.
+    has_exact_office_anchor: bool = False
 
 
 @dataclass(frozen=True)
@@ -550,9 +553,20 @@ def score_from_logit(logit: float) -> int:
     return max(0, min(100, int(math.floor(100.0 / (1.0 + math.exp(-z)) + 0.5))))
 
 
-def cap_below_best_office(logit: float, best_logit: float) -> float:
-    """Hold an office well below the provider's best office under the default cut."""
-    return min(logit, BELOW_DEFAULT_LOGIT) if logit < best_logit - BEST_OFFICE_MARGIN else logit
+def cap_below_best_office(
+    logit: float,
+    best_logit: float,
+    *,
+    exact_anchor: bool = False,
+    payer_count: int = 0,
+    strongest_vote: float = 0.0,
+) -> float:
+    """Keep a supported second office when it clears the independent evidence threshold."""
+    if logit >= best_logit - BEST_OFFICE_MARGIN:
+        return logit
+    if exact_anchor and payer_count >= 2 and score_from_logit(logit - strongest_vote) >= DEFAULT_STRICT_THRESHOLD:
+        return logit
+    return min(logit, BELOW_DEFAULT_LOGIT)
 
 
 def compute_loo_logit(
@@ -800,13 +814,14 @@ def _compute_payer_logit(
     *,
     fhir_rel_by_parent: Mapping[str, SourceReliability],
     mrf_rel_by_parent: Mapping[str, SourceReliability],
-) -> float:
+) -> tuple[float, float]:
     covering_sources = [fhir_rel_by_parent.get(key, DEFAULT_FHIR_RELIABILITY) for key in active_fhir_parents]
     covering_sources += [mrf_rel_by_parent.get(key, DEFAULT_MRF_RELIABILITY) for key in active_mrf_parents]
     listing_sources = [fhir_rel_by_parent.get(key, DEFAULT_FHIR_RELIABILITY) for key in fhir_credit_by_parent]
     listing_sources += [mrf_rel_by_parent.get(key, DEFAULT_MRF_RELIABILITY) for key in mrf_credit_by_parent]
     total_absence = sum(source.llr_neg for source in covering_sources)
-    return V5_LOGIT_BIAS + total_absence + sum(source.llr_pos - source.llr_neg for source in listing_sources)
+    logit = V5_LOGIT_BIAS + total_absence + sum(source.llr_pos - source.llr_neg for source in listing_sources)
+    return logit, max((source.llr_pos for source in listing_sources), default=0.0)
 
 
 def _compute_anchor_logit(anchor: AnchorEvidence) -> float:
@@ -870,7 +885,7 @@ def score_address_corroboration(
     active_fhir_parents, active_mrf_parents, fhir_credit_by_parent, mrf_credit_by_parent = (
         _resolve_active_payer_credits(fhir_parent_n_locs, mrf_locs_map, resolved_options)
     )
-    z = _compute_payer_logit(
+    z, strongest_vote = _compute_payer_logit(
         active_fhir_parents,
         active_mrf_parents,
         fhir_credit_by_parent,
@@ -888,8 +903,16 @@ def score_address_corroboration(
         z += ZERO_EVIDENCE_PENALTY
     if resolved_options.self_role is not None:
         z += resolved_options.self_role.logit_delta()
+    payer_count = len(fhir_credit_by_parent) + len(mrf_credit_by_parent)
     if resolved_options.npi_best_logit is not None:
-        z = cap_below_best_office(z, resolved_options.npi_best_logit)
+        z = cap_below_best_office(
+            max(-LOGIT_CLAMP, min(LOGIT_CLAMP, z)),
+            resolved_options.npi_best_logit,
+            exact_anchor=resolved_anchor.has_exact_office_anchor
+            and (resolved_options.address_precision or "").lower() == "street",
+            payer_count=payer_count,
+            strongest_vote=strongest_vote,
+        )
 
     global_logit, score = _apply_address_overrides(z, resolved_options.address_type, resolved_options.address_precision)
     fhir_credit = round(min(9999.99, sum(per_npi_payer_credit(nl) for nl in fhir_credit_by_parent.values())), 2)
@@ -900,7 +923,7 @@ def score_address_corroboration(
         score=score,
         tier=tier,
         global_logit=round(global_logit, 5),
-        distinct_payer_count=len(fhir_credit_by_parent) + len(mrf_credit_by_parent),
+        distinct_payer_count=payer_count,
         distinct_fhir_payer_count=len(fhir_credit_by_parent),
         distinct_mrf_only_payer_count=len(mrf_credit_by_parent),
         fhir_payer_credit=fhir_credit,
@@ -1625,6 +1648,7 @@ def _shard_stage_rows_cte_sql(db_schema: str, stage_table: str, config: ShardCor
         SELECT
             t.location_key,
             {entity_npi}::bigint AS npi,
+            CASE WHEN LOWER(t.address_precision) = 'street' THEN t.address_key END AS street_address_key,
             CASE WHEN LOWER(COALESCE(t.type, '')) = 'mail' THEN computed.building_key ELSE {key} END AS building_key,
             (COALESCE(LOWER(t.type), '') = 'mail') AS is_mail,
             (LOWER(COALESCE(t.address_precision, '')) NOT IN ('unknown', 'city_zip')) AS is_street_precision,
@@ -1641,6 +1665,18 @@ def _shard_stage_rows_cte_sql(db_schema: str, stage_table: str, config: ShardCor
            AND {entity_npi} IS NOT NULL
            AND computed.building_key IS NOT NULL
            AND {_shard_expr(entity_npi, config.shards)} = {int(config.shard)}{affected_filter}
+    ),"""
+
+
+def _shard_office_ctes_sql() -> str:
+    """Keep exact street anchors separate from the per-building scoring inputs."""
+    return f"""
+    office_anchors AS (
+        SELECT DISTINCT npi, street_address_key
+          FROM stage_rows
+         WHERE NOT is_mail AND street_address_key IS NOT NULL
+           AND ((address_source_mask & {CMS_DOCTORS_SOURCE_BIT}) <> 0
+                OR ((address_source_mask & {NPPES_SOURCE_BIT}) <> 0 AND LOWER(type) IN ('primary', 'secondary')))
     ),
     stage_buildings_raw AS (
         SELECT
@@ -1690,19 +1726,22 @@ def _shard_anchor_ctes_sql(haversine_sql: str) -> str:
          WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL
            AND ((na.has_pri_geo AND s.has_nppes_primary) OR (NOT na.has_pri_geo AND s.has_cms_doctors))
     ),
+    building_distances AS (
+        SELECT sb.npi, sb.building_key, MIN({haversine_sql}) AS min_dist_mi
+          FROM stage_buildings_raw AS sb
+          JOIN anchor_geos AS ag ON ag.npi = sb.npi
+         WHERE sb.lat IS NOT NULL AND sb.lon IS NOT NULL
+         GROUP BY sb.npi, sb.building_key
+    ),
     stage_buildings AS (
         SELECT
             sb.*,
             CASE WHEN COALESCE(na.has_pri_geo, false) THEN sb.has_nppes_primary
                  ELSE (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) END AS is_anchor,
-            (
-                SELECT MIN({haversine_sql})
-                  FROM anchor_geos AS ag
-                 WHERE ag.npi = sb.npi
-                   AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL
-            ) AS min_dist_mi
+            bd.min_dist_mi
           FROM stage_buildings_raw AS sb
           LEFT JOIN npi_anchors AS na ON na.npi = sb.npi
+          LEFT JOIN building_distances AS bd ON bd.npi = sb.npi AND bd.building_key = sb.building_key
     ),
     npi_primary_states AS (
         SELECT
@@ -1753,6 +1792,7 @@ def _shard_fhir_ctes_sql(
             LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS fhir_payer_credit,
             jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
             SUM(pos_logit) AS f_pos_sum,
+            MAX(pos_logit) AS f_max_pos,
             SUM(neg_logit) AS f_neg_sum,
             MIN(n_locs)::int AS min_fhir_n_locs
           FROM fhir_weighted
@@ -1802,6 +1842,7 @@ def _shard_mrf_ctes_sql(
             LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS mrf_only_payer_credit,
             jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
             SUM(pos_logit) AS m_pos_sum,
+            MAX(pos_logit) AS m_max_pos,
             SUM(neg_logit) AS m_neg_sum,
             MIN(n_locs)::int AS min_mrf_n_locs
           FROM mrf_weighted
@@ -1861,6 +1902,7 @@ def _shard_scored_ctes_sql(db_schema: str, config: ShardCorroborationSqlConfig, 
             {hospital_expr} AS is_hospital_facility,
             COALESCE(fa.payer_positive_logits, '{{}}'::jsonb) || COALESCE(ma.payer_positive_logits, '{{}}'::jsonb) AS payer_positive_logits,
             LEAST(fa.min_fhir_n_locs, ma.min_mrf_n_locs)::int AS min_payer_npi_location_count,
+            GREATEST(fa.f_max_pos, ma.m_max_pos, 0.0) AS strongest_vote,
             ({clamped_logit}) AS raw_logit
           FROM stage_buildings AS sb
           LEFT JOIN npi_anchors AS nanc ON nanc.npi = sb.npi
@@ -1869,8 +1911,13 @@ def _shard_scored_ctes_sql(db_schema: str, config: ShardCorroborationSqlConfig, 
           LEFT JOIN fhir_agg AS fa ON fa.npi = sb.npi AND fa.building_key = sb.building_key
           LEFT JOIN mrf_only_agg AS ma ON ma.npi = sb.npi AND ma.building_key = sb.building_key
           {hospital_join}
-    ),{_BEST_OFFICE_CAP_CTE_SQL}
-    scored AS (
+    ),{_BEST_OFFICE_CAP_CTE_SQL}"""
+
+
+def _office_score_ctes_sql() -> str:
+    """Apply the independent support exception only to individually anchored offices."""
+    return f"""
+    office_logits AS (
         SELECT
             sr.location_key,
             sr.building_key,
@@ -1883,13 +1930,21 @@ def _shard_scored_ctes_sql(db_schema: str, config: ShardCorroborationSqlConfig, 
             CASE WHEN sr.is_mail THEN 0::numeric(6,2) ELSE COALESCE(bs.mrf_only_payer_credit, 0::numeric(6,2)) END AS mrf_only_payer_credit,
             CASE WHEN sr.is_mail THEN false ELSE COALESCE(bs.is_hospital_facility, false) END AS is_hospital_facility,
             CASE WHEN sr.is_mail THEN NULL::int ELSE bs.min_payer_npi_location_count END AS min_payer_npi_location_count,
-            CASE WHEN sr.is_mail THEN ({-LOGIT_CLAMP:.1f})::double precision ELSE COALESCE(bs.v5_logit, ({-LOGIT_CLAMP:.1f})::double precision) END AS v5_logit,
-            CASE WHEN sr.is_mail THEN 0::smallint
-                 ELSE LEAST(100, GREATEST(0, FLOOR(100.0 / (1.0 + exp(-COALESCE(bs.v5_logit, ({-LOGIT_CLAMP:.1f})::double precision))) + 0.5)::int))::smallint
-            END AS v5_score
+            CASE WHEN bs.v5_logit < bs.raw_logit AND oa.street_address_key IS NOT NULL
+                       AND bs.distinct_payer_count >= 2
+                       AND FLOOR(100.0 / (1.0 + exp(bs.strongest_vote - bs.raw_logit)) + 0.5) >= {DEFAULT_STRICT_THRESHOLD}
+                 THEN bs.raw_logit
+                 ELSE COALESCE(bs.v5_logit, ({-LOGIT_CLAMP:.1f})::double precision)
+            END AS v5_logit
           FROM stage_rows AS sr
           LEFT JOIN bldg_scored AS bs
             ON NOT sr.is_mail AND bs.npi = sr.npi AND bs.building_key = sr.building_key
+          LEFT JOIN office_anchors AS oa
+            ON oa.npi = sr.npi AND oa.street_address_key = sr.street_address_key
+    ),
+    scored AS (
+        SELECT ol.*, FLOOR(100.0 / (1.0 + exp(-ol.v5_logit)) + 0.5)::smallint AS v5_score
+          FROM office_logits AS ol
     )"""
 
 
@@ -1968,10 +2023,12 @@ def apply_payer_corroboration_shard_sql(
     return "".join(
         (
             _shard_stage_rows_cte_sql(db_schema, stage_table, config),
+            _shard_office_ctes_sql(),
             _shard_anchor_ctes_sql(haversine_sql),
             _shard_fhir_ctes_sql(db_schema, corrob_table, shard_int, stats_sql_by_key),
             _shard_mrf_ctes_sql(db_schema, corrob_table, shard_int, stats_sql_by_key),
             _shard_scored_ctes_sql(db_schema, config, clamped_logit),
+            _office_score_ctes_sql(),
             _shard_update_sql(
                 db_schema,
                 stage_table,

@@ -326,12 +326,28 @@ async def test_legacy_history_binding(monkeypatch, case):
 
 async def _remove_fixture_publication_metadata(database, monkeypatch):
     await database.status("ALTER TABLE mrf.provider_directory_cms_serving_receipt RENAME TO hidden_fixture_receipt")
+    _wait_for_cleanup_catalogs(database, monkeypatch)
+
+
+def _wait_for_cleanup_catalogs(database, monkeypatch):
+    """Allow catalog maintenance on a fresh fixture to finish before spending the permit."""
+    import asyncio
+
+    from sqlalchemy.exc import DBAPIError
+
     lock_catalogs = cleanup._lock_drop_catalogs
 
     async def wait_for_fixture_catalog(fhir_module):
-        # Drain catalog maintenance within the disposal transaction's lock budget.
-        await database.status("LOCK TABLE pg_catalog.pg_depend IN SHARE MODE")
-        await lock_catalogs(fhir_module)
+        async with asyncio.timeout(1):
+            while True:
+                try:
+                    # A savepoint releases any earlier locks if a later NOWAIT fails.
+                    async with database.transaction():
+                        return await lock_catalogs(fhir_module)
+                except DBAPIError as error:
+                    if getattr(error.orig, "sqlstate", None) != "55P03":
+                        raise
+                    await asyncio.sleep(0.02)
 
     monkeypatch.setattr(cleanup, "_lock_drop_catalogs", wait_for_fixture_catalog)
 
@@ -1015,6 +1031,7 @@ async def test_completed_cleanup_history_survives_rotation_without_new_authority
     from tests.test_provider_directory_profile_failed_cleanup import historical_trust_document, install_historical_trust
 
     async with admission_database(monkeypatch) as database:
+        _wait_for_cleanup_catalogs(database, monkeypatch)
         published = None
         if variant == "initial_full_swap":
             names, _target = await _seed_initial_cleanup(database, legacy=False)

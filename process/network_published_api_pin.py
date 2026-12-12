@@ -6,6 +6,7 @@ from collections import OrderedDict
 
 import asyncpg
 
+from process.entity_address_retained_names import LIVE_ADDRESS_NAME_IN_SNAPSHOT
 from process.network_address_projection import _identifier
 from process.network_approved_membership_source import ApprovedMembershipSource
 from process.network_compact_layout import (
@@ -54,21 +55,27 @@ _PUBLISHED_SQL = """SELECT jsonb_build_object(
  AND coalesce(octet_length(candidate.source_recipes_json::text),0)<=1048576
  AND octet_length(manifest.source_generations::text)<=1048576"""
 
-# Read the saved schema's logical generation inside the pin's existing statement budget.
-_ADDRESS_HEAP_SQL = """jsonb_build_object(
- 'authority',to_regclass(format('%I.entity_address_result_generation',a.artifact#>>'{table,schema_name}')) IS NOT NULL,
- 'current',CASE WHEN to_regclass(format('%I.entity_address_result_generation',
-  a.artifact#>>'{table,schema_name}')) IS NOT NULL THEN coalesce((xpath('/row/is_current/text()',query_to_xml(format(
-  'SELECT local_lineage_id=%L::uuid AND local_generation=%L::bigint AND origin_lineage_id=%L::uuid '
-  'AND origin_generation=%L::bigint AND published_at=%L::timestamptz AS is_current '
-  'FROM %I.entity_address_result_generation WHERE singleton',
-  a.artifact#>>'{authority,local_lineage_id}',a.artifact#>>'{authority,local_generation}',
-  a.artifact#>>'{authority,origin_lineage_id}',a.artifact#>>'{authority,origin_generation}',
-  a.artifact#>>'{authority,published_at}',a.artifact#>>'{table,schema_name}'),true,true,'')))[1]::text::boolean,false)
-  ELSE false END,
- 'live',to_regclass(format('%I.%I',a.artifact#>>'{table,schema_name}',a.artifact#>>'{table,table_name}')) IS NOT NULL,
- 'retained',to_regclass(format('%I.%I',a.artifact#>>'{retained_table,schema_name}',
-  a.artifact#>>'{retained_table,table_name}')) IS NOT NULL)"""
+# A row-free read holds the selected table until the office query finishes, even if it runs later.
+_ADDRESS_HEAP_SQL = """(SELECT jsonb_build_object(
+ 'authority',to_regclass(names.authority) IS NOT NULL,
+ 'live',to_regclass(names.live) IS NOT NULL,
+ 'current',CASE WHEN to_regclass(names.authority) IS NOT NULL AND {live_in_snapshot}
+  THEN coalesce((xpath('/row/is_current/text()',query_to_xml(format(
+   'SELECT origin_lineage_id=%L::uuid AND origin_generation=%L::bigint AND published_at=%L::timestamptz '
+   'AS is_current FROM %s WHERE singleton',a.artifact#>>'{{authority,origin_lineage_id}}',
+   a.artifact#>>'{{authority,origin_generation}}',a.artifact#>>'{{authority,published_at}}',names.authority),
+   true,true,'')))[1]::text::boolean,false) ELSE false END,
+ 'retained',CASE WHEN to_regclass(names.retained) IS NULL THEN false ELSE
+  query_to_xml(format('SELECT FROM ONLY %s WHERE false',names.retained),true,true,'') IS NOT NULL END)
+ FROM (SELECT format('%I.entity_address_result_generation',a.artifact#>>'{{table,schema_name}}') AS authority,
+  format('%I.%I',a.artifact#>>'{{table,schema_name}}',a.artifact#>>'{{table,table_name}}') AS live,
+  format('%I.%I',a.artifact#>>'{{retained_table,schema_name}}',a.artifact#>>'{{retained_table,table_name}}') AS retained) names
+ WHERE CASE WHEN to_regclass(names.retained) IS NOT NULL OR to_regclass(names.live) IS NULL THEN true
+  ELSE query_to_xml(format('SELECT FROM ONLY %s WHERE false',names.live),true,true,'') IS NOT NULL END)""".format(
+    live_in_snapshot=LIVE_ADDRESS_NAME_IN_SNAPSHOT.format(
+        qualified="names.live", table="a.artifact#>>'{table,table_name}'", schema="a.artifact#>>'{table,schema_name}'"
+    )
+)
 
 
 _APPROVED_ROWS_SQL = """(SELECT coalesce(sum(jsonb_array_length(record_json->'memberships_json')),0)::bigint
@@ -236,7 +243,10 @@ def _decode_published_pin(entry, schema, *, approved=True, retained_base_name=No
     return manifest, approved, relation
 
 
-_RETIRED_SNAPSHOT_PATTERN = re.compile(r'(?:\.|")network_(?:slice_ref|membership)"|\bnetwork_candidate_[0-9a-f]{32}\b')
+_RETIRED_SNAPSHOT_PATTERN = re.compile(
+    r'(?:\.|")network_(?:slice_ref|membership)"|\bnetwork_candidate_[0-9a-f]{32}\b'
+    r"|\bentity_address_unified_retained_[0-9a-f]{24}\b"
+)
 
 
 def _is_retired_snapshot_error(error):

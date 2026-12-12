@@ -781,6 +781,48 @@ async def test_published_api_pin_one_query_and_retained_reader_parity(indexed_ap
     assert len(held.requests) == 3 and not held.database.has_reader_session()
 
 
+async def _check_copied_address_origin(fixture, descriptor, pin, read_pin):
+    """Check local counter changes, locking and ambiguous or mismatched origins."""
+    reader = fixture.address.reader
+    schema = fixture.address.schema
+    live = CompactAddressRelation(**descriptor["table"])
+    retained = descriptor["retained_table"]
+    namespace, name = retained["schema_name"], retained["table_name"]
+    assert await pin() == live
+    await fixture.connection.execute(
+        f'UPDATE "{schema}".entity_address_result_generation SET local_lineage_id=$1, local_generation=43',
+        uuid4(),
+    )
+    # Adoption preserves the receiver's counter and the original publisher's origin.
+    async with reader.transaction(isolation="repeatable_read", readonly=True):
+        assert await read_pin() == live
+        with pytest.raises(asyncpg.LockNotAvailableError):
+            async with fixture.connection.transaction():
+                await fixture.connection.execute(
+                    f'LOCK TABLE "{schema}"."{live.table_name}" IN ACCESS EXCLUSIVE MODE NOWAIT'
+                )
+        assert await reader.fetchval(f'SELECT location_key FROM "{schema}"."{live.table_name}"') == "old-office"
+
+    authority = descriptor["authority"]
+    await fixture.connection.execute(f'UPDATE "{schema}".entity_address_result_generation SET origin_generation=42')
+    with pytest.raises(NetworkAddressArtifactError, match="retained_table_unavailable"):
+        await pin()
+    await fixture.connection.execute(
+        f'UPDATE "{schema}".entity_address_result_generation SET origin_generation=$1', authority["origin_generation"]
+    )
+
+    # Both names in the same snapshot are ambiguous even when the portable origin matches.
+    await fixture.connection.execute(f'CREATE TABLE "{namespace}"."{name}" (LIKE "{schema}"."{live.table_name}")')
+    try:
+        await fixture.connection.execute(
+            f'GRANT SELECT ON "{namespace}"."{name}" TO "{fixture.address.roles["reader"]}"'
+        )
+        with pytest.raises(NetworkAddressArtifactError, match="retained_table_unavailable"):
+            await pin()
+    finally:
+        await fixture.connection.execute(f'DROP TABLE "{namespace}"."{name}"')
+
+
 async def test_copied_address_pin_cannot_fall_back_to_replacement_rows(compact_publication_db, monkeypatch):
     """A saved edition cannot select a newer live heap when its retained name is absent."""
     from process.network_published_api_pin import read_published_api_pin
@@ -796,18 +838,27 @@ async def test_copied_address_pin_cannot_fall_back_to_replacement_rows(compact_p
     descriptor = await _address_descriptor(fixture, copy_target)
     assert descriptor["revision"] == 2
 
-    async def pin():
-        async with fixture.address.reader.transaction(isolation="repeatable_read", readonly=True):
-            return (await read_published_api_pin(fixture.address.reader, None, fixture.control_schema, approved=False))[
-                0
-            ]
-
-    assert (await pin()).compact_layout.base == CompactAddressRelation(**descriptor["table"])
-    await _rotate(fixture.address, monkeypatch)
+    reader = fixture.address.reader
     retained = descriptor["retained_table"]
     expected = CompactAddressRelation(**retained)
-    assert (await pin()).compact_layout.base == expected
     namespace, name = retained["schema_name"], retained["table_name"]
+
+    async def read_pin():
+        manifest, _, _ = await read_published_api_pin(reader, None, fixture.control_schema, approved=False)
+        return manifest.compact_layout.base
+
+    async def pin():
+        async with reader.transaction(isolation="repeatable_read", readonly=True):
+            return await read_pin()
+
+    await _check_copied_address_origin(fixture, descriptor, pin, read_pin)
+    async with reader.transaction(isolation="repeatable_read", readonly=True):
+        await reader.fetchval("SELECT 1")
+        await _rotate(fixture.address, monkeypatch)
+        # The request started before the rename and resolved the manifest after it.
+        assert await read_pin() == expected
+        assert await reader.fetchval(f'SELECT location_key FROM "{namespace}"."{name}"') == "old-office"
+    assert await pin() == expected
     alternate = "copied_address_pin_original"
     await fixture.connection.execute(f'ALTER TABLE "{namespace}"."{name}" RENAME TO "{alternate}"')
     try:
@@ -815,7 +866,7 @@ async def test_copied_address_pin_cannot_fall_back_to_replacement_rows(compact_p
             await pin()
     finally:
         await fixture.connection.execute(f'ALTER TABLE "{namespace}"."{alternate}" RENAME TO "{name}"')
-    assert (await pin()).compact_layout.base == expected
+    assert await pin() == expected
 
 
 async def test_published_request_serves_a_copied_candidate_table_by_name(indexed_api_db):

@@ -98,6 +98,53 @@ async def _seed_office_evidence(conn):
     await conn.execute("UPDATE offices SET premise_key=$1 WHERE location_key='47-practice'", _key(50))
     await _seed_two_office_provider(conn)
     await _seed_city_only_primary_provider(conn)
+    await _seed_supported_offices(conn)
+
+
+async def _seed_supported_offices(conn):
+    """Each provider has a stronger primary and a second building with several suites."""
+    offices = []
+    for npi in range(51, 55):
+        offices.extend(
+            [
+                (npi, "best", "600 MAIN RD", _key(70), _key(71), "primary", 5, "street"),
+                (npi, "practice", "700 CENTER AVE", _key(72), _key(73), "practice", 4 if npi == 54 else 0, "street"),
+                (npi, "other-suite", "700 CENTER AVE", _key(74), _key(73), "practice", 1, "street"),
+            ]
+        )
+    offices.extend(
+        [
+            (51, "secondary", "700 CTR AVE", _key(72), _key(73), "secondary", 1, "street"),
+            (52, "city", "700 CENTER AVE", _key(72), _key(73), "secondary", 1, "city_zip"),
+            (52, "mail", "700 CENTER AVE", _key(72), _key(73), "mail", 4, "street"),
+            (53, "secondary", "700 CENTER AVE", _key(72), _key(73), "secondary", 1, "street"),
+            (54, "missing-key", "700 CENTER AVE", None, _key(73), "practice", 4, "street"),
+        ]
+    )
+    await conn.executemany(
+        """INSERT INTO offices(location_key,entity_type,npi,first_line,zip5,
+        address_key,premise_key,type,address_source_mask,address_precision)
+        VALUES ($1::bigint::text || '-' || $2,'npi',$1,$3,'10001',$4,$5,$6,$7,$8)""",
+        offices,
+    )
+    await conn.execute("""
+        INSERT INTO mrf_address_evidence(npi,first_line,postal_code,address_key,type,issuer_name)
+        SELECT npi,first_line,zip5,address_key,'practice','plan-' || payer
+          FROM offices CROSS JOIN generate_series(1,6) AS payer
+         WHERE npi BETWEEN 51 AND 54 AND location_key IN (npi || '-best', npi || '-practice')
+           AND (npi <> 53 OR payer <= 5)
+        """)
+
+
+def _assert_supported_offices(scores):
+    # Six default marketplace votes leave a score above 85 after removing one. Five leave 82.
+    assert scores["51-practice"] == 96  # Exact secondary address, different street spelling.
+    assert scores["54-practice"] == 99  # CMS Doctors at this exact office.
+    assert scores["52-practice"] == 44  # Matching key for another provider, city and mail only here.
+    assert scores["53-practice"] == 44
+    assert scores["54-missing-key"] == 44
+    for npi in range(51, 55):
+        assert scores[f"{npi}-other-suite"] == 44
 
 
 async def _seed_two_office_provider(conn):
@@ -237,31 +284,33 @@ async def test_exact_office_aliases_credit_and_exclusions():
     try:
         async with conn.transaction():
             await _create_inputs(conn)
-            rows = await _score_fixture(conn)
+            offices = await _score_fixture(conn)
             for tag in ("40-primary", "40-practice"):
-                assert rows[tag]["building_key"] == "100|CENTER|10001"
-                assert rows[tag]["distinct_payer_count"] == 2
-                assert rows[tag]["distinct_fhir_payer_count"] == rows[tag]["distinct_mrf_only_payer_count"] == 1
-                assert rows[tag]["is_hospital_facility"]
-                assert json.loads(rows[tag]["payer_positive_logits"]) == pytest.approx(
+                assert offices[tag]["building_key"] == "100|CENTER|10001"
+                assert offices[tag]["distinct_payer_count"] == 2
+                assert offices[tag]["distinct_fhir_payer_count"] == offices[tag]["distinct_mrf_only_payer_count"] == 1
+                assert offices[tag]["is_hospital_facility"]
+                assert json.loads(offices[tag]["payer_positive_logits"]) == pytest.approx(
                     {
                         "ORG:PAYER_ONE": scoring.DEFAULT_FHIR_RELIABILITY.llr_pos,
                         "ORG:PAYER_TWO": scoring.DEFAULT_MRF_RELIABILITY.llr_pos,
                     }
                 )
-            _assert_office_below_best_is_capped(rows["49-best"], rows["49-weaker"])
-            _assert_city_only_sets_no_bar(rows["50-city"], rows["50-street"])
-            assert rows["40-mail"]["building_key"] == "100|CTR|10001"
-            assert rows["40-mail"]["confidence_score"] == 0
-            assert json.loads(rows["40-mail"]["payer_positive_logits"]) == {}
+            _assert_office_below_best_is_capped(offices["49-best"], offices["49-weaker"])
+            _assert_city_only_sets_no_bar(offices["50-city"], offices["50-street"])
+            _assert_supported_offices({key: office["confidence_score"] for key, office in offices.items()})
+            assert offices["40-mail"]["building_key"] == "100|CTR|10001"
+            assert offices["40-mail"]["confidence_score"] == 0
+            assert json.loads(offices["40-mail"]["payer_positive_logits"]) == {}
             for npi in range(41, 49):
-                assert rows[f"{npi}-practice"]["building_key"] == "100|CTR|10001"
+                assert offices[f"{npi}-practice"]["building_key"] == "100|CTR|10001"
     finally:
         await conn.close()
 
 
 @pytest.mark.asyncio
-async def test_source_calibration_visibility_and_rollback():
+@pytest.mark.parametrize("versioned_table", [False, True])
+async def test_source_calibration_visibility_and_rollback(versioned_table):
     dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
     if not dsn:
         pytest.skip("requires a PostgreSQL test DSN")
@@ -273,24 +322,47 @@ async def test_source_calibration_visibility_and_rollback():
     entries = [
         dict(channel="f", parent_key="parent", n_npis=7, avg_locs_per_npi=2.0, p=0.9, q=0.1, llr_pos=1.5, llr_neg=0.2)
     ]
+    entries[0]["scoring_version"] = scoring.SCORING_VERSION
+    entries.append(dict(entries[0], parent_key="added"))
+    retired = f"SELECT count(*) FROM {table} WHERE parent_key='retired'"
     try:
         await reader.execute(f"""CREATE SCHEMA {schema};
             CREATE TABLE {table}(channel char(1),parent_key text,n_npis bigint,avg_locs_per_npi real,
             sensitivity_p real,false_positive_q real,llr_pos real,llr_neg real,updated_at timestamptz,
             PRIMARY KEY (channel,parent_key));
-            INSERT INTO {table}(channel,parent_key,llr_pos) VALUES ('f','parent',0.5);
+            INSERT INTO {table}(channel,parent_key,llr_pos) VALUES ('f','parent',0.5),('m','retired',1);
             """)
+        if versioned_table:
+            await reader.execute(f"ALTER TABLE {table} ADD COLUMN scoring_version smallint NOT NULL DEFAULT 5")
+        async with writer.transaction():
+            await rust_runner.publish_source_stats(writer, schema, [])
+            with pytest.raises(ValueError, match="Mixed scoring versions"):
+                await rust_runner.publish_source_stats(writer, schema, entries + [{"scoring_version": 1}])
+            if versioned_table:
+                legacy = entries[0].copy()
+                del legacy["scoring_version"]
+                with pytest.raises(ValueError, match="Missing scoring version"):
+                    await rust_runner.publish_source_stats(writer, schema, [legacy])
+                assert await writer.scalar(read) == 0.5
+                assert await writer.scalar(retired) == 1
         with pytest.raises(RuntimeError, match="publication failed"):
             async with writer.transaction():
                 await rust_runner.publish_source_stats(writer, schema, entries)
                 assert await writer.scalar(read) == 1.5
                 assert await reader.fetchval(read) == 0.5
+                assert await writer.scalar(retired) == 0
+                assert await reader.fetchval(retired) == 1
                 raise RuntimeError("publication failed")
         assert await reader.fetchval(read) == 0.5
+        assert await reader.fetchval(retired) == 1
         async with writer.transaction():
             await rust_runner.publish_source_stats(writer, schema, entries)
             assert await reader.fetchval(read) == 0.5
         assert await reader.fetchval(read) == 1.5
+        assert await reader.fetchval(retired) == 0
+        assert await reader.fetchval(f"SELECT count(*) FROM {table}") == 2
+        if versioned_table:
+            assert await reader.fetchval(f"SELECT bool_and(scoring_version=$1) FROM {table}", scoring.SCORING_VERSION)
     finally:
         try:
             await reader.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
@@ -375,6 +447,11 @@ async def _seed_native_candidate(writer, schema):
             CREATE TABLE {schema}.address_corroboration_source_stats(channel text,parent_key text,
                 llr_pos float8,llr_neg float8);
             INSERT INTO {schema}.address_corroboration_source_stats VALUES ('m','ORG:PAYER_TWO',4.25,-0.5);
+            -- Fit one separate source and leave the office boundary cases at their default weights.
+            INSERT INTO {schema}.offices(location_key,npi,entity_type,first_line,zip5,type,address_precision)
+            VALUES ('fit',100,'npi','900 OAK ST','10001','practice','street');
+            INSERT INTO {schema}.mrf_address_evidence(npi,first_line,postal_code,type,issuer_name)
+            VALUES (100,'900 OAK ST','10001','practice','sample source');
             -- A second listing lifts the weaker offices of providers 49 and 50 above the default cut.
             INSERT INTO {schema}.mrf_address_evidence(npi,first_line,postal_code,address_key,type,issuer_name)
             SELECT npi,first_line,postal_code,address_key,type,'payer-three'
@@ -396,6 +473,7 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "2")
+    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "100")
     options_by_name = dict(available={}, is_address_canon_available=False, run_id=None)
     read_weight = f"""SELECT (payer_positive_logits->>'ORG:PAYER_TWO')::float8
                       FROM {schema}.offices WHERE location_key=:location"""
@@ -406,6 +484,8 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
             schema, "offices", context=context_by_key, affected_group_table=None, **options_by_name
         )
         assert context_by_key["phase_timings"]["entity-address-unified rust v5 payer corroboration"]["rows"] > 0
+        (fit,) = context_by_key["payer_source_stats"]
+        assert fit["scoring_version"] == scoring.SCORING_VERSION
         published_weight = 4.25
         first_weight = await writer.scalar(read_weight, location="40-practice")
         other_weight = await writer.scalar(read_weight, location="46-practice")
@@ -416,6 +496,7 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
         street_logit = await writer.scalar(read_logit, location="50-street")
         assert street_logit > scoring.BELOW_DEFAULT_LOGIT
         assert await writer.scalar(read_logit, location="49-weaker") == pytest.approx(scoring.BELOW_DEFAULT_LOGIT)
+        _assert_supported_offices(dict(await writer.all(f"SELECT location_key,confidence_score FROM {schema}.offices")))
         async with writer.transaction() if bound else nullcontext():
             await native._run_payer_corroboration_phase(
                 schema, "offices", context={}, affected_group_table="affected", **options_by_name

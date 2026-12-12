@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub const SCORING_VERSION: u32 = 6;
+pub const SCORING_VERSION: u32 = 7;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
@@ -18,7 +18,7 @@ pub const DEFAULT_STRICT_THRESHOLD: i16 = 85;
 // this bias puts address_score = 45 at one unit of net evidence.
 pub const V5_LOGIT_BIAS: f64 = -1.20;
 pub const FANOUT_EXP: f64 = 0.50;
-// An office this far below the provider's best office stays under the default cut.
+// Beyond this margin an office needs independent confirmation to escape the cap.
 pub const BEST_OFFICE_MARGIN: f64 = 1.5;
 // Highest logit that still rounds to address_score = 44.
 pub const BELOW_DEFAULT_LOGIT: f64 = -0.2412;
@@ -1019,6 +1019,20 @@ pub fn compute_building_global_logit(input: &BuildingScoreInput) -> f64 {
     z.clamp(-LOGIT_CLAMP, LOGIT_CLAMP)
 }
 
+/// Only a full street address can establish or receive exact-office confirmation.
+pub fn street_office_key(address_key: &str, precision: &str, is_mail: bool) -> Option<[u8; 16]> {
+    if is_mail || !precision.eq_ignore_ascii_case("street") {
+        return None;
+    }
+    crate::fhir_typed_mapping::parse_uuid_str(address_key)
+}
+
+/// Test the remaining support on the same clamped logit used for scoring.
+/// Subtract the strongest unrounded vote once, after payer deduplication.
+pub fn independently_supported(logit: f64, payer_count: u32, strongest_vote: f64) -> bool {
+    payer_count >= 2 && score_from_logit(logit - strongest_vote) >= DEFAULT_STRICT_THRESHOLD
+}
+
 /// Hold an office well below the provider's best office under the default cut.
 #[inline]
 pub fn cap_below_best_office(logit: f64, best_logit: f64) -> f64 {
@@ -1207,6 +1221,30 @@ mod tests {
         assert_eq!(cap_below_best_office(2.0, 3.0), 2.0);
         assert_eq!(score_from_logit(cap_below_best_office(1.0, 3.0)), 44);
         assert_eq!(cap_below_best_office(-4.0, 3.0), -4.0);
+    }
+
+    #[test]
+    fn independent_support_needs_two_payers_and_a_rounded_strict_score() {
+        let strongest = 1.15;
+        let above = strongest + (84.51_f64 / 15.49).ln();
+        let below = strongest + (84.49_f64 / 15.51).ln();
+        assert!(independently_supported(above, 2, strongest));
+        assert!(!independently_supported(below, 2, strongest));
+        assert!(!independently_supported(above, 1, strongest));
+        assert!(!independently_supported(above, 2, strongest + 0.1));
+    }
+
+    #[test]
+    fn only_a_non_mail_street_uuid_identifies_an_office() {
+        let nil = "00000000-0000-0000-0000-000000000000";
+        assert_eq!(street_office_key(nil, "STREET", false), Some([0; 16]));
+        assert_eq!(street_office_key(nil, "street", true), None);
+        for precision in ["unknown", "city_zip", "", "premise"] {
+            assert_eq!(street_office_key(nil, precision, false), None);
+        }
+        for missing in [r"\N", "", "invalid"] {
+            assert_eq!(street_office_key(missing, "street", false), None);
+        }
     }
 
     #[test]
