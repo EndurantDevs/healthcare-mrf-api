@@ -65,20 +65,26 @@ def test_projection_plan_drives_existing_scope_and_membership_indexes():
 
 
 @pytest.mark.asyncio
-async def test_projection_keeps_membership_guard_on_cached_reads(monkeypatch):
-    async with projection_database(monkeypatch, desired=True) as (database, schema):
+@pytest.mark.parametrize("desired", [False, True])
+async def test_projection_checks_membership_once_at_build(monkeypatch, desired):
+    """A row without dataset membership never enters the projection, so its readers skip the lookup."""
+    async with projection_database(monkeypatch, desired=desired) as (database, schema):
+        await database.status(f"DELETE FROM \"{schema}\".provider_directory_dataset_resource WHERE resource_id='one'")
         async with projection.scoped_projection(
             native, schema, "membership_run", AVAILABLE, source_ids=["selected"], run_id="run-a"
-        ):
-            await database.status(
-                f"DELETE FROM \"{schema}\".provider_directory_dataset_resource WHERE resource_id='one'"
-            )
+        ) as relation:
+            assert await database.scalar(f"SELECT string_agg(resource_id,',') FROM {relation}") == "two"
             groups = projection.group_input_sql(native, schema)
+            assert "provider_directory_dataset_resource" not in groups and "LATERAL" not in groups
             assert await database.scalar(f"SELECT count(*) FROM ({groups}) grouped") == 1
             await projection.prepare_load(native, schema, AVAILABLE, "affected_groups")
+            cached = projection._current_rows(native, schema, None)
+            assert "provider_directory_dataset_resource" not in cached and "LATERAL" not in cached
             selected = projection.cached_overlay_source(
                 native, schema, AVAILABLE, affected_group_table="affected_groups"
             )
+            # Only the other sources' rows, read live from the overlay, still join the member relation.
+            assert selected.count("provider_directory_dataset_resource") == 1
             assert await database.scalar(f"SELECT count(*) FROM ({selected}) selected") == 2
 
 
@@ -261,10 +267,8 @@ def test_partial_projection_reads_one_named_edition_selection(prepared):
         with editions.address_editions((selected,)) if not prepared else nullcontext():
             scope = projection._scope_sql(native, "sample", ["selected"], "run")
             overlay_sql = projection._raw_sql(native, "sample", source_ids=["selected"], run_id="run")
-            membership = projection._cached_membership_join(native, "sample")
         assert '"edition"."provider_directory_endpoint_dataset"' in scope
         assert '"edition"."provider_directory_dataset_resource"' in overlay_sql
-        assert '"edition"."provider_directory_dataset_resource"' in membership
         assert "member.dataset_id=scope.dataset_id" in overlay_sql
         assert "member.resource_type=overlay.resource_type" in overlay_sql
         assert "member.resource_id=overlay.resource_id" in overlay_sql

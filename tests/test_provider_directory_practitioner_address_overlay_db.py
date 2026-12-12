@@ -891,10 +891,11 @@ async def test_entity_partial_projection_matches_current_or_desired_pins(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_entity_partial_projection_keeps_cached_membership_guard(monkeypatch):
-    from tests.test_entity_address_partial_projection import test_projection_keeps_membership_guard_on_cached_reads
+@pytest.mark.parametrize("desired", [False, True])
+async def test_entity_partial_projection_checks_membership_once_at_build(monkeypatch, desired):
+    from tests.test_entity_address_partial_projection import test_projection_checks_membership_once_at_build
 
-    await test_projection_keeps_membership_guard_on_cached_reads(monkeypatch)
+    await test_projection_checks_membership_once_at_build(monkeypatch, desired)
 
 
 @pytest.mark.asyncio

@@ -295,23 +295,16 @@ async def prepare_load(native, schema, available, affected_group_table):
     projection.context_group_table = affected_group_table
 
 
-def _cached_membership_join(native, schema):
-    preparation = native.candidate_preparation
-    editions = preparation._NAMED_EDITIONS.get() if preparation.current() is not None else None
-    _sources, _datasets, members = named_source_editions.address_source_relations(schema, editions)
-    statement = f"JOIN LATERAL (SELECT 1 FROM {members} member WHERE member.dataset_id=overlay.dataset_id AND member.resource_type=overlay.resource_type AND member.resource_id=overlay.resource_id LIMIT 1) cached_membership ON TRUE"
-    return native.candidate_preparation.source_sql(schema, statement)
-
-
 def group_input_sql(native, schema):
     """Expose only raw group inputs; NPI taxonomy/plan arrays are never read here."""
     projection = _ACTIVE.get()
     if projection is None:
         return None
     fields = ",".join("overlay." + field for field in _RAW_FIELDS)
+    # The build kept member rows only, from the same pinned editions every reader uses.
     return (
         f"SELECT 'npi'::varchar AS entity_type,overlay.npi::varchar AS entity_id,overlay.address_key,"
-        f"{fields},overlay.address_lookup_key FROM {projection.relation} AS overlay {_cached_membership_join(native, schema)}"
+        f"{fields},overlay.address_lookup_key FROM {projection.relation} AS overlay"
     )
 
 
@@ -327,8 +320,7 @@ def _current_rows(native, schema, affected_group_table):
     keyable_join = native.address_batches.keyable_join_sql("overlay", lookup_key="overlay.address_lookup_key")
     keyable_pred = native.address_batches.keyable_joined_sql(native, "overlay")
     cached = (
-        f"SELECT {fields} FROM {projection.relation} AS overlay "
-        f"{_cached_membership_join(native, schema)}{keyable_join} "
+        f"SELECT {fields} FROM {projection.relation} AS overlay{keyable_join} "
         f"WHERE overlay.npi >= 1000000000 AND overlay.npi <= 9999999999 AND {keyable_pred}"
     )
     if affected_group_table:
