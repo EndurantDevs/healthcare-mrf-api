@@ -142,19 +142,42 @@ async def _copy_query_to_file(raw_conn: Any, query: str, output_path: Path) -> N
 
 
 async def publish_source_stats(database, db_schema: str, entries: list[dict]) -> None:
-    """Apply the fitted source weights in the same transaction that publishes their addresses."""
+    """Replace the full fit in the transaction that publishes its addresses."""
+    if not entries:
+        return
+    # Legacy fits are safe only on tables that do not label weights by version.
+    version = entries[0].get("scoring_version")
+    if any(entry.get("scoring_version") != version for entry in entries):
+        raise ValueError("Mixed scoring versions in fitted weights")
+    tagged = await database.scalar(
+        """SELECT EXISTS (SELECT FROM information_schema.columns
+           WHERE table_schema=:schema AND table_name='address_corroboration_source_stats'
+             AND column_name='scoring_version')""",
+        schema=db_schema,
+    )
+    if tagged and version is None:
+        raise ValueError("Missing scoring version in fitted weights")
+    # An absent source uses the default reliability in Rust. Leaving its old
+    # weight behind would give the next partial refresh a different model.
     await database.status(
         f"""
+        WITH fitted AS (
+          SELECT * FROM jsonb_to_recordset(CAST(:entries AS jsonb)) AS s(
+            channel char(1), parent_key varchar(128), n_npis bigint, avg_locs_per_npi real,
+            p real, q real, llr_pos real, llr_neg real, scoring_version smallint
+          )
+        ), retired AS (
+          DELETE FROM "{db_schema}".address_corroboration_source_stats old
+           WHERE NOT EXISTS (SELECT FROM fitted f WHERE f.channel=old.channel AND f.parent_key=old.parent_key)
+        )
         INSERT INTO "{db_schema}".address_corroboration_source_stats (
             channel, parent_key, n_npis, avg_locs_per_npi,
-            sensitivity_p, false_positive_q, llr_pos, llr_neg, updated_at
+            sensitivity_p, false_positive_q, llr_pos, llr_neg, updated_at{", scoring_version" if tagged else ""}
         )
-        SELECT channel, parent_key, n_npis, avg_locs_per_npi, p, q, llr_pos, llr_neg, now()
-          FROM jsonb_to_recordset(CAST(:entries AS jsonb)) AS s(
-            channel char(1), parent_key varchar(128), n_npis bigint, avg_locs_per_npi real,
-            p real, q real, llr_pos real, llr_neg real
-          )
+        SELECT channel, parent_key, n_npis, avg_locs_per_npi, p, q, llr_pos, llr_neg, now(){", scoring_version" if tagged else ""}
+          FROM fitted
         ON CONFLICT (channel, parent_key) DO UPDATE SET
+            {"scoring_version = EXCLUDED.scoring_version," if tagged else ""}
             n_npis = EXCLUDED.n_npis,
             avg_locs_per_npi = EXCLUDED.avg_locs_per_npi,
             sensitivity_p = EXCLUDED.sensitivity_p,

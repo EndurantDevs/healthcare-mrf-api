@@ -358,7 +358,10 @@ async def _run_rust_corroboration(
         database=callbacks.database,
     )
     if availability.has_source_stats_table and request.affected_group_table is None:
-        request.context_by_key["payer_source_stats"] = report_by_field.get("sources") or []
+        # A separate publisher may finish the handoff after the scorer has changed.
+        request.context_by_key["payer_source_stats"] = [
+            dict(weight, scoring_version=report_by_field["scoring_version"]) for weight in report_by_field["sources"]
+        ]
     callbacks.record_phase_timing(
         request.context_by_key,
         "entity-address-unified rust v5 payer corroboration",

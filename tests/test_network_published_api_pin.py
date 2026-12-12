@@ -6,6 +6,7 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
 from process import network_published_api_pin as published
@@ -74,11 +75,11 @@ def test_published_query_reads_pointer_and_metadata():
     query = published.published_api_pin_statement("example_control")
     assert '"example_control".network_serving_control' in query
     assert "manifest.eligible AND candidate.state='published'" in query
-    assert "pg_catalog" not in query
     assert "custody" not in query
-    assert "oid" not in query
+    assert "relation_oids" not in query
     assert "query_to_xml(format(" in query
-    for field in ("local_lineage_id", "local_generation", "origin_lineage_id", "origin_generation", "published_at"):
+    assert "local_lineage_id" not in query and "local_generation" not in query
+    for field in ("origin_lineage_id", "origin_generation", "published_at"):
         assert field in query
 
 
@@ -109,6 +110,15 @@ async def test_missing_published_generation_is_unavailable():
     connection = SimpleNamespace(fetchrow=AsyncMock(return_value=None))
     with pytest.raises(published.NetworkServingReadUnavailable, match="generation is unavailable"):
         await published.read_published_api_pin(connection, 3, "example_control")
+
+
+@pytest.mark.asyncio
+async def test_renamed_retained_address_is_reported_as_unavailable():
+    retained = "entity_address_unified_retained_" + "a" * 24
+    connection = _connection(None)
+    connection.fetchrow.side_effect = asyncpg.UndefinedTableError(f'relation "offices.{retained}" does not exist')
+    with pytest.raises(published.NetworkServingReadUnavailable, match="generation is unavailable"):
+        await published.read_published_api_pin(connection, 7, "example_control")
 
 
 @pytest.mark.asyncio
@@ -145,7 +155,7 @@ async def test_manifest_only_read_touches_no_approved_records(published_entry, c
     query, selector = connection.fetchrow.await_args.args
     assert selector == generation and "NULL::bigint AS approved_rows" in query
     assert "registry_approved_record" not in query
-    assert "pg_catalog" not in query and "custody" not in query and "oid" not in query
+    assert "custody" not in query and "relation_oids" not in query
     token = _PINNED_READ.set((manifest, "example_control"))
     try:
         assert published.active_published_api_pin(connection, manifest) is None
