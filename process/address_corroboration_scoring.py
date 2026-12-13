@@ -61,6 +61,8 @@ V5_LOGIT_BIAS = -1.20
 FANOUT_EXP = 0.50
 # Below this margin an office needs independent evidence to escape the cap.
 BEST_OFFICE_MARGIN = 1.5
+# Keep a mathematical tie after floating-point vote accumulation, as in the Rust scorer.
+OFFICE_MARGIN_TOLERANCE = 1e-12
 # Highest logit that still rounds to address_score = 44.
 BELOW_DEFAULT_LOGIT = -0.2412
 
@@ -562,7 +564,7 @@ def cap_below_best_office(
     strongest_vote: float = 0.0,
 ) -> float:
     """Keep a supported second office when it clears the independent evidence threshold."""
-    if logit >= best_logit - BEST_OFFICE_MARGIN:
+    if logit >= best_logit - BEST_OFFICE_MARGIN - OFFICE_MARGIN_TOLERANCE:
         return logit
     if exact_anchor and payer_count >= 2 and score_from_logit(logit - strongest_vote) >= DEFAULT_STRICT_THRESHOLD:
         return logit
@@ -1907,7 +1909,7 @@ _BEST_OFFICE_CAP_CTE_SQL = f"""
         SELECT
             br.*,
             CASE WHEN br.raw_logit < MAX(br.raw_logit) FILTER (WHERE br.has_street_row) OVER (PARTITION BY br.npi)
-                                     - {BEST_OFFICE_MARGIN:.4f}
+                                     - {BEST_OFFICE_MARGIN:.4f} - {OFFICE_MARGIN_TOLERANCE}::double precision
                  THEN LEAST(br.raw_logit, ({BELOW_DEFAULT_LOGIT:.4f})::double precision)
                  ELSE br.raw_logit END AS v5_logit
           FROM bldg_raw AS br

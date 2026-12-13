@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -155,6 +156,14 @@ def test_listing_and_silence_count_in_full():
     assert silent.global_logit == pytest.approx(
         scoring.V5_LOGIT_BIAS + reliability.llr_neg + scoring.W_CMS_DOCTORS, abs=1e-5
     )
+
+
+@pytest.mark.parametrize("common", [math.nextafter(2.7, 0), 2.7, math.nextafter(2.7, math.inf)])
+def test_offices_exactly_at_the_margin_keep_their_score(common):
+    best = common + scoring.W_CMS_DOCTORS
+    nearby = common + scoring.W_CMS_DOCTORS_ABSENT + scoring.GEO_NEAR_BONUS
+    assert scoring.cap_below_best_office(nearby, best) == nearby
+    assert scoring.cap_below_best_office(nearby - 1e-10, best) == scoring.BELOW_DEFAULT_LOGIT
 
 
 def test_office_far_below_the_best_office_stays_under_the_default_cut():
