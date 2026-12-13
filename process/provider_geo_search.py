@@ -14,6 +14,8 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 
 import asyncpg
@@ -21,6 +23,10 @@ import asyncpg
 from db.plan_release_storage import storage_identifier, storage_relation
 
 logger = logging.getLogger(__name__)
+
+_IndexDriver = Callable[[], AbstractAsyncContextManager[asyncpg.Connection]]
+_BUILD_MEMORY = "SET maintenance_work_mem = '2GB'; SET work_mem = '256MB'"
+_INDEX_MEMORY = "SET maintenance_work_mem = '1GB'; SET work_mem = '128MB'"
 
 STATE_TABLE = "provider_geo_search_state"
 TABLE_PREFIX = "provider_geo_search_g"
@@ -378,7 +384,49 @@ async def _load_rows(connection, schema: str, load_table: str, *, uses_service_l
         await _copy_in_block_ranges(connection, template, alias, int(blocks or 0), pace)
 
 
-async def _finish_generation(connection, schema: str, load_table: str, table: str) -> dict[str, int]:
+async def _index_projection(connection, table: str, relation: str, index_driver: _IndexDriver | None) -> None:
+    """Overlap the largest index with the other six only on a finished, unpublished projection."""
+    geo = f"CREATE INDEX {table}_geo ON {relation} USING gist (geo) INCLUDE ({ADDRESS_SCORE_COLUMN})"
+    covering = (
+        f"CREATE INDEX {table}_geo_taxonomy ON {relation} "
+        f"USING gist (geo, taxonomy_array public.gist__intbig_ops) INCLUDE ({ADDRESS_SCORE_COLUMN})"
+    )
+    remaining_statements = [
+        f"CREATE INDEX {table}_geo_def45 ON {relation} USING gist (geo) "
+        f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}",
+        f"CREATE INDEX {table}_geo_taxonomy_def45 ON {relation} "
+        f"USING gist (geo, taxonomy_array public.gist__intbig_ops) "
+        f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}",
+        f"CREATE INDEX {table}{NPI_INDEX_SUFFIX} ON {relation} (npi) INCLUDE (geo, address_key, location_key, type, "
+        f"zip5, state_name, lat, long, address_precision, shares_identity, {ENTITY_TYPE_COLUMN}, "
+        f"{ADDRESS_SCORE_COLUMN}) WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}",
+    ]
+    for suffix, key in ((ZIP_INDEX_SUFFIX, "zip5"), (STATE_INDEX_SUFFIX, "state_name")):
+        remaining_statements.append(
+            f"CREATE INDEX {table}{suffix} ON {relation} ({key}, npi) "
+            f"INCLUDE ({ENTITY_TYPE_COLUMN}, taxonomy_array, {ADDRESS_SCORE_COLUMN})"
+        )
+    if index_driver is None:
+        for statement in (geo, covering, *remaining_statements):
+            await connection.execute(statement)
+        return
+
+    # Split the memory settings while both sessions build. Drain both before validation or cleanup.
+    async with index_driver() as other:
+        await other.execute("SET statement_timeout = 0; " + _INDEX_MEMORY)
+        await connection.execute(_INDEX_MEMORY)
+        async with asyncio.TaskGroup() as builds:
+            auxiliary = builds.create_task(other.execute(covering))
+            for statement in (geo, *remaining_statements):
+                await connection.execute(statement)
+        # TaskGroup allows a child to cancel itself. An incomplete index set must never publish.
+        auxiliary.result()
+    await connection.execute(_BUILD_MEMORY)
+
+
+async def _finish_generation(
+    connection, schema: str, load_table: str, table: str, index_driver: _IndexDriver | None
+) -> dict[str, int]:
     """Build, order, index, analyze and validate the unpublished table; no live relation is read here."""
     relation = storage_relation(schema, table)
     await connection.execute(f"DROP TABLE IF EXISTS {relation}")
@@ -387,32 +435,7 @@ async def _finish_generation(connection, schema: str, load_table: str, table: st
     await connection.execute(f"VACUUM {relation}")
     for name in _stage_tables(load_table).values():
         await connection.execute(f"DROP TABLE {storage_relation(schema, name)}")
-    await connection.execute(
-        f"CREATE INDEX {table}_geo ON {relation} USING gist (geo) INCLUDE ({ADDRESS_SCORE_COLUMN})"
-    )
-    await connection.execute(
-        f"CREATE INDEX {table}_geo_taxonomy ON {relation} "
-        f"USING gist (geo, taxonomy_array public.gist__intbig_ops) INCLUDE ({ADDRESS_SCORE_COLUMN})"
-    )
-    await connection.execute(
-        f"CREATE INDEX {table}_geo_def45 ON {relation} USING gist (geo) "
-        f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}"
-    )
-    await connection.execute(
-        f"CREATE INDEX {table}_geo_taxonomy_def45 ON {relation} "
-        f"USING gist (geo, taxonomy_array public.gist__intbig_ops) "
-        f"WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}"
-    )
-    await connection.execute(
-        f"CREATE INDEX {table}{NPI_INDEX_SUFFIX} ON {relation} (npi) INCLUDE (geo, address_key, location_key, type, "
-        f"zip5, state_name, lat, long, address_precision, shares_identity, {ENTITY_TYPE_COLUMN}, "
-        f"{ADDRESS_SCORE_COLUMN}) WHERE {ADDRESS_SCORE_COLUMN} >= {DEFAULT_MIN_ADDRESS_SCORE}"
-    )
-    for suffix, key in ((ZIP_INDEX_SUFFIX, "zip5"), (STATE_INDEX_SUFFIX, "state_name")):
-        await connection.execute(
-            f"CREATE INDEX {table}{suffix} ON {relation} ({key}, npi) "
-            f"INCLUDE ({ENTITY_TYPE_COLUMN}, taxonomy_array, {ADDRESS_SCORE_COLUMN})"
-        )
+    await _index_projection(connection, table, relation, index_driver)
     await connection.execute(f"ANALYZE {relation}")
     counts = await connection.fetchrow(
         f"SELECT count(*) AS row_count, count(DISTINCT (npi, address_key)) AS identity_count, "
@@ -428,7 +451,9 @@ async def _finish_generation(connection, schema: str, load_table: str, table: st
     return dict(counts)
 
 
-async def _build_generation(connection, schema: str, *, uses_service_locations: bool) -> tuple[int, str] | None:
+async def _build_generation(
+    connection, schema: str, *, uses_service_locations: bool, index_driver: _IndexDriver | None
+) -> tuple[int, str] | None:
     """Load from consistent inputs in short batches, then prepare the unpublished table without live locks.
 
     Returns None when an input was published during the load; the caller builds again.
@@ -437,8 +462,7 @@ async def _build_generation(connection, schema: str, *, uses_service_locations: 
     generation = await connection.fetchval(f"SELECT COALESCE(max(generation), 0) + 1 FROM {state}")
     table, load_table = f"{TABLE_PREFIX}{generation}", f"{TABLE_PREFIX}{generation}_load"
     await connection.execute("SET statement_timeout = 0")
-    await connection.execute("SET maintenance_work_mem = '2GB'")
-    await connection.execute("SET work_mem = '256MB'")
+    await connection.execute(_BUILD_MEMORY)
     try:
         captured = await _captured_inputs(connection, schema)
         if None in captured:
@@ -447,7 +471,7 @@ async def _build_generation(connection, schema: str, *, uses_service_locations: 
         if await _captured_inputs(connection, schema) != captured:
             await _drop_unpublished(connection, schema, tuple(_stage_tables(load_table).values()))
             return None
-        counts = await _finish_generation(connection, schema, load_table, table)
+        counts = await _finish_generation(connection, schema, load_table, table, index_driver)
         await connection.execute(
             f"""INSERT INTO {state} (generation, table_name, address_input, npi_input, include_service_locations,
                                      row_count, identity_unique, layout)
@@ -534,6 +558,7 @@ async def rebuild_provider_geo_search(
     uses_service_locations: bool | None = None,
     force: bool = False,
     waits_for_build: bool = True,
+    index_driver: _IndexDriver | None = None,
 ) -> dict[str, object]:
     """Build and publish generations until the current one matches the published inputs."""
     storage_identifier(schema)
@@ -548,7 +573,11 @@ async def rebuild_provider_geo_search(
             return outcome_by_field
         try:
             outcome_by_field = await _rebuild_locked(
-                connection, schema, uses_service_locations=uses_service_locations, needs_build=needs_build
+                connection,
+                schema,
+                uses_service_locations=uses_service_locations,
+                needs_build=needs_build,
+                index_driver=index_driver,
             )
         finally:
             await connection.execute("SELECT pg_advisory_unlock($1)", BUILD_LOCK_ID)
@@ -559,7 +588,9 @@ async def rebuild_provider_geo_search(
     raise ProviderGeoSearchError("projection inputs kept changing during the build")
 
 
-async def _rebuild_locked(connection, schema: str, *, uses_service_locations: bool, needs_build: bool):
+async def _rebuild_locked(
+    connection, schema: str, *, uses_service_locations: bool, needs_build: bool, index_driver: _IndexDriver | None
+):
     await _ensure_state_table(connection, schema)
     await _grant_address_readers(connection, schema, _state(schema))
     # Retired here, never right after a publish: a read that picked a generation just before the switch
@@ -571,7 +602,9 @@ async def _rebuild_locked(connection, schema: str, *, uses_service_locations: bo
         if not needs_build and await _is_current(connection, schema, uses_service_locations=uses_service_locations):
             return outcome_by_field
         needs_build = False
-        built = await _build_generation(connection, schema, uses_service_locations=uses_service_locations)
+        built = await _build_generation(
+            connection, schema, uses_service_locations=uses_service_locations, index_driver=index_driver
+        )
         if built is None:
             logger.info("Provider geo search inputs were published during the load; loading again")
             continue
@@ -613,17 +646,32 @@ async def rollback_provider_geo_search(connection, *, schema: str = "mrf") -> di
         await connection.execute("SELECT pg_advisory_unlock($1)", BUILD_LOCK_ID)
 
 
+@asynccontextmanager
+async def _build_driver():
+    """Close the detached session on failure before the pool invalidates its connection proxy."""
+    from db.connection import db
+
+    async with db.acquire_driver(detached=True) as connection:
+        try:
+            yield connection
+        except BaseException:
+            try:
+                await connection.close(timeout=5)
+            except Exception:
+                logger.warning("Failed to close detached projection connection", exc_info=True)
+            raise
+
+
 async def run_provider_geo_search(*, rollback: bool = False, force: bool = False) -> dict[str, object]:
     """Run a rebuild (or rollback) on the configured database for the CLI and importer hooks."""
-    from db.connection import db
     from process.ext.utils import ensure_database
 
     schema = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
     await ensure_database(False)
-    async with db.acquire_driver(detached=True) as connection:
+    async with _build_driver() as connection:
         if rollback:
             return await rollback_provider_geo_search(connection, schema=schema)
-        return await rebuild_provider_geo_search(connection, schema=schema, force=force)
+        return await rebuild_provider_geo_search(connection, schema=schema, force=force, index_driver=_build_driver)
 
 
 async def refresh_after_publication(source: str, *, test_mode: bool = False) -> None:
@@ -633,12 +681,14 @@ async def refresh_after_publication(source: str, *, test_mode: bool = False) -> 
     """
     if test_mode:
         return
-    from db.connection import db
 
     try:
-        async with db.acquire_driver(detached=True) as connection:
+        async with _build_driver() as connection:
             result = await rebuild_provider_geo_search(
-                connection, schema=os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", waits_for_build=False
+                connection,
+                schema=os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+                waits_for_build=False,
+                index_driver=_build_driver,
             )
         logger.info("Provider geo search after %s publication: %s", source, result)
     except Exception:  # The input publication already committed and must stay successful.
