@@ -27,6 +27,26 @@ def test_cache_joins_match_exact_aggregate_inputs():
         batch._TABLE.reset(token)
 
 
+def test_checksum_shards_only_pin_ordinary_indexed_cache_lookups():
+    assert batch.join_sql("r", checksum_shard=True) == ""
+    token = batch._TABLE.set('"data"."raw_cache"')
+    try:
+        ordinary = batch.join_sql("r")
+        assert "LATERAL" not in ordinary
+        joined = batch.join_sql("r", checksum_shard=True)
+        assert "LEFT JOIN LATERAL" in joined and "OFFSET 0) batch_fields ON TRUE" in joined
+        assert "indexed_batch.lookup_key=" in joined
+        assert all(f"(r.{field})::text" in joined for field in batch.stage.ADDRESS_FIELDS)
+        for context in (batch.admission._ADMISSION, batch._LIVE):
+            scope = context.set(object())
+            try:
+                assert batch.join_sql("r", checksum_shard=True) == ordinary
+            finally:
+                context.reset(scope)
+    finally:
+        batch._TABLE.reset(token)
+
+
 def test_missing_cache_and_unavailable_keys_preserve_sql():
     assert batch.join_sql("raw") == ""
     assert batch.field_sql("address_key", "original") == "original"

@@ -76,7 +76,7 @@ async def create_archive(database, schema):
     )
 
 
-async def run_raw(sql, database, schema, *, native, inline=False):
+async def run_raw(sql, database, schema, *, native, inline=False, sharded=False):
     raw = "raw_actual" if native else "raw_expected"
     output = "direct_actual" if native else "direct_expected"
     source = fixtures.source_select_sql(schema)
@@ -93,8 +93,13 @@ async def run_raw(sql, database, schema, *, native, inline=False):
             await batch.prepare_raw(sql, schema, raw)
         else:
             await database.status(sql._insert_raw_from_source_sql(schema, raw, source))
-        await database.status(sql._enrich_raw_stage_sql(schema, raw, evidence_shards=3))
-        await sql._validate_raw_alias_integrity(schema, raw, is_address_canon_available=True)
+        ranges = [(-(2**31), 0), (0, 2**31)] if sharded else []
+        for start, end in ranges or [(None, None)]:
+            query = sql._enrich_raw_stage_sql(schema, raw, evidence_shards=3, checksum_min=start, checksum_max=end)
+            if sharded:
+                assert "indexed_batch.lookup_key=" in query
+            await database.status(query)
+        await sql._validate_raw_alias_integrity(schema, raw, is_address_canon_available=True, checksum_ranges=ranges)
         await database.status(sql._materialize_from_raw_sql(schema, output, raw, inline_source_evidence=inline))
 
     await materialize()
@@ -105,7 +110,7 @@ async def compare_builders(monkeypatch, mode, *, mixed=False):
         if mode.startswith("raw"):
             await create_archive(database, schema)
             await run_raw(sql, database, schema, native=False, inline=mode == "raw_inline")
-            await run_raw(sql, database, schema, native=True, inline=mode == "raw_inline")
+            await run_raw(sql, database, schema, native=True, inline=mode == "raw_inline", sharded=mode == "raw_shards")
         else:
             source = fixtures.source_select_sql(schema)
             await database.status(sql._materialize_sql(schema, "direct_expected", [source]))
@@ -129,7 +134,7 @@ async def compare_builders(monkeypatch, mode, *, mixed=False):
         )
 
 
-async def assert_alias_failure_cleanup(monkeypatch):
+async def assert_alias_failure_cleanup(monkeypatch, *, sharded=False):
     async with database_fixture(monkeypatch) as (sql, database, schema):
         await create_archive(database, schema)
         await database.status(sql._insert_raw_from_source_sql(schema, "raw_actual", fixtures.source_select_sql(schema)))
@@ -143,7 +148,10 @@ async def assert_alias_failure_cleanup(monkeypatch):
             await batch.prepare_raw(sql, schema, "raw_actual")
             assert batch._TABLE.get() is not None
             caches.append(batch._TABLE.get())
-            await sql._validate_raw_alias_integrity(schema, "raw_actual", is_address_canon_available=True)
+            ranges = [(-(2**31), 0), (0, 2**31)] if sharded else None
+            await sql._validate_raw_alias_integrity(
+                schema, "raw_actual", is_address_canon_available=True, checksum_ranges=ranges
+            )
 
         with pytest.raises(RuntimeError, match="source_identity_mismatch"):
             await validate()

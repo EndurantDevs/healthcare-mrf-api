@@ -34,6 +34,21 @@ async def test_inline_evidence_and_raw_hash_share_keys_with_both_array_paths(mon
 
 
 @pytest.mark.asyncio
+async def test_indexed_checksum_shards_match_unsharded_sql(monkeypatch):
+    """Include missing inputs and an active address redirect in the same comparison."""
+    from tests.entity_address_batch_postgres_support import compare_builders
+
+    await compare_builders(monkeypatch, "raw_shards", mixed=True)
+
+
+@pytest.mark.asyncio
+async def test_indexed_checksum_shards_reject_stale_alias_and_retire_cache(monkeypatch):
+    from tests.entity_address_batch_postgres_support import assert_alias_failure_cleanup
+
+    await assert_alias_failure_cleanup(monkeypatch, sharded=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["cancel", "collision"])
 async def test_partial_cache_cancel_and_name_collision_preserve_exact_cleanup(monkeypatch, failure):
     await assert_partial_failure_cleanup(monkeypatch, failure)
