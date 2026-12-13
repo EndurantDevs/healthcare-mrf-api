@@ -1157,15 +1157,6 @@ fn unit_decision(line1: Option<&str>, line2: Option<&str>) -> UnitDecision {
     }
 }
 
-fn premise_street_norm_from_unit(unit: &UnitDecision) -> Option<String> {
-    if unit.unit.is_empty()
-        && let Some(inline) = inline_trailing_unit_decision(&unit.street_text)
-    {
-        return street_norm_from_text(&inline.street_text);
-    }
-    street_norm_from_text(&unit.street_text)
-}
-
 fn street_token_norm(value: &str) -> String {
     let token = ascii_alnum_lower(value);
     if token.is_empty() {
@@ -1534,57 +1525,18 @@ fn identity_key_v1(
     city: Option<&str>,
     state: Option<&str>,
     zip: Option<&str>,
-    country: Option<&str>,
+    country: &str,
 ) -> Option<String> {
-    let city_value = city_norm(city);
-    let state_value = state_code(state)?;
-    let zip_value = zip5_norm(zip)?;
-    let country_value = country_code(country);
-    if country_value != "US" {
+    if country != "US" {
         return None;
     }
-    let has_street = street.is_some();
-    let precision = if has_street {
-        "street"
-    } else if city_value.is_some() {
-        "city_zip"
-    } else {
-        return None;
-    };
-    let identity_city = if has_street {
-        String::new()
-    } else {
-        city_value.unwrap_or_default()
+    let (street, city, precision) = match street {
+        Some(street) => (street, "", "street"),
+        None => ("", city?, "city_zip"),
     };
     Some(format!(
         "{}|{}|{}|{}|{}|{}|{}|{}",
-        ADDRESS_IDENTITY_PREFIX,
-        street.unwrap_or_default(),
-        unit,
-        identity_city,
-        state_value,
-        zip_value,
-        country_value,
-        precision
-    ))
-}
-
-fn premise_identity_key_v1(
-    street: Option<&str>,
-    state: Option<&str>,
-    zip: Option<&str>,
-    country: Option<&str>,
-) -> Option<String> {
-    let street = street?;
-    let state_value = state_code(state)?;
-    let zip_value = zip5_norm(zip)?;
-    let country_value = country_code(country);
-    if country_value != "US" {
-        return None;
-    }
-    Some(format!(
-        "{}|{}|||{}|{}|{}|street",
-        ADDRESS_IDENTITY_PREFIX, street, state_value, zip_value, country_value
+        ADDRESS_IDENTITY_PREFIX, street, unit, city, state?, zip?, country, precision
     ))
 }
 
@@ -1625,22 +1577,54 @@ pub fn canonicalize_address(
 ) -> CanonicalAddress {
     let unit = unit_decision(first_line, second_line);
     let street = street_norm_from_text(&unit.street_text);
-    let premise_street = premise_street_norm_from_unit(&unit);
-    let identity_key = identity_key_v1(street.as_deref(), &unit.unit, city, state, zip, country);
-    let premise_identity_key =
-        premise_identity_key_v1(premise_street.as_deref(), state, zip, country);
+    let city = city_norm(city);
+    let state = state_code(state);
+    let zip5 = zip5_norm(zip);
+    let country = country_code(country);
+    let identity = |line: Option<&str>, suite: &str, city: Option<&str>| {
+        identity_key_v1(
+            line,
+            suite,
+            city,
+            state.as_deref(),
+            zip5.as_deref(),
+            &country,
+        )
+    };
+    let identity_key = identity(street.as_deref(), &unit.unit, city.as_deref());
+    let address_key = key_from_identity(identity_key.as_deref());
+
+    // A premise omits the unit. An inline unit may still be part of the office street.
+    let premise_identity_key = if unit.unit.is_empty()
+        && let Some(inline) = inline_trailing_unit_decision(&unit.street_text)
+    {
+        identity(
+            street_norm_from_text(&inline.street_text).as_deref(),
+            "",
+            None,
+        )
+    } else if unit.unit.is_empty() && street.is_some() {
+        identity_key.clone()
+    } else {
+        identity(street.as_deref(), "", None)
+    };
+    let premise_key = if premise_identity_key == identity_key {
+        address_key.clone()
+    } else {
+        key_from_identity(premise_identity_key.as_deref())
+    };
     CanonicalAddress {
-        address_key: key_from_identity(identity_key.as_deref()),
+        address_key,
         identity_key,
-        premise_key: key_from_identity(premise_identity_key.as_deref()),
+        premise_key,
         premise_identity_key,
         line1_norm: street,
         unit_norm: unit.unit,
-        city_norm: city_norm(city),
-        state_code: state_code(state).map(|value| value.chars().take(32).collect()),
-        zip5: zip5_norm(zip),
+        city_norm: city,
+        state_code: state.map(|value| value.chars().take(32).collect()),
+        zip5,
         zip4: zip4_norm(zip),
-        country_code: country_code(country),
+        country_code: country,
     }
 }
 
@@ -1799,6 +1783,46 @@ mod tests {
                 get("id").unwrap_or("<missing>")
             );
         }
+    }
+
+    #[test]
+    fn shares_normalized_fields_without_losing_office_or_premise_precision() {
+        let address = |street, unit, country| {
+            canonicalize_address(
+                street,
+                unit,
+                Some("Example City"),
+                Some("Massachusetts"),
+                Some("2138"),
+                Some(country),
+            )
+        };
+        let bare = address(Some("123 Main Street"), None, "United States");
+        assert_eq!(
+            bare.identity_key.as_deref(),
+            Some("v2|123mainst|||MA|02138|US|street")
+        );
+        assert_eq!(bare.premise_key, bare.address_key);
+        for office in [
+            address(Some("123 Main Street"), Some("Suite 42"), "US"),
+            address(Some("123 Main St 42"), None, "USA"),
+        ] {
+            assert!(office.address_key.is_some());
+            assert_ne!(office.address_key, bare.address_key);
+            assert_eq!(office.premise_key, bare.address_key);
+            assert_eq!(office.premise_identity_key, bare.identity_key);
+        }
+
+        let city = address(None, None, "US");
+        assert_eq!(
+            city.identity_key.as_deref(),
+            Some("v2|||examplecity|MA|02138|US|city_zip")
+        );
+        assert!(city.premise_key.is_none());
+        assert!(city.premise_identity_key.is_none());
+        let foreign = address(Some("123 Main Street"), Some("Suite 42"), "CA");
+        assert!(foreign.address_key.is_none());
+        assert!(foreign.premise_key.is_none());
     }
 
     #[test]
