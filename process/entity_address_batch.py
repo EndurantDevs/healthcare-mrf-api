@@ -162,12 +162,20 @@ async def prepared_source(sql, schema, source_select, *, enabled):
             _TABLE.reset(token)
 
 
-def join_sql(alias, *, lookup_key=None):
+def join_sql(alias, *, lookup_key=None, checksum_shard=False):
     """Expose only cache payload fields so unqualified source columns stay unique."""
     table = _TABLE.get()
     if table is None:
         return ""
     key = lookup_key or stage.lookup_key_sql([f"{alias}.{name}" for name in stage.ADDRESS_FIELDS])
+    if checksum_shard and admission._ADMISSION.get() is None and _LIVE.get() is None:
+        # Keep the lookup correlated so each shard avoids hashing the entire cache.
+        # Admitted caches may lack an index. Keep the planner free to join the
+        # combined live and new inputs of a partial refresh as a set.
+        return (
+            f" LEFT JOIN LATERAL (SELECT lookup_key,native_fields FROM {table} AS indexed_batch"
+            f" WHERE indexed_batch.lookup_key={key} OFFSET 0) batch_fields ON TRUE "
+        )
     return f" LEFT JOIN (SELECT lookup_key,native_fields FROM {table}) batch_fields ON batch_fields.lookup_key={key} "
 
 

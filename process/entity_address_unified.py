@@ -4739,7 +4739,7 @@ async def _raw_alias_integrity_violation_for_range(
                 ),
                 checksum_where=checksum_where,
                 source_identity_key=address_batches.identity_sql(db_schema, "raw"),
-                batch_join=address_batches.join_sql("raw"),
+                batch_join=address_batches.join_sql("raw", checksum_shard=bool(checksum_where)),
             ),
         )
     await _report_raw_alias_integrity_progress(progress, is_completed=True)
@@ -4956,7 +4956,7 @@ def _enriched_raw_cte_sql(
             {_source_mask_expr("r.address_source")}::bigint AS source_mask,
             {_address_role_id_expr("r.type")}::smallint AS address_role_id
           FROM {db_schema}.{raw_table} r
-          {address_batches.join_sql("r")}
+          {address_batches.join_sql("r", checksum_shard=bool(checksum_where))}
           {archive_join}
          {checksum_where}
     ),"""
