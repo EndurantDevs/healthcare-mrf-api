@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Build, publish, retire and roll back projection generations in the documented order."""
 
+import asyncio
 import json
 import re
 from contextlib import asynccontextmanager
@@ -410,6 +411,94 @@ async def test_rollback_points_back_at_the_previous_generation():
 
 
 @pytest.mark.asyncio
+async def test_managed_build_uses_two_sessions_only_during_indexing(monkeypatch):
+    import db.connection
+
+    primary, auxiliary, serial = _Connection(), _Connection(), _Connection()
+    await builder.rebuild_provider_geo_search(serial)
+    drivers = iter((primary, auxiliary))
+
+    @asynccontextmanager
+    async def acquire_driver(*, detached):
+        assert detached
+        driver = next(drivers)
+        if driver is auxiliary:
+            assert primary.executed('VACUUM "mrf"."provider_geo_search_g1"')
+        yield driver
+        if driver is auxiliary:
+            assert not primary.executed('ANALYZE "mrf"."provider_geo_search_g1"')
+
+    monkeypatch.setattr(db.connection, "db", SimpleNamespace(acquire_driver=acquire_driver))
+    await builder.refresh_after_publication("address")
+    assert primary.executed("SET is_current = true")
+    assert len(auxiliary.executed("CREATE INDEX")) == 1
+    assert auxiliary.executed("_geo_taxonomy ON")
+    assert sorted(primary.executed("CREATE INDEX") + auxiliary.executed("CREATE INDEX")) == sorted(
+        serial.executed("CREATE INDEX")
+    )
+    for driver in (primary, auxiliary):
+        assert driver.executed("SET maintenance_work_mem = '1GB'")
+        assert driver.executed("SET work_mem = '128MB'")
+    assert auxiliary.executed("SET statement_timeout = 0")
+    assert len(primary.executed("SET maintenance_work_mem = '2GB'")) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["primary", "cancelled_index", "cancelled_build"])
+async def test_index_failure_drains_both_sessions_before_cleanup(monkeypatch, failure):
+    import db.connection
+
+    started, drained = asyncio.Event(), asyncio.Event()
+
+    class Primary(_Connection):
+        async def execute(self, sql, *args):
+            if sql.startswith("CREATE INDEX"):
+                await started.wait()
+                if failure == "primary":
+                    raise RuntimeError("index error")
+            if started.is_set() and sql.startswith("DROP TABLE"):
+                assert drained.is_set()
+            return await super().execute(sql, *args)
+
+    class Auxiliary:
+        async def execute(self, sql):
+            if sql.startswith("CREATE INDEX"):
+                started.set()
+                if failure == "cancelled_index":
+                    raise asyncio.CancelledError
+                await asyncio.Event().wait()
+
+        async def close(self, *, timeout):
+            assert timeout > 0
+            drained.set()
+
+    @asynccontextmanager
+    async def acquire_driver(*, detached):
+        assert detached
+        yield Auxiliary()
+
+    monkeypatch.setattr(db.connection, "db", SimpleNamespace(acquire_driver=acquire_driver))
+    primary = Primary()
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(builder.rebuild_provider_geo_search(primary, index_driver=builder._build_driver))
+        await started.wait()
+        if failure == "cancelled_build":
+            task.cancel()
+        if failure == "primary":
+            with pytest.raises(ExceptionGroup) as error:
+                await task
+            assert str(error.value.exceptions[0]) == "index error"
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert drained.is_set()
+    assert not primary.executed("SET is_current = true")
+    assert not primary.executed('ANALYZE "mrf"."provider_geo_search_g1"')
+    assert len(primary.executed('DROP TABLE IF EXISTS "mrf"."provider_geo_search_g1"')) == 2
+    assert primary.executed("pg_advisory_unlock")
+
+
+@pytest.mark.asyncio
 async def test_run_uses_the_configured_schema_and_driver(monkeypatch):
     calls = []
 
@@ -440,6 +529,7 @@ async def test_run_uses_the_configured_schema_and_driver(monkeypatch):
         "connection": "connection",
         "schema": "tenant",
         "force": True,
+        "index_driver": builder._build_driver,
     }
     assert await builder.run_provider_geo_search(rollback=True) == {
         "action": "rollback",

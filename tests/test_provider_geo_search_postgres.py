@@ -442,6 +442,76 @@ async def test_failed_build_leaves_the_current_generation_serving(geo_db, monkey
     ] == 2
 
 
+async def _assert_matching_projection_indexes(writer):
+    indexes = await writer.fetch("""
+        SELECT t.relname, replace(pg_get_indexdef(i.indexrelid), t.relname, 'projection') AS definition,
+               i.indisvalid AND i.indisready AND i.indislive AS usable
+          FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid
+         WHERE t.oid IN ('mrf.provider_geo_search_g1'::regclass, 'mrf.provider_geo_search_g2'::regclass)
+    """)
+    assert len(indexes) == 14 and all(row["usable"] for row in indexes)
+    serial_definitions = {row["definition"] for row in indexes if row["relname"].endswith("g1")}
+    parallel_definitions = {row["definition"] for row in indexes if row["relname"].endswith("g2")}
+    assert len(serial_definitions) == 7 and parallel_definitions == serial_definitions
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_index_failure_preserves_readers_and_allows_a_complete_retry(geo_db):
+    """Fail after creating an auxiliary index, then retry with the previous generation still readable."""
+    writer = geo_db.connection
+    await builder.rebuild_provider_geo_search(writer, uses_service_locations=True)
+    await writer.execute("UPDATE mrf.npi_result_generation SET local_generation = 2")
+    auxiliary_statements = []
+
+    class _IndexConnection(asyncpg.Connection):
+        async def execute(self, query, *args, **kwargs):
+            result = await super().execute(query, *args, **kwargs)
+            if result == "CREATE INDEX":
+                auxiliary_statements.append(query)
+                if len(auxiliary_statements) == 1:
+                    # Fail after a real auxiliary index exists, while the old projection still serves.
+                    async with geo_db.engine.connect() as connection:
+                        read = _ReadConnection(connection)
+                        search = await _lookup(read)
+                        assert search.table_sql.endswith("provider_geo_search_g1")
+                        assert (await _answers(read, search, {**_CHICAGO, "radius": 10.0}))[0] > 0
+                    await self.fetchval("SELECT 1 / 0")
+            return result
+
+    @contextlib.asynccontextmanager
+    async def borrow():
+        driver = await asyncpg.connect(geo_db.dsn, connection_class=_IndexConnection)
+        try:
+            yield driver
+        finally:
+            await driver.close(timeout=5)
+
+    async def rebuild():
+        async with asyncio.timeout(30):
+            return await builder.rebuild_provider_geo_search(writer, uses_service_locations=True, index_driver=borrow)
+
+    async def assert_unlocked():
+        # A session can take its own advisory lock twice, so probe from an independent backend.
+        async with geo_db.engine.connect() as connection:
+            query = text("SELECT pg_try_advisory_xact_lock(:key)")
+            assert await connection.scalar(query, {"key": builder.BUILD_LOCK_ID})
+
+    with pytest.raises(ExceptionGroup) as failure:
+        await rebuild()
+    assert len(failure.value.exceptions) == 1
+    assert isinstance(failure.value.exceptions[0], asyncpg.DivisionByZeroError)
+    await assert_unlocked()
+    state = await writer.fetch("SELECT generation, is_current FROM mrf.provider_geo_search_state")
+    assert [tuple(generation) for generation in state] == [(1, True)]
+    leftovers = "SELECT count(*) FROM pg_class WHERE starts_with(relname, 'provider_geo_search_g2')"
+    assert await writer.fetchval(leftovers) == 0
+
+    assert (await rebuild())["generation"] == 2
+    assert len(auxiliary_statements) == 2 and auxiliary_statements[0] == auxiliary_statements[1]
+    await assert_unlocked()
+    await _assert_matching_projection_indexes(writer)
+
+
 @pytest.mark.asyncio
 async def test_restored_input_without_published_origin_is_never_served(geo_db):
     await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True)
