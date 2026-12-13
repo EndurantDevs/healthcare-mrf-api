@@ -74,6 +74,8 @@ class RustCorroborationConfig:
     alias_query: str
     overlay_table: str
     affected_group_table: str | None = None
+    has_entity_subtype: bool = False
+    archive_table: str | None = None
     shards: int = 64
     threads: int | None = None
 
@@ -141,6 +143,37 @@ async def _copy_query_to_file(raw_conn: Any, query: str, output_path: Path) -> N
     await raw_conn.copy_from_query(query, output=str(output_path), format="text")
 
 
+async def _source_stats_column_set(database, db_schema: str) -> set[str]:
+    column_rows = await database.all(
+        """SELECT column_name FROM information_schema.columns
+           WHERE table_schema=:schema AND table_name='address_corroboration_source_stats'""",
+        schema=db_schema,
+    )
+    return {str(col_row[0]) for col_row in column_rows}
+
+
+def _source_stats_extra_clauses(*, has_version_col: bool, has_v8_meta: bool) -> tuple[str, str, str]:
+    extra_cols, extra_select, extra_update = "", "", ""
+    if has_version_col:
+        extra_cols += ", scoring_version"
+        extra_select += ", scoring_version"
+        extra_update += "scoring_version = EXCLUDED.scoring_version,\n            "
+    if has_v8_meta:
+        extra_cols += ", canonical_parent_key, covered_states, high_rho_peers"
+        extra_select += (
+            ", canonical_parent_key, "
+            "CASE WHEN covered_states IS NULL THEN NULL::varchar(2)[] "
+            "ELSE ARRAY(SELECT jsonb_array_elements_text(covered_states))::varchar(2)[] END, "
+            "high_rho_peers"
+        )
+        extra_update += (
+            "canonical_parent_key = EXCLUDED.canonical_parent_key,\n            "
+            "covered_states = EXCLUDED.covered_states,\n            "
+            "high_rho_peers = EXCLUDED.high_rho_peers,\n            "
+        )
+    return extra_cols, extra_select, extra_update
+
+
 async def publish_source_stats(database, db_schema: str, entries: list[dict]) -> None:
     """Replace the full fit in the transaction that publishes its addresses."""
     if not entries:
@@ -149,14 +182,17 @@ async def publish_source_stats(database, db_schema: str, entries: list[dict]) ->
     version = entries[0].get("scoring_version")
     if any(entry.get("scoring_version") != version for entry in entries):
         raise ValueError("Mixed scoring versions in fitted weights")
-    tagged = await database.scalar(
-        """SELECT EXISTS (SELECT FROM information_schema.columns
-           WHERE table_schema=:schema AND table_name='address_corroboration_source_stats'
-             AND column_name='scoring_version')""",
-        schema=db_schema,
-    )
-    if tagged and version is None:
+    existing_columns = await _source_stats_column_set(database, db_schema)
+    has_version_col = "scoring_version" in existing_columns
+    has_v8_meta = {"canonical_parent_key", "covered_states", "high_rho_peers"}.issubset(existing_columns)
+    if has_version_col and version is None:
         raise ValueError("Missing scoring version in fitted weights")
+    filtered_entries = entries if has_v8_meta else [entry for entry in entries if not entry.get("canonical_parent_key")]
+    if not filtered_entries:
+        return
+    extra_cols, extra_select, extra_update = _source_stats_extra_clauses(
+        has_version_col=has_version_col, has_v8_meta=has_v8_meta
+    )
     # An absent source uses the default reliability in Rust. Leaving its old
     # weight behind would give the next partial refresh a different model.
     await database.status(
@@ -164,7 +200,8 @@ async def publish_source_stats(database, db_schema: str, entries: list[dict]) ->
         WITH fitted AS (
           SELECT * FROM jsonb_to_recordset(CAST(:entries AS jsonb)) AS s(
             channel char(1), parent_key varchar(128), n_npis bigint, avg_locs_per_npi real,
-            p real, q real, llr_pos real, llr_neg real, scoring_version smallint
+            p real, q real, llr_pos real, llr_neg real, scoring_version smallint,
+            canonical_parent_key varchar(128), covered_states jsonb, high_rho_peers jsonb
           )
         ), retired AS (
           DELETE FROM "{db_schema}".address_corroboration_source_stats old
@@ -172,13 +209,12 @@ async def publish_source_stats(database, db_schema: str, entries: list[dict]) ->
         )
         INSERT INTO "{db_schema}".address_corroboration_source_stats (
             channel, parent_key, n_npis, avg_locs_per_npi,
-            sensitivity_p, false_positive_q, llr_pos, llr_neg, updated_at{", scoring_version" if tagged else ""}
+            sensitivity_p, false_positive_q, llr_pos, llr_neg, updated_at{extra_cols}
         )
-        SELECT channel, parent_key, n_npis, avg_locs_per_npi, p, q, llr_pos, llr_neg, now(){", scoring_version" if tagged else ""}
+        SELECT channel, parent_key, n_npis, avg_locs_per_npi, p, q, llr_pos, llr_neg, now(){extra_select}
           FROM fitted
         ON CONFLICT (channel, parent_key) DO UPDATE SET
-            {"scoring_version = EXCLUDED.scoring_version," if tagged else ""}
-            n_npis = EXCLUDED.n_npis,
+            {extra_update}n_npis = EXCLUDED.n_npis,
             avg_locs_per_npi = EXCLUDED.avg_locs_per_npi,
             sensitivity_p = EXCLUDED.sensitivity_p,
             false_positive_q = EXCLUDED.false_positive_q,
@@ -186,7 +222,7 @@ async def publish_source_stats(database, db_schema: str, entries: list[dict]) ->
             llr_neg = EXCLUDED.llr_neg,
             updated_at = EXCLUDED.updated_at
         """,
-        entries=json.dumps(entries, allow_nan=False),
+        entries=json.dumps(filtered_entries, allow_nan=False),
     )
 
 
@@ -218,7 +254,12 @@ async def _export_corroboration_inputs(
         (paths.aliases_path, config.alias_query),
         (
             paths.stage_path,
-            scoring.copy_stage_export_sql(db_schema, stage_table, affected_group_table=config.affected_group_table),
+            scoring.copy_stage_export_sql(
+                db_schema,
+                stage_table,
+                affected_group_table=config.affected_group_table,
+                has_entity_subtype_column=config.has_entity_subtype,
+            ),
         ),
         (
             paths.fhir_sources_path,
@@ -245,6 +286,7 @@ async def _export_corroboration_inputs(
                 db_schema,
                 has_year_column=config.has_mrf_year,
                 affected_group_table=config.affected_group_table,
+                archive_table=config.archive_table,
             ),
         ),
         (
@@ -281,14 +323,14 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/2. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/3. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/2\n":
+    if stdout != b"address-corroboration/3\n":
         raise RuntimeError(diagnostic)
 
 

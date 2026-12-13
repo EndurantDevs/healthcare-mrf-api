@@ -76,8 +76,10 @@ class _CorroborationAvailability:
     has_overlay_premise: bool
     has_eligible_col: bool
     has_source_stats_table: bool
+    has_source_stats_v8_cols: bool
     has_global_logit_col: bool
     has_building_key_col: bool
+    has_entity_subtype_col: bool
 
 
 @dataclass(frozen=True)
@@ -266,6 +268,13 @@ async def _resolve_corroboration_availability(
         and await _is_table_readable(db_schema, "registry_company_group_assertion", callbacks)
         and await _is_table_readable(db_schema, "registry_issuer_company_assertion", callbacks)
     )
+    has_source_stats_table = await _is_table_readable(db_schema, "address_corroboration_source_stats", callbacks)
+    has_source_stats_v8_cols = (
+        has_source_stats_table
+        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "canonical_parent_key")
+        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "covered_states")
+        and await callbacks.has_table_column(db_schema, "address_corroboration_source_stats", "high_rho_peers")
+    )
     return _CorroborationAvailability(
         has_overlay=has_overlay,
         has_source=has_source,
@@ -281,9 +290,11 @@ async def _resolve_corroboration_availability(
         and await callbacks.has_table_column(db_schema, "provider_directory_address_overlay", "premise_key"),
         has_eligible_col=has_source
         and await callbacks.has_table_column(db_schema, "provider_directory_source", "corroboration_eligible"),
-        has_source_stats_table=await _is_table_readable(db_schema, "address_corroboration_source_stats", callbacks),
+        has_source_stats_table=has_source_stats_table,
+        has_source_stats_v8_cols=has_source_stats_v8_cols,
         has_global_logit_col=await callbacks.has_table_column(db_schema, request.stage_table, "global_logit"),
         has_building_key_col=await callbacks.has_table_column(db_schema, request.stage_table, "building_key"),
+        has_entity_subtype_col=await callbacks.has_table_column(db_schema, request.stage_table, "entity_subtype"),
     )
 
 
@@ -343,6 +354,42 @@ async def _office_alias_table(request, availability, runtime):
         await preparation_admission.drop_stage(schema, name)
 
 
+def _build_source_stats_entries(report_by_field: dict[str, Any]) -> list[dict[str, Any]]:
+    version = report_by_field["scoring_version"]
+    entries: list[dict[str, Any]] = []
+    by_channel_parent: dict[tuple[str, str], dict[str, Any]] = {}
+    for weight in report_by_field["sources"]:
+        entry_by_field: dict[str, Any] = {**weight, "scoring_version": version, "canonical_parent_key": None}
+        entries.append(entry_by_field)
+        by_channel_parent[(str(entry_by_field["channel"]), str(entry_by_field["parent_key"]))] = entry_by_field
+    for merge in report_by_field.get("clone_merges") or ():
+        channel = merge["channel"]
+        source_parent = merge["source_parent"]
+        merged_into = merge["merged_into"]
+        if (channel, source_parent) in by_channel_parent:
+            continue
+        canonical = by_channel_parent.get((channel, merged_into))
+        if canonical is None:
+            continue
+        entries.append(
+            {
+                "channel": channel,
+                "parent_key": source_parent,
+                "n_npis": 0,
+                "avg_locs_per_npi": 0.0,
+                "p": canonical["p"],
+                "q": canonical["q"],
+                "llr_pos": canonical["llr_pos"],
+                "llr_neg": canonical["llr_neg"],
+                "scoring_version": version,
+                "canonical_parent_key": merged_into,
+                "covered_states": canonical.get("covered_states"),
+                "high_rho_peers": canonical.get("high_rho_peers"),
+            }
+        )
+    return entries
+
+
 async def _run_rust_corroboration(
     rust_binary: Any,
     request: PayerCorroborationRequest,
@@ -364,6 +411,8 @@ async def _run_rust_corroboration(
         alias_query=_office_alias_query(request, availability),
         overlay_table=availability.overlay_physical,
         affected_group_table=request.affected_group_table,
+        has_entity_subtype=availability.has_entity_subtype_col,
+        archive_table=availability.archive_physical if availability.has_archive else None,
         shards=runtime.shards,
     )
     report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
@@ -375,9 +424,7 @@ async def _run_rust_corroboration(
     )
     if availability.has_source_stats_table and request.affected_group_table is None:
         # A separate publisher may finish the handoff after the scorer has changed.
-        request.context_by_key["payer_source_stats"] = [
-            dict(weight, scoring_version=report_by_field["scoring_version"]) for weight in report_by_field["sources"]
-        ]
+        request.context_by_key["payer_source_stats"] = _build_source_stats_entries(report_by_field)
     callbacks.record_phase_timing(
         request.context_by_key,
         "entity-address-unified rust v5 payer corroboration",
@@ -393,7 +440,7 @@ async def _load_corroboration_pairs(
     runtime: _CorroborationRuntime,
 ) -> None:
     if availability.has_overlay:
-        config = payer_corroboration.FhirCorroborationSqlConfig(
+        fhir_config = payer_corroboration.FhirCorroborationSqlConfig(
             shards=runtime.shards,
             has_source_table=availability.has_source,
             has_dataset_table=availability.has_dataset,
@@ -403,18 +450,19 @@ async def _load_corroboration_pairs(
             overlay_table=availability.overlay_physical,
             alias_table=runtime.alias_table,
         )
-        source = payer_corroboration.fhir_observations(request.db_schema, config)
-        await _load_channel(request, callbacks, runtime, config, source)
+        fhir_source = payer_corroboration.fhir_observations(request.db_schema, fhir_config)
+        await _load_channel(request, callbacks, runtime, fhir_config, fhir_source)
     if availability.has_mrf_evidence:
-        config = payer_corroboration.MrfCorroborationSqlConfig(
+        mrf_config = payer_corroboration.MrfCorroborationSqlConfig(
             shards=runtime.shards,
             has_registry_tables=availability.has_registry,
             has_year_column=availability.has_mrf_year,
             affected_group_table=request.affected_group_table,
             alias_table=runtime.alias_table,
+            archive_table=availability.archive_physical if availability.has_archive else None,
         )
-        source = payer_corroboration.mrf_observations(request.db_schema, config)
-        await _load_channel(request, callbacks, runtime, config, source)
+        mrf_source = payer_corroboration.mrf_observations(request.db_schema, mrf_config)
+        await _load_channel(request, callbacks, runtime, mrf_config, mrf_source)
 
 
 async def _load_channel(request, callbacks, runtime, config, source):
@@ -528,8 +576,10 @@ async def _apply_corroboration_shards(
             shard=remainder,
             hospital_table=hospital_table,
             has_source_stats_table=availability.has_source_stats_table,
+            has_source_stats_v8_columns=getattr(availability, "has_source_stats_v8_cols", False),
             has_global_logit_column=availability.has_global_logit_col,
             has_building_key_column=availability.has_building_key_col,
+            has_entity_subtype_column=getattr(availability, "has_entity_subtype_col", False),
             has_payer_logits_column=True,
             alias_table=runtime.alias_table,
             affected_group_table=request.affected_group_table,

@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass
 
+from process.address_corroboration_building_key import BUILDING_KEY_HOUSE_PATTERN
+
 
 @dataclass(frozen=True)
 class AliasSqlConfig:
@@ -42,7 +44,7 @@ def _stage_candidates(schema: str, stage: str, scope: str, legacy: str) -> str:
                ARRAY_AGG(DISTINCT legacy_key COLLATE "C" ORDER BY legacy_key COLLATE "C") AS members
         FROM stage_keys GROUP BY npi, address_key
         HAVING COUNT(DISTINCT legacy_key) > 1 AND COUNT(DISTINCT premise_key) <= 1
-           AND BOOL_AND(COALESCE(legacy_key ~ '^[0-9]+[|][^|]+[|][0-9]{{5}}$', false))
+           AND BOOL_AND(COALESCE(legacy_key ~ '{BUILDING_KEY_HOUSE_PATTERN}', false))
            AND MIN(split_part(legacy_key, '|', 1)) = MAX(split_part(legacy_key, '|', 1))
            AND MIN(split_part(legacy_key, '|', 3)) = MAX(split_part(legacy_key, '|', 3))
     )"""

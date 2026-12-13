@@ -69250,10 +69250,10 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
              WHERE NULLIF(TRIM(addr.value->'line'->>0), '') IS NOT NULL
                AND NULLIF(TRIM(addr.value->>'city'), '') IS NOT NULL
                AND NULLIF(TRIM(addr.value->>'postalCode'), '') IS NOT NULL
-               AND (organization_rows.source_id <> 'cms-npd' OR (
-                    lower(addr.value->>'use') = 'work'
-                    AND lower(addr.value->>'type') IN ('physical', 'both')
-               ))
+               AND ((organization_rows.source_id = 'cms-npd' AND lower(addr.value->>'use') = 'work'
+                    AND lower(addr.value->>'type') IN ('physical', 'both'))
+                    OR (organization_rows.source_id <> 'cms-npd' AND COALESCE(lower(addr.value->>'use'), '') NOT IN ('billing', 'home', 'old')
+                        AND COALESCE(lower(addr.value->>'type'), '') <> 'postal'))
         ), org_address_keys AS MATERIALIZED (
             SELECT
                 key_parts.address_lookup_key,
@@ -69369,10 +69369,10 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
              WHERE NULLIF(TRIM(addr.value->'line'->>0), '') IS NOT NULL
                AND NULLIF(TRIM(addr.value->>'city'), '') IS NOT NULL
                AND {practitioner_address_postal_code_expr} IS NOT NULL
-               AND (practitioner_rows.source_id <> 'cms-npd' OR (
-                    lower(addr.value->>'use') = 'work'
-                    AND lower(addr.value->>'type') IN ('physical', 'both')
-               ))
+               AND ((practitioner_rows.source_id = 'cms-npd' AND lower(addr.value->>'use') = 'work'
+                    AND lower(addr.value->>'type') IN ('physical', 'both'))
+                    OR (practitioner_rows.source_id <> 'cms-npd' AND COALESCE(lower(addr.value->>'use'), '') NOT IN ('billing', 'home', 'old')
+                        AND COALESCE(lower(addr.value->>'type'), '') <> 'postal'))
         ), practitioner_address_keys AS MATERIALIZED (
             SELECT
                 key_parts.address_lookup_key,

@@ -1,7 +1,9 @@
 //! Library modules for the PTG2 scanner binaries.
 
+pub mod address_building_key;
 pub mod address_canon;
 pub mod address_corroboration;
+pub mod address_corroboration_v8;
 pub mod address_evidence_alias;
 pub mod admission_copy_stream;
 pub mod canonical_network_values;
@@ -809,6 +811,7 @@ mod python_api {
         m.add_function(wrap_pyfunction!(canonicalize_contact_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_entity_address_rows, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_payer_evidence_v1, m)?)?;
+        m.add_function(wrap_pyfunction!(prepare_payer_evidence_v2, m)?)?;
         m.add_function(wrap_pyfunction!(entity_address_rows_version, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_provider_directory_rows_v1, m)?)?;
         m.add_function(wrap_pyfunction!(
