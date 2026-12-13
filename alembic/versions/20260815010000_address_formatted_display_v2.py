@@ -47,7 +47,8 @@ def _q(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
-def _humanize_component_function_sql(schema: str) -> str:
+def _humanize_component_function_sql(schema: str, *, compound_units: bool = False) -> str:
+    compound_tail = "(?:[[:space:]]*[/&][[:space:]]*[A-Za-z0-9-]+)?" if compound_units else ""
     qschema = _q(schema)
     function = f"{qschema}.{_q('addr_humanize_component_v2')}"
     unit_normalizer = f"{qschema}.{_q('addr_unit_norm_v1')}"
@@ -170,7 +171,7 @@ def _humanize_component_function_sql(schema: str) -> str:
                 ELSE
                     unit_match := regexp_match(
                         parse_value,
-                        '((^|[[:space:],])({unit_designators})[.]?[[:space:]]*(#[[:space:]]*)?(([A-Za-z0-9][A-Za-z0-9-]*)([[:space:]]+[A-Za-z0-9])?)?[.,;:]*[[:space:]]*)$',
+                        '((^|[[:space:],])({unit_designators})[.]?[[:space:]]*(#[[:space:]]*)?(([A-Za-z0-9][A-Za-z0-9-]*{compound_tail})([[:space:]]+[A-Za-z0-9])?)?[.,;:]*[[:space:]]*)$',
                         'i'
                     );
                     IF unit_match IS NOT NULL THEN
@@ -212,7 +213,7 @@ def _humanize_component_function_sql(schema: str) -> str:
                 IF unit_prefix IS NOT NULL THEN
                     unit_match := regexp_match(
                         parse_value,
-                        '(^|[[:space:],])({unit_designators})[.]?[[:space:]]*(#[[:space:]]*)?(([A-Za-z0-9][A-Za-z0-9-]*)([[:space:]]+[A-Za-z0-9])?)?[.,;:]*[[:space:]]*$',
+                        '(^|[[:space:],])({unit_designators})[.]?[[:space:]]*(#[[:space:]]*)?(([A-Za-z0-9][A-Za-z0-9-]*{compound_tail})([[:space:]]+[A-Za-z0-9])?)?[.,;:]*[[:space:]]*$',
                         'i'
                     );
                     unit_source_value := COALESCE(unit_match[4], unit_value);
@@ -239,6 +240,10 @@ def _humanize_component_function_sql(schema: str) -> str:
                         {unit_stripper}(' ' || lower(parse_value) || ' ', unit_norm),
                         E' \t\n\r,;:'
                     ), '');
+                    IF {"true" if compound_units else "false"} AND unit_match IS NULL
+                       AND substring(parse_value FROM coalesce(char_length(street_value), 0) + 1) ~ '[/&]' THEN
+                        EXIT;
+                    END IF;
                     IF street_value IS NOT NULL THEN
                         street_value := NULLIF(btrim(
                             substring(cleaned FROM 1 FOR char_length(street_value)),
@@ -531,7 +536,7 @@ def _humanize_component_function_sql(schema: str) -> str:
     """
 
 
-def _formatted_address_function_sql(schema: str) -> str:
+def _formatted_address_function_sql(schema: str, *, compound_units: bool = False) -> str:
     humanizer = f"{_q(schema)}.{_q('addr_humanize_component_v2')}"
     function = f"{_q(schema)}.{_q('addr_formatted_address_v2')}"
     street_normalizer = f"{_q(schema)}.{_q('addr_street_norm_v1')}"
@@ -596,8 +601,18 @@ def _formatted_address_function_sql(schema: str) -> str:
 
         IF line_one IS NOT NULL AND line_two IS NOT NULL THEN
             suffix_start := char_length(line_one) - char_length(line_two);
-            IF lower(line_one) = lower(line_two)
-               OR (
+            IF lower(line_one) = lower(line_two) THEN
+                line_two := NULL;
+            ELSIF {"true" if compound_units else "false"}
+                  AND (substring(line_one FROM greatest(strpos(line_one, ', '), 1)) ~ '[/&]' OR line_two ~ '[/&]') THEN
+                IF lower(btrim(first_line)) = lower(btrim(second_line))
+                   OR strpos(
+                       ', ' || regexp_replace(lower(line_one), ' *([/&]) *', '\\1', 'g') || ', ',
+                       ', ' || regexp_replace(lower(line_two), ' *([/&]) *', '\\1', 'g') || ', '
+                   ) > 0 THEN
+                    line_two := NULL;
+                END IF;
+            ELSIF (
                    suffix_start > 0
                    AND lower(right(line_one, char_length(line_two))) = lower(line_two)
                    AND substring(line_one FROM suffix_start FOR 1) IN (' ', ',', ';')

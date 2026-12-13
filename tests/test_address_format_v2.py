@@ -30,14 +30,17 @@ def test_renderer_formats_uppercase_us_sources_for_humans(
     postal_code: str,
     expected: str,
 ) -> None:
-    assert render_formatted_address_v2(
-        first_line,
-        None,
-        city_name,
-        "MO",
-        postal_code,
-        "US",
-    ) == expected
+    assert (
+        render_formatted_address_v2(
+            first_line,
+            None,
+            city_name,
+            "MO",
+            postal_code,
+            "US",
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -51,14 +54,17 @@ def test_v2_renderer_uses_only_structured_unit_components(
     first_line: str,
     second_line: str,
 ) -> None:
-    assert render_formatted_address_v2(
-        first_line,
-        second_line,
-        "NASHVILLE",
-        "TN",
-        "37218",
-        "United States",
-    ) == "4007 Clarksville Pike, Suite 301, Nashville, TN 37218"
+    assert (
+        render_formatted_address_v2(
+            first_line,
+            second_line,
+            "NASHVILLE",
+            "TN",
+            "37218",
+            "United States",
+        )
+        == "4007 Clarksville Pike, Suite 301, Nashville, TN 37218"
+    )
 
 
 @pytest.mark.parametrize(
@@ -90,14 +96,17 @@ def test_v2_renderer_handles_display_edge_contracts(
     city_name: str,
     expected: str,
 ) -> None:
-    assert render_formatted_address_v2(
-        first_line,
-        second_line,
-        city_name,
-        "MO",
-        "64055",
-        "US",
-    ) == expected
+    assert (
+        render_formatted_address_v2(
+            first_line,
+            second_line,
+            city_name,
+            "MO",
+            "64055",
+            "US",
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -211,6 +220,29 @@ def test_v2_renderer_handles_display_edge_contracts(
             None,
             "100 Main Street, Suite 301-A, City, MO 64055",
         ),
+        ("100 MAIN ST STE 123/456 FL 2", "STE 123 / 456", "100 Main Street, Suite 123/456, Floor 2, City, MO 64055"),
+        (
+            "100 MAIN ST STE 123/456 FL 2",
+            "STE 123456",
+            "100 Main Street, Suite 123/456, Floor 2, Suite 123456, City, MO 64055",
+        ),
+        ("100 MAIN ST STE 123/456", "100 main st ste 123/456", "100 Main Street, Suite 123/456, City, MO 64055"),
+        ("100 MAIN ST STE 123 / 456", "456", "100 Main Street, Suite 123 / 456, 456, City, MO 64055"),
+        ("100 MAIN ST (STE 123/456)", None, "100 Main St (Ste 123/456), City, MO 64055"),
+        ("100 MAIN ST STE NO. 123/456", None, "100 Main St Ste No. 123/456, City, MO 64055"),
+        ("100 MAIN ST STE 123/456 EAST", None, "100 Main St Ste 123/456 East, City, MO 64055"),
+        ("100 MAIN ST STE:123/456", None, "100 Main St Ste:123/456, City, MO 64055"),
+        ("100 MAIN ST STE 123/456 FL 2", "FL 2", "100 Main Street, Suite 123/456, Floor 2, City, MO 64055"),
+        ("100 MAIN ST STE 123/456", None, "100 Main Street, Suite 123/456, City, MO 64055"),
+        ("100 MAIN ST", "STE 01 & 02", "100 Main Street, Suite 01 & 02, City, MO 64055"),
+        ("100 MAIN ST #01/02", None, "100 Main Street, Suite 01/02, City, MO 64055"),
+        ("100 MAIN ST STE 1A/1B", None, "100 Main Street, Suite 1A/1B, City, MO 64055"),
+        ("100 MAIN ST STE 123456", None, "100 Main Street, Suite 123456, City, MO 64055"),
+        ("100 1/2 MAIN ST", None, "100 1/2 Main Street, City, MO 64055"),
+        ("100 MAIN ST STE 1/2", "SUITE 1/2", "100 Main Street, Suite 1/2, City, MO 64055"),
+        ("100 MAIN ST STE 12", "STE 1/2", "100 Main Street, Suite 12, Suite 1/2, City, MO 64055"),
+        ("100 MAIN ST STE 1/2", "STE 12", "100 Main Street, Suite 1/2, Suite 12, City, MO 64055"),
+        ("100 MAIN ST STE 1&2", "STE 1/2", "100 Main Street, Suite 1&2, Suite 1/2, City, MO 64055"),
         ("100 S. MAIN ST", None, "100 South Main Street, City, MO 64055"),
         (
             "100 MAIN ST N.",
@@ -292,25 +324,31 @@ def test_v2_renderer_handles_unit_and_punctuation_boundaries(
     second_line: str | None,
     expected: str,
 ) -> None:
-    assert render_formatted_address_v2(
-        first_line,
-        second_line,
-        "CITY",
-        "MO",
-        "64055",
-        "US",
-    ) == expected
+    assert (
+        render_formatted_address_v2(
+            first_line,
+            second_line,
+            "CITY",
+            "MO",
+            "64055",
+            "US",
+        )
+        == expected
+    )
 
 
 def test_v2_renderer_treats_explicit_non_ascii_country_as_non_us() -> None:
-    assert render_formatted_address_v2(
-        "1 ST",
-        None,
-        "北京",
-        None,
-        "100000",
-        "中国",
-    ) == "1 St, 北京, 100000, 中国"
+    assert (
+        render_formatted_address_v2(
+            "1 ST",
+            None,
+            "北京",
+            None,
+            "100000",
+            "中国",
+        )
+        == "1 St, 北京, 100000, 中国"
+    )
 
 
 @pytest.mark.parametrize(
@@ -329,25 +367,31 @@ def test_v2_renderer_preserves_non_us_unit_punctuation(
     second_line: str | None,
     expected: str,
 ) -> None:
-    assert render_formatted_address_v2(
-        first_line,
-        second_line,
-        "BERLIN",
-        None,
-        "10115",
-        "DE",
-    ) == expected
+    assert (
+        render_formatted_address_v2(
+            first_line,
+            second_line,
+            "BERLIN",
+            None,
+            "10115",
+            "DE",
+        )
+        == expected
+    )
 
 
 def test_v2_renderer_cleans_locality_abbreviation_punctuation() -> None:
-    assert render_formatted_address_v2(
-        "100 MAIN ST",
-        None,
-        "FT. WORTH,",
-        "TX,",
-        "76102,",
-        "US,",
-    ) == "100 Main Street, Fort Worth, TX 76102"
+    assert (
+        render_formatted_address_v2(
+            "100 MAIN ST",
+            None,
+            "FT. WORTH,",
+            "TX,",
+            "76102,",
+            "US,",
+        )
+        == "100 Main Street, Fort Worth, TX 76102"
+    )
 
 
 @pytest.mark.parametrize(
@@ -375,11 +419,14 @@ def test_v2_renderer_polishes_common_us_address_tokens(
     city_name: str,
     expected: str,
 ) -> None:
-    assert render_formatted_address_v2(
-        first_line,
-        None,
-        city_name,
-        "MO",
-        "63366",
-        "USA",
-    ) == expected
+    assert (
+        render_formatted_address_v2(
+            first_line,
+            None,
+            city_name,
+            "MO",
+            "63366",
+            "USA",
+        )
+        == expected
+    )
