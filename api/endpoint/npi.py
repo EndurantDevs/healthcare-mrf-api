@@ -1293,9 +1293,9 @@ def _add_canonical_contact_fields_to_address(address: dict[str, Any]) -> dict[st
     return address
 
 
-def _dedupe_addresses_by_key(addresses: Sequence[Any], *, subsume_bare_premise: bool = True) -> list[dict[str, Any]]:
+def _dedupe_addresses_by_key(addresses: Sequence[Any]) -> list[dict[str, Any]]:
     """Merge every nonempty canonical address key into one public member."""
-    deduped, unkeyed = _dedupe_keyed_addresses(addresses, subsume_bare_premise=subsume_bare_premise)
+    deduped, unkeyed = _dedupe_keyed_addresses(addresses)
     return [_add_canonical_contact_fields_to_address(address) for address in (deduped + unkeyed)]
 
 
