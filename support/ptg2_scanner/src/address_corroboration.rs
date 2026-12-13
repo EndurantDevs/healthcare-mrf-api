@@ -20,6 +20,8 @@ pub const V5_LOGIT_BIAS: f64 = -1.20;
 pub const FANOUT_EXP: f64 = 0.50;
 // Beyond this margin an office needs independent confirmation to escape the cap.
 pub const BEST_OFFICE_MARGIN: f64 = 1.5;
+// Equal evidence gaps can differ by a few floating-point steps after summing votes.
+const OFFICE_MARGIN_TOLERANCE: f64 = 1e-12;
 // Highest logit that still rounds to address_score = 44.
 pub const BELOW_DEFAULT_LOGIT: f64 = -0.2412;
 
@@ -1036,7 +1038,7 @@ pub fn independently_supported(logit: f64, payer_count: u32, strongest_vote: f64
 /// Hold an office well below the provider's best office under the default cut.
 #[inline]
 pub fn cap_below_best_office(logit: f64, best_logit: f64) -> f64 {
-    if logit < best_logit - BEST_OFFICE_MARGIN {
+    if logit < best_logit - BEST_OFFICE_MARGIN - OFFICE_MARGIN_TOLERANCE {
         logit.min(BELOW_DEFAULT_LOGIT)
     } else {
         logit
@@ -1213,6 +1215,20 @@ mod tests {
 
         let z_sub = compute_loo_logit(z_global, uhc.llr_pos, false, 0.0);
         assert!((z_direct_no_uhc - z_sub).abs() < 1e-12);
+    }
+
+    #[test]
+    fn offices_exactly_at_the_margin_keep_their_score() {
+        let base = 2.7_f64;
+        for common in [base.next_down(), base, base.next_up()] {
+            let best = common + W_CMS_DOCTORS;
+            let nearby = common + W_CMS_DOCTORS_ABSENT + GEO_NEAR_BONUS;
+            assert_eq!(cap_below_best_office(nearby, best), nearby);
+            assert_eq!(
+                cap_below_best_office(nearby - 1e-10, best),
+                BELOW_DEFAULT_LOGIT
+            );
+        }
     }
 
     #[test]

@@ -279,6 +279,29 @@ def _assert_city_only_sets_no_bar(city_office, street_office):
 
 
 @pytest.mark.asyncio
+async def test_office_margin_matches_exact_and_just_over_boundary():
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("requires a PostgreSQL test DSN")
+    conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        best = 2.7 + scoring.W_CMS_DOCTORS
+        nearby = 2.7 + scoring.W_CMS_DOCTORS_ABSENT + scoring.GEO_NEAR_BONUS
+        rows = await conn.fetch(
+            f"""WITH bldg_raw(npi, has_street_row, raw_logit) AS (
+                    VALUES (1, true, $1::float8), (1, true, $2::float8), (1, true, $3::float8)
+                ), {scoring._BEST_OFFICE_CAP_CTE_SQL.rstrip(",")}
+                SELECT v5_logit FROM bldg_scored ORDER BY raw_logit DESC""",
+            best,
+            nearby,
+            nearby - 1e-10,
+        )
+        assert [row["v5_logit"] for row in rows] == [best, nearby, scoring.BELOW_DEFAULT_LOGIT]
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_exact_office_aliases_credit_and_exclusions():
     dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_POSTGRES_DSN")
     if not dsn:
