@@ -229,6 +229,7 @@ from api.provider_list_sql import (
     _sql_with_ctes,
     _sql_with_prefix_ctes,
 )
+from api.provider_office_status import MIN_BATCH_ROLES, read_office_statuses
 from api.provider_profile import (
     _without_uncounted_postal_addresses,
     compose_provider_profile,
@@ -13038,24 +13039,15 @@ def _location_status_query(schema: str, overlay_table_sql: str, editions=()) -> 
     return location_status_query(schema, overlay_table_sql, editions)
 
 
-def _status_map_from_result(query_result: Any) -> dict[str, str]:
-    status_by_record_id: dict[str, str] = {}
-    for status_record in query_result.all():
-        mapping = getattr(status_record, "_mapping", status_record)
-        record_id = str(mapping["source_record_id"] or "").strip()
-        if record_id:
-            status_by_record_id[record_id] = str(mapping["location_status"] or "unknown").lower()
-    return status_by_record_id
-
-
 async def _fetch_location_status_by_record_id(
     source_record_ids: Sequence[Any],
     *,
+    offices: Sequence[Any] = (),
     session: Any = None,
     use_request_session: bool = False,
     fail_closed: bool = False,
 ) -> dict[str, str]:
-    """Resolve active/inactive/unknown for current PractitionerRole evidence."""
+    """Resolve every role unless the caller only needs the supplied offices' final statuses."""
     normalized_record_ids = sorted(
         {
             str(record_id).strip()
@@ -13078,12 +13070,9 @@ async def _fetch_location_status_by_record_id(
                 await _named_directory_editions(status_session, _runtime_db_schema()), normalized_record_ids
             )
             status_query = _location_status_query(_runtime_db_schema(), overlay_table_sql, editions=editions)
-            query_result = await _execute_stmt(
-                status_query,
-                session=status_session,
-                params={"source_record_ids": normalized_record_ids},
+            return await read_office_statuses(
+                _execute_stmt, status_session, status_query, normalized_record_ids, offices
             )
-            return _status_map_from_result(query_result)
     except sanic.exceptions.ServiceUnavailable:
         raise
     except Exception as exc:
@@ -13130,12 +13119,16 @@ async def _apply_location_statuses(
         )
         if str(record_id or "").strip()
     ]
+    can_group = (
+        len(source_record_ids) >= MIN_BATCH_ROLES and not fail_closed and current_network_address_scope() is None
+    )
     status_by_record_id = (
         await _fetch_location_status_by_record_id(
             source_record_ids,
             session=session,
             use_request_session=use_request_session,
             fail_closed=fail_closed,
+            **({"offices": addresses} if can_group else {}),
         )
         if source_record_ids
         else {}
