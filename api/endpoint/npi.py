@@ -12987,23 +12987,23 @@ async def _fetch_provider_directory_address_overlay_map(
         return {}
     overlay_columns = await _table_columns(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, session=session)
     exclude_superseded_by_unified = await _should_exclude_superseded_overlay_datasets(session=session)
-    editions = await _named_directory_editions(session, _runtime_db_schema()) if session is not None else ()
+    schema = _runtime_db_schema()
+    editions = await _named_directory_editions(session, schema) if session is not None else ()
     editions = await prune_editions_for_overlay_npis(
         _execute_stmt,
         _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
         editions,
         unique_npis,
         session=session,
+        unified_schema=schema if exclude_superseded_by_unified else None,
     )
     if editions is None:
         return {}
-    overlay_query = text(
-        _provider_directory_overlay_query_sql(
-            overlay_columns, editions=editions, exclude_superseded_by_unified=exclude_superseded_by_unified
-        )
+    overlay_sql = _provider_directory_overlay_query_sql(
+        overlay_columns, editions=editions, exclude_superseded_by_unified=exclude_superseded_by_unified
     )
     overlay_result = await _execute_stmt(
-        overlay_query,
+        text(overlay_sql),
         session=session,
         params={"npis": unique_npis, "address_key": address_key, "address_site_key": address_site_key},
     )

@@ -236,6 +236,16 @@ async def test_payload_phone_and_overlay_queries_use_the_same_named_edition():
         assert "WHERE dataset_id='" + DATASET_ID + "'" in query
 
 
+async def test_office_reads_scan_each_current_header_once():
+    (edition,) = await named.named_current_editions(_connection(), "mrf")
+    for sql in (
+        npi._provider_directory_overlay_query_sql(set(), editions=(edition,)),
+        str(npi._location_status_query("mrf", "mrf.provider_directory_address_overlay", editions=(edition,))),
+    ):
+        for namespace in ("mrf", edition.schema_name):
+            assert sql.count(f'FROM "{namespace}"."provider_directory_endpoint_dataset"') == 1
+
+
 async def test_edition_without_summary_column_reads_its_full_document():
     connection = _connection()
     connection.pointer["has_metadata_summary"] = True

@@ -2,6 +2,7 @@
 
 import json
 import types
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -504,6 +505,30 @@ async def test_provider_directory_overlay_fetch_applies_unified_watermark_when_s
     monkeypatch.setenv(npi_module.ADDRESS_SERVING_SOURCE_ENV, npi_module.ADDRESS_SERVING_SOURCE_LEGACY)
     await npi_module._fetch_provider_directory_address_overlay(1234567890)
     assert "entity_address_result_generation" not in captured_sql_statements[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fenced,uncertain", [(True, False), (False, False), (True, True)])
+async def test_overlay_source_probe_uses_latest_confirmed_publication(monkeypatch, fenced, uncertain):
+    oldest = datetime(2026, 2, 1)
+    latest = datetime(2026, 2, 2)
+    editions = (
+        types.SimpleNamespace(header={"published_at": latest}),
+        types.SimpleNamespace(header={"published_at": oldest.replace(tzinfo=timezone.utc) if uncertain else oldest}),
+    )
+    execute = AsyncMock(return_value=types.SimpleNamespace(all=lambda: []))
+    monkeypatch.setattr(npi_module, "_is_table_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(npi_module, "_table_columns", AsyncMock(return_value=set()))
+    monkeypatch.setattr(npi_module, "_should_exclude_superseded_overlay_datasets", AsyncMock(return_value=fenced))
+    monkeypatch.setattr(npi_module, "_named_directory_editions", AsyncMock(return_value=editions))
+    monkeypatch.setattr(npi_module, "_execute_stmt", execute)
+    assert await npi_module._fetch_provider_directory_address_overlay_map([42], session=object()) == {}
+    execute.assert_awaited_once()
+    sql = str(execute.await_args.args[0])
+    assert "SELECT DISTINCT source_id" in sql
+    guarded = fenced and not uncertain
+    assert ("entity_address_result_generation" in sql) is guarded
+    assert execute.await_args.kwargs["params"].get("latest_named") == (latest if guarded else None)
 
 
 def test_merge_duplicate_address_preserves_date_added_and_last_seen_at():
