@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Add global PTG code dictionary, apply STORAGE EXTERNAL on compressed blocks, and drop redundant zero-scan indexes."""
+"""Add global PTG code dictionary, apply STORAGE EXTERNAL on compressed blocks, and prune detached history indexes."""
 
 from __future__ import annotations
 
@@ -28,7 +28,18 @@ _EXTERNAL_STORAGE_TARGETS = (
     ("ptg2_v3_source_audit_witness_part", "payload"),
     ("ptg2_artifact_blob_chunk", "payload"),
 )
-_REDUNDANT_STANDALONE_INDEXES = ("ptg2_v3_graph_owner_lookup_idx",)
+# Only tables renamed during the snapshot partition migration can have detached history indexes.
+_HISTORY_TABLES = (
+    "ptg2_v4_snapshot_map_pack_history",
+    "ptg2_provider_tax_identity_history",
+    "ptg2_provider_group_tax_identity_history",
+    "ptg2_v4_npi_scope_history",
+    "ptg2_v4_provider_component_history",
+    "ptg2_v4_pattern_history",
+    "ptg2_v4_provider_set_npi_prefix_history",
+    "ptg2_v4_heavy_owner_history",
+    "ptg2_provider_group_tax_identity_source_history",
+)
 
 
 def _schema() -> str:
@@ -258,7 +269,7 @@ def _apply_external_storage(bind: Any, schema_name: str) -> None:
         )
 
 
-def _drop_redundant_zero_scan_indexes(bind: Any, schema_name: str) -> None:
+def _drop_detached_history_indexes(bind: Any, schema_name: str) -> None:
     quoted_schema = _quote(schema_name)
     unattached_history_indexes = (
         bind.execute(
@@ -270,7 +281,9 @@ def _drop_redundant_zero_scan_indexes(bind: Any, schema_name: str) -> None:
                   JOIN pg_catalog.pg_class AS tbl_cls ON tbl_cls.oid = idx.indrelid
                   JOIN pg_catalog.pg_namespace AS ns ON ns.oid = idx_cls.relnamespace
                  WHERE ns.nspname = :schema_name
-                   AND idx_cls.relname LIKE 'ptg_history_index_%'
+                   AND starts_with(idx_cls.relname, 'ptg_history_index_')
+                   AND tbl_cls.relname = ANY(CAST(:history_tables AS text[]))
+                   AND NOT idx.indisunique
                    AND NOT idx_cls.relispartition
                    AND NOT tbl_cls.relispartition
                    AND NOT EXISTS (
@@ -279,12 +292,12 @@ def _drop_redundant_zero_scan_indexes(bind: Any, schema_name: str) -> None:
                  ORDER BY idx_cls.relname
                 """
             ),
-            {"schema_name": schema_name},
+            {"schema_name": schema_name, "history_tables": list(_HISTORY_TABLES)},
         )
         .scalars()
         .all()
     )
-    for index_name in (*_REDUNDANT_STANDALONE_INDEXES, *(str(name) for name in unattached_history_indexes)):
+    for index_name in unattached_history_indexes:
         has_index = bind.scalar(
             text(
                 "SELECT 1 FROM pg_catalog.pg_class AS cls "
@@ -299,22 +312,6 @@ def _drop_redundant_zero_scan_indexes(bind: Any, schema_name: str) -> None:
         ):
             _logger.warning("Deferred dropping redundant index %s.%s after lock retries", schema_name, index_name)
 
-    has_global_id_constraint = bind.scalar(
-        text(
-            "SELECT 1 FROM pg_catalog.pg_constraint AS con "
-            "JOIN pg_catalog.pg_class AS tbl ON tbl.oid = con.conrelid "
-            "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = tbl.relnamespace "
-            "WHERE ns.nspname = :schema_name AND tbl.relname = 'ptg2_v3_code' "
-            "AND con.conname = 'ptg2_v3_code_global_id_key' AND con.contype = 'u'"
-        ),
-        {"schema_name": schema_name},
-    )
-    if has_global_id_constraint is not None and not _is_short_locked_tx_committed(
-        bind,
-        f'ALTER TABLE ONLY {quoted_schema}."ptg2_v3_code" DROP CONSTRAINT IF EXISTS "ptg2_v3_code_global_id_key"',
-    ):
-        _logger.warning("Deferred dropping %s.ptg2_v3_code.ptg2_v3_code_global_id_key after lock retries", schema_name)
-
 
 def upgrade() -> None:
     """Create global PTG code dictionary tables and apply non-blocking storage and index optimizations."""
@@ -325,8 +322,6 @@ def upgrade() -> None:
             op.execute(ddl_stmt)
         with op.get_context().autocommit_block():
             op.execute(_token_index_sql(schema_name))
-            for index_name in _REDUNDANT_STANDALONE_INDEXES:
-                op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quote(schema_name)}.{_quote(index_name)}")
         return
 
     bind = op.get_bind()
@@ -334,7 +329,7 @@ def upgrade() -> None:
         bind.exec_driver_sql(ddl_stmt)
     _ensure_concurrent_token_index(bind, schema_name)
     _apply_external_storage(bind, schema_name)
-    _drop_redundant_zero_scan_indexes(bind, schema_name)
+    _drop_detached_history_indexes(bind, schema_name)
 
 
 def downgrade() -> None:

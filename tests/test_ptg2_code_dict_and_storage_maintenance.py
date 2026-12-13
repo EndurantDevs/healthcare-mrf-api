@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api import plan_pricing_projection_source as projection_source
@@ -204,7 +207,8 @@ def test_migration_offline_concurrent_sql(monkeypatch: pytest.MonkeyPatch) -> No
     joined_upgrade = "\n".join(recorded_statements)
     assert 'CREATE TABLE IF NOT EXISTS "ptg_offline_test"."ptg2_code_dict"' in joined_upgrade
     assert 'CREATE INDEX CONCURRENTLY IF NOT EXISTS "ptg2_snapshot_code_map_token_idx"' in joined_upgrade
-    assert 'DROP INDEX CONCURRENTLY IF EXISTS "ptg_offline_test"."ptg2_v3_graph_owner_lookup_idx"' in joined_upgrade
+    assert "ptg2_v3_graph_owner_lookup_idx" not in joined_upgrade
+    assert "ptg2_v3_code_global_id_key" not in joined_upgrade
 
     recorded_statements.clear()
     migration.downgrade()
@@ -248,7 +252,8 @@ def _core_snapshot_ddl_statements(schema_name: str) -> list[str]:
         );
         CREATE INDEX ptg2_v3_graph_owner_lookup_idx
             ON "{schema_name}".ptg2_v3_graph_owner (snapshot_key, direction, owner_key)
-            INCLUDE (first_chunk, member_offset, member_count)
+            INCLUDE (first_chunk, member_offset, member_count);
+        CREATE INDEX ptg_history_index_999002 ON "{schema_name}".ptg2_v3_code (reported_code)
     """
     return [piece.strip() for piece in raw_ddls.split(";") if piece.strip()]
 
@@ -292,6 +297,8 @@ def _core_storage_ddl_statements(schema_name: str) -> list[str]:
             PRIMARY KEY (snapshot_key, npi_key)
         );
         CREATE INDEX ptg_history_index_999001 ON "{schema_name}".ptg2_v4_npi_scope_history (npi);
+        CREATE UNIQUE INDEX ptg_history_index_999003 ON "{schema_name}".ptg2_v4_npi_scope_history (npi_key, snapshot_key);
+        CREATE INDEX ptgXhistoryXindexX999004 ON "{schema_name}".ptg2_v4_npi_scope_history (npi_key);
         ALTER TABLE "{schema_name}".ptg2_v4_npi_scope
             ATTACH PARTITION "{schema_name}".ptg2_v4_npi_scope_history FOR VALUES IN (901)
     """
@@ -587,8 +594,9 @@ async def _assert_maintenance_outcomes(test_db: Database, schema_name: str, bloc
     assert "ptg2_v3_block.payload" in report.external_storage_columns_updated
     assert "ptg2_v3_block_p00.payload" in report.external_storage_columns_updated
     assert "ptg2_v3_block_p01.payload" in report.external_storage_columns_updated
-    assert "ptg2_v3_graph_owner_lookup_idx" in report.dropped_indexes
-    assert "ptg2_v3_code.ptg2_v3_code_global_id_key" in report.dropped_constraints
+    assert "ptg2_v3_graph_owner_lookup_idx" not in report.dropped_indexes
+    assert not report.dropped_constraints
+    await _assert_protected_indexes(test_db, schema_name)
     assert report.pruned_build_pins == 2
 
     surviving_pins = [
@@ -605,6 +613,75 @@ async def _assert_maintenance_outcomes(test_db: Database, schema_name: str, bloc
     assert "ptg2_v4_npi_scope_history" in report.detached_empty_history_tables
     assert "ptg_history_index_999001" in report.dropped_indexes
     assert report.pruned_witness_snapshots == 1
+
+
+async def _assert_protected_indexes(test_db: Database, schema_name: str, *, attached: bool = False) -> None:
+    """Check covering columns, uniqueness, live tables and literal prefix matching."""
+
+    index_entries = await test_db.all(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = :schema",
+        schema=schema_name,
+    )
+    definition_by_name = {
+        row_to_dict(index_entry)["indexname"]: row_to_dict(index_entry)["indexdef"] for index_entry in index_entries
+    }
+    assert ("ptg_history_index_999001" in definition_by_name) == attached
+    assert "INCLUDE (first_chunk, member_offset, member_count)" in definition_by_name["ptg2_v3_graph_owner_lookup_idx"]
+    assert "UNIQUE INDEX" in definition_by_name["ptg2_v3_code_global_id_key"]
+    assert {
+        "ptg_history_index_999002",
+        "ptg_history_index_999003",
+        "ptgxhistoryxindexx999004",
+    } <= definition_by_name.keys()
+
+
+def _upgrade_code_dictionary(connection: Any) -> None:
+    """Execute the actual online migration, including concurrent DDL."""
+
+    context = MigrationContext.configure(connection=connection)
+    with Operations.context(context), context.begin_transaction():
+        _load_migration_module().upgrade()
+
+
+@pytest.mark.asyncio
+async def test_online_upgrade_preserves_code_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    pg_url = _test_postgres_url()
+    if not pg_url:
+        pytest.skip("TEST_POSTGRES_URL not configured")
+    schema_name = f"ptg_upgrade_{uuid.uuid4().hex[:12]}"
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema_name)
+    engine = create_async_engine(pg_url)
+    test_db = Database(engine=engine, session_factory=async_sessionmaker(engine, expire_on_commit=False))
+    try:
+        await test_db.execute_ddl(f'CREATE SCHEMA "{schema_name}"')
+        for statement in (*_core_snapshot_ddl_statements(schema_name), *_core_storage_ddl_statements(schema_name)):
+            await test_db.execute_ddl(statement)
+        async with engine.connect() as connection:
+            await connection.run_sync(_upgrade_code_dictionary)
+        await _assert_protected_indexes(test_db, schema_name, attached=True)
+        await test_db.execute_ddl(
+            f'ALTER TABLE "{schema_name}".ptg2_v4_npi_scope DETACH PARTITION "{schema_name}".ptg2_v4_npi_scope_history'
+        )
+        async with engine.connect() as connection:
+            await connection.run_sync(_upgrade_code_dictionary)
+            await connection.run_sync(_upgrade_code_dictionary)
+        await _assert_protected_indexes(test_db, schema_name)
+        async with engine.begin() as connection:
+            insert_code = f"""
+                INSERT INTO "{schema_name}".ptg2_v3_code
+                    (snapshot_key, code_key, code_global_id_128, coverage_scope_id, rate_count)
+                VALUES ($1, $2, decode(repeat('01', 16), 'hex'), decode(repeat('02', 32), 'hex'), 1)
+            """
+            await connection.exec_driver_sql(insert_code, (1, 10))
+            await connection.exec_driver_sql(insert_code, (2, 10))
+            with pytest.raises(IntegrityError) as violation:
+                async with connection.begin_nested():
+                    await connection.exec_driver_sql(insert_code, (1, 11))
+            assert violation.value.orig.sqlstate == "23505"
+            assert violation.value.orig.__cause__.constraint_name == "ptg2_v3_code_global_id_key"
+    finally:
+        await test_db.execute_ddl(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+        await test_db.disconnect()
 
 
 @pytest.mark.asyncio
