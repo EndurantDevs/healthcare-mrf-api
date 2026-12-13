@@ -2,6 +2,8 @@
 
 """Dataset-fenced Provider Directory resources and readiness capabilities."""
 
+from datetime import datetime
+
 from sqlalchemy import text
 
 from db.provider_directory_readiness import dataset_relation_ready_predicate
@@ -312,21 +314,25 @@ def legacy_affiliation_candidates_sql(
 
 def directory_current_dataset_ctes_sql(schema: str) -> str:
     """Select one completely published endpoint dataset for each catalog source."""
+    # Read the edition union once. Count all current rows before checking publication
+    # so a second, incomplete header still disqualifies an ambiguous endpoint.
     return f"""
-    current_endpoint_counts AS MATERIALIZED (
-        SELECT dataset.endpoint_id
+    current_headers AS MATERIALIZED (
+        SELECT endpoint_id, dataset_id, published_at, status, superseded_at, acquisition_root_run_id, import_run_id
           FROM {schema}.provider_directory_endpoint_dataset AS dataset
          WHERE dataset.is_current IS TRUE
+    ), current_endpoint_counts AS MATERIALIZED (
+        SELECT dataset.endpoint_id
+          FROM current_headers AS dataset
       GROUP BY dataset.endpoint_id
         HAVING COUNT(*) = 1
     ), current_datasets AS MATERIALIZED (
         SELECT dataset.endpoint_id, dataset.dataset_id, dataset.published_at,
                COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id)::varchar AS run_id
-          FROM {schema}.provider_directory_endpoint_dataset AS dataset
+          FROM current_headers AS dataset
           JOIN current_endpoint_counts AS current_endpoint
             ON current_endpoint.endpoint_id = dataset.endpoint_id
-         WHERE dataset.is_current IS TRUE
-           AND dataset.status = 'published'
+         WHERE dataset.status = 'published'
            AND dataset.published_at IS NOT NULL
            AND dataset.superseded_at IS NULL
            AND COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id) IS NOT NULL
@@ -409,7 +415,7 @@ _LOCATION_STATUS_SQL = """
                                'end', role.period_end
                            )
                        )
-                       ELSE resource.payload_json::jsonb
+                       ELSE resource.payload_json
                    END AS payload_json
               FROM matched_overlays AS overlay
               JOIN {schema}.provider_directory_source AS source
@@ -422,7 +428,7 @@ _LOCATION_STATUS_SQL = """
                AND role.resource_id = overlay.resource_id
                AND role.last_seen_run_id = dataset.run_id
          LEFT JOIN LATERAL (
-                   SELECT resource.resource_id, resource.payload_json
+                   SELECT resource.resource_id, resource.payload_json::jsonb AS payload_json
                      FROM {resource_table_sql} AS resource
                     WHERE role.resource_id IS NULL
                       AND resource.dataset_id = dataset.dataset_id
@@ -558,6 +564,28 @@ def _overlay_source_ids_from_probe(probe_result) -> set[str]:
     return present_sources
 
 
+def _covered_overlay_filter(schema, editions, params):
+    """Skip the probe only when the unified generation covers every possible dataset."""
+    publication_times = [edition.header.get("published_at") for edition in editions]
+    if not all(isinstance(value, datetime) and value.tzinfo is None for value in publication_times):
+        return ""
+    # Header timestamps are UTC without a zone. Include even superseded legacy
+    # registrations here. A false positive just keeps the normal dataset checks.
+    params["latest_named"] = max(publication_times)
+    return f"""
+        AND NOT EXISTS (
+            SELECT 1 FROM {schema}.entity_address_result_generation AS unified_gen
+             WHERE unified_gen.singleton IS TRUE
+               AND unified_gen.published_at IS NOT NULL
+               AND (CAST(:latest_named AS timestamp) AT TIME ZONE 'UTC') <= unified_gen.published_at
+               AND NOT EXISTS (
+                   SELECT 1 FROM {schema}.provider_directory_endpoint_dataset AS legacy
+                    WHERE legacy.is_current IS TRUE
+                      AND (legacy.published_at AT TIME ZONE 'UTC') > unified_gen.published_at
+               )
+        )"""
+
+
 async def prune_editions_for_overlay_npis(
     execute_stmt,
     overlay_table_sql: str,
@@ -566,6 +594,7 @@ async def prune_editions_for_overlay_npis(
     *,
     session=None,
     address_keys=None,
+    unified_schema=None,
 ):
     """Probe overlay source_ids for requested NPIs before planning multi-edition UNION ALL queries."""
     edition_list = tuple(editions or ())
@@ -584,6 +613,8 @@ async def prune_editions_for_overlay_npis(
         query_sql = (
             f"SELECT DISTINCT source_id FROM {overlay_table_sql} WHERE npi = ANY(:npis) AND source_id IS NOT NULL"
         )
+    if unified_schema:
+        query_sql += _covered_overlay_filter(unified_schema, edition_list, params_by_name)
     probe_result = await execute_stmt(text(query_sql), session=session, params=params_by_name)
     present_sources = _overlay_source_ids_from_probe(probe_result)
     if not present_sources:

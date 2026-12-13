@@ -2,6 +2,8 @@
 
 import json
 import os
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
@@ -303,6 +305,72 @@ async def test_location_status_query_uses_current_typed_row_and_dataset_fallback
             await fixture_savepoint.rollback()
 
 
+async def test_office_headers_count_incomplete_current_rows_before_filtering(monkeypatch):
+    async with snapshot_database(monkeypatch, populated=False) as (database, schema):
+        async with database.engine.begin() as connection:
+            await connection.execute(
+                text(
+                    f"CREATE TABLE {schema}.provider_directory_endpoint_dataset AS "
+                    "SELECT endpoint_id, dataset_id, status, is_current, now() AS published_at, "
+                    "NULL::timestamp AS superseded_at, NULL::text AS acquisition_root_run_id, 'run' AS import_run_id "
+                    "FROM (VALUES ('a','first','published',true), ('a','duplicate','loading',true), "
+                    "('b','second','published',true), ('b','previous','published',false)) "
+                    "AS headers(endpoint_id,dataset_id,status,is_current)"
+                )
+            )
+            scope = npi_module.directory_current_dataset_ctes_sql(schema)
+            rows = await connection.execute(text(f"WITH {scope} SELECT dataset_id, run_id FROM current_datasets"))
+            assert rows.all() == [("second", "run")]
+
+
+async def test_overlay_probe_skips_only_fully_covered_editions(monkeypatch):
+    """Keep overlays if any publication can be newer, including legacy catalog sources."""
+    async with snapshot_database(monkeypatch, populated=False) as (database, schema):
+        async with database.engine.begin() as connection:
+            await connection.execute(text("SET LOCAL TIME ZONE 'America/New_York'"))
+            await connection.execute(text(f"CREATE TABLE {schema}.overlay (source_id text, npi bigint)"))
+            await connection.execute(text(f"INSERT INTO {schema}.overlay VALUES ('example', 42)"))
+            generation = f"{schema}.entity_address_result_generation"
+            legacy = f"{schema}.provider_directory_endpoint_dataset"
+            await connection.execute(text(f"CREATE TABLE {generation} (singleton boolean, published_at timestamptz)"))
+            await connection.execute(text(f"CREATE TABLE {legacy} (is_current boolean, published_at timestamp)"))
+            exact = datetime(2026, 1, 5)
+            newer = exact + timedelta(microseconds=1)
+
+            async def probe(latest, *, unified=True):
+                editions = (
+                    SimpleNamespace(source_ids=("other",), header={"published_at": latest}),
+                    SimpleNamespace(source_ids=("example",), header={"published_at": exact}),
+                )
+
+                async def execute(stmt, *, session, params):
+                    return await session.execute(stmt, params)
+
+                result = await npi_module.prune_editions_for_overlay_npis(
+                    execute,
+                    f"{schema}.overlay",
+                    editions,
+                    [42],
+                    session=connection,
+                    unified_schema=schema if unified else None,
+                )
+                assert result is None or result == editions[1:]
+                return result
+
+            assert await probe(exact)
+            await connection.execute(text(f"INSERT INTO {generation} VALUES (true, NULL)"))
+            assert await probe(exact)
+            await connection.execute(text(f"UPDATE {generation} SET published_at='2026-01-05 00:00:00+00'"))
+            assert await probe(exact) is None
+            assert await probe(exact, unified=False)
+            assert await probe(None)
+            assert await probe(newer)
+            await connection.execute(text(f"INSERT INTO {legacy} VALUES (true, :published)"), {"published": newer})
+            assert await probe(exact)
+            await connection.execute(text(f"UPDATE {legacy} SET is_current=false"))
+            assert await probe(exact) is None
+
+
 async def _create_named_geo_catalog(database, schema, edition_schemas):
     """Use fixture-owned names and the closed header/resource reader shape."""
     columns_by_table = {
@@ -322,6 +390,12 @@ async def _create_named_geo_catalog(database, schema, edition_schemas):
                 await connection.execute(text(f'CREATE SCHEMA "{namespace}"'))
             for table_name, columns in columns_by_table.items():
                 await connection.execute(text(f'CREATE TABLE "{namespace}".{table_name} ({columns})'))
+        # The catalog has bounded metadata even when an older named edition lacks it.
+        await connection.execute(
+            text(
+                f'ALTER TABLE "{schema}".provider_directory_endpoint_dataset ADD publication_metadata_summary_json jsonb'
+            )
+        )
         await connection.execute(
             text(f'CREATE TABLE "{schema}".provider_directory_source (source_id text PRIMARY KEY,endpoint_id text)')
         )
