@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Non-blocking online PTG storage optimization, zero-scan index cleanup, and retention pruning."""
+"""Non-blocking online PTG storage optimization, detached history index cleanup, and retention pruning."""
 
 from __future__ import annotations
 
@@ -33,8 +33,9 @@ PTG2_EXTERNAL_STORAGE_TARGETS = (
     ("ptg2_v3_source_audit_witness_part", "payload"),
     ("ptg2_artifact_blob_chunk", "payload"),
 )
-PTG2_VERIFIED_REDUNDANT_STANDALONE_INDEXES = ("ptg2_v3_graph_owner_lookup_idx",)
-PTG2_VERIFIED_REDUNDANT_UNIQUE_CONSTRAINTS = (("ptg2_v3_code", "ptg2_v3_code_global_id_key"),)
+# Keep the exported lists for compatibility. Live graph lookups and code identity remain in use.
+PTG2_VERIFIED_REDUNDANT_STANDALONE_INDEXES: tuple[str, ...] = ()
+PTG2_VERIFIED_REDUNDANT_UNIQUE_CONSTRAINTS: tuple[tuple[str, str], ...] = ()
 PTG2_HISTORY_PARENT_TABLES = (
     "ptg2_v4_snapshot_map_pack",
     "ptg2_provider_tax_identity",
@@ -214,7 +215,9 @@ async def _droppable_history_indexes(executor: Any, *, schema_name: str) -> list
           JOIN pg_catalog.pg_class AS tbl_cls ON tbl_cls.oid = idx.indrelid
           JOIN pg_catalog.pg_namespace AS ns ON ns.oid = idx_cls.relnamespace
          WHERE ns.nspname = :schema_name
-           AND idx_cls.relname LIKE 'ptg_history_index_%'
+           AND starts_with(idx_cls.relname, 'ptg_history_index_')
+           AND tbl_cls.relname = ANY(CAST(:history_tables AS text[]))
+           AND NOT idx.indisunique
            AND NOT idx_cls.relispartition
            AND NOT tbl_cls.relispartition
            AND NOT EXISTS (
@@ -223,65 +226,9 @@ async def _droppable_history_indexes(executor: Any, *, schema_name: str) -> list
          ORDER BY idx_cls.relname
         """,
         schema_name=schema_name,
+        history_tables=[f"{parent}_history" for parent in PTG2_HISTORY_PARENT_TABLES],
     )
     return [str(row_to_dict(entry)["index_name"]) for entry in index_entries]
-
-
-async def _drop_single_redundant_constraint(
-    executor: Any,
-    *,
-    schema_name: str,
-    quoted_schema: str,
-    table_name: str,
-    constraint_name: str,
-    lock_timeout_ms: int,
-    max_lock_retries: int,
-) -> tuple[str | None, str | None]:
-    """Drop one verified redundant UNIQUE constraint or orphan index non-blockingly."""
-
-    constraint_rows = await executor.all(
-        """
-        SELECT 1 AS present
-          FROM pg_catalog.pg_constraint AS con
-          JOIN pg_catalog.pg_class AS tbl ON tbl.oid = con.conrelid
-          JOIN pg_catalog.pg_namespace AS ns ON ns.oid = tbl.relnamespace
-         WHERE ns.nspname = :schema_name
-           AND tbl.relname = :table_name
-           AND con.conname = :constraint_name
-           AND con.contype = 'u'
-        """,
-        schema_name=schema_name,
-        table_name=table_name,
-        constraint_name=constraint_name,
-    )
-    if constraint_rows:
-
-        async def _drop_constraint() -> None:
-            async with executor.transaction() as session:
-                await _set_local_lock_timeout(session, lock_timeout_ms)
-                await session.execute(
-                    text(
-                        f"ALTER TABLE ONLY {quoted_schema}.{_quote_ident(table_name)} "
-                        f"DROP CONSTRAINT IF EXISTS {_quote_ident(constraint_name)}"
-                    )
-                )
-
-        await run_with_lock_timeout_retry(_drop_constraint, max_retries=max_lock_retries)
-        return None, f"{table_name}.{constraint_name}"
-
-    orphan_rows = await executor.all(
-        "SELECT to_regclass(:idx_rel) IS NOT NULL AS present",
-        idx_rel=f"{quoted_schema}.{_quote_ident(constraint_name)}",
-    )
-    if orphan_rows and bool(row_to_dict(orphan_rows[0]).get("present")):
-        await _run_autocommit_ddl(
-            executor,
-            f"DROP INDEX CONCURRENTLY IF EXISTS {quoted_schema}.{_quote_ident(constraint_name)}",
-            lock_timeout_ms=lock_timeout_ms,
-            max_lock_retries=max_lock_retries,
-        )
-        return constraint_name, None
-    return None, None
 
 
 async def drop_verified_redundant_indexes_online(
@@ -291,18 +238,13 @@ async def drop_verified_redundant_indexes_online(
     lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
     max_lock_retries: int = DEFAULT_MAX_LOCK_RETRIES,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Drop verified zero-scan PTG indexes (CONCURRENTLY) and unused constraints (200ms lock_timeout)."""
+    """Drop detached, non-unique history indexes concurrently and keep the result shape."""
 
     resolved_schema = resolve_ptg2_schema(schema_name)
     quoted_schema = _quote_ident(resolved_schema)
     active_executor = executor or db
     dropped_indexes: list[str] = []
-    dropped_constraints: list[str] = []
-
-    candidate_indexes = [
-        *PTG2_VERIFIED_REDUNDANT_STANDALONE_INDEXES,
-        *(await _droppable_history_indexes(active_executor, schema_name=resolved_schema)),
-    ]
+    candidate_indexes = await _droppable_history_indexes(active_executor, schema_name=resolved_schema)
     for index_name in candidate_indexes:
         exists_rows = await active_executor.all(
             "SELECT 1 AS present FROM pg_catalog.pg_class AS cls "
@@ -321,21 +263,7 @@ async def drop_verified_redundant_indexes_online(
         )
         dropped_indexes.append(index_name)
 
-    for table_name, constraint_name in PTG2_VERIFIED_REDUNDANT_UNIQUE_CONSTRAINTS:
-        dropped_idx, dropped_con = await _drop_single_redundant_constraint(
-            active_executor,
-            schema_name=resolved_schema,
-            quoted_schema=quoted_schema,
-            table_name=table_name,
-            constraint_name=constraint_name,
-            lock_timeout_ms=lock_timeout_ms,
-            max_lock_retries=max_lock_retries,
-        )
-        if dropped_idx is not None:
-            dropped_indexes.append(dropped_idx)
-        if dropped_con is not None:
-            dropped_constraints.append(dropped_con)
-    return tuple(dropped_indexes), tuple(dropped_constraints)
+    return tuple(dropped_indexes), ()
 
 
 def _prune_build_pins_sql(quoted_schema: str) -> str:
