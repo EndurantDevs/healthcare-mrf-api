@@ -41,6 +41,7 @@ def evidence_source_count_sql(*, schema: str, archive: str) -> str:
           );
     """
 
+
 def evidence_input_stale_count_sql(*, schema: str) -> str:
     """Count serving rows built against a different active alias generation."""
     unified = _relation(schema, "entity_address_unified")
@@ -143,7 +144,9 @@ _EVIDENCE_CANDIDATE_INSERT_TEMPLATE = """
                     WHEN 'candidate_confirmed_bare_unit' THEN 10
                     WHEN 'unit_designator_punctuation' THEN 20
                     WHEN 'candidate_confirmed_spaced_unit' THEN 30
+                    WHEN 'unit_designator_synonym' THEN 35
                     WHEN 'direction_relocation' THEN 40
+                    WHEN 'missing_directional' THEN 45
                     WHEN 'terminal_suffix_omission' THEN 50
                     ELSE 1000
                 END AS rule_priority

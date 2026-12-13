@@ -138,6 +138,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261211090000_replay_address_canon_v6_functions",
     "20261210220000_pricing_factor_graph",
     "20261213010000_address_corroboration_v8_calibration",
+    "20261213020000_replay_address_canon_v7_and_evidence_alias_rules",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

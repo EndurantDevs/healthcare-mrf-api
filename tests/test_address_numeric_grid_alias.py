@@ -144,7 +144,7 @@ def test_alias_scope_and_apply_inputs_fail_closed():
     with pytest.raises(ValueError, match="max_targets"):
         _target_limit(0)
     with pytest.raises(ValueError, match="max_targets"):
-        _target_limit(10_001)
+        _target_limit(250_001)
     assert _uuid("00000000-0000-0000-0000-000000000001", name="source") == ("00000000-0000-0000-0000-000000000001")
     assert _reason(" reviewed rollback ") == "reviewed rollback"
     with pytest.raises(ValueError, match="valid UUID"):
@@ -162,6 +162,7 @@ def test_strict_source_registry_uses_exact_source_rows_only():
     assert "facility_anchor" not in tables
     assert "entity_address_unified" not in tables
     assert "openaddresses_geocode" not in tables
+    assert "cms_npd_address" in tables
     assert {projection.source_bit for projection in projections} == {
         1,
         2,
@@ -169,6 +170,7 @@ def test_strict_source_registry_uses_exact_source_rows_only():
         16,
         32,
         128,
+        256,
     }
     assert "partd_pharmacy_activity_v2" not in tables
     assert 128 == next(

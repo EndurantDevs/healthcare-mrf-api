@@ -85,11 +85,7 @@ async def _alias_state(
     """Read state with SELECT authority; writers already hold the alias advisory lock."""
     state_record = (
         await session.execute(
-            text(
-                address_alias_sql.active_alias_generation_sql(schema=schema)
-                .strip()
-                .removesuffix(";")
-            )
+            text(address_alias_sql.active_alias_generation_sql(schema=schema).strip().removesuffix(";"))
         )
     ).first()
     if state_record is None:
@@ -169,15 +165,9 @@ async def _mark_failed(
     timeout_milliseconds = max(1, int(remaining_seconds * 1000))
     async with asyncio.timeout(remaining_seconds):
         async with db.transaction() as session:
-            await session.execute(
-                text(f"SET LOCAL lock_timeout = '{timeout_milliseconds}ms';")
-            )
-            await session.execute(
-                text(f"SET LOCAL statement_timeout = '{timeout_milliseconds}ms';")
-            )
-            status_record = (
-                await session.execute(text(statement), failure_parameters_by_name)
-            ).first()
+            await session.execute(text(f"SET LOCAL lock_timeout = '{timeout_milliseconds}ms';"))
+            await session.execute(text(f"SET LOCAL statement_timeout = '{timeout_milliseconds}ms';"))
+            status_record = (await session.execute(text(statement), failure_parameters_by_name)).first()
     return str(status_record.status) if status_record is not None else None
 
 
@@ -189,17 +179,14 @@ async def _archive_source_counts(
     scope_by_field: dict[str, str | None],
     alias_kind: str,
 ) -> tuple[int, int]:
-    archive_rows = int(
-        (await session.execute(text(f"SELECT count(*) FROM {archive};"))).scalar() or 0
-    )
+    archive_rows = int((await session.execute(text(f"SELECT count(*) FROM {archive};"))).scalar() or 0)
     source_count = int(
         (
             await session.execute(
                 text(
                     (
                         address_evidence_alias_sql.evidence_source_count_sql
-                        if alias_kind
-                        == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
+                        if alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
                         else address_alias_sql.numeric_grid_source_count_sql
                     )(schema=schema, archive=archive)
                 ),
@@ -228,14 +215,9 @@ async def _candidate_metrics_by_reason(
             {"run_id": run_id},
         )
     ).scalar() or {}
-    decoded_metric_map = (
-        json.loads(raw_metric_map)
-        if isinstance(raw_metric_map, str)
-        else dict(raw_metric_map)
-    )
+    decoded_metric_map = json.loads(raw_metric_map) if isinstance(raw_metric_map, str) else dict(raw_metric_map)
     metrics_by_reason = {
-        str(metric_name): int(metric_count or 0)
-        for metric_name, metric_count in decoded_metric_map.items()
+        str(metric_name): int(metric_count or 0) for metric_name, metric_count in decoded_metric_map.items()
     }
     active_skipped = active_skipped_override
     if active_skipped is None:
@@ -245,8 +227,7 @@ async def _candidate_metrics_by_reason(
                     text(
                         (
                             address_evidence_alias_sql.evidence_skipped_source_count_sql
-                            if alias_kind
-                            == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
+                            if alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
                             else address_alias_audit_sql.numeric_grid_skipped_source_count_sql
                         )(schema=schema, archive=archive)
                     ),
@@ -307,9 +288,7 @@ async def _materialize_candidate_snapshot(
     else:
         archive_rows = int(native_summary["archive_rows"])
         source_count = int(native_summary["source_count"])
-    active_skipped_override = (
-        int(native_summary["active_skipped"]) if native_summary is not None else None
-    )
+    active_skipped_override = int(native_summary["active_skipped"]) if native_summary is not None else None
     return archive_rows, source_count, active_skipped_override
 
 
@@ -325,15 +304,13 @@ async def _shadow_run(
 ) -> tuple[dict[str, int], str, list[dict[str, Any]], int, int]:
     """Persist and summarize one deterministic candidate snapshot."""
     run_id = str(scope_by_field["run_id"])
-    archive_rows, source_count, active_skipped_override = (
-        await _materialize_candidate_snapshot(
-            session,
-            schema=schema,
-            archive=archive,
-            scope_by_field=scope_by_field,
-            alias_kind=alias_kind,
-            cleanup_deadline_monotonic=cleanup_deadline_monotonic,
-        )
+    archive_rows, source_count, active_skipped_override = await _materialize_candidate_snapshot(
+        session,
+        schema=schema,
+        archive=archive,
+        scope_by_field=scope_by_field,
+        alias_kind=alias_kind,
+        cleanup_deadline_monotonic=cleanup_deadline_monotonic,
     )
     metrics_by_reason = await _candidate_metrics_by_reason(
         session,
@@ -350,8 +327,7 @@ async def _shadow_run(
             text(
                 (
                     address_alias_snapshot_sql.evidence_candidate_rows_sql
-                    if alias_kind
-                    == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
+                    if alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
                     else address_alias_snapshot_sql.candidate_rows_sql
                 )(schema=schema)
             ),
@@ -372,8 +348,8 @@ async def _load_reviewed_shadow(
     schema: str,
     shadow_run_id: str,
     expected_digest: str,
-    alias_kind: str = address_alias_sql.NUMERIC_GRID_ALIAS_KIND,
-    ruleset_version: int = address_alias_sql.NUMERIC_GRID_ALIAS_RULESET_VERSION,
+    alias_kind: str | None = address_alias_sql.NUMERIC_GRID_ALIAS_KIND,
+    ruleset_version: int | None = address_alias_sql.NUMERIC_GRID_ALIAS_RULESET_VERSION,
 ) -> dict[str, Any]:
     runs = _relation(schema, address_alias_sql.ADDRESS_ALIAS_RUN_TABLE)
     shadow_record = await db.first(
@@ -392,9 +368,19 @@ async def _load_reviewed_shadow(
         raise ValueError("reviewed shadow run must be sealed")
     if shadow_by_field.get("candidate_digest") != expected_digest:
         raise ValueError("reviewed candidate digest does not match the sealed shadow run")
-    if shadow_by_field.get("alias_kind") != alias_kind:
-        raise ValueError("reviewed shadow alias kind differs from the requested policy")
-    if int(shadow_by_field.get("ruleset_version") or 0) != ruleset_version:
+    stored_kind = str(shadow_by_field.get("alias_kind") or "")
+    if alias_kind is not None:
+        if stored_kind != alias_kind:
+            raise ValueError("reviewed shadow alias kind differs from the requested policy")
+        expected_ruleset = ruleset_version
+    else:
+        if stored_kind not in {
+            address_alias_sql.NUMERIC_GRID_ALIAS_KIND,
+            address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND,
+        }:
+            raise ValueError("reviewed shadow alias kind is unsupported for strict backfill")
+        expected_ruleset = address_alias_sql.alias_ruleset(stored_kind)
+    if int(shadow_by_field.get("ruleset_version") or 0) != expected_ruleset:
         raise ValueError("reviewed shadow ruleset differs from the requested policy")
     return shadow_by_field
 

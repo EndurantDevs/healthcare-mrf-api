@@ -1,8 +1,8 @@
 //! SQL-v2 display labels for portable address inputs; other rows keep SQL rendering.
 
 use super::{
-    canonicalize_address, parse_py_dict, parse_py_set, street_norm_from_text,
-    strip_duplicate_tail_unit, tables, unit_decision, CanonicalAddress,
+    canonicalize_address, parse_py_dict, parse_py_set, street_norm_from_text, tables,
+    unit_decision, CanonicalAddress,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -514,11 +514,8 @@ fn unit_value_display(value: &str) -> String {
 
 fn tail_unit_display(value: &str, line_one: bool) -> Option<(Option<String>, String)> {
     let parse_value = separate_unit_marker(value);
-    let normalized = if line_one {
-        unit_decision(Some(&parse_value), None).unit
-    } else {
-        unit_decision(None, Some(&parse_value)).unit
-    };
+    let padded = format!(" {} ", parse_value.to_ascii_lowercase());
+    let (normalized, start, _) = super::v7::tail_unit_v7(&padded)?;
     let prefix = display_tables()
         .unit_prefixes
         .iter()
@@ -533,11 +530,7 @@ fn tail_unit_display(value: &str, line_one: bool) -> Option<(Option<String>, Str
     {
         return None;
     }
-    let stripped = strip_duplicate_tail_unit(
-        format!(" {} ", parse_value.to_ascii_lowercase()),
-        &normalized,
-    );
-    let stripped = stripped.trim_matches([' ', '\t', '\n', '\r', ',', ';', ':']);
+    let stripped = padded[..start].trim_matches([' ', '\t', '\n', '\r', ',', ';', ':']);
     let street = (!stripped.is_empty()).then(|| {
         value[..stripped.len().min(value.len())]
             .trim_matches([' ', ',', ';', ':'])

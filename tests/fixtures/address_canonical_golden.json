@@ -3691,10 +3691,10 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|123mainstste200|apt5||TX|78701|US|street",
-      "expected_address_key": "270f8013-8577-0d1b-e05f-72a3fa761449",
-      "expected_premise_identity_key": "v2|123mainstste200|||TX|78701|US|street",
-      "expected_premise_key": "25eb5588-8e66-56cf-1098-4c7d82071393"
+      "expected_identity_key": "v2|123mainst|apt5ste200||TX|78701|US|street",
+      "expected_address_key": "96b3e23b-7b43-2efd-da1f-b72e34f10fe9",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
     },
     {
       "id": "unit-both-lines-ste300-apt5",
@@ -3704,10 +3704,10 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|123mainstste300|apt5||TX|78701|US|street",
-      "expected_address_key": "8d870f5a-83c4-60f1-e4c5-3deea5e052de",
-      "expected_premise_identity_key": "v2|123mainstste300|||TX|78701|US|street",
-      "expected_premise_key": "670d0852-36bc-3ed7-e419-a3b6f05ef323"
+      "expected_identity_key": "v2|123mainst|apt5ste300||TX|78701|US|street",
+      "expected_address_key": "4ee5e5e5-3446-6a13-d309-33f5b2cc5ae1",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
     },
     {
       "id": "compound-unit-repeat-building",
@@ -3717,10 +3717,10 @@
       "state": "AZ",
       "zip": "85001",
       "country": "US",
-      "expected_identity_key": "v2|7281eearlldrste1|bldga||AZ|85001|US|street",
-      "expected_address_key": "b3485362-1cfb-6817-4735-43bba6b8023b",
-      "expected_premise_identity_key": "v2|7281eearlldrste1|||AZ|85001|US|street",
-      "expected_premise_key": "519489da-f87a-76fe-acda-0ee9136e0444"
+      "expected_identity_key": "v2|7281eearlldr|bldgaste1||AZ|85001|US|street",
+      "expected_address_key": "9f914d41-cbc2-387c-79c2-6d6af5ec183e",
+      "expected_premise_identity_key": "v2|7281eearlldr|||AZ|85001|US|street",
+      "expected_premise_key": "02568e96-9971-3bd3-0a18-f3c03cafabfe"
     },
     {
       "id": "compound-unit-repeat-office",
@@ -3730,10 +3730,10 @@
       "state": "NY",
       "zip": "10001",
       "country": "US",
-      "expected_identity_key": "v2|16233aveste201|ofc5||NY|10001|US|street",
-      "expected_address_key": "a62a7ff2-3dde-b26a-c84e-d608bfff59a5",
-      "expected_premise_identity_key": "v2|16233aveste201|||NY|10001|US|street",
-      "expected_premise_key": "80a48be7-cb1f-3d9f-f6b9-a1cd5c0dfd3a"
+      "expected_identity_key": "v2|16233ave|ofc5ste201||NY|10001|US|street",
+      "expected_address_key": "c4b9bdd0-1ee7-960e-d819-dfe2043c798a",
+      "expected_premise_identity_key": "v2|16233ave|||NY|10001|US|street",
+      "expected_premise_key": "af93af4a-fecb-bc15-1f66-fdf952dbc0c8"
     },
     {
       "id": "repeated-line2-bare-single-letter-unit-value",
@@ -3769,10 +3769,10 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|123mainstste200suite|||TX|78701|US|street",
-      "expected_address_key": "c8672eb0-5a08-a039-1800-7d6991c08a18",
-      "expected_premise_identity_key": "v2|123mainstste200suite|||TX|78701|US|street",
-      "expected_premise_key": "c8672eb0-5a08-a039-1800-7d6991c08a18"
+      "expected_identity_key": "v2|123mainst|ste200||TX|78701|US|street",
+      "expected_address_key": "5beb3cd6-cec3-639e-aa1a-99b699492a72",
+      "expected_premise_identity_key": "v2|123mainst|||TX|78701|US|street",
+      "expected_premise_key": "894e64a3-9aa1-b436-397a-c716aedbeffc"
     },
     {
       "id": "incomplete-line2-unit-designator",
@@ -3782,10 +3782,10 @@
       "state": "TX",
       "zip": "76520",
       "country": "",
-      "expected_identity_key": "v2|209shoustonavedeptdepartment|||TX|76520|US|street",
-      "expected_address_key": "aaa451ef-e522-a07b-6e8c-d51984456a0e",
-      "expected_premise_identity_key": "v2|209shoustonavedeptdepartment|||TX|76520|US|street",
-      "expected_premise_key": "aaa451ef-e522-a07b-6e8c-d51984456a0e"
+      "expected_identity_key": "v2|209shoustonavedept|||TX|76520|US|street",
+      "expected_address_key": "432a37c1-e878-2832-feda-00900c6381a8",
+      "expected_premise_identity_key": "v2|209shoustonavedept|||TX|76520|US|street",
+      "expected_premise_key": "432a37c1-e878-2832-feda-00900c6381a8"
     },
     {
       "id": "joined-line-continuation-split",
@@ -3928,10 +3928,10 @@
       "state": "TX",
       "zip": "75001",
       "country": "US",
-      "expected_identity_key": "v2|3009nballasrdsuite141a|||TX|75001|US|street",
-      "expected_address_key": "562cc299-d4a5-0821-a27b-3d4bc7a8a5d1",
-      "expected_premise_identity_key": "v2|3009nballasrdsuite141a|||TX|75001|US|street",
-      "expected_premise_key": "562cc299-d4a5-0821-a27b-3d4bc7a8a5d1"
+      "expected_identity_key": "v2|3009nballasrd|ste141a||TX|75001|US|street",
+      "expected_address_key": "317aa635-e4c3-a830-b844-09df15e35931",
+      "expected_premise_identity_key": "v2|3009nballasrd|||TX|75001|US|street",
+      "expected_premise_key": "bc3f2ef6-15d3-8e13-4b44-c4d14bf2d8cb"
     },
     {
       "id": "match-punctuation-target",
@@ -4623,10 +4623,10 @@
       "state": "TX",
       "zip": "78701",
       "country": "US",
-      "expected_identity_key": "v2|100mainstexampleclinic|bldgc||TX|78701|US|street",
-      "expected_address_key": "40fef0ad-5d93-dba7-6b3c-913b8f4e8ceb",
-      "expected_premise_identity_key": "v2|100mainstexampleclinic|||TX|78701|US|street",
-      "expected_premise_key": "c26999f6-9a86-d97b-c3f3-870766647630"
+      "expected_identity_key": "v2|100mainst|bldgc||TX|78701|US|street",
+      "expected_address_key": "5d48e792-609c-e05d-9e0e-93bc3cd24103",
+      "expected_premise_identity_key": "v2|100mainst|||TX|78701|US|street",
+      "expected_premise_key": "f36b6a2c-8c1d-c96a-5763-3a816c4362ba"
     },
     {
       "id": "line2-second-unit-number-is-kept",
@@ -4930,10 +4930,10 @@
       "zip": "78701",
       "country": "US",
       "equivalence_group": "line2-floor-after-unit-keeps-floor",
-      "expected_identity_key": "v2|410birchaveste5|fl2||TX|78701|US|street",
-      "expected_address_key": "ececfd1d-f647-bd12-0de1-b308d8264e95",
-      "expected_premise_identity_key": "v2|410birchaveste5|||TX|78701|US|street",
-      "expected_premise_key": "a6b2aa27-8e31-3bf7-2fd7-0ee6c05fd51d"
+      "expected_identity_key": "v2|410birchave|fl2ste5||TX|78701|US|street",
+      "expected_address_key": "ea6f8cab-f9ff-8565-cf54-c516c6a39853",
+      "expected_premise_identity_key": "v2|410birchave|||TX|78701|US|street",
+      "expected_premise_key": "4675fd1a-ccc0-8287-aa20-6c519c0896bd"
     },
     {
       "id": "line2-floor-after-unit-keeps-floor-2",
@@ -4944,10 +4944,10 @@
       "zip": "78701",
       "country": "US",
       "equivalence_group": "line2-floor-after-unit-keeps-floor",
-      "expected_identity_key": "v2|410birchaveste5|fl2||TX|78701|US|street",
-      "expected_address_key": "ececfd1d-f647-bd12-0de1-b308d8264e95",
-      "expected_premise_identity_key": "v2|410birchaveste5|||TX|78701|US|street",
-      "expected_premise_key": "a6b2aa27-8e31-3bf7-2fd7-0ee6c05fd51d"
+      "expected_identity_key": "v2|410birchave|fl2ste5||TX|78701|US|street",
+      "expected_address_key": "ea6f8cab-f9ff-8565-cf54-c516c6a39853",
+      "expected_premise_identity_key": "v2|410birchave|||TX|78701|US|street",
+      "expected_premise_key": "4675fd1a-ccc0-8287-aa20-6c519c0896bd"
     },
     {
       "id": "line2-continues-type-first-street-name-directional-1",

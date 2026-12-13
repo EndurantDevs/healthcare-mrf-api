@@ -1,5 +1,28 @@
+fn street_has_house_number(features: &AddressEvidenceFeatures, source_first_line: Option<&str>) -> bool {
+    let street_ok = features
+        .street
+        .as_deref()
+        .is_some_and(|street| street.as_bytes().first().is_some_and(u8::is_ascii_digit));
+    if !street_ok {
+        return false;
+    }
+    let Some(first_line) = source_first_line else {
+        return false;
+    };
+    ascii_tokens_with_offsets(first_line)
+        .first()
+        .is_some_and(|(token, _)| {
+            let bytes = token.as_bytes();
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0
+                && (digits == bytes.len()
+                    || (digits + 1 == bytes.len() && bytes[digits].is_ascii_lowercase()))
+        })
+}
+
 fn street_relation(
     source: &AddressEvidenceFeatures,
+    source_first_line: Option<&str>,
     target: &AddressEvidenceFeatures,
 ) -> Option<StreetRelation> {
     if source.street.is_some() && source.street == target.street {
@@ -11,6 +34,14 @@ fn street_relation(
     {
         return Some(StreetRelation::Direction);
     }
+    if source.direction.is_none()
+        && target.direction.is_some()
+        && source.suffix == target.suffix
+        && street_has_house_number(source, source_first_line)
+        && source.directionless == target.directionless
+    {
+        return Some(StreetRelation::MissingDirection);
+    }
     if source.suffix.is_some() != target.suffix.is_some()
         && source.direction == target.direction
         && source.suffixless == target.suffixless
@@ -18,6 +49,17 @@ fn street_relation(
         return Some(StreetRelation::Suffix);
     }
     None
+}
+
+fn unit_synonym_rank(prefix: &str) -> Option<u8> {
+    match prefix {
+        "ste" => Some(0),
+        "unit" => Some(1),
+        "apt" => Some(2),
+        "ofc" => Some(3),
+        "rm" => Some(4),
+        _ => None,
+    }
 }
 fn ascii_tokens_with_offsets(value: &str) -> Vec<(String, usize)> {
     let mut tokens = Vec::new();
@@ -56,7 +98,10 @@ fn removes_route_number(tokens: &[(String, usize)], base_end: usize) -> bool {
         || (marker == "s" && base_end >= 2 && tokens[base_end - 2].0 == "u")
         || (matches!(marker, "road" | "rd")
             && base_end >= 2
-            && matches!(tokens[base_end - 2].0.as_str(), "county" | "state"))
+            && matches!(
+                tokens[base_end - 2].0.as_str(),
+                "county" | "state" | "market" | "country"
+            ))
         || (matches!(marker, "no" | "number")
             && base_end >= 2
             && address_evidence_route_marker(&tokens[base_end - 2].0))
@@ -119,6 +164,7 @@ fn bare_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch
         }
         let relation = street_relation(
             &address_evidence_features(Some(base), None),
+            Some(base),
             &target.features,
         )?;
         if relation == StreetRelation::Same
@@ -229,6 +275,7 @@ fn spaced_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMat
     let first = source.raw.first.as_deref().unwrap_or("");
     let relation = street_relation(
         &address_evidence_features(Some(first), None),
+        Some(first),
         &target.features,
     )?;
     Some(PairMatch {
@@ -252,7 +299,32 @@ fn match_pair(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
     if let Some(matched) = spaced_unit_match(source, target) {
         return Some(matched);
     }
-    let relation = street_relation(&source.features, &target.features)?;
+    let relation = street_relation(
+        &source.features,
+        source.raw.first.as_deref(),
+        &target.features,
+    )?;
+    if relation == StreetRelation::Same
+        && !source.features.unit.is_empty()
+        && !target.features.unit.is_empty()
+        && source.features.unit != target.features.unit
+        && let Some((src_prefix, src_val)) = address_evidence_unit_parts(&source.features.unit)
+        && let Some((tgt_prefix, tgt_val)) = address_evidence_unit_parts(&target.features.unit)
+        && src_val == tgt_val
+        && let Some(src_rank) = unit_synonym_rank(src_prefix)
+        && let Some(tgt_rank) = unit_synonym_rank(tgt_prefix)
+        && src_rank > tgt_rank
+    {
+        return Some(PairMatch {
+            npi: 0,
+            source: 0,
+            target: 0,
+            rule: "unit_designator_synonym",
+            effective_first: source.raw.first.clone().unwrap_or_default(),
+            relation,
+            priority: 35,
+        });
+    }
     if source.features.unit == target.features.unit
         && source.features.suffix.is_none()
         && target.features.suffix.is_some()
@@ -266,6 +338,19 @@ fn match_pair(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
             effective_first: source.raw.first.clone().unwrap_or_default(),
             relation,
             priority: 50,
+        });
+    }
+    if source.features.unit == target.features.unit
+        && relation == StreetRelation::MissingDirection
+    {
+        return Some(PairMatch {
+            npi: 0,
+            source: 0,
+            target: 0,
+            rule: "missing_directional",
+            effective_first: source.raw.first.clone().unwrap_or_default(),
+            relation,
+            priority: 45,
         });
     }
     (source.features.unit == target.features.unit

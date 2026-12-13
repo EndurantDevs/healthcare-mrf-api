@@ -63,15 +63,8 @@ PRIMARY_ORGANIZATION_AFFILIATION_SOURCE_IDS = frozenset(
     }
 )
 ROLE_NPI_POLICY_SOURCE_IDS = frozenset({AETNA_PROVIDER_DIRECTORY_DATA_SOURCE_ID})
-# shortcut: the largest captures keep their stored keys because ruleset 6 changes under 0.1% of them;
-# empty this set when a later ruleset changes more.
-KEPT_ADDRESS_RULESET_SOURCE_IDS = frozenset(
-    {
-        ANTHEM_PROVIDER_DIRECTORY_SOURCE_ID,
-        "pdfhir_0b5cfd565c53364a73981dcb",  # uhc-community-plan-la
-        "pdfhir_2754e999dd691175821ec26e",  # uhc-provider-files
-    }
-)
+# Ruleset 7 changes ~2% of archived addresses, so no stored captures are exempted from recapture.
+KEPT_ADDRESS_RULESET_SOURCE_IDS: frozenset[str] = frozenset()
 
 
 def uses_primary_organization_affiliation(source_id):

@@ -23,7 +23,7 @@ def _query_result(*, first=None):
 def test_unit_parser_rejects_unknown_prefix_suffix_and_street_value():
     pattern = re.compile(r"(\w+)\s+(\w+)(?:\s+(\w+))?")
     unknown_prefix = pattern.fullmatch("unknown 12")
-    spaced_suffix = pattern.fullmatch("apt 12 a")
+    spaced_suffix = pattern.fullmatch("dept 12 a")
     street_value = pattern.fullmatch("apt avenue")
     assert unknown_prefix is not None
     assert spaced_suffix is not None
@@ -38,12 +38,8 @@ def test_floor_and_tail_helpers_fail_closed_on_empty_or_zero_values():
     assert address_canon._floor_value_norm(None) == ""
     assert address_canon._floor_value_norm("0007") == "7"
     assert address_canon._tail_unit(" 0 floor") is None
-    assert address_canon._strip_duplicate_tail_unit(" 10 main st ", "") == (
-        " 10 main st "
-    )
-    assert address_canon._repeated_line2_suffix_decision(
-        "10 main street", "10 main street"
-    ) is None
+    assert address_canon._strip_duplicate_tail_unit(" 10 main st ", "") == (" 10 main st ")
+    assert address_canon._repeated_line2_suffix_decision("10 main street", "10 main street") is None
     assert address_canon._unit_decision("10 main street", "0 floor").unit == ""
 
 
@@ -99,41 +95,25 @@ async def test_stamp_configuration_rejects_nonpositive_limits(monkeypatch):
 async def test_child_key_propagation_rejects_nonpositive_limits(monkeypatch):
     monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_STAMP_SHARDS", "0")
     with pytest.raises(ValueError, match="STAMP_SHARDS"):
-        await address_canon.propagate_child_address_keys(
-            "child", "parent", schema="mrf"
-        )
+        await address_canon.propagate_child_address_keys("child", "parent", schema="mrf")
 
     monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_STAMP_SHARDS", "1")
     monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_STAMP_CONCURRENCY", "0")
     with pytest.raises(ValueError, match="STAMP_CONCURRENCY"):
-        await address_canon.propagate_child_address_keys(
-            "child", "parent", schema="mrf"
-        )
+        await address_canon.propagate_child_address_keys("child", "parent", schema="mrf")
 
 
 @pytest.mark.asyncio
 async def test_zip_restore_short_circuits_and_validates_shards(monkeypatch):
     monkeypatch.setenv(address_canon.ADDRESS_ZIP_RESTORE_ENABLED_ENV, "0")
-    assert (
-        await address_canon.restore_missing_zip_from_tiger_zcta(
-            "stage", {"zip": "postal_code"}, schema="mrf"
-        )
-        == 0
-    )
+    assert await address_canon.restore_missing_zip_from_tiger_zcta("stage", {"zip": "postal_code"}, schema="mrf") == 0
 
     monkeypatch.setenv(address_canon.ADDRESS_ZIP_RESTORE_ENABLED_ENV, "1")
-    assert (
-        await address_canon.restore_missing_zip_from_tiger_zcta(
-            "stage", {}, schema="mrf"
-        )
-        == 0
-    )
+    assert await address_canon.restore_missing_zip_from_tiger_zcta("stage", {}, schema="mrf") == 0
     monkeypatch.setattr(address_canon.db, "transaction", Mock(), raising=False)
     monkeypatch.setenv(address_canon.ADDRESS_ZIP_RESTORE_SHARDS_ENV, "-1")
     with pytest.raises(ValueError, match="positive integer"):
-        await address_canon.restore_missing_zip_from_tiger_zcta(
-            "stage", {"zip": "postal_code"}, schema="mrf"
-        )
+        await address_canon.restore_missing_zip_from_tiger_zcta("stage", {"zip": "postal_code"}, schema="mrf")
 
 
 def test_zip_restore_sql_scopes_keyed_rows_and_multiple_shards():
@@ -172,9 +152,7 @@ async def test_rust_version_and_materializer_failures_fall_closed(monkeypatch, t
 
     monkeypatch.setattr(address_canon, "_ptg2_rust_scanner_binary", Mock(return_value=None))
     with pytest.raises(FileNotFoundError, match="was not found"):
-        await address_canon._run_rust_address_canonicalizer(
-            tmp_path / "input", tmp_path / "output"
-        )
+        await address_canon._run_rust_address_canonicalizer(tmp_path / "input", tmp_path / "output")
 
     with pytest.raises(RuntimeError, match="canonicalizer failed"):
         await address_canon._run_rust_address_canonicalizer(
@@ -206,9 +184,7 @@ async def test_rust_version_mismatch_and_missing_copy_support_fall_back(monkeypa
         AsyncMock(return_value=True),
     )
     raw_connection = SimpleNamespace(driver_connection=SimpleNamespace())
-    connection = SimpleNamespace(
-        get_raw_connection=AsyncMock(return_value=raw_connection)
-    )
+    connection = SimpleNamespace(get_raw_connection=AsyncMock(return_value=raw_connection))
     session = SimpleNamespace(connection=AsyncMock(return_value=connection))
 
     assert not await address_canon._has_rust_materialized_keys(

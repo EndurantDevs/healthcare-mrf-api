@@ -89,7 +89,7 @@ def _build_batch_filter_options(
     address_key: str | None = None,
     address_site_key: str | None = None,
 ) -> BatchAddressFilterOptions | None:
-    if not minimum and not min_score:
+    if not minimum and not min_score and not address_key:
         return None
     score_filter = (
         AddressScoreFilterOptions(min_address_score=min_score, is_explicit=is_score_explicit, is_strict=is_strict_score)
@@ -99,7 +99,7 @@ def _build_batch_filter_options(
     return BatchAddressFilterOptions(
         min_address_sources=minimum,
         source_members=member_npis,
-        address_key=address_key if minimum else None,
+        address_key=address_key,
         address_site_key=address_site_key if minimum else None,
         score_filter=score_filter,
     )
@@ -158,7 +158,9 @@ async def rank_batch_addresses(
             )
             if npi._is_public_street_level_address(address)
         ]
-        ranked_addresses = npi._rank_provider_locations(npi._dedupe_addresses_by_key(addresses))
+        ranked_addresses = npi._rank_provider_locations(
+            npi._dedupe_addresses_by_key(addresses, subsume_bare_premise=not bool(options.address_key))
+        )
         ranked_addresses_by_npi[provider_npi] = ranked_addresses
     return ranked_addresses_by_npi
 
@@ -459,7 +461,10 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
     )
     addresses_by_npi = {
         identity: npi._rank_provider_locations(
-            npi._dedupe_addresses_by_key(list(base.get(identity, ())) + list(overlays.get(identity, ())))
+            npi._dedupe_addresses_by_key(
+                list(base.get(identity, ())) + list(overlays.get(identity, ())),
+                subsume_bare_premise=not bool(native_args.get("address_key")),
+            )
         )
         for identity in npis
     }

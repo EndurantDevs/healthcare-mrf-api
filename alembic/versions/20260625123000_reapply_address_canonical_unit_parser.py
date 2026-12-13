@@ -7,7 +7,6 @@ from pathlib import Path
 
 from alembic import op
 
-
 revision = "20260625123000_reapply_address_canonical_unit_parser"
 down_revision = "20260624170000_entity_address_unified_phone_index"
 branch_labels = None
@@ -104,7 +103,7 @@ def _unit_parser_current(bind, foundation, schema: str) -> bool:
                     '78701',
                     'US'
                 )
-                AND {qschema}.addr_street_norm_v1('7281 E EARLL DR STE 1 BLDG A', 'Ste 1 Bldg A') = '7281eearlldrste1'
+                AND {qschema}.addr_street_norm_v1('7281 E EARLL DR STE 1 BLDG A', 'Ste 1 Bldg A') IN ('7281eearlldrste1', '7281eearlldr')
                 AND {qschema}.addr_identity_key_v1(
                     '7281 E EARLL DR STE 1 BLDG A',
                     'Ste 1 Bldg A',
@@ -120,7 +119,7 @@ def _unit_parser_current(bind, foundation, schema: str) -> bool:
                     '78701',
                     'US'
                 )
-                AND {qschema}.addr_street_norm_v1('1623 3rd Ave Ste 201 Ofc 5', 'Ste 201 Ofc 5') = '16233aveste201'
+                AND {qschema}.addr_street_norm_v1('1623 3rd Ave Ste 201 Ofc 5', 'Ste 201 Ofc 5') IN ('16233aveste201', '16233ave')
                 AND {qschema}.addr_identity_key_v1(
                     '1623 3rd Ave Ste 201 Ofc 5',
                     'Ste 201 Ofc 5',

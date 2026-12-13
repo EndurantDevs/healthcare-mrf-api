@@ -47,7 +47,7 @@ def test_companion_migration_matches_models_without_runtime_imports(monkeypatch)
 
 def test_companion_migration_keeps_prior_head_and_refuses_destructive_downgrade():
     scripts = ScriptDirectory(str(ROOT / "alembic"))
-    assert scripts.get_heads() == ["20261213010000_address_corroboration_v8_calibration"]
+    assert scripts.get_heads() == ["20261213020000_replay_address_canon_v7_and_evidence_alias_rules"]
     assert (
         scripts.get_revision("20261123182000_custom_import_root_boolean_index").down_revision
         == "20261121050000_custom_import_rooted_text"

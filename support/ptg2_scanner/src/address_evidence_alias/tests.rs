@@ -259,7 +259,7 @@ fn native_matcher_covers_the_five_reviewed_exact_rules() {
             "candidate_confirmed_bare_unit",
         ),
         (
-            "3009 North Ballas Road Suite: 141A",
+            "3009 North Ballas Road Suite:: 141A",
             None,
             "3009 N Ballas Rd",
             Some("Ste 141A"),
@@ -273,11 +273,25 @@ fn native_matcher_covers_the_five_reviewed_exact_rules() {
             "candidate_confirmed_spaced_unit",
         ),
         (
+            "100 Main St",
+            Some("Unit 200"),
+            "100 Main St",
+            Some("Ste 200"),
+            "unit_designator_synonym",
+        ),
+        (
             "902 7th Street North",
             Some("Suite 4"),
             "902 N 7TH ST",
             Some("Ste 4"),
             "direction_relocation",
+        ),
+        (
+            "10 Main St",
+            Some("Ste 4"),
+            "10 N Main St",
+            Some("Ste 4"),
+            "missing_directional",
         ),
         (
             "15101 Glenwood",
@@ -294,12 +308,17 @@ fn native_matcher_covers_the_five_reviewed_exact_rules() {
     }
     assert_eq!(
         match_pair(
-            &row("3009 North Ballas Road", Some("Suite: 141A"), 1),
+            &row("3009 North Ballas Road", Some("Suite:: 141A"), 1),
             &row("3009 N Ballas Rd", Some("Ste 141A"), 6),
         )
         .unwrap()
         .rule,
         "unit_designator_punctuation"
+    );
+    // Single colon is directly unified by Canon V7 so source and target share an address_key.
+    assert_eq!(
+        row("3009 North Ballas Road Suite: 141A", None, 1).key,
+        row("3009 N Ballas Rd", Some("Ste 141A"), 6).key
     );
 }
 
@@ -311,8 +330,38 @@ fn native_matcher_preserves_route_and_unit_negatives() {
     )
     .is_none());
     assert!(match_pair(
+        &row("1200 Farm To Market Road 500", None, 1),
+        &row("1200 Farm To Market Road", Some("Suite 500"), 6),
+    )
+    .is_none());
+    assert!(match_pair(
+        &row("300 Country Rd 12a", None, 1),
+        &row("300 Country Rd", Some("Suite 12a"), 6),
+    )
+    .is_none());
+    assert!(match_pair(
         &row("902 7th Street North", Some("Suite 4"), 1),
         &row("902 N 7TH ST", Some("Ste 5"), 6),
+    )
+    .is_none());
+    // Asymmetric unit synonym rank: ste cannot map to unit, and bldg is not a synonym.
+    assert!(match_pair(
+        &row("100 Main St", Some("Ste 200"), 1),
+        &row("100 Main St", Some("Unit 200"), 6),
+    )
+    .is_none());
+    assert!(match_pair(
+        &row("100 Main St", Some("Bldg 200"), 1),
+        &row("100 Main St", Some("Ste 200"), 6),
+    )
+    .is_none());
+    // Asymmetric and numeric-house guards on missing_directional.
+    assert!(match_pair(&row("10 N Main St", None, 1), &row("10 Main St", None, 6),).is_none());
+    assert!(match_pair(&row("Main St", None, 1), &row("N Main St", None, 6),).is_none());
+    assert!(match_pair(&row("1st Ave", None, 1), &row("N 1st Ave", None, 6),).is_none());
+    assert!(match_pair(
+        &row("10 Main St", Some("Unit 200"), 1),
+        &row("10 N Main St", Some("Ste 200"), 6),
     )
     .is_none());
 }

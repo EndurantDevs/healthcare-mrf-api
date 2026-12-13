@@ -11,10 +11,8 @@ import os
 import re
 
 from alembic import op
-
 from process.ext.address_format import ADDRESS_UNIT_PREFIX_DISPLAY
 from process.ext.address_pub28 import PUB28_UNIT_DESIGNATOR_MAP
-
 
 revision = "20260815010000_address_formatted_display_v2"
 down_revision = "20260814010000_fhir_formulary_uhc_selected_receipt"
@@ -50,18 +48,14 @@ def _q(identifier: str) -> str:
 
 
 def _humanize_component_function_sql(schema: str) -> str:
-    function = f"{_q(schema)}.{_q('addr_humanize_component_v2')}"
-    unit_normalizer = f"{_q(schema)}.{_q('addr_unit_norm_v1')}"
-    unit_stripper = f"{_q(schema)}.{_q('addr_strip_duplicate_tail_unit_v1')}"
-    street_suffix_normalizer = (
-        f"{_q(schema)}.{_q('addr_street_suffix_token_v1')}"
-    )
-    translated_spaces = " || ".join(
-        f"chr({codepoint})" for codepoint in _DISPLAY_SPACE_CODEPOINTS
-    )
+    qschema = _q(schema)
+    function = f"{qschema}.{_q('addr_humanize_component_v2')}"
+    unit_normalizer = f"{qschema}.{_q('addr_unit_norm_v1')}"
+    unit_stripper = f"{qschema}.{_q('addr_strip_duplicate_tail_unit_v1')}"
+    street_suffix_normalizer = f"{qschema}.{_q('addr_street_suffix_token_v1')}"
+    translated_spaces = " || ".join(f"chr({codepoint})" for codepoint in _DISPLAY_SPACE_CODEPOINTS)
     unit_designators = "|".join(
-        re.escape(value).replace("'", "''")
-        for value in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
+        re.escape(value).replace("'", "''") for value in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
     )
     ambiguous_unit_designators = "|".join(
         re.escape(value).replace("'", "''")
@@ -110,6 +104,8 @@ def _humanize_component_function_sql(schema: str) -> str:
         rendered_token text;
         rendered text;
         unit_norm text;
+        tail_candidate text;
+        floor_tail_match text[];
         unit_prefix text;
         unit_value text;
         unit_source_value text;
@@ -164,8 +160,28 @@ def _humanize_component_function_sql(schema: str) -> str:
                     '\\1\\2 \\3',
                     'gi'
                 );
-                unit_norm := CASE component_kind
-                    WHEN 'line1' THEN {unit_normalizer}(parse_value, NULL::text)
+                floor_tail_match := regexp_match(
+                    parse_value,
+                    '((^|[[:space:],])([A-Za-z0-9]+)[[:space:]]+(floor|flr|fl)[.]?[.,;:]*[[:space:]]*)$',
+                    'i'
+                );
+                IF floor_tail_match IS NOT NULL THEN
+                    tail_candidate := btrim(floor_tail_match[1], E' \t\n\r,');
+                ELSE
+                    unit_match := regexp_match(
+                        parse_value,
+                        '((^|[[:space:],])({unit_designators})[.]?[[:space:]]*(#[[:space:]]*)?(([A-Za-z0-9][A-Za-z0-9-]*)([[:space:]]+[A-Za-z0-9])?)?[.,;:]*[[:space:]]*)$',
+                        'i'
+                    );
+                    IF unit_match IS NOT NULL THEN
+                        tail_candidate := btrim(unit_match[1], E' \t\n\r,');
+                    ELSE
+                        tail_candidate := NULL;
+                    END IF;
+                END IF;
+                unit_norm := CASE
+                    WHEN tail_candidate IS NOT NULL THEN {unit_normalizer}(NULL::text, tail_candidate)
+                    WHEN component_kind = 'line1' THEN {unit_normalizer}(parse_value, NULL::text)
                     ELSE {unit_normalizer}(NULL::text, parse_value)
                 END;
                 unit_prefix := CASE
@@ -414,6 +430,7 @@ def _humanize_component_function_sql(schema: str) -> str:
                         WHEN 'RD' THEN 'Road'
                         WHEN 'ROAD' THEN 'Road'
                         WHEN 'ROUTE' THEN 'Route'
+                        WHEN 'RT' THEN 'Route'
                         WHEN 'RTE' THEN 'Route'
                         WHEN 'SQ' THEN 'Square'
                         WHEN 'SQR' THEN 'Square'
@@ -519,9 +536,7 @@ def _formatted_address_function_sql(schema: str) -> str:
     function = f"{_q(schema)}.{_q('addr_formatted_address_v2')}"
     street_normalizer = f"{_q(schema)}.{_q('addr_street_norm_v1')}"
     unit_normalizer = f"{_q(schema)}.{_q('addr_unit_norm_v1')}"
-    translated_spaces = " || ".join(
-        f"chr({codepoint})" for codepoint in _DISPLAY_SPACE_CODEPOINTS
-    )
+    translated_spaces = " || ".join(f"chr({codepoint})" for codepoint in _DISPLAY_SPACE_CODEPOINTS)
     return f"""
     CREATE OR REPLACE FUNCTION {function}(
         first_line text,
@@ -656,12 +671,6 @@ def upgrade() -> None:
 def downgrade() -> None:
     schema = _schema()
     op.execute(
-        f"DROP FUNCTION IF EXISTS "
-        f"{_q(schema)}.{_q('addr_formatted_address_v2')}"
-        f"(text, text, text, text, text, text);"
+        f"DROP FUNCTION IF EXISTS {_q(schema)}.{_q('addr_formatted_address_v2')}(text, text, text, text, text, text);"
     )
-    op.execute(
-        f"DROP FUNCTION IF EXISTS "
-        f"{_q(schema)}.{_q('addr_humanize_component_v2')}"
-        f"(text, text, boolean);"
-    )
+    op.execute(f"DROP FUNCTION IF EXISTS {_q(schema)}.{_q('addr_humanize_component_v2')}(text, text, boolean);")

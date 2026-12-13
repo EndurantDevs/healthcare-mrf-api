@@ -38,6 +38,8 @@ _ARCHIVE_CASE_BY_NAME = {
     "route_target": ("123 US Highway", "Suite 64", "75002", 6),
     "missing_direction_source": ("10 Main St", None, "75003", 1),
     "missing_direction_target": ("10 N Main St", None, "75003", 6),
+    "reverse_direction_source": ("11 N Oak St", None, "75011", 1),
+    "reverse_direction_target": ("11 Oak St", None, "75011", 6),
     "ambiguous_source": ("20 Main", None, "75004", 1),
     "ambiguous_street_target": ("20 Main St", None, "75004", 6),
     "ambiguous_road_target": ("20 Main Rd", None, "75004", 6),
@@ -58,8 +60,7 @@ _ARCHIVE_CASE_BY_NAME = {
 
 async def _corrupt_probe_rows(schema, key_by_case) -> None:
     await db.status(
-        f"UPDATE {schema}.address_archive_v2 SET zip5 = '99999' "
-        "WHERE address_key = CAST(:address_key AS uuid);",
+        f"UPDATE {schema}.address_archive_v2 SET zip5 = '99999' WHERE address_key = CAST(:address_key AS uuid);",
         address_key=key_by_case["ambiguous_road_target"],
     )
     await db.status(
@@ -80,17 +81,14 @@ async def _corrupt_probe_rows(schema, key_by_case) -> None:
         address_keys=[key_by_case["drift_source"], key_by_case["drift_target"]],
     )
     await db.status(
-        f"UPDATE {schema}.address_archive_v2 SET zip5 = '75008' "
-        "WHERE address_key = CAST(:address_key AS uuid);",
+        f"UPDATE {schema}.address_archive_v2 SET zip5 = '75008' WHERE address_key = CAST(:address_key AS uuid);",
         address_key=key_by_case["cross_zip_target"],
     )
 
 
 async def _seed_archive_matrix(schema):
     key_by_case = {}
-    for case_name, (first_line, second_line, postal_code, source_bits) in (
-        _ARCHIVE_CASE_BY_NAME.items()
-    ):
+    for case_name, (first_line, second_line, postal_code, source_bits) in _ARCHIVE_CASE_BY_NAME.items():
         key_by_case[case_name] = await _insert_archive_address(
             schema,
             first_line=first_line,
@@ -107,6 +105,7 @@ async def _seed_visible_matrix(schema, key_by_case) -> None:
         ("positive_source", "positive_target"),
         ("route_source", "route_target"),
         ("missing_direction_source", "missing_direction_target"),
+        ("reverse_direction_source", "reverse_direction_target"),
         ("ambiguous_source", "ambiguous_street_target", "ambiguous_road_target"),
         ("conflict_source", "conflict_target", "conflicting_direction"),
     )
@@ -185,7 +184,7 @@ async def _shadow_and_assert_matrix(schema, key_by_case):
         schema=schema,
         alias_kind=_ALIAS_KIND,
     )
-    assert (shadow.eligible, shadow.ambiguous) == (1, 3)
+    assert (shadow.eligible, shadow.ambiguous) == (2, 3)
     assert shadow.candidate_digest
     candidate_record = await _candidate_record(
         schema,
@@ -201,20 +200,35 @@ async def _shadow_and_assert_matrix(schema, key_by_case):
         "evidence_npi": 1234567893,
         "evidence_npi_count": 1,
     }
-    for case_name in ("ambiguous_source", "archive_ambiguous_source"):
-        assert await _candidate_count(
-            schema, shadow.run_id, key_by_case[case_name]
-        ) == 2
-    assert await _candidate_row_count(
+    missing_dir_record = await _candidate_record(
         schema,
         shadow.run_id,
-        [key_by_case["conflict_source"]],
-    ) == 1
+        key_by_case["missing_direction_source"],
+    )
+    assert dict(missing_dir_record._mapping) == {
+        "source_address_key": key_by_case["missing_direction_source"],
+        "target_address_key": key_by_case["missing_direction_target"],
+        "decision": "eligible",
+        "match_rule": "missing_directional",
+        "match_classification": "exact",
+        "evidence_npi": 1234567893,
+        "evidence_npi_count": 1,
+    }
+    for case_name in ("ambiguous_source", "archive_ambiguous_source"):
+        assert await _candidate_count(schema, shadow.run_id, key_by_case[case_name]) == 2
+    assert (
+        await _candidate_row_count(
+            schema,
+            shadow.run_id,
+            [key_by_case["conflict_source"]],
+        )
+        == 1
+    )
     excluded_keys = [
         key_by_case[case_name]
         for case_name in (
             "route_source",
-            "missing_direction_source",
+            "reverse_direction_source",
             "different_npi_source",
         )
     ]
@@ -231,18 +245,22 @@ async def _apply_and_assert_alias(schema, key_by_case, shadow) -> None:
         expected_candidate_sha256=shadow.candidate_digest,
         reviewed_by="ci-reviewer",
     )
-    assert applied.promoted == 1
-    alias_record = await db.first(
+    assert applied.promoted == 2
+    alias_records = await db.all(
         f"""
         SELECT source_address_key::text, target_address_key::text, alias_kind
         FROM {schema}.address_alias_v1
-        WHERE revoked_at IS NULL;
+        WHERE revoked_at IS NULL
+        ORDER BY source_address_key;
         """
     )
-    assert dict(alias_record._mapping) == {
-        "source_address_key": key_by_case["positive_source"],
-        "target_address_key": key_by_case["positive_target"],
-        "alias_kind": _ALIAS_KIND,
+    assert {(row.source_address_key, row.target_address_key, row.alias_kind) for row in alias_records} == {
+        (key_by_case["positive_source"], key_by_case["positive_target"], _ALIAS_KIND),
+        (
+            key_by_case["missing_direction_source"],
+            key_by_case["missing_direction_target"],
+            _ALIAS_KIND,
+        ),
     }
 
 
@@ -323,11 +341,7 @@ async def _assert_alias_projection(schema, key_by_case) -> dict[str, object]:
     assert source_provenance.strict_source_bits & 8
     assert target_provenance.source_bits & 8
     assert target_provenance.strict_source_bits == 6
-    materializer = (
-        "rust"
-        if resolve_stats.reason_buckets["canonical_materializer_rust"]
-        else "sql"
-    )
+    materializer = "rust" if resolve_stats.reason_buckets["canonical_materializer_rust"] else "sql"
     return {
         "identity_rows": [tuple(archive_record) for archive_record in identity_rows_after],
         "source_provenance": tuple(source_provenance),
@@ -369,10 +383,16 @@ async def _revoke_and_assert_alias(schema, key_by_case, shadow) -> None:
         alias_kind=_ALIAS_KIND,
     )
     assert (revoked.alias_kind, revoked.generation) == (_ALIAS_KIND, 3)
-    assert await db.scalar(
-        f"SELECT count(*) FROM {schema}.address_alias_v1 "
-        "WHERE revoked_at IS NULL;"
-    ) == 0
+    assert await db.scalar(f"SELECT count(*) FROM {schema}.address_alias_v1 WHERE revoked_at IS NULL;") == 1
+    await revoke_numeric_grid_alias(
+        source_address_key=key_by_case["missing_direction_source"],
+        expected_target_address_key=key_by_case["missing_direction_target"],
+        reason="reversible missing direction probe",
+        reviewed_by="ci-reviewer",
+        schema=schema,
+        alias_kind=_ALIAS_KIND,
+    )
+    assert await db.scalar(f"SELECT count(*) FROM {schema}.address_alias_v1 WHERE revoked_at IS NULL;") == 0
     with pytest.raises(RuntimeError, match="reviewed shadow contains a revoked alias"):
         await run_numeric_grid_alias(
             mode="apply",
@@ -399,12 +419,8 @@ async def _assert_revoked_projection(schema, key_by_case) -> None:
 
 
 async def _materialize_evidence_alias_parity_case(monkeypatch, connection, materializer, schema):
-    monkeypatch.setenv(
-        "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE", str(materializer == "rust").lower()
-    )
-    monkeypatch.setenv(
-        "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR", tempfile.gettempdir()
-    )
+    monkeypatch.setenv("HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE", str(materializer == "rust").lower())
+    monkeypatch.setenv("HLTHPRT_ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR", tempfile.gettempdir())
     await _create_alias_probe_schema(connection, schema, "evidence")
     key_by_case = await _seed_archive_matrix(schema)
     await _seed_visible_matrix(schema, key_by_case)
@@ -488,9 +504,7 @@ async def test_evidence_alias_rust_materialization_matches_sql(monkeypatch):
             "insufficient_provenance",
             "sample_rows",
         ):
-            assert getattr(shadow_by_materializer["rust"], field) == getattr(
-                shadow_by_materializer["sql"], field
-            )
+            assert getattr(shadow_by_materializer["rust"], field) == getattr(shadow_by_materializer["sql"], field)
         for projection in projection_by_materializer.values():
             projection.pop("materializer")
         assert projection_by_materializer["rust"] == projection_by_materializer["sql"]

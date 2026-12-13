@@ -74,19 +74,19 @@ def test_bare_number_before_name_shares_the_labelled_premise():
         ("1505 Winding Way", "Dr", "1505windingwaydr", ""),
         ("1 Medical", "Center Dr", "1medicalctrdr", ""),
         ("100 Ranch Rd", "2222 Suite 100", "100rnchrd2222", "ste100"),
-        ("7202 E. Example Dr", "Bldg. 1 Suite B", "7202eexampledrbldg1", "steb"),
+        ("7202 E. Example Dr", "Bldg. 1 Suite B", "7202eexampledr", "bldg1steb"),
         ("100 County Rd", "12", "100countyrd12", ""),
         ("250 E Example", "2304 Abcd Wmn Hosp", "250eexample2304abcdwmnhosp", ""),
         ("One Campus Center Blvd", "100 Main St", "onecampusctrblvd100mainst", ""),
         ("Urb Las Lomas", "123 Calle 5", "urblaslomas123calle5", ""),
         ("123 Main St", "A", "123mainsta", ""),
         ("550 E 1400 N", "B", "550e1400nb", ""),
-        ("123 Main St Ste 200", "Suite", "123mainstste200suite", ""),
+        ("123 Main St Ste 200", "Suite", "123mainst", "ste200"),
         # Without a street type on line 1, the words may be the rest of the street name.
         ("123 Martin", "Luther King Jr", "123martinlutherkingjr", ""),
         # Unit text the rule cannot read is not a name: the line stays as written.
         ("100 Main St", "Studio 3", "100mainststudio3", ""),
-        ("100 Main St", "Example Clinic Bldg C", "100mainstexampleclinic", "bldgc"),
+        ("100 Main St", "Example Clinic Bldg C", "100mainst", "bldgc"),
         ("100 Main St", "Suite 12 140", "100mainstsuite12140", ""),
         # The first word of a street is its name, never its type.
         ("100 Lake", "Michigan Drive", "100lkmichigandr", ""),
@@ -111,6 +111,22 @@ def test_replay_address_canon_v6_migration_metadata_and_no_new_functions():
     spec.loader.exec_module(module)
     assert module.revision == "20261211090000_replay_address_canon_v6_functions"
     assert module.down_revision == "20261210040000_catalog_writer_generation"
+    assert "CREATE FUNCTION" not in migration_path.read_text(encoding="utf-8").upper()
+    foundation_sql = (versions / "20260611100000_address_canonical_foundation.py").read_text(encoding="utf-8")
+    assert foundation_sql.count("CREATE OR REPLACE FUNCTION") == 30
+
+
+def test_replay_address_canon_v7_migration_metadata_and_no_new_functions():
+    import importlib.util
+    from pathlib import Path
+
+    versions = Path(__file__).resolve().parent.parent / "alembic" / "versions"
+    migration_path = versions / "20261213020000_replay_address_canon_v7_and_evidence_alias_rules.py"
+    spec = importlib.util.spec_from_file_location("_replay_v7_canon", migration_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.revision == "20261213020000_replay_address_canon_v7_and_evidence_alias_rules"
     assert "CREATE FUNCTION" not in migration_path.read_text(encoding="utf-8").upper()
     foundation_sql = (versions / "20260611100000_address_canonical_foundation.py").read_text(encoding="utf-8")
     assert foundation_sql.count("CREATE OR REPLACE FUNCTION") == 30

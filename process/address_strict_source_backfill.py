@@ -68,6 +68,8 @@ class _BackfillExecution:
     timeout: str
     shadow_by_field: dict[str, Any]
     run_id: str
+    alias_kind: str = address_alias_sql.NUMERIC_GRID_ALIAS_KIND
+    ruleset_version: int = address_alias_sql.NUMERIC_GRID_ALIAS_RULESET_VERSION
     archive: str = ""
     generation: int = 0
     target_count: int = 0
@@ -79,10 +81,13 @@ class _BackfillExecution:
     missing_relations: list[str] = field(default_factory=list)
 
 
+MAX_STRICT_SOURCE_BACKFILL_TARGETS = 250_000
+
+
 def _target_limit(value: int) -> int:
     limit = int(value)
-    if limit < 1 or limit > 10_000:
-        raise ValueError("max_targets must be between 1 and 10000")
+    if limit < 1 or limit > MAX_STRICT_SOURCE_BACKFILL_TARGETS:
+        raise ValueError(f"max_targets must be between 1 and {MAX_STRICT_SOURCE_BACKFILL_TARGETS}")
     return limit
 
 
@@ -111,18 +116,13 @@ async def _assert_address_key_index(
     has_index = bool(
         (
             await session.execute(
-                text(
-                    address_strict_source_backfill_sql.address_key_index_exists_sql()
-                ),
+                text(address_strict_source_backfill_sql.address_key_index_exists_sql()),
                 {"schema_name": schema, "table_name": table},
             )
         ).scalar()
     )
     if not has_index:
-        raise RuntimeError(
-            f"strict source backfill requires a valid leading address_key index: "
-            f"{schema}.{table}"
-        )
+        raise RuntimeError(f"strict source backfill requires a valid leading address_key index: {schema}.{table}")
 
 
 class _StrictSourceBackfillRunner:
@@ -145,23 +145,22 @@ class _StrictSourceBackfillRunner:
             raise
 
     async def _prepare_execution(self) -> _BackfillExecution:
-        schema = (
-            self.request.schema
-            or os.getenv("HLTHPRT_DB_SCHEMA")
-            or os.getenv("DB_SCHEMA")
-            or "mrf"
-        )
+        schema = self.request.schema or os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf"
         shadow_run_id = str(self.request.alias_run_id or "").strip()
         try:
             uuid.UUID(shadow_run_id)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             raise ValueError("backfill requires a valid alias_run_id") from None
         reviewed_digest = _reviewed_digest(self.request.expected_candidate_sha256)
         shadow_by_field = await _load_reviewed_shadow(
             schema=schema,
             shadow_run_id=shadow_run_id,
             expected_digest=reviewed_digest,
+            alias_kind=None,
+            ruleset_version=None,
         )
+        alias_kind = str(shadow_by_field.get("alias_kind") or address_alias_sql.NUMERIC_GRID_ALIAS_KIND)
+        ruleset_version = int(shadow_by_field.get("ruleset_version") or address_alias_sql.alias_ruleset(alias_kind))
         return _BackfillExecution(
             request=self.request,
             schema=schema,
@@ -172,6 +171,8 @@ class _StrictSourceBackfillRunner:
             timeout=_statement_timeout(self.request.timeout),
             shadow_by_field=shadow_by_field,
             run_id=str(uuid.uuid4()),
+            alias_kind=alias_kind,
+            ruleset_version=ruleset_version,
         )
 
     async def _insert_execution_run(self) -> None:
@@ -186,10 +187,8 @@ class _StrictSourceBackfillRunner:
                 "shadow_run_id": execution.shadow_run_id,
                 "reviewed_digest": execution.reviewed_digest,
                 "reviewed_by": execution.reviewer,
-                "alias_kind": address_alias_sql.NUMERIC_GRID_ALIAS_KIND,
-                "ruleset_version": (
-                    address_alias_sql.NUMERIC_GRID_ALIAS_RULESET_VERSION
-                ),
+                "alias_kind": execution.alias_kind,
+                "ruleset_version": execution.ruleset_version,
             },
         )
 
@@ -204,9 +203,7 @@ class _StrictSourceBackfillRunner:
         execution = self._required_execution()
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"))
         await session.execute(text(f"SET LOCAL lock_timeout = '{execution.timeout}';"))
-        await session.execute(
-            text(f"SET LOCAL statement_timeout = '{execution.timeout}';")
-        )
+        await session.execute(text(f"SET LOCAL statement_timeout = '{execution.timeout}';"))
         archive_name = archive_table_name()
         execution.archive = _relation(execution.schema, archive_name)
         await session.execute(
@@ -220,13 +217,7 @@ class _StrictSourceBackfillRunner:
             },
         )
         await session.execute(text(address_alias_sql.alias_advisory_xact_lock_sql()))
-        await session.execute(
-            text(
-                address_strict_source_backfill_sql.lock_candidates_sql(
-                    schema=execution.schema
-                )
-            )
-        )
+        await session.execute(text(address_strict_source_backfill_sql.lock_candidates_sql(schema=execution.schema)))
         _, _, execution.generation = await _alias_state(
             session,
             schema=execution.schema,
@@ -254,26 +245,18 @@ class _StrictSourceBackfillRunner:
             or shadow_record.status != "sealed"
             or shadow_record.candidate_digest != execution.reviewed_digest
         ):
-            raise RuntimeError(
-                "reviewed shadow changed before strict evidence backfill"
-            )
+            raise RuntimeError("reviewed shadow changed before strict evidence backfill")
         await session.execute(
-            text(
-                address_strict_source_backfill_sql.create_reviewed_candidates_sql(
-                    schema=execution.schema
-                )
-            ),
+            text(address_strict_source_backfill_sql.create_reviewed_candidates_sql(schema=execution.schema)),
             {"shadow_run_id": execution.shadow_run_id},
         )
         candidate_records = (
             await session.execute(
-                text(address_strict_source_backfill_sql.reviewed_candidate_rows_sql())
+                text(address_strict_source_backfill_sql.reviewed_candidate_rows_sql(alias_kind=execution.alias_kind))
             )
         ).all()
         if _candidate_digest(candidate_records) != execution.reviewed_digest:
-            raise RuntimeError(
-                "reviewed shadow candidate rows no longer match the sealed digest"
-            )
+            raise RuntimeError("reviewed shadow candidate rows no longer match the sealed digest")
         await self._reject_drifted_targets(session)
 
     async def _reject_drifted_targets(self, session: Any) -> None:
@@ -281,42 +264,21 @@ class _StrictSourceBackfillRunner:
         drifted_target_count = int(
             (
                 await session.execute(
-                    text(
-                        address_strict_source_backfill_sql.drifted_target_count_sql(
-                            archive=execution.archive
-                        )
-                    )
+                    text(address_strict_source_backfill_sql.drifted_target_count_sql(archive=execution.archive))
                 )
             ).scalar()
             or 0
         )
         if drifted_target_count:
-            raise RuntimeError(
-                "reviewed shadow target identity or merge state changed; run a new shadow"
-            )
+            raise RuntimeError("reviewed shadow target identity or merge state changed; run a new shadow")
 
     async def _materialize_targets(self, session: Any) -> None:
         execution = self._required_execution()
-        await session.execute(
-            text(
-                address_strict_source_backfill_sql.create_targets_sql(
-                    archive=execution.archive
-                )
-            )
-        )
-        await session.execute(
-            text(address_strict_source_backfill_sql.create_target_index_sql())
-        )
-        await session.execute(
-            text(address_strict_source_backfill_sql.analyze_targets_sql())
-        )
+        await session.execute(text(address_strict_source_backfill_sql.create_targets_sql(archive=execution.archive)))
+        await session.execute(text(address_strict_source_backfill_sql.create_target_index_sql()))
+        await session.execute(text(address_strict_source_backfill_sql.analyze_targets_sql()))
         execution.target_count = int(
-            (
-                await session.execute(
-                    text(address_strict_source_backfill_sql.target_count_sql())
-                )
-            ).scalar()
-            or 0
+            (await session.execute(text(address_strict_source_backfill_sql.target_count_sql()))).scalar() or 0
         )
         if execution.target_count > execution.target_limit:
             raise RuntimeError(
@@ -327,9 +289,7 @@ class _StrictSourceBackfillRunner:
 
     async def _collect_source_evidence(self, session: Any) -> None:
         execution = self._required_execution()
-        await session.execute(
-            text(address_strict_source_backfill_sql.create_evidence_sql())
-        )
+        await session.execute(text(address_strict_source_backfill_sql.create_evidence_sql()))
         for projection in address_strict_source_backfill_sql.SOURCE_PROJECTIONS:
             if not await _has_relation(
                 session,
@@ -356,11 +316,7 @@ class _StrictSourceBackfillRunner:
 
     async def _read_and_apply_evidence(self, session: Any) -> None:
         execution = self._required_execution()
-        evidence_records = (
-            await session.execute(
-                text(address_strict_source_backfill_sql.evidence_rows_sql())
-            )
-        ).all()
+        evidence_records = (await session.execute(text(address_strict_source_backfill_sql.evidence_rows_sql()))).all()
         execution.evidence_digest = _candidate_digest(evidence_records)
         execution.evidence_target_count = await self._scalar_count(
             session,
@@ -370,20 +326,13 @@ class _StrictSourceBackfillRunner:
             session,
             address_strict_source_backfill_sql.evidence_pair_count_sql(),
         )
-        metric_records = (
-            await session.execute(
-                text(address_strict_source_backfill_sql.evidence_metrics_sql())
-            )
-        ).all()
+        metric_records = (await session.execute(text(address_strict_source_backfill_sql.evidence_metrics_sql()))).all()
         execution.target_count_by_source = {
-            str(metric_record.source_name): int(metric_record.target_count or 0)
-            for metric_record in metric_records
+            str(metric_record.source_name): int(metric_record.target_count or 0) for metric_record in metric_records
         }
         execution.updated_target_count = await self._scalar_count(
             session,
-            address_strict_source_backfill_sql.apply_evidence_sql(
-                archive=execution.archive
-            ),
+            address_strict_source_backfill_sql.apply_evidence_sql(archive=execution.archive),
         )
 
     async def _seal_run(self, session: Any) -> None:
