@@ -464,6 +464,26 @@ fn unit_source(value: &str) -> Option<UnitSource<'_>> {
             while bytes.get(next) == Some(&b' ') {
                 next += 1;
             }
+            if end > begin && matches!(bytes.get(next), Some(b'/' | b'&')) {
+                next += 1;
+                while bytes.get(next) == Some(&b' ') {
+                    next += 1;
+                }
+                let right = next;
+                while bytes
+                    .get(next)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+                {
+                    next += 1;
+                }
+                if next == right {
+                    continue;
+                }
+                end = next;
+                while bytes.get(next) == Some(&b' ') {
+                    next += 1;
+                }
+            }
             if next > end && bytes.get(next).is_some_and(u8::is_ascii_alphanumeric) {
                 next += 1;
                 end = next;
@@ -522,6 +542,9 @@ fn tail_unit_display(value: &str, line_one: bool) -> Option<(Option<String>, Str
         .find(|prefix| normalized.starts_with(prefix.as_str()))?;
     let raw_value = &normalized[prefix.len()..];
     let source = unit_source(&parse_value);
+    if source.is_none() && padded[start..].contains(['/', '&']) {
+        return None;
+    }
     if raw_value.bytes().all(|byte| byte.is_ascii_alphabetic())
         && !raw_value.is_empty()
         && source
@@ -638,7 +661,30 @@ fn component(value: Option<&str>, kind: &str, us_style: bool) -> Option<String> 
     Some(render_text(&cleaned, kind, us_style))
 }
 
-fn same_canonical_unit(first: Option<&str>, second: Option<&str>) -> bool {
+fn same_display_unit(one: &str, two: &str, first: Option<&str>, second: Option<&str>) -> bool {
+    let units = one.split_once(", ").map_or(one, |(_, units)| units);
+    if units.contains(['/', '&']) || two.contains(['/', '&']) {
+        if let (Some(a), Some(b)) = (first, second)
+            && a.trim().eq_ignore_ascii_case(b.trim())
+        {
+            return true;
+        }
+        let compact = |text: &str| {
+            text.to_ascii_lowercase()
+                .replace(" /", "/")
+                .replace("/ ", "/")
+                .replace(" &", "&")
+                .replace("& ", "&")
+        };
+        return format!(", {}, ", compact(one)).contains(&format!(", {}, ", compact(two)));
+    }
+    if one.len().checked_sub(two.len()).is_some_and(|start| {
+        start > 0
+            && one[start..].eq_ignore_ascii_case(two)
+            && matches!(one.as_bytes()[start - 1], b' ' | b',' | b';')
+    }) {
+        return true;
+    }
     let first_unit = unit_decision(first, None);
     if first_unit.unit.is_empty() {
         return false;
@@ -672,17 +718,10 @@ fn render(fields: [Option<&str>; 6]) -> Option<String> {
         );
     let line_one = component(first, "line1", us_style);
     let mut line_two = component(second, "line2", us_style);
-    if let (Some(one), Some(two)) = (&line_one, &line_two) {
-        let suffix = one.len().checked_sub(two.len()).filter(|start| *start > 0);
-        if one.eq_ignore_ascii_case(two)
-            || suffix.is_some_and(|start| {
-                one[start..].eq_ignore_ascii_case(two)
-                    && matches!(one.as_bytes()[start - 1], b' ' | b',' | b';')
-            })
-            || same_canonical_unit(first, second)
-        {
-            line_two = None;
-        }
+    if let (Some(one), Some(two)) = (&line_one, &line_two)
+        && (one.eq_ignore_ascii_case(two) || same_display_unit(one, two, first, second))
+    {
+        line_two = None;
     }
     let city = component(city, "city", us_style);
     let state = component(state, "state", us_style);

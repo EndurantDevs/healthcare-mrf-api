@@ -193,6 +193,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261210220000_pricing_factor_graph",
     "20261213010000_address_corroboration_v8_calibration",
     "20261213020000_replay_address_canon_v7_and_evidence_alias_rules",
+    "20261213030000_preserve_compound_suite_display",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",

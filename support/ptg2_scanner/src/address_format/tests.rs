@@ -200,6 +200,101 @@ fn renders_structured_address_golden_cases() {
 #[test]
 fn unit_and_direction_boundaries_keep_street_words() {
     for (first, second, expected) in [
+        (
+            "100 MAIN ST STE 123/456 FL 2",
+            Some("STE 123 / 456"),
+            "100 Main Street, Suite 123/456, Floor 2, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 123/456 FL 2",
+            Some("STE 123456"),
+            "100 Main Street, Suite 123/456, Floor 2, Suite 123456, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 123/456",
+            Some("100 main st ste 123/456"),
+            "100 Main Street, Suite 123/456, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 123 / 456",
+            Some("456"),
+            "100 Main Street, Suite 123 / 456, 456, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST (STE 123/456)",
+            None,
+            "100 Main St (Ste 123/456), City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE NO. 123/456",
+            None,
+            "100 Main St Ste No. 123/456, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 123/456 EAST",
+            None,
+            "100 Main St Ste 123/456 East, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE:123/456",
+            None,
+            "100 Main St Ste:123/456, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 123/456 FL 2",
+            Some("FL 2"),
+            "100 Main Street, Suite 123/456, Floor 2, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 123/456",
+            None,
+            "100 Main Street, Suite 123/456, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST",
+            Some("STE 01 & 02"),
+            "100 Main Street, Suite 01 & 02, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST #01/02",
+            None,
+            "100 Main Street, Suite 01/02, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 1A/1B",
+            None,
+            "100 Main Street, Suite 1A/1B, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 123456",
+            None,
+            "100 Main Street, Suite 123456, City, MO 64055",
+        ),
+        (
+            "100 1/2 MAIN ST",
+            None,
+            "100 1/2 Main Street, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 1/2",
+            Some("SUITE 1/2"),
+            "100 Main Street, Suite 1/2, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 12",
+            Some("STE 1/2"),
+            "100 Main Street, Suite 12, Suite 1/2, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 1/2",
+            Some("STE 12"),
+            "100 Main Street, Suite 1/2, Suite 12, City, MO 64055",
+        ),
+        (
+            "100 MAIN ST STE 1&2",
+            Some("STE 1/2"),
+            "100 Main Street, Suite 1&2, Suite 1/2, City, MO 64055",
+        ),
         ("123 UNIT RD", None, "123 Unit Road, City, MO 64055"),
         ("1 BUILDING WAY", None, "1 Building Way, City, MO 64055"),
         (

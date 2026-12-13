@@ -4,31 +4,26 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 import importlib.util
 import os
-from pathlib import Path
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 
 from db.connection import Database
 from process.ext.address_format import render_formatted_address_v2
 
-
-address_formatted_address = importlib.import_module(
-    "process.address_formatted_address"
-)
+address_formatted_address = importlib.import_module("process.address_formatted_address")
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FOUNDATION_MIGRATION_PATH = (
-    ROOT / "alembic/versions/20260611100000_address_canonical_foundation.py"
-)
-MIGRATION_PATH = (
-    ROOT / "alembic/versions/20260815010000_address_formatted_display_v2.py"
-)
+FOUNDATION_MIGRATION_PATH = ROOT / "alembic/versions/20260611100000_address_canonical_foundation.py"
+MIGRATION_PATH = ROOT / "alembic/versions/20260815010000_address_formatted_display_v2.py"
 
 
 def _load_migration(
@@ -67,12 +62,8 @@ async def _formatted_renderer_schema() -> AsyncIterator[tuple[Database, str]]:
                     foundation._create_functions_sql(schema_name),
                 )
             )
-        await database.status(
-            migration._humanize_component_function_sql(schema_name)
-        )
-        await database.status(
-            migration._formatted_address_function_sql(schema_name)
-        )
+        await database.status(migration._humanize_component_function_sql(schema_name, compound_units=True))
+        await database.status(migration._formatted_address_function_sql(schema_name, compound_units=True))
         yield database, schema_name
     finally:
         await database.status(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE;')
@@ -80,86 +71,141 @@ async def _formatted_renderer_schema() -> AsyncIterator[tuple[Database, str]]:
 
 
 ADDRESS_ROWS = (
-        (" 100\u00a0Main\tStreet ", " Suite   200 ", " Springfield ", " IL ", "627041234", " us "),
-        ("100 Main St, Suite 200", "Suite 200", "Springfield", "IL", "62704", "US"),
-        ("100 Main St, Suite 200", "Suite 201", "Springfield", "IL", "62704", "US"),
-        ("3800 S WHITNEY AVE", "SUITE 301", "INDEPENDENCE", "MO", "64055", None),
-        ("4007 Clarksville Pike Suite 301", "Ste 301", "NASHVILLE", "TN", "37218", "US"),
-        ("123 NE 1ST ST NW", None, "O'FALLON", "MO", "63366", "USA"),
-        ("P.O. BOX 42", None, "ST LOUIS", "MO", "63101", "U.S."),
-        ("1 US HWY 101", None, "SAN JOSÉ", "CA", "95112", "United States"),
-        ("SUITE 301", None, "NASHVILLE", "TN", "37218", "US"),
-        ("123 UNIT RD", None, "CITY", "MO", "64055", "US"),
-        ("1 BUILDING WAY", None, "CITY", "MO", "64055", "US"),
-        ("123 STE GENEVIEVE DR", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST 2ND FLOOR", "FLOOR 2", "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST floor A", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE. 301", "STE 301", "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE#301", "SUITE #301", "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST APT 2ND", None, "EXAMPLE", "NY", "10001", "US"),
-        ("100 MAIN ST STE MCDONALD", None, "EXAMPLE", "NY", "10001", "US"),
-        ("1110 CALLE FLAMBOYAN", None, "SAN JUAN", "PR", "00901", "US"),
-        ("123 STEWART", None, "CITY", "MO", "64055", "US"),
-        ("STEWART A", None, "CITY", "MO", "64055", "US"),
-        ("COMMANDING OFFICER", None, "CITY", "MO", "64055", "US"),
-        ("123 OCEAN FRONT", None, "CITY", "MO", "64055", "US"),
-        ("GME OFFICE", None, "CITY", "MO", "64055", "US"),
-        ("MEDICAL OFFICE BUILDING", None, "CITY", "MO", "64055", "US"),
-        ("UNIVERSITY DEPARTMENT PEDIATRICS", None, "CITY", "MO", "64055", "US"),
-        ("EMERGENCY ROOM PHYSICIANS", None, "CITY", "MO", "64055", "US"),
-        ("POST OFFICE BOX", None, "CITY", "MO", "64055", "US"),
-        ("ST OFFICE", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST SUITE E", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE301", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST #LA", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST BLDG A STE 2", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST APT 2 OFFICE", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST", "BLDG A STE 2", "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE-301", "STE 301", "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE/301-A", None, "CITY", "MO", "64055", "US"),
-        ("100 S. MAIN ST", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST N.", None, "CITY", "MO", "64055", "US"),
-        ("100 N.E. MAIN ST", None, "CITY", "MO", "64055", "US"),
-        ("100 N E MAIN ST", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST N.W.", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST", None, "FT. WORTH,", "TX,", "76102,", "US,"),
-        ("100 S MAIN ST.", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST,", None, "CITY", "MO", "64055", "US"),
-        ("POST OFFICE BOX. 42", None, "CITY", "MO", "64055", "US"),
-        ("P.O. BOX#42", None, "CITY", "MO", "64055", "US"),
-        ("P.O. BOX #42", None, "CITY", "MO", "64055", "US"),
-        ("RR 2 BOX #42", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST OFC", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST OFFICE", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST OFFICE 200", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST N, OFFICE", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST DEPT 2", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST SPC 4", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST PH", None, "CITY", "MO", "64055", "US"),
-        ("1 BUILDING-WAY", None, "CITY", "MO", "64055", "US"),
-        ("100 BUILDING-WAY STE-2", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE A B", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE A-B", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE AB-301", None, "CITY", "MO", "64055", "US"),
-        ("100 MAIN ST STE ABC-1D", None, "CITY", "MO", "64055", "US"),
-        (
-            "100 MAIN ST STE 1",
-            "100 Main Street Suite 1",
-            "CITY",
-            "MO",
-            "64055",
-            "US",
-        ),
-        ("100 MAIN ST STE 301", "301", "CITY", "MO", "64055", "US"),
-        ("1 ST", None, "北京", None, "100000", "中国"),
-        ("STRASSE SUITE 1", "Straße Suite 1", "BERLIN", None, "10115", "DE"),
-        ("STRASSE STE-301", None, "BERLIN", None, "10115", "DE"),
-        ("İSTANBUL SUITE 1", "SUITE 1", "BERLIN", None, "10115", "DE"),
-        ("Cafe\u0301 Road", None, "Montre\u0301al", "QC", "H2Y 1C6", "CA"),
-        (None, None, "Example City", None, "12345-6789", None),
-        (None, None, None, None, None, "GB"),
-        ("\u00e9" * 1025, None, None, None, None, None),
+    (" 100\u00a0Main\tStreet ", " Suite   200 ", " Springfield ", " IL ", "627041234", " us "),
+    ("100 Main St, Suite 200", "Suite 200", "Springfield", "IL", "62704", "US"),
+    ("100 Main St, Suite 200", "Suite 201", "Springfield", "IL", "62704", "US"),
+    ("3800 S WHITNEY AVE", "SUITE 301", "INDEPENDENCE", "MO", "64055", None),
+    ("4007 Clarksville Pike Suite 301", "Ste 301", "NASHVILLE", "TN", "37218", "US"),
+    ("123 NE 1ST ST NW", None, "O'FALLON", "MO", "63366", "USA"),
+    ("P.O. BOX 42", None, "ST LOUIS", "MO", "63101", "U.S."),
+    ("1 US HWY 101", None, "SAN JOSÉ", "CA", "95112", "United States"),
+    ("SUITE 301", None, "NASHVILLE", "TN", "37218", "US"),
+    ("123 UNIT RD", None, "CITY", "MO", "64055", "US"),
+    ("1 BUILDING WAY", None, "CITY", "MO", "64055", "US"),
+    ("123 STE GENEVIEVE DR", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST 2ND FLOOR", "FLOOR 2", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST floor A", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE. 301", "STE 301", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE#301", "SUITE #301", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST APT 2ND", None, "EXAMPLE", "NY", "10001", "US"),
+    ("100 MAIN ST STE MCDONALD", None, "EXAMPLE", "NY", "10001", "US"),
+    ("1110 CALLE FLAMBOYAN", None, "SAN JUAN", "PR", "00901", "US"),
+    ("123 STEWART", None, "CITY", "MO", "64055", "US"),
+    ("STEWART A", None, "CITY", "MO", "64055", "US"),
+    ("COMMANDING OFFICER", None, "CITY", "MO", "64055", "US"),
+    ("123 OCEAN FRONT", None, "CITY", "MO", "64055", "US"),
+    ("GME OFFICE", None, "CITY", "MO", "64055", "US"),
+    ("MEDICAL OFFICE BUILDING", None, "CITY", "MO", "64055", "US"),
+    ("UNIVERSITY DEPARTMENT PEDIATRICS", None, "CITY", "MO", "64055", "US"),
+    ("EMERGENCY ROOM PHYSICIANS", None, "CITY", "MO", "64055", "US"),
+    ("POST OFFICE BOX", None, "CITY", "MO", "64055", "US"),
+    ("ST OFFICE", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST SUITE E", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE301", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST #LA", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST BLDG A STE 2", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST APT 2 OFFICE", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST", "BLDG A STE 2", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE-301", "STE 301", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE/301-A", None, "CITY", "MO", "64055", "US"),
+    ("100 S. MAIN ST", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST N.", None, "CITY", "MO", "64055", "US"),
+    ("100 N.E. MAIN ST", None, "CITY", "MO", "64055", "US"),
+    ("100 N E MAIN ST", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST N.W.", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST", None, "FT. WORTH,", "TX,", "76102,", "US,"),
+    ("100 S MAIN ST.", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST,", None, "CITY", "MO", "64055", "US"),
+    ("POST OFFICE BOX. 42", None, "CITY", "MO", "64055", "US"),
+    ("P.O. BOX#42", None, "CITY", "MO", "64055", "US"),
+    ("P.O. BOX #42", None, "CITY", "MO", "64055", "US"),
+    ("RR 2 BOX #42", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST OFC", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST OFFICE", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST OFFICE 200", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST N, OFFICE", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST DEPT 2", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST SPC 4", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST PH", None, "CITY", "MO", "64055", "US"),
+    ("1 BUILDING-WAY", None, "CITY", "MO", "64055", "US"),
+    ("100 BUILDING-WAY STE-2", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE A B", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123/456 FL 2", "STE 123 / 456", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123/456 FL 2", "STE 123456", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123/456", "100 main st ste 123/456", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123 / 456", "456", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST (STE 123/456)", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE NO. 123/456", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123/456 EAST", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE:123/456", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123/456 FL 2", "FL 2", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123/456", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST", "STE 01 & 02", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST #01/02", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 1A/1B", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 123456", None, "CITY", "MO", "64055", "US"),
+    ("100 1/2 MAIN ST", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 1/2", "SUITE 1/2", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 12", "STE 1/2", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 1/2", "STE 12", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE 1&2", "STE 1/2", "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE A-B", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE AB-301", None, "CITY", "MO", "64055", "US"),
+    ("100 MAIN ST STE ABC-1D", None, "CITY", "MO", "64055", "US"),
+    (
+        "100 MAIN ST STE 1",
+        "100 Main Street Suite 1",
+        "CITY",
+        "MO",
+        "64055",
+        "US",
+    ),
+    ("100 MAIN ST STE 301", "301", "CITY", "MO", "64055", "US"),
+    ("1 ST", None, "北京", None, "100000", "中国"),
+    ("STRASSE SUITE 1", "Straße Suite 1", "BERLIN", None, "10115", "DE"),
+    ("STRASSE STE-301", None, "BERLIN", None, "10115", "DE"),
+    ("İSTANBUL SUITE 1", "SUITE 1", "BERLIN", None, "10115", "DE"),
+    ("Cafe\u0301 Road", None, "Montre\u0301al", "QC", "H2Y 1C6", "CA"),
+    (None, None, "Example City", None, "12345-6789", None),
+    (None, None, None, None, None, "GB"),
+    ("\u00e9" * 1025, None, None, None, None, None),
 )
+
+
+@pytest.mark.asyncio
+async def test_compound_display_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replaying the display functions changes labels without changing address or premise keys."""
+    migration = _load_migration(
+        MIGRATION_PATH.with_name("20261213030000_preserve_compound_suite_display.py"),
+        "compound_suite_display",
+    )
+    async with _formatted_renderer_schema() as (database, schema_name):
+        monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema_name)
+        monkeypatch.setenv("DB_SCHEMA", schema_name)
+        assert database.engine is not None
+        fields = "'100 MAIN ST STE 123/456', NULL, 'CITY', 'MO', '64055', 'US'"
+        query = (
+            f'SELECT "{schema_name}".addr_formatted_address_v2({fields}), '
+            f'"{schema_name}".addr_key_v1({fields}), "{schema_name}".addr_premise_key_v1({fields})'
+        )
+
+        def replay(connection):
+            context = MigrationContext.configure(connection)
+            with Operations.context(context):
+                initial = connection.exec_driver_sql(query).one()
+                assert initial[1] and initial[2]
+                migration.downgrade()
+                previous = connection.exec_driver_sql(query).one()
+                assert "Suite 123456," in previous[0]
+                assert previous[1:] == initial[1:]
+                for _ in range(2):
+                    migration.upgrade()
+                    current = connection.exec_driver_sql(query).one()
+                    assert "Suite 123/456," in current[0]
+                    assert current == initial
+
+        async with database.engine.begin() as connection:
+            await connection.run_sync(replay)
 
 
 @pytest.mark.asyncio
@@ -233,17 +279,13 @@ async def test_archive_refresh_uses_uuid_keyset_and_is_idempotent(monkeypatch) -
         await _seed_archive_display_rows(database, schema_name)
         monkeypatch.setattr(address_formatted_address, "db", database)
 
-        first_refresh = (
-            await address_formatted_address.refresh_address_archive_formatted_addresses(
-                schema=schema_name,
-                batch_size=2,
-            )
+        first_refresh = await address_formatted_address.refresh_address_archive_formatted_addresses(
+            schema=schema_name,
+            batch_size=2,
         )
-        second_refresh = (
-            await address_formatted_address.refresh_address_archive_formatted_addresses(
-                schema=schema_name,
-                batch_size=2,
-            )
+        second_refresh = await address_formatted_address.refresh_address_archive_formatted_addresses(
+            schema=schema_name,
+            batch_size=2,
         )
         archive_rows = await database.all(
             f"""

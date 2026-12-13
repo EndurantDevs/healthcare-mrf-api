@@ -45,7 +45,7 @@ _DISPLAY_UNIT_DESIGNATOR_PATTERN = "|".join(
 )
 _DISPLAY_UNIT_TAIL_RE = re.compile(
     rf"(^|[\s,])({_DISPLAY_UNIT_DESIGNATOR_PATTERN})\.?\s*(?:#\s*)?"
-    rf"(?:([a-z0-9][a-z0-9-]*)(?:\s+([a-z0-9]))?)?[\.,;:]*\s*$",
+    rf"(?:([a-z0-9][a-z0-9-]*(?:\s*[/&]\s*[a-z0-9-]+)?)(?:\s+([a-z0-9]))?)?[\.,;:]*\s*$",
     re.IGNORECASE,
 )
 
@@ -103,6 +103,14 @@ def _display_second_line_v2(
     folded_two = line_two.lower()
     if folded_one == folded_two:
         return None
+    # A canonical unit strips separators. Compare complete components before using suffixes.
+    units = folded_one.partition(", ")[2] or folded_one
+    if "/" in units or "&" in units or "/" in folded_two or "&" in folded_two:
+        if source_line_one and source_line_two and source_line_one.strip().lower() == source_line_two.strip().lower():
+            return None
+        compact = re.sub(r" *([/&]) *", r"\1", folded_one)
+        candidate = re.sub(r" *([/&]) *", r"\1", folded_two)
+        return None if f", {candidate}, " in f", {compact}, " else line_two
     suffix_start = len(line_one) - len(line_two)
     if suffix_start > 0 and line_one[suffix_start:].lower() == folded_two and line_one[suffix_start - 1] in " ,;":
         return None
@@ -167,6 +175,8 @@ def _display_tail_unit(
         return None
     unit_key, start = tail
     source_tail = _DISPLAY_UNIT_TAIL_RE.search(padded, start)
+    if source_tail is None and ("/" in padded[start:] or "&" in padded[start:]):
+        return None
     for prefix, display_prefix in _UNIT_PREFIX_DISPLAY:
         if unit_key == prefix or (unit_key.startswith(prefix) and len(unit_key) > len(prefix)):
             raw_unit_value = unit_key[len(prefix) :]
