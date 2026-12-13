@@ -51,9 +51,18 @@ from pathlib import Path
 from typing import Any
 
 from process import address_corroboration_aliases as office_aliases
+from process import address_corroboration_v8_sql as v8_sql
 from process.address_corroboration_aliases import AliasSqlConfig
+from process.address_corroboration_building_key import (
+    BUILDING_IDENTITY_VERSION,
+    PRIMARY_CANON_MAP,
+    building_key_sql,
+    normalize_building_key,
+)
 
-SCORING_VERSION = 7
+_NUMBER_WORD_MAP = PRIMARY_CANON_MAP[:26]
+
+SCORING_VERSION = 8
 
 # A source's fitted evidence counts in full, for a listing and for silence, so
 # this bias puts address_score = 45 at one unit of net evidence.
@@ -69,11 +78,22 @@ BELOW_DEFAULT_LOGIT = -0.2412
 W_CMS_DOCTORS = 1.35
 W_CMS_DOCTORS_ABSENT = -0.30
 DOC_FANOUT_EXP = 0.25
+W_PECOS_FFS = v8_sql.V8_W_PECOS_FFS
+W_PECOS_FFS_CO_BONUS = v8_sql.V8_W_PECOS_FFS_CO_BONUS
+PECOS_FANOUT_EXP = v8_sql.V8_PECOS_FANOUT_EXP
 W_NPPES_PRIMARY = 1.55
 W_NPPES_PRIMARY_ABSENT = -0.25
 W_RECENT_PRIMARY_HERE = 0.50
 RECENT_PRIMARY_LOOKBACK_MONTHS = 24
 ZERO_EVIDENCE_PENALTY = -1.50
+
+EXTREME_FANOUT_FREE_LOCS = v8_sql.V8_EXTREME_FANOUT_FREE_LOCS
+EXTREME_FANOUT_EXP = 0.50
+EXACT_OFFICE_ESCAPE_MIN_PAYERS = v8_sql.V8_EXACT_OFFICE_ESCAPE_MIN_PAYERS
+EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD = v8_sql.V8_EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD
+REGIONAL_SILENCE_MAX_STATES = v8_sql.V8_REGIONAL_SILENCE_MAX_STATES
+REGIONAL_SILENCE_MIN_NPIS = v8_sql.V8_REGIONAL_SILENCE_MIN_NPIS
+ORGANIZATION_ENTITY_SUBTYPES: frozenset[str] = frozenset(("organization", "provider_directory_organization"))
 
 GEO_NEAR_MILES = 10.0
 GEO_NEAR_BONUS = 0.15
@@ -120,57 +140,10 @@ DEFAULT_HYBRID_FLOOR_THRESHOLD = 20
 # Source bitmask constants matching process.entity_address_unified._source_mask_expr.
 NPPES_SOURCE_BIT = 1
 CMS_DOCTORS_SOURCE_BIT = 4
+PECOS_FFS_ADDRESS_SOURCE_BIT = v8_sql.V8_PECOS_SOURCE_BIT
 
 RUST_SCORER_BIN_ENV = "HLTHPRT_ADDRESS_CORROBORATION_BIN"
 RUST_SCORER_BIN_NAME = "address_corroboration_score"
-
-_DIRECTIONAL_TOKENS: tuple[str, ...] = (
-    "N",
-    "S",
-    "E",
-    "W",
-    "NE",
-    "NW",
-    "SE",
-    "SW",
-    "NORTH",
-    "SOUTH",
-    "EAST",
-    "WEST",
-)
-_NUMBER_WORD_MAP: tuple[tuple[str, str], ...] = (
-    ("FIRST", "1ST"),
-    ("SECOND", "2ND"),
-    ("THIRD", "3RD"),
-    ("FOURTH", "4TH"),
-    ("FIFTH", "5TH"),
-    ("SIXTH", "6TH"),
-    ("SEVENTH", "7TH"),
-    ("EIGHTH", "8TH"),
-    ("NINTH", "9TH"),
-    ("TENTH", "10TH"),
-    ("ONE", "1"),
-    ("TWO", "2"),
-    ("THREE", "3"),
-    ("FOUR", "4"),
-    ("FIVE", "5"),
-    ("SIX", "6"),
-    ("SEVEN", "7"),
-    ("EIGHT", "8"),
-    ("NINE", "9"),
-    ("TEN", "10"),
-    ("ELEVEN", "11"),
-    ("TWELVE", "12"),
-    ("THIRTEEN", "13"),
-    ("FOURTEEN", "14"),
-    ("FIFTEEN", "15"),
-    ("SIXTEEN", "16"),
-)
-_NUMBER_WORD_DICT = dict(_NUMBER_WORD_MAP)
-_DIRECTIONAL_SET = set(_DIRECTIONAL_TOKENS)
-_SUITE_STOP_RE = re.compile(r"\b(STE|SUITE|UNIT|APT|BLDG|FL|FLOOR|RM|ROOM|DEPT|STOP|BOX)\b.*$")
-_HOUSE_NUM_RE = re.compile(r"^[0-9]+$")
-_DIGITS_ONLY_RE = re.compile(r"[^0-9]+")
 
 # Shared multi-tenant FHIR hosts where hostname alone cannot identify one payer.
 _SHARED_FHIR_HOST_SUBSTRINGS: tuple[str, ...] = (
@@ -258,7 +231,7 @@ _CORPORATE_PARENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("PRIORITY_HEALTH", ("priority health", "priorityhealth")),
     ("MCLAREN", ("mclaren",)),
     ("MOLINA_HEALTHCARE", ("molina",)),
-    ("OSCAR_HEALTH", ("oscar health", "oscar insurance", "oscar buckeye", "hioscar")),
+    ("OSCAR_HEALTH", ("oscar health", "oscar insurance", "oscar buckeye", "oscar garden state", "hioscar")),
     ("KAISER_PERMANENTE", ("kaiser",)),
     ("NOMI_HEALTH", ("nomi health", "nomihealth")),
     ("SELECTHEALTH", ("selecthealth", "select health")),
@@ -296,9 +269,11 @@ _CORPORATE_PARENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "guidewell",
             "blue cross blue shield of florida",
             "blue cross and blue shield of florida",
-            "health options",
+            "health options, inc",
+            "health options inc",
         ),
     ),
+    ("COMMUNITY_HEALTH_CHOICE", ("community health choice", "communityhealthchoice.org")),
     ("BLUE_SHIELD_CA", ("blue shield of california",)),
     (
         "BCBS_LOUISIANA",
@@ -377,17 +352,20 @@ class SelfRoleModifiers:
 
 @dataclass(frozen=True)
 class AnchorEvidence:
-    """CMS Doctors, NPPES primary, and anchor-distance inputs for V5 scoring."""
+    """CMS Doctors, PECOS FFS, NPPES primary, and anchor-distance inputs for V8 scoring."""
 
     has_cms_doctors: bool = False
     n_cms_doctors_buildings: int | None = None
+    has_pecos_ffs: bool = False
+    n_pecos_ffs_buildings: int | None = None
     has_nppes_primary: bool = False
     npi_has_primary_anywhere: bool | None = None
     has_recent_nppes_primary_here: bool = False
     distance_to_anchor_miles: float | None = None
     is_distance_anchor: bool | None = None
     is_moved_out_of_state: bool = False
-    # CMS Doctors or NPPES primary/secondary at this NPI and exact street address key.
+    is_organization: bool = False
+    # CMS Doctors, PECOS FFS, or NPPES primary/secondary at this NPI and exact street address key.
     has_exact_office_anchor: bool = False
 
 
@@ -405,6 +383,11 @@ class CorroborationScoreOptions:
     address_type: str | None = None
     address_precision: str | None = None
     npi_best_logit: float | None = None
+    exact_office_payer_count: int = 0
+    high_rho_peers_by_channel: Mapping[tuple[str, str], Collection[str]] | None = None
+    covered_states_by_channel: Mapping[tuple[str, str], Collection[str]] | None = None
+    building_state: str | None = None
+    npi_payer_states_by_channel: Mapping[tuple[str, str], Collection[str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -430,6 +413,7 @@ class MrfCorroborationSqlConfig:
     has_year_column: bool = True
     affected_group_table: str | None = None
     alias_table: str | None = None
+    archive_table: str | None = None
 
 
 @dataclass(frozen=True)
@@ -440,8 +424,11 @@ class ShardCorroborationSqlConfig:
     shard: int
     hospital_table: str | None = None
     has_source_stats_table: bool = False
+    has_source_stats_v8_columns: bool = False
     has_global_logit_column: bool = True
     has_building_key_column: bool = True
+    has_entity_subtype_column: bool = False
+    has_corrob_address_key_column: bool = True
     affected_group_table: str | None = None
     alias_table: str | None = None
     has_payer_logits_column: bool = False
@@ -490,58 +477,23 @@ def _validate_identifier(identifier: str, label: str = "identifier") -> str:
     return identifier
 
 
-def normalize_building_key(
-    first_line: str | None,
-    postal_code: str | None,
-    fallback_key: str | None = None,
-) -> str | None:
-    """Consolidate inline suite and number-word variants onto one building key."""
-    cleaned = _NON_ALNUM_RE.sub(" ", (first_line or "").upper()).strip()
-    stripped = _SUITE_STOP_RE.sub("", cleaned).strip()
-    tokens = stripped.split()
-    digits = _DIGITS_ONLY_RE.sub("", postal_code or "")
-    zip5 = digits[:5] if len(digits) >= 5 else ""
-    if len(tokens) >= 2 and _HOUSE_NUM_RE.fullmatch(tokens[0]) and zip5:
-        primary = next((tok for tok in tokens[1:] if tok not in _DIRECTIONAL_SET), "")
-        if primary:
-            mapped = _NUMBER_WORD_DICT.get(primary, primary)
-            return f"{tokens[0]}|{mapped}|{zip5}"[:128]
-    fb = (fallback_key or "").strip().lower()
-    return f"uuid:{fb}"[:128] if fb else None
-
-
-def building_key_sql(
-    first_line_expr: str,
-    postal_code_expr: str,
-    fallback_uuid_expr: str = "NULL::text",
-) -> str:
-    """Return a pure PostgreSQL expression matching :func:`normalize_building_key`."""
-    cleaned = f"BTRIM(regexp_replace(UPPER(COALESCE(({first_line_expr})::text, '')), '[^A-Z0-9]+', ' ', 'g'))"
-    stripped = (
-        f"BTRIM(regexp_replace({cleaned}, "
-        r"'\y(STE|SUITE|UNIT|APT|BLDG|FL|FLOOR|RM|ROOM|DEPT|STOP|BOX)\y.*$', ''))"
-    )
-    zip_digits = f"regexp_replace(COALESCE(({postal_code_expr})::text, ''), '[^0-9]+', '', 'g')"
-    zip5 = f"CASE WHEN length({zip_digits}) >= 5 THEN left({zip_digits}, 5) ELSE '' END"
-    house = f"split_part({stripped}, ' ', 1)"
-    tail = f"BTRIM(substr({stripped}, length({house}) + 1))"
-    dir_pattern = "|".join(_DIRECTIONAL_TOKENS)
-    tail_no_dir = f"BTRIM(regexp_replace({tail}, '^(({dir_pattern})( +|$))+', ''))"
-    raw_primary = f"split_part({tail_no_dir}, ' ', 1)"
-    word_cases = " ".join(f"WHEN {_sql_literal(word)} THEN {_sql_literal(repl)}" for word, repl in _NUMBER_WORD_MAP)
-    mapped_primary = f"CASE {raw_primary} {word_cases} ELSE {raw_primary} END"
-    fallback_text = f"NULLIF(BTRIM(LOWER(COALESCE(({fallback_uuid_expr})::text, ''))), '')"
-    return (
-        f"(CASE WHEN {house} ~ '^[0-9]+$' AND {raw_primary} <> '' AND {zip5} <> '' "
-        f"THEN LEFT({house} || '|' || ({mapped_primary}) || '|' || {zip5}, 128) "
-        f"WHEN {fallback_text} IS NOT NULL THEN LEFT('uuid:' || {fallback_text}, 128) "
-        "ELSE NULL::text END)::varchar(128)"
-    )
-
-
 def per_npi_payer_credit(n_locs: int) -> float:
     """Return continuous ``1 / sqrt(n_locs)`` per-NPI inverse fan-out weight."""
     return 1.0 / (max(1, int(n_locs)) ** FANOUT_EXP)
+
+
+def extreme_fanout_multiplier(n_locs: int, *, is_organization: bool = False) -> float:
+    """Dampen extreme per-NPI payer roster fan-out (>10 offices) for individual NPIs."""
+    if is_organization or int(n_locs) <= EXTREME_FANOUT_FREE_LOCS:
+        return 1.0
+    return (EXTREME_FANOUT_FREE_LOCS / float(n_locs)) ** EXTREME_FANOUT_EXP
+
+
+def high_rho_multiplier(co_peer_count: int) -> float:
+    """Discount same-channel positive votes co-occurring with high-rho correlated peers."""
+    if co_peer_count <= 0:
+        return 1.0
+    return 1.0 / math.sqrt(1.0 + float(co_peer_count))
 
 
 def per_npi_payer_credit_sql(count_expr: str) -> str:
@@ -550,7 +502,7 @@ def per_npi_payer_credit_sql(count_expr: str) -> str:
 
 
 def score_from_logit(logit: float) -> int:
-    """Convert a V5 log-odds value onto a bounded 0..100 integer score."""
+    """Convert a V8 log-odds value onto a bounded 0..100 integer score."""
     z = max(-LOGIT_CLAMP, min(LOGIT_CLAMP, float(logit)))
     return max(0, min(100, int(math.floor(100.0 / (1.0 + math.exp(-z)) + 0.5))))
 
@@ -562,11 +514,16 @@ def cap_below_best_office(
     exact_anchor: bool = False,
     payer_count: int = 0,
     strongest_vote: float = 0.0,
+    exact_office_payer_count: int = 0,
+    is_organization: bool = False,
 ) -> float:
     """Keep a supported second office when it clears the independent evidence threshold."""
-    if logit >= best_logit - BEST_OFFICE_MARGIN - OFFICE_MARGIN_TOLERANCE:
+    if is_organization or logit >= best_logit - BEST_OFFICE_MARGIN - OFFICE_MARGIN_TOLERANCE:
         return logit
-    if exact_anchor and payer_count >= 2 and score_from_logit(logit - strongest_vote) >= DEFAULT_STRICT_THRESHOLD:
+    rem_score = score_from_logit(logit - strongest_vote)
+    if exact_anchor and payer_count >= 2 and rem_score >= DEFAULT_STRICT_THRESHOLD:
+        return logit
+    if exact_office_payer_count >= EXACT_OFFICE_ESCAPE_MIN_PAYERS and rem_score >= EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD:
         return logit
     return min(logit, BELOW_DEFAULT_LOGIT)
 
@@ -577,12 +534,15 @@ def compute_loo_logit(
     *,
     becomes_zero_evidence: bool = False,
     self_role: SelfRoleModifiers | None = None,
+    uncapped_raw_logit: float | None = None,
 ) -> float:
-    """Compute exact O(1) leave-one-payer-out logit from persisted ``global_logit``."""
+    """Compute exact O(1) leave-one-payer-out logit from persisted global/raw logits."""
     delta = self_role.logit_delta() if self_role is not None else 0.0
-    z = float(global_logit) - float(self_pos_logit) + delta
-    if becomes_zero_evidence:
-        z += ZERO_EVIDENCE_PENALTY
+    zero_ev = ZERO_EVIDENCE_PENALTY if becomes_zero_evidence else 0.0
+    if uncapped_raw_logit is not None:
+        z = min(float(global_logit), float(uncapped_raw_logit) - float(self_pos_logit) + delta + zero_ev)
+    else:
+        z = float(global_logit) - float(self_pos_logit) + delta + zero_ev
     return max(-LOGIT_CLAMP, min(LOGIT_CLAMP, z))
 
 
@@ -808,6 +768,46 @@ def _resolve_active_payer_credits(
     return active_fhir_parents, active_mrf_parents, fhir_credit_by_parent, mrf_credit_by_parent
 
 
+def _should_skip_regional_silence(
+    channel: str,
+    parent_key: str,
+    reliability: SourceReliability,
+    options: CorroborationScoreOptions,
+) -> bool:
+    bldg_state = (options.building_state or "").strip().upper()
+    if len(bldg_state) != 2 or not bldg_state.isalpha():
+        return False
+    if reliability.n_npis < REGIONAL_SILENCE_MIN_NPIS:
+        return False
+    covered = (options.covered_states_by_channel or {}).get((channel, parent_key))
+    if not covered or len(covered) > REGIONAL_SILENCE_MAX_STATES:
+        return False
+    covered_state_set = {st.strip().upper() for st in covered}
+    if bldg_state in covered_state_set:
+        return False
+    npi_states = (options.npi_payer_states_by_channel or {}).get((channel, parent_key), ())
+    return bldg_state not in {st.strip().upper() for st in npi_states}
+
+
+def _effective_pos_vote(
+    channel: str,
+    parent_key: str,
+    n_locs: int,
+    reliability: SourceReliability,
+    present_parents: Mapping[str, int],
+    *,
+    is_organization: bool,
+    high_rho_peers: Mapping[tuple[str, str], Collection[str]] | None,
+) -> float:
+    peers = (high_rho_peers or {}).get((channel, parent_key), ())
+    co_peers = sum(1 for peer in peers if peer != parent_key and peer in present_parents)
+    return (
+        reliability.llr_pos
+        * extreme_fanout_multiplier(n_locs, is_organization=is_organization)
+        * high_rho_multiplier(co_peers)
+    )
+
+
 def _compute_payer_logit(
     active_fhir_parents: set[str],
     active_mrf_parents: set[str],
@@ -816,14 +816,40 @@ def _compute_payer_logit(
     *,
     fhir_rel_by_parent: Mapping[str, SourceReliability],
     mrf_rel_by_parent: Mapping[str, SourceReliability],
+    options: CorroborationScoreOptions | None = None,
+    is_organization: bool = False,
 ) -> tuple[float, float]:
-    covering_sources = [fhir_rel_by_parent.get(key, DEFAULT_FHIR_RELIABILITY) for key in active_fhir_parents]
-    covering_sources += [mrf_rel_by_parent.get(key, DEFAULT_MRF_RELIABILITY) for key in active_mrf_parents]
-    listing_sources = [fhir_rel_by_parent.get(key, DEFAULT_FHIR_RELIABILITY) for key in fhir_credit_by_parent]
-    listing_sources += [mrf_rel_by_parent.get(key, DEFAULT_MRF_RELIABILITY) for key in mrf_credit_by_parent]
-    total_absence = sum(source.llr_neg for source in covering_sources)
-    logit = V5_LOGIT_BIAS + total_absence + sum(source.llr_pos - source.llr_neg for source in listing_sources)
-    return logit, max((source.llr_pos for source in listing_sources), default=0.0)
+    resolved_options = options or CorroborationScoreOptions()
+    total_absence = 0.0
+    for channel, active_parents, rel_map, default_rel in (
+        ("f", active_fhir_parents, fhir_rel_by_parent, DEFAULT_FHIR_RELIABILITY),
+        ("m", active_mrf_parents, mrf_rel_by_parent, DEFAULT_MRF_RELIABILITY),
+    ):
+        for parent_key in active_parents:
+            rel = rel_map.get(parent_key, default_rel)
+            if not _should_skip_regional_silence(channel, parent_key, rel, resolved_options):
+                total_absence += rel.llr_neg
+
+    logit = V5_LOGIT_BIAS + total_absence
+    strongest_vote = 0.0
+    for channel, present_map, rel_map, default_rel in (
+        ("f", fhir_credit_by_parent, fhir_rel_by_parent, DEFAULT_FHIR_RELIABILITY),
+        ("m", mrf_credit_by_parent, mrf_rel_by_parent, DEFAULT_MRF_RELIABILITY),
+    ):
+        for parent_key, n_locs in present_map.items():
+            rel = rel_map.get(parent_key, default_rel)
+            pos = _effective_pos_vote(
+                channel,
+                parent_key,
+                n_locs,
+                rel,
+                present_map,
+                is_organization=is_organization,
+                high_rho_peers=resolved_options.high_rho_peers_by_channel,
+            )
+            logit += pos - rel.llr_neg
+            strongest_vote = max(strongest_vote, pos)
+    return logit, strongest_vote
 
 
 def _compute_anchor_logit(anchor: AnchorEvidence) -> float:
@@ -833,8 +859,15 @@ def _compute_anchor_logit(anchor: AnchorEvidence) -> float:
         if anchor.n_cms_doctors_buildings is not None
         else (1 if anchor.has_cms_doctors else 0)
     )
+    pecos_count = (
+        anchor.n_pecos_ffs_buildings if anchor.n_pecos_ffs_buildings is not None else (1 if anchor.has_pecos_ffs else 0)
+    )
     if anchor.has_cms_doctors:
         delta += W_CMS_DOCTORS / (max(1, doc_count) ** DOC_FANOUT_EXP)
+        if anchor.has_pecos_ffs:
+            delta += W_PECOS_FFS_CO_BONUS
+    elif anchor.has_pecos_ffs:
+        delta += W_PECOS_FFS / (max(1, pecos_count) ** PECOS_FANOUT_EXP)
     elif doc_count > 0:
         delta += W_CMS_DOCTORS_ABSENT
 
@@ -848,12 +881,13 @@ def _compute_anchor_logit(anchor: AnchorEvidence) -> float:
     elif has_pri_any:
         delta += W_NPPES_PRIMARY_ABSENT
 
-    is_anchor = anchor.is_distance_anchor if anchor.is_distance_anchor is not None else anchor.has_nppes_primary
-    delta += geo_distance_logit(
-        anchor.distance_to_anchor_miles,
-        is_anchor=is_anchor,
-        moved_out_of_state=anchor.is_moved_out_of_state,
-    )
+    if not anchor.is_organization:
+        is_anchor = anchor.is_distance_anchor if anchor.is_distance_anchor is not None else anchor.has_nppes_primary
+        delta += geo_distance_logit(
+            anchor.distance_to_anchor_miles,
+            is_anchor=is_anchor,
+            moved_out_of_state=anchor.is_moved_out_of_state,
+        )
     return delta
 
 
@@ -873,50 +907,13 @@ def _apply_address_overrides(
     return clamped, score
 
 
-def score_address_corroboration(
-    *,
-    fhir_parent_n_locs: Mapping[str, int],
-    mrf_parent_n_locs: Mapping[str, int] | None = None,
-    anchor: AnchorEvidence | None = None,
-    options: CorroborationScoreOptions | None = None,
+def _build_score_result(
+    logit: float,
+    fhir_credit_by_parent: Mapping[str, int],
+    mrf_credit_by_parent: Mapping[str, int],
+    options: CorroborationScoreOptions,
 ) -> CorroborationScoreResult:
-    """Compute calibrated V5 additive Empirical-Bayes 0..100 score and 1..5 tier."""
-    resolved_anchor = anchor or AnchorEvidence()
-    resolved_options = options or CorroborationScoreOptions()
-    mrf_locs_map: Mapping[str, int] = mrf_parent_n_locs if isinstance(mrf_parent_n_locs, Mapping) else {}
-    active_fhir_parents, active_mrf_parents, fhir_credit_by_parent, mrf_credit_by_parent = (
-        _resolve_active_payer_credits(fhir_parent_n_locs, mrf_locs_map, resolved_options)
-    )
-    z, strongest_vote = _compute_payer_logit(
-        active_fhir_parents,
-        active_mrf_parents,
-        fhir_credit_by_parent,
-        mrf_credit_by_parent,
-        fhir_rel_by_parent=resolved_options.fhir_reliability or {},
-        mrf_rel_by_parent=resolved_options.mrf_reliability or {},
-    )
-    z += _compute_anchor_logit(resolved_anchor)
-    if (
-        not fhir_credit_by_parent
-        and not mrf_credit_by_parent
-        and not resolved_anchor.has_cms_doctors
-        and not resolved_anchor.has_nppes_primary
-    ):
-        z += ZERO_EVIDENCE_PENALTY
-    if resolved_options.self_role is not None:
-        z += resolved_options.self_role.logit_delta()
-    payer_count = len(fhir_credit_by_parent) + len(mrf_credit_by_parent)
-    if resolved_options.npi_best_logit is not None:
-        z = cap_below_best_office(
-            max(-LOGIT_CLAMP, min(LOGIT_CLAMP, z)),
-            resolved_options.npi_best_logit,
-            exact_anchor=resolved_anchor.has_exact_office_anchor
-            and (resolved_options.address_precision or "").lower() == "street",
-            payer_count=payer_count,
-            strongest_vote=strongest_vote,
-        )
-
-    global_logit, score = _apply_address_overrides(z, resolved_options.address_type, resolved_options.address_precision)
+    global_logit, score = _apply_address_overrides(logit, options.address_type, options.address_precision)
     fhir_credit = round(min(9999.99, sum(per_npi_payer_credit(nl) for nl in fhir_credit_by_parent.values())), 2)
     mrf_only_credit = round(min(9999.99, sum(per_npi_payer_credit(nl) for nl in mrf_credit_by_parent.values())), 2)
     tier = confidence_tier_for_score(score)
@@ -925,12 +922,58 @@ def score_address_corroboration(
         score=score,
         tier=tier,
         global_logit=round(global_logit, 5),
-        distinct_payer_count=payer_count,
+        distinct_payer_count=len(fhir_credit_by_parent) + len(mrf_credit_by_parent),
         distinct_fhir_payer_count=len(fhir_credit_by_parent),
         distinct_mrf_only_payer_count=len(mrf_credit_by_parent),
         fhir_payer_credit=fhir_credit,
         mrf_only_payer_credit=mrf_only_credit,
     )
+
+
+def score_address_corroboration(
+    *,
+    fhir_parent_n_locs: Mapping[str, int],
+    mrf_parent_n_locs: Mapping[str, int] | None = None,
+    anchor: AnchorEvidence | None = None,
+    options: CorroborationScoreOptions | None = None,
+) -> CorroborationScoreResult:
+    """Compute calibrated V8 additive Empirical-Bayes 0..100 score and 1..5 tier."""
+    resolved_anchor = anchor or AnchorEvidence()
+    resolved_options = options or CorroborationScoreOptions()
+    mrf_locs_map: Mapping[str, int] = mrf_parent_n_locs if isinstance(mrf_parent_n_locs, Mapping) else {}
+    active_fhir, active_mrf, fhir_credits, mrf_credits = _resolve_active_payer_credits(
+        fhir_parent_n_locs, mrf_locs_map, resolved_options
+    )
+    logit, strongest_vote = _compute_payer_logit(
+        active_fhir,
+        active_mrf,
+        fhir_credits,
+        mrf_credits,
+        fhir_rel_by_parent=resolved_options.fhir_reliability or {},
+        mrf_rel_by_parent=resolved_options.mrf_reliability or {},
+        options=resolved_options,
+        is_organization=resolved_anchor.is_organization,
+    )
+    logit += _compute_anchor_logit(resolved_anchor)
+    has_any_anchor = (
+        resolved_anchor.has_cms_doctors or resolved_anchor.has_pecos_ffs or resolved_anchor.has_nppes_primary
+    )
+    if not fhir_credits and not mrf_credits and not has_any_anchor:
+        logit += ZERO_EVIDENCE_PENALTY
+    if resolved_options.self_role is not None:
+        logit += resolved_options.self_role.logit_delta()
+    if resolved_options.npi_best_logit is not None:
+        is_street = (resolved_options.address_precision or "").lower() == "street"
+        logit = cap_below_best_office(
+            max(-LOGIT_CLAMP, min(LOGIT_CLAMP, logit)),
+            resolved_options.npi_best_logit,
+            exact_anchor=resolved_anchor.has_exact_office_anchor and is_street,
+            payer_count=len(fhir_credits) + len(mrf_credits),
+            strongest_vote=strongest_vote,
+            exact_office_payer_count=resolved_options.exact_office_payer_count if is_street else 0,
+            is_organization=resolved_anchor.is_organization,
+        )
+    return _build_score_result(logit, fhir_credits, mrf_credits, resolved_options)
 
 
 def select_hybrid_locations(
@@ -1104,12 +1147,14 @@ def copy_stage_export_sql(
     stage_table: str,
     *,
     affected_group_table: str | None = None,
+    has_entity_subtype_column: bool = False,
 ) -> str:
-    """SELECT used with PostgreSQL COPY TO STDOUT for the Rust V5 binary ``--stage`` input."""
+    """SELECT used with PostgreSQL COPY TO STDOUT for the Rust V8 binary ``--stage`` input."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(stage_table, "stage_table")
     entity_npi = "COALESCE(t.npi, t.inferred_npi)"
     aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", entity_npi)
+    subtype_col = ",\n        t.entity_subtype" if has_entity_subtype_column else ""
     return f"""
     SELECT
         t.location_key,
@@ -1124,7 +1169,7 @@ def copy_stage_export_sql(
         NULLIF(UPPER(LEFT(BTRIM(COALESCE(NULLIF(t.state_code, ''), t.state_name, '')), 2)), '') AS state_code,
         t.lat,
         t.long,
-        t.address_precision
+        t.address_precision{subtype_col}
       FROM {db_schema}.{stage_table} AS t{aff}
      WHERE t.entity_type = 'npi'
        AND {entity_npi} IS NOT NULL
@@ -1240,12 +1285,20 @@ def copy_mrf_evidence_export_sql(
     *,
     has_year_column: bool = True,
     affected_group_table: str | None = None,
+    archive_table: str | None = None,
 ) -> str:
-    """SELECT for ``--mrf`` streaming input to the Rust V5 binary (latest active year per issuer)."""
+    """SELECT for ``--mrf`` streaming input to the Rust V8 binary (latest active year per issuer)."""
     _validate_identifier(db_schema, "db_schema")
     aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", "m.npi")
     year_cte_body, year_join, year_pred = _mrf_year_clauses_sql(db_schema, has_year_column=has_year_column)
     year_cte = f"\n    WITH {year_cte_body.lstrip()}" if year_cte_body else ""
+    if archive_table:
+        _validate_identifier(archive_table, "archive_table")
+        archive_join = f"\n      LEFT JOIN {db_schema}.{archive_table} AS arch ON arch.address_key = m.address_key"
+        premise_col = ",\n        arch.premise_key"
+    else:
+        archive_join = ""
+        premise_col = ""
     return f"""{year_cte}
     SELECT
         m.npi::bigint,
@@ -1254,9 +1307,9 @@ def copy_mrf_evidence_export_sql(
         m.address_key,
         m.issuer_id,
         m.issuer_name,
-        m.source_url
+        m.source_url{premise_col}
       FROM {db_schema}.mrf_address_evidence AS m{aff}
-      {year_join}
+      {year_join}{archive_join}
      WHERE m.npi IS NOT NULL
        AND COALESCE(LOWER(m.type), '') <> 'mail'{year_pred}
     """
@@ -1344,7 +1397,7 @@ def prepare_payer_corroboration_table_sql(
     *,
     unlogged: bool = True,
 ) -> str:
-    """Create the sharded work table holding distinct payer-building pairs."""
+    """Create the sharded work table holding distinct payer-building-office pairs."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(corrob_table, "corrob_table")
     storage_mode = "UNLOGGED " if unlogged else ""
@@ -1354,7 +1407,8 @@ def prepare_payer_corroboration_table_sql(
         npi bigint NOT NULL,
         building_key varchar(128) NOT NULL,
         channel char(1) NOT NULL CHECK (channel IN ('f', 'm')),
-        parent_key varchar(128) NOT NULL
+        parent_key varchar(128) NOT NULL,
+        address_key uuid
     );
     """
 
@@ -1370,6 +1424,7 @@ class PayerObservations:
     filters: str
     fallback: str
     parent_fields: tuple[str, str, str]
+    address_key_expr: str = "NULL::uuid"
 
 
 def _fhir_source_clauses_sql(
@@ -1428,6 +1483,7 @@ def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> Pay
         stale_endpoint_filter + superseded_run_filter,
         fallback_uuid,
         parent_fields,
+        address_key_expr="overlay.address_key",
     )
 
 
@@ -1466,9 +1522,15 @@ def load_mrf_payer_corroboration_sql(
     affected_group_table: str | None = None,
     archive_table: str = "address_archive_v2",
 ) -> str:
-    """Seed distinct ``(npi, building_key, 'm', parent_key)`` rows using source_url & LEFT JOIN registry."""
+    """Seed distinct ``(npi, building_key, 'm', parent_key, address_key)`` rows using source_url & registry."""
     _validate_identifier(archive_table, "archive_table")
-    config = MrfCorroborationSqlConfig(shards, has_registry_tables, has_year_column, affected_group_table)
+    config = MrfCorroborationSqlConfig(
+        shards,
+        has_registry_tables,
+        has_year_column,
+        affected_group_table,
+        archive_table=archive_table if has_archive_table else None,
+    )
     return mrf_payer_evidence_insert_sql(db_schema, corrob_table, config)
 
 
@@ -1488,45 +1550,50 @@ def mrf_observations(db_schema: str, config: MrfCorroborationSqlConfig) -> Payer
     cte_sql = ("WITH " + ", ".join(ctes)) if ctes else ""
     year_clause = f"\n      {year_pred}" if year_pred else ""
     affected_join = _affected_npi_join_sql(db_schema, config.affected_group_table, "aff", "m.npi")
+    if config.archive_table:
+        _validate_identifier(config.archive_table, "archive_table")
+        archive_join = f" LEFT JOIN {db_schema}.{config.archive_table} AS arch ON arch.address_key = m.address_key"
+        fallback = "COALESCE(arch.premise_key, m.address_key)"
+    else:
+        archive_join = ""
+        fallback = "m.address_key"
     return PayerObservations(
         "m",
         "m",
         cte_sql,
-        f"{db_schema}.mrf_address_evidence AS m {affected_join} {issuer_join} {year_join}",
+        f"{db_schema}.mrf_address_evidence AS m {affected_join} {issuer_join} {year_join}{archive_join}",
         f" AND COALESCE(LOWER(m.type), '') <> 'mail'{year_clause}",
-        "m.address_key",
+        fallback,
         (org_expr, "COALESCE(m.source_url, '')", group_expr),
+        address_key_expr="m.address_key",
     )
 
 
-def insert_payer_observations_sql(db_schema, corrob_table, config, source, *, prepared=None):
+def insert_payer_observations_sql(
+    db_schema, corrob_table, config, source, *, prepared=None, has_prepared_address_key: bool = False
+):
     """Apply the same clinician-scoped aliases and global deduplication to both paths."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(corrob_table, "corrob_table")
     if prepared:
         _validate_identifier(prepared)
-        ctes, filters = "", ""
-        relations = f"pg_temp.{prepared} AS computed"
+        ctes, filters, relations = "", "", f"pg_temp.{prepared} AS computed"
         npi, parent = "computed.npi", "computed.parent_key"
+        addr_key = "computed.address_key" if has_prepared_address_key else "NULL::uuid"
     else:
-        ctes, filters = source.ctes, source.filters
-        npi = f"{source.alias}.npi"
+        ctes, filters, npi = source.ctes, source.filters, f"{source.alias}.npi"
         building = building_key_sql(f"{source.alias}.first_line", f"{source.alias}.postal_code", source.fallback)
-        parent = payer_parent_key_sql(*source.parent_fields)
+        parent, addr_key = payer_parent_key_sql(*source.parent_fields), f"({source.address_key_expr})::uuid"
         relations = f"{source.relations} CROSS JOIN LATERAL (SELECT {building} AS building_key) AS computed"
-    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, npi)
+    alias_join, resolved_building_key = _alias_lookup_sql(db_schema, config.alias_table, npi)
     return f"""{ctes}
-    INSERT INTO {db_schema}.{corrob_table} (shard, npi, building_key, channel, parent_key)
-    SELECT DISTINCT
-        {_shard_expr(npi, config.shards)} AS shard,
-        {npi}::bigint AS npi,
-        {key} AS building_key,
-        '{source.channel}'::char(1) AS channel,
-        {parent} AS parent_key
+    INSERT INTO {db_schema}.{corrob_table} (shard, npi, building_key, channel, parent_key, address_key)
+    SELECT DISTINCT {_shard_expr(npi, config.shards)} AS shard, {npi}::bigint AS npi,
+           {resolved_building_key} AS building_key, '{source.channel}'::char(1) AS channel,
+           {parent} AS parent_key, {addr_key} AS address_key
       FROM {relations}
       {alias_join}
-     WHERE {npi} IS NOT NULL
-       AND computed.building_key IS NOT NULL{filters};
+     WHERE {npi} IS NOT NULL AND computed.building_key IS NOT NULL{filters};
     """
 
 
@@ -1582,34 +1649,28 @@ def load_hospital_buildings_table_sql(
     """
 
 
-def _shard_source_stats_sql(db_schema: str, *, has_source_stats_table: bool) -> dict[str, str]:
-    default_f_pos = DEFAULT_FHIR_RELIABILITY.llr_pos
-    default_f_neg = DEFAULT_FHIR_RELIABILITY.llr_neg
-    default_m_pos = DEFAULT_MRF_RELIABILITY.llr_pos
-    default_m_neg = DEFAULT_MRF_RELIABILITY.llr_neg
-    if has_source_stats_table:
-        return {
-            "f_join": (
-                f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS fs "
-                "ON fs.channel = 'f' AND fs.parent_key = fw.parent_key"
-            ),
-            "m_join": (
-                f"LEFT JOIN {db_schema}.address_corroboration_source_stats AS ms "
-                "ON ms.channel = 'm' AND ms.parent_key = mw.parent_key"
-            ),
-            "f_pos": f"COALESCE(fs.llr_pos::double precision, {default_f_pos:.8f}::double precision)",
-            "f_neg": f"COALESCE(fs.llr_neg::double precision, {default_f_neg:.8f}::double precision)",
-            "m_pos": f"COALESCE(ms.llr_pos::double precision, {default_m_pos:.8f}::double precision)",
-            "m_neg": f"COALESCE(ms.llr_neg::double precision, {default_m_neg:.8f}::double precision)",
-        }
-    return {
-        "f_join": "",
-        "m_join": "",
-        "f_pos": f"{default_f_pos:.8f}::double precision",
-        "f_neg": f"{default_f_neg:.8f}::double precision",
-        "m_pos": f"{default_m_pos:.8f}::double precision",
-        "m_neg": f"{default_m_neg:.8f}::double precision",
-    }
+def _v8_score_constants() -> v8_sql.V8ScoreConstants:
+    return v8_sql.V8ScoreConstants(
+        bias=V5_LOGIT_BIAS,
+        best_margin=BEST_OFFICE_MARGIN,
+        below_default_logit=BELOW_DEFAULT_LOGIT,
+        strict_threshold=DEFAULT_STRICT_THRESHOLD,
+        logit_clamp=LOGIT_CLAMP,
+        w_doc=W_CMS_DOCTORS,
+        w_doc_abs=W_CMS_DOCTORS_ABSENT,
+        doc_exp=DOC_FANOUT_EXP,
+        w_pri=W_NPPES_PRIMARY,
+        w_pri_abs=W_NPPES_PRIMARY_ABSENT,
+        w_rec=W_RECENT_PRIMARY_HERE,
+        zero_ev=ZERO_EVIDENCE_PENALTY,
+        default_f_pos=DEFAULT_FHIR_RELIABILITY.llr_pos,
+        default_f_neg=DEFAULT_FHIR_RELIABILITY.llr_neg,
+        default_m_pos=DEFAULT_MRF_RELIABILITY.llr_pos,
+        default_m_neg=DEFAULT_MRF_RELIABILITY.llr_neg,
+        nppes_bit=NPPES_SOURCE_BIT,
+        cms_bit=CMS_DOCTORS_SOURCE_BIT,
+        recent_months=RECENT_PRIMARY_LOOKBACK_MONTHS,
+    )
 
 
 def _shard_geo_logit_sql() -> tuple[str, str]:
@@ -1634,25 +1695,6 @@ def _shard_geo_logit_sql() -> tuple[str, str]:
     return haversine_sql, geo_logit_sql
 
 
-def _shard_clamped_logit_sql(geo_logit_sql: str) -> str:
-    raw_logit_sql = (
-        f"({V5_LOGIT_BIAS:.4f}::double precision "
-        "+ COALESCE(na.total_absence_logit, 0.0::double precision) "
-        "+ COALESCE(fa.f_pos_sum, 0.0::double precision) - COALESCE(fa.f_neg_sum, 0.0::double precision) "
-        "+ COALESCE(ma.m_pos_sum, 0.0::double precision) - COALESCE(ma.m_neg_sum, 0.0::double precision) "
-        f"+ CASE WHEN sb.has_cms_doctors THEN {W_CMS_DOCTORS:.4f}::double precision / power(GREATEST(1, nanc.n_doc_bldgs)::double precision, {DOC_FANOUT_EXP:.2f}) "
-        f"WHEN COALESCE(nanc.n_doc_bldgs, 0) > 0 THEN ({W_CMS_DOCTORS_ABSENT:.4f})::double precision ELSE 0.0::double precision END "
-        f"+ CASE WHEN sb.has_nppes_primary THEN {W_NPPES_PRIMARY:.4f}::double precision + CASE WHEN sb.has_recent_nppes_primary THEN {W_RECENT_PRIMARY_HERE:.4f}::double precision ELSE 0.0::double precision END "
-        f"WHEN COALESCE(nanc.has_pri_any, false) THEN ({W_NPPES_PRIMARY_ABSENT:.4f})::double precision ELSE 0.0::double precision END "
-        f"+ {geo_logit_sql} "
-        f"+ CASE WHEN COALESCE(fa.distinct_fhir_payer_count, 0) = 0 AND COALESCE(ma.distinct_mrf_only_payer_count, 0) = 0 "
-        f"AND NOT sb.has_cms_doctors AND NOT sb.has_nppes_primary THEN ({ZERO_EVIDENCE_PENALTY:.4f})::double precision ELSE 0.0::double precision END)"
-    )
-    return (
-        f"LEAST({LOGIT_CLAMP:.1f}::double precision, GREATEST(({-LOGIT_CLAMP:.1f})::double precision, {raw_logit_sql}))"
-    )
-
-
 def _shard_affected_filter_sql(db_schema: str, affected_group_table: str | None, entity_npi: str) -> str:
     if not affected_group_table:
         return ""
@@ -1664,242 +1706,6 @@ def _shard_affected_filter_sql(db_schema: str, affected_group_table: str | None,
                  WHERE aff.entity_npi IS NOT NULL
                    AND aff.entity_npi = {entity_npi}
            )"""
-
-
-def _shard_stage_rows_cte_sql(db_schema: str, stage_table: str, config: ShardCorroborationSqlConfig) -> str:
-    entity_npi = "COALESCE(t.npi, t.inferred_npi)"
-    stage_bldg_expr = building_key_sql(
-        "t.first_line",
-        "COALESCE(NULLIF(t.zip5, ''), t.postal_code)",
-        "COALESCE(t.premise_key, t.address_key)",
-    )
-    state_expr = "NULLIF(UPPER(LEFT(BTRIM(COALESCE(NULLIF(t.state_code, ''), t.state_name, '')), 2)), '')"
-    affected_filter = _shard_affected_filter_sql(db_schema, config.affected_group_table, entity_npi)
-    alias_join, key = _alias_lookup_sql(db_schema, config.alias_table, entity_npi)
-    return f"""
-    WITH stage_rows AS (
-        SELECT
-            t.location_key,
-            {entity_npi}::bigint AS npi,
-            CASE WHEN LOWER(t.address_precision) = 'street' THEN t.address_key END AS street_address_key,
-            CASE WHEN LOWER(COALESCE(t.type, '')) = 'mail' THEN computed.building_key ELSE {key} END AS building_key,
-            (COALESCE(LOWER(t.type), '') = 'mail') AS is_mail,
-            (LOWER(COALESCE(t.address_precision, '')) NOT IN ('unknown', 'city_zip')) AS is_street_precision,
-            t.type,
-            t.address_source_mask,
-            t.date_added,
-            {state_expr}::varchar(2) AS norm_state,
-            t.lat::double precision AS lat,
-            t.long::double precision AS lon
-          FROM {db_schema}.{stage_table} AS t
-          CROSS JOIN LATERAL (SELECT {stage_bldg_expr} AS building_key) AS computed
-          {alias_join}
-         WHERE t.entity_type = 'npi'
-           AND {entity_npi} IS NOT NULL
-           AND computed.building_key IS NOT NULL
-           AND {_shard_expr(entity_npi, config.shards)} = {int(config.shard)}{affected_filter}
-    ),"""
-
-
-def _shard_office_ctes_sql() -> str:
-    """Keep exact street anchors separate from the per-building scoring inputs."""
-    return f"""
-    office_anchors AS (
-        SELECT DISTINCT npi, street_address_key
-          FROM stage_rows
-         WHERE NOT is_mail AND street_address_key IS NOT NULL
-           AND ((address_source_mask & {CMS_DOCTORS_SOURCE_BIT}) <> 0
-                OR ((address_source_mask & {NPPES_SOURCE_BIT}) <> 0 AND LOWER(type) IN ('primary', 'secondary')))
-    ),
-    building_observations AS (
-        SELECT
-            sr.npi,
-            sr.building_key,
-            MAX(sr.norm_state COLLATE "C") FILTER (
-                WHERE sr.norm_state COLLATE "C" ~ '^[A-Z][A-Z]$'
-            )::varchar(2) AS bldg_state,
-            -- Compare whole points at the precision stored by the native scorer.
-            MIN(ARRAY[sr.lat::real, sr.lon::real]) FILTER (
-                WHERE sr.lat BETWEEN -90 AND 90 AND sr.lon BETWEEN -180 AND 180
-            ) AS geo,
-            bool_or(
-                LOWER(COALESCE(sr.type, '')) = 'primary'
-                AND (COALESCE(sr.address_source_mask, 0) & {NPPES_SOURCE_BIT}) <> 0
-            ) AS has_nppes_primary,
-            bool_or(
-                LOWER(COALESCE(sr.type, '')) = 'primary'
-                AND (COALESCE(sr.address_source_mask, 0) & {NPPES_SOURCE_BIT}) <> 0
-                AND sr.date_added IS NOT NULL
-                AND sr.date_added >= (CURRENT_DATE - INTERVAL '{RECENT_PRIMARY_LOOKBACK_MONTHS} months')::date
-            ) AS has_recent_nppes_primary,
-            bool_or(
-                (COALESCE(sr.address_source_mask, 0) & {CMS_DOCTORS_SOURCE_BIT}) <> 0
-            ) AS has_cms_doctors,
-            bool_or(sr.is_street_precision) AS has_street_row
-          FROM stage_rows AS sr
-         WHERE NOT sr.is_mail
-         GROUP BY sr.npi, sr.building_key
-    ),
-    stage_buildings_raw AS (
-        SELECT npi, building_key, bldg_state,
-               geo[1]::double precision AS lat, geo[2]::double precision AS lon,
-               has_nppes_primary, has_recent_nppes_primary, has_cms_doctors, has_street_row
-          FROM building_observations
-    ),"""
-
-
-def _shard_anchor_ctes_sql(haversine_sql: str) -> str:
-    return f"""
-    npi_anchors AS (
-        SELECT
-            npi,
-            COUNT(*) FILTER (WHERE has_cms_doctors)::int AS n_doc_bldgs,
-            bool_or(has_nppes_primary) AS has_pri_any,
-            bool_or(has_nppes_primary AND lat IS NOT NULL AND lon IS NOT NULL) AS has_pri_geo
-          FROM stage_buildings_raw
-         GROUP BY npi
-    ),
-    anchor_geos AS (
-        SELECT
-            s.npi,
-            s.lat AS alat,
-            s.lon AS alon
-          FROM stage_buildings_raw AS s
-          JOIN npi_anchors AS na ON na.npi = s.npi
-         WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL
-           AND ((na.has_pri_geo AND s.has_nppes_primary) OR (NOT na.has_pri_geo AND s.has_cms_doctors))
-    ),
-    building_distances AS (
-        SELECT sb.npi, sb.building_key, MIN({haversine_sql}) AS min_dist_mi
-          FROM stage_buildings_raw AS sb
-          JOIN anchor_geos AS ag ON ag.npi = sb.npi
-         WHERE sb.lat IS NOT NULL AND sb.lon IS NOT NULL
-         GROUP BY sb.npi, sb.building_key
-    ),
-    stage_buildings AS (
-        SELECT
-            sb.*,
-            CASE WHEN COALESCE(na.has_pri_geo, false) THEN sb.has_nppes_primary
-                 ELSE (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) END AS is_anchor,
-            bd.min_dist_mi
-          FROM stage_buildings_raw AS sb
-          LEFT JOIN npi_anchors AS na ON na.npi = sb.npi
-          LEFT JOIN building_distances AS bd ON bd.npi = sb.npi AND bd.building_key = sb.building_key
-    ),
-    npi_primary_states AS (
-        SELECT
-            npi,
-            ARRAY_AGG(DISTINCT bldg_state) FILTER (WHERE bldg_state IS NOT NULL) AS primary_states
-          FROM stage_buildings_raw
-         WHERE has_nppes_primary
-         GROUP BY npi
-    ),"""
-
-
-def _shard_fhir_ctes_sql(
-    db_schema: str,
-    corrob_table: str,
-    shard_int: int,
-    stats_sql_by_key: Mapping[str, str],
-) -> str:
-    credit_expr = per_npi_payer_credit_sql("n_locs")
-    return f"""
-    fhir_pairs AS (
-        SELECT DISTINCT npi, building_key, parent_key
-          FROM {db_schema}.{corrob_table}
-         WHERE shard = {shard_int} AND channel = 'f'
-    ),
-    npi_fhir_parents AS (
-        SELECT DISTINCT npi, parent_key FROM fhir_pairs
-    ),
-    fhir_weighted AS (
-        SELECT
-            fw.npi,
-            fw.building_key,
-            fw.parent_key,
-            fw.n_locs,
-            ({stats_sql_by_key["f_pos"]}) AS pos_logit,
-            ({stats_sql_by_key["f_neg"]}) AS neg_logit,
-            {credit_expr} AS unit_credit
-          FROM (
-              SELECT npi, building_key, parent_key, COUNT(*) OVER (PARTITION BY npi, parent_key) AS n_locs
-                FROM fhir_pairs
-          ) AS fw
-          {stats_sql_by_key["f_join"]}
-    ),
-    fhir_agg AS (
-        SELECT
-            npi,
-            building_key,
-            COUNT(*)::int AS distinct_fhir_payer_count,
-            LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS fhir_payer_credit,
-            jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
-            SUM(pos_logit) AS f_pos_sum,
-            MAX(pos_logit) AS f_max_pos,
-            SUM(neg_logit) AS f_neg_sum,
-            MIN(n_locs)::int AS min_fhir_n_locs
-          FROM fhir_weighted
-         GROUP BY npi, building_key
-    ),"""
-
-
-def _shard_mrf_ctes_sql(
-    db_schema: str,
-    corrob_table: str,
-    shard_int: int,
-    stats_sql_by_key: Mapping[str, str],
-) -> str:
-    credit_expr = per_npi_payer_credit_sql("n_locs")
-    return f"""
-    mrf_pairs AS (
-        SELECT DISTINCT c.npi, c.building_key, c.parent_key
-          FROM {db_schema}.{corrob_table} AS c
-         WHERE c.shard = {shard_int}
-           AND c.channel = 'm'
-           AND NOT EXISTS (
-                SELECT 1
-                  FROM npi_fhir_parents AS nfp
-                 WHERE nfp.npi = c.npi AND nfp.parent_key = c.parent_key
-           )
-    ),
-    mrf_weighted AS (
-        SELECT
-            mw.npi,
-            mw.building_key,
-            mw.parent_key,
-            mw.n_locs,
-            ({stats_sql_by_key["m_pos"]}) AS pos_logit,
-            ({stats_sql_by_key["m_neg"]}) AS neg_logit,
-            {credit_expr} AS unit_credit
-          FROM (
-              SELECT npi, building_key, parent_key, COUNT(*) OVER (PARTITION BY npi, parent_key) AS n_locs
-                FROM mrf_pairs
-          ) AS mw
-          {stats_sql_by_key["m_join"]}
-    ),
-    mrf_only_agg AS (
-        SELECT
-            npi,
-            building_key,
-            COUNT(*)::int AS distinct_mrf_only_payer_count,
-            LEAST(9999.99, ROUND(SUM(unit_credit)::numeric, 2))::numeric(6, 2) AS mrf_only_payer_credit,
-            jsonb_object_agg(parent_key, pos_logit) AS payer_positive_logits,
-            SUM(pos_logit) AS m_pos_sum,
-            MAX(pos_logit) AS m_max_pos,
-            SUM(neg_logit) AS m_neg_sum,
-            MIN(n_locs)::int AS min_mrf_n_locs
-          FROM mrf_weighted
-         GROUP BY npi, building_key
-    ),
-    npi_absence AS (
-        SELECT npi, SUM(neg_logit) AS total_absence_logit
-          FROM (
-              SELECT DISTINCT npi, 'f'::char(1) AS ch, parent_key, neg_logit FROM fhir_weighted
-              UNION ALL
-              SELECT DISTINCT npi, 'm'::char(1) AS ch, parent_key, neg_logit FROM mrf_weighted
-          ) AS u
-         GROUP BY npi
-    ),"""
 
 
 # Matches cap_below_best_office: shards split by NPI, so one window sees every office of a provider.
@@ -1916,79 +1722,22 @@ _BEST_OFFICE_CAP_CTE_SQL = f"""
     ),"""
 
 
-def _shard_scored_ctes_sql(db_schema: str, config: ShardCorroborationSqlConfig, clamped_logit: str) -> str:
+def _shard_hospital_clauses_sql(db_schema: str, config: ShardCorroborationSqlConfig) -> tuple[str, str]:
     hospital_table = config.hospital_table
-    hospital_join = ""
-    hospital_expr = "false"
-    if hospital_table:
-        _validate_identifier(hospital_table, "hospital_table")
-        hospital_join = f"LEFT JOIN {db_schema}.{hospital_table} AS hosp ON hosp.building_key = sb.building_key"
-        hospital_expr = "(hosp.building_key IS NOT NULL)"
-        if config.alias_table:
-            _validate_identifier(config.alias_table)
-            hospital_join += f"""
+    if not hospital_table:
+        return "", "false"
+    _validate_identifier(hospital_table, "hospital_table")
+    hospital_join = f"LEFT JOIN {db_schema}.{hospital_table} AS hosp ON hosp.building_key = sb.building_key"
+    hospital_expr = "(hosp.building_key IS NOT NULL)"
+    if config.alias_table:
+        _validate_identifier(config.alias_table)
+        hospital_join += f"""
             LEFT JOIN (SELECT DISTINCT a.npi, a.building_key
                        FROM {db_schema}.{config.alias_table} AS a
                        JOIN {db_schema}.{hospital_table} AS h ON h.building_key = a.legacy_key) AS alias_hospital
             ON alias_hospital.npi = sb.npi AND alias_hospital.building_key = sb.building_key"""
-            hospital_expr = "(hosp.building_key IS NOT NULL OR alias_hospital.building_key IS NOT NULL)"
-    return f"""
-    bldg_raw AS (
-        SELECT
-            sb.npi,
-            sb.building_key, sb.has_street_row,
-            COALESCE(fa.distinct_fhir_payer_count, 0)::int AS distinct_fhir_payer_count,
-            COALESCE(ma.distinct_mrf_only_payer_count, 0)::int AS distinct_mrf_only_payer_count,
-            (COALESCE(fa.distinct_fhir_payer_count, 0) + COALESCE(ma.distinct_mrf_only_payer_count, 0))::int AS distinct_payer_count,
-            COALESCE(fa.fhir_payer_credit, 0::numeric)::numeric(6, 2) AS fhir_payer_credit,
-            COALESCE(ma.mrf_only_payer_credit, 0::numeric)::numeric(6, 2) AS mrf_only_payer_credit,
-            {hospital_expr} AS is_hospital_facility,
-            COALESCE(fa.payer_positive_logits, '{{}}'::jsonb) || COALESCE(ma.payer_positive_logits, '{{}}'::jsonb) AS payer_positive_logits,
-            LEAST(fa.min_fhir_n_locs, ma.min_mrf_n_locs)::int AS min_payer_npi_location_count,
-            GREATEST(fa.f_max_pos, ma.m_max_pos, 0.0) AS strongest_vote,
-            ({clamped_logit}) AS raw_logit
-          FROM stage_buildings AS sb
-          LEFT JOIN npi_anchors AS nanc ON nanc.npi = sb.npi
-          LEFT JOIN npi_primary_states AS nps ON nps.npi = sb.npi
-          LEFT JOIN npi_absence AS na ON na.npi = sb.npi
-          LEFT JOIN fhir_agg AS fa ON fa.npi = sb.npi AND fa.building_key = sb.building_key
-          LEFT JOIN mrf_only_agg AS ma ON ma.npi = sb.npi AND ma.building_key = sb.building_key
-          {hospital_join}
-    ),{_BEST_OFFICE_CAP_CTE_SQL}"""
-
-
-def _office_score_ctes_sql() -> str:
-    """Apply the independent support exception only to individually anchored offices."""
-    return f"""
-    office_logits AS (
-        SELECT
-            sr.location_key,
-            sr.building_key,
-            sr.is_mail,
-            COALESCE(bs.payer_positive_logits, '{{}}'::jsonb) AS payer_positive_logits,
-            CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_payer_count, 0) END AS distinct_payer_count,
-            CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_fhir_payer_count, 0) END AS distinct_fhir_payer_count,
-            CASE WHEN sr.is_mail THEN 0 ELSE COALESCE(bs.distinct_mrf_only_payer_count, 0) END AS distinct_mrf_only_payer_count,
-            CASE WHEN sr.is_mail THEN 0::numeric(6,2) ELSE COALESCE(bs.fhir_payer_credit, 0::numeric(6,2)) END AS fhir_payer_credit,
-            CASE WHEN sr.is_mail THEN 0::numeric(6,2) ELSE COALESCE(bs.mrf_only_payer_credit, 0::numeric(6,2)) END AS mrf_only_payer_credit,
-            CASE WHEN sr.is_mail THEN false ELSE COALESCE(bs.is_hospital_facility, false) END AS is_hospital_facility,
-            CASE WHEN sr.is_mail THEN NULL::int ELSE bs.min_payer_npi_location_count END AS min_payer_npi_location_count,
-            CASE WHEN bs.v5_logit < bs.raw_logit AND oa.street_address_key IS NOT NULL
-                       AND bs.distinct_payer_count >= 2
-                       AND FLOOR(100.0 / (1.0 + exp(bs.strongest_vote - bs.raw_logit)) + 0.5) >= {DEFAULT_STRICT_THRESHOLD}
-                 THEN bs.raw_logit
-                 ELSE COALESCE(bs.v5_logit, ({-LOGIT_CLAMP:.1f})::double precision)
-            END AS v5_logit
-          FROM stage_rows AS sr
-          LEFT JOIN bldg_scored AS bs
-            ON NOT sr.is_mail AND bs.npi = sr.npi AND bs.building_key = sr.building_key
-          LEFT JOIN office_anchors AS oa
-            ON oa.npi = sr.npi AND oa.street_address_key = sr.street_address_key
-    ),
-    scored AS (
-        SELECT ol.*, FLOOR(100.0 / (1.0 + exp(-ol.v5_logit)) + 0.5)::smallint AS v5_score
-          FROM office_logits AS ol
-    )"""
+        hospital_expr = "(hosp.building_key IS NOT NULL OR alias_hospital.building_key IS NOT NULL)"
+    return hospital_join, hospital_expr
 
 
 def _shard_update_sql(
@@ -2048,6 +1797,28 @@ def _shard_update_sql(
     """
 
 
+def _shard_stage_rows_cte_sql(db_schema: str, stage_table: str, config: ShardCorroborationSqlConfig) -> str:
+    entity_npi = "COALESCE(t.npi, t.inferred_npi)"
+    affected_filter = _shard_affected_filter_sql(db_schema, config.affected_group_table, entity_npi)
+    shard_pred = f"{_shard_expr(entity_npi, config.shards)} = {int(config.shard)}{affected_filter}"
+    alias_clause = _alias_lookup_sql(db_schema, config.alias_table, entity_npi)
+    return v8_sql.stage_rows_cte_sql(
+        db_schema,
+        stage_table,
+        shard_pred,
+        alias_clause,
+        has_entity_subtype_column=config.has_entity_subtype_column,
+    )
+
+
+def _shard_office_ctes_sql() -> str:
+    return v8_sql.office_observations_ctes_sql(_v8_score_constants())
+
+
+def _shard_anchor_ctes_sql(haversine_sql: str) -> str:
+    return v8_sql.anchor_distance_ctes_sql(haversine_sql)
+
+
 def apply_payer_corroboration_shard_sql(
     db_schema: str,
     stage_table: str,
@@ -2055,29 +1826,53 @@ def apply_payer_corroboration_shard_sql(
     *,
     config: ShardCorroborationSqlConfig,
 ) -> str:
-    """Pure-SQL V5 fallback: score one NPI hash shard using additive Empirical-Bayes log-odds."""
+    """Pure-SQL V8 scorer: score one NPI hash shard using additive Empirical-Bayes log-odds."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(stage_table, "stage_table")
     _validate_identifier(corrob_table, "corrob_table")
-    shard_int = int(config.shard)
-    stats_sql_by_key = _shard_source_stats_sql(db_schema, has_source_stats_table=config.has_source_stats_table)
-    haversine_sql, geo_logit_sql = _shard_geo_logit_sql()
-    clamped_logit = _shard_clamped_logit_sql(geo_logit_sql)
-    return "".join(
-        (
-            _shard_stage_rows_cte_sql(db_schema, stage_table, config),
-            _shard_office_ctes_sql(),
-            _shard_anchor_ctes_sql(haversine_sql),
-            _shard_fhir_ctes_sql(db_schema, corrob_table, shard_int, stats_sql_by_key),
-            _shard_mrf_ctes_sql(db_schema, corrob_table, shard_int, stats_sql_by_key),
-            _shard_scored_ctes_sql(db_schema, config, clamped_logit),
-            _office_score_ctes_sql(),
-            _shard_update_sql(
-                db_schema,
-                stage_table,
-                has_building_key_column=config.has_building_key_column,
-                has_global_logit_column=config.has_global_logit_column,
-                has_payer_logits_column=config.has_payer_logits_column,
-            ),
-        )
+    shard_int, consts = int(config.shard), _v8_score_constants()
+    has_v8_cols = bool(config.has_source_stats_table and config.has_source_stats_v8_columns)
+    stats_by_key = v8_sql.source_stats_v8_sql(
+        db_schema, consts, has_source_stats_table=config.has_source_stats_table, has_v8_columns=has_v8_cols
     )
+    haversine_sql, geo_logit_sql = _shard_geo_logit_sql()
+    entity_npi = "COALESCE(t.npi, t.inferred_npi)"
+    shard_pred = (
+        f"{_shard_expr(entity_npi, config.shards)} = {shard_int}"
+        f"{_shard_affected_filter_sql(db_schema, config.affected_group_table, entity_npi)}"
+    )
+    credit_expr = per_npi_payer_credit_sql("n_locs")
+    hospital_join, hospital_expr = _shard_hospital_clauses_sql(db_schema, config)
+    sections = (
+        v8_sql.stage_rows_cte_sql(
+            db_schema,
+            stage_table,
+            shard_pred,
+            _alias_lookup_sql(db_schema, config.alias_table, entity_npi),
+            has_entity_subtype_column=config.has_entity_subtype_column,
+        ),
+        v8_sql.office_observations_ctes_sql(consts),
+        _shard_anchor_ctes_sql(haversine_sql),
+        v8_sql.canonical_and_fhir_ctes_sql(
+            db_schema,
+            corrob_table,
+            shard_int,
+            stats_by_key,
+            credit_expr,
+            has_v8_stats_columns=has_v8_cols,
+            has_corrob_address_key=config.has_corrob_address_key_column,
+        ),
+        v8_sql.mrf_and_absence_ctes_sql(db_schema, stats_by_key, credit_expr, has_v8_stats_columns=has_v8_cols),
+        v8_sql.bldg_scored_ctes_sql(
+            hospital_join, hospital_expr, v8_sql.clamped_v8_logit_sql(geo_logit_sql, consts), consts
+        ),
+        v8_sql.office_scored_ctes_sql(consts),
+        _shard_update_sql(
+            db_schema,
+            stage_table,
+            has_building_key_column=config.has_building_key_column,
+            has_global_logit_column=config.has_global_logit_column,
+            has_payer_logits_column=config.has_payer_logits_column,
+        ),
+    )
+    return "".join(sections)

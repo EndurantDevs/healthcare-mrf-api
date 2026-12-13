@@ -46,23 +46,41 @@ def _sql_text_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _loo_score_expr(credit_alias: str = "c") -> str:
-    return (
-        "FLOOR(100.0 / (1.0 + exp(-GREATEST(-15.0, LEAST(15.0, "
-        f"a.global_logit - {credit_alias}.pos_logit "
-        "- CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1 "
-        "AND (COALESCE(a.address_source_mask, 0) & 4) = 0 "
-        "AND NOT (LOWER(COALESCE(a.type, '')) = 'primary' "
-        "AND (COALESCE(a.address_source_mask, 0) & 1) <> 0) "
-        "THEN 1.50 ELSE 0.0 END)))) + 0.5)::int"
+def _loo_score_expr(credit_alias: str = "c", *, has_inline_logits: bool = False) -> str:
+    row_anchor_fallback = (
+        "(COALESCE(a.address_source_mask, 0) & 20) <> 0 "
+        "OR (LOWER(COALESCE(a.type, '')) = 'primary' AND (COALESCE(a.address_source_mask, 0) & 1) <> 0)"
     )
+    if has_inline_logits:
+        is_anchored_expr = (
+            f"COALESCE((a.payer_positive_logits->>'_anchored')::double precision <> 0, ({row_anchor_fallback}))"
+        )
+    else:
+        is_anchored_expr = f"({row_anchor_fallback})"
+    zero_ev_penalty = (
+        f"CASE WHEN COALESCE(a.distinct_payer_count, 0) <= 1 AND NOT ({is_anchored_expr}) THEN 1.50 ELSE 0.0 END"
+    )
+    if has_inline_logits:
+        loo_logit = (
+            "CASE WHEN a.payer_positive_logits ? '_raw_logit' "
+            "THEN LEAST(a.global_logit, "
+            f"(a.payer_positive_logits->>'_raw_logit')::double precision - {credit_alias}.pos_logit - {zero_ev_penalty}) "
+            f"ELSE a.global_logit - {credit_alias}.pos_logit - {zero_ev_penalty} END"
+        )
+    else:
+        loo_logit = f"a.global_logit - {credit_alias}.pos_logit - {zero_ev_penalty}"
+    return f"FLOOR(100.0 / (1.0 + exp(-GREATEST(-15.0, LEAST(15.0, {loo_logit})))) + 0.5)::int"
 
 
 def _loo_lateral_subquery_sql(credit_table: str | None, *, has_inline_logits: bool = False) -> str:
-    loo_score_sql = _loo_score_expr("c")
+    loo_score_sql = _loo_score_expr("c", has_inline_logits=has_inline_logits)
     arms = []
     if has_inline_logits:
-        arms.append("SELECT key AS parent_key, value::real AS pos_logit FROM jsonb_each_text(a.payer_positive_logits)")
+        arms.append(
+            "SELECT key AS parent_key, value::real AS pos_logit "
+            "FROM jsonb_each_text(a.payer_positive_logits) "
+            "WHERE left(key, 1) <> '_'"
+        )
     if credit_table:
         legacy_only = " AND a.payer_positive_logits IS NULL" if has_inline_logits else ""
         arms.append(
@@ -239,10 +257,47 @@ async def _resolve_selectable_relation(connection, schemas: Sequence[str], table
     return None
 
 
-async def _load_network_parent_map(connection, binding_table: str, source_table: str) -> dict[int, str]:
+async def _load_clone_alias_map(connection, source_stats_table: str | None) -> dict[str, str]:
+    if not source_stats_table:
+        return {}
+    has_canonical = bool(
+        await connection.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_attribute
+                 WHERE attrelid = to_regclass($1::text)
+                   AND attname = 'canonical_parent_key'
+                   AND attnum > 0
+                   AND NOT attisdropped
+            )
+            """,
+            source_stats_table,
+        )
+    )
+    if not has_canonical:
+        return {}
+    alias_rows = await connection.fetch(
+        f"""
+        SELECT DISTINCT ON (parent_key) parent_key, canonical_parent_key
+          FROM {source_stats_table}
+         WHERE canonical_parent_key IS NOT NULL
+         ORDER BY parent_key, (channel = 'f') DESC, channel ASC
+        """
+    )
+    return {str(row["parent_key"]): str(row["canonical_parent_key"]) for row in alias_rows}
+
+
+async def _load_network_parent_map(
+    connection,
+    binding_table: str,
+    source_table: str,
+    *,
+    clone_alias_by_parent: Mapping[str, str] | None = None,
+) -> dict[int, str]:
     from process.address_corroboration_scoring import normalize_payer_parent_key
 
-    rows = await connection.fetch(
+    binding_rows = await connection.fetch(
         f"""
         SELECT DISTINCT ON (b.network_id)
             b.network_id,
@@ -256,11 +311,14 @@ async def _load_network_parent_map(connection, binding_table: str, source_table:
          ORDER BY b.network_id, b.created_at DESC NULLS LAST, b.source_id
         """
     )
+    alias_lookup = clone_alias_by_parent or {}
     parent_by_network: dict[int, str] = {}
-    for row in rows:
-        parent_key = normalize_payer_parent_key(row["org_name"] or row["source_id"], row["api_base"], None)
+    for binding_row in binding_rows:
+        parent_key = normalize_payer_parent_key(
+            binding_row["org_name"] or binding_row["source_id"], binding_row["api_base"], None
+        )
         if parent_key:
-            parent_by_network[int(row["network_id"])] = parent_key
+            parent_by_network[int(binding_row["network_id"])] = alias_lookup.get(parent_key, parent_key)
     return parent_by_network
 
 
@@ -290,12 +348,18 @@ async def resolve_loo_score_inputs(
     binding_candidates = _unique_schemas(control_schema, "registry", base_relation.schema_name)
     credit_table = await _resolve_selectable_relation(connection, base_candidates, "npi_building_payer_credit")
     source_table = await _resolve_selectable_relation(connection, base_candidates, "provider_directory_source")
+    source_stats_table = await _resolve_selectable_relation(
+        connection, base_candidates, "address_corroboration_source_stats"
+    )
     binding_table = await _resolve_selectable_relation(connection, binding_candidates, "registry_network_binding")
     if not (source_table and binding_table and (has_inline_logits or credit_table)):
         return None
     if not has_inline_logits and not await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {credit_table})"):
         return None
-    parent_by_network = await _load_network_parent_map(connection, binding_table, source_table)
+    clone_alias_by_parent = await _load_clone_alias_map(connection, source_stats_table)
+    parent_by_network = await _load_network_parent_map(
+        connection, binding_table, source_table, clone_alias_by_parent=clone_alias_by_parent
+    )
     if not parent_by_network:
         return None
     network_ids_by_parent: dict[str, list[int]] = {}

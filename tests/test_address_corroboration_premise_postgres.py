@@ -43,7 +43,7 @@ async def _create_inputs(conn):
             (LIKE overlay, type text, issuer_id int, issuer_name text, source_url text);
         CREATE TEMP TABLE provider_enrollment_hospital(address_line_1 text,zip_code text);
         {_OFFICES_DDL}
-        INSERT INTO provider_enrollment_hospital VALUES ('100 N CTR RD','10001');
+        INSERT INTO provider_enrollment_hospital VALUES ('100 N PKVW RD','10001');
         """)
     await conn.executemany(
         "INSERT INTO archive_snapshot VALUES ($1,$2,$3)",
@@ -65,13 +65,13 @@ async def _seed_office_evidence(conn):
     """Populate stage, FHIR and marketplace witnesses for eight candidate alias classes."""
     stages = []
     for npi in range(40, 48):
-        for kind, line in (("primary", "100 NORTH CENTER RD"), ("practice", "100 N CTR RD")):
+        for kind, line in (("primary", "100 NORTH PARKVIEW RD"), ("practice", "100 N PKVW RD")):
             stages.append((f"{npi}-{kind}", npi, line, _key(3), _key(40), kind))
     stages.extend(
         [
-            ("40-mail", 40, "100 N CTR RD", _key(3), _key(40), "mail"),
-            ("41-other-premise", 41, "100 SOUTH CENTER RD", _key(5), _key(50), "practice"),
-            ("48-practice", 48, "100 N CTR RD", _key(3), _key(40), "practice"),
+            ("40-mail", 40, "100 N PKVW RD", _key(3), _key(40), "mail"),
+            ("41-other-premise", 41, "100 SOUTH PARKVIEW RD", _key(5), _key(50), "practice"),
+            ("48-practice", 48, "100 N PKVW RD", _key(3), _key(40), "practice"),
         ]
     )
     await conn.executemany(
@@ -83,19 +83,19 @@ async def _seed_office_evidence(conn):
     await conn.executemany(
         "INSERT INTO overlay VALUES ($1,$2,'10001',$3,'payer-one')",
         [
-            (40, "100 NORTH CENTER RD", _key(1)),
-            (40, "100 N CTR RD", _key(3)),
-            (42, "100 NORTH CENTER RD", _key(4)),  # Separate suite at the same premise.
-            (43, "100 N CTR RD", _key(6)),  # Cycle
-            (44, "100 N CTR RD", _key(8)),  # Dangling redirect
-            (45, "100 N CTR RD", None),  # Unidentified office
-            (48, "100 NORTH CENTER RD", _key(3)),  # Source-only split, with no second stage witness
+            (40, "100 NORTH PARKVIEW RD", _key(1)),
+            (40, "100 N PKVW RD", _key(3)),
+            (42, "100 NORTH PARKVIEW RD", _key(4)),  # Separate suite at the same premise.
+            (43, "100 N PKVW RD", _key(6)),  # Cycle
+            (44, "100 N PKVW RD", _key(8)),  # Dangling redirect
+            (45, "100 N PKVW RD", None),  # Unidentified office
+            (48, "100 NORTH PARKVIEW RD", _key(3)),  # Source-only split, with no second stage witness
         ],
     )
     await conn.executemany(
         """
         INSERT INTO mrf_address_evidence(npi,first_line,postal_code,address_key,type,issuer_name)
-        VALUES ($1,'100 N CTR RD','10001',$2,'practice','payer-two')""",
+        VALUES ($1,'100 N PKVW RD','10001',$2,'practice','payer-two')""",
         [(40, _key(3)), (46, _key(4))],
     )
     await conn.execute("UPDATE offices SET premise_key=$1 WHERE location_key='47-practice'", _key(50))
@@ -219,7 +219,7 @@ async def _create_confirmed_aliases(conn, schema):
     assert await conn.fetch(scoped) == await conn.fetch(alias_sql)
     await conn.execute(f"CREATE TEMP TABLE aliases AS {alias_sql}")
     assert [tuple(row) for row in await conn.fetch("SELECT * FROM aliases")] == [
-        (40, "100|CTR|10001", "100|CENTER|10001")
+        (40, "100|PKVW|10001", "100|PARKVIEW|10001")
     ]
 
 
@@ -312,7 +312,7 @@ async def test_exact_office_aliases_credit_and_exclusions():
             await _create_inputs(conn)
             offices = await _score_fixture(conn)
             for tag in ("40-primary", "40-practice"):
-                assert offices[tag]["building_key"] == "100|CENTER|10001"
+                assert offices[tag]["building_key"] == "100|PARKVIEW|10001"
                 assert offices[tag]["distinct_payer_count"] == 2
                 assert offices[tag]["distinct_fhir_payer_count"] == offices[tag]["distinct_mrf_only_payer_count"] == 1
                 assert offices[tag]["is_hospital_facility"]
@@ -325,11 +325,11 @@ async def test_exact_office_aliases_credit_and_exclusions():
             _assert_office_below_best_is_capped(offices["49-best"], offices["49-weaker"])
             _assert_city_only_sets_no_bar(offices["50-city"], offices["50-street"])
             _assert_supported_offices({key: office["confidence_score"] for key, office in offices.items()})
-            assert offices["40-mail"]["building_key"] == "100|CTR|10001"
+            assert offices["40-mail"]["building_key"] == "100|PKVW|10001"
             assert offices["40-mail"]["confidence_score"] == 0
             assert json.loads(offices["40-mail"]["payer_positive_logits"]) == {}
             for npi in range(41, 49):
-                assert offices[f"{npi}-practice"]["building_key"] == "100|CTR|10001"
+                assert offices[f"{npi}-practice"]["building_key"] == "100|PKVW|10001"
     finally:
         await conn.close()
 
@@ -555,7 +555,7 @@ async def test_multiple_candidate_offices_keep_clinician_scope_and_reject_shared
                     for npi in (50, 51)
                     for exact, spellings in (
                         (1, ("100 FIRST RD", "100 FIRSTS RD")),
-                        (2, ("100 CTR RD", "100 CENTER RD" if npi == 50 else "100 FIRST RD")),
+                        (2, ("100 PKVW RD", "100 PARKVIEW RD" if npi == 50 else "100 FIRST RD")),
                     )
                     for spelling in spellings
                 ],
@@ -564,8 +564,8 @@ async def test_multiple_candidate_offices_keep_clinician_scope_and_reject_shared
             assert [
                 tuple(office) for office in await conn.fetch(f"SELECT * FROM ({aliases}) a ORDER BY legacy_key")
             ] == [
-                (50, "100|CTR|10001", "100|CENTER|10001"),
                 (50, "100|FIRSTS|10001", "100|1ST|10001"),
+                (50, "100|PKVW|10001", "100|PARKVIEW|10001"),
             ]
     finally:
         await conn.close()
@@ -597,8 +597,11 @@ def _correlated_anchor_ctes_sql(haversine_sql):
         SELECT
             npi,
             COUNT(*) FILTER (WHERE has_cms_doctors)::int AS n_doc_bldgs,
+            COUNT(*) FILTER (WHERE has_pecos_ffs)::int AS n_pecos_bldgs,
             bool_or(has_nppes_primary) AS has_pri_any,
-            bool_or(has_nppes_primary AND lat IS NOT NULL AND lon IS NOT NULL) AS has_pri_geo
+            bool_or(has_nppes_primary AND lat IS NOT NULL AND lon IS NOT NULL) AS has_pri_geo,
+            bool_or(has_cms_doctors AND lat IS NOT NULL AND lon IS NOT NULL) AS has_doc_geo,
+            bool_or(is_org) AS is_org
           FROM stage_buildings_raw
          GROUP BY npi
     ),
@@ -610,13 +613,16 @@ def _correlated_anchor_ctes_sql(haversine_sql):
           FROM stage_buildings_raw AS s
           JOIN npi_anchors AS na ON na.npi = s.npi
          WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL
-           AND ((na.has_pri_geo AND s.has_nppes_primary) OR (NOT na.has_pri_geo AND s.has_cms_doctors))
+           AND ((na.has_pri_geo AND s.has_nppes_primary)
+                OR (NOT na.has_pri_geo AND na.has_doc_geo AND s.has_cms_doctors)
+                OR (NOT na.has_pri_geo AND NOT na.has_doc_geo AND s.has_pecos_ffs))
     ),
     stage_buildings AS (
         SELECT
             sb.*,
             CASE WHEN COALESCE(na.has_pri_geo, false) THEN sb.has_nppes_primary
-                 ELSE (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) END AS is_anchor,
+                 WHEN COALESCE(na.has_doc_geo, false) THEN (sb.has_cms_doctors AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL)
+                 ELSE (sb.has_pecos_ffs AND sb.lat IS NOT NULL AND sb.lon IS NOT NULL) END AS is_anchor,
             (
                 SELECT MIN({haversine_sql})
                   FROM anchor_geos AS ag

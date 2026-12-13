@@ -394,13 +394,13 @@ def _write_rust_stage_and_fhir_fixtures(tmp_path: Path) -> dict[str, Path]:
     stage.write_text(
         "\n".join(
             [
-                "lk_good\t1003000001\t100 North Center Road STE 200\t48104\tpk1\tak1\tprimary\t5\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
-                "lk_good_unit\t1003000001\t100 N CTR RD STE 200\t48104\tpk1\tak1\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tpremise",
-                "lk_other_center\t1003000002\t100 North Center Rd\t48104\tpk-other\tak-other\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise",
-                "lk_other_ctr\t1003000002\t100 N CTR RD STE 200\t48104\tpk-other\tak-other-suite\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise",
+                "lk_good\t1003000001\t100 North Parkview Road STE 200\t48104\tpk1\tak1\tprimary\t5\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
+                "lk_good_unit\t1003000001\t100 N PKVW RD STE 200\t48104\tpk1\tak1\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tpremise",
+                "lk_other_center\t1003000002\t100 North Parkview Rd\t48104\tpk-other\tak-other\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise",
+                "lk_other_ctr\t1003000002\t100 N PKVW RD STE 200\t48104\tpk-other\tak-other-suite\tpractice\t0\t\\N\tMI\t\\N\t\\N\tpremise",
                 "lk_stale\t1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tpractice\t0\t\\N\tMI\t44.7631\t-85.6206\tpremise",
-                "lk_mail\t1003000001\t100 N CTR RD STE 200\t48104\tpk1\tak1m\tmail\t1\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
-                "lk_cz\t1003000001\t100 North Center Road STE 200\t48104\tpk1\tak1c\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tcity_zip",
+                "lk_mail\t1003000001\t100 N PKVW RD STE 200\t48104\tpk1\tak1m\tmail\t1\t2026-01-15\tMI\t42.2808\t-83.7430\tpremise",
+                "lk_cz\t1003000001\t100 North Parkview Road STE 200\t48104\tpk1\tak1c\tpractice\t0\t\\N\tMI\t42.2808\t-83.7430\tcity_zip",
             ]
         )
         + "\n",
@@ -424,16 +424,16 @@ def _write_rust_stage_and_fhir_fixtures(tmp_path: Path) -> dict[str, Path]:
     fhir.write_text(
         "\n".join(
             [
-                "1003000001\t100 North Center Road\t48104\tpk1\tak1\tsrc_uhc",
-                "1003000001\t100 N CTR RD Suite 200\t48104\tpk1\tak1\tsrc_aetna",
+                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_uhc",
+                "1003000001\t100 N PKVW RD Suite 200\t48104\tpk1\tak1\tsrc_aetna",
                 # Stale HAP source claims lk_stale — dropped because src_hap_new is newer.
                 "1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tsrc_hap_old",
                 # Quarantined source claims lk_stale — dropped.
                 "1003000001\t500 Far Away Rd\t49684\tpk2\tak2\tsrc_quar",
                 # Active HAP + duplicate tmhp.com both claim lk_good -> tmhp collapses to 1 HCSC.
-                "1003000001\t100 North Center Road\t48104\tpk1\tak1\tsrc_hap_new",
-                "1003000001\t100 North Center Road\t48104\tpk1\tak1\tsrc_tx_1",
-                "1003000001\t100 North Center Road\t48104\tpk1\tak1\tsrc_tx_2",
+                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_hap_new",
+                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_tx_1",
+                "1003000001\t100 North Parkview Road\t48104\tpk1\tak1\tsrc_tx_2",
             ]
         )
         + "\n",
@@ -451,12 +451,12 @@ def _write_rust_mrf_and_hospital_fixtures(tmp_path: Path) -> dict[str, Path]:
         "\n".join(
             [
                 # 3 cloned Humana HIOS entries -> collapse to 1 HUMANA.
-                "1003000001\t100 N CTR RD\t48104\tak1\t15980\tHumana\thttps://humana.example/providers.json",
-                "1003000001\t100 N CTR RD\t48104\tak1\t17808\t17808\thttps://humana.example/providers.json",
-                "1003000001\t100 N CTR RD\t48104\tak1\t41809\t41809\t",
+                "1003000001\t100 N PKVW RD\t48104\tak1\t15980\tHumana\thttps://humana.example/providers.json",
+                "1003000001\t100 N PKVW RD\t48104\tak1\t17808\t17808\thttps://humana.example/providers.json",
+                "1003000001\t100 N PKVW RD\t48104\tak1\t41809\t41809\t",
                 # 2 HIOS entries sharing one directory host -> collapse to 1 HOST:directory.example.
-                "1003000001\t100 N CTR RD\t48104\tak1\t17859\t17859\thttps://directory.example/cms/2026/p.json",
-                "1003000001\t100 N CTR RD\t48104\tak1\t26075\t26075\thttps://directory.example/cms/2026/p.json",
+                "1003000001\t100 N PKVW RD\t48104\tak1\t17859\t17859\thttps://directory.example/cms/2026/p.json",
+                "1003000001\t100 N PKVW RD\t48104\tak1\t26075\t26075\thttps://directory.example/cms/2026/p.json",
                 # UHC stale MRF row on lk_stale -> suppressed because UHC is in FHIR for this NPI.
                 "1003000001\t500 Far Away Rd\t49684\tak2\t99999\tUnitedHealthcare\thttps://uhc.com/mrf.json",
             ]
@@ -464,23 +464,23 @@ def _write_rust_mrf_and_hospital_fixtures(tmp_path: Path) -> dict[str, Path]:
         + "\n",
         encoding="utf-8",
     )
-    hosp.write_text("500 Far Away Rd\t49684\n100 N CTR RD\t48104\n", encoding="utf-8")
+    hosp.write_text("500 Far Away Rd\t49684\n100 N PKVW RD\t48104\n", encoding="utf-8")
     return {"issuer_parents": issuer_parents, "mrf": mrf, "hosp": hosp}
 
 
 def _assert_rust_score_rows(rows_by_key: dict[str, list[str]]) -> None:
     # Confirmed aliases share a building -> 4 FHIR (UHC, Aetna, HAP, HCSC) + 2 MRF (Humana, bestlife).
-    assert rows_by_key["lk_good"][1] == "100|CENTER|48104"
-    assert rows_by_key["lk_good_unit"][1] == "100|CENTER|48104"
+    assert rows_by_key["lk_good"][1] == "100|PARKVIEW|48104"
+    assert rows_by_key["lk_good_unit"][1] == "100|PARKVIEW|48104"
     assert int(rows_by_key["lk_good"][2]) == 6
     assert int(rows_by_key["lk_good"][3]) == 4
     assert int(rows_by_key["lk_good"][4]) == 2
     assert rows_by_key["lk_good"][7] == rows_by_key["lk_good_unit"][7] == "t"
-    assert rows_by_key["lk_mail"][1] == "100|CTR|48104" and rows_by_key["lk_mail"][7] == "f"
+    assert rows_by_key["lk_mail"][1] == "100|PKVW|48104" and rows_by_key["lk_mail"][7] == "f"
     assert json.loads(rows_by_key["lk_mail"][12]) == {}
-    assert rows_by_key["lk_other_center"][1] == "100|CENTER|48104"
+    assert rows_by_key["lk_other_center"][1] == "100|PARKVIEW|48104"
     assert rows_by_key["lk_other_center"][7] == "f"
-    assert rows_by_key["lk_other_ctr"][1] == "100|CTR|48104" and rows_by_key["lk_other_ctr"][7] == "t"
+    assert rows_by_key["lk_other_ctr"][1] == "100|PKVW|48104" and rows_by_key["lk_other_ctr"][7] == "t"
     assert rows_by_key["lk_good"][10] == rows_by_key["lk_good_unit"][10]
 
     # lk_stale had stale HAP, quarantined feed, and UHC MRF -> 0 counted payers, hospital=t.
@@ -498,7 +498,7 @@ def _assert_rust_credit_rows(credits_out: Path, rows_by_key: dict[str, list[str]
     assert len(credit_lines) == 6
     weights_by_parent = {cols[2]: float(cols[4]) for cols in credit_lines}
     for location in ("lk_good", "lk_good_unit", "lk_cz"):
-        assert json.loads(rows_by_key[location][12]) == weights_by_parent
+        assert json.loads(rows_by_key[location][12]) == {**weights_by_parent, "_anchored": 1}
         assert all(cols[1] == rows_by_key[location][1] for cols in credit_lines)
     assert {credit_cols[2] for credit_cols in credit_lines} == {
         "UNITEDHEALTH_GROUP",
@@ -516,7 +516,7 @@ def _assert_rust_python_parity(
     credits_out: Path,
 ) -> None:
     report_by_field = json.loads(stats_out.read_text(encoding="utf-8"))
-    assert report_by_field["building_identity_version"] == 2
+    assert report_by_field["building_identity_version"] == 3
     assert "src_hap_old" in report_by_field["dropped_stale_fhir_sources"]
     assert "src_quar" in report_by_field["dropped_stale_fhir_sources"]
     fhir_rel_by_parent = {
@@ -577,7 +577,7 @@ def test_scores_from_a_scorer_built_for_another_formula_are_refused():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["exit 1", "echo 1", "printf 'address-corroboration/2\\nextra\\n'"])
+@pytest.mark.parametrize("reply", ["exit 1", "echo 1", "printf 'address-corroboration/3\\nextra\\n'"])
 async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, reply):
     binary = tmp_path / "scorer"
     binary.write_text(f"#!/bin/sh\n{reply}\n")
@@ -639,7 +639,7 @@ async def test_rust_binary_end_to_end_parity_and_dedup(tmp_path: Path, with_alia
     )
     if with_aliases:
         aliases = tmp_path / "office_aliases.tsv"
-        aliases.write_text("1003000001\t100|CTR|48104\t100|CENTER|48104\n", encoding="utf-8")
+        aliases.write_text("1003000001\t100|PKVW|48104\t100|PARKVIEW|48104\n", encoding="utf-8")
         command_args += ["--office-aliases", str(aliases)]
     await rust_runner._execute_rust_scorer(command_args)
 
@@ -647,8 +647,8 @@ async def test_rust_binary_end_to_end_parity_and_dedup(tmp_path: Path, with_alia
         cols[0]: cols for line in scores_out.read_text(encoding="utf-8").splitlines() for cols in (line.split("\t"),)
     }
     if not with_aliases:
-        assert rows_by_key["lk_good"][1:5] == ["100|CENTER|48104", "3", "3", "0"]
-        assert rows_by_key["lk_good_unit"][1:5] == ["100|CTR|48104", "3", "1", "2"]
+        assert rows_by_key["lk_good"][1:5] == ["100|PARKVIEW|48104", "3", "3", "0"]
+        assert rows_by_key["lk_good_unit"][1:5] == ["100|PKVW|48104", "3", "1", "2"]
         assert rows_by_key["lk_good"][7] == "f" and rows_by_key["lk_good_unit"][7] == "t"
         return
     _assert_rust_score_rows(rows_by_key)

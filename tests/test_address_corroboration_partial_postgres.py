@@ -108,12 +108,12 @@ async def test_native_pages_match_sql_after_aliases_and_eligibility(payer_inputs
     expected = await load(False)
     assert not observed
     assert expected == [
-        (2, 10, "77|MAIN|01234", "f", "HOST:one.example"),
-        (2, 10, "77|MAIN|01234", "m", "ORG:PLAN_A"),
-        (2, 10, f"uuid:{UUID(int=1)}", "f", "HOST:one.example"),
-        (2, 10, f"uuid:{UUID(int=2)}", "m", "ORG:PLAN_A"),
-        (3, 11, "55|PINE|01234", "m", "HOST:two.example"),
-        (3, 11, "77|1ST|01234", "f", "HOST:one.example"),
+        (2, 10, "77|MAIN|01234", "f", "HOST:one.example", None),
+        (2, 10, "77|MAIN|01234", "m", "ORG:PLAN_A", None),
+        (2, 10, f"uuid:{UUID(int=1)}", "f", "HOST:one.example", UUID(int=2)),
+        (2, 10, f"uuid:{UUID(int=2)}", "m", "ORG:PLAN_A", UUID(int=2)),
+        (3, 11, "55|PINE|01234", "m", "HOST:two.example", None),
+        (3, 11, "77|1ST|01234", "f", "HOST:one.example", None),
     ]
     await database.status(f"TRUNCATE {schema}.pairs")
     assert await load(True) == expected

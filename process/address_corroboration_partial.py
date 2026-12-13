@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from functools import partial
 from uuid import uuid4
 
@@ -40,14 +41,29 @@ def _can_prepare(database, config):
     )
 
 
+def _is_v2_prepare(prepare) -> bool:
+    return getattr(prepare, "__name__", "") == "prepare_payer_evidence_v2"
+
+
 def phase_options(callbacks, schema, table, config, source):
     """Use the ordinary SQL loader when the native page contract is unavailable."""
     if not _can_prepare(callbacks.database, config):
         return {}
     if not callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", True):
         return {}
-    prepare = getattr(rows.native_preparation_module(), "prepare_payer_evidence_v1", None)
-    if not callable(prepare) or callbacks.database is not admission._native().db:
+    if callbacks.database is not admission._native().db:
+        return {}
+    native_mod = rows.native_preparation_module()
+    prepare_v2 = getattr(native_mod, "prepare_payer_evidence_v2", None)
+    prepare_v1 = getattr(native_mod, "prepare_payer_evidence_v1", None)
+    has_addr_expr = bool(getattr(source, "address_key_expr", None))
+    if callable(prepare_v2) and has_addr_expr:
+        prepare = prepare_v2
+    elif callable(prepare_v1):
+        prepare = prepare_v1
+        if source is not None and has_addr_expr:
+            source = replace(source, address_key_expr=None)
+    else:
         return {}
     return {"execute": partial(_execute, source, schema, table, config, prepare)}
 
@@ -56,10 +72,13 @@ def _observation_sql(source):
     # Bound every variable field before it enters the cursor. One extra character
     # tells the consumer to fall back for the entire channel, without truncation.
     alias = source.alias
+    addr_expr = getattr(source, "address_key_expr", None)
+    address_fields = (f"({addr_expr})::text",) if addr_expr else ()
     fields = (
         f"UPPER({alias}.first_line)",
         f"{alias}.postal_code",
         f"({source.fallback})::text",
+        *address_fields,
         *source.parent_fields,
     )
     bounded = ",".join(f"LEFT(({field})::text, {_FIELD_LIMIT + 1})" for field in fields)
@@ -77,7 +96,7 @@ def _parent_sql():
         WITH ORDINALITY AS p(org, api, grp, ord) ORDER BY p.ord"""
 
 
-async def _copy_page(driver, name, prepare, page, parent_query):
+async def _copy_page(driver, name, prepare, page, parent_query, *, has_address_key: bool = False):
     pairs, descriptions, filtered, duplicates = await drain_operation(
         asyncio.to_thread(prepare, [tuple(row) for row in page]), preserve_cancellation=True
     )
@@ -86,9 +105,12 @@ async def _copy_page(driver, name, prepare, page, parent_query):
     if not pairs:
         return 0
     parents = await parent_query.fetch(*zip(*descriptions, strict=True))
-    if len(parents) != len(descriptions) or any(not 0 <= slot < len(parents) for _, _, slot in pairs):
+    if len(parents) != len(descriptions) or any(not 0 <= entry[2] < len(parents) for entry in pairs):
         raise RuntimeError("partial payer parent mapping differs")
-    records = ((npi, building, parents[slot][0]) for npi, building, slot in pairs)
+    if has_address_key:
+        records = ((npi, building, parents[slot][0], addr_key) for npi, building, slot, addr_key in pairs)
+    else:
+        records = ((npi, building, parents[slot][0]) for npi, building, slot in pairs)
     copied = await driver.copy_records_to_table(name, schema_name="pg_temp", records=records)
     if copied != f"COPY {len(pairs)}":
         raise RuntimeError("partial payer COPY accounting differs")
@@ -99,8 +121,10 @@ async def _stage_channel(driver, name, source, prepare) -> int | None:
     """Return staged rows, including zero, or None to replay an oversized channel in SQL."""
     if driver.is_in_transaction() is not True:
         raise RuntimeError("partial payer COPY requires its executing transaction")
+    has_address_key = _is_v2_prepare(prepare) and bool(getattr(source, "address_key_expr", None))
+    addr_col = ", address_key uuid" if has_address_key else ""
     await driver.execute(f"""CREATE TEMP TABLE {name} (
-        npi bigint NOT NULL, building_key text NOT NULL, parent_key text NOT NULL
+        npi bigint NOT NULL, building_key text NOT NULL, parent_key text NOT NULL{addr_col}
     ) ON COMMIT DROP""")
     cursor = await driver.cursor(_observation_sql(source))
     # This expression exceeds the driver's default statement cache limit.
@@ -112,7 +136,7 @@ async def _stage_channel(driver, name, source, prepare) -> int | None:
                 "Partial payer channel %s using SQL after oversized input at %d staged rows", source.channel, count
             )
             return None
-        count += await _copy_page(driver, name, prepare, page, parent_query)
+        count += await _copy_page(driver, name, prepare, page, parent_query, has_address_key=has_address_key)
     if await driver.fetchval(f"SELECT count(*) FROM pg_temp.{name}") != count:
         raise RuntimeError("partial payer stage count differs")
     await driver.execute(f"ANALYZE pg_temp.{name}")
@@ -124,10 +148,14 @@ async def _stage_channel(driver, name, source, prepare) -> int | None:
 async def _execute(source, schema, table, config, prepare, fallback):
     """Only insert globally distinct, alias-resolved pairs after the whole channel is ready."""
     name = "payer_page_" + uuid4().hex
+    has_address_key = _is_v2_prepare(prepare) and bool(getattr(source, "address_key_expr", None))
     async with admission.native_transaction() as session:
         await admission._native()._apply_entity_address_transaction_settings()
         driver = await _copy_driver(session)
-        if await _stage_channel(driver, name, source, prepare) is not None:
-            statement = scoring.insert_payer_observations_sql(schema, table, config, source, prepared=name)
+        staged = await _stage_channel(driver, name, source, prepare)
+        if staged is not None:
+            statement = scoring.insert_payer_observations_sql(
+                schema, table, config, source, prepared=name, has_prepared_address_key=has_address_key
+            )
             return await admission.tuned_status(statement)
     return await admission.tuned_status(fallback)

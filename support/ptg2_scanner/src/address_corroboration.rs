@@ -7,12 +7,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub const SCORING_VERSION: u32 = 7;
+pub use crate::address_building_key::{normalize_building_key, BUILDING_IDENTITY_VERSION};
+
+pub const SCORING_VERSION: u32 = 8;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
 pub const DEFAULT_HIGH_RECALL_THRESHOLD: i16 = 10;
 pub const DEFAULT_STRICT_THRESHOLD: i16 = 85;
+pub const EXACT_OFFICE_ESCAPE_MIN_PAYERS: u32 = 3;
+pub const EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD: i16 = 95;
+pub const EXTREME_FANOUT_FREE_LOCS: u32 = 10;
+pub const EXTREME_FANOUT_EXP: f64 = 0.50;
+pub const REGIONAL_SILENCE_MAX_STATES: usize = 5;
+pub const REGIONAL_SILENCE_MIN_NPIS: u64 = 100;
 
 // A source's fitted evidence counts in full, for a listing and for silence, so
 // this bias puts address_score = 45 at one unit of net evidence.
@@ -28,6 +36,9 @@ pub const BELOW_DEFAULT_LOGIT: f64 = -0.2412;
 pub const W_CMS_DOCTORS: f64 = 1.35;
 pub const W_CMS_DOCTORS_ABSENT: f64 = -0.30;
 pub const DOC_FANOUT_EXP: f64 = 0.25;
+pub const W_PECOS_FFS: f64 = 0.90;
+pub const W_PECOS_FFS_CO_BONUS: f64 = 0.20;
+pub const PECOS_FANOUT_EXP: f64 = 0.25;
 pub const W_NPPES_PRIMARY: f64 = 1.55;
 pub const W_NPPES_PRIMARY_ABSENT: f64 = -0.25;
 pub const W_RECENT_PRIMARY_HERE: f64 = 0.50;
@@ -60,14 +71,6 @@ pub const CLONE_MIN_SIZE_RATIO: f64 = 0.45;
 pub const CLONE_MIN_CONTAINMENT: f64 = 0.85;
 pub const CLONE_MIN_JACCARD: f64 = 0.60;
 pub const HIGH_RHO_THRESHOLD: f64 = 0.78;
-
-const SUITE_STOP_TOKENS: &[&str] = &[
-    "STE", "SUITE", "UNIT", "APT", "BLDG", "FL", "FLOOR", "RM", "ROOM", "DEPT", "STOP", "BOX",
-];
-
-const DIRECTIONAL_TOKENS: &[&str] = &[
-    "N", "S", "E", "W", "NE", "NW", "SE", "SW", "NORTH", "SOUTH", "EAST", "WEST",
-];
 
 const SHARED_FHIR_HOST_SUBSTRINGS: &[&str] = &[
     "1up.health",
@@ -175,6 +178,7 @@ const CORPORATE_PARENT_RULES: &[(&str, &[&str])] = &[
             "oscar health",
             "oscar insurance",
             "oscar buckeye",
+            "oscar garden state",
             "hioscar",
         ],
     ),
@@ -221,8 +225,13 @@ const CORPORATE_PARENT_RULES: &[(&str, &[&str])] = &[
             "guidewell",
             "blue cross blue shield of florida",
             "blue cross and blue shield of florida",
-            "health options",
+            "health options, inc",
+            "health options inc",
         ],
+    ),
+    (
+        "COMMUNITY_HEALTH_CHOICE",
+        &["community health choice", "communityhealthchoice.org"],
     ),
     ("BLUE_SHIELD_CA", &["blue shield of california"]),
     (
@@ -244,117 +253,11 @@ const CORPORATE_PARENT_RULES: &[(&str, &[&str])] = &[
 ];
 
 #[inline]
-fn map_number_word(token: &str) -> &str {
-    match token {
-        "FIRST" => "1ST",
-        "SECOND" => "2ND",
-        "THIRD" => "3RD",
-        "FOURTH" => "4TH",
-        "FIFTH" => "5TH",
-        "SIXTH" => "6TH",
-        "SEVENTH" => "7TH",
-        "EIGHTH" => "8TH",
-        "NINTH" => "9TH",
-        "TENTH" => "10TH",
-        "ONE" => "1",
-        "TWO" => "2",
-        "THREE" => "3",
-        "FOUR" => "4",
-        "FIVE" => "5",
-        "SIX" => "6",
-        "SEVEN" => "7",
-        "EIGHT" => "8",
-        "NINE" => "9",
-        "TEN" => "10",
-        "ELEVEN" => "11",
-        "TWELVE" => "12",
-        "THIRTEEN" => "13",
-        "FOURTEEN" => "14",
-        "FIFTEEN" => "15",
-        "SIXTEEN" => "16",
-        _ => token,
-    }
-}
-
-#[inline]
 fn truncate_ascii_or_char(s: &str, max_chars: usize) -> String {
     if s.len() <= max_chars {
         return s.to_owned();
     }
     s.chars().take(max_chars).collect()
-}
-
-/// Consolidate inline suite and spelled-out street-number variants onto one building key.
-///
-/// Matches Python `normalize_building_key` and PostgreSQL `building_key_sql` identically.
-pub fn normalize_building_key(
-    first_line: Option<&str>,
-    postal_code: Option<&str>,
-    fallback_key: Option<&str>,
-) -> Option<String> {
-    let mut zip5 = [0u8; 5];
-    let mut zlen = 0usize;
-    if let Some(pc) = postal_code {
-        for &b in pc.as_bytes() {
-            if b.is_ascii_digit() {
-                zip5[zlen] = b;
-                zlen += 1;
-                if zlen == 5 {
-                    break;
-                }
-            }
-        }
-    }
-
-    if zlen == 5
-        && let Some(line) = first_line
-        && !line.is_empty()
-    {
-        // Uppercase ASCII alphanumeric runs into tokens, stopping at suite keywords.
-        let mut house: Option<String> = None;
-        let mut primary: Option<String> = None;
-        let mut buf = String::with_capacity(24);
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i <= bytes.len() {
-            let is_alnum = i < bytes.len() && bytes[i].is_ascii_alphanumeric();
-            if is_alnum {
-                buf.push((bytes[i] as char).to_ascii_uppercase());
-            } else if !buf.is_empty() {
-                if SUITE_STOP_TOKENS.contains(&buf.as_str()) {
-                    break;
-                }
-                if house.is_none() {
-                    if !buf.bytes().all(|b| b.is_ascii_digit()) {
-                        break;
-                    }
-                    house = Some(std::mem::take(&mut buf));
-                } else if !DIRECTIONAL_TOKENS.contains(&buf.as_str()) {
-                    primary = Some(map_number_word(&buf).to_owned());
-                    break;
-                }
-                buf.clear();
-            }
-            i += 1;
-        }
-        if let (Some(h), Some(p)) = (house, primary) {
-            let zstr = std::str::from_utf8(&zip5).unwrap_or("");
-            let mut out = String::with_capacity(h.len() + p.len() + 7);
-            out.push_str(&h);
-            out.push('|');
-            out.push_str(&p);
-            out.push('|');
-            out.push_str(zstr);
-            return Some(truncate_ascii_or_char(&out, 128));
-        }
-    }
-
-    let fb = fallback_key.unwrap_or("").trim();
-    if !fb.is_empty() {
-        let out = format!("uuid:{}", fb.to_ascii_lowercase());
-        return Some(truncate_ascii_or_char(&out, 128));
-    }
-    None
 }
 
 fn clean_token(value: &str, max_len: usize) -> String {
@@ -474,6 +377,48 @@ pub fn score_from_logit(logit: f64) -> i16 {
 #[inline]
 pub fn per_npi_fanout_credit(n_locs: u32) -> f64 {
     1.0 / (n_locs.max(1) as f64).powf(FANOUT_EXP)
+}
+
+#[inline]
+pub fn extreme_fanout_multiplier(n_locs: u32, is_organization: bool) -> f64 {
+    if is_organization || n_locs <= EXTREME_FANOUT_FREE_LOCS {
+        1.0
+    } else {
+        (EXTREME_FANOUT_FREE_LOCS as f64 / n_locs as f64).powf(EXTREME_FANOUT_EXP)
+    }
+}
+
+#[inline]
+pub fn high_rho_multiplier(n_co_peers: usize) -> f64 {
+    if n_co_peers == 0 {
+        1.0
+    } else {
+        1.0 / ((1 + n_co_peers) as f64).sqrt()
+    }
+}
+
+#[inline]
+pub fn is_organization_subtype(subtype: Option<&str>) -> bool {
+    matches!(
+        subtype.map(str::trim),
+        Some(s) if s.eq_ignore_ascii_case("organization")
+            || s.eq_ignore_ascii_case("provider_directory_organization")
+    )
+}
+
+#[inline]
+pub fn should_skip_regional_silence(
+    bldg_state: [u8; 2],
+    covered_states: &[[u8; 2]],
+    source_n_npis: u64,
+    npi_payer_states: &[[u8; 2]],
+) -> bool {
+    bldg_state != [0, 0]
+        && source_n_npis >= REGIONAL_SILENCE_MIN_NPIS
+        && !covered_states.is_empty()
+        && covered_states.len() <= REGIONAL_SILENCE_MAX_STATES
+        && !covered_states.contains(&bldg_state)
+        && !npi_payer_states.contains(&bldg_state)
 }
 
 #[inline]
@@ -966,10 +911,13 @@ fn sorted_intersection_u64_len(a: &[u64], b: &[u64]) -> usize {
 #[derive(Debug, Clone, Copy)]
 pub struct BuildingScoreInput {
     pub has_cms_doctors: bool,
+    pub has_pecos_ffs: bool,
     pub has_nppes_primary: bool,
     pub has_recent_nppes_primary: bool,
     pub n_cms_doctors_buildings: u32,
+    pub n_pecos_ffs_buildings: u32,
     pub npi_has_primary_anywhere: bool,
+    pub is_organization: bool,
     pub distance_to_anchor_miles: Option<f64>,
     pub is_distance_anchor: bool,
     pub moved_out_of_state: bool,
@@ -982,7 +930,7 @@ pub struct BuildingScoreInput {
     pub distinct_mrf_only_count: u32,
 }
 
-/// Compute global V5 additive log-odds for one consolidated building.
+/// Compute global V8 additive log-odds for one consolidated building.
 pub fn compute_building_global_logit(input: &BuildingScoreInput) -> f64 {
     let mut z = V5_LOGIT_BIAS + input.npi_total_absence_logit;
     z += input.present_fhir_pos_sum - input.present_fhir_neg_sum;
@@ -991,6 +939,12 @@ pub fn compute_building_global_logit(input: &BuildingScoreInput) -> f64 {
     if input.has_cms_doctors {
         let scale = 1.0 / (input.n_cms_doctors_buildings.max(1) as f64).powf(DOC_FANOUT_EXP);
         z += W_CMS_DOCTORS * scale;
+        if input.has_pecos_ffs {
+            z += W_PECOS_FFS_CO_BONUS;
+        }
+    } else if input.has_pecos_ffs {
+        let scale = 1.0 / (input.n_pecos_ffs_buildings.max(1) as f64).powf(PECOS_FANOUT_EXP);
+        z += W_PECOS_FFS * scale;
     } else if input.n_cms_doctors_buildings > 0 {
         z += W_CMS_DOCTORS_ABSENT;
     }
@@ -1004,15 +958,18 @@ pub fn compute_building_global_logit(input: &BuildingScoreInput) -> f64 {
         z += W_NPPES_PRIMARY_ABSENT;
     }
 
-    z += geo_distance_logit(
-        input.distance_to_anchor_miles,
-        input.is_distance_anchor,
-        input.moved_out_of_state,
-    );
+    if !input.is_organization {
+        z += geo_distance_logit(
+            input.distance_to_anchor_miles,
+            input.is_distance_anchor,
+            input.moved_out_of_state,
+        );
+    }
 
     if input.distinct_fhir_count == 0
         && input.distinct_mrf_only_count == 0
         && !input.has_cms_doctors
+        && !input.has_pecos_ffs
         && !input.has_nppes_primary
     {
         z += ZERO_EVIDENCE_PENALTY;
@@ -1033,6 +990,17 @@ pub fn street_office_key(address_key: &str, precision: &str, is_mail: bool) -> O
 /// Subtract the strongest unrounded vote once, after payer deduplication.
 pub fn independently_supported(logit: f64, payer_count: u32, strongest_vote: f64) -> bool {
     payer_count >= 2 && score_from_logit(logit - strongest_vote) >= DEFAULT_STRICT_THRESHOLD
+}
+
+/// Test unanchored exact-office cap escape requiring 3+ independent payers on the
+/// exact street address whose leave-strongest-out score clears 95.
+pub fn independently_supported_exact(
+    logit: f64,
+    exact_payer_count: u32,
+    strongest_vote: f64,
+) -> bool {
+    exact_payer_count >= EXACT_OFFICE_ESCAPE_MIN_PAYERS
+        && score_from_logit(logit - strongest_vote) >= EXACT_OFFICE_ESCAPE_SCORE_THRESHOLD
 }
 
 /// Hold an office well below the provider's best office under the default cut.
@@ -1179,10 +1147,13 @@ mod tests {
         let total_neg = uhc.llr_neg + aetna.llr_neg + cigna.llr_neg;
         let z_global = compute_building_global_logit(&BuildingScoreInput {
             has_cms_doctors: true,
+            has_pecos_ffs: false,
             has_nppes_primary: false,
             has_recent_nppes_primary: false,
             n_cms_doctors_buildings: 1,
+            n_pecos_ffs_buildings: 0,
             npi_has_primary_anywhere: true,
+            is_organization: false,
             distance_to_anchor_miles: Some(4.5),
             is_distance_anchor: false,
             moved_out_of_state: false,
@@ -1197,10 +1168,13 @@ mod tests {
 
         let z_direct_no_uhc = compute_building_global_logit(&BuildingScoreInput {
             has_cms_doctors: true,
+            has_pecos_ffs: false,
             has_nppes_primary: false,
             has_recent_nppes_primary: false,
             n_cms_doctors_buildings: 1,
+            n_pecos_ffs_buildings: 0,
             npi_has_primary_anywhere: true,
+            is_organization: false,
             distance_to_anchor_miles: Some(4.5),
             is_distance_anchor: false,
             moved_out_of_state: false,
@@ -1301,5 +1275,99 @@ mod tests {
         assert_eq!(finalize_row_score(3.0, true, false, false), (-15.0, 0, 1));
         assert_eq!(finalize_row_score(3.0, false, true, false), (-15.0, 0, 1));
         assert_eq!(finalize_row_score(3.0, false, false, true).1, 10);
+    }
+
+    #[test]
+    fn v8_building_key_handles_grid_queens_directional_apostrophes_and_prefixes() {
+        assert_eq!(
+            normalize_building_key(Some("200 E Stop 11 Rd Ste 30"), Some("01002"), None),
+            Some("200|STOP|01002".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("W100N2000 Summit Ct"), Some("01004"), None),
+            Some("W100N2000|SUMMIT|01004".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("300A North Maple Street"), Some("01003"), None),
+            Some("300|MAPLE|01003".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("123-45 Queens Blvd"), Some("01005"), None),
+            Some("123-45|QUEENS|01005".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("123 - 45A Queens Blvd"), Some("01005"), None),
+            Some("123-45|QUEENS|01005".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("100 North Ave"), Some("01006"), None),
+            Some("100|N|01006".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("100 South Ave"), Some("01006"), None),
+            Some("100|S|01006".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("800 W Spring St"), Some("01008"), None),
+            Some("800|SPG|01008".to_owned())
+        );
+        assert_eq!(
+            normalize_building_key(Some("900 W St Jude's Dr"), Some("01008"), None),
+            normalize_building_key(Some("900 Saint Judes Dr"), Some("01008"), None)
+        );
+        assert_eq!(
+            normalize_building_key(Some("123 STE 4"), Some("01001"), Some("FB-1")),
+            Some("uuid:fb-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn v8_corporate_parent_pecos_org_exact_escape_and_regional_silence() {
+        assert_eq!(
+            normalize_payer_parent_key(Some("Community Health Options"), None, None),
+            "ORG:COMMUNITY_HEALTH_OPTIONS"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(
+                Some("Oscar Garden State Insurance Corporation"),
+                None,
+                None
+            ),
+            "OSCAR_HEALTH"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("Community Health Choice, Inc."), None, None),
+            "COMMUNITY_HEALTH_CHOICE"
+        );
+        assert!(independently_supported_exact(4.5, 3, 1.4));
+        assert!(!independently_supported_exact(4.5, 2, 1.4));
+        assert!(!independently_supported_exact(3.2, 3, 1.4));
+        assert!((extreme_fanout_multiplier(10, false) - 1.0).abs() < 1e-12);
+        assert!((extreme_fanout_multiplier(16, false) - (10.0_f64 / 16.0).sqrt()).abs() < 1e-12);
+        assert!((extreme_fanout_multiplier(16, true) - 1.0).abs() < 1e-12);
+        assert!((high_rho_multiplier(1) - 1.0 / 2.0_f64.sqrt()).abs() < 1e-12);
+        assert!(should_skip_regional_silence(
+            *b"FL",
+            &[*b"MI"],
+            500,
+            &[*b"MI"]
+        ));
+        assert!(!should_skip_regional_silence(
+            *b"MI",
+            &[*b"MI"],
+            500,
+            &[*b"MI"]
+        ));
+        assert!(!should_skip_regional_silence(
+            *b"FL",
+            &[*b"MI"],
+            50,
+            &[*b"MI"]
+        ));
+        assert!(is_organization_subtype(Some("organization")));
+        assert!(is_organization_subtype(Some(
+            "provider_directory_organization"
+        )));
+        assert!(!is_organization_subtype(Some("individual")));
     }
 }
