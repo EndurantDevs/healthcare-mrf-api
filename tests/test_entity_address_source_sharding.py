@@ -236,6 +236,58 @@ async def test_maybe_shard_source_selects_expands_partial_and_full_ranges(monkey
 
 
 @pytest.mark.asyncio
+async def test_full_overlay_scans_each_indexed_range_before_dataset_joins(monkeypatch):
+    """Only unfiltered, indexed, full projection can read one range before checking membership."""
+    available = dict.fromkeys(native.PROVIDER_DIRECTORY_DATASET_FENCE_TABLES, True)
+    ranges = [(1000000000, 1500000000), (1500000000, 2000000000)]
+    monkeypatch.setattr(native, "_npi_table_ranges", AsyncMock(return_value=ranges))
+    index_check = AsyncMock(return_value=True)
+    monkeypatch.setattr(partial_projection, "_has_npi_index", index_check)
+
+    async def render(**filters):
+        (unsharded,) = native._current_provider_directory_source_selects(
+            "sample", available, [], has_compatibility_data=True, **filters
+        )
+        shards = await source_sharding.maybe_shard_source_selects(
+            native,
+            "sample",
+            [unsharded],
+            available,
+            source_table_shards=2,
+            test_limit_per_source=None,
+            partial_source_refresh=False,
+            affected_group_table=None,
+        )
+        return unsharded, shards
+
+    table = "sample.provider_directory_address_overlay"
+    unsharded, shards = await render()
+    for (low, high), query in zip(ranges, shards, strict=True):
+        bounded = f"(SELECT * FROM {table} AS overlay_rows WHERE npi >= {low} AND npi < {high} OFFSET 0)"
+        assert query.count(bounded) == 1
+        assert query.replace(f" WHERE npi >= {low} AND npi < {high} OFFSET 0", "") == unsharded
+        assert "overlay.last_seen_run_id = dataset.run_id" in query
+        assert "dataset_resource.resource_id = overlay.resource_id" in query
+
+    for filters in ({"source_ids": ["WHERE source.endpoint_id IS NOT NULL"]}, {"run_id": "selected"}):
+        unsharded, shards = await render(**filters)
+        assert all("AS overlay_rows WHERE" not in query for query in shards)
+        assert shards == partial_projection.expand_overlay_shards(unsharded, ranges)
+
+    preparation = native.candidate_preparation
+    inputs = preparation.ProviderDirectoryAddressPreparationInput((), "candidate_overlay", 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(preparation, "current", lambda: inputs)
+        unsharded, shards = await render()
+        assert "FROM sample.candidate_overlay AS overlay" in unsharded
+        assert all("AS overlay_rows WHERE" not in query for query in shards)
+
+    index_check.return_value = False
+    unsharded, shards = await render()
+    assert shards == [unsharded]
+
+
+@pytest.mark.asyncio
 async def test_optional_npi_ranges_keep_shards_on_issued_npis(monkeypatch):
     """A stray NPI above the issued range gets one tail shard instead of stretching every shard."""
     stretched = native._integer_ranges(1003000126, 9999999999, 4)
