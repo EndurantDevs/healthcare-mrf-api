@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 
-from process.address_corroboration_building_key import BUILDING_KEY_HOUSE_PATTERN
+from process.address_corroboration_building_key import BUILDING_KEY_HOUSE_PATTERN, building_key_sql
 
 
 @dataclass(frozen=True)
@@ -17,7 +17,14 @@ class AliasSqlConfig:
     affected_group_table: str | None = None
 
 
-def _stage_candidates(schema: str, stage: str, scope: str, legacy: str) -> str:
+def _spelling_keys(source: str) -> str:
+    """Normalize each distinct spelling once, keeping the original office and premise."""
+    joins: list[str] = []
+    key = building_key_sql("first_line", "postal_code", lateral_joins=joins)
+    return f"SELECT npi, address_key, premise_key, {key} AS legacy_key FROM {source} " + " ".join(joins)
+
+
+def _stage_candidates(schema: str, stage: str, scope: str) -> str:
     npi = "COALESCE(t.npi, t.inferred_npi)"
     eligible = f"""t.entity_type = 'npi' AND {npi} IS NOT NULL AND t.address_key IS NOT NULL
               AND t.address_precision = 'street' AND LOWER(COALESCE(t.type, '')) <> 'mail'"""
@@ -37,7 +44,7 @@ def _stage_candidates(schema: str, stage: str, scope: str, legacy: str) -> str:
         CROSS JOIN LATERAL unnest(v.spellings) AS s(premise_key uuid, first_line text, postal_code text)
     ),
     stage_keys AS MATERIALIZED (
-        SELECT npi, address_key, premise_key, {legacy} AS legacy_key FROM stage_spellings
+        {_spelling_keys("stage_spellings")}
     ),
     offices AS MATERIALIZED (
         SELECT npi, address_key, MIN(premise_key::text)::uuid AS premise_key,
@@ -109,7 +116,7 @@ def _terminal_ctes(schema: str, archive_table: str | None) -> str:
     )"""
 
 
-def _clinician_proof(schema: str, config: AliasSqlConfig, legacy: str) -> str:
+def _clinician_proof(schema: str, config: AliasSqlConfig) -> str:
     observations = _observation_rows(schema, config)
     identities = _terminal_ctes(schema, config.archive_table)
     return f"""
@@ -123,7 +130,7 @@ def _clinician_proof(schema: str, config: AliasSqlConfig, legacy: str) -> str:
         SELECT DISTINCT npi, address_key, premise_key, first_line, postal_code FROM ({observations}) AS sources
     ),
     observations AS MATERIALIZED (
-        SELECT npi, address_key, premise_key, {legacy} AS legacy_key FROM spellings
+        {_spelling_keys("spellings")}
     ),
     matches AS MATERIALIZED (
         SELECT c.npi, c.address_key AS candidate_key, c.premise_key AS candidate_premise,
@@ -157,13 +164,13 @@ def _clinician_proof(schema: str, config: AliasSqlConfig, legacy: str) -> str:
     """
 
 
-def select_aliases(schema: str, stage: str, config: AliasSqlConfig, scope: str, legacy: str) -> str:
+def select_aliases(schema: str, stage: str, config: AliasSqlConfig, scope: str) -> str:
     """Compare every witness and conflicting claim for one clinician at a time."""
     return f"""
-    WITH {_stage_candidates(schema, stage, scope, legacy)}, {_clinician_inputs(schema, stage, scope)}
+    WITH {_stage_candidates(schema, stage, scope)}, {_clinician_inputs(schema, stage, scope)}
     SELECT resolved.npi, resolved.legacy_key, resolved.building_key
     FROM (
         SELECT g.npi, g.offices, s.spellings FROM grouped_offices AS g JOIN stage_spelling_groups AS s USING (npi)
     ) AS batch
-    CROSS JOIN LATERAL ({_clinician_proof(schema, config, legacy)}) AS resolved
+    CROSS JOIN LATERAL ({_clinician_proof(schema, config)}) AS resolved
     """

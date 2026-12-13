@@ -1021,9 +1021,7 @@ def score_aliases_sql(db_schema: str, stage_table: str, *, config: AliasSqlConfi
         if name is not None:
             _validate_identifier(name)
     scope = _affected_npi_join_sql(db_schema, config.affected_group_table, "affected", "COALESCE(t.npi,t.inferred_npi)")
-    return office_aliases.select_aliases(
-        db_schema, stage_table, config, scope, building_key_sql("first_line", "postal_code")
-    )
+    return office_aliases.select_aliases(db_schema, stage_table, config, scope)
 
 
 def _alias_lookup_sql(db_schema: str, alias_table: str | None, entity_npi: str) -> tuple[str, str]:
