@@ -408,6 +408,10 @@ async def assert_selected_dataset(db_schema: str, source_id: str, dataset_id: st
     await assert_dataset_pins(db_schema, inputs)
 
 
+FULL_OVERLAY_PREFIX = "/* unfiltered provider overlay */"
+FULL_OVERLAY_INPUT = "AS overlay_rows)"
+
+
 def current_overlay_ctes(
     db_schema: str,
     *,
@@ -432,6 +436,7 @@ def current_overlay_ctes(
     )
     run_filter = f"\n           AND overlay.last_seen_run_id = {_native()._sql_literal(run_id)}" if run_id else ""
     affected_overlay_ctes = ""
+    prefix = ""
     current_overlay_ref = overlay_ref
     if affected_group_table:
         affected_overlay_ctes = f"""affected_npis AS MATERIALIZED (
@@ -445,7 +450,10 @@ def current_overlay_ctes(
         ON overlay.npi = affected_npi.npi
 ), """
         current_overlay_ref = "affected_overlay"
-    return _PROVIDER_DIRECTORY_CURRENT_OVERLAY_CTES_TEMPLATE.format(
+    elif not source_ids and not run_id:
+        prefix = FULL_OVERLAY_PREFIX
+        current_overlay_ref = f"(SELECT * FROM {overlay_ref} {FULL_OVERLAY_INPUT}"
+    return prefix + _PROVIDER_DIRECTORY_CURRENT_OVERLAY_CTES_TEMPLATE.format(
         source_ref=source_ref,
         requested_source_filter=requested_source_filter,
         dataset_ref=dataset_ref,

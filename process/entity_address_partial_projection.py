@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from db.plan_release_storage import storage_relation
+from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_preparation_admission as admission
 from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_named_edition as named_source_editions
@@ -388,10 +389,27 @@ def _current_rows(native, schema, affected_group_table):
     return cached
 
 
+def _full_overlay_shards(select_sql, npi_ranges):
+    # OFFSET 0 prevents the planner from rescanning the NPI range for each source and run.
+    return [
+        select_sql.replace(
+            candidate_preparation.FULL_OVERLAY_INPUT,
+            f"AS overlay_rows WHERE npi >= {low} AND npi < {high} OFFSET 0)",
+            1,
+        )
+        for low, high in npi_ranges
+    ]
+
+
 def expand_overlay_shards(select_sql: str, npi_ranges: list[tuple[int, int]]) -> list[str]:
     """Split a cached or uncached Provider Directory overlay query across disjoint NPI ranges."""
     if not npi_ranges:
         return [select_sql]
+    if (
+        select_sql.lstrip().startswith(candidate_preparation.FULL_OVERLAY_PREFIX)
+        and candidate_preparation.FULL_OVERLAY_INPUT in select_sql
+    ):
+        return _full_overlay_shards(select_sql, npi_ranges)
     sharded_selects: list[str] = []
     cached_marker = "WHERE overlay.npi >= 1000000000 AND overlay.npi <= 9999999999"
     context_marker = "WHERE npi IS NOT NULL ORDER BY npi"
