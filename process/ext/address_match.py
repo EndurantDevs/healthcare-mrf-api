@@ -33,10 +33,18 @@ _ROUTE_MARKERS = {token for token, normalized in PUB28_STREET_SUFFIX_MAP.items()
     "i",
     "fm",
 }
+_UNIT_SYNONYM_RANK = {
+    "ste": 0,
+    "unit": 1,
+    "apt": 2,
+    "ofc": 3,
+    "rm": 4,
+}
 _PARSER_RULES = (
     "candidate_confirmed_bare_unit",
     "unit_designator_punctuation",
     "candidate_confirmed_spaced_unit",
+    "unit_designator_synonym",
     "formatted_address_omits_descriptor",
     "canonical_premise_key",
 )
@@ -179,6 +187,11 @@ def _is_candidate_eligible(source: AddressRecord, target: AddressRecord) -> bool
     )
 
 
+def _has_leading_house_number(line1: str | None) -> bool:
+    tokens = _TOKEN_RE.findall((line1 or "").lower())
+    return bool(tokens and re.fullmatch(r"[0-9]+[a-z]?", tokens[0]))
+
+
 def _street_relation(
     source_line1: str | None,
     source_line2: str | None,
@@ -205,6 +218,17 @@ def _street_relation(
     source_suffix = address_canon.street_suffix_token(source_line1, source_line2)
     target_suffix = address_canon.street_suffix_token(target_line1, target_line2)
     if (
+        not source_direction
+        and target_direction
+        and source_suffix == target_suffix
+        and source_street[0].isdigit()
+        and _has_leading_house_number(source_line1)
+        and address_canon.street_directionless_norm(source_line1, source_line2)
+        == address_canon.street_directionless_norm(target_line1, target_line2)
+    ):
+        return "missing_directional"
+
+    if (
         bool(source_suffix) != bool(target_suffix)
         and source_direction == target_direction
         and address_canon.street_suffixless_norm(source_line1, source_line2)
@@ -227,7 +251,11 @@ def _is_route_number_removed(tokens: list[str], base_end: int) -> bool:
     return (
         marker in _ROUTE_MARKERS
         or (marker == "s" and base_end >= 2 and tokens[base_end - 2] == "u")
-        or (marker in {"road", "rd"} and base_end >= 2 and tokens[base_end - 2] in {"county", "state"})
+        or (
+            marker in {"road", "rd"}
+            and base_end >= 2
+            and tokens[base_end - 2] in {"county", "state", "market", "country"}
+        )
         or (marker in {"no", "number"} and base_end >= 2 and tokens[base_end - 2] in _ROUTE_MARKERS)
         or (
             marker == "loop"
@@ -325,6 +353,22 @@ def _spaced_unit_result(source: AddressRecord, target: AddressRecord) -> Address
     if not _spaced_unit_relation(source, target):
         return None
     return _result(source, target, "candidate_confirmed_spaced_unit", "exact")
+
+
+def _unit_synonym_result(source: AddressRecord, target: AddressRecord) -> AddressMatch | None:
+    source_street = address_canon.street_norm(source.first_line, source.second_line)
+    target_street = address_canon.street_norm(target.first_line, target.second_line)
+    if not source_street or source_street != target_street:
+        return None
+    source_parts = _unit_value(_unit(source))
+    target_parts = _unit_value(_unit(target))
+    if not source_parts or not target_parts or source_parts[1] != target_parts[1]:
+        return None
+    source_rank = _UNIT_SYNONYM_RANK.get(source_parts[0])
+    target_rank = _UNIT_SYNONYM_RANK.get(target_parts[0])
+    if source_rank is None or target_rank is None or source_rank <= target_rank:
+        return None
+    return _result(source, target, "unit_designator_synonym", "exact")
 
 
 def _descriptor_result(source: AddressRecord, target: AddressRecord) -> AddressMatch | None:
@@ -440,7 +484,13 @@ def compare_address_pair(source: AddressRecord, target: AddressRecord) -> Addres
         return None
     if _computed_address_key(source) == _stored_key(target.address_key):
         return _result(source, target, "canonical_address_key", "exact")
-    for matcher in (_bare_unit_result, _punctuation_result, _spaced_unit_result, _descriptor_result):
+    for matcher in (
+        _bare_unit_result,
+        _punctuation_result,
+        _spaced_unit_result,
+        _unit_synonym_result,
+        _descriptor_result,
+    ):
         result = matcher(source, target)
         if result:
             return result
@@ -448,7 +498,7 @@ def compare_address_pair(source: AddressRecord, target: AddressRecord) -> Addres
     if _computed_premise_key(source) == target_premise and not _has_conflicting_inline_unit(source, target):
         return _result(source, target, "canonical_premise_key")
     relation = _street_relation(source.first_line, source.second_line, target.first_line, target.second_line)
-    if relation in {"direction_relocation", "terminal_suffix_omission"}:
+    if relation in {"direction_relocation", "missing_directional", "terminal_suffix_omission"}:
         return _result(source, target, relation)
     return None
 
@@ -489,7 +539,7 @@ def match_address_candidates(source_address: AddressRecord, candidates: Sequence
     relaxed_matches = [
         pair_match
         for pair_match in preferred_matches
-        if pair_match.rule in {"direction_relocation", "terminal_suffix_omission"}
+        if pair_match.rule in {"direction_relocation", "missing_directional", "terminal_suffix_omission"}
     ]
     if relaxed_matches and _has_explicit_conflict(source_address, eligible_candidates):
         return None

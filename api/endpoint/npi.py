@@ -96,6 +96,7 @@ from api.npi_address_score_helpers import (
     _address_type_rank,
     _attach_public_address_score,
     _base_address_row_identity,
+    _dedupe_keyed_addresses,
     _fill_address_scalars,
     _fill_hydrated_identity_scalars,
     _has_contact_value,
@@ -1292,25 +1293,10 @@ def _add_canonical_contact_fields_to_address(address: dict[str, Any]) -> dict[st
     return address
 
 
-def _dedupe_addresses_by_key(addresses: Sequence[Any]) -> list[dict[str, Any]]:
+def _dedupe_addresses_by_key(addresses: Sequence[Any], *, subsume_bare_premise: bool = True) -> list[dict[str, Any]]:
     """Merge every nonempty canonical address key into one public member."""
-    addresses_by_key: dict[str, list[dict[str, Any]]] = {}
-    unkeyed_addresses: list[dict[str, Any]] = []
-    for address in sorted(
-        (entry for entry in addresses if isinstance(entry, dict)),
-        key=_provider_location_sort_key,
-    ):
-        address_key, _site_key = _address_key_and_site_key(address)
-        base_row_identities = address.get("_base_row_identities") or []
-        if not address_key and base_row_identities:
-            address_key = f"base:{base_row_identities[0]}"
-        if not address_key:
-            unkeyed_addresses.append(address)
-            continue
-        addresses_by_key.setdefault(address_key, []).append(address)
-    deduped_addresses = [_merge_address_key_group(address_group) for address_group in addresses_by_key.values()]
-
-    return [_add_canonical_contact_fields_to_address(address) for address in (deduped_addresses + unkeyed_addresses)]
+    deduped, unkeyed = _dedupe_keyed_addresses(addresses, subsume_bare_premise=subsume_bare_premise)
+    return [_add_canonical_contact_fields_to_address(address) for address in (deduped + unkeyed)]
 
 
 def _premise_group_identity(

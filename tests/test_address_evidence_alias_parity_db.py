@@ -23,7 +23,6 @@ from tests.test_address_numeric_grid_alias_runtime_db import (
     db,
 )
 
-
 _RULE_CASES = (
     (
         "candidate_confirmed_bare_unit",
@@ -33,7 +32,7 @@ _RULE_CASES = (
     ),
     (
         "unit_designator_punctuation",
-        _match_record("3009 North Ballas Road Suite: 141A", None),
+        _match_record("3009 North Ballas Road Suite:: 141A", None),
         _match_record("3009 N Ballas Rd", "Ste 141A"),
         False,
     ),
@@ -44,9 +43,21 @@ _RULE_CASES = (
         True,
     ),
     (
+        "unit_designator_synonym",
+        _match_record("100 Main St", "Unit 200"),
+        _match_record("100 Main St", "Ste 200"),
+        False,
+    ),
+    (
         "direction_relocation",
         _match_record("902 7th Street North", "Suite 4"),
         _match_record("902 N 7TH ST", "Ste 4"),
+        False,
+    ),
+    (
+        "missing_directional",
+        _match_record("10 Main St", None),
+        _match_record("10 N Main St", None),
         False,
     ),
     (
@@ -63,8 +74,50 @@ _RULE_CASES = (
     ),
     (
         None,
-        _match_record("10 Main St", None),
+        _match_record("1200 Farm To Market Road 500", None),
+        _match_record("1200 Farm To Market Road", "Suite 500"),
+        False,
+    ),
+    (
+        None,
         _match_record("10 N Main St", None),
+        _match_record("10 S Main St", None),
+        False,
+    ),
+    (
+        None,
+        _match_record("10 N Main St", None),
+        _match_record("10 Main St", None),
+        False,
+    ),
+    (
+        None,
+        _match_record("Main St", None),
+        _match_record("N Main St", None),
+        False,
+    ),
+    (
+        None,
+        _match_record("1st Ave", None),
+        _match_record("N 1st Ave", None),
+        False,
+    ),
+    (
+        None,
+        _match_record("10 Main St", "Unit 200"),
+        _match_record("10 N Main St", "Ste 200"),
+        False,
+    ),
+    (
+        None,
+        _match_record("100 Main St", "Ste 200"),
+        _match_record("100 Main St", "Unit 200"),
+        False,
+    ),
+    (
+        None,
+        _match_record("100 Main St", "Bldg 200"),
+        _match_record("100 Main St", "Ste 200"),
         False,
     ),
     (
@@ -123,11 +176,7 @@ async def _assert_rule_case(connection, schema, rule_case) -> None:
     else:
         python_match = compare_address_pair(source_address, target_address)
     assert sql_rule == expected_rule
-    python_exact_rule = (
-        python_match.rule
-        if python_match and python_match.classification == "exact"
-        else None
-    )
+    python_exact_rule = python_match.rule if python_match and python_match.classification == "exact" else None
     assert python_exact_rule == expected_rule
     if expected_rule:
         assert python_match.classification == "exact"
@@ -241,7 +290,5 @@ async def test_null_completion_markers_match_sql_candidate_semantics(monkeypatch
         assert candidate["match_rule"] == "terminal_suffix_omission"
     finally:
         for engine in ("sql", "rust"):
-            await connection.execute(
-                f'DROP SCHEMA IF EXISTS "address_evidence_null_marker_{engine}" CASCADE;'
-            )
+            await connection.execute(f'DROP SCHEMA IF EXISTS "address_evidence_null_marker_{engine}" CASCADE;')
         await connection.close()

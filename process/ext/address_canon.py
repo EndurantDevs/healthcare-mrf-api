@@ -27,6 +27,31 @@ from sqlalchemy import text
 
 from db.models import db
 from process.ext import address_alias_sql, address_archive_native
+from process.ext.address_canon_v7 import (
+    DIRECTION_WORD_TO_LETTER_MAP,
+    FLOOR_TAIL_V7_RE,
+    FLOOR_V7_RE,
+    FLOOR_VALUE_V7_PATTERN,
+    ORDINAL_TYPO_V7_RE,
+    ORDINAL_WORD_MAP,
+    PMB_TAIL_V7_RE,
+    UNIT_TAIL_V7_RE,
+    UNIT_V7_RE,
+    V7_DIR_WORD_UNIT_PREFIXES,
+    V7_SINGLE_LETTER_UNIT_PREFIXES,
+    V7_SPACED_UNIT_SUFFIX_PREFIXES,
+    combine_unit_parts_v7,
+    expand_street_tokens_v7,
+    floor_value_norm_v7,
+    fold_address_text,
+    has_named_street_type_v7,
+    has_street_type_v7,
+    normalize_po_box_text,
+    parse_unit_regex_match,
+    peel_additional_units_v7,
+    strip_unit_leading_zeros,
+    tail_unit_v7,
+)
 from process.ext.address_format import (
     ADDRESS_FORMAT_FUNCTION,
     ADDRESS_FORMAT_SOURCE,
@@ -52,52 +77,21 @@ ADDRESS_ZIP_RESTORE_REQUIRED_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_REQUIRED"
 ADDRESS_ZIP_RESTORE_SHARDS_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_SHARDS"
 CURRENT_ADDRESS_IDENTITY_VERSION = 2
 CURRENT_ADDRESS_IDENTITY_PREFIX = f"v{CURRENT_ADDRESS_IDENTITY_VERSION}"
-CURRENT_ADDRESS_CANON_RULESET_VERSION = 6
+CURRENT_ADDRESS_CANON_RULESET_VERSION = 7
 _RUST_CANON_VERSION_CACHE: dict[str, bool] = {}
 _LATITUDE_COLUMN_CANDIDATES = ("lat", "latitude")
 _LONGITUDE_COLUMN_CANDIDATES = ("long", "lng", "longitude")
-EXPLICIT_SINGLE_LETTER_UNIT_PREFIXES = frozenset({"apt", "ste", "unit"})
-SPACED_UNIT_SUFFIX_PREFIXES = frozenset({"ste"})
+EXPLICIT_SINGLE_LETTER_UNIT_PREFIXES = V7_SINGLE_LETTER_UNIT_PREFIXES
+SPACED_UNIT_SUFFIX_PREFIXES = V7_SPACED_UNIT_SUFFIX_PREFIXES
 
 
 UNIT_DESIGNATOR_PATTERN = "|".join(
     re.escape(value) for value in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
 )
-UNIT_RE = re.compile(
-    rf"^\s*({UNIT_DESIGNATOR_PATTERN})\.?\s*(?:#\s*)?"
-    rf"(?:([a-z0-9][a-z0-9-]*)(?:\s+([a-z0-9]))?)?[\.,;:]*\s*$",
-    re.IGNORECASE,
-)
-UNIT_TAIL_RE = re.compile(
-    rf"(^|[\s,])({UNIT_DESIGNATOR_PATTERN})\.?\s*(?:#\s*)?"
-    rf"(?:([a-z0-9][a-z0-9-]*)(?:\s+([a-z0-9]))?)?[\.,;:]*\s*$",
-    re.IGNORECASE,
-)
+UNIT_RE = UNIT_V7_RE
+UNIT_TAIL_RE = UNIT_TAIL_V7_RE
 NUMERIC_ORDINAL_RE = re.compile(r"^0*([1-9][0-9]*)(?:st|nd|rd|th)$")
-ORDINAL_H_TYPO_RE = re.compile(r"^0*([1-9][0-9]*)h$")
-ORDINAL_WORD_MAP = {
-    "first": "1",
-    "second": "2",
-    "third": "3",
-    "fourth": "4",
-    "fifth": "5",
-    "sixth": "6",
-    "seventh": "7",
-    "eighth": "8",
-    "ninth": "9",
-    "tenth": "10",
-    "eleventh": "11",
-    "twelfth": "12",
-    "thirteenth": "13",
-    "fourteenth": "14",
-    "fifteenth": "15",
-    "sixteenth": "16",
-    "seventeenth": "17",
-    "eighteenth": "18",
-    "nineteenth": "19",
-    "twentieth": "20",
-    "thirtieth": "30",
-}
+ORDINAL_H_TYPO_RE = ORDINAL_TYPO_V7_RE
 CARDINAL_WORD_MAP = {
     "one": "1",
     "two": "2",
@@ -132,6 +126,7 @@ INLINE_UNIT_ROUTE_PREFIX_TOKENS = frozenset(
         "business",
         "cnty",
         "co",
+        "country",
         "county",
         "cr",
         "farm",
@@ -145,6 +140,7 @@ INLINE_UNIT_ROUTE_PREFIX_TOKENS = frozenset(
         "hwy",
         "indian",
         "interstate",
+        "market",
         "military",
         "national",
         "old",
@@ -176,21 +172,10 @@ INLINE_UNIT_ALNUM_RE = re.compile(r"^(?:[0-9]{1,5}[a-z]?|[a-z][0-9]{1,5}[a-z]?)$
 INLINE_UNIT_DIGITS_RE = re.compile(r"^[0-9]{1,5}$")
 INLINE_UNIT_HOUSE_RE = re.compile(r"^[0-9]+[a-z]?$")
 LINE2_FLOOR_WORDS = frozenset({"floor", "fl", "flr"})
-LINE2_MAIL_BOX_WORDS = frozenset({"box", "pmb"})
-FLOOR_VALUE_PATTERN = "|".join(
-    [
-        r"[0-9]+(?:st|nd|rd|th)?",
-        *(re.escape(value) for value in sorted(ORDINAL_WORD_MAP, key=len, reverse=True)),
-    ]
-)
-FLOOR_RE = re.compile(
-    rf"^\s*({FLOOR_VALUE_PATTERN})\s+(?:floor|fl)\.?[\.,;:]*\s*$",
-    re.IGNORECASE,
-)
-FLOOR_TAIL_RE = re.compile(
-    rf"(^|[\s,])({FLOOR_VALUE_PATTERN})\s+(?:floor|fl)\.?[\.,;:]*\s*$",
-    re.IGNORECASE,
-)
+LINE2_MAIL_BOX_WORDS = frozenset({"box", "pmb", "pobox"})
+FLOOR_VALUE_PATTERN = FLOOR_VALUE_V7_PATTERN
+FLOOR_RE = FLOOR_V7_RE
+FLOOR_TAIL_RE = FLOOR_TAIL_V7_RE
 STREET_SUFFIX_TOKENS = frozenset(PUB28_STREET_SUFFIX_MAP)
 DIRECTIONAL_TOKENS = frozenset(PUB28_DIRECTIONAL_MAP)
 
@@ -304,48 +289,32 @@ def _unit_from_match(
 
 
 def _floor_value_norm(value: str | None) -> str:
-    cleaned = re.sub(r"[^a-z0-9]", "", (value or "").lower())
-    if not cleaned:
-        return ""
-    numeric = NUMERIC_ORDINAL_RE.match(cleaned)
-    if numeric:
-        return numeric.group(1)
-    digits = re.match(r"^0*([1-9][0-9]*)$", cleaned)
-    if digits:
-        return digits.group(1)
-    return ORDINAL_WORD_MAP.get(cleaned, "")
+    return floor_value_norm_v7(value)
 
 
 def _floor_from_match(match: re.Match[str], value_group: int) -> str:
-    value = _floor_value_norm(match.group(value_group))
+    value = floor_value_norm_v7(match.group(value_group))
     return f"fl{value}" if value else ""
 
 
 def _tail_unit(street_text: str) -> tuple[str, int] | None:
-    floor_tail = FLOOR_TAIL_RE.search(street_text)
-    if floor_tail:
-        unit = _floor_from_match(floor_tail, 2)
-        if unit:
-            return unit, floor_tail.start()
-
-    tail = UNIT_TAIL_RE.search(street_text)
-    if tail:
-        unit = _unit_from_match(tail, 2, 3, 4)
-        if unit:
-            return unit, tail.start()
-
-    return None
+    tail = tail_unit_v7(street_text)
+    return (tail[0], tail[1]) if tail else None
 
 
 def _strip_duplicate_tail_unit(street_text: str, unit: str) -> str:
     if not unit:
         return street_text
-
-    tail = _tail_unit(street_text)
+    tail = tail_unit_v7(street_text)
     if tail and tail[0] == unit:
         return street_text[: tail[1]]
-
     return street_text
+
+
+def _finalize_unit_decision(street_text: str, initial_unit: str) -> _UnitDecision:
+    collected_units = [initial_unit]
+    trimmed_street = peel_additional_units_v7(street_text, collected_units)
+    return _UnitDecision(unit=combine_unit_parts_v7(collected_units), street_text=trimmed_street)
 
 
 def _repeated_line2_suffix_decision(l1: str, l2: str) -> _UnitDecision | None:
@@ -355,34 +324,73 @@ def _repeated_line2_suffix_decision(l1: str, l2: str) -> _UnitDecision | None:
         return None
     if l1_clean != l2_clean and not l1_clean.endswith(f" {l2_clean}"):
         return None
-
-    tail = _tail_unit(f" {l2_clean} ")
+    tail = tail_unit_v7(f" {l2_clean} ")
     if not tail:
         return None
     unit = tail[0]
     street_text = _strip_duplicate_tail_unit(f" {l1_clean} ", unit)
-    return _UnitDecision(unit=unit, street_text=street_text)
+    return _finalize_unit_decision(street_text, unit)
+
+
+def _find_inline_unit_suffix_index(tokens: list[str]) -> int | None:
+    """Locate the rightmost non-route street suffix index that can precede an inline unit."""
+    for idx in range(len(tokens) - 1, 1, -1):
+        mapped = PUB28_STREET_SUFFIX_MAP.get(tokens[idx])
+        if mapped is None:
+            continue
+        if mapped in INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES:
+            is_named_tpke_or_byp = (
+                mapped in {"tpke", "byp"}
+                and idx >= 2
+                and tokens[idx - 1] not in INLINE_UNIT_ROUTE_PREFIX_TOKENS
+                and tokens[idx - 1] not in DIRECTIONAL_TOKENS
+            )
+            if not is_named_tpke_or_byp:
+                continue
+        return idx
+    return None
+
+
+def _inline_trailing_unit_value(tail: list[str]) -> str:
+    """Extract a validated unlabelled inline unit value from 1 or 2 trailing tokens."""
+    if len(tail) == 1:
+        t0 = tail[0]
+        if NUMERIC_ORDINAL_RE.match(t0) or re.match(r"^0*[1-9][0-9]*h$", t0):
+            return ""
+        if len(t0) == 1 and t0.isascii() and t0.isalpha():
+            return "" if t0 in INLINE_UNIT_COMPASS_LETTERS else t0
+        return t0 if INLINE_UNIT_ALNUM_RE.match(t0) else ""
+    t0, t1 = tail
+    if INLINE_UNIT_DIGITS_RE.match(t0) and len(t1) == 1 and t1.isascii() and t1.isalpha():
+        return f"{t0}{t1}"
+    if (
+        len(t0) == 1
+        and t0.isascii()
+        and t0.isalpha()
+        and t0 not in INLINE_UNIT_COMPASS_LETTERS
+        and INLINE_UNIT_DIGITS_RE.match(t1)
+    ):
+        return f"{t0}{t1}"
+    return ""
 
 
 def _inline_trailing_unit_decision(joined: str) -> _UnitDecision | None:
-    """Split unlabelled trailing inline unit tokens after a non-route street suffix.
-
-    Guards against highway/route numbers (``US 131``, ``M 55``, ``COUNTY RD 12``,
-    ``STATE RD 7``), grid streets (``2965 W 3500 S``), bare trailing compass
-    directionals (``100 MAIN ST E``), and numeric ordinals (``1ST``).
-    """
+    """Split unlabelled trailing inline unit tokens after a non-route street suffix."""
     tokens = re.findall(r"[a-z0-9]+", joined)
     if len(tokens) < 4 or not INLINE_UNIT_HOUSE_RE.match(tokens[0]):
         return None
-    suffix_idx: int | None = None
-    for idx in range(len(tokens) - 1, 1, -1):
-        mapped = PUB28_STREET_SUFFIX_MAP.get(tokens[idx])
-        if mapped is not None and mapped not in INLINE_UNIT_EXCLUDED_MAPPED_SUFFIXES:
-            suffix_idx = idx
-            break
-    if suffix_idx is None:
-        return None
-    if tokens[suffix_idx - 1] in INLINE_UNIT_ROUTE_PREFIX_TOKENS:
+    if (
+        len(tokens) == 5
+        and re.fullmatch(r"[0-9]+", tokens[0])
+        and tokens[1] in DIRECTIONAL_TOKENS
+        and re.fullmatch(r"[0-9]+|0*[1-9][0-9]*(?:st|nd|rd|th)", tokens[2])
+        and tokens[3] in DIRECTIONAL_TOKENS
+        and INLINE_UNIT_ALNUM_RE.match(tokens[4])
+        and not NUMERIC_ORDINAL_RE.match(tokens[4])
+    ):
+        return _UnitDecision(unit=tokens[4], street_text=f" {' '.join(tokens[:4])} ")
+    suffix_idx = _find_inline_unit_suffix_index(tokens)
+    if suffix_idx is None or tokens[suffix_idx - 1] in INLINE_UNIT_ROUTE_PREFIX_TOKENS:
         return None
     tail_start = suffix_idx + 1
     if tail_start >= len(tokens):
@@ -394,47 +402,17 @@ def _inline_trailing_unit_decision(joined: str) -> _UnitDecision | None:
         return None
     if any(tok in PUB28_UNIT_DESIGNATOR_MAP or tok in STREET_SUFFIX_TOKENS for tok in tail):
         return None
-    unit = ""
-    if len(tail) == 1:
-        t0 = tail[0]
-        if NUMERIC_ORDINAL_RE.match(t0) or ORDINAL_H_TYPO_RE.match(t0):
-            return None
-        if len(t0) == 1 and t0.isascii() and t0.isalpha():
-            if t0 in INLINE_UNIT_COMPASS_LETTERS:
-                return None
-            unit = t0
-        elif INLINE_UNIT_ALNUM_RE.match(t0):
-            unit = t0
-    else:
-        t0, t1 = tail
-        if INLINE_UNIT_DIGITS_RE.match(t0) and len(t1) == 1 and t1.isascii() and t1.isalpha():
-            unit = f"{t0}{t1}"
-        elif (
-            len(t0) == 1
-            and t0.isascii()
-            and t0.isalpha()
-            and t0 not in INLINE_UNIT_COMPASS_LETTERS
-            and INLINE_UNIT_DIGITS_RE.match(t1)
-        ):
-            unit = f"{t0}{t1}"
-    if not unit:
-        return None
-    return _UnitDecision(unit=unit, street_text=f" {' '.join(tokens[:tail_start])} ")
+    unit = _inline_trailing_unit_value(tail)
+    return _UnitDecision(unit=unit, street_text=f" {' '.join(tokens[:tail_start])} ") if unit else None
 
 
 def _has_street_suffix(tokens: list[str]) -> bool:
-    return any(token in STREET_SUFFIX_TOKENS for token in tokens[1:])
+    return has_street_type_v7(tokens)
 
 
 def _has_named_street_type(tokens: list[str]) -> bool:
     """Find a street type after the street name (``MAIN ST``) or before a number (``HIGHWAY 6``)."""
-    is_named = False
-    for index, token in enumerate(tokens[1:], start=1):
-        is_numbered = bool(re.search(r"[0-9]", "".join(tokens[index + 1 : index + 2])))
-        if token in STREET_SUFFIX_TOKENS and (is_named or is_numbered):
-            return True
-        is_named = is_named or token not in DIRECTIONAL_TOKENS
-    return False
+    return has_named_street_type_v7(tokens)
 
 
 def _is_swapped_street_line(line1_tokens: list[str], line2_tokens: list[str]) -> bool:
@@ -447,47 +425,46 @@ def _is_swapped_street_line(line1_tokens: list[str], line2_tokens: list[str]) ->
 
 
 def _unit_phrase_at(token: str, following: str, value: str) -> list[str]:
-    """Return the unit phrase that starts at ``token``, or an empty list.
-
-    ``value`` is ``following`` with the words hyphenated onto it (``AB-12``).
-    """
+    """Return the unit phrase that starts at ``token``, or an empty list."""
     prefix = _unit_prefix(token)
-    if following in LINE2_FLOOR_WORDS and _floor_value_norm(token):
+    if following in LINE2_FLOOR_WORDS and floor_value_norm_v7(token):
         return [token, "floor"]
-    if prefix == "fl" and _floor_value_norm(following):
+    if prefix == "fl" and floor_value_norm_v7(following):
         return [following, "floor"]
     is_single_letter = prefix in EXPLICIT_SINGLE_LETTER_UNIT_PREFIXES and re.fullmatch(r"[a-z]", following)
-    if prefix and (re.search(r"[0-9]", value) or is_single_letter):
-        return [prefix, value]
+    is_dir_word = (
+        prefix in V7_DIR_WORD_UNIT_PREFIXES and following in DIRECTION_WORD_TO_LETTER_MAP and len(following) > 1
+    )
+    if prefix and (re.search(r"[0-9]", value) or is_single_letter or is_dir_word):
+        resolved_value = DIRECTION_WORD_TO_LETTER_MAP[following] if is_dir_word else value
+        return [prefix, resolved_value]
     return []
 
 
 def _is_floor_start(tokens: list[str]) -> bool:
     """Find a floor value before a floor word (``2 FLOOR``)."""
-    return len(tokens) > 1 and tokens[1].lstrip("-") in LINE2_FLOOR_WORDS and bool(_floor_value_norm(tokens[0]))
+    return len(tokens) > 1 and tokens[1].lstrip("-") in LINE2_FLOOR_WORDS and bool(floor_value_norm_v7(tokens[0]))
 
 
 def _is_unit_line(line: str) -> bool:
     floor = FLOOR_RE.match(line)
-    return bool((floor and _floor_from_match(floor, 1)) or UNIT_RE.match(line))
+    if floor and _floor_from_match(floor, 1):
+        return True
+    unit_match = UNIT_RE.match(line)
+    if not unit_match:
+        return False
+    return bool(parse_unit_regex_match(unit_match, has_lead_group=False)[0])
 
 
 def _line2_unit_tokens(l2: str) -> list[str]:
-    """Split line 2 into words; a leading hyphen marks a word joined to the one before (``200-AB``).
-
-    The hyphen must touch both words: ``200 -RADIOLOGY`` is a unit and a name.
-    """
+    """Split line 2 into words; a leading hyphen marks a word joined to the one before (``200-AB``)."""
     tokens = re.findall(r"#|(?<=[a-z0-9])-[a-z0-9]+|[a-z0-9]+", l2)
     labels = [_unit_prefix(token.lstrip("-")) or token.lstrip("-") in LINE2_MAIL_BOX_WORDS for token in tokens]
-    # The number sign belongs to the label before it (``APT #5``, ``PMB #204``).
     return [token for at, token in enumerate(tokens) if token != "#" or not at or not labels[at - 1]]
 
 
 def _line2_unit_phrases(tokens: list[str]) -> tuple[list[str], list[str], str] | None:
-    """Split line 2 into unit phrases, other words and a leading bare unit value.
-
-    None means line 2 holds unit text this rule cannot read (``STUDIO 3``, ``BLDG C``).
-    """
+    """Split line 2 into unit phrases, other words and a leading bare unit value."""
     kept_tokens: list[str] = []
     dropped_tokens: list[str] = []
     bare = ""
@@ -495,25 +472,37 @@ def _line2_unit_phrases(tokens: list[str]) -> tuple[list[str], list[str], str] |
     while index < len(tokens):
         token = tokens[index].lstrip("-")
         following = tokens[index + 1].lstrip("-") if index + 1 < len(tokens) else ""
-        # The rest of a hyphenated value belongs to the unit (``SUITE 200-AB``, ``BLDG AB-12``).
-        value_end = index + 2
+        base_end = index + 2
+        if _unit_prefix(token) and following in {"no", "num", "number"} and index + 2 < len(tokens):
+            value_idx = index + 2
+            if tokens[value_idx] == "#" and value_idx + 1 < len(tokens):
+                value_idx += 1
+            following = tokens[value_idx].lstrip("-")
+            base_end = value_idx + 1
+        value_end = base_end
         while value_end < len(tokens) and tokens[value_end].startswith("-"):
             value_end += 1
-        phrase_tokens = _unit_phrase_at(token, following, following + "".join(tokens[index + 2 : value_end]))
+        phrase_tokens = _unit_phrase_at(token, following, following + "".join(tokens[base_end:value_end]))
         if phrase_tokens:
             kept_tokens += phrase_tokens
             is_unit_value = phrase_tokens[1] != "floor"
-            index = value_end if is_unit_value else index + 2
-            # So does one spaced character (``SUITE 200 A``), unless it starts a floor (``SUITE 5 2 FLOOR``).
+            index = value_end if is_unit_value else base_end
             extra = tokens[index : index + 2] if is_unit_value else []
-            if extra and re.fullmatch(r"[a-z0-9]", extra[0]) and not _is_floor_start(extra):
+            if (
+                extra
+                and not _is_floor_start(extra)
+                and (
+                    re.fullmatch(r"[a-z0-9]", extra[0])
+                    or (re.fullmatch(r"[a-z]", phrase_tokens[1]) and re.fullmatch(r"[0-9]{1,5}[a-z]?", extra[0]))
+                )
+            ):
                 kept_tokens[-1] += f"-{extra[0]}"
                 index += 1
             continue
         if index == 0 and INLINE_UNIT_ALNUM_RE.match(token):
             bare = token
         elif token in LINE2_MAIL_BOX_WORDS and re.fullmatch(r"[0-9]+", following):
-            dropped_tokens.append(token)  # a mail box number is not a place
+            dropped_tokens.append(token)
             index += 1
         elif re.search(r"[0-9]", token) or (_unit_prefix(token) and re.fullmatch(r"[a-z]", following)):
             return None
@@ -524,32 +513,25 @@ def _line2_unit_phrases(tokens: list[str]) -> tuple[list[str], list[str], str] |
 
 
 def _line2_units_only(l1: str, l2: str, line1_tokens: list[str]) -> str | None:
-    """Reduce an annotated line 2 to its unit phrases; None keeps line 2 as written.
-
-    A practice, building or department name on line 2 is not part of the street.
-    Without a street type on line 1, line 2 may continue the street (``123 MARTIN`` / ``LUTHER KING JR``).
-    """
+    """Reduce an annotated line 2 to its unit phrases; None keeps line 2 as written."""
     if len(line1_tokens) < 2 or not INLINE_UNIT_HOUSE_RE.match(line1_tokens[0]):
         return None
     if not _has_street_suffix(line1_tokens):
         return None
     if _inline_trailing_unit_decision(f" {l1} {l2} ") is not None:
-        return None  # ``A`` or ``105 C`` is an unlabelled unit, not a name
+        return None
     phrases = _line2_unit_phrases(_line2_unit_tokens(l2))
     if phrases is None:
         return None
     kept_tokens, dropped_tokens, bare = phrases
-    if all(len(token) == 1 for token in dropped_tokens):
-        return None  # no leftover word, or only single letters (``B``)
+    if not dropped_tokens or all(len(token) == 1 for token in dropped_tokens):
+        return None
     if all(token in STREET_SUFFIX_TOKENS | DIRECTIONAL_TOKENS for token in dropped_tokens):
         return None
-    # ``100 LAKE`` / ``MICHIGAN DRIVE NW``: the first street word is a name, line 2 continues it.
     type_at = -2 if dropped_tokens[-1] in DIRECTIONAL_TOKENS else -1
     if dropped_tokens[type_at] in STREET_SUFFIX_TOKENS and not _has_named_street_type(line1_tokens):
         return None
     if bare:
-        # A number before another unit continues the street (``RANCH RD`` / ``2222 SUITE 100``).
-        # Alone it stays an unlabelled inline unit: joined for the office key, stripped for the premise key.
         if kept_tokens or _inline_trailing_unit_decision(f" {l1} {bare} ") is None:
             return None
         return bare
@@ -557,54 +539,52 @@ def _line2_units_only(l1: str, l2: str, line1_tokens: list[str]) -> str | None:
 
 
 def _line_pair(l1: str, l2: str) -> tuple[str, str]:
-    """Remove names from a two-line address before unit and street parsing."""
+    """Remove names and duplicate lines from a two-line address before unit and street parsing."""
     line2_tokens = re.findall(r"[a-z0-9]+", l2)
     if not line2_tokens or _is_unit_line(l2):
         return l1, l2
+    line1_tokens = re.findall(r"[a-z0-9]+", l1)
+    if line1_tokens and line1_tokens == line2_tokens:
+        return l1, ""
     l1_clean = re.sub(r"\s+", " ", l1.strip())
     l2_clean = re.sub(r"\s+", " ", l2.strip())
-    if l1_clean == l2_clean or l1_clean.endswith(f" {l2_clean}"):
+    if l1_clean.endswith(f" {l2_clean}"):
+        if len(line2_tokens) == 1 and line2_tokens[0] in DIRECTIONAL_TOKENS:
+            return l1, ""
         return l1, l2
-    line1_tokens = re.findall(r"[a-z0-9]+", l1)
     if _is_swapped_street_line(line1_tokens, line2_tokens):
-        return l2, (l1 if _is_unit_line(l1) else "")  # ``SUITE 5`` / ``123 MAIN ST`` keeps its unit
+        return l2, (l1 if _is_unit_line(l1) else "")
     units_only = _line2_units_only(l1, l2, line1_tokens)
     return (l1, l2) if units_only is None else (l1, units_only)
 
 
 def _unit_decision(line1: str | None, line2: str | None) -> _UnitDecision:
-    l1, l2 = _line_pair((line1 or "").lower(), (line2 or "").lower())
+    l1, l2 = _line_pair(
+        normalize_po_box_text(fold_address_text(line1)),
+        normalize_po_box_text(fold_address_text(line2)),
+    )
     line2_floor = FLOOR_RE.match(l2)
     if line2_floor:
         unit = _floor_from_match(line2_floor, 1)
         if unit:
-            street_text = _strip_duplicate_tail_unit(f" {l1} ", unit)
-            return _UnitDecision(unit=unit, street_text=street_text)
-
+            return _finalize_unit_decision(_strip_duplicate_tail_unit(f" {l1} ", unit), unit)
     line2_match = UNIT_RE.match(l2)
     if line2_match:
-        unit = _unit_from_match(line2_match, 1, 2, 3)
+        unit, _ = parse_unit_regex_match(line2_match, has_lead_group=False)
         if unit:
-            street_text = _strip_duplicate_tail_unit(f" {l1} ", unit)
-            return _UnitDecision(unit=unit, street_text=street_text)
+            return _finalize_unit_decision(_strip_duplicate_tail_unit(f" {l1} ", unit), unit)
         return _UnitDecision(unit="", street_text=f" {l1} {l2} ")
-
     repeated_suffix = _repeated_bare_line2_unit_decision(l1, l2) or _repeated_line2_suffix_decision(l1, l2)
     if repeated_suffix:
         return repeated_suffix
-
     joined = f" {l1} {l2} "
-    floor_tail = FLOOR_TAIL_RE.search(joined)
-    if floor_tail:
-        unit = _floor_from_match(floor_tail, 2)
-        if unit:
-            return _UnitDecision(unit=unit, street_text=joined[: floor_tail.start()])
-
-    tail = UNIT_TAIL_RE.search(joined)
-    if tail:
-        unit = _unit_from_match(tail, 2, 3, 4)
-        if unit and (tail.group(3) or not l2.strip()):
-            return _UnitDecision(unit=unit, street_text=joined[: tail.start()])
+    if "pobox" not in joined:
+        pmb_match = PMB_TAIL_V7_RE.search(joined)
+        if pmb_match and len(re.findall(r"[a-z0-9]+", joined[: pmb_match.start()])) >= 2:
+            joined = joined[: pmb_match.start()] + " "
+    tail = tail_unit_v7(joined)
+    if tail and (tail[2] or not l2.strip()):
+        return _finalize_unit_decision(joined[: tail[1]] + " ", tail[0])
     return _UnitDecision(unit="", street_text=joined)
 
 
@@ -661,13 +641,11 @@ def _street_token_norm_context(token: str, index: int, tokens: list[str]) -> str
 
 
 def _street_raw_text(line1: str | None, line2: str | None) -> str:
-    raw = _unit_decision(line1, line2).street_text
-    raw = re.sub(r"\bp\s*\.?\s*o\s*\.?\s*box\b", " pobox ", raw, flags=re.IGNORECASE)
-    return re.sub(r"\bpob\b", " pobox ", raw, flags=re.IGNORECASE)
+    return normalize_po_box_text(_unit_decision(line1, line2).street_text)
 
 
 def _street_tokens(line1: str | None, line2: str | None) -> list[str]:
-    return re.findall(r"[a-z0-9]+", _street_raw_text(line1, line2).lower())
+    return expand_street_tokens_v7(re.findall(r"[a-z0-9]+", fold_address_text(_street_raw_text(line1, line2))))
 
 
 def _normalized_street_tokens(tokens: list[str]) -> list[str]:
@@ -690,7 +668,7 @@ def _edge_direction_index(tokens: list[str]) -> int | None:
 
 def city_norm(value: str | None) -> str | None:
     """Normalize a city value for canonical address identity matching."""
-    cleaned = re.sub(r"[^a-z0-9]", "", (value or "").lower())
+    cleaned = re.sub(r"[^a-z0-9]", "", fold_address_text(value))
     return cleaned or None
 
 
@@ -869,10 +847,8 @@ def identity_key_v1(
 
 def premise_street_norm(line1: str | None, line2: str | None) -> str | None:
     """Normalize street text for unit-independent premise keys, stripping unlabelled inline units."""
-    raw = _premise_unit_decision(line1, line2).street_text
-    raw = re.sub(r"\bp\s*\.?\s*o\s*\.?\s*box\b", " pobox ", raw, flags=re.IGNORECASE)
-    raw = re.sub(r"\bpob\b", " pobox ", raw, flags=re.IGNORECASE)
-    tokens = re.findall(r"[a-z0-9]+", raw.lower())
+    raw = normalize_po_box_text(_premise_unit_decision(line1, line2).street_text)
+    tokens = expand_street_tokens_v7(re.findall(r"[a-z0-9]+", fold_address_text(raw)))
     joined = "".join(_normalized_street_tokens(tokens))
     return joined or None
 
@@ -3919,21 +3895,19 @@ async def _legacy_archive_fingerprint(session: Any, table: str) -> dict[str, Any
 def _repeated_bare_line2_unit_decision(l1: str, l2: str) -> _UnitDecision | None:
     l1_clean = re.sub(r"\s+", " ", l1.strip())
     l2_clean = re.sub(r"\s+", " ", l2.strip())
-    if not l1_clean or not l2_clean or not l1_clean.endswith(f" {l2_clean}"):
+    if not l1_clean or not l2_clean or not (l1_clean.endswith(f" {l2_clean}") or l1_clean.endswith(f"#{l2_clean}")):
         return None
-
-    bare_value = re.sub(r"[^a-z0-9]", "", l2_clean.lower())
+    bare_value = re.sub(r"[^a-z0-9]", "", fold_address_text(l2_clean))
     if not bare_value:
         return None
-
     street_text = f" {l1_clean} "
-    tail = _tail_unit(street_text)
+    tail = tail_unit_v7(street_text)
     if not tail:
         return None
     unit = tail[0]
-    if not any(unit == f"{prefix}{bare_value}" for prefix in PUB28_UNIT_DESIGNATOR_MAP.values()):
+    normalized_bare = strip_unit_leading_zeros(bare_value)
+    if not any(
+        unit in {f"{prefix}{bare_value}", f"{prefix}{normalized_bare}"} for prefix in PUB28_UNIT_DESIGNATOR_MAP.values()
+    ):
         return None
-    return _UnitDecision(
-        unit=unit,
-        street_text=_strip_duplicate_tail_unit(street_text, unit),
-    )
+    return _finalize_unit_decision(_strip_duplicate_tail_unit(street_text, unit), unit)

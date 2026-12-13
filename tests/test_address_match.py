@@ -224,12 +224,53 @@ def test_route_numbers_are_not_combined_or_removed_as_bare_units(source_line, ta
 
 
 def test_unit_punctuation_is_local_and_invalid_values_remain_unmatched():
-    source = record("3009 North Ballas Road Suite: 141A")
+    single_colon = record("3009 North Ballas Road Suite: 141A")
+    double_colon = record("3009 North Ballas Road Suite:: 141A")
     target = record("3009 N Ballas Rd", "Ste 141A", visible=True)
     invalid_source = record("3009 North Ballas Road Suite: Road")
 
-    assert matched(source, target).rule == "unit_designator_punctuation"
+    assert matched(single_colon, target).rule == "canonical_address_key"
+    assert matched(double_colon, target).rule == "unit_designator_punctuation"
     assert match_address_candidates(invalid_source, [target]) is None
+
+
+def test_unit_designator_synonym_and_missing_directional_rules():
+    unit_src = record("100 Main St", "Unit 200")
+    ste_tgt = record("100 Main St", "Ste 200", visible=True)
+    bldg_src = record("100 Main St", "Bldg 200")
+
+    assert (matched(unit_src, ste_tgt).classification, matched(unit_src, ste_tgt).rule) == (
+        "exact",
+        "unit_designator_synonym",
+    )
+    assert matched(ste_tgt, record("100 Main St", "Unit 200", visible=True)).classification == "premise_only"
+    assert matched(bldg_src, ste_tgt).classification == "premise_only"
+
+    bare_dir = record("10 Main St", "Ste 4")
+    north_tgt = record("10 N Main St", "Ste 4", visible=True)
+    south_tgt = record("10 S Main St", "Ste 4", visible=True)
+
+    assert (matched(bare_dir, north_tgt).classification, matched(bare_dir, north_tgt).rule) == (
+        "exact",
+        "missing_directional",
+    )
+    assert match_address_candidates(bare_dir, [north_tgt, south_tgt]) is None
+    assert match_address_candidates(record("10 N Main St"), [record("10 Main St", visible=True)]) is None
+    assert match_address_candidates(record("Main St"), [record("N Main St", visible=True)]) is None
+    assert (
+        match_address_candidates(
+            record("1200 Farm To Market Road 500"),
+            [record("1200 Farm To Market Road", "Suite 500", visible=True)],
+        )
+        is None
+    )
+    assert (
+        match_address_candidates(
+            record("300 Country Rd 12a"),
+            [record("300 Country Rd", "Suite 12a", visible=True)],
+        )
+        is None
+    )
 
 
 def test_unit_punctuation_rejects_a_different_canonical_target():

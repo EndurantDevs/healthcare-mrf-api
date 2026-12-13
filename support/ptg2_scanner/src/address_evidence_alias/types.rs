@@ -50,6 +50,7 @@ struct ArchiveRow {
 enum StreetRelation {
     Same,
     Direction,
+    MissingDirection,
     Suffix,
 }
 

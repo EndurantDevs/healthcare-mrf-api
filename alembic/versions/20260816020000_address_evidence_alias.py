@@ -11,12 +11,10 @@ import os
 import re
 
 from alembic import op
-
 from process.ext.address_pub28 import (
     PUB28_STREET_SUFFIX_MAP,
     PUB28_UNIT_DESIGNATOR_MAP,
 )
-
 
 revision = "20260816020000_address_evidence_alias"
 down_revision = "20260816010000_provider_directory_terminal_publication_guard"
@@ -30,7 +28,9 @@ _MATCH_RULES = (
     "candidate_confirmed_bare_unit",
     "unit_designator_punctuation",
     "candidate_confirmed_spaced_unit",
+    "unit_designator_synonym",
     "direction_relocation",
+    "missing_directional",
     "terminal_suffix_omission",
 )
 
@@ -57,15 +57,10 @@ def _evidence_match_function_sql(schema: str) -> str:
         )
     )
     unit_designators = "|".join(
-        re.escape(value)
-        for value in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
+        re.escape(value) for value in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
     ).replace("'", "''")
     route_markers = sorted(
-        {
-            token
-            for token, normalized in PUB28_STREET_SUFFIX_MAP.items()
-            if normalized == "hwy"
-        }
+        {token for token, normalized in PUB28_STREET_SUFFIX_MAP.items() if normalized == "hwy"}
         | {"route", "rte", "interstate", "us", "sr", "sh", "cr", "i", "fm"}
     )
     route_marker_values = ", ".join(_ql(value) for value in route_markers)
@@ -128,8 +123,12 @@ def _evidence_match_function_sql(schema: str) -> str:
         base_first text;
         bare_value text;
         target_prefix text;
+        source_prefix text;
         candidate_prefix text;
         target_value text;
+        source_value text;
+        source_rank integer;
+        target_rank integer;
         target_text text := lower(
             COALESCE(target_first_line, '') || ' ' ||
             COALESCE(target_second_line, '')
@@ -151,6 +150,17 @@ def _evidence_match_function_sql(schema: str) -> str:
                 target_first_line, target_second_line
               ) THEN
             relation := 'direction_relocation';
+        ELSIF source_direction IS NULL
+          AND target_direction IS NOT NULL
+          AND source_suffix IS NOT DISTINCT FROM target_suffix
+          AND COALESCE(source_street, '') ~ '^[0-9]'
+          AND COALESCE((regexp_match(lower(COALESCE(source_first_line, '')), '([a-z0-9]+)'))[1], '') ~ '^[0-9]+[a-z]?$'
+          AND {qschema}.addr_street_directionless_norm_v1(
+                source_first_line, source_second_line
+              ) = {qschema}.addr_street_directionless_norm_v1(
+                target_first_line, target_second_line
+              ) THEN
+            relation := 'missing_directional';
         ELSIF (source_suffix IS NULL) <> (target_suffix IS NULL)
           AND source_direction IS NOT DISTINCT FROM target_direction
           AND {qschema}.addr_street_suffixless_norm_v1(
@@ -205,7 +215,7 @@ def _evidence_match_function_sql(schema: str) -> str:
                         )
                         OR (
                             source_tokens[base_end] IN ('road', 'rd')
-                            AND source_tokens[base_end - 1] IN ('county', 'state')
+                            AND source_tokens[base_end - 1] IN ('county', 'state', 'market', 'country')
                         )
                         OR (
                             source_tokens[base_end] IN ('no', 'number')
@@ -251,6 +261,17 @@ def _evidence_match_function_sql(schema: str) -> str:
                                 target_first_line, target_second_line
                               ) THEN
                         relation := 'direction_relocation';
+                    ELSIF {qschema}.addr_street_direction_token_v1(base_first, '') IS NULL
+                      AND target_direction IS NOT NULL
+                      AND {qschema}.addr_street_suffix_token_v1(base_first, '')
+                            IS NOT DISTINCT FROM target_suffix
+                      AND COALESCE({qschema}.addr_street_norm_v1(base_first, ''), '') ~ '^[0-9]'
+                      AND COALESCE((regexp_match(lower(COALESCE(base_first, '')), '([a-z0-9]+)'))[1], '') ~ '^[0-9]+[a-z]?$'
+                      AND {qschema}.addr_street_directionless_norm_v1(base_first, '')
+                            = {qschema}.addr_street_directionless_norm_v1(
+                                target_first_line, target_second_line
+                              ) THEN
+                        relation := 'missing_directional';
                     ELSIF (
                             {qschema}.addr_street_suffix_token_v1(base_first, '') IS NULL
                           ) <> (target_suffix IS NULL)
@@ -359,6 +380,17 @@ def _evidence_match_function_sql(schema: str) -> str:
                             target_first_line, target_second_line
                           ) THEN
                     relation := 'direction_relocation';
+                ELSIF {qschema}.addr_street_direction_token_v1(source_first_line, '') IS NULL
+                  AND target_direction IS NOT NULL
+                  AND {qschema}.addr_street_suffix_token_v1(source_first_line, '')
+                        IS NOT DISTINCT FROM target_suffix
+                  AND COALESCE({qschema}.addr_street_norm_v1(source_first_line, ''), '') ~ '^[0-9]'
+                  AND COALESCE((regexp_match(lower(COALESCE(source_first_line, '')), '([a-z0-9]+)'))[1], '') ~ '^[0-9]+[a-z]?$'
+                  AND {qschema}.addr_street_directionless_norm_v1(source_first_line, '')
+                        = {qschema}.addr_street_directionless_norm_v1(
+                            target_first_line, target_second_line
+                          ) THEN
+                    relation := 'missing_directional';
                 ELSIF (
                         {qschema}.addr_street_suffix_token_v1(source_first_line, '') IS NULL
                       ) <> (target_suffix IS NULL)
@@ -382,11 +414,71 @@ def _evidence_match_function_sql(schema: str) -> str:
             END IF;
         END IF;
 
+        IF relation = 'same_street'
+          AND source_unit <> ''
+          AND target_unit <> ''
+          AND source_unit <> target_unit THEN
+            source_prefix := NULL;
+            FOREACH candidate_prefix IN ARRAY prefixes LOOP
+                IF length(source_unit) > length(candidate_prefix)
+                  AND left(source_unit, length(candidate_prefix)) = candidate_prefix THEN
+                    source_prefix := candidate_prefix;
+                    EXIT;
+                END IF;
+            END LOOP;
+            target_prefix := NULL;
+            FOREACH candidate_prefix IN ARRAY prefixes LOOP
+                IF length(target_unit) > length(candidate_prefix)
+                  AND left(target_unit, length(candidate_prefix)) = candidate_prefix THEN
+                    target_prefix := candidate_prefix;
+                    EXIT;
+                END IF;
+            END LOOP;
+            IF source_prefix IS NOT NULL AND target_prefix IS NOT NULL THEN
+                source_value := substring(source_unit FROM length(source_prefix) + 1);
+                target_value := substring(target_unit FROM length(target_prefix) + 1);
+                source_rank := CASE source_prefix
+                    WHEN 'ste' THEN 0
+                    WHEN 'unit' THEN 1
+                    WHEN 'apt' THEN 2
+                    WHEN 'ofc' THEN 3
+                    WHEN 'rm' THEN 4
+                    ELSE NULL
+                END;
+                target_rank := CASE target_prefix
+                    WHEN 'ste' THEN 0
+                    WHEN 'unit' THEN 1
+                    WHEN 'apt' THEN 2
+                    WHEN 'ofc' THEN 3
+                    WHEN 'rm' THEN 4
+                    ELSE NULL
+                END;
+                IF source_value = target_value
+                  AND source_rank IS NOT NULL
+                  AND target_rank IS NOT NULL
+                  AND source_rank > target_rank THEN
+                    match_rule := 'unit_designator_synonym';
+                    effective_source_first_line := source_first_line;
+                    street_relation := relation;
+                    RETURN NEXT;
+                    RETURN;
+                END IF;
+            END IF;
+        END IF;
+
         IF source_unit = target_unit
           AND source_suffix IS NULL
           AND target_suffix IS NOT NULL
           AND relation = 'terminal_suffix_omission' THEN
             match_rule := 'terminal_suffix_omission';
+            effective_source_first_line := source_first_line;
+            street_relation := relation;
+            RETURN NEXT;
+            RETURN;
+        END IF;
+        IF source_unit = target_unit
+          AND relation = 'missing_directional' THEN
+            match_rule := 'missing_directional';
             effective_source_first_line := source_first_line;
             street_relation := relation;
             RETURN NEXT;
@@ -538,8 +630,7 @@ def _upgrade_statements(schema: str) -> tuple[str, ...]:
         f"UPDATE {state} SET schema_version = 2, generation = generation + 1, "
         "updated_at = now() "
         "WHERE singleton = true;",
-        f"ALTER TABLE {state} ADD CONSTRAINT address_alias_state_v1_schema_ck "
-        "CHECK (schema_version = 2);",
+        f"ALTER TABLE {state} ADD CONSTRAINT address_alias_state_v1_schema_ck CHECK (schema_version = 2);",
         f"""
         ALTER TABLE {runs}
             DROP CONSTRAINT address_alias_run_v1_kind_ck,
@@ -623,10 +714,8 @@ def _downgrade_statements(schema: str) -> tuple[str, ...]:
         """,
         f"ALTER TABLE {state} DROP CONSTRAINT address_alias_state_v1_schema_ck;",
         f"ALTER TABLE {state} ALTER COLUMN schema_version SET DEFAULT 1;",
-        f"UPDATE {state} SET schema_version = 1, updated_at = now() "
-        "WHERE singleton = true;",
-        f"ALTER TABLE {state} ADD CONSTRAINT address_alias_state_v1_schema_ck "
-        "CHECK (schema_version = 1);",
+        f"UPDATE {state} SET schema_version = 1, updated_at = now() WHERE singleton = true;",
+        f"ALTER TABLE {state} ADD CONSTRAINT address_alias_state_v1_schema_ck CHECK (schema_version = 1);",
     )
 
 

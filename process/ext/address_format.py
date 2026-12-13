@@ -12,8 +12,6 @@ import re
 import unicodedata
 
 from process.ext.address_format_constants import (
-    ADDRESS_UNIT_PREFIX_DISPLAY,
-    PUB28_STREET_SUFFIX_MAP,
     _AMBIGUOUS_UNIT_WORDS,
     _ASCII_WHITESPACE_RE,
     _BOX_HASH_RE,
@@ -22,9 +20,6 @@ from process.ext.address_format_constants import (
     _DEFAULT_US_COUNTRIES,
     _DIRECTION_DISPLAY,
     _DISPLAY_SPACE_TRANSLATION,
-    _display_street_suffix,
-    _humanize_unit_value,
-    _humanize_word,
     _PO_BOX_RE,
     _STREET_SUFFIX_DISPLAY,
     _TOKEN_RE,
@@ -33,21 +28,32 @@ from process.ext.address_format_constants import (
     _UNIT_PREFIX_DISPLAY,
     _US_ZIP4_SEPARATED_RE,
     _US_ZIP9_RE,
+    ADDRESS_UNIT_PREFIX_DISPLAY,
+    PUB28_STREET_SUFFIX_MAP,
+    _display_street_suffix,
+    _humanize_unit_value,
+    _humanize_word,
 )
+from process.ext.address_pub28 import PUB28_UNIT_DESIGNATOR_MAP
 
 ADDRESS_FORMAT_VERSION = 2
 ADDRESS_FORMAT_SOURCE = "canonical_v2"
 ADDRESS_FORMAT_FUNCTION = "addr_formatted_address_v2"
 ADDRESS_FORMAT_MAX_LENGTH = 1024
-
+_DISPLAY_UNIT_DESIGNATOR_PATTERN = "|".join(
+    re.escape(value) for value in sorted(PUB28_UNIT_DESIGNATOR_MAP, key=len, reverse=True)
+)
+_DISPLAY_UNIT_TAIL_RE = re.compile(
+    rf"(^|[\s,])({_DISPLAY_UNIT_DESIGNATOR_PATTERN})\.?\s*(?:#\s*)?"
+    rf"(?:([a-z0-9][a-z0-9-]*)(?:\s+([a-z0-9]))?)?[\.,;:]*\s*$",
+    re.IGNORECASE,
+)
 
 
 def _clean_component(value: str | None) -> str | None:
     if value is None:
         return None
-    normalized = unicodedata.normalize("NFC", str(value)).translate(
-        _DISPLAY_SPACE_TRANSLATION
-    )
+    normalized = unicodedata.normalize("NFC", str(value)).translate(_DISPLAY_SPACE_TRANSLATION)
     cleaned = _ASCII_WHITESPACE_RE.sub(" ", normalized).strip()
     return cleaned or None
 
@@ -55,9 +61,7 @@ def _clean_component(value: str | None) -> str | None:
 def _us_postal_code(value: str | None) -> str | None:
     if value is None:
         return None
-    match = _US_ZIP9_RE.fullmatch(value) or _US_ZIP4_SEPARATED_RE.fullmatch(
-        value
-    )
+    match = _US_ZIP9_RE.fullmatch(value) or _US_ZIP4_SEPARATED_RE.fullmatch(value)
     if match is None:
         return value
     return f"{match.group(1)}-{match.group(2)}"
@@ -80,11 +84,7 @@ def _display_second_line(
     if line_one == line_two:
         return None
     suffix_start = len(line_one) - len(line_two)
-    if (
-        suffix_start > 0
-        and line_one.endswith(line_two)
-        and line_one[suffix_start - 1] in " ,;"
-    ):
+    if suffix_start > 0 and line_one.endswith(line_two) and line_one[suffix_start - 1] in " ,;":
         return None
     return line_two
 
@@ -104,11 +104,7 @@ def _display_second_line_v2(
     if folded_one == folded_two:
         return None
     suffix_start = len(line_one) - len(line_two)
-    if (
-        suffix_start > 0
-        and line_one[suffix_start:].lower() == folded_two
-        and line_one[suffix_start - 1] in " ,;"
-    ):
+    if suffix_start > 0 and line_one[suffix_start:].lower() == folded_two and line_one[suffix_start - 1] in " ,;":
         return None
     if source_line_one is not None and source_line_two is not None:
         from process.ext.address_canon import street_norm, unit_norm
@@ -158,7 +154,7 @@ def _display_tail_unit(
     is_line_one: bool,
 ) -> tuple[str | None, str] | None:
     """Split one valid canonical tail unit without treating street words as units."""
-    from process.ext.address_canon import UNIT_TAIL_RE, _tail_unit
+    from process.ext.address_canon import _tail_unit
 
     parse_value = _UNIT_MARKER_SEPARATOR_RE.sub(
         lambda match: f"{match.group(1)}{match.group(2)} {match.group(3)}",
@@ -170,18 +166,16 @@ def _display_tail_unit(
     if tail is None:
         return None
     unit_key, start = tail
-    source_tail = UNIT_TAIL_RE.search(padded, start)
+    source_tail = _DISPLAY_UNIT_TAIL_RE.search(padded, start)
     for prefix, display_prefix in _UNIT_PREFIX_DISPLAY:
-        if unit_key == prefix or (
-            unit_key.startswith(prefix) and len(unit_key) > len(prefix)
-        ):
-            raw_unit_value = unit_key[len(prefix):]
+        if unit_key == prefix or (unit_key.startswith(prefix) and len(unit_key) > len(prefix)):
+            raw_unit_value = unit_key[len(prefix) :]
             if (
                 source_tail is not None
                 and source_tail.start() == start
                 and source_tail.group(2) != "#"
                 and source_tail.group(3)
-                and not padded[source_tail.end(2):source_tail.start(3)]
+                and not padded[source_tail.end(2) : source_tail.start(3)]
                 and raw_unit_value.isalpha()
             ):
                 return None
@@ -202,9 +196,7 @@ def _display_tail_unit(
                 if source_tail.group(4):
                     source_unit_value += f" {source_tail.group(4)}"
             unit_value = _humanize_unit_value(source_unit_value)
-            unit_display = " ".join(
-                component for component in (display_prefix, unit_value) if component
-            )
+            unit_display = " ".join(component for component in (display_prefix, unit_value) if component)
             return street_value, unit_display
     return None
 
@@ -217,17 +209,13 @@ def _render_component_text(
 ) -> str:
     """Humanize tokens after component-specific cleanup."""
     tokens = _TOKEN_RE.findall(cleaned)
-    alpha_positions = [
-        index for index, token in enumerate(tokens)
-        if any(character.isalpha() for character in token)
-    ]
+    alpha_positions = [index for index, token in enumerate(tokens) if any(character.isalpha() for character in token)]
     first_alpha = alpha_positions[0] if alpha_positions else None
     suffix_position = next(
         (
             index
             for index in reversed(alpha_positions)
-            if tokens[index].upper() not in _DIRECTION_DISPLAY
-            and len(tokens[index]) > 1
+            if tokens[index].upper() not in _DIRECTION_DISPLAY and len(tokens[index]) > 1
         ),
         None,
     )
@@ -253,13 +241,7 @@ def _render_component_text(
             if (
                 rendered_token is None
                 and upper_token in _DIRECTION_DISPLAY
-                and (
-                    index == first_alpha
-                    or (
-                        suffix_position is not None
-                        and index > suffix_position
-                    )
-                )
+                and (index == first_alpha or (suffix_position is not None and index > suffix_position))
             ):
                 rendered_token = _DIRECTION_DISPLAY[upper_token]
                 should_drop_suffix_period = True
@@ -310,11 +292,7 @@ def _humanize_address_component(
     )
     if is_line_one and unit_displays:
         display_units = ", ".join(unit_displays)
-        rendered = (
-            f"{rendered.rstrip(' ,;:')}, {display_units}"
-            if rendered
-            else display_units
-        )
+        rendered = f"{rendered.rstrip(' ,;:')}, {display_units}" if rendered else display_units
     return rendered
 
 
@@ -345,8 +323,7 @@ def _humanize_component(
     if component_kind == "postal":
         return cleaned.upper()
     if component_kind == "state" and (
-        (is_us_style and cleaned.isalpha() and len(cleaned) == 2)
-        or (cleaned.isalpha() and len(cleaned) <= 3)
+        (is_us_style and cleaned.isalpha() and len(cleaned) == 2) or (cleaned.isalpha() and len(cleaned) <= 3)
     ):
         return cleaned.upper()
     return _render_component_text(
@@ -363,11 +340,7 @@ def _display_country(
 ) -> str | None:
     if is_us_style:
         return None
-    if (
-        cleaned_country is not None
-        and cleaned_country.isalpha()
-        and len(cleaned_country) <= 3
-    ):
+    if cleaned_country is not None and cleaned_country.isalpha() and len(cleaned_country) <= 3:
         return cleaned_country.upper()
     return _humanize_component(
         cleaned_country,
@@ -400,18 +373,10 @@ def render_formatted_address_v1(
     if country in (None, "US"):
         postal = _us_postal_code(postal)
 
-    state_postal = " ".join(
-        component for component in (state, postal) if component
-    ) or None
-    locality = ", ".join(
-        component for component in (city, state_postal) if component
-    ) or None
+    state_postal = " ".join(component for component in (state, postal) if component) or None
+    locality = ", ".join(component for component in (city, state_postal) if component) or None
     displayed_country = country if country not in (None, "US") else None
-    rendered = ", ".join(
-        component
-        for component in (line_one, line_two, locality, displayed_country)
-        if component
-    )
+    rendered = ", ".join(component for component in (line_one, line_two, locality, displayed_country) if component)
     if not rendered:
         return None
     return _bounded_display(rendered)
@@ -463,16 +428,8 @@ def render_formatted_address_v2(
     if is_us_style:
         postal = _us_postal_code(postal)
 
-    state_postal = " ".join(
-        component for component in (state, postal) if component
-    ) or None
-    locality = ", ".join(
-        component for component in (city, state_postal) if component
-    ) or None
+    state_postal = " ".join(component for component in (state, postal) if component) or None
+    locality = ", ".join(component for component in (city, state_postal) if component) or None
     displayed_country = _display_country(cleaned_country, is_us_style=is_us_style)
-    rendered = ", ".join(
-        component
-        for component in (line_one, line_two, locality, displayed_country)
-        if component
-    )
+    rendered = ", ".join(component for component in (line_one, line_two, locality, displayed_country) if component)
     return _bounded_display(rendered) if rendered else None

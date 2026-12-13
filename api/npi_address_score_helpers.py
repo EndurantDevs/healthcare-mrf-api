@@ -20,6 +20,7 @@ from api.address_score_filter import (
     parse_min_address_score_with_flag,
 )
 from api.address_source_filter import parse_min_address_sources
+from api.network_address_scope import current_network_address_scope
 
 _NPI_LOGGER = logging.getLogger("api.endpoint.npi")
 
@@ -305,6 +306,74 @@ def _merge_address_key_group(ranked_group: list[dict[str, Any]]) -> dict[str, An
         "available" if len(site_keys) == 1 else "conflicting" if len(site_keys) > 1 else "missing"
     )
     return merged_address
+
+
+def _subsume_bare_premise_duplicates(deduped_addresses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fold an unambiguous bare street-precision row into its single unit-qualified sibling on the same premise."""
+    member_count_by_site_key: dict[str, int] = {}
+    indices_by_site_key: dict[str, list[int]] = {}
+    for index, address in enumerate(deduped_addresses):
+        if not _is_public_street_level_address(address):
+            continue
+        site_keys = _address_site_keys(address)
+        for site_key in site_keys:
+            member_count_by_site_key[site_key] = member_count_by_site_key.get(site_key, 0) + 1
+        if address.get("_address_site_key_status") == "conflicting" or len(site_keys) != 1:
+            continue
+        indices_by_site_key.setdefault(site_keys[0], []).append(index)
+
+    dropped_indices: set[int] = set()
+    for site_key, member_indices in indices_by_site_key.items():
+        if member_count_by_site_key.get(site_key, 0) != 2 or len(member_indices) != 2:
+            continue
+        first_addr = deduped_addresses[member_indices[0]]
+        second_addr = deduped_addresses[member_indices[1]]
+        first_key = _normalized_address_identity(first_addr.get("address_key"))
+        second_key = _normalized_address_identity(second_addr.get("address_key"))
+        if first_key == site_key and second_key and second_key != site_key:
+            bare_idx, unit_idx = member_indices[0], member_indices[1]
+        elif second_key == site_key and first_key and first_key != site_key:
+            bare_idx, unit_idx = member_indices[1], member_indices[0]
+        else:
+            continue
+        bare_addr = deduped_addresses[bare_idx]
+        unit_addr = deduped_addresses[unit_idx]
+        bare_status = str(bare_addr.get("location_status") or "").strip().lower()
+        unit_status = str(unit_addr.get("location_status") or "").strip().lower()
+        if unit_status == "inactive" and bare_status != "inactive":
+            continue
+        _merge_duplicate_address(unit_addr, bare_addr)
+        dropped_indices.add(bare_idx)
+
+    if not dropped_indices:
+        return deduped_addresses
+    return [address for index, address in enumerate(deduped_addresses) if index not in dropped_indices]
+
+
+def _dedupe_keyed_addresses(
+    addresses: Sequence[Any],
+    *,
+    subsume_bare_premise: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Group and merge keyed addresses, optionally folding unambiguous bare premise duplicates."""
+    addresses_by_key: dict[str, list[dict[str, Any]]] = {}
+    unkeyed_addresses: list[dict[str, Any]] = []
+    for address in sorted(
+        (entry for entry in addresses if isinstance(entry, dict)),
+        key=_provider_location_sort_key,
+    ):
+        address_key, _site_key = _address_key_and_site_key(address)
+        base_row_identities = address.get("_base_row_identities") or []
+        if not address_key and base_row_identities:
+            address_key = f"base:{base_row_identities[0]}"
+        if not address_key:
+            unkeyed_addresses.append(address)
+            continue
+        addresses_by_key.setdefault(address_key, []).append(address)
+    deduped_addresses = [_merge_address_key_group(group) for group in addresses_by_key.values()]
+    if subsume_bare_premise and current_network_address_scope() is None:
+        deduped_addresses = _subsume_bare_premise_duplicates(deduped_addresses)
+    return deduped_addresses, unkeyed_addresses
 
 
 def _address_number(address: Mapping[str, Any], key: str) -> float | None:

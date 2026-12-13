@@ -99,24 +99,19 @@ async def test_control_worker_forwards_strict_source_backfill_inputs(monkeypatch
     )
     monkeypatch.setattr(address_numeric_grid_alias_worker, "enqueue_live_progress", progress)
 
-    worker_payload = (
-        await address_numeric_grid_alias_worker.process_address_strict_source_backfill(
-            {},
-            {
-                "alias_run_id": backfill_result.reviewed_shadow_run_id,
-                "expected_candidate_sha256": backfill_result.reviewed_candidate_digest,
-                "reviewed_by": "synthetic-reviewer",
-                "max_targets": 12,
-                "timeout": "45s",
-            },
-        )
+    worker_payload = await address_numeric_grid_alias_worker.process_address_strict_source_backfill(
+        {},
+        {
+            "alias_run_id": backfill_result.reviewed_shadow_run_id,
+            "expected_candidate_sha256": backfill_result.reviewed_candidate_digest,
+            "reviewed_by": "synthetic-reviewer",
+            "max_targets": 12,
+            "timeout": "45s",
+        },
     )
 
     assert worker_payload == backfill_result.__dict__
-    assert (
-        run.await_args.kwargs["alias_run_id"]
-        == backfill_result.reviewed_shadow_run_id
-    )
+    assert run.await_args.kwargs["alias_run_id"] == backfill_result.reviewed_shadow_run_id
     assert run.await_args.kwargs["max_targets"] == 12
     assert run.await_args.kwargs["timeout"] == "45s"
     assert "schema" not in run.await_args.kwargs
@@ -127,7 +122,7 @@ async def test_control_worker_forwards_strict_source_backfill_inputs(monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_targets", (0, 10_001))
+@pytest.mark.parametrize("max_targets", (0, 250_001))
 async def test_strict_backfill_worker_rejects_out_of_range_mutation_cap(
     monkeypatch,
     max_targets,
@@ -187,34 +182,24 @@ async def test_alias_command_runs_inline_and_enqueues(monkeypatch):
     )
     create_pool, queue = _mock_queue(monkeypatch)
 
-    inline_result = (
-        await address_numeric_grid_alias_worker.run_address_numeric_grid_alias_command(
-            mode="shadow",
-            sample_limit=4,
-            alias_kind="evidence_gated_address_match_v1",
-        )
+    inline_result = await address_numeric_grid_alias_worker.run_address_numeric_grid_alias_command(
+        mode="shadow",
+        sample_limit=4,
+        alias_kind="evidence_gated_address_match_v1",
     )
-    queued_result = (
-        await address_numeric_grid_alias_worker.run_address_numeric_grid_alias_command(
-            mode="apply",
-            alias_kind="evidence_gated_address_match_v1",
-            enqueue=True,
-        )
+    queued_result = await address_numeric_grid_alias_worker.run_address_numeric_grid_alias_command(
+        mode="apply",
+        alias_kind="evidence_gated_address_match_v1",
+        enqueue=True,
     )
 
     assert inline_result == {"status": "sealed"}
     assert process_alias.await_args.args[1]["sample_limit"] == 4
-    assert (
-        process_alias.await_args.args[1]["alias_kind"]
-        == "evidence_gated_address_match_v1"
-    )
+    assert process_alias.await_args.args[1]["alias_kind"] == "evidence_gated_address_match_v1"
     assert queued_result is None
     create_pool.assert_awaited_once()
     assert queue.enqueue_job.await_args.args[0] == "process_address_numeric_grid_alias"
-    assert (
-        queue.enqueue_job.await_args.args[1]["alias_kind"]
-        == "evidence_gated_address_match_v1"
-    )
+    assert queue.enqueue_job.await_args.args[1]["alias_kind"] == "evidence_gated_address_match_v1"
 
 
 @pytest.mark.asyncio
@@ -233,16 +218,12 @@ async def test_backfill_command_runs_inline_and_enqueues(monkeypatch):
         "max_targets": 2,
     }
 
-    inline_result = (
-        await address_numeric_grid_alias_worker.run_address_strict_source_backfill_command(
-            **command_options_by_name
-        )
+    inline_result = await address_numeric_grid_alias_worker.run_address_strict_source_backfill_command(
+        **command_options_by_name
     )
-    queued_result = (
-        await address_numeric_grid_alias_worker.run_address_strict_source_backfill_command(
-            **command_options_by_name,
-            enqueue=True,
-        )
+    queued_result = await address_numeric_grid_alias_worker.run_address_strict_source_backfill_command(
+        **command_options_by_name,
+        enqueue=True,
     )
 
     assert inline_result == {"status": "backfilled"}
@@ -323,18 +304,14 @@ async def test_revoke_worker_and_command_paths(monkeypatch):
     }
 
     worker_payload = await _run_revoke_worker(revoke_result, progress)
-    assert revoke_alias.await_args.kwargs["alias_kind"] == (
-        "evidence_gated_address_match_v1"
-    )
+    assert revoke_alias.await_args.kwargs["alias_kind"] == ("evidence_gated_address_match_v1")
     process_revoke = AsyncMock(return_value=revoke_result.__dict__)
     monkeypatch.setattr(
         address_numeric_grid_alias_worker,
         "process_address_numeric_grid_alias_revoke",
         process_revoke,
     )
-    inline_result = await address_numeric_grid_alias_worker.run_address_alias_revoke_command(
-        **command_options_by_name
-    )
+    inline_result = await address_numeric_grid_alias_worker.run_address_alias_revoke_command(**command_options_by_name)
     queued_result = await address_numeric_grid_alias_worker.run_address_alias_revoke_command(
         **command_options_by_name,
         enqueue=True,
@@ -345,23 +322,19 @@ async def test_revoke_worker_and_command_paths(monkeypatch):
     assert queued_result is None
     create_pool.assert_awaited_once()
     assert queue.enqueue_job.await_args.args[0] == "process_address_numeric_grid_alias_revoke"
-    assert queue.enqueue_job.await_args.args[1]["alias_kind"] == (
-        "evidence_gated_address_match_v1"
-    )
+    assert queue.enqueue_job.await_args.args[1]["alias_kind"] == ("evidence_gated_address_match_v1")
 
 
 async def _run_revoke_worker(revoke_result, progress):
-    worker_payload = (
-        await address_numeric_grid_alias_worker.process_address_numeric_grid_alias_revoke(
-            {"worker": "synthetic"},
-            {
-                "source_address_key": revoke_result.source_address_key,
-                "expected_target_address_key": revoke_result.target_address_key,
-                "reason": revoke_result.revoked_reason,
-                "reviewed_by": revoke_result.revoked_by,
-                "alias_kind": "evidence_gated_address_match_v1",
-            },
-        )
+    worker_payload = await address_numeric_grid_alias_worker.process_address_numeric_grid_alias_revoke(
+        {"worker": "synthetic"},
+        {
+            "source_address_key": revoke_result.source_address_key,
+            "expected_target_address_key": revoke_result.target_address_key,
+            "reason": revoke_result.revoked_reason,
+            "reviewed_by": revoke_result.revoked_by,
+            "alias_kind": "evidence_gated_address_match_v1",
+        },
     )
     assert progress.call_args.kwargs["generation"] == 5
     return worker_payload

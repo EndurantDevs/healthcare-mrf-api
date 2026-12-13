@@ -9,7 +9,6 @@ from dataclasses import dataclass
 
 from process.ext import address_alias_sql
 
-
 TARGET_TABLE = "address_strict_backfill_targets"
 EVIDENCE_TABLE = "address_strict_backfill_evidence"
 REVIEWED_CANDIDATE_TABLE = "address_strict_backfill_reviewed_candidates"
@@ -38,38 +37,93 @@ class SourceProjection:
 
 SOURCE_PROJECTIONS = (
     SourceProjection(
-        "nppes", "npi_address", 1,
-        "first_line", "second_line", "city_name", "state_name", "postal_code",
+        "nppes",
+        "npi_address",
+        1,
+        "first_line",
+        "second_line",
+        "city_name",
+        "state_name",
+        "postal_code",
         "COALESCE(NULLIF(country_code, ''), 'US')",
     ),
     SourceProjection(
-        "cms_doctors", "doctor_clinician_address", 2,
-        "address_line1", "address_line2", "city", "state", "zip_code", "'US'",
+        "cms_doctors",
+        "doctor_clinician_address",
+        2,
+        "address_line1",
+        "address_line2",
+        "city",
+        "state",
+        "zip_code",
+        "'US'",
     ),
     SourceProjection(
-        "provider_enrollment", "provider_enrollment_ffs", 4,
-        "address_line_1", "address_line_2", "city", "state", "zip_code", "'US'",
+        "provider_enrollment",
+        "provider_enrollment_ffs",
+        4,
+        "address_line_1",
+        "address_line_2",
+        "city",
+        "state",
+        "zip_code",
+        "'US'",
     ),
     SourceProjection(
-        "marketplace_mrf", "mrf_address_evidence", 16,
-        "first_line", "second_line", "city_name", "state_name", "postal_code",
+        "marketplace_mrf",
+        "mrf_address_evidence",
+        16,
+        "first_line",
+        "second_line",
+        "city_name",
+        "state_name",
+        "postal_code",
         "COALESCE(NULLIF(country_code, ''), 'US')",
     ),
     SourceProjection(
-        "pharmacy_license", "pharmacy_license_record_v1", 32,
-        "address_line1", "address_line2", "city", "state", "zip_code", "'US'",
+        "pharmacy_license",
+        "pharmacy_license_record_v1",
+        32,
+        "address_line1",
+        "address_line2",
+        "city",
+        "state",
+        "zip_code",
+        "'US'",
     ),
     SourceProjection(
-        "provider_directory_overlay", "provider_directory_address_overlay", 128,
-        "first_line", "second_line", "city_name",
-        "COALESCE(NULLIF(state_name, ''), state_code)", "postal_code",
+        "provider_directory_overlay",
+        "provider_directory_address_overlay",
+        128,
+        "first_line",
+        "second_line",
+        "city_name",
+        "COALESCE(NULLIF(state_name, ''), state_code)",
+        "postal_code",
         "COALESCE(NULLIF(country_code, ''), 'US')",
     ),
     SourceProjection(
-        "provider_directory_location", "provider_directory_location", 128,
-        "first_line", "second_line", "city_name",
-        "COALESCE(NULLIF(state_name, ''), state_code)", "postal_code",
-        "COALESCE(NULLIF(country_code, ''), 'US')", "text",
+        "provider_directory_location",
+        "provider_directory_location",
+        128,
+        "first_line",
+        "second_line",
+        "city_name",
+        "COALESCE(NULLIF(state_name, ''), state_code)",
+        "postal_code",
+        "COALESCE(NULLIF(country_code, ''), 'US')",
+        "text",
+    ),
+    SourceProjection(
+        "cms_npd",
+        "cms_npd_address",
+        256,
+        "first_line",
+        "second_line",
+        "city_name",
+        "state_name",
+        "postal_code",
+        "COALESCE(NULLIF(country_code, ''), 'US')",
     ),
 )
 
@@ -113,7 +167,11 @@ def address_key_index_exists_sql() -> str:
               AND source_relation.relname = :table_name
               AND index_meta.indisvalid
               AND index_meta.indisready
-              AND index_meta.indpred IS NULL
+              AND (
+                    index_meta.indpred IS NULL
+                    OR pg_get_expr(index_meta.indpred, index_meta.indrelid)
+                        = '(address_key IS NOT NULL)'
+              )
               AND pg_get_indexdef(index_meta.indexrelid, 1, TRUE) = 'address_key'
         );
     """
@@ -138,14 +196,30 @@ def create_reviewed_candidates_sql(*, schema: str) -> str:
             candidate_count,
             target_strict_source_bits,
             target_strict_source_count,
-            decision
+            decision,
+            match_rule,
+            match_classification,
+            evidence_npi,
+            evidence_npi_count
         FROM {candidates}
         WHERE run_id = CAST(:shadow_run_id AS uuid);
     """
 
 
-def reviewed_candidate_rows_sql() -> str:
+def reviewed_candidate_rows_sql(
+    *,
+    alias_kind: str = address_alias_sql.NUMERIC_GRID_ALIAS_KIND,
+) -> str:
     """Read the frozen candidate snapshot in digest order."""
+    evidence_columns = (
+        """,
+            match_rule,
+            match_classification,
+            evidence_npi,
+            evidence_npi_count"""
+        if alias_kind == address_alias_sql.EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
+        else ""
+    )
     return f"""
         SELECT
             source_address_key::text AS source_address_key,
@@ -155,7 +229,7 @@ def reviewed_candidate_rows_sql() -> str:
             candidate_count,
             target_strict_source_bits,
             target_strict_source_count,
-            decision
+            decision{evidence_columns}
         FROM {REVIEWED_CANDIDATE_TABLE}
         ORDER BY source_address_key, target_address_key;
     """

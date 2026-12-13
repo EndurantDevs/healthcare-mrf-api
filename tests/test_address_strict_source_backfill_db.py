@@ -120,9 +120,7 @@ async def _set_candidate_decision_unchecked(
 ) -> None:
     """Change a sealed candidate only for the digest-tamper regression."""
     table = f"{probe.schema}.address_alias_candidate_v1"
-    await db.status(
-        f"ALTER TABLE {table} DISABLE TRIGGER address_alias_candidate_v1_guard_trg;"
-    )
+    await db.status(f"ALTER TABLE {table} DISABLE TRIGGER address_alias_candidate_v1_guard_trg;")
     await db.status(
         f"""
         UPDATE {table} SET decision = :decision
@@ -131,9 +129,7 @@ async def _set_candidate_decision_unchecked(
         run_id=probe.shadow.run_id,
         decision=decision,
     )
-    await db.status(
-        f"ALTER TABLE {table} ENABLE TRIGGER address_alias_candidate_v1_guard_trg;"
-    )
+    await db.status(f"ALTER TABLE {table} ENABLE TRIGGER address_alias_candidate_v1_guard_trg;")
 
 
 async def _assert_digest_tamper_guard(probe: _BackfillProbe) -> None:
@@ -269,18 +265,24 @@ async def _assert_successful_backfill(probe: _BackfillProbe):
     }
     assert "partd_pharmacy" not in backfilled.source_target_counts
     assert "facility_anchor" not in backfilled.source_target_counts
-    assert await _mark_failed(
-        probe.schema,
-        backfilled.run_id,
-        RuntimeError("synthetic ambiguous commit result"),
-    ) == "backfilled"
-    assert await db.scalar(
-        f"""
+    assert (
+        await _mark_failed(
+            probe.schema,
+            backfilled.run_id,
+            RuntimeError("synthetic ambiguous commit result"),
+        )
+        == "backfilled"
+    )
+    assert (
+        await db.scalar(
+            f"""
         SELECT status FROM {probe.schema}.address_alias_run_v1
         WHERE run_id = CAST(:run_id AS uuid);
         """,
-        run_id=backfilled.run_id,
-    ) == "backfilled"
+            run_id=backfilled.run_id,
+        )
+        == "backfilled"
+    )
     return backfilled
 
 
@@ -362,5 +364,110 @@ async def test_reviewed_target_backfill_uses_exact_independent_source_evidence()
         await _assert_backfill_retry(probe, backfilled)
         await _assert_missing_index_guard(probe)
         await _assert_fresh_shadow_eligible(probe)
+    finally:
+        await db.status(f'DROP SCHEMA IF EXISTS "{probe_schema}" CASCADE;')
+
+
+async def _seed_evidence_backfill_sources(probe_schema: str, target_key: str) -> None:
+    """Create npi_address and partial-indexed cms_npd_address evidence for target_key."""
+    await db.status(
+        f"""
+        CREATE TABLE {probe_schema}.npi_address (
+            row_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            address_key uuid, first_line text, second_line text, city_name text,
+            state_name text, postal_code text, country_code text
+        );
+        """
+    )
+    await db.status(f"CREATE INDEX ON {probe_schema}.npi_address (address_key);")
+    await db.status(
+        f"""
+        CREATE TABLE {probe_schema}.cms_npd_address (
+            row_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            address_key uuid, first_line text, second_line text,
+            city_name text, state_name text, postal_code text, country_code text
+        );
+        """
+    )
+    await db.status(
+        f"""
+        CREATE INDEX ON {probe_schema}.cms_npd_address (address_key)
+            WHERE address_key IS NOT NULL;
+        """
+    )
+    await db.status(
+        f"""
+        INSERT INTO {probe_schema}.npi_address (
+            address_key, first_line, second_line, city_name, state_name, postal_code, country_code
+        ) VALUES (
+            CAST(:target_key AS uuid), '500 Oak Ave', 'Ste 120', 'Example City', 'TX', '75001', 'US'
+        );
+        """,
+        target_key=target_key,
+    )
+    await db.status(
+        f"""
+        INSERT INTO {probe_schema}.cms_npd_address (
+            address_key, first_line, second_line, city_name, state_name, postal_code, country_code
+        ) VALUES (
+            CAST(:target_key AS uuid), '500 Oak Ave', 'Ste 120', 'Example City', 'TX', '75001', 'US'
+        );
+        """,
+        target_key=target_key,
+    )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_evidence_gated_backfill_accepts_partial_index_cms_npd_source():
+    """Evidence-gated shadow runs backfill exact target sources including partial-indexed cms_npd."""
+    _requires_test_database()
+    probe_schema = "address_evidence_backfill_probe"
+    await _create_backfill_schema(probe_schema)
+    try:
+        from tests.address_evidence_alias_test_support import _insert_visible_address
+
+        source_key = await _insert_archive_address(
+            probe_schema,
+            first_line="500 Oak Ave",
+            second_line="Unit 120",
+            strict_source_bits=1,
+        )
+        target_key = await _insert_archive_address(
+            probe_schema,
+            first_line="500 Oak Ave",
+            second_line="Ste 120",
+            strict_source_bits=0,
+        )
+        for loc_key, addr_key in (("ev-backfill-src", source_key), ("ev-backfill-tgt", target_key)):
+            await _insert_visible_address(
+                probe_schema,
+                location_key=loc_key,
+                npi=1234567893,
+                address_key=addr_key,
+            )
+        shadow = await run_numeric_grid_alias(
+            mode="shadow",
+            schema=probe_schema,
+            alias_kind="evidence_gated_address_match_v1",
+        )
+        assert (shadow.eligible, shadow.insufficient_provenance) == (0, 1)
+
+        await _seed_evidence_backfill_sources(probe_schema, target_key)
+        assert shadow.candidate_digest is not None
+        backfilled = await run_strict_source_backfill(
+            schema=probe_schema,
+            alias_run_id=shadow.run_id or "",
+            expected_candidate_sha256=shadow.candidate_digest,
+            reviewed_by="ci-reviewer",
+        )
+        assert backfilled.updated_target_count == 1
+        assert backfilled.source_target_counts == {"nppes": 1, "cms_npd": 1}
+
+        fresh = await run_numeric_grid_alias(
+            mode="shadow",
+            schema=probe_schema,
+            alias_kind="evidence_gated_address_match_v1",
+        )
+        assert (fresh.eligible, fresh.insufficient_provenance) == (1, 0)
     finally:
         await db.status(f'DROP SCHEMA IF EXISTS "{probe_schema}" CASCADE;')
