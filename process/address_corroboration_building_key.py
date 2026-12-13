@@ -324,19 +324,60 @@ def _canonical_token_case_sql(tok_expr: str) -> str:
     return f"CASE {tok_expr} {when_clauses} ELSE {tok_expr} END"
 
 
+def _project(joins: list[str] | None, **columns: str) -> tuple[str, ...]:
+    """Reuse intermediate results in alias queries and keep scalar callers inline."""
+    if joins is None:
+        return tuple(columns.values())
+    alias = f"key_step_{len(joins)}"
+    projection = ", ".join(f"{value} AS key_{name}" for name, value in columns.items())
+    # OFFSET 0 prevents the planner from inlining repeated regular expressions.
+    joins.append(f"CROSS JOIN LATERAL (SELECT {projection} OFFSET 0) AS {alias}")
+    return tuple(f"{alias}.key_{name}" for name in columns)
+
+
+def _primary_street_sql(rest_line: str, lateral_joins: list[str] | None) -> str:
+    """Extract the primary street name, preserving directional and two-word names."""
+    dir_pat = "|".join(DIRECTIONAL_TOKENS)
+    suffix_no_st_pat = "|".join(_PURE_ROAD_SUFFIX_NO_ST)
+    excl_pat = "|".join(_PARTNER_EXCLUDED_TOKENS)
+    non_street_pat = "|".join(NON_STREET_LEAD_TOKENS)
+    # Strip leading directional prefixes unless the directional is the street name itself
+    # (sole token, followed by a non-ST road suffix, or followed by ST not starting a Saint name).
+    # Avoid non-capturing (?:...) and POSIX [:space:] so SQLAlchemy text() never sees :tokens.
+    strip_dir_re = f"^(({dir_pat}) (?!(({suffix_no_st_pat})( |$)|ST($| ([0-9]|({excl_pat})( |$))))))+"
+    tail_no_dir = f"BTRIM(regexp_replace({rest_line}, '{strip_dir_re}', ''))"
+    (tail_no_dir,) = _project(lateral_joins, street=tail_no_dir)
+    tok1 = f"split_part({tail_no_dir}, ' ', 1)"
+    tok2 = f"split_part({tail_no_dir}, ' ', 2)"
+    tok1, tok2 = _project(lateral_joins, token=tok1, partner=tok2)
+    canon_tok1 = _canonical_token_case_sql(tok1)
+    return (
+        f"(CASE WHEN {tok1} = '' OR {tok1} ~ '^({non_street_pat})$' THEN '' "
+        f"WHEN {tok1} IN ('SAINT', 'ST', 'MOUNT', 'MT', 'FORT', 'FT') "
+        f"AND {tok2} ~ '^[A-Z]' AND NOT ({tok2} ~ '^({excl_pat})$') "
+        f"THEN ({canon_tok1}) || '_' || {tok2} "
+        f"ELSE ({canon_tok1}) END)"
+    )
+
+
 def building_key_sql(
     first_line_expr: str,
     postal_code_expr: str,
     fallback_uuid_expr: str = "NULL::text",
+    *,
+    lateral_joins: list[str] | None = None,
 ) -> str:
-    """Return a pure scalar PostgreSQL expression (no SubPlans) matching :func:`normalize_building_key`."""
+    """Build the scalar key, sharing intermediate expressions when given a list of joins."""
     raw_line = f"BTRIM(REPLACE(REPLACE(UPPER(COALESCE(({first_line_expr})::text, '')), '''', ''), CHR(8217), ''))"
     zip_digits = f"regexp_replace(COALESCE(({postal_code_expr})::text, ''), '[^0-9]+', '', 'g')"
+    raw_line, zip_digits = _project(lateral_joins, line=raw_line, digits=zip_digits)
     zip5 = f"CASE WHEN length({zip_digits}) >= 5 THEN left({zip_digits}, 5) ELSE '' END"
     hyph_pat = r"^([0-9]+)\s*-\s*([0-9]+)[A-Z]?([^A-Z0-9-]|$)"
     hyph_strip = r"^[0-9]+\s*-\s*[0-9]+[A-Z]?"
     alnum_line = f"BTRIM(regexp_replace({raw_line}, '[^A-Z0-9]+', ' ', 'g'))"
+    alnum_line, zip5 = _project(lateral_joins, alnum=alnum_line, zip5=zip5)
     t0 = f"split_part({alnum_line}, ' ', 1)"
+    (t0,) = _project(lateral_joins, first_token=t0)
     house = (
         f"(CASE WHEN {raw_line} ~ '{hyph_pat}' THEN "
         f"COALESCE(NULLIF(LTRIM((regexp_match({raw_line}, '{hyph_pat}'))[1], '0'), ''), '0') || '-' || "
@@ -351,25 +392,9 @@ def building_key_sql(
         f"BTRIM(regexp_replace(regexp_replace({raw_line}, '{hyph_strip}', ''), '[^A-Z0-9]+', ' ', 'g')) "
         f"ELSE BTRIM(substr({alnum_line}, length({t0}) + 1)) END)"
     )
-    dir_pat = "|".join(DIRECTIONAL_TOKENS)
-    suffix_no_st_pat = "|".join(_PURE_ROAD_SUFFIX_NO_ST)
-    excl_pat = "|".join(_PARTNER_EXCLUDED_TOKENS)
-    non_street_pat = "|".join(NON_STREET_LEAD_TOKENS)
-    # Strip leading directional prefixes unless the directional is the street name itself
-    # (sole token, followed by a non-ST road suffix, or followed by ST not starting a Saint name).
-    # Avoid non-capturing (?:...) and POSIX [:space:] so SQLAlchemy text() never sees :tokens.
-    strip_dir_re = f"^(({dir_pat}) (?!(({suffix_no_st_pat})( |$)|ST($| ([0-9]|({excl_pat})( |$))))))+"
-    tail_no_dir = f"BTRIM(regexp_replace({rest_line}, '{strip_dir_re}', ''))"
-    tok1 = f"split_part({tail_no_dir}, ' ', 1)"
-    tok2 = f"split_part({tail_no_dir}, ' ', 2)"
-    canon_tok1 = _canonical_token_case_sql(tok1)
-    primary = (
-        f"(CASE WHEN {tok1} = '' OR {tok1} ~ '^({non_street_pat})$' THEN '' "
-        f"WHEN {tok1} IN ('SAINT', 'ST', 'MOUNT', 'MT', 'FORT', 'FT') "
-        f"AND {tok2} ~ '^[A-Z]' AND NOT ({tok2} ~ '^({excl_pat})$') "
-        f"THEN ({canon_tok1}) || '_' || {tok2} "
-        f"ELSE ({canon_tok1}) END)"
-    )
+    house, rest_line = _project(lateral_joins, house=house, rest=rest_line)
+    primary = _primary_street_sql(rest_line, lateral_joins)
+    (primary,) = _project(lateral_joins, primary=primary)
     fallback_text = f"NULLIF(BTRIM(LOWER(COALESCE(({fallback_uuid_expr})::text, ''))), '')"
     return (
         f"(CASE WHEN {zip5} <> '' AND {house} <> '' AND {primary} <> '' "

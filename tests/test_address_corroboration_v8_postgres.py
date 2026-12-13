@@ -207,10 +207,14 @@ async def test_v3_building_key_triple_parity_python_sql_rust():
     pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         expr = scoring.building_key_sql("t.line1", "t.postal", "t.fb")
+        joins: list[str] = []
+        projected = scoring.building_key_sql("t.line1", "t.postal", "t.fb", lateral_joins=joins)
+        assert joins and len(projected) + sum(map(len, joins)) < len(expr)
         sql_rows = await pg_conn.fetch(
             f"""
-            SELECT idx, {expr} AS bkey
+            SELECT idx, {expr} AS bkey, {projected} AS projected
               FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS t(line1, postal, fb, idx)
+              {" ".join(joins)}
              ORDER BY idx
             """,
             [case[0] for case in _V3_KEY_CASES],
@@ -218,6 +222,7 @@ async def test_v3_building_key_triple_parity_python_sql_rust():
             [case[2] for case in _V3_KEY_CASES],
         )
         assert [sql_row["bkey"] for sql_row in sql_rows] == [case[3] for case in _V3_KEY_CASES]
+        assert all(row["projected"] == row["bkey"] for row in sql_rows)
     finally:
         await pg_conn.close()
     if importlib.util.find_spec("ptg2_address_canon") is not None:
