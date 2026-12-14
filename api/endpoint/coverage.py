@@ -261,9 +261,13 @@ async def refresh_platform_coverage_summary_endpoint(request):
     """Recompute and persist the materialized platform-wide coverage summary."""
 
     require_registry_auth(request)
-    from process.platform_coverage_summary import refresh_platform_coverage_summary
+    from process.platform_coverage_summary import (
+        clear_platform_coverage_summary_cache,
+        refresh_platform_coverage_summary,
+    )
 
     session = _get_session(request)
     summary = await refresh_platform_coverage_summary(session)
     await session.commit()
+    clear_platform_coverage_summary_cache()
     return response.json(summary, status=201, headers={"Cache-Control": "private, no-store"})

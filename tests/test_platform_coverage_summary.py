@@ -58,7 +58,11 @@ class _FakeSession:
         params_by_name = dict(params or {})
         self.executed_sql.append((sql_text, params_by_name))
         if "to_regclass(:rel)" in sql_text:
-            return _FakeResult(scalar_value=params_by_name["rel"] in self.available_relations)
+            rel_name = params_by_name["rel"]
+            normalized = rel_name.replace('"', "")
+            return _FakeResult(
+                scalar_value=rel_name in self.available_relations or normalized in self.available_relations
+            )
         for fragment, row in self.rows_by_fragment:
             if fragment in sql_text:
                 return _FakeResult(row=row)
@@ -230,7 +234,7 @@ async def test_load_never_live_counts_when_summary_row_missing(monkeypatch):
     assert summary["providers"]["total_npis_count"] is None
     assert summary["hospitals"]["published_hospitals_count"] is None
     assert len(session.executed_sql) == 1
-    assert "platform_coverage_summary" in session.executed_sql[0][0]
+    assert session.executed_sql[0][1]["rel"] == '"mrf"."platform_coverage_summary"'
     pcs.clear_platform_coverage_summary_cache()
 
 
@@ -382,3 +386,82 @@ def test_platform_coverage_migration_has_no_foreign_keys_or_triggers():
     spec.loader.exec_module(module)
     assert module.revision == "20261214010000_platform_coverage_summary"
     assert module.down_revision == "20261213030000_preserve_compound_suite_display"
+
+
+@pytest.mark.asyncio
+async def test_relation_probe_quotes_mixed_case_schema_and_corroborated_filters_practice_types():
+    session = _FakeSession(
+        available_relations={'"TenantA"."entity_address_unified"'},
+        rows_by_fragment=[
+            (
+                '"TenantA"."entity_address_unified"',
+                {
+                    "unified_provider_locations_count": 100,
+                    "verified_practice_locations_count": 40,
+                    "corroborated_practice_locations_count": 25,
+                },
+            )
+        ],
+    )
+    summary = await pcs.compute_platform_coverage_summary(
+        session, db_schema="TenantA", reg_schema="TenantReg", include_heavy_counts=True
+    )
+    assert summary["providers"]["corroborated_practice_locations_count"] == 25
+    probe_rels = [params["rel"] for sql, params in session.executed_sql if "to_regclass(:rel)" in sql]
+    assert '"TenantA"."entity_address_unified"' in probe_rels
+    addr_queries = [sql for sql, _ in session.executed_sql if "corroborated_practice_locations_count" in sql]
+    assert len(addr_queries) == 1
+    assert "type IN ('primary', 'secondary', 'practice', 'site') AND multi_source_confirmed IS TRUE" in addr_queries[0]
+
+
+@pytest.mark.asyncio
+async def test_refresh_propagates_sql_error_without_overwriting_persisted_row(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    async def fake_epochs(_session):
+        return {"plans": "abc"}
+
+    monkeypatch.setattr(pcs, "get_serving_epochs", fake_epochs)
+
+    class _FailingHospitalSession(_FakeSession):
+        async def execute(self, statement, params=None):
+            sql_text = str(statement)
+            if "hospital_price_current" in sql_text and "to_regclass" not in sql_text:
+                raise OperationalError("SELECT", {}, Exception("statement timeout"))
+            return await super().execute(statement, params)
+
+    session = _FailingHospitalSession(available_relations={"mrf.hospital_price_current"}, rows_by_fragment=[])
+    with pytest.raises(OperationalError):
+        await pcs.refresh_platform_coverage_summary(session, db_schema="mrf", reg_schema="mrf_registry")
+    assert not any("INSERT INTO" in sql for sql, _ in session.executed_sql)
+
+
+@pytest.mark.asyncio
+async def test_load_does_not_cache_pre_clear_row_after_concurrent_invalidation(monkeypatch):
+    pcs.clear_platform_coverage_summary_cache()
+
+    async def fake_epochs(_session):
+        return {"plans": "stable-epoch"}
+
+    monkeypatch.setattr(pcs, "get_serving_epochs", fake_epochs)
+
+    old_summary_by_field = {"schema_version": 1, "computed_at": "2026-12-14T10:00:00Z", "materialized": True}
+    new_summary_by_field = {"schema_version": 1, "computed_at": "2026-12-14T10:05:00Z", "materialized": True}
+    read_calls = [0]
+
+    async def fake_read(_session, *, db_schema=None):
+        read_calls[0] += 1
+        if read_calls[0] == 1:
+            pcs.clear_platform_coverage_summary_cache()
+            return dict(old_summary_by_field)
+        return dict(new_summary_by_field)
+
+    monkeypatch.setattr(pcs, "read_persisted_platform_coverage_summary", fake_read)
+    session = _FakeSession(available_relations={"mrf.platform_coverage_summary"}, rows_by_fragment=[])
+
+    first = await pcs.load_platform_coverage_summary(session, db_schema="mrf", reg_schema="mrf_registry")
+    second = await pcs.load_platform_coverage_summary(session, db_schema="mrf", reg_schema="mrf_registry")
+    assert first == old_summary_by_field
+    assert second == new_summary_by_field
+    assert read_calls[0] == 2
+    pcs.clear_platform_coverage_summary_cache()

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import os
@@ -16,7 +15,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 
 from api.serving_epochs import get_serving_epochs
 from db.registry_schema import registry_schema
@@ -36,6 +34,7 @@ _CLAIMS_IMPORTERS = ("claims-pricing", "claims-procedures", "drug-claims", "prov
 _CacheKey = tuple[int | None, str, str, str]
 _SUMMARY_CACHE: OrderedDict[_CacheKey, tuple[float, dict[str, Any]]] = OrderedDict()
 _INFLIGHT_LOCKS: OrderedDict[tuple[int, _CacheKey], asyncio.Lock] = OrderedDict()
+_CACHE_STATE: dict[str, int] = {"generation": 0}
 
 
 def _resolve_db_schema(db_schema: str | None = None) -> str:
@@ -129,20 +128,12 @@ def _combined_epoch_digest(epochs_by_domain: Mapping[str, str]) -> str:
 async def _can_select(session: Any, schema_name: str, table_name: str) -> bool:
     if _IDENTIFIER_RE.fullmatch(schema_name) is None or _IDENTIFIER_RE.fullmatch(table_name) is None:
         return False
-    qualified_name = f"{schema_name}.{table_name}"
-    has_savepoint = hasattr(session, "begin_nested")
-    try:
-        async with session.begin_nested() if has_savepoint else contextlib.nullcontext():
-            result = await session.execute(
-                text(
-                    "SELECT to_regclass(:rel) IS NOT NULL "
-                    "AND has_table_privilege(current_user, to_regclass(:rel), 'SELECT')"
-                ),
-                {"rel": qualified_name},
-            )
-            return result.scalar() is True
-    except SQLAlchemyError:
-        return False
+    qualified_name = _qualified(schema_name, table_name)
+    result = await session.execute(
+        text("SELECT to_regclass(:rel) IS NOT NULL AND has_table_privilege(current_user, to_regclass(:rel), 'SELECT')"),
+        {"rel": qualified_name},
+    )
+    return result.scalar() is True
 
 
 async def _safe_fetch_one(
@@ -150,13 +141,8 @@ async def _safe_fetch_one(
     sql_text: str,
     params: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any] | None:
-    has_savepoint = hasattr(session, "begin_nested")
-    try:
-        async with session.begin_nested() if has_savepoint else contextlib.nullcontext():
-            result = await session.execute(text(sql_text), dict(params or {}))
-            return result.mappings().first()
-    except SQLAlchemyError:
-        return None
+    result = await session.execute(text(sql_text), dict(params or {}))
+    return result.mappings().first()
 
 
 async def _populate_network_stats_metrics(
@@ -323,7 +309,9 @@ async def _providers_section(session: Any, db_schema: str, *, include_heavy_coun
             "WHERE type IN ('primary', 'secondary', 'practice', 'site') "
             "AND (confidence_score IS NULL OR confidence_score >= 45)"
             ")::bigint AS verified_practice_locations_count, "
-            "count(*) FILTER (WHERE multi_source_confirmed IS TRUE)::bigint AS corroborated_practice_locations_count "
+            "count(*) FILTER ("
+            "WHERE type IN ('primary', 'secondary', 'practice', 'site') AND multi_source_confirmed IS TRUE"
+            ")::bigint AS corroborated_practice_locations_count "
             f"FROM {_qualified(db_schema, 'entity_address_unified')}",
         )
         if addr_row is not None:
@@ -693,6 +681,8 @@ async def read_persisted_platform_coverage_summary(
 ) -> dict[str, Any] | None:
     """Read the persisted platform coverage summary row via one O(1) key lookup."""
     resolved_db = _resolve_db_schema(db_schema)
+    if not await _can_select(session, resolved_db, PLATFORM_COVERAGE_SUMMARY_TABLE):
+        return None
     summary_row = await _safe_fetch_one(
         session,
         "SELECT payload_json, computed_at "
@@ -780,7 +770,6 @@ async def refresh_platform_coverage_summary(
         source_epoch=source_epoch,
         db_schema=resolved_db,
     )
-    clear_platform_coverage_summary_cache()
     return summary_by_field
 
 
@@ -834,18 +823,20 @@ async def load_platform_coverage_summary(
             if cached is not None and cached[0] > now:
                 _SUMMARY_CACHE.move_to_end(cache_key)
                 return dict(cached[1])
+        generation = _CACHE_STATE["generation"]
         summary_by_field = await read_persisted_platform_coverage_summary(session, db_schema=resolved_db)
         entry_ttl = ttl
         if summary_by_field is None:
             summary_by_field = _empty_platform_coverage_summary()
             entry_ttl = min(ttl, _UNMATERIALIZED_CACHE_TTL_SECONDS)
-        if entry_ttl > 0:
+        if entry_ttl > 0 and _CACHE_STATE["generation"] == generation:
             _lru_put(cache_key, now + entry_ttl, summary_by_field)
         return dict(summary_by_field)
 
 
 def clear_platform_coverage_summary_cache() -> None:
     """Clear in-process platform coverage summary caches."""
+    _CACHE_STATE["generation"] += 1
     _SUMMARY_CACHE.clear()
     _INFLIGHT_LOCKS.clear()
 
@@ -858,6 +849,7 @@ async def _run_cli() -> None:
         async with db.session() as session:
             summary_by_field = await refresh_platform_coverage_summary(session)
             await session.commit()
+            clear_platform_coverage_summary_cache()
         print(json.dumps(summary_by_field, indent=2, sort_keys=True))
     finally:
         await db.pop_bind()
