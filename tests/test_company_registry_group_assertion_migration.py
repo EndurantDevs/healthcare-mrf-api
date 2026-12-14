@@ -29,9 +29,13 @@ def _migration(revision=REVISION):
     return migration
 
 
-_INVENTORY_HEAD = "20261213030000_preserve_compound_suite_display"
+_INVENTORY_HEAD = "20261214010000_platform_coverage_summary"
 _INVENTORY_HEAD_LINEAGE_PAIRS = (
-    (_INVENTORY_HEAD, "20261213020000_replay_address_canon_v7_and_evidence_alias_rules"),
+    (_INVENTORY_HEAD, "20261213030000_preserve_compound_suite_display"),
+    (
+        "20261213030000_preserve_compound_suite_display",
+        "20261213020000_replay_address_canon_v7_and_evidence_alias_rules",
+    ),
     (
         "20261213020000_replay_address_canon_v7_and_evidence_alias_rules",
         "20261213010000_address_corroboration_v8_calibration",
@@ -376,7 +380,7 @@ def test_native_fixture_head_checks_preserve_history_without_database_work():
     from tests.test_provider_directory_profile_capacity_adoption_postgres import _assert_registry_migration_lineage
 
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert _assert_registry_migration_lineage() == {"20261213030000_preserve_compound_suite_display"}
+    assert _assert_registry_migration_lineage() == {"20261214010000_platform_coverage_summary"}
     assert _assert_address_migration_chain(script) is None
 
 
