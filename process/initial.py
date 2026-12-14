@@ -2995,8 +2995,9 @@ async def _read_unknown_state_attribute_file(
         archive_path = str(PurePath(str(tmpdirname), "attr.csv.zip"))
         await download_it_and_save(source_url, archive_path)
         await unzip_plan_csv(archive_path, tmpdirname, state=True)
-        csv_files = glob.glob(f"{tmpdirname}/*Plans*.csv")
-        csv_path = csv_files[0] if csv_files else glob.glob(f"{tmpdirname}/*.csv")[0]
+        # Some state archives keep their CSVs in a folder; top-level matches still come first.
+        csv_files = glob.glob(f"{tmpdirname}/**/*Plans*.csv", recursive=True)
+        csv_path = csv_files[0] if csv_files else glob.glob(f"{tmpdirname}/**/*.csv", recursive=True)[0]
         field_name_map = await _state_attribute_field_name_map(csv_path)
         async with async_text_open(csv_path, "r", encoding="utf-8-sig", newline="") as stream:
             async for attribute_row in AsyncDictReader(stream, delimiter=","):
@@ -3101,11 +3102,10 @@ async def update_issuer_names_data(test_mode: bool = False, *, plan_year: int | 
 
             print(glob.glob(f"{tmpdirname}/*PUF*.csv"))
 
-            # Worksheet 1 has the issuer identifiers and filing effective dates.
-            csv_files = glob.glob(
-                f"{tmpdirname}/PUF_WKSH1_*.csv" if plan_year is not None else f"{tmpdirname}/*PUF*.csv"
-            )
-            if plan_year is not None and not csv_files:
+            # Worksheet 1 has the issuer identifiers and filing effective dates; the other
+            # worksheets repeat them and are not always UTF-8.
+            csv_files = glob.glob(f"{tmpdirname}/PUF_WKSH1_*.csv")
+            if not csv_files:
                 raise ValueError("Rate review archive is missing Worksheet 1")
             remaining_rows = row_limit - processed_rows if row_limit else None
             file_issuers, file_row_count = await _read_rate_review_issuer_names(

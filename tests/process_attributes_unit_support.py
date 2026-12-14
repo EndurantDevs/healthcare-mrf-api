@@ -1,10 +1,10 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-import json
-import importlib
 import datetime
-from contextlib import asynccontextmanager
+import importlib
+import json
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -66,7 +66,7 @@ def _install_download_pipeline(monkeypatch, rows):
     monkeypatch.setattr(
         process_attributes.glob,
         "glob",
-        lambda _pattern: ["/tmp/provider-directory-coverage.csv"],
+        lambda _pattern, **_kwargs: ["/tmp/provider-directory-coverage.csv"],
     )
     monkeypatch.setattr(
         process_attributes,
@@ -173,9 +173,7 @@ def _install_shutdown_model_fakes(monkeypatch):
             __tablename__=f"{model.__main_table__}_{import_date}",
         )
         if hasattr(model, "__my_additional_indexes__"):
-            generated_model.__my_additional_indexes__ = (
-                model.__my_additional_indexes__
-            )
+            generated_model.__my_additional_indexes__ = model.__my_additional_indexes__
         assert schema_override == "mrf_test"
         return generated_model
 

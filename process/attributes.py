@@ -755,7 +755,7 @@ async def process_state_attributes(ctx, task):
         await download_it_and_save(task["url"], tmp_filename)
         await _safe_unzip(tmp_filename, tmpdirname)
 
-        tmp_filename = glob.glob(f"{tmpdirname}/*Plans*.csv")[0]
+        tmp_filename = glob.glob(f"{tmpdirname}/**/*Plans*.csv", recursive=True)[0]
         total_count = 0
         attr_obj_list = []
 

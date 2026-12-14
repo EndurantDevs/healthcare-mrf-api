@@ -1,10 +1,13 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-import json
-import importlib
 import datetime
-from contextlib import asynccontextmanager
+import importlib
+import io
+import json
+import zipfile
 from collections import defaultdict
+from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,17 +19,18 @@ process_attributes = importlib.import_module("process.attributes")
 from tests.process_attributes_unit_support import (
     _AsyncFileContext,
     _AsyncRows,
+    _benefit_row,
     _EmptyIndexAttributeModel,
     _IndexedAttributeModel,
-    _OtherPlainAttributeModel,
-    _PlainAttributeModel,
-    _benefit_row,
     _install_csv_rows,
     _install_download_pipeline,
     _install_shutdown_database_fakes,
     _install_shutdown_model_fakes,
+    _OtherPlainAttributeModel,
+    _PlainAttributeModel,
     _price_row,
 )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -106,17 +110,11 @@ async def test_process_attributes_maps_rows_and_skips_missing_plan(monkeypatch):
 
     pushed_rows, pushed_model = push_mock.await_args.args
     assert pushed_model is process_attributes.PlanAttributes
-    assert {
-        attribute_record["attr_name"]
-        for attribute_record in pushed_rows
-    } == {
+    assert {attribute_record["attr_name"] for attribute_record in pushed_rows} == {
         "PlanId",
         "Metal Level",
     }
-    assert all(
-        attribute_record["plan_id"] == "12345678901234"
-        for attribute_record in pushed_rows
-    )
+    assert all(attribute_record["plan_id"] == "12345678901234" for attribute_record in pushed_rows)
     redis.enqueue_job.assert_not_awaited()
 
 
@@ -160,15 +158,47 @@ async def test_process_state_attributes_maps_labels(monkeypatch):
     )
 
     pushed_rows = push_mock.await_args.args[0]
-    assert {
-        state_attribute_record["attr_name"]
-        for state_attribute_record in pushed_rows
-    } == {
+    assert {state_attribute_record["attr_name"] for state_attribute_record in pushed_rows} == {
         "standard_component_id",
         "plan_id",
         "marketing_name",
     }
     redis.enqueue_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_process_state_attributes_reads_plans_from_a_folder(monkeypatch):
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as state_zip:
+        state_zip.writestr("StateFolder/STRates.csv", "rates\n")
+        state_zip.writestr("StateFolder/STPlans.csv", "plans\n")
+
+    async def download(_url, destination):
+        Path(destination).write_bytes(archive.getvalue())
+
+    opened_paths = []
+    _install_csv_rows(monkeypatch, [{"STANDARD COMPONENT ID": "12345678901234", "PLAN ID": "12345678901234-01"}])
+    monkeypatch.setattr(
+        process_attributes,
+        "async_open",
+        lambda path, *_args, **_kwargs: opened_paths.append(path) or _AsyncFileContext(),
+    )
+    monkeypatch.setattr(process_attributes, "download_it_and_save", download)
+    monkeypatch.setattr(process_attributes, "_prepare_attribute_tables", AsyncMock())
+    monkeypatch.setattr(process_attributes, "get_import_schema", lambda *_args, **_kwargs: "mrf_test")
+    monkeypatch.setattr(process_attributes, "make_class", lambda model, *_args, **_kwargs: model)
+    push_mock = AsyncMock()
+    monkeypatch.setattr(process_attributes, "push_objects", push_mock)
+
+    await process_attributes.process_state_attributes(
+        {"redis": SimpleNamespace(enqueue_job=AsyncMock()), "import_date": "20260721", "context": {}},
+        {"url": "https://example.test/state.zip", "year": "2026", "context": {"test_mode": False}},
+    )
+
+    assert [Path(path).relative_to(Path(path).parents[1]).as_posix() for path in opened_paths] == [
+        "StateFolder/STPlans.csv"
+    ]
+    push_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -268,9 +298,7 @@ async def test_process_rating_areas_loads_rows_and_handles_empty_file(
         ],
     )
 
-    await process_attributes.process_rating_areas(
-        {"import_date": "20260721", "context": {"test_mode": True}}
-    )
+    await process_attributes.process_rating_areas({"import_date": "20260721", "context": {"test_mode": True}})
 
     assert push_mock.await_args.args[0][0]["state"] == "TX"
     push_mock.reset_mock()
@@ -278,9 +306,7 @@ async def test_process_rating_areas_loads_rows_and_handles_empty_file(
     data_directory.mkdir()
     (data_directory / "rating_areas.csv").touch()
     _install_csv_rows(monkeypatch, [])
-    await process_attributes.process_rating_areas(
-        {"import_date": "20260721", "context": {}}
-    )
+    await process_attributes.process_rating_areas({"import_date": "20260721", "context": {}})
     push_mock.assert_not_awaited()
 
 
@@ -331,10 +357,7 @@ async def test_process_prices_covers_age_and_optional_rate_shapes(monkeypatch):
     )
 
     pushed_rows = push_mock.await_args.args[0]
-    assert [
-        (price_record["min_age"], price_record["max_age"])
-        for price_record in pushed_rows
-    ] == [
+    assert [(price_record["min_age"], price_record["max_age"]) for price_record in pushed_rows] == [
         (34, 34),
         (35, 44),
         (65, 125),
@@ -371,9 +394,7 @@ async def test_process_prices_flushes_large_batch_without_undefined_counter(monk
 @pytest.mark.asyncio
 async def test_shutdown_builds_indexes_and_swaps_complete_tables(monkeypatch):
     _install_shutdown_model_fakes(monkeypatch)
-    status_mock, ddl_mock, time_mock = _install_shutdown_database_fakes(
-        monkeypatch
-    )
+    status_mock, ddl_mock, time_mock = _install_shutdown_database_fakes(monkeypatch)
     generation_writer = AsyncMock()
     monkeypatch.setattr(process_attributes, "publish_local_reference_family_generation", generation_writer)
     started_at = datetime.datetime.utcnow()
@@ -385,21 +406,10 @@ async def test_shutdown_builds_indexes_and_swaps_complete_tables(monkeypatch):
         }
     )
 
-    status_statement_list = [
-        call.args[0] for call in status_mock.await_args_list
-    ]
-    assert any(
-        "CREATE UNIQUE INDEX" in statement and "USING gin" in statement
-        for statement in status_statement_list
-    )
-    assert any(
-        "WHERE plan_id IS NOT NULL" in statement
-        for statement in status_statement_list
-    )
-    assert any(
-        "RENAME TO indexed_old" in statement
-        for statement in status_statement_list
-    )
+    status_statement_list = [call.args[0] for call in status_mock.await_args_list]
+    assert any("CREATE UNIQUE INDEX" in statement and "USING gin" in statement for statement in status_statement_list)
+    assert any("WHERE plan_id IS NOT NULL" in statement for statement in status_statement_list)
+    assert any("RENAME TO indexed_old" in statement for statement in status_statement_list)
     assert ddl_mock.await_count == 4
     generation_writer.assert_awaited_once()
     time_mock.assert_called_once_with(started_at)

@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-
 attributes = importlib.import_module("process.attributes")
 
 
@@ -41,7 +40,7 @@ async def test_empty_attribute_streams_skip_staging(monkeypatch):
     monkeypatch.setattr(attributes, "make_class", lambda *_args, **_kwargs: "stage")
     monkeypatch.setattr(attributes, "download_it_and_save", AsyncMock())
     monkeypatch.setattr(attributes, "_safe_unzip", AsyncMock())
-    monkeypatch.setattr(attributes.glob, "glob", lambda _pattern: ["/virtual/source.csv"])
+    monkeypatch.setattr(attributes.glob, "glob", lambda _pattern, **_kwargs: ["/virtual/source.csv"])
     monkeypatch.setattr(attributes, "async_open", lambda *_args, **_kwargs: _AsyncFile())
     monkeypatch.setattr(attributes, "AsyncDictReader", lambda *_args, **_kwargs: _EmptyRows())
     monkeypatch.setattr(attributes, "push_objects", staged_rows)
@@ -71,9 +70,7 @@ async def test_attribute_batch_omits_optional_type_and_prepared_state_is_idempot
         record_list,
         test_mode=True,
     )
-    assert received_payload_list == [
-        {"attr_obj_list": record_list, "context": {"test_mode": True}}
-    ]
+    assert received_payload_list == [{"attr_obj_list": record_list, "context": {"test_mode": True}}]
     assert record_list == []
 
     original_prepared = attributes._TABLE_STATE_BY_KEY["is_prepared"]

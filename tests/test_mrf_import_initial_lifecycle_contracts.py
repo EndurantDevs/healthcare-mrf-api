@@ -669,6 +669,25 @@ async def test_state_reader_propagates_archive_rejection(monkeypatch, catalog_ar
     assert not downloads[0][1].exists()
 
 
+@pytest.mark.asyncio
+async def test_state_attribute_archive_reads_plans_from_a_folder(catalog_archives):
+    archive_by_url, downloads = catalog_archives
+    url = "https://data.example.invalid/state-folder.zip"
+    archive_by_url[url] = _catalog_zip(
+        {
+            "StateFolder/": "",
+            "StateFolder/STBenefits.csv": "not,a,plan\n",
+            "StateFolder/STPlans.csv": _catalog_csv([_state_attribute_row()]),
+        }
+    )
+    plans, issuers = {}, {}
+
+    assert await initial._read_unknown_state_attribute_file(url, plans, issuers, 0, None) == 1
+    assert set(plans) == {"23456BB0000001_2026"}
+    assert issuers[23456]["issuer_name"] == "State Issuer"
+    assert not downloads[0][1].exists()
+
+
 @pytest.mark.parametrize("test_mode", [False, True])
 @pytest.mark.asyncio
 async def test_identity_import_uses_real_archives_and_global_state_limit(monkeypatch, catalog_archives, test_mode):
@@ -729,7 +748,14 @@ async def test_rate_review_archives_refresh_names_with_remaining_global_budget(
         ],
         strict=True,
     ):
-        archive_by_url[url] = _catalog_zip({"RatePUF.csv": _catalog_csv(review_rows), "ignored.csv": "invalid\n"})
+        archive_by_url[url] = _catalog_zip(
+            {
+                "PUF_WKSH1_2026.csv": _catalog_csv(review_rows),
+                # Later worksheets are skipped; CMS ships some of them as cp1252.
+                "PUF_WKSH2_2026.csv": b"ISSUER_ID,STATE,COMPANY\n99999,zz,Plan\xae\n",
+                "ignored.csv": "invalid\n",
+            }
+        )
     monkeypatch.setenv("HLTHPRT_CMSGOV_RATE_REVIEW_URL_PUF", json.dumps([{"url": url} for url in urls]))
     monkeypatch.setattr(initial, "TEST_UNKNOWN_STATE_ROWS", 2)
 
@@ -776,7 +802,7 @@ async def test_catalog_failures_propagate_and_remove_extracted_files(
     archive_by_url[url] = (
         b"not a ZIP archive"
         if malformation == "bad_zip"
-        else _catalog_zip({"PlansPUF.csv": _catalog_csv(failure_rows)})
+        else _catalog_zip({"PUF_WKSH1_Plans.csv": _catalog_csv(failure_rows)})
     )
 
     with pytest.raises(error):
