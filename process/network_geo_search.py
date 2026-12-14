@@ -13,7 +13,6 @@ from process.network_compact_layout import (
     CompactNetworkLayout,
     compact_identifier,
     replace_compact_layout_base,
-    with_optional_address_county,
 )
 from process.network_geo_search_loo import (
     copy_geo_search_with_loo_scores,
@@ -68,12 +67,14 @@ PROVIDER_FACT_COLUMNS = (
     "npi_exists",
 )
 ZIP5_VALID_COLUMN = "zip5_valid"
+SOURCE_COUNT_COLUMN = "source_count"
 SEARCH_COLUMNS = (*LEGACY_SEARCH_COLUMNS, "confidence_score")
 _REQUIRED_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi")
-_LOCATION_COLUMNS = (*_REQUIRED_LOCATION_COLUMNS, "county_fips")
+_OPTIONAL_LOCATION_COLUMNS = ("county_fips", SOURCE_COUNT_COLUMN)
+_LOCATION_COLUMNS = (*_REQUIRED_LOCATION_COLUMNS, *_OPTIONAL_LOCATION_COLUMNS)
 _ADDRESS_COLUMNS = (
     ",".join("a." + compact_identifier(name) for name in _REQUIRED_LOCATION_COLUMNS)
-    + ",county_fips::text AS county_fips"
+    + ",county_fips::text AS county_fips,source_count::integer AS source_count"
 )
 _STAGED_COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids", "max_network_score", "network_scores")
 _COLUMNS = (*_STAGED_COLUMNS, *PROVIDER_FACT_COLUMNS, ZIP5_VALID_COLUMN)
@@ -124,13 +125,20 @@ def _is_valid_npi_input(value) -> bool:
 
 def _descriptor(receipt):
     """Validate and normalize one network_geo_search readiness receipt."""
-    optional_keys = {"scores_populated", "zip5_valid_populated", "provider_facts_populated", "npi_input"}
+    optional_keys = {
+        "scores_populated",
+        "zip5_valid_populated",
+        "provider_facts_populated",
+        "source_count_populated",
+        "npi_input",
+    }
     _require(
         type(receipt) is dict
         and _FIELDS <= set(receipt) <= (_FIELDS | {"table_oid"} | optional_keys)
         and type(receipt.get("scores_populated", True)) is bool
         and type(receipt.get("zip5_valid_populated", False)) is bool
         and type(receipt.get("provider_facts_populated", False)) is bool
+        and type(receipt.get("source_count_populated", False)) is bool
         and ("npi_input" not in receipt or _is_valid_npi_input(receipt["npi_input"]))
         and receipt["contract"] in (CONTRACT, V2_CONTRACT, LEGACY_CONTRACT)
     )
@@ -251,7 +259,9 @@ async def _has_compatible_sources(connection, layout):
     for relation in (layout.base, *((layout.custom,) if layout.custom is not None else ())):
         attributes = await connection.fetch(
             """SELECT attname,CASE WHEN attname='county_fips' AND atttypid IN ('text'::regtype,'varchar'::regtype,'bpchar'::regtype)
-                       THEN 'text' ELSE format_type(atttypid,atttypmod) END AS type_name
+                       THEN 'text'
+                       WHEN attname='source_count' AND atttypid IN ('int2'::regtype,'int4'::regtype)
+                       THEN 'integer' ELSE format_type(atttypid,atttypmod) END AS type_name
             FROM pg_attribute WHERE attrelid=to_regclass($1::text)
               AND attnum>0 AND NOT attisdropped AND attname=ANY($2::text[])""",
             _qualified(relation),
@@ -263,6 +273,20 @@ async def _has_compatible_sources(connection, layout):
         profiles.append(columns_by_name)
     for col in _LOCATION_COLUMNS:
         _require(len({profile[col] for profile in profiles if col in profile}) <= 1)
+    return True
+
+
+async def _has_source_count_column(connection, layout) -> bool:
+    """Return True when every compact address source relation exposes an integer source_count column."""
+    for relation in (layout.base, *((layout.custom,) if layout.custom is not None else ())):
+        present = await connection.fetchval(
+            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass($1::text) "
+            "AND attname=$2 AND attnum>0 AND NOT attisdropped AND atttypid IN ('int2'::regtype,'int4'::regtype))",
+            _qualified(relation),
+            SOURCE_COUNT_COLUMN,
+        )
+        if not present:
+            return False
     return True
 
 
@@ -330,6 +354,14 @@ def _v2_single_artifact_batch_ctes(layout, columns, keyset_predicate, office_arm
     )"""
 
 
+def _with_optional_geo_search_columns(rows: str) -> str:
+    """Use each source heap's own county_fips and source_count, or typed NULLs on older heaps."""
+    return (
+        "SELECT office.* FROM (VALUES (NULL::text,NULL::integer)) AS legacy(county_fips,source_count) "
+        f"CROSS JOIN LATERAL ({rows}) office"
+    )
+
+
 def _office_page_arms(layout):
     base_arm = f"""SELECT {_ADDRESS_COLUMNS} FROM ONLY {_qualified(layout.base)} a
       WHERE a.location_key=ANY(ka.keys) AND a.row_origin<>'network_custom'"""
@@ -341,7 +373,7 @@ def _office_page_arms(layout):
             f"({base_arm} AND NOT EXISTS(SELECT FROM ONLY {custom} custom WHERE custom.location_key=a.location_key) OFFSET 0) "
             f"UNION ALL (SELECT {_ADDRESS_COLUMNS} FROM ONLY {custom} a WHERE a.location_key=ANY(ka.keys) OFFSET 0)"
         )
-    return with_optional_address_county(office_arms)
+    return _with_optional_geo_search_columns(office_arms)
 
 
 def _batch_ctes(layout, *, has_after=False):
@@ -541,8 +573,8 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
         "false AS npi_exists,true AS zip5_valid "
         f"FROM ONLY {_qualified(layout.base)} a"
     )
-    staged_shape = f"AS {with_optional_address_county(staged_shape_query)} WITH NO DATA"
-    table_shape = f"AS {with_optional_address_county(table_shape_query)} WITH NO DATA"
+    staged_shape = f"AS {_with_optional_geo_search_columns(staged_shape_query)} WITH NO DATA"
+    table_shape = f"AS {_with_optional_geo_search_columns(table_shape_query)} WITH NO DATA"
     # Partial output of a build that failed after a phase commit is rebuilt from scratch.
     await connection.execute(f"DROP TABLE IF EXISTS {staged},{table}")
     await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
@@ -657,6 +689,7 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
         from process import network_phase_transactions as phases
 
         current_base = await phases.phase_address_heap(connection, layout.base)
+        has_source_count = await _has_source_count_column(connection, replace_compact_layout_base(layout, current_base))
         has_populated_scores = await _has_v5_populated_scores(
             connection, qualified_table, replace_compact_layout_base(layout, current_base), count
         )
@@ -676,6 +709,8 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
         }
         if not has_populated_scores:
             descriptor_by_field["scores_populated"] = False
+        if has_source_count:
+            descriptor_by_field["source_count_populated"] = True
         if enrichment["zip5_valid_populated"]:
             descriptor_by_field["zip5_valid_populated"] = True
         if enrichment["provider_facts_populated"] and enrichment["npi_input"] is not None:

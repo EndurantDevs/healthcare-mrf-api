@@ -525,6 +525,18 @@ def has_scoped_geo_search_address_scores() -> bool:
     )
 
 
+def has_scoped_geo_search_source_count() -> bool:
+    """Return True when the active network scope publishes source_count on network_geo_search."""
+    scope = _SCOPE.get()
+    return bool(
+        scope is not None
+        and scope.network_ids is not None
+        and scope.legacy_checksums is None
+        and scope.manifest.compact_layout is not None
+        and scope.manifest.compact_layout.has_geo_search_source_count
+    )
+
+
 def scoped_geo_search_capabilities() -> dict[str, bool]:
     """Return optional v3 column capabilities published by the active network_geo_search projection."""
     scope = _SCOPE.get()
@@ -563,6 +575,7 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         LEGACY_SEARCH_COLUMNS,
         PROVIDER_FACT_COLUMNS,
         SCORE_SEARCH_COLUMNS,
+        SOURCE_COUNT_COLUMN,
         ZIP5_VALID_COLUMN,
     )
 
@@ -579,6 +592,8 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         allowed_columns.add(ZIP5_VALID_COLUMN)
     if scope.manifest.compact_layout.has_geo_search_provider_facts:
         allowed_columns.update(PROVIDER_FACT_COLUMNS)
+    if scope.manifest.compact_layout.has_geo_search_source_count:
+        allowed_columns.add(SOURCE_COUNT_COLUMN)
     if not used_columns <= allowed_columns:
         return None
     relation = scope.manifest.compact_layout.geo_search

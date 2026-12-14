@@ -159,6 +159,11 @@ def _bind_layout_extensions(layout, schema, serving, search, *, geo_search_npi_c
             and search.get("provider_facts_populated") is True
             and bool(geo_search_npi_current),
         )
+        object.__setattr__(
+            layout,
+            "_geo_search_has_source_count",
+            search.get("contract") == GEO_SEARCH_V3_CONTRACT and search.get("source_count_populated") is True,
+        )
     if type(serving.get("network_stats")) is dict:
         from process.network_compact_layout import bind_compact_network_stats
         from process.network_stats_contract import SUMMARY_TABLE

@@ -73,6 +73,7 @@ from api.network_address_scope import (
     canonical_network_read,
     current_network_address_scope,
     has_scoped_geo_search_address_scores,
+    has_scoped_geo_search_source_count,
     is_scoped_address_relation,
     scoped_address_cache_key,
     scoped_address_insurance_predicate,
@@ -171,7 +172,7 @@ from api.provider_geo_search import (
     collect_nearby_page_rows,
     nearby_search_fields,
     nearest_first_pages,
-    provider_geo_search_sql,
+    prepare_nearby_projection_filters,
     request_geo_search,
     resolve_nearby_taxonomy_arrays,
 )
@@ -10213,15 +10214,6 @@ async def get_near_npi(
 
         providers_by_identity: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
         extra_filters: list[str] = []
-        if minimum:
-            # Keep the published KNN projection; its location key indexes the stored count.
-            extra_filters.append(
-                f"EXISTS (SELECT 1 FROM {address_table_sql} source_address "
-                "WHERE source_address.location_key = a.location_key "
-                f"AND {address_source_filter_sql('source_address', minimum)})"
-                if _is_unified_address_table(address_table_sql)
-                else "FALSE"
-            )
         if state_filter is not None:
             extra_filters.append("a.state_name = :state")
         if unresolved_code_filter:
@@ -10271,16 +10263,24 @@ async def get_near_npi(
             ilike_clause = f"\n            AND {_name_like_clause('d', 'q')}"
 
         taxonomy_conditions = " AND ".join(taxonomy_clauses) if taxonomy_clauses else "1=1"
+        has_network_projection, has_provider_projection, source_shift = prepare_nearby_projection_filters(
+            extra_filters,
+            address_table_sql,
+            provider_search,
+            {
+                "minimum": minimum,
+                "min_score": min_score,
+                "pre_extra_clause": nearby_extra_clauses(extra_filters, plan_member_sql, plan_filter_position)[0],
+                "ilike_clause": ilike_clause,
+                "is_unified_geo": _is_unified_address_table(address_table_sql),
+            },
+            {
+                "scoped_relation": scoped_geo_search_relation_sql,
+                "has_network_source_count": has_scoped_geo_search_source_count,
+            },
+        )
+        plan_filter_position += source_shift
         if min_score:
-            pre_extra_clause, _ = nearby_extra_clauses(extra_filters, plan_member_sql, plan_filter_position)
-            has_network_projection = (
-                scoped_geo_search_relation_sql(address_table_sql, pre_extra_clause, ilike_clause) is not None
-            )
-            has_provider_projection = (
-                False
-                if has_network_projection
-                else provider_geo_search_sql(provider_search, pre_extra_clause, ilike_clause) is not None
-            )
 
             async def _load_cached_unified_columns() -> set[str]:
                 return _cached_unified_table_columns(request_session)

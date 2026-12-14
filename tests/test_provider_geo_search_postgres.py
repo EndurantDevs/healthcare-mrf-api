@@ -33,7 +33,7 @@ CREATE ROLE {reader} NOLOGIN;
 CREATE TABLE mrf.entity_address_unified (
     location_key varchar(64) PRIMARY KEY, npi bigint, address_key uuid, lat numeric(11,8), long numeric(11,8),
     state_name varchar, type varchar(32), address_precision varchar(32), taxonomy_array integer[], zip5 varchar(5),
-    postal_code varchar(20), confidence_score smallint DEFAULT 60);
+    postal_code varchar(20), confidence_score smallint DEFAULT 60, source_count integer NOT NULL DEFAULT 1);
 CREATE TABLE mrf.npi (npi bigint PRIMARY KEY, entity_type_code integer, provider_last_name varchar,
     provider_first_name varchar, provider_organization_name varchar, provider_other_organization_name varchar,
     do_business_as_text varchar);
@@ -185,6 +185,7 @@ async def test_projection_answers_exactly_like_the_address_table(geo_db):
             has_address_score=True,
             has_npi_index=True,
             has_zip5_valid=True,
+            has_source_count=True,
         )
         shared_rows = await geo_db.connection.fetch(
             "SELECT npi, state_name FROM mrf.provider_geo_search_g1 WHERE shares_identity ORDER BY state_name"
@@ -302,7 +303,12 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
     async with geo_db.engine.connect() as connection:
         read = _ReadConnection(connection)
         prior = await _lookup(read)
-        assert prior == ProviderGeoSearch('"mrf".provider_geo_search_g1', has_address_score=True, has_zip5_valid=True)
+        assert prior == ProviderGeoSearch(
+            '"mrf".provider_geo_search_g1',
+            has_address_score=True,
+            has_zip5_valid=True,
+            has_source_count=True,
+        )
         expected = await _answers(read, None, parameters_by_name, **options_by_name)
         assert 0 < expected[0] == len(expected[1])
         assert await _answers(read, prior, parameters_by_name, **options_by_name) == expected
@@ -319,6 +325,7 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
             has_address_score=True,
             has_npi_index=True,
             has_zip5_valid=True,
+            has_source_count=True,
         )
         assert await _answers(read, successor, parameters_by_name, **options_by_name) == expected
 
@@ -972,3 +979,32 @@ async def test_zip5_valid_and_taxonomy_preserve_zcta5_parity(geo_db):
         proj_ids = list(dict.fromkeys((rec._mapping["npi_code"], rec._mapping["address_key"]) for rec in proj_records))
         assert proj_ids == live_ids
         assert all(npi_val % 4 != 1 for npi_val, _ in proj_ids)
+
+
+@pytest.mark.asyncio
+async def test_inline_source_count_matches_live_addresses_and_preserves_higher_count_office(geo_db):
+    """Inline source_count matches entity_address_unified and keeps multi-source offices when primary has 1."""
+    await geo_db.connection.execute("""
+        UPDATE mrf.entity_address_unified
+           SET source_count = CASE WHEN npi % 2 = 0 THEN 3 ELSE 1 END
+         WHERE npi IS NOT NULL;
+        INSERT INTO mrf.entity_address_unified
+            (location_key, npi, address_key, lat, long, state_name, type, taxonomy_array, confidence_score, source_count)
+        SELECT 'loc-4-low-count-primary', npi, address_key, lat, long, state_name, 'primary', taxonomy_array,
+               confidence_score, 1
+          FROM mrf.entity_address_unified
+         WHERE location_key = 'loc-4-a';
+    """)
+    assert (await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True))[
+        "status"
+    ] == "published"
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None and search.has_source_count is True
+        parameters_by_name = {**_CHICAGO, "radius": 25.0}
+        live_answers = await _answers(read, None, parameters_by_name, extra_clause="\n AND a.source_count >= 2")
+        proj_answers = await _answers(read, search, parameters_by_name, extra_clause="\n AND a.source_count >= 2")
+        assert proj_answers == live_answers
+        assert live_answers[0] > 0
+        assert any(identity[0][0] == 4 and identity[1][0] == "loc-4-a" for identity in proj_answers[1])

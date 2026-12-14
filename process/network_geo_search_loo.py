@@ -489,7 +489,9 @@ async def _resolve_enrichment_inputs(connection, base_relation: CompactAddressRe
         )
         if not has_int_code:
             nucc_table = None
-    zcta_table = await _resolve_selectable_relation(connection, ("tiger",), "zcta5")
+    zcta_table = await _resolve_selectable_relation(
+        connection, _unique_schemas(base_relation.schema_name, "tiger"), "zcta5"
+    )
     if zcta_table and not await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {zcta_table})"):
         zcta_table = None
     return _GeoSearchEnrichmentInputs(

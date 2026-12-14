@@ -50,6 +50,7 @@ SEARCH_COLUMNS = LEGACY_SEARCH_COLUMNS | {"zip5", "postal_code"}
 ENTITY_TYPE_COLUMN = "entity_type_code"
 ADDRESS_SCORE_COLUMN = "address_score"
 ZIP5_VALID_COLUMN = "zip5_valid"
+SOURCE_COUNT_COLUMN = "source_count"
 DEFAULT_MIN_ADDRESS_SCORE = 45
 NPI_INDEX_SUFFIX = "_npi_def45"
 # Price pages read plan members by ZIP or state without a per-plan copy of provider addresses, at any score floor.
@@ -61,12 +62,13 @@ _SERVICE_LOCATION_TYPES = ("primary", "secondary", "practice", "site")
 _TYPE_RANK = (
     "CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END"
 )
-# Publish the new column layout independently while readers can still use layouts 3, 4 and 5 during rollout.
+# Publish the new column layout independently while readers can still use layouts 3, 4, 5 and 6 during rollout.
 PRIOR_LEGACY_LAYOUT = 3
 LEGACY_LAYOUT = 3
 LAYOUT_WITH_ZIP = 4
 LAYOUT_WITH_SCORE = 5
-LAYOUT = 6
+LAYOUT_WITH_ZIP_VALID = 6
+LAYOUT = 7
 # A generation without published origin (for example after a manual restore) has no usable identity.
 _GENERATION_KEY = (
     "CASE WHEN origin_lineage_id IS NOT NULL AND origin_generation IS NOT NULL THEN "
@@ -149,6 +151,15 @@ def geo_zip5_valid_column_available(relation: str) -> str:
     )
 
 
+def geo_source_count_column_available(relation: str) -> str:
+    """Check for the optional integer source_count column on a trusted regclass expression."""
+    return (
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        f"WHERE attrelid = {relation} AND attname = '{SOURCE_COUNT_COLUMN}' "
+        "AND attnum > 0 AND NOT attisdropped AND atttypid = 'pg_catalog.int4'::pg_catalog.regtype)"
+    )
+
+
 def geo_npi_index_available(relation: str) -> str:
     """Check for the valid NPI lookup index on a trusted regclass expression."""
     return (
@@ -164,7 +175,8 @@ def _state(schema: str) -> str:
 _STAGE_COLUMNS = {
     "addresses": "npi bigint NOT NULL, address_key uuid NOT NULL, location_key text NOT NULL, "
     "lat numeric(11,8) NOT NULL, long numeric(11,8) NOT NULL, state_name text, type text NOT NULL, "
-    f"address_precision text, taxonomy_array integer[], zip5 text, postal_code text, {ADDRESS_SCORE_COLUMN} smallint",
+    f"address_precision text, taxonomy_array integer[], zip5 text, postal_code text, "
+    f"{ADDRESS_SCORE_COLUMN} smallint, {SOURCE_COUNT_COLUMN} integer NOT NULL",
     "npis": f"npi bigint NOT NULL, {ENTITY_TYPE_COLUMN} integer",
     "primary": "npi bigint NOT NULL, code text NOT NULL",
     "zcta": "zcta5ce text NOT NULL",
@@ -186,7 +198,8 @@ def _copy_plans(schema: str, load_table: str, *, uses_service_locations: bool) -
             "a",
             f"""INSERT INTO {relation_by_stage["addresses"]}
 SELECT a.npi, a.address_key, a.location_key, a.lat, a.long, a.state_name, a.type, a.address_precision,
-       a.taxonomy_array, a.zip5, a.postal_code, COALESCE(a.confidence_score, 0)::smallint
+       a.taxonomy_array, a.zip5, a.postal_code, COALESCE(a.confidence_score, 0)::smallint,
+       COALESCE(a.source_count, 0)::integer
   FROM {storage_relation(schema, "entity_address_unified")} AS a
  WHERE {{block_range}}
    AND a.npi IS NOT NULL
@@ -232,7 +245,8 @@ WITH eligible AS (
     SELECT a.*, d.{ENTITY_TYPE_COLUMN},
            row_number() OVER (
                PARTITION BY a.npi, a.address_key, a.lat, a.long, a.state_name, a.taxonomy_array,
-                            COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)), a.{ADDRESS_SCORE_COLUMN}
+                            COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)), a.{ADDRESS_SCORE_COLUMN},
+                            a.{SOURCE_COUNT_COLUMN}
                ORDER BY {_TYPE_RANK}, a.location_key
            ) AS group_rank
       FROM {relation_by_stage["addresses"]} AS a
@@ -244,10 +258,11 @@ WITH eligible AS (
 ), zcta_flag AS (
     SELECT EXISTS (SELECT 1 FROM {relation_by_stage["zcta"]}) AS has_zcta
 ), placed AS (
-    -- Keep one preferred row per score so a lower-scoring primary cannot hide
-    -- an eligible practice. The reader applies the score floor before ranking the office.
+    -- Keep one preferred row per score and source count so a lower-scoring or lower-count primary
+    -- cannot hide an eligible practice. The reader applies both floors before ranking the office.
     SELECT e.npi, e.address_key, e.location_key, e.lat, e.long, e.state_name, e.type, e.address_precision,
-           e.taxonomy_array, e.zip5, e.postal_code, e.{ADDRESS_SCORE_COLUMN}, e.{ENTITY_TYPE_COLUMN},
+           e.taxonomy_array, e.zip5, e.postal_code, e.{ADDRESS_SCORE_COLUMN}, e.{SOURCE_COUNT_COLUMN},
+           e.{ENTITY_TYPE_COLUMN},
            primary_taxonomy.codes AS primary_taxonomy_codes,
            (e.zip5 IS NULL OR NOT zcta_flag.has_zcta OR EXISTS (
                SELECT 1 FROM {relation_by_stage["zcta"]} AS z WHERE z.zcta5ce = e.zip5
@@ -317,7 +332,8 @@ async def _is_current(connection, schema: str, *, uses_service_locations: bool) 
                  WHERE s.is_current AND s.layout = $2 AND s.include_service_locations = $1
                    AND s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql})
                    AND {geo_entity_type_column_available(current_relation)}
-                   AND {geo_zip5_valid_column_available(current_relation)})""",
+                   AND {geo_zip5_valid_column_available(current_relation)}
+                   AND {geo_source_count_column_available(current_relation)})""",
             uses_service_locations,
             LAYOUT,
             schema,
@@ -471,7 +487,10 @@ async def _finish_generation(
     relation = storage_relation(schema, table)
     await connection.execute(f"DROP TABLE IF EXISTS {relation}")
     await connection.execute(_projection_sql(schema, load_table, table))
-    await connection.execute(f"ALTER TABLE {relation} ALTER COLUMN {ZIP5_VALID_COLUMN} SET NOT NULL")
+    await connection.execute(
+        f"ALTER TABLE {relation} ALTER COLUMN {ZIP5_VALID_COLUMN} SET NOT NULL, "
+        f"ALTER COLUMN {SOURCE_COUNT_COLUMN} SET NOT NULL"
+    )
     # Index-only lookups need the visibility map from the first read, not from the first autovacuum.
     await connection.execute(f"VACUUM {relation}")
     for name in _stage_tables(load_table).values():

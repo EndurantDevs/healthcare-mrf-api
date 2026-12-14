@@ -48,6 +48,38 @@ async def test_geo_threshold_keeps_projection_and_qualifies_before_page(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_network_projection", [False, True])
+async def test_geo_threshold_uses_inline_source_count_when_projection_exposes_it(monkeypatch, is_network_projection):
+    connection = RecordingConnection()
+    search_table = '"mrf".provider_geo_search_g8'
+    monkeypatch.setattr(npi, "provider_geo_read_snapshot", lambda *_args: nullcontext(None))
+    monkeypatch.setattr(npi, "_provider_list_connection", lambda *_args: FakeAcquire(connection))
+    monkeypatch.setattr(npi, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+    monkeypatch.setattr(npi, "_plan_release_npi_scope", AsyncMock(return_value=(None, {})))
+    monkeypatch.setattr(
+        npi,
+        "request_geo_search",
+        AsyncMock(return_value=ProviderGeoSearch(search_table, has_zip5_valid=True, has_source_count=True)),
+    )
+    monkeypatch.setattr(npi, "nearest_first_pages", lambda *_args: nullcontext())
+    monkeypatch.setattr(
+        npi, "scoped_geo_search_relation_sql", lambda *_args: search_table if is_network_projection else None
+    )
+    monkeypatch.setattr(npi, "has_scoped_geo_search_source_count", lambda: is_network_projection)
+    await npi.get_near_npi(
+        SimpleNamespace(args={"lat": "41", "long": "-87", "min_address_sources": "3", "include_total": "1"})
+    )
+    assert len(connection.sql_calls) == 2
+    for sql, parameters in connection.sql_calls:
+        assert f"FROM {search_table} AS a" in sql
+        assert "a.source_count >= 3" in sql
+        assert "source_address.location_key" not in sql
+        assert parameters["min_address_sources"] == 3
+        if "LIMIT :limit" in sql:
+            assert sql.index("a.source_count >= 3") < sql.index("LIMIT :limit")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("minimum", [0, 3, 2147483647])
 async def test_source_threshold_only_filters_both_search_count_and_page(monkeypatch, minimum):
     connection = RecordingConnection()

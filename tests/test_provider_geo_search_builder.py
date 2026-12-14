@@ -169,7 +169,12 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
     assert len(npi_copy) == 1 and 'SELECT d.npi, d.entity_type_code FROM "mrf"."npi" AS d' in npi_copy[0]
     assert 'JOIN "mrf"."provider_geo_search_g3_load_npis" AS d ON d.npi = a.npi' in executed_statements[build]
     assert "e.entity_type_code" in executed_statements[build] and "AS zip5_valid" in executed_statements[build]
-    assert connection.executed('ALTER TABLE "mrf"."provider_geo_search_g3" ALTER COLUMN zip5_valid SET NOT NULL')
+    assert "e.source_count" in executed_statements[build]
+    assert "a.source_count" in executed_statements[build]
+    assert connection.executed(
+        'ALTER TABLE "mrf"."provider_geo_search_g3" ALTER COLUMN zip5_valid SET NOT NULL, '
+        "ALTER COLUMN source_count SET NOT NULL"
+    )
     assert "ORDER BY (address_score >= 45) DESC," in executed_statements[build]
     assert "public.ST_GeoHash(" in executed_statements[build]
     assert "entity_address_unified" not in executed_statements[build]

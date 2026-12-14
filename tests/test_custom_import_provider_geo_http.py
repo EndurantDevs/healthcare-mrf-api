@@ -676,3 +676,56 @@ def test_geo_payload_rejects_invalid_npi_or_unexpected_final_anchor(items, ancho
     body = _geo_reply(items, anchor=anchor).body
     with pytest.raises(CustomImportReadUnavailableError):
         geo._geo_payload(body, 3)
+
+
+@pytest.mark.asyncio
+async def test_geo_cursor_stays_valid_across_inline_and_exists_source_count_filters():
+    """Custom-import geo cursors remain openable across inline and EXISTS source-count filters."""
+    from api.provider_geo_sql import nearby_extra_clauses
+
+    legacy_filter = (
+        "EXISTS (SELECT 1 FROM mrf.entity_address_unified source_address "
+        "WHERE source_address.location_key = a.location_key AND source_address.source_count >= 2)"
+    )
+    legacy_extra, _ = nearby_extra_clauses([legacy_filter], None, 1)
+    inline_extra, _ = nearby_extra_clauses(["a.source_count >= 2"], None, 1)
+
+    legacy_session, legacy_binding = _cursor_binding(
+        native_args={"lat": "41.8", "long": "-87.6", "limit": "5", "min_address_sources": "2"}
+    )
+    assert (
+        await legacy_binding.prepare(
+            session=legacy_session,
+            address_table_sql="mrf.entity_address_unified",
+            query_parameters={"min_address_sources": 2},
+            extra_clause=legacy_extra,
+        )
+        is None
+    )
+    token = legacy_binding.next_cursor(["1104212877", _ADDRESS_A])
+    assert token
+
+    inline_session, inline_binding = _cursor_binding(
+        native_args={"lat": "41.8", "long": "-87.6", "limit": "5", "min_address_sources": "2", "cursor": token},
+        trusted_now=110,
+    )
+    anchor = await inline_binding.prepare(
+        session=inline_session,
+        address_table_sql="mrf.entity_address_unified",
+        query_parameters={"min_address_sources": 2},
+        extra_clause=inline_extra,
+    )
+    assert anchor == ("1104212877", _ADDRESS_A)
+
+    mismatched_session, mismatched_binding = _cursor_binding(
+        native_args={"lat": "41.8", "long": "-87.6", "limit": "5", "min_address_sources": "3", "cursor": token},
+        trusted_now=110,
+    )
+    other_extra, _ = nearby_extra_clauses(["a.source_count >= 3"], None, 1)
+    with pytest.raises(CustomImportReadCursorError):
+        await mismatched_binding.prepare(
+            session=mismatched_session,
+            address_table_sql="mrf.entity_address_unified",
+            query_parameters={"min_address_sources": 3},
+            extra_clause=other_extra,
+        )
