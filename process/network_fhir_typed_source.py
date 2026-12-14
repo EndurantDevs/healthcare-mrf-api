@@ -451,8 +451,13 @@ def _target(value, kind, base):
         return None
     prefix = base + "/"
     relative = value[len(prefix) :] if value.startswith(prefix) else value
-    match = re.fullmatch(re.escape(kind) + r"/([A-Za-z0-9.-]{1,64})", relative)
-    return match[1] if match else None
+    kind_prefix = kind + "/"
+    if not relative.startswith(kind_prefix):
+        return None
+    target = relative[len(kind_prefix) :]
+    if "?" in target:
+        return None
+    return target if is_source_resource_id_for_kind(kind, target) else None
 
 
 def _is_period_allowed(start, end, as_of):

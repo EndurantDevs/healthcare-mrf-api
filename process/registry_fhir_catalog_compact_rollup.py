@@ -6,7 +6,6 @@ import json
 from process.provider_directory_compact_edition import compact_edition_tables
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
-_VALID_RESOURCE_ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
 _VALID_HEX_CHARS = "0123456789abcdef"
 # Conservative upper bound (worst-case 12x JSON escaping on both reference_key and network_ref)
 # kept well below PostgreSQL's 1 GiB text limit so json_agg never raises enlargeStringInfo.
@@ -19,10 +18,10 @@ _COMPACT_V2_ROLLUP_SQL = (
   coalesce(sum(read_bytes+128),0)::bigint AS group_bytes,
   min(resource_id COLLATE "C") AS first_id,
   count(*) FILTER(
-   WHERE resource_id IS NULL OR length(resource_id) NOT BETWEEN 1 AND 256
-    OR ltrim(resource_id,'"""
-    + _VALID_RESOURCE_ID_CHARS
-    + """')<>''
+   WHERE resource_id IS NULL OR octet_length(resource_id) NOT BETWEEN 1 AND 256
+    OR btrim(resource_id)=''
+    OR resource_id ~ '[^ -~]'
+    OR position('/' in resource_id)>0
     OR payload_hash IS NULL OR length(payload_hash)<>64
     OR ltrim(payload_hash,'"""
     + _VALID_HEX_CHARS

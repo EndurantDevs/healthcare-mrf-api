@@ -15,21 +15,24 @@ DEFAULT_BYTES = 8 * 1024 * 1024
 RESOURCE_TYPES = ("InsurancePlan", "Organization", "OrganizationAffiliation", "PractitionerRole")
 PROFILES = ("raw_fhir", "published_normalized", "retained_normalized")
 _FHIR_ID = re.compile(r"[A-Za-z0-9.-]{1,64}\Z")
-# Source rows keep publisher ids up to their 256-character column; some exceed 64 chars or contain underscores.
-SOURCE_RESOURCE_ID = re.compile(r"[A-Za-z0-9._-]{1,256}\Z")
+# Source rows keep publisher ids up to their 256-character column; some exceed 64 chars or use non-FHIR ASCII chars.
+SOURCE_RESOURCE_ID = re.compile(r"(?=.*\S)[\x20-\x2e\x30-\x7e]{1,256}\Z")
+
+
+def is_source_resource_id(resource_id):
+    """Validate stored witness row ids as 1..256 bytes of non-blank printable ASCII excluding '/'."""
+    return (
+        type(resource_id) is str
+        and 1 <= len(resource_id) <= 256
+        and bool(resource_id.strip())
+        and all(32 <= ord(character) <= 126 and character != "/" for character in resource_id)
+    )
 
 
 def is_source_resource_id_for_kind(resource_type, resource_id):
-    """Validate stored witness row ids, allowing printable non-slash ASCII InsurancePlan ids up to 256 bytes."""
-    if type(resource_id) is not str:
-        return False
-    if resource_type == "InsurancePlan":
-        return (
-            1 <= len(resource_id) <= 256
-            and bool(resource_id.strip())
-            and all(32 <= ord(character) <= 126 and character != "/" for character in resource_id)
-        )
-    return SOURCE_RESOURCE_ID.fullmatch(resource_id) is not None
+    """Validate stored witness row ids as 1..256 bytes of non-blank printable ASCII excluding '/'."""
+    del resource_type
+    return is_source_resource_id(resource_id)
 
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
@@ -270,6 +273,40 @@ def is_non_fhir_insurance_plan_row(row, profile):
         return False
 
 
+def _is_declared_network(payload, is_normalized):
+    codes = list(_items(payload.get("type_codes" if is_normalized else "type")))
+    if is_normalized:
+        codes = [{"code": _text(code, 128)} if type(code) is str else code for code in codes]
+    codes = _documents(codes)
+    return any(
+        concept.get("text") == "ntwk"
+        or (is_normalized and concept.get("code") == "ntwk")
+        or (not is_normalized and any(coding.get("code") == "ntwk" for coding in _documents(concept.get("coding"))))
+        for concept in codes
+    )
+
+
+def is_non_fhir_organization_row(row, profile):
+    """Return True for an intact non-network Organization whose upstream id breaks strict FHIR R4 id syntax."""
+    if profile not in PROFILES or not _has_valid_row_identity(row, profile):
+        return False
+    if row["resource_type"] != "Organization":
+        return False
+    resource_id = row["resource_id"]
+    if type(resource_id) is not str or _FHIR_ID.fullmatch(resource_id) is not None:
+        return False
+    if not is_source_resource_id(resource_id):
+        return False
+    payload = row["payload_json"]
+    active = payload.get("active")
+    if active is not None and type(active) is not bool:
+        return False
+    try:
+        return not _is_declared_network(payload, profile != "raw_fhir")
+    except FHIRCatalogExtractionError:
+        return False
+
+
 def _resource(row, profile):
     if type(row) is not dict or set(row) != {"resource_type", "resource_id", "payload_hash", "payload_json"}:
         _fail()
@@ -282,16 +319,7 @@ def _resource(row, profile):
 
 
 def _organization(row, payload, is_normalized):
-    codes = list(_items(payload.get("type_codes" if is_normalized else "type")))
-    if is_normalized:
-        codes = [{"code": _text(code, 128)} if type(code) is str else code for code in codes]
-    codes = _documents(codes)
-    declared = any(
-        concept.get("text") == "ntwk"
-        or (is_normalized and concept.get("code") == "ntwk")
-        or (not is_normalized and any(coding.get("code") == "ntwk" for coding in _documents(concept.get("coding"))))
-        for concept in codes
-    )
+    is_declared = _is_declared_network(payload, is_normalized)
     active = payload.get("active")
     if active is not None and type(active) is not bool:
         _fail()
@@ -299,7 +327,7 @@ def _organization(row, payload, is_normalized):
         resource_id=row["resource_id"],
         name=_display_name(payload.get("name"), 512),
         aliases=_aliases(payload.get("aliases" if is_normalized else "alias")),
-        declared_network=declared,
+        declared_network=is_declared,
         status="active" if active is True else "inactive" if active is False else "unknown",
         identifiers=_documents(payload.get("identifiers" if is_normalized else "identifier")),
         source_hash=row["payload_hash"],
@@ -668,8 +696,7 @@ def _validate_fhir_catalog_page_scope(schema_name, dataset_id, after_resource, r
         type(after_resource) is not tuple
         or len(after_resource) != 2
         or after_resource[0] not in resource_types
-        or type(after_resource[1]) is not str
-        or _FHIR_ID.fullmatch(after_resource[1]) is None
+        or not is_source_resource_id_for_kind(after_resource[0], after_resource[1])
     ):
         _fail()
 

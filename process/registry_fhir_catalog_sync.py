@@ -39,6 +39,7 @@ from process.registry_fhir_catalog_extraction import (
     FHIRCatalogOrganization,
     catalog_reference_edge,
     is_non_fhir_insurance_plan_row,
+    is_non_fhir_organization_row,
     iter_fhir_catalog_batches,
     iter_fhir_catalog_pages,
 )
@@ -1735,18 +1736,18 @@ def _staged_source_row(disposition, generation, counts_by_kind):
 
 
 def _partition_catalog_plan_rows(resource_batch, profile):
-    """Separate intact non-FHIR InsurancePlan ids so isolated upstream ids do not abort source staging."""
+    """Separate intact non-FHIR plan and non-network organization ids so upstream ids do not abort source staging."""
     valid_rows = []
-    skipped_ids = set()
+    skipped_keys = set()
     for source_row in resource_batch:
-        if is_non_fhir_insurance_plan_row(source_row, profile):
-            resource_id = source_row["resource_id"]
-            if resource_id in skipped_ids:
+        if is_non_fhir_insurance_plan_row(source_row, profile) or is_non_fhir_organization_row(source_row, profile):
+            row_key = (source_row["resource_type"], source_row["resource_id"])
+            if row_key in skipped_keys:
                 raise FHIRCatalogExtractionError("registry_fhir_catalog_duplicate_resource")
-            skipped_ids.add(resource_id)
+            skipped_keys.add(row_key)
             continue
         valid_rows.append(source_row)
-    return valid_rows, len(skipped_ids)
+    return valid_rows, len(skipped_keys)
 
 
 async def _stage_plan_observations(

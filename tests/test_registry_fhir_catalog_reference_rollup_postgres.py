@@ -215,6 +215,7 @@ async def test_malformed_normalized_references_refuse_without_mutating_source(re
     "field,value",
     [
         (2, ""),
+        (2, "   "),
         (2, "x" * 257),
         (2, "role/one"),
         (2, "rôle"),
@@ -243,12 +244,12 @@ async def test_reference_resource_identity_validation_survives_page_aggregation(
 async def test_reference_resource_identity_accepts_ascii_boundaries(reference_database):
     fixture = reference_database
     resource_id = "Az09._-" + "x" * 249
-    underscore_id = "123_group_456"
+    printable_id = "#ROLE001; M.S. & BCBA"
     payload_hash = "0123456789abcdef" * 4
     await copy_resources(
         fixture,
         [
-            ("dataset", "PractitionerRole", underscore_id, payload_hash, '{"network_refs":["Organization/network"]}'),
+            ("dataset", "PractitionerRole", printable_id, payload_hash, '{"network_refs":["Organization/network"]}'),
             ("dataset", "PractitionerRole", resource_id, payload_hash, '{"network_refs":["Organization/network"]}'),
         ],
     )
@@ -258,7 +259,7 @@ async def test_reference_resource_identity_accepts_ascii_boundaries(reference_da
         ) as stage:
             edges = [edge async for batch in stage.iter_batches() for edge in batch]
             assert len(edges) == 1 and stage.accounting.source_rows == stage.accounting.reference_rows == 2
-            assert (edges[0].edge.owner_resource_id, edges[0].edge.source_hash) == (underscore_id, payload_hash)
+            assert (edges[0].edge.owner_resource_id, edges[0].edge.source_hash) == (printable_id, payload_hash)
 
 
 @pytest.mark.asyncio

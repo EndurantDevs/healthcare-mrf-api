@@ -14,6 +14,7 @@ from process.registry_fhir_catalog_extraction import (
     fhir_catalog_text,
     fhir_source_uri,
     is_non_fhir_insurance_plan_row,
+    is_non_fhir_organization_row,
     is_source_resource_id_for_kind,
     iter_fhir_catalog_pages,
 )
@@ -615,13 +616,46 @@ def test_non_fhir_insurance_plan_row_classifier_accepts_only_intact_plan_ids(pro
     )
 
 
+@pytest.mark.parametrize("profile", ["raw_fhir", "published_normalized", "retained_normalized"])
+def test_non_fhir_organization_classifier(profile):
+    """Accept only intact non-network Organization rows with printable non-slash ASCII ids."""
+    is_raw = profile == "raw_fhir"
+    type_field = "type" if is_raw else "type_codes"
+    group_by_field = {"name": "Provider Group", "active": True, type_field: [{"text" if is_raw else "code": "prvgrp"}]}
+    for bad_id in ("#ORG001", "100-GROUP NAME-200", "org_100", "o" * 65):
+        candidate = row("Organization", bad_id, group_by_field, raw=is_raw)
+        assert is_non_fhir_organization_row(candidate, profile) is True
+        with pytest.raises(FHIRCatalogExtractionError):
+            extract_fhir_catalog_batch([candidate], profile=profile)
+
+    network_by_field = {
+        "name": "Declared Net",
+        type_field: [{"coding": [{"code": "ntwk"}]}] if is_raw else [{"code": "ntwk"}],
+    }
+    rejected_rows = (
+        row("Organization", "#NET001", network_by_field, raw=is_raw),
+        row("Organization", "org-100", {"name": "Valid"}, raw=is_raw),
+        row("InsurancePlan", "#PLAN001", {"name": "Plan"}, raw=is_raw),
+        row("Organization", "org/100", {"name": "Slash"}, raw=is_raw),
+        row("Organization", "org\n1", {"name": "Ctrl"}, raw=is_raw),
+        row("Organization", "   ", {"name": "Blank"}, raw=is_raw),
+        row("Organization", "o" * 257, {"name": "Long"}, raw=is_raw),
+        row("Organization", "#ORG001", {"active": "yes"}, raw=is_raw),
+        row("Organization", "#ORG001", {type_field: "bad"}, raw=is_raw),
+    )
+    for rejected in rejected_rows:
+        assert is_non_fhir_organization_row(rejected, profile) is False
+
+
 @pytest.mark.asyncio
-async def test_stage_plan_observations_skips_non_fhir_plan_ids(monkeypatch):
+async def test_stage_plan_observations_skips_non_fhir_rows(monkeypatch):
     from process import registry_fhir_catalog_sync as sync
 
     pages = [
         (
             row("Organization", "net-1", {"name": "Example Network", "type_codes": [{"code": "ntwk"}]}),
+            row("Organization", "#ORG001", {"name": "Provider Group", "type_codes": [{"code": "prvgrp"}]}),
+            row("Organization", "100-GROUP NAME-200", {"name": "Spaced Group", "active": True}),
             row("InsurancePlan", "plan-100`", {"name": "Backtick Plan", "network_refs": ["Organization/net-1"]}),
             row("InsurancePlan", "plan-200", {"name": "Valid Plan", "network_refs": ["Organization/net-1"]}),
         ),
@@ -646,7 +680,7 @@ async def test_stage_plan_observations_skips_non_fhir_plan_ids(monkeypatch):
     source_count = await sync._stage_plan_observations(
         None, "source_schema", "dataset-1", descriptor_map, None, capture, "b" * 64
     )
-    assert source_count == 4
+    assert source_count == 6
     assert [(observation[1], observation[2]) for observation in written_rows] == [
         ("InsurancePlan", "plan-200"),
         ("Organization", "net-1"),
@@ -663,9 +697,16 @@ async def test_stage_plan_observations_rejects_invalid_or_duplicate_ids(monkeypa
         "coordinates": {"source_id": "src-example"},
     }
     duplicate_plan = row("InsurancePlan", "plan-100`", {"name": "Dup Plan"})
-    bad_org = row("Organization", "org-100`", {"name": "Bad Org"})
+    duplicate_org = row("Organization", "#ORG001", {"name": "Dup Group"})
+    non_fhir_network_org = row("Organization", "#NET001", {"name": "Bad Net", "type_codes": [{"code": "ntwk"}]})
+    slash_org = row("Organization", "org/100", {"name": "Slash Org"})
 
-    for bad_page in ((duplicate_plan, duplicate_plan), (bad_org,)):
+    for bad_page in (
+        (duplicate_plan, duplicate_plan),
+        (duplicate_org, duplicate_org),
+        (non_fhir_network_org,),
+        (slash_org,),
+    ):
 
         async def fake_pages(*_args, _page=bad_page, **_kwargs):
             yield _page
@@ -677,21 +718,30 @@ async def test_stage_plan_observations_rejects_invalid_or_duplicate_ids(monkeypa
             )
 
 
-def test_witness_resource_id_allows_non_fhir_ascii_plan_ids_only():
+def test_witness_resource_id_allows_printable_non_slash_ascii_ids():
     from types import SimpleNamespace
 
-    from process.network_fhir_typed_source import _page_rows
+    from process.network_fhir_retained_capture_contract import registry_location_id
+    from process.network_fhir_typed_source import _page_rows, _target
 
-    for valid_id in ("plan-100", "plan-100`", "plan_100", "plan 100", "p" * 256):
-        assert is_source_resource_id_for_kind("InsurancePlan", valid_id) is True
-    for bad_id in ("", "   ", "plan/100", "plan\n100", "plan\x7f100", "plané", "p" * 257, 123):
-        assert is_source_resource_id_for_kind("InsurancePlan", bad_id) is False
-    for strict_kind in ("Organization", "Location", "Practitioner", "PractitionerRole", "OrganizationAffiliation"):
-        assert is_source_resource_id_for_kind(strict_kind, "id-100") is True
-        assert is_source_resource_id_for_kind(strict_kind, "123_group_456") is True
-        assert is_source_resource_id_for_kind(strict_kind, "p" * 256) is True
-        assert is_source_resource_id_for_kind(strict_kind, "id-100`") is False
-        assert is_source_resource_id_for_kind(strict_kind, "id/100") is False
+    for kind in (
+        "InsurancePlan",
+        "Organization",
+        "Location",
+        "Practitioner",
+        "PractitionerRole",
+        "OrganizationAffiliation",
+    ):
+        for valid_id in ("id-100", "123_group_456", "#ORG001", "100-GROUP NAME-200", 'LOC"A1","20260101"99', "p" * 256):
+            assert is_source_resource_id_for_kind(kind, valid_id) is True
+        for bad_id in ("", "   ", "id/100", "id\n100", "id\x7f100", "idé", "p" * 257, 123):
+            assert is_source_resource_id_for_kind(kind, bad_id) is False
+
+    assert str(registry_location_id("source-one", "#LOC001")) == "3fa4a3c7-100a-5c1f-83c4-d11a3b47d3f1"
+    assert str(registry_location_id("source-one", 'LOC"A1","20260101"99')) == "7b508f89-43a3-522c-b24d-d09fabba1bbf"
+    assert _target("Location/#LOC001", "Location", "https://example.test/fhir") == "#LOC001"
+    assert _target("Practitioner/#PRAC001", "Practitioner", "https://example.test/fhir") == "#PRAC001"
+    assert _target("Location/bad/id", "Location", "https://example.test/fhir") is None
 
     origin = SimpleNamespace(
         dataset_id="ds-1",
@@ -712,6 +762,6 @@ def test_witness_resource_id_allows_non_fhir_ascii_plan_ids_only():
     assert after == ("InsurancePlan", "plan-100`")
     assert counts_by_kind == {"InsurancePlan": 1, "Organization": 0}
 
-    bad_org_map = {**plan_row_map, "resource_type": "Organization", "resource_id": "org-100`"}
+    bad_org_map = {**plan_row_map, "resource_type": "Organization", "resource_id": "org/100"}
     with pytest.raises(ValueError, match="resource_identity"):
         _page_rows((bad_org_map,), origin, {"InsurancePlan": 0, "Organization": 0}, None)
