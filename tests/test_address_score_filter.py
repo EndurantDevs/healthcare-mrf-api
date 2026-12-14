@@ -175,7 +175,8 @@ def test_provider_geo_search_layout_5_rewrites_confidence_score_predicate():
         has_entity_type_code=True,
         has_address_score=False,
     )
-    assert provider_geo_search.LAYOUT == 5
+    assert provider_geo_search.LAYOUT == 6
+    assert provider_geo_search.LAYOUT_WITH_SCORE == 5
     assert provider_geo_search_sql(proj_v5, "AND a.confidence_score >= 45") == proj_v5.table_sql
     assert provider_geo_search_sql(proj_v4, "AND a.confidence_score >= 45") is None
 
@@ -197,7 +198,8 @@ def test_provider_geo_search_layout_5_rewrites_confidence_score_predicate():
 
 
 def test_network_geo_search_v2_and_loo_update_sql():
-    assert network_geo_search.CONTRACT == "network_geo_search.postgres.v2"
+    assert network_geo_search.CONTRACT == "network_geo_search.postgres.v3"
+    assert network_geo_search.V2_CONTRACT == "network_geo_search.postgres.v2"
     assert network_geo_search.LEGACY_CONTRACT == "network_geo_search.postgres.v1"
     sql = network_geo_search.network_loo_scores_update_sql(
         '"cand".network_geo_search',

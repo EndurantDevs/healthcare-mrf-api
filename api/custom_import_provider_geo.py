@@ -41,17 +41,20 @@ from process.custom_import.read_identity import verify_published_generation
 CUSTOM_IMPORT_PROVIDER_GEO_PATH = "/api/v1/extensions/custom-import/providers/geo"
 MAX_GEO_PAGE_SIZE = 50
 _GEO_QUERY_FIELDS = frozenset(
-    "lat long state zip_codes radius limit cursor include_total view q exclude_npi codes plan_network "
+    "lat long state zip_codes radius limit cursor include_total paginate view q exclude_npi codes plan_network "
     "classification specialization section display_name primary_only entity_type_code provider_sex_code "
     "procedure_codes procedure_code_system medication_codes medication_code_system year plan_release_id "
     "min_address_sources min_address_score".split()
 )
 _GEO_PLAN_SCOPE_FIELDS = frozenset({"plan_release_id"})
+_GEO_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_GEO_FALSE_VALUES = frozenset({"0", "false"})
 
 
 def _parse_geo_native_query(document: object) -> RequestParameters:
-    """Close the signed native geo shape and require exact bounded pages."""
+    """Close the signed native geo shape and require bounded pages with explicit total mode."""
 
+    raw_include_total = str(document.get("include_total", "true")).strip().lower() if type(document) is dict else ""
     if (
         type(document) is not dict
         or not set(document) <= _GEO_QUERY_FIELDS
@@ -60,7 +63,7 @@ def _parse_geo_native_query(document: object) -> RequestParameters:
             for name, value in document.items()
         )
         or str(document.get("view", "")).strip().lower() not in {"", "card"}
-        or str(document.get("include_total", "true")).strip().lower() not in {"1", "true", "yes", "on"}
+        or raw_include_total not in (_GEO_TRUE_VALUES | _GEO_FALSE_VALUES)
     ):
         raise CustomImportReadRequestError("native provider geo query is invalid")
     try:
@@ -69,7 +72,10 @@ def _parse_geo_native_query(document: object) -> RequestParameters:
         raise CustomImportReadRequestError("native provider geo query is invalid") from None
     if not 1 <= limit <= MAX_GEO_PAGE_SIZE:
         raise CustomImportReadRequestError("native provider geo query is invalid")
-    return RequestParameters({**{name: [value] for name, value in document.items()}, "include_total": ["true"]})
+    normalized_include_total = "true" if raw_include_total in _GEO_TRUE_VALUES else "false"
+    return RequestParameters(
+        {**{name: [value] for name, value in document.items()}, "include_total": [normalized_include_total]}
+    )
 
 
 @dataclass
@@ -255,7 +261,8 @@ async def _read_geo_payload(request, session, parsed, verified, cursor_secret, t
         raise SanicException("Provider data is unavailable.", status_code=reply.status)
     if reply.status != 200:
         raise CustomImportReadUnavailableError("provider geo response is unavailable")
-    geo_payload = _geo_payload(reply.body, int(parsed.native_args.get("limit", "5")))
+    include_total = str(parsed.native_args.get("include_total", "true")).strip().lower() in _GEO_TRUE_VALUES
+    geo_payload = _geo_payload(reply.body, int(parsed.native_args.get("limit", "5")), include_total=include_total)
     if len(reply.body) > _provider_response_limit(parsed, len(geo_payload["items"])):
         raise CustomImportReadUnavailableError("provider geo response is unavailable")
     geo_payload["next_cursor"] = binding.next_cursor(geo_payload.pop("_custom_import_next_anchor"))
@@ -266,18 +273,22 @@ async def _read_geo_payload(request, session, parsed, verified, cursor_secret, t
     return geo_payload
 
 
-def _geo_payload(body: bytes, limit: int) -> dict[str, Any]:
+def _geo_payload(body: bytes, limit: int, *, include_total: bool = True) -> dict[str, Any]:
     """Require the exact native page envelope before hydrating unique NPIs."""
 
     geo_payload = json.loads(body)
+    valid_total = (
+        type(geo_payload.get("total_count")) is int and geo_payload["total_count"] >= len(geo_payload["items"])
+        if include_total
+        else geo_payload.get("total_count") is None
+    )
     if (
         type(geo_payload) is not dict
         or set(geo_payload)
         != {"items", "total_count", "next_cursor", "has_more", "result_identity", "_custom_import_next_anchor"}
         or type(geo_payload["items"]) is not list
         or not 0 <= len(geo_payload["items"]) <= limit
-        or type(geo_payload["total_count"]) is not int
-        or geo_payload["total_count"] < len(geo_payload["items"])
+        or not valid_total
         or type(geo_payload["has_more"]) is not bool
         or geo_payload["result_identity"] != ["npi", "address_key"]
         or geo_payload["next_cursor"] is not None

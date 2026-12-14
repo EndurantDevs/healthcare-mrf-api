@@ -169,12 +169,22 @@ def test_mail_only_zips_are_excluded_from_every_nearby_read():
 def test_nearby_query_prefers_the_network_projection(monkeypatch):
     typed = replace(_PROJECTION, has_entity_type_code=True)
     assert nearby_search_fields("(network projection)", typed) == {"search_table_sql": "(network projection)"}
+    assert nearby_search_fields(
+        "(network projection)",
+        typed,
+        network_capabilities={"search_has_zip5_valid": True, "search_has_npi_exists": True},
+    ) == {
+        "search_table_sql": "(network projection)",
+        "search_has_zip5_valid": True,
+        "search_has_npi_exists": True,
+    }
     assert nearby_search_fields(None, _PROJECTION, "AND a.zip5 = :z") == {
         "search_table_sql": _PROJECTION.table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": False,
         "search_has_address_score": False,
         "search_has_npi_index": False,
+        "search_has_zip5_valid": False,
     }
     assert nearby_search_fields(None, _PROJECTION) == {
         "search_table_sql": _PROJECTION.table_sql,
@@ -182,6 +192,7 @@ def test_nearby_query_prefers_the_network_projection(monkeypatch):
         "search_has_entity_type_code": False,
         "search_has_address_score": False,
         "search_has_npi_index": False,
+        "search_has_zip5_valid": False,
     }
     assert nearby_search_fields(None, typed, "AND a.entity_type_code = :type") == {
         "search_table_sql": typed.table_sql,
@@ -189,6 +200,7 @@ def test_nearby_query_prefers_the_network_projection(monkeypatch):
         "search_has_entity_type_code": True,
         "search_has_address_score": False,
         "search_has_npi_index": False,
+        "search_has_zip5_valid": False,
     }
     assert nearby_search_fields(None, typed, "AND a.procedures_array && :codes") == {"search_table_sql": None}
     monkeypatch.setattr(npi, "scoped_geo_search_relation_sql", lambda *_args: None)
@@ -229,13 +241,14 @@ async def test_lookup_serves_only_a_fresh_current_generation(caplog):
         "include_service_locations": True,
         "schema": "mrf",
         "layout": provider_geo_search.LAYOUT,
+        "layout_with_score": provider_geo_search.LAYOUT_WITH_SCORE,
         "layout_with_zip": provider_geo_search.LAYOUT_WITH_ZIP,
         "legacy_layout": provider_geo_search.LEGACY_LAYOUT,
     }
     pin_sql, pin_parameters = fresh.statements[0]
     assert pin_sql.startswith("SELECT pg_try_advisory_xact_lock_shared(:retire_lock) AND")
     assert pin_parameters["retire_lock"] == provider_geo_search.RETIRE_LOCK_ID
-    assert "s.layout IN (:layout, :layout_with_zip, :legacy_layout)" in guard_sql
+    assert "s.layout IN (:layout, :layout_with_score, :layout_with_zip, :legacy_layout)" in guard_sql
     assert "has_table_privilege(" in guard_sql
 
     prior = _Rows([(True,)], [("provider_geo_search_g5", provider_geo_search.LAYOUT, True, False)])
@@ -575,3 +588,181 @@ async def test_name_page_carries_its_total(monkeypatch):
     body = json.loads(reply.body)
     assert body["total_count"] == 3 and [item["npi"] for item in body["items"]] == [8]
     assert not [sql for sql in statements if "AS total_count" in sql]
+
+
+def test_zip5_valid_and_resolved_taxonomy_arrays_rewrite_projected_sql():
+    precision = npi._exact_geo_precision_clause("mrf.entity_address_unified")
+    nearby = replace(
+        _nearby(
+            extra_clause="\n AND d.entity_type_code = :entity_type_code",
+            taxonomy=True,
+            primary_only=True,
+        ),
+        geo_precision_clause=precision,
+        search_has_entity_type_code=True,
+        search_has_zip5_valid=True,
+        use_resolved_taxonomy_arrays=True,
+    )
+    for sql in (
+        build_native_nearby_count_sql(nearby),
+        build_native_nearby_sql(nearby, use_search_page=True).split("hydrated_geo AS")[0],
+        build_native_nearby_sql(nearby, cursor_clause="\n AND a.cursor_distance_meters > :cursor").split("page_geo AS")[
+            0
+        ],
+    ):
+        assert "AND a.zip5_valid" in sql
+        assert "tiger.zcta5" not in sql
+        assert "CAST(:_resolved_taxonomy_int_codes AS integer[])" in sql
+        assert "CAST(:_resolved_taxonomy_codes AS text[])" in sql
+        assert "FROM mrf.nucc_taxonomy" not in sql
+
+
+def test_network_v3_provider_facts_skip_live_npi_and_taxonomy_probes():
+    precision = npi._exact_geo_precision_clause("mrf.entity_address_unified")
+    nearby = NearbySqlQuery(
+        taxonomy_conditions="code = ANY(:codes)",
+        extra_clause="\n AND d.entity_type_code = :entity_type_code",
+        ilike_clause="",
+        use_taxonomy_filter=True,
+        primary_only=True,
+        address_table_sql="mrf.entity_address_unified",
+        geo_precision_clause=precision,
+        geo_type_clause="AND a.type IN ('primary', 'secondary', 'practice', 'site')",
+        search_table_sql='(SELECT * FROM ONLY "cand"."network_geo_search" WHERE canonical_network_ids && CAST(:_canonical_network_ids AS INTEGER[]))',
+        search_provider_facts=False,
+        search_has_entity_type_code=True,
+        search_has_primary_taxonomy_array=True,
+        search_has_npi_exists=True,
+        search_has_zip5_valid=True,
+        use_resolved_taxonomy_arrays=True,
+    )
+    count_sql = build_native_nearby_count_sql(nearby)
+    page_sql = build_native_nearby_sql(nearby, use_search_page=True).split("hydrated_geo AS")[0]
+    cursor_sql = build_native_nearby_sql(nearby, cursor_clause="\n AND a.cursor_distance_meters > :cursor").split(
+        "page_geo AS"
+    )[0]
+    assert "COUNT(DISTINCT (a.npi, a.address_key)) AS total_count" in count_sql
+    for sql in (count_sql, page_sql, cursor_sql):
+        assert "AND a.npi_exists" in sql
+        assert "AND a.zip5_valid" in sql
+        assert "a.entity_type_code = :entity_type_code" in sql
+        assert "a.taxonomy_array && CAST(:_resolved_taxonomy_int_codes AS integer[])" in sql
+        assert "a.primary_taxonomy_array && CAST(:_resolved_taxonomy_int_codes AS integer[])" in sql
+        assert "mrf.npi_taxonomy" not in sql
+        assert "JOIN mrf.npi" not in sql
+        assert "EXISTS (SELECT 1 FROM mrf.npi" not in sql
+        assert "tiger.zcta5" not in sql
+
+
+def _paginate_sample_records():
+    from types import SimpleNamespace
+
+    return [
+        SimpleNamespace(
+            _mapping={
+                "npi_code": 1000000001,
+                "address_key": "00000000-0000-0000-0000-000000000001",
+                "cursor_distance_meters": 100.0,
+                "distance": 0.06,
+            }
+        ),
+        SimpleNamespace(
+            _mapping={
+                "npi_code": 1000000002,
+                "address_key": "00000000-0000-0000-0000-000000000002",
+                "cursor_distance_meters": 200.0,
+                "distance": 0.12,
+            }
+        ),
+    ]
+
+
+def _install_paginate_geo_stub(monkeypatch):
+    """Stub DB and projection lookup for paginate=1 / include_total=0 endpoint tests."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    statements: list[tuple[str, dict]] = []
+    sample_records = _paginate_sample_records()
+
+    class _Conn:
+        async def all(self, statement, **params):
+            sql = str(statement)
+            if "current_setting(" in sql or "set_config(" in sql:
+                return [("on",)]
+            statements.append((sql, dict(params)))
+            if "AS total_count" in sql:
+                return [(2,)]
+            if "page_edge_meters" in sql:
+                return []
+            if params.get("cursor_npi") == 1000000001:
+                return [sample_records[1]]
+            if params.get("cursor_npi") == 1000000002:
+                return []
+            return sample_records
+
+    @asynccontextmanager
+    async def _acquire():
+        yield _Conn()
+
+    @asynccontextmanager
+    async def _noop(*_args, **_kwargs):
+        yield None
+
+    monkeypatch.setattr(npi, "db", SimpleNamespace(acquire=_acquire, has_reader_session=lambda: False))
+    monkeypatch.setattr(npi, "provider_geo_read_snapshot", _noop)
+    monkeypatch.setattr(npi, "nearest_first_pages", _noop)
+    monkeypatch.setattr(npi, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+    monkeypatch.setattr(npi, "_plan_release_npi_scope", AsyncMock(return_value=(None, {})))
+    monkeypatch.setattr(
+        npi,
+        "request_geo_search",
+        AsyncMock(return_value=ProviderGeoSearch('"mrf".provider_geo_search_g7', has_zip5_valid=True)),
+    )
+    return statements
+
+
+@pytest.mark.asyncio
+async def test_paginate_without_total_skips_count_and_preserves_later_totals(monkeypatch):
+    """paginate=1 with include_total=0 skips COUNT and keeps total-free cursors uncontaminated."""
+    import json
+    from types import SimpleNamespace
+
+    from api.provider_geo_cursor import carried_cursor_total
+
+    statements = _install_paginate_geo_stub(monkeypatch)
+    page1_reply = await npi.get_near_npi(
+        SimpleNamespace(
+            args={"lat": "41.8", "long": "-87.6", "limit": "1", "include_total": "0", "paginate": "1"},
+            app=SimpleNamespace(),
+        )
+    )
+    page1 = json.loads(page1_reply.body)
+    assert page1["total_count"] is None
+    assert page1["has_more"] is True
+    assert page1["next_cursor"]
+    assert [provider["npi"] for provider in page1["items"]] == [1000000001]
+    assert not any("AS total_count" in sql for sql, _ in statements)
+    assert carried_cursor_total(page1["next_cursor"], ({}, {})) is None
+    assert statements[0][1]["limit"] == 6
+
+    statements.clear()
+    page2_reply = await npi.get_near_npi(
+        SimpleNamespace(
+            args={
+                "lat": "41.8",
+                "long": "-87.6",
+                "limit": "1",
+                "include_total": "1",
+                "cursor": page1["next_cursor"],
+            },
+            app=SimpleNamespace(),
+        )
+    )
+    page2 = json.loads(page2_reply.body)
+    assert page2["total_count"] == 2
+    assert page2["has_more"] is False
+    assert page2["next_cursor"] is None
+    assert [provider["npi"] for provider in page2["items"]] == [1000000002]
+    assert any("AS total_count" in sql for sql, _ in statements)

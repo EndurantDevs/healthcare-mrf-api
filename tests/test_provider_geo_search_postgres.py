@@ -180,7 +180,11 @@ async def test_projection_answers_exactly_like_the_address_table(geo_db):
         read = _ReadConnection(connection)
         search = await _lookup(read)
         assert search == ProviderGeoSearch(
-            '"mrf".provider_geo_search_g1', has_entity_type_code=True, has_address_score=True, has_npi_index=True
+            '"mrf".provider_geo_search_g1',
+            has_entity_type_code=True,
+            has_address_score=True,
+            has_npi_index=True,
+            has_zip5_valid=True,
         )
         shared_rows = await geo_db.connection.fetch(
             "SELECT npi, state_name FROM mrf.provider_geo_search_g1 WHERE shares_identity ORDER BY state_name"
@@ -298,7 +302,7 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
     async with geo_db.engine.connect() as connection:
         read = _ReadConnection(connection)
         prior = await _lookup(read)
-        assert prior == ProviderGeoSearch('"mrf".provider_geo_search_g1', has_address_score=True)
+        assert prior == ProviderGeoSearch('"mrf".provider_geo_search_g1', has_address_score=True, has_zip5_valid=True)
         expected = await _answers(read, None, parameters_by_name, **options_by_name)
         assert 0 < expected[0] == len(expected[1])
         assert await _answers(read, prior, parameters_by_name, **options_by_name) == expected
@@ -310,7 +314,11 @@ async def test_prior_layout_four_remains_readable_until_same_input_rebuild(geo_d
         read = _ReadConnection(connection)
         successor = await _lookup(read)
         assert successor == ProviderGeoSearch(
-            '"mrf".provider_geo_search_g2', has_entity_type_code=True, has_address_score=True, has_npi_index=True
+            '"mrf".provider_geo_search_g2',
+            has_entity_type_code=True,
+            has_address_score=True,
+            has_npi_index=True,
+            has_zip5_valid=True,
         )
         assert await _answers(read, successor, parameters_by_name, **options_by_name) == expected
 
@@ -904,3 +912,63 @@ async def test_claims_code_filters_preserve_stale_array_and_year_parity(geo_db):
             assert (await read.all(text(build_native_nearby_count_sql(live_nearby)), **parameters_by_name))[0][
                 0
             ] == len(expected_npis)
+
+
+@pytest.mark.asyncio
+async def test_zip5_valid_and_taxonomy_preserve_zcta5_parity(geo_db):
+    """Precomputed zip5_valid and resolved taxonomy arrays match live ZCTA5 and InitPlan semantics."""
+    from api.provider_geo_sql import EXACT_GEO_PRECISION_CLAUSE
+
+    await geo_db.connection.execute("""
+        CREATE SCHEMA tiger;
+        CREATE TABLE tiger.zcta5 (zcta5ce varchar(5) NOT NULL);
+        CREATE TABLE tiger.zcta5_child () INHERITS (tiger.zcta5);
+        INSERT INTO tiger.zcta5_child VALUES ('60601'), ('60602');
+        UPDATE mrf.entity_address_unified
+           SET zip5 = CASE WHEN npi % 4 = 0 THEN '60601' WHEN npi % 4 = 1 THEN '99999' ELSE NULL END
+         WHERE npi IS NOT NULL;
+    """)
+    assert (await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True))[
+        "status"
+    ] == "published"
+
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None and search.has_zip5_valid is True
+        query_opt_by_name = {
+            "taxonomy_conditions": "classification = :classification",
+            "extra_clause": "\n AND d.entity_type_code = :entity_type_code",
+            "primary_only": True,
+        }
+        live_nearby = replace(_query(None, **query_opt_by_name), geo_precision_clause=EXACT_GEO_PRECISION_CLAUSE)
+        proj_nearby = replace(
+            _query(search, **query_opt_by_name),
+            geo_precision_clause=EXACT_GEO_PRECISION_CLAUSE,
+            search_has_zip5_valid=True,
+            use_resolved_taxonomy_arrays=True,
+        )
+        param_by_name = {
+            **_CHICAGO,
+            "radius": 25.0,
+            "classification": "Family Medicine",
+            "entity_type_code": 1,
+            "_resolved_taxonomy_int_codes": [1],
+            "_resolved_taxonomy_codes": ["207Q00000X"],
+        }
+        proj_count_sql = build_native_nearby_count_sql(proj_nearby)
+        proj_page_sql = build_native_nearby_sql(proj_nearby, use_search_page=True)
+        assert "a.zip5_valid" in proj_count_sql and "tiger.zcta5" not in proj_count_sql
+        assert "a.zip5_valid" in proj_page_sql and "tiger.zcta5" not in proj_page_sql
+        assert "FROM mrf.nucc_taxonomy" not in proj_count_sql
+
+        live_count = (await read.all(text(build_native_nearby_count_sql(live_nearby)), **param_by_name))[0][0]
+        proj_count = (await read.all(text(proj_count_sql), **param_by_name))[0][0]
+        assert proj_count == live_count and proj_count > 0
+
+        live_records = await read.all(text(build_native_nearby_sql(live_nearby)), limit=200, **param_by_name)
+        proj_records = await read.all(text(proj_page_sql), limit=200, **param_by_name)
+        live_ids = list(dict.fromkeys((rec._mapping["npi_code"], rec._mapping["address_key"]) for rec in live_records))
+        proj_ids = list(dict.fromkeys((rec._mapping["npi_code"], rec._mapping["address_key"]) for rec in proj_records))
+        assert proj_ids == live_ids
+        assert all(npi_val % 4 != 1 for npi_val, _ in proj_ids)

@@ -16,6 +16,7 @@ from process.provider_geo_search import (
     BUILD_LOCK_ID,
     ENTITY_TYPE_COLUMN,
     LAYOUT,
+    LAYOUT_WITH_SCORE,
     LAYOUT_WITH_ZIP,
     LEGACY_LAYOUT,
     LEGACY_SEARCH_COLUMNS,
@@ -23,9 +24,11 @@ from process.provider_geo_search import (
     SEARCH_COLUMNS,
     STATE_TABLE,
     TABLE_NAME_PATTERN,
+    ZIP5_VALID_COLUMN,
     geo_address_score_column_available,
     geo_entity_type_column_available,
     geo_npi_index_available,
+    geo_zip5_valid_column_available,
     input_keys_sql,
 )
 
@@ -52,6 +55,7 @@ class ProviderGeoSearch:
     has_entity_type_code: bool = False
     has_address_score: bool = False
     has_npi_index: bool = False
+    has_zip5_valid: bool = False
 
 
 def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSearch | None:
@@ -69,9 +73,10 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
     return ProviderGeoSearch(
         f"{storage_identifier(schema)}.{table_name}",
         layout,
-        layout in (LAYOUT, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
-        layout == LAYOUT and has_address_score,
+        layout in (LAYOUT, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP) and bool(has_entity_type_code),
+        layout in (LAYOUT, LAYOUT_WITH_SCORE) and has_address_score,
         len(state_record) > 5 and bool(state_record[5]),
+        layout == LAYOUT and len(state_record) > 6 and bool(state_record[6]),
     )
 
 
@@ -103,7 +108,7 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
     current_rows = await connection.all(
         text(
             f"""SELECT s.table_name, s.layout,
-                       s.layout IN (:layout, :layout_with_zip, :legacy_layout)
+                       s.layout IN (:layout, :layout_with_score, :layout_with_zip, :legacy_layout)
                        AND s.include_service_locations = :include_service_locations
                        AND COALESCE(has_table_privilege({relation}, 'SELECT'), false)
                        AND ((s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql}))
@@ -111,13 +116,15 @@ async def current_provider_geo_search(connection, schema: str, *, include_servic
                        AS is_servable,
                        {geo_entity_type_column_available(relation)} AS has_entity_type_code,
                        {geo_address_score_column_available(relation)} AS has_address_score,
-                       {geo_npi_index_available(relation)} AS has_npi_index
+                       {geo_npi_index_available(relation)} AS has_npi_index,
+                       {geo_zip5_valid_column_available(relation)} AS has_zip5_valid
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
         include_service_locations=include_service_locations,
         schema=schema,
         layout=LAYOUT,
+        layout_with_score=LAYOUT_WITH_SCORE,
         layout_with_zip=LAYOUT_WITH_ZIP,
         legacy_layout=LEGACY_LAYOUT,
     )
@@ -130,13 +137,17 @@ def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> 
         return None
     used_columns = {quoted or unquoted.lower() for quoted, unquoted in _COLUMN_REFERENCE.findall(" ".join(clauses))}
     available_columns = (
-        set(SEARCH_COLUMNS) if search.layout in (LAYOUT, LAYOUT_WITH_ZIP) else set(LEGACY_SEARCH_COLUMNS)
+        set(SEARCH_COLUMNS)
+        if search.layout in (LAYOUT, LAYOUT_WITH_SCORE, LAYOUT_WITH_ZIP)
+        else set(LEGACY_SEARCH_COLUMNS)
     )
     if search.has_entity_type_code:
         available_columns.add(ENTITY_TYPE_COLUMN)
     if search.has_address_score:
         available_columns.add(ADDRESS_SCORE_COLUMN)
         available_columns.add("confidence_score")
+    if search.has_zip5_valid:
+        available_columns.add(ZIP5_VALID_COLUMN)
     return search.table_sql if used_columns <= available_columns else None
 
 
@@ -151,17 +162,106 @@ async def request_geo_search(connection_scope, address_table_sql: str, **lookup)
         return await current_provider_geo_search(connection, **lookup)
 
 
-def nearby_search_fields(network_search_sql, search: ProviderGeoSearch | None, *clauses: str) -> dict[str, object]:
+async def resolve_nearby_taxonomy_arrays(
+    session,
+    taxonomy_conditions: str,
+    parameters_by_name,
+) -> tuple[list[int], list[str]] | None:
+    """Resolve NUCC taxonomy predicates once in the active read snapshot for literal array planning."""
+    if session is None or not callable(getattr(session, "execute", None)):
+        return None
+    statement = text(f"SELECT int_code, CAST(code AS text) AS code FROM mrf.nucc_taxonomy WHERE {taxonomy_conditions}")
+    taxonomy_rows = (await session.execute(statement, dict(parameters_by_name))).all()
+    int_codes = sorted({int(taxonomy_row[0]) for taxonomy_row in taxonomy_rows if taxonomy_row[0] is not None})
+    codes = sorted({str(taxonomy_row[1]) for taxonomy_row in taxonomy_rows if taxonomy_row[1] is not None})
+    return int_codes, codes
+
+
+def nearby_candidate_limit(target_identities: int, *, is_projected_search: bool, is_continuation: bool) -> int:
+    """Choose the initial candidate limit without over-hydrating projected geo pages."""
+    if is_projected_search and is_continuation:
+        return target_identities
+    if is_projected_search:
+        return target_identities + min(max(target_identities // 10, 4), 16)
+    return max((target_identities + 1) * 4, 16)
+
+
+async def collect_nearby_page_rows(
+    connection,
+    nearby_query,
+    query_parameters_by_name,
+    initial_cursor,
+    target_identities: int,
+    options_by_name: dict[str, object],
+    cursor_filter_fn,
+    fetch_batch_fn,
+) -> list[object]:
+    """Collect enough KNN rows for one page with adaptive batch sizing on projected tables."""
+    from dataclasses import replace
+
+    from api.provider_geo_sql import nearby_batch_identities
+
+    use_search_page = bool(options_by_name["use_search_page"])
+    is_projected_search = bool(use_search_page and nearby_query.search_table_sql)
+    candidate_limit = nearby_candidate_limit(
+        target_identities,
+        is_projected_search=is_projected_search,
+        is_continuation=initial_cursor is not None,
+    )
+    query_for_batch = nearby_query if use_search_page else replace(nearby_query, search_table_sql=None)
+    batch_cursor = initial_cursor
+    collected_rows: list[object] = []
+    collected_identities: set[tuple[int, str]] = set()
+    for batch_number in range(100):
+        batch_limit = (
+            candidate_limit
+            if batch_number == 0 or not is_projected_search
+            else max(target_identities - len(collected_identities), 1)
+        )
+        cursor_clause, cursor_parameters_by_name = cursor_filter_fn(batch_cursor)
+        batch_rows = await fetch_batch_fn(
+            connection,
+            query_for_batch,
+            cursor_clause,
+            {**query_parameters_by_name, **cursor_parameters_by_name, "limit": batch_limit},
+            options_by_name,
+            is_requested_continuation=initial_cursor is not None,
+        )
+        if not batch_rows:
+            break
+        collected_rows.extend(batch_rows)
+        batch_identities, last_cursor = nearby_batch_identities(batch_rows)
+        collected_identities.update(batch_identities)
+        if len(collected_identities) >= target_identities:
+            break
+        if is_projected_search and batch_cursor is None and len(batch_rows) < batch_limit:
+            break
+        if last_cursor is None or last_cursor == batch_cursor:
+            break
+        batch_cursor = last_cursor
+    return collected_rows
+
+
+def nearby_search_fields(
+    network_search_sql,
+    search: ProviderGeoSearch | None,
+    *clauses: str,
+    network_capabilities: dict[str, bool] | None = None,
+) -> dict[str, object]:
     """Prefer the selected-network projection, then the all-address projection, else the address table."""
     search_table_sql = None if network_search_sql else provider_geo_search_sql(search, *clauses)
     if search is None or search_table_sql is None:
-        return {"search_table_sql": network_search_sql}
+        field_by_name: dict[str, object] = {"search_table_sql": network_search_sql}
+        if network_search_sql and network_capabilities:
+            field_by_name.update(network_capabilities)
+        return field_by_name
     return {
         "search_table_sql": search_table_sql,
         "search_provider_facts": True,
         "search_has_entity_type_code": search.has_entity_type_code,
         "search_has_address_score": search.has_address_score,
         "search_has_npi_index": search.has_npi_index,
+        "search_has_zip5_valid": search.has_zip5_valid,
     }
 
 

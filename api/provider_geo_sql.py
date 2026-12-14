@@ -114,6 +114,10 @@ class NearbySqlQuery:
     search_has_entity_type_code: bool = False
     search_has_address_score: bool = False
     search_has_npi_index: bool = False
+    search_has_zip5_valid: bool = False
+    search_has_primary_taxonomy_array: bool = False
+    search_has_npi_exists: bool = False
+    use_resolved_taxonomy_arrays: bool = False
     plan_member_sql: str | None = None
 
     @property
@@ -125,6 +129,32 @@ class NearbySqlQuery:
         if self.search_has_address_score:
             clause = clause.replace("a.confidence_score >=", "a.address_score >=")
         return clause
+
+    @property
+    def search_geo_precision_clause(self) -> str:
+        """Use precomputed ZCTA validity on projections that populate zip5_valid."""
+        if self.search_has_zip5_valid and self.geo_precision_clause == EXACT_GEO_PRECISION_CLAUSE:
+            return (
+                "\n                          AND COALESCE(a.address_precision, '') <> 'city_zip'"
+                "\n                          AND a.zip5_valid"
+            )
+        return self.geo_precision_clause
+
+    @property
+    def has_inline_provider_facts(self) -> bool:
+        """True when the projection proves NPI existence and no live provider column is needed."""
+        return (
+            bool(self.search_table_sql)
+            and (self.search_provider_facts or self.search_has_npi_exists)
+            and not _PROVIDER_COLUMN.search(self.search_extra_clause + self.ilike_clause)
+        )
+
+    @property
+    def search_npi_exists_clause(self) -> str:
+        """Require baked NPI existence on network projections that also keep inferred-NPI offices."""
+        if self.search_has_npi_exists and not self.search_provider_facts:
+            return "\n       AND a.npi_exists"
+        return ""
 
     def with_legacy_plan_membership(self, page_clauses: tuple[str, str] | None) -> NearbySqlQuery:
         """Keep plan membership as a boolean filter during native address deduplication."""
@@ -164,6 +194,7 @@ def build_imported_geo_statements(
     plan_member_sql: str | None = None,
     extra_filters: Sequence[str] = (),
     legacy_page_clauses: tuple[str, str] | None = None,
+    include_total: bool = True,
 ) -> ImportedGeoStatements:
     """Build one unbounded eligible relation before imported sorting and paging."""
 
@@ -184,34 +215,25 @@ def build_imported_geo_statements(
         extra_filters=extra_filters,
         legacy_page_clauses=legacy_page_clauses,
     )
-    count = _statement(
-        f"WITH {common_ctes}\nSELECT COUNT(*) AS total_count\n  FROM selected_geo",
-        import_context,
-    )
+    count = _statement(f"WITH {common_ctes}\nSELECT COUNT(*) AS total_count\n  FROM selected_geo", import_context)
     if normalized_anchor is None:
-        return ImportedGeoStatements(
-            count=count,
-            page=_page_statement(common_ctes, import_context, imported_query.nearby, has_anchor=False),
-            anchor=None,
-            parameters=parameters_by_name,
+        page = _page_statement(
+            common_ctes, import_context, imported_query.nearby, has_anchor=False, include_total=include_total
         )
+        return ImportedGeoStatements(count=count, page=page, anchor=None, parameters=parameters_by_name)
 
     anchor_ctes = _anchor_ctes()
     anchor = _statement(
         f"WITH {common_ctes},\n{anchor_ctes}\nSELECT COUNT(*) AS anchor_count\n  FROM cursor_anchor_rows",
         import_context,
     )
-    return ImportedGeoStatements(
-        count=count,
-        page=_page_statement(
-            f"{common_ctes},\n{anchor_ctes},\ncursor_anchor AS MATERIALIZED (\n    SELECT * FROM cursor_anchor_rows\n)",
-            import_context,
-            imported_query.nearby,
-            has_anchor=True,
-        ),
-        anchor=anchor,
-        parameters=parameters_by_name,
+    anchored_ctes = (
+        f"{common_ctes},\n{anchor_ctes},\ncursor_anchor AS MATERIALIZED (\n    SELECT * FROM cursor_anchor_rows\n)"
     )
+    page = _page_statement(
+        anchored_ctes, import_context, imported_query.nearby, has_anchor=True, include_total=include_total
+    )
+    return ImportedGeoStatements(count=count, page=page, anchor=anchor, parameters=parameters_by_name)
 
 
 def _imported_geo_page_parameters(
@@ -231,7 +253,7 @@ def _imported_geo_page_parameters(
 
 def _deferred_import_provider_filter(nearby: NearbySqlQuery) -> tuple[NearbySqlQuery, str] | None:
     """Split provider-only checks out of projected eligible-geo scans for required-match imports."""
-    if not nearby.search_table_sql:
+    if not nearby.search_table_sql or nearby.has_inline_provider_facts:
         return None
     extra_src = nearby.search_extra_clause
     has_provider_pred = bool(_PROVIDER_COLUMN.search(extra_src + nearby.ilike_clause))
@@ -241,7 +263,12 @@ def _deferred_import_provider_filter(nearby: NearbySqlQuery) -> tuple[NearbySqlQ
     if split is None:
         return None
     a_extra, provider_predicates = split
-    can_defer_primary = nearby.use_taxonomy_filter and nearby.primary_only and not nearby.search_provider_facts
+    can_defer_primary = (
+        nearby.use_taxonomy_filter
+        and nearby.primary_only
+        and not nearby.search_provider_facts
+        and not nearby.search_has_primary_taxonomy_array
+    )
     primary_sql = _primary_taxonomy_exists_sql(nearby, npi_expr="{alias}.npi_code") if can_defer_primary else ""
     provider_sql = f"\n       AND {_provider_exists_sql('{alias}.npi_code', provider_predicates)}{primary_sql}"
     return replace(nearby, extra_clause=a_extra, ilike_clause=""), provider_sql
@@ -328,16 +355,19 @@ def _native_geo_source(
     )
     if defer_provider_checks:
         npi_column, npi_join, npi_not_null = "a.npi", "", "\n       AND a.npi IS NOT NULL"
+        npi_exists_clause = ""
     else:
         npi_column, npi_join = _search_npi_source(nearby) if on_search else _LIVE_NPI_SOURCE
         npi_not_null = ""
+        npi_exists_clause = nearby.search_npi_exists_clause if on_search else ""
     geo_source = f"{nearby.search_table_sql or nearby.address_table_sql} AS a{npi_join}"
     extra_clause = nearby.search_extra_clause if on_search else nearby.extra_clause
+    precision_clause = nearby.search_geo_precision_clause if on_search else nearby.geo_precision_clause
     filters = f"""
        AND a.lat IS NOT NULL
        AND a.long IS NOT NULL
-       AND a.address_key IS NOT NULL{npi_not_null}{taxonomy_where}
-       {nearby.geo_precision_clause}
+       AND a.address_key IS NOT NULL{npi_not_null}{npi_exists_clause}{taxonomy_where}
+       {precision_clause}
        {nearby.geo_type_clause}
        {extra_clause}{nearby.ilike_clause}"""
     return npi_column, geo_source, filters
@@ -352,8 +382,9 @@ def build_nearby_page_edge_sql(nearby: NearbySqlQuery, *, legacy_page_clauses: t
     nearby = nearby.with_legacy_plan_membership(legacy_page_clauses)
     on_search = bool(nearby.search_table_sql)
     split = None
-    if not (on_search and nearby.search_provider_facts) or (
-        _PROVIDER_COLUMN.search(nearby.search_extra_clause) and not search_scope_cte(nearby)[0]
+    if not nearby.has_inline_provider_facts and (
+        not (on_search and nearby.search_provider_facts)
+        or (_PROVIDER_COLUMN.search(nearby.search_extra_clause) and not search_scope_cte(nearby)[0])
     ):
         extra_src = nearby.search_extra_clause if on_search else nearby.extra_clause
         split = _split_provider_filters(extra_src, nearby.ilike_clause)
@@ -455,7 +486,12 @@ def _distinct_npi_verified_geo_cte(nearby: NearbySqlQuery, *, spatial_first: boo
     if split is None:
         return None
     a_extra, provider_predicates = split
-    can_defer_primary = nearby.use_taxonomy_filter and nearby.primary_only and not nearby.search_provider_facts
+    can_defer_primary = (
+        nearby.use_taxonomy_filter
+        and nearby.primary_only
+        and not nearby.search_provider_facts
+        and not nearby.search_has_primary_taxonomy_array
+    )
     scoped_nearby = replace(nearby, extra_clause=a_extra, ilike_clause="")
     _npi_col, geo_source, filters = _native_geo_source(
         scoped_nearby,
@@ -663,12 +699,17 @@ def _selected_geo_cte(
 
 
 def _primary_taxonomy_exists_sql(nearby: NearbySqlQuery, *, npi_expr: str = "a.npi") -> str:
+    codes_expr = (
+        "CAST(:_resolved_taxonomy_codes AS text[])"
+        if nearby.use_resolved_taxonomy_arrays
+        else f"ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
+    )
     return (
         "\n       AND EXISTS ("
         "SELECT 1 FROM mrf.npi_taxonomy AS provider_taxonomy "
         f"WHERE provider_taxonomy.npi = {npi_expr} "
         "AND provider_taxonomy.healthcare_provider_taxonomy_code "
-        f"= ANY (ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})) "
+        f"= ANY ({codes_expr}) "
         "AND UPPER(COALESCE("
         "provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y')"
     )
@@ -683,19 +724,26 @@ def _taxonomy_filter_where(
 ) -> str:
     if not nearby.use_taxonomy_filter:
         return ""
-    # The uncorrelated taxonomy lookup runs once as an init plan.
-    taxonomy_int_codes = f"(SELECT ARRAY_AGG(int_code) FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
+    if nearby.use_resolved_taxonomy_arrays:
+        taxonomy_int_codes = "CAST(:_resolved_taxonomy_int_codes AS integer[])"
+        taxonomy_text_codes = "CAST(:_resolved_taxonomy_codes AS text[])"
+    else:
+        # The uncorrelated taxonomy lookup runs once as an init plan.
+        taxonomy_int_codes = f"(SELECT ARRAY_AGG(int_code) FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
+        taxonomy_text_codes = (
+            f"ARRAY(SELECT CAST(code AS text) FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
+        )
     taxonomy_match = f"a.taxonomy_array && {taxonomy_int_codes}"
-    typed_primary = nearby.primary_only and on_search and nearby.search_provider_facts
-    if spatial_first and typed_primary:
+    typed_primary_codes = nearby.primary_only and on_search and nearby.search_provider_facts
+    typed_primary_ints = nearby.primary_only and on_search and nearby.search_has_primary_taxonomy_array
+    if spatial_first and typed_primary_codes:
         # Exact totals visit the whole radius. Keep overlap as a filter so the smaller spatial index can be used.
         taxonomy_match = f"COALESCE({taxonomy_match}, FALSE)"
     taxonomy_where = f"\n       AND {taxonomy_match}"
-    if typed_primary:
-        taxonomy_where += (
-            "\n       AND a.primary_taxonomy_codes && "
-            f"ARRAY(SELECT CAST(code AS text) FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
-        )
+    if typed_primary_ints:
+        taxonomy_where += f"\n       AND a.primary_taxonomy_array && {taxonomy_int_codes}"
+    elif typed_primary_codes:
+        taxonomy_where += f"\n       AND a.primary_taxonomy_codes && {taxonomy_text_codes}"
     elif nearby.primary_only and not defer_primary_exists:
         taxonomy_where += _primary_taxonomy_exists_sql(nearby, npi_expr="a.npi")
     return taxonomy_where
@@ -883,14 +931,20 @@ def _native_cursor_page(nearby: NearbySqlQuery, cursor_clause: str, cursor_bound
     edge_clause = f"\n       AND a.cursor_distance_meters <= {_PAGE_EDGE}" if cursor_bounded else ""
     on_search = bool(nearby.search_table_sql)
     split = None
-    if not (on_search and nearby.search_provider_facts) or (
-        _PROVIDER_COLUMN.search(nearby.search_extra_clause) and not search_scope_cte(nearby)[0]
+    if not nearby.has_inline_provider_facts and (
+        not (on_search and nearby.search_provider_facts)
+        or (_PROVIDER_COLUMN.search(nearby.search_extra_clause) and not search_scope_cte(nearby)[0])
     ):
         extra_src = nearby.search_extra_clause if on_search else nearby.extra_clause
         split = _split_provider_filters(extra_src, nearby.ilike_clause)
     if split is not None:
         a_extra, provider_predicates = split
-        can_defer_primary = nearby.use_taxonomy_filter and nearby.primary_only and not nearby.search_provider_facts
+        can_defer_primary = (
+            nearby.use_taxonomy_filter
+            and nearby.primary_only
+            and not nearby.search_provider_facts
+            and not nearby.search_has_primary_taxonomy_array
+        )
         eligible_cte = _native_eligible_geo_cte(
             replace(nearby, extra_clause=a_extra, ilike_clause=""),
             cursor_bounded=cursor_bounded,
@@ -899,9 +953,7 @@ def _native_cursor_page(nearby: NearbySqlQuery, cursor_clause: str, cursor_bound
         primary_check = _primary_taxonomy_exists_sql(nearby, npi_expr="ordered.npi_code") if can_defer_primary else ""
         page_geo_cte = f"""page_geo AS MATERIALIZED (
     SELECT ordered.*,
-           ROW_NUMBER() OVER (
-               ORDER BY ordered.cursor_distance_meters ASC, ordered.npi_code ASC, ordered.address_key ASC
-           ) AS _geo_page_position
+           ROW_NUMBER() OVER (ORDER BY ordered.cursor_distance_meters ASC, ordered.npi_code ASC, ordered.address_key ASC) AS _geo_page_position
       FROM (
           SELECT a.*
             FROM {_NATIVE_GEO_RELATION} AS a
@@ -916,9 +968,7 @@ def _native_cursor_page(nearby: NearbySqlQuery, cursor_clause: str, cursor_bound
         eligible_cte = _native_eligible_geo_cte(nearby, cursor_bounded=cursor_bounded)
         page_geo_cte = f"""page_geo AS MATERIALIZED (
     SELECT a.*,
-           ROW_NUMBER() OVER (
-               ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC
-           ) AS _geo_page_position
+           ROW_NUMBER() OVER (ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC) AS _geo_page_position
       FROM {_NATIVE_GEO_RELATION} AS a
      WHERE TRUE{cursor_clause}{edge_clause}
      ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.address_key ASC
@@ -1139,11 +1189,13 @@ SELECT COUNT(DISTINCT (npi, address_key)) AS total_count
 
 def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
     """Count exact projected office identities with at most one existence probe per NPI."""
-    if not nearby.search_provider_facts:
+    if not nearby.search_provider_facts and not nearby.has_inline_provider_facts:
         split = _split_provider_filters(nearby.search_extra_clause, nearby.ilike_clause)
         if split is not None:
             a_extra, provider_predicates = split
-            can_defer_primary = nearby.use_taxonomy_filter and nearby.primary_only
+            can_defer_primary = (
+                nearby.use_taxonomy_filter and nearby.primary_only and not nearby.search_has_primary_taxonomy_array
+            )
             taxonomy_where = _taxonomy_filter_where(nearby, on_search=True, defer_primary_exists=can_defer_primary)
             a_nearby = replace(nearby, extra_clause=a_extra, ilike_clause="")
             predicates = _search_geo_predicates(a_nearby, taxonomy_where) + (
@@ -1202,7 +1254,7 @@ def _provider_exists_sql(npi_expr: str, provider_predicates: str) -> str:
 
 def _search_npi_source(nearby: NearbySqlQuery) -> tuple[str, str]:
     """Skip the provider join when the search rows already prove NPI existence and no provider column is used."""
-    if nearby.search_provider_facts and not _PROVIDER_COLUMN.search(nearby.search_extra_clause + nearby.ilike_clause):
+    if nearby.has_inline_provider_facts:
         return "a.npi", ""
     return _LIVE_NPI_SOURCE
 
@@ -1214,8 +1266,8 @@ def _search_geo_predicates(nearby: NearbySqlQuery, taxonomy_where: str) -> str:
            :radius * 1609.34)
    AND a.lat IS NOT NULL
    AND a.long IS NOT NULL
-   AND a.address_key IS NOT NULL{taxonomy_where}
-   {nearby.geo_precision_clause}
+   AND a.address_key IS NOT NULL{nearby.search_npi_exists_clause}{taxonomy_where}
+   {nearby.search_geo_precision_clause}
    {nearby.geo_type_clause}
    {nearby.search_extra_clause}{nearby.ilike_clause}"""
 
@@ -1235,7 +1287,7 @@ def _native_search_page(nearby: NearbySqlQuery) -> str:
     scope_prefix = ""
     split = (
         _split_provider_filters(nearby.search_extra_clause, nearby.ilike_clause)
-        if not nearby.search_provider_facts
+        if not nearby.search_provider_facts and not nearby.has_inline_provider_facts
         else None
     )
     if scope_cte:
@@ -1294,15 +1346,21 @@ def _page_statement(
     nearby: NearbySqlQuery,
     *,
     has_anchor: bool,
+    include_total: bool = True,
 ):
     order_clause = _order_clause(import_context, "selected_geo")
     page_order_clause = _order_clause(import_context, "page_rows")
     anchor_join = "\n      CROSS JOIN cursor_anchor" if has_anchor else ""
     keyset_clause = _keyset_clause(import_context, "selected_geo", "cursor_anchor") if has_anchor else ""
     anchor_count = ", (SELECT COUNT(*) FROM cursor_anchor_rows) AS _geo_anchor_count" if has_anchor else ""
+    geo_totals_sql = (
+        f"SELECT COUNT(*) AS _geo_total{anchor_count} FROM selected_geo"
+        if include_total
+        else f"SELECT NULL::bigint AS _geo_total{anchor_count}"
+    )
     return _statement(
         f"""WITH {common_ctes},
-geo_totals AS (SELECT COUNT(*) AS _geo_total{anchor_count} FROM selected_geo),
+geo_totals AS ({geo_totals_sql}),
 page_geo AS MATERIALIZED (
     SELECT page_rows.*,
            ROW_NUMBER() OVER (ORDER BY {page_order_clause}) AS _geo_page_position

@@ -174,7 +174,9 @@ async def test_bounded_search_matches_full_compact_rows_and_custom_precedence(se
     expected = await db.connection.fetch(
         f"SELECT {columns},{search._GEO} AS geo,a.canonical_network_ids,"
         "COALESCE(a.confidence_score,0)::smallint AS max_network_score,"
-        "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores "
+        "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores,"
+        "NULL::integer AS entity_type_code,NULL::integer[] AS primary_taxonomy_array,"
+        "false AS npi_exists,true AS zip5_valid "
         f"FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
         *arguments,
     )
@@ -184,7 +186,7 @@ async def test_bounded_search_matches_full_compact_rows_and_custom_precedence(se
     assert actual == expected and descriptor["row_count"] == len(expected) == 2
     assert actual[0]["lat"] == 70 and actual[0]["state_name"] == "BB"
     assert actual[0]["canonical_network_ids"] == [7, 42]
-    assert len(actual[0]) == len(search._LOCATION_COLUMNS) + 4
+    assert len(actual[0]) == len(search._LOCATION_COLUMNS) + 8
     candidate = _candidate(db.search_target, db.second_layout, descriptor)
     assert search.geo_search_receipt(candidate) == descriptor
     assert search.geo_search_relation(candidate) == CompactAddressRelation(db.search_target.schema_name, search.TABLE)
@@ -385,7 +387,8 @@ async def test_search_rejects_changed_index_identity_and_receipt_scope(search_db
     descriptor["indexes"] = [
         {field: index[field] for field in ("name", *search._INDEX_FIELDS)}
         for index in await search._index_records(db.connection, relation)
-        if index["name"] != search._CITY_INDEX
+        if index["name"]
+        not in (search._CITY_INDEX, search._NETWORK_INDEX, search._DEFAULT_SCORE_INDEX, search._TAXONOMY_SCORE_INDEX)
     ]
     descriptor["sha256"] = search._digest({key: entry for key, entry in descriptor.items() if key != "sha256"})
     with pytest.raises(search.NetworkGeoSearchError):
@@ -536,3 +539,82 @@ async def test_gated_npi_and_taxonomy_prefix_pages_keep_exact_parity(search_db, 
         )
     finally:
         await _cleanup_taxonomy_page_fixture(db.connection, existed)
+
+
+async def _seed_v3_network_enrichment_tables(connection, base_schema: str, lineage: str, layout, custom_key) -> None:
+    await connection.execute(
+        f"""
+        CREATE SCHEMA IF NOT EXISTS tiger;
+        CREATE TABLE IF NOT EXISTS tiger.zcta5 (zcta5ce varchar(5) NOT NULL);
+        DELETE FROM tiger.zcta5;
+        INSERT INTO tiger.zcta5 VALUES ('60601');
+        CREATE TABLE "{base_schema}".npi (npi bigint PRIMARY KEY, entity_type_code integer);
+        CREATE TABLE "{base_schema}".npi_taxonomy (
+            npi bigint NOT NULL,
+            healthcare_provider_taxonomy_code text NOT NULL,
+            healthcare_provider_primary_taxonomy_switch text
+        );
+        CREATE TABLE "{base_schema}".nucc_taxonomy (code text PRIMARY KEY, int_code integer NOT NULL);
+        CREATE TABLE "{base_schema}".npi_result_generation (
+            singleton boolean PRIMARY KEY,
+            local_lineage_id uuid NOT NULL,
+            local_generation bigint NOT NULL,
+            origin_lineage_id uuid,
+            origin_generation bigint,
+            published_at timestamptz
+        );
+        INSERT INTO "{base_schema}".nucc_taxonomy VALUES ('207Q00000X', 1), ('225100000X', 2);
+        INSERT INTO "{base_schema}".npi VALUES (1111111111, 1);
+        INSERT INTO "{base_schema}".npi_taxonomy VALUES (1111111111, '207Q00000X', 'Y'), (1111111111, '225100000X', 'N');
+        INSERT INTO "{base_schema}".npi_result_generation
+        VALUES (true, '{lineage}', 1, '{lineage}', 1, '2026-12-10 00:00:00+00');
+        """
+    )
+    await connection.execute(
+        f"UPDATE {search._qualified(layout.base)} SET zip5='60601', taxonomy_array='{{1,2}}', confidence_score=80"
+    )
+    await connection.execute(
+        f"UPDATE {search._qualified(layout.custom)} SET zip5='99999', taxonomy_array='{{1}}', confidence_score=80 "
+        "WHERE location_key=$1",
+        custom_key,
+    )
+
+
+@pytest.mark.asyncio
+async def test_v3_network_geo_search_facts_and_npi_invalidation(search_db):
+    """Verify v3 gn_tax_def45 index, zip5_valid, provider facts, and automatic fallback on NPI refresh."""
+    from uuid import uuid4
+
+    from process.network_published_api_pin import _GEO_SEARCH_NPI_CURRENT_SQL
+
+    db, layout = search_db, search_db.second_layout
+    base_schema = layout.base.schema_name
+    await _seed_v3_network_enrichment_tables(db.connection, base_schema, str(uuid4()), layout, db.keys[2])
+    descriptor = await search.prepare_network_geo_search(db.connection, db.search_target, layout)
+    assert descriptor["contract"] == search.CONTRACT
+    assert descriptor["zip5_valid_populated"] is True
+    assert descriptor["provider_facts_populated"] is True
+    assert descriptor["npi_input"]["origin_generation"] == 1
+    assert "local_lineage_id" not in descriptor["npi_input"]
+
+    relation = f'"{db.search_target.schema_name}".{search.TABLE}'
+    index_names = {entry["name"] for entry in await search._index_records(db.connection, relation)}
+    assert search._TAXONOMY_SCORE_INDEX in index_names
+    assert search._TAXONOMY_SCORE_INDEX not in {entry["name"] for entry in descriptor["indexes"]}
+
+    search_records = await db.connection.fetch(
+        f"SELECT location_key, npi, entity_type_code, primary_taxonomy_array, npi_exists, zip5_valid "
+        f"FROM {relation} ORDER BY location_key"
+    )
+    record_by_key = {entry["location_key"]: entry for entry in search_records}
+    assert record_by_key[db.keys[0]]["entity_type_code"] == 1
+    assert record_by_key[db.keys[0]]["primary_taxonomy_array"] == [1]
+    assert record_by_key[db.keys[0]]["npi_exists"] is True
+    assert record_by_key[db.keys[0]]["zip5_valid"] is True
+    assert record_by_key[db.keys[2]]["zip5_valid"] is False
+
+    validation_json = json.dumps({"serving_readiness": {"geo_search": descriptor}})
+    check_sql = f"SELECT {_GEO_SEARCH_NPI_CURRENT_SQL} FROM (SELECT $1::jsonb AS validation_json) AS candidate"
+    assert await db.connection.fetchval(check_sql, validation_json) is True
+    await db.connection.execute(f'UPDATE "{base_schema}".npi_result_generation SET origin_generation = 2')
+    assert await db.connection.fetchval(check_sql, validation_json) is False

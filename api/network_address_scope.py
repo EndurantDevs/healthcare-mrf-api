@@ -514,7 +514,7 @@ def is_scoped_address_relation(table_ref):
 
 
 def has_scoped_geo_search_address_scores() -> bool:
-    """Return True when the active network scope publishes v2 LOO score columns on network_geo_search."""
+    """Return True when the active network scope publishes v2+ LOO score columns on network_geo_search."""
     scope = _SCOPE.get()
     return bool(
         scope is not None
@@ -523,6 +523,28 @@ def has_scoped_geo_search_address_scores() -> bool:
         and scope.manifest.compact_layout is not None
         and scope.manifest.compact_layout.has_geo_search_address_scores
     )
+
+
+def scoped_geo_search_capabilities() -> dict[str, bool]:
+    """Return optional v3 column capabilities published by the active network_geo_search projection."""
+    scope = _SCOPE.get()
+    if (
+        scope is None
+        or scope.network_ids is None
+        or scope.legacy_checksums is not None
+        or scope.manifest.compact_layout is None
+        or scope.manifest.compact_layout.geo_search is None
+    ):
+        return {}
+    layout = scope.manifest.compact_layout
+    capability_by_name: dict[str, bool] = {}
+    if layout.has_geo_search_zip5_valid:
+        capability_by_name["search_has_zip5_valid"] = True
+    if layout.has_geo_search_provider_facts:
+        capability_by_name["search_has_entity_type_code"] = True
+        capability_by_name["search_has_primary_taxonomy_array"] = True
+        capability_by_name["search_has_npi_exists"] = True
+    return capability_by_name
 
 
 def scoped_geo_search_relation_sql(table_ref, *clauses):
@@ -537,7 +559,12 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         or not is_scoped_address_relation(table_ref)
     ):
         return None
-    from process.network_geo_search import LEGACY_SEARCH_COLUMNS, SCORE_SEARCH_COLUMNS
+    from process.network_geo_search import (
+        LEGACY_SEARCH_COLUMNS,
+        PROVIDER_FACT_COLUMNS,
+        SCORE_SEARCH_COLUMNS,
+        ZIP5_VALID_COLUMN,
+    )
 
     used_columns = {
         quoted or unquoted.lower()
@@ -548,6 +575,10 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
     allowed_columns = set(LEGACY_SEARCH_COLUMNS)
     if scope.manifest.compact_layout.has_geo_search_address_scores:
         allowed_columns.update(SCORE_SEARCH_COLUMNS)
+    if scope.manifest.compact_layout.has_geo_search_zip5_valid:
+        allowed_columns.add(ZIP5_VALID_COLUMN)
+    if scope.manifest.compact_layout.has_geo_search_provider_facts:
+        allowed_columns.update(PROVIDER_FACT_COLUMNS)
     if not used_columns <= allowed_columns:
         return None
     relation = scope.manifest.compact_layout.geo_search

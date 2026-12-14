@@ -472,13 +472,12 @@ async def test_sitemap_provider_rows_keep_public_projection(monkeypatch):
         ({}, False, False, InvalidUsage, "cursor is invalid"),
         ({}, False, True, RuntimeError, "requires a request session"),
         ({"limit": "51"}, True, True, InvalidUsage, "must not exceed 50"),
-        ({}, True, True, InvalidUsage, "require exact totals"),
     ],
 )
 async def test_imported_nearby_pages_require_complete_query_context(
     query_args, has_session, has_cursor, error_type, message
 ):
-    """Imported nearby pages reject missing session, cursor, total, and limit contracts."""
+    """Imported nearby pages reject missing session, cursor, and limit contracts."""
     request = SimpleNamespace(args={}, ctx=SimpleNamespace(sa_session=object() if has_session else None))
 
     with pytest.raises(error_type, match=message):

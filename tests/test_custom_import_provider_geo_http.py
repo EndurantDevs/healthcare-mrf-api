@@ -244,6 +244,10 @@ def test_geo_native_query_is_closed_bounded_and_forces_exact_total():
     assert args.get("include_total") == "true"
     assert args.get("limit") == "50"
     assert args.get("state") == "IL"
+    no_total_args = geo._parse_geo_native_query(_native_query(limit="50", include_total="false"))
+    assert no_total_args.get("include_total") == "false"
+    zero_total_args = geo._parse_geo_native_query(_native_query(limit="50", include_total="0"))
+    assert zero_total_args.get("include_total") == "false"
     for document in (
         _native_query(limit="51"),
         _native_query(include_total="no"),
@@ -252,6 +256,35 @@ def test_geo_native_query_is_closed_bounded_and_forces_exact_total():
     ):
         with pytest.raises(CustomImportReadRequestError):
             geo._parse_geo_native_query(document)
+
+
+def test_geo_payload_enforces_nullable_total_when_include_total_is_false():
+    body = json.dumps(
+        {
+            "items": [{"npi": 1000000001, "address_key": "00000000-0000-0000-0000-000000000001"}],
+            "total_count": None,
+            "next_cursor": None,
+            "has_more": False,
+            "result_identity": ["npi", "address_key"],
+            "_custom_import_next_anchor": None,
+        }
+    ).encode()
+    payload = geo._geo_payload(body, 5, include_total=False)
+    assert payload["total_count"] is None
+    with pytest.raises(CustomImportReadUnavailableError):
+        geo._geo_payload(body, 5, include_total=True)
+    numeric_body = json.dumps(
+        {
+            "items": [{"npi": 1000000001, "address_key": "00000000-0000-0000-0000-000000000001"}],
+            "total_count": 1,
+            "next_cursor": None,
+            "has_more": False,
+            "result_identity": ["npi", "address_key"],
+            "_custom_import_next_anchor": None,
+        }
+    ).encode()
+    with pytest.raises(CustomImportReadUnavailableError):
+        geo._geo_payload(numeric_body, 5, include_total=False)
 
 
 @pytest.mark.asyncio

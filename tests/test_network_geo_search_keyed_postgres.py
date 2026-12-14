@@ -77,7 +77,9 @@ async def test_sparse_selected_edges_match_full_rows_with_missing_and_manual_add
     expected = await db.connection.fetch(
         f"SELECT {columns},{search._GEO} AS geo,a.canonical_network_ids,"
         "COALESCE(a.confidence_score,0)::smallint AS max_network_score,"
-        "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores "
+        "array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(a.canonical_network_ids)]) AS network_scores,"
+        "NULL::integer AS entity_type_code,NULL::integer[] AS primary_taxonomy_array,"
+        "false AS npi_exists,true AS zip5_valid "
         f"FROM {relation} a WHERE cardinality(a.canonical_network_ids)>0 ORDER BY a.location_key",
         *arguments,
     )
@@ -132,7 +134,7 @@ async def test_insert_accounting_rejects_missing_or_extra_rows(search_db, monkey
 
     async def change_insert(connection, table, layout):
         async def fetchrow(statement, *arguments):
-            columns = ",".join(search.compact_identifier(name) for name in search._COLUMNS)
+            columns = ",".join(search.compact_identifier(name) for name in search._STAGED_COLUMNS)
             selected = f"SELECT {columns} FROM expected"
             changed = selected + " WHERE FALSE" if fault == "missing" else selected + " UNION ALL " + selected
             assert selected in statement
