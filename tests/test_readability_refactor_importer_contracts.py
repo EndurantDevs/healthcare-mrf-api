@@ -276,7 +276,7 @@ async def test_attribute_streaming_flushes_large_batches_and_stops_test_sources(
     monkeypatch.setattr(attributes, "make_class", lambda *_args, **_kwargs: "stage")
     monkeypatch.setattr(attributes, "download_it_and_save", AsyncMock())
     monkeypatch.setattr(attributes, "_safe_unzip", AsyncMock())
-    monkeypatch.setattr(attributes.glob, "glob", lambda _pattern: ["/virtual/source.csv"])
+    monkeypatch.setattr(attributes.glob, "glob", lambda _pattern, **_kwargs: ["/virtual/source.csv"])
     monkeypatch.setattr(attributes, "async_open", lambda *_args, **_kwargs: _AsyncFile())
     flushed_batch_list = []
 
