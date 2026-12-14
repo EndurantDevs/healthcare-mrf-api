@@ -12,9 +12,23 @@ from process.network_stats_contract import (
     STATE_TABLE,
     SUMMARY_TABLE,
 )
+from process.provider_quality_parts.sql_helpers import _US_STATE_NAME_TO_CODE
 
 TAX_MAP_STAGE = "_stats_tax_map"
 DEFAULT_VERIFIED_ADDRESS_SCORE = DEFAULT_MIN_ADDRESS_SCORE
+US_JURISDICTION_STATE_CODES = tuple(sorted(set(_US_STATE_NAME_TO_CODE.values())))
+_CANONICAL_STATE_CASES_SQL = " ".join(
+    [
+        *(f"WHEN '{code}' THEN '{code}'" for code in US_JURISDICTION_STATE_CODES),
+        *(f"WHEN '{name}' THEN '{code}'" for name, code in sorted(_US_STATE_NAME_TO_CODE.items())),
+    ]
+)
+
+
+def canonical_us_state_code_sql(expr: str) -> str:
+    """Return SQL mapping U.S. state, DC, and inhabited territory codes or names to 2-letter codes."""
+    normalized = f"upper(btrim(COALESCE({expr}, '')))"
+    return f'CAST(CASE {normalized} {_CANONICAL_STATE_CASES_SQL} ELSE NULL END AS text) COLLATE "C"'
 
 
 def verified_address_score_predicate(
@@ -593,10 +607,7 @@ def office_stream_query_sql(geo_table: str, county_expr: str, county_join: str) 
             g.location_key COLLATE "C" AS location_key,
             COALESCE(g.npi, g.inferred_npi) AS effective_npi,
             g.address_key,
-            CASE
-                WHEN g.state_name IS NOT NULL AND upper(btrim(g.state_name)) ~ '^[A-Z0-9]{{2,8}}$'
-                THEN upper(btrim(g.state_name)) COLLATE "C"
-            END AS state_code,
+            {canonical_us_state_code_sql("g.state_name")} AS state_code,
             CASE
                 WHEN COALESCE(NULLIF(btrim(g.zip5), ''), left(COALESCE(btrim(g.postal_code), ''), 5)) ~ '^[0-9]{{5}}$'
                 THEN COALESCE(NULLIF(btrim(g.zip5), ''), left(COALESCE(btrim(g.postal_code), ''), 5)) COLLATE "C"
@@ -619,10 +630,7 @@ def office_stage_sql(schema_name: str, geo_table: str, county_expr: str, county_
             g.location_key COLLATE "C" AS location_key,
             COALESCE(g.npi, g.inferred_npi) AS effective_npi,
             g.address_key,
-            CASE
-                WHEN g.state_name IS NOT NULL AND upper(btrim(g.state_name)) ~ '^[A-Z0-9]{{2,8}}$'
-                THEN upper(btrim(g.state_name)) COLLATE "C"
-            END AS state_code,
+            {canonical_us_state_code_sql("g.state_name")} AS state_code,
             CASE
                 WHEN COALESCE(NULLIF(btrim(g.zip5), ''), left(COALESCE(btrim(g.postal_code), ''), 5)) ~ '^[0-9]{{5}}$'
                 THEN COALESCE(NULLIF(btrim(g.zip5), ''), left(COALESCE(btrim(g.postal_code), ''), 5)) COLLATE "C"
