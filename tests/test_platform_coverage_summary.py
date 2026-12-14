@@ -465,3 +465,36 @@ async def test_load_does_not_cache_pre_clear_row_after_concurrent_invalidation(m
     assert second == new_summary_by_field
     assert read_calls[0] == 2
     pcs.clear_platform_coverage_summary_cache()
+
+
+@pytest.mark.asyncio
+async def test_run_cli_uses_db_connect_and_disconnect(monkeypatch, capsys):
+    from db import connection as db_connection
+
+    events: list[str] = []
+    session = _FakeSession(available_relations=set(), rows_by_fragment=[])
+
+    class _FakeDatabase:
+        async def connect(self) -> None:
+            events.append("connect")
+
+        async def disconnect(self) -> None:
+            events.append("disconnect")
+
+        @contextlib.asynccontextmanager
+        async def session(self):
+            events.append("session")
+            yield session
+
+    async def fake_refresh(_session):
+        events.append("refresh")
+        return {"schema_version": 1, "materialized": True}
+
+    monkeypatch.setattr(db_connection, "db", _FakeDatabase())
+    monkeypatch.setattr(pcs, "refresh_platform_coverage_summary", fake_refresh)
+
+    await pcs._run_cli()
+
+    assert events == ["connect", "session", "refresh", "disconnect"]
+    assert session.commits == 1
+    assert json.loads(capsys.readouterr().out) == {"materialized": True, "schema_version": 1}
