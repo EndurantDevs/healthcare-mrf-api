@@ -498,3 +498,28 @@ async def test_run_cli_uses_db_connect_and_disconnect(monkeypatch, capsys):
     assert events == ["connect", "session", "refresh", "disconnect"]
     assert session.commits == 1
     assert json.loads(capsys.readouterr().out) == {"materialized": True, "schema_version": 1}
+
+
+def test_canonical_us_state_code_sql_normalizes_states():
+    from process.network_stats_sql import (
+        US_JURISDICTION_STATE_CODES,
+        canonical_us_state_code_sql,
+        office_stage_sql,
+        office_stream_query_sql,
+    )
+
+    assert len(US_JURISDICTION_STATE_CODES) == 56
+    assert {"ME", "DC", "PR", "VI", "GU", "MP", "AS"}.issubset(set(US_JURISDICTION_STATE_CODES))
+    assert not {"AA", "AE", "AP"} & set(US_JURISDICTION_STATE_CODES)
+
+    sql_expr = canonical_us_state_code_sql("g.state_name")
+    assert "WHEN 'MAINE' THEN 'ME'" in sql_expr
+    assert "WHEN 'PUERTO RICO' THEN 'PR'" in sql_expr
+    assert "WHEN 'AP'" not in sql_expr
+    assert "WHEN 'AE'" not in sql_expr
+    assert "WHEN 'AA'" not in sql_expr
+
+    stream_sql = office_stream_query_sql('"mrf"."geo"', "NULL::text", "")
+    stage_sql = office_stage_sql("net_cand", '"mrf"."geo"', "NULL::text", "")
+    assert sql_expr in stream_sql
+    assert sql_expr in stage_sql

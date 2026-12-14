@@ -18,6 +18,7 @@ from sqlalchemy import text
 
 from api.serving_epochs import get_serving_epochs
 from db.registry_schema import registry_schema
+from process.network_stats_sql import canonical_us_state_code_sql
 
 PLATFORM_COVERAGE_SUMMARY_TABLE = "platform_coverage_summary"
 PLATFORM_COVERAGE_SUMMARY_KEY = "current"
@@ -175,9 +176,10 @@ async def _populate_network_stats_metrics(
                 stats_row.get("network_provider_locations_count") or 0
             )
     if await _can_select(session, candidate_schema, "network_stats_state"):
+        state_code_expr = canonical_us_state_code_sql("state_code")
         state_row = await _safe_fetch_one(
             session,
-            "SELECT count(DISTINCT state_code)::bigint AS states_covered_count "
+            f"SELECT count(DISTINCT {state_code_expr})::bigint AS states_covered_count "
             f"FROM ONLY {_qualified(candidate_schema, 'network_stats_state')}",
         )
         if state_row is not None:
