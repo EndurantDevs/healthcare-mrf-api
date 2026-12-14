@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from sanic import Blueprint, response
 from sqlalchemy import func, select, text
 
+from api.control_auth import require_registry_auth
 from db.models import (
     ImportHistory,
     Issuer,
@@ -241,3 +242,28 @@ async def coverage_statistics(request):
         )
 
     return response.json(coverage_by_field)
+
+
+@blueprint.get("/platform/summary", name="coverage.platform_summary")
+async def platform_coverage_summary(request):
+    """Return the precomputed platform-wide coverage summary across serving domains."""
+
+    from process.platform_coverage_summary import load_platform_coverage_summary
+
+    session = _get_session(request)
+    summary = await load_platform_coverage_summary(session)
+    max_age = 60 if summary.get("materialized") is True else 15
+    return response.json(summary, headers={"Cache-Control": f"public, max-age={max_age}"})
+
+
+@blueprint.post("/platform/summary/refresh", name="coverage.platform_summary_refresh")
+async def refresh_platform_coverage_summary_endpoint(request):
+    """Recompute and persist the materialized platform-wide coverage summary."""
+
+    require_registry_auth(request)
+    from process.platform_coverage_summary import refresh_platform_coverage_summary
+
+    session = _get_session(request)
+    summary = await refresh_platform_coverage_summary(session)
+    await session.commit()
+    return response.json(summary, status=201, headers={"Cache-Control": "private, no-store"})
