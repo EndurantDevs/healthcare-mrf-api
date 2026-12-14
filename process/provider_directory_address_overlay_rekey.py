@@ -16,6 +16,12 @@ from process import provider_directory_address_overlay_archive as overlay_archiv
 from process import provider_directory_generic_source_policy as source_policy
 from process.ext import address_batch_stage as batches
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE, ADDRESS_FORMAT_VERSION
+from process.provider_directory_address_overlay_collapse import (
+    OVERLAY_MEMBER_COLUMN,
+    REKEY_CONTENT_KEY_COLUMNS,
+    member_array_sql,
+    member_resource_id_sql,
+)
 from process.provider_directory_address_overlay_components import (
     ADDRESS_OVERLAY_COMPONENTS,
     address_overlay_archive_coordinate_predicate,
@@ -36,7 +42,7 @@ _OVERLAY_COLUMNS = (
     "state_name, state_code, postal_code, country_code, telephone_number, "
     "fax_number, phone_number, fax_number_digits, lat, long, formatted_address, "
     "formatted_address_version, formatted_address_source, address_precision, "
-    "source_updated_at, published_at"
+    "source_updated_at, published_at, member_record_ids"
 )
 
 
@@ -170,36 +176,33 @@ def _rekey_archive_expressions(archive_refs: tuple[str, str] | None) -> tuple[st
     return archive_join_sql, lat_expr, long_expr, "archive.premise_key"
 
 
-def rekey_stage_insert_sql(
-    fhir: Any,
-    schema: str,
-    stage_ref: str,
+def _rekey_collapsed_select_sql(
     target_ref: str,
     *,
-    batch_relation: str | None,
-    archive_refs: tuple[str, str] | None,
+    batch_join_sql: str,
+    address_key_expr: str,
+    state_code_expr: str,
+    country_input: str,
+    formatted_address_expr: str,
 ) -> str:
-    """Build the single-pass INSERT rekeying incumbent overlay rows into a clean stage."""
-    state_input = "COALESCE(NULLIF(overlay.state_name, ''), overlay.state_code)"
-    country_input = fhir._country_restore_default_us_sql("overlay.country_code")
-    batch_join_sql, address_key_expr, state_code_expr, formatted_address_expr = _rekey_batch_expressions(
-        fhir,
-        fhir._q(schema),
-        state_input,
-        country_input,
-        batch_relation,
-    )
-    archive_join_sql, lat_expr, long_expr, premise_expr = _rekey_archive_expressions(archive_refs)
+    """Rekey raw overlay rows and collapse identical content rows with deduplicated member IDs."""
+    member_res_expr = member_resource_id_sql("rekeyed", "member.member_record_id")
+    group_by_sql = ", ".join(f"rekeyed.{col}" for col in REKEY_CONTENT_KEY_COLUMNS)
     return (
-        f"INSERT INTO {stage_ref} ({_OVERLAY_COLUMNS}) "
-        "SELECT stage_row.source_record_id, stage_row.source_id, stage_row.last_seen_run_id, "
-        "stage_row.resource_type, stage_row.resource_id, stage_row.npi, stage_row.address_key, "
-        f"{premise_expr}, stage_row.first_line, stage_row.second_line, stage_row.city_name, "
-        "stage_row.state_name, stage_row.state_code, stage_row.postal_code, stage_row.country_code, "
-        "stage_row.telephone_number, stage_row.fax_number, stage_row.phone_number, "
-        f"stage_row.fax_number_digits, {lat_expr}, {long_expr}, stage_row.formatted_address, "
-        "stage_row.formatted_address_version, stage_row.formatted_address_source, "
-        "stage_row.address_precision, stage_row.source_updated_at, stage_row.published_at "
+        "SELECT MIN(member.member_record_id)::varchar AS source_record_id, "
+        "rekeyed.source_id, rekeyed.last_seen_run_id, rekeyed.resource_type, "
+        f"(MIN(ARRAY[member.member_record_id, {member_res_expr}]))[2]::varchar AS resource_id, "
+        "rekeyed.npi, rekeyed.address_key, rekeyed.first_line, rekeyed.second_line, "
+        "rekeyed.city_name, rekeyed.state_name, rekeyed.state_code, rekeyed.postal_code, "
+        "rekeyed.country_code, rekeyed.telephone_number, rekeyed.fax_number, "
+        "rekeyed.phone_number, rekeyed.fax_number_digits, rekeyed.lat, rekeyed.long, "
+        "rekeyed.formatted_address, rekeyed.formatted_address_version, "
+        "rekeyed.formatted_address_source, rekeyed.address_precision, "
+        "MAX(rekeyed.source_updated_at) AS source_updated_at, "
+        "MAX(rekeyed.published_at) AS published_at, "
+        "CASE WHEN COUNT(DISTINCT member.member_record_id) > 1 "
+        "THEN ARRAY_AGG(DISTINCT member.member_record_id ORDER BY member.member_record_id)::varchar[] "
+        f"ELSE NULL::varchar[] END AS {OVERLAY_MEMBER_COLUMN} "
         "FROM ("
         "SELECT overlay.source_record_id, overlay.source_id, overlay.last_seen_run_id, "
         "overlay.resource_type, overlay.resource_id, overlay.npi, "
@@ -212,9 +215,55 @@ def rekey_stage_insert_sql(
         f"{formatted_address_expr} AS formatted_address, "
         f"{ADDRESS_FORMAT_VERSION}::smallint AS formatted_address_version, "
         f"'{ADDRESS_FORMAT_SOURCE}'::varchar AS formatted_address_source, "
-        "overlay.address_precision, overlay.source_updated_at, overlay.published_at "
+        f"overlay.address_precision, overlay.source_updated_at, overlay.published_at, overlay.{OVERLAY_MEMBER_COLUMN} "
         f"FROM {target_ref} AS overlay {batch_join_sql}"
-        f") AS stage_row {archive_join_sql} "
+        ") AS rekeyed "
+        f"CROSS JOIN LATERAL unnest({member_array_sql('rekeyed')}) AS member(member_record_id) "
+        "WHERE rekeyed.address_key IS NOT NULL "
+        f"GROUP BY {group_by_sql}"
+    )
+
+
+def rekey_stage_insert_sql(
+    fhir: Any,
+    schema: str,
+    stage_ref: str,
+    target_ref: str,
+    *,
+    batch_relation: str | None,
+    archive_refs: tuple[str, str] | None,
+) -> str:
+    """Build the single-pass INSERT rekeying and collapsing incumbent overlay rows into a clean stage."""
+    state_input = "COALESCE(NULLIF(overlay.state_name, ''), overlay.state_code)"
+    country_input = fhir._country_restore_default_us_sql("overlay.country_code")
+    batch_join_sql, address_key_expr, state_code_expr, formatted_address_expr = _rekey_batch_expressions(
+        fhir,
+        fhir._q(schema),
+        state_input,
+        country_input,
+        batch_relation,
+    )
+    archive_join_sql, lat_expr, long_expr, premise_expr = _rekey_archive_expressions(archive_refs)
+    collapsed_select_sql = _rekey_collapsed_select_sql(
+        target_ref,
+        batch_join_sql=batch_join_sql,
+        address_key_expr=address_key_expr,
+        state_code_expr=state_code_expr,
+        country_input=country_input,
+        formatted_address_expr=formatted_address_expr,
+    )
+    return (
+        f"INSERT INTO {stage_ref} ({_OVERLAY_COLUMNS}) "
+        "SELECT stage_row.source_record_id, stage_row.source_id, stage_row.last_seen_run_id, "
+        "stage_row.resource_type, stage_row.resource_id, stage_row.npi, stage_row.address_key, "
+        f"{premise_expr}, stage_row.first_line, stage_row.second_line, stage_row.city_name, "
+        "stage_row.state_name, stage_row.state_code, stage_row.postal_code, stage_row.country_code, "
+        "stage_row.telephone_number, stage_row.fax_number, stage_row.phone_number, "
+        f"stage_row.fax_number_digits, {lat_expr}, {long_expr}, stage_row.formatted_address, "
+        "stage_row.formatted_address_version, stage_row.formatted_address_source, "
+        "stage_row.address_precision, stage_row.source_updated_at, stage_row.published_at, "
+        f"stage_row.{OVERLAY_MEMBER_COLUMN} "
+        f"FROM ({collapsed_select_sql}) AS stage_row {archive_join_sql} "
         "WHERE stage_row.address_key IS NOT NULL;"
     )
 

@@ -141,6 +141,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261213020000_replay_address_canon_v7_and_evidence_alias_rules",
     "20261213030000_preserve_compound_suite_display",
     "20261214010000_platform_coverage_summary",
+    "20261214140000_provider_directory_address_overlay_member_ids",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

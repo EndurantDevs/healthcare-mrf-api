@@ -195,6 +195,7 @@ _HOSPITAL_UPGRADE_REVISIONS = (
     "20261213020000_replay_address_canon_v7_and_evidence_alias_rules",
     "20261213030000_preserve_compound_suite_display",
     "20261214010000_platform_coverage_summary",
+    "20261214140000_provider_directory_address_overlay_member_ids",
 )
 _SERVICE_NETWORK_UPGRADE_REVISIONS = (
     "20260914100000_entity_address_result_generation",

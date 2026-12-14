@@ -10482,7 +10482,7 @@ def test_address_corroboration_sql_links_overlay_roles():
     assert "overlay.resource_type::varchar AS resource_type" in sql
     assert "overlay.resource_type IN ('PractitionerRole', 'OrganizationAffiliation')" in sql
     assert "AND overlay.resource_type IN ('PractitionerRole', 'OrganizationAffiliation')" in sql
-    assert "split_part(overlay.source_record_id, ':', 5)" in sql
+    assert "split_part(member.source_record_id, ':', 5)" in sql
     assert 'JOIN "mrf"."provider_directory_practitioner" practitioner' in sql
     assert (
         "practitioner.resource_id = NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '')" in sql

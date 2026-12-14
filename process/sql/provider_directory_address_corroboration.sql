@@ -1,13 +1,20 @@
     CREATE OR REPLACE VIEW {{VIEW_REF}} AS
     WITH address_candidates AS (
         SELECT
-            overlay.source_record_id::varchar AS source_record_id,
+            member.source_record_id::varchar AS source_record_id,
             overlay.source_id::varchar AS source_id,
             overlay.resource_type::varchar AS resource_type,
-            overlay.resource_id::varchar AS resource_id,
+            CASE
+                WHEN member.source_record_id = overlay.source_record_id
+                    THEN overlay.resource_id
+                ELSE COALESCE(
+                    NULLIF(split_part(member.source_record_id, ':', 4), ''),
+                    overlay.resource_id
+                )
+            END::varchar AS resource_id,
             CASE
                 WHEN overlay.resource_type IN ('PractitionerRole', 'OrganizationAffiliation')
-                    THEN NULLIF(split_part(overlay.source_record_id, ':', 5), '')
+                    THEN NULLIF(split_part(member.source_record_id, ':', 5), '')
                 ELSE NULL::varchar
             END AS location_resource_id,
             overlay.npi::bigint AS npi,
@@ -22,6 +29,7 @@
             overlay.fax_number_digits::varchar AS fax_number_digits,
             overlay.source_updated_at AS source_updated_at
           FROM {{ADDRESS_OVERLAY_REF}} overlay
+         CROSS JOIN LATERAL unnest({{OVERLAY_MEMBER_ARRAY_SQL}}) AS member(source_record_id)
          WHERE overlay.npi IS NOT NULL
            AND overlay.address_key IS NOT NULL
            AND overlay.resource_type IN ('PractitionerRole', 'OrganizationAffiliation')
@@ -70,7 +78,7 @@
             (practitioner.active IS DISTINCT FROM false) AS provider_directory_active_provider,
             (loc.resource_id IS NULL OR loc.status IS NULL OR lower(loc.status) <> 'inactive') AS provider_directory_active_location,
             GREATEST(
-                COALESCE(e.source_updated_at, TIMESTAMP 'epoch'),
+                COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at, TIMESTAMP 'epoch'),
                 COALESCE(role.observed_at, TIMESTAMP 'epoch'),
                 COALESCE(practitioner.observed_at, TIMESTAMP 'epoch'),
                 COALESCE(loc.observed_at, TIMESTAMP 'epoch')
@@ -204,7 +212,7 @@
             (organization.active IS DISTINCT FROM false) AS provider_directory_active_provider,
             (loc.resource_id IS NULL OR loc.status IS NULL OR lower(loc.status) <> 'inactive') AS provider_directory_active_location,
             GREATEST(
-                COALESCE(e.source_updated_at, TIMESTAMP 'epoch'),
+                COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at, TIMESTAMP 'epoch'),
                 COALESCE(affiliation.observed_at, TIMESTAMP 'epoch'),
                 COALESCE(organization.observed_at, TIMESTAMP 'epoch'),
                 COALESCE(loc.observed_at, TIMESTAMP 'epoch')

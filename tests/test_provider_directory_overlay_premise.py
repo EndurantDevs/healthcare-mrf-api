@@ -16,7 +16,9 @@ directory = importlib.import_module("process.provider_directory_fhir")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", [(), ("lat",), ("formatted_address_source",), ("premise_key",)])
+@pytest.mark.parametrize(
+    "missing", [(), ("lat",), ("formatted_address_source",), ("premise_key",), ("member_record_ids",)]
+)
 async def test_overlay_ensure_emits_only_missing_column_groups(monkeypatch, missing):
     """A complete serving table needs no DDL; older columns retain their compatibility updates."""
     columns = set(directory._provider_directory_address_overlay_columns()) - set(missing)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from process.provider_directory_address_overlay_collapse import collapse_component_select_sql
 from process.provider_directory_location_fallback import overlay_location_ref_context
 
 ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES = {
@@ -25,7 +26,7 @@ ADDRESS_OVERLAY_DUPLICATE_ORDER = "source_updated_at DESC NULLS LAST, published_
 
 
 def address_overlay_component_select_sql(template: str, context: dict[str, str]) -> str:
-    """Share the exact component input between physical inserts and virtual projection."""
+    """Share the exact collapsed component input between physical inserts and virtual projection."""
     prefix = "INSERT INTO {stage_ref} ({columns})"
     statement = template.strip()
     if not statement.startswith(prefix):
@@ -35,7 +36,8 @@ def address_overlay_component_select_sql(template: str, context: dict[str, str])
         if "healthcare_service_table" in context
         else context
     )
-    return statement[len(prefix) :].strip().removesuffix(";").format(**render_context)
+    raw_select_sql = statement[len(prefix) :].strip().removesuffix(";").format(**render_context)
+    return collapse_component_select_sql(raw_select_sql, ADDRESS_OVERLAY_DUPLICATE_ORDER)
 
 
 def address_overlay_existing_select_sql(target_ref: str, columns: str, refresh_filter: str) -> str:

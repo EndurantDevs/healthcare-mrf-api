@@ -152,6 +152,7 @@ from api.provider_directory_dataset_sql import (
     geo_evidence_by_candidate,
     location_status_query,
     named_source_data_sql,
+    prune_editions_for_fhir_ids,
     prune_editions_for_overlay_npis,
     prune_editions_for_record_ids,
 )
@@ -163,6 +164,18 @@ from api.provider_directory_dataset_sql import (
 )
 from api.provider_directory_dataset_sql import (
     provider_directory_network_resolution_sql as _provider_directory_network_resolution_sql,
+)
+from api.provider_directory_overlay_members import (
+    OverlayQuerySpec,
+    StatusQueryRunner,
+    build_provider_directory_overlay_query_sql,
+    collect_fhir_record_ids,
+    execute_geo_evidence_with_fallback,
+    expand_member_record_ids,
+    expand_record_id_list,
+    fetch_location_statuses_with_fallback,
+    has_cached_overlay_member_column,
+    mark_overlay_member_column_absent,
 )
 from api.provider_geo_cursor import carried_cursor_total
 from api.provider_geo_cursor import decode_nearby_cursor as _decode_nearby_cursor
@@ -234,7 +247,7 @@ from api.provider_list_sql import (
     _sql_with_ctes,
     _sql_with_prefix_ctes,
 )
-from api.provider_office_status import MIN_BATCH_ROLES, read_office_statuses
+from api.provider_office_status import MIN_BATCH_ROLES, collect_status_members, read_office_statuses
 from api.provider_profile import (
     _without_uncounted_postal_addresses,
     compose_provider_profile,
@@ -3880,6 +3893,7 @@ async def _attach_provider_directory_source_details(
     role_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]] = {}
     affiliation_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]] = {}
     if include_role_evidence:
+        await _expand_overlay_member_record_ids(addresses, session=session)
         role_key_list = _provider_directory_role_keys_from_addresses(addresses)
         role_evidence_map = await _fetch_provider_directory_role_evidence_map(
             role_key_list,
@@ -6313,13 +6327,14 @@ def _match_candidate_column_sql(address_table_sql: str) -> dict[str, str]:
     }
 
 
-def _current_provider_directory_geo_evidence_sql() -> str:
+def _current_provider_directory_geo_evidence_sql(*, has_member_record_ids: bool = True) -> str:
     """Return exact current-overlay provenance for bounded geo candidates."""
     return current_geo_evidence_sql(
         _schema_cache_key("provider_directory_source"),
         _schema_cache_key("provider_directory_endpoint_dataset"),
         _schema_cache_key("provider_directory_dataset_resource"),
         _schema_cache_key("provider_directory_address_overlay"),
+        has_member_record_ids=has_member_record_ids,
     )
 
 
@@ -7192,6 +7207,8 @@ async def _attach_match_candidate_source_details(
     )
     if not (params.get("include_sources") or params.get("include_evidence")):
         return
+    if params.get("include_evidence") and (params.get("lat") is None or params.get("long") is None):
+        await _expand_overlay_member_record_ids(rows, session=session)
     await _attach_selected_address_source_details(
         rows,
         include_sources=bool(params.get("include_sources")),
@@ -7272,10 +7289,15 @@ async def _attach_geo_candidate_record_ids(
     )
     if editions is None:
         return
-    evidence_result = await _execute_stmt(
-        text(named_source_data_sql(_current_provider_directory_geo_evidence_sql(), schema, editions)),
+    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
+    evidence_result = await execute_geo_evidence_with_fallback(
+        execute_stmt=_execute_stmt,
+        build_geo_sql=_current_provider_directory_geo_evidence_sql,
+        schema=schema,
+        overlay_cache_key=overlay_cache_key,
+        editions=editions,
+        params_by_name={"candidate_npis": candidate_npis, "candidate_address_keys": candidate_keys},
         session=database_session,
-        params={"candidate_npis": candidate_npis, "candidate_address_keys": candidate_keys},
     )
     evidence_by_candidate = geo_evidence_by_candidate(evidence_result)
     for candidate_row in candidate_row_list:
@@ -12843,68 +12865,6 @@ def _overlay_location_status_sql() -> str:
     )
 
 
-# Keep the resource lookup tied to each overlay key so named dataset unions cannot scan history.
-_PROVIDER_DIRECTORY_OVERLAY_QUERY_TEMPLATE = """
-        WITH {current_dataset_ctes_sql}, matched_overlays AS MATERIALIZED (
-            SELECT overlay.* FROM {overlay_table_sql} AS overlay
-             WHERE overlay.npi = ANY(:npis)
-               AND (CAST(:address_key AS uuid) IS NULL
-                   OR overlay.address_key = CAST(:address_key AS uuid))
-               {premise_filter}
-        ), visible_overlay AS MATERIALIZED (
-            SELECT overlay.*, source.canonical_api_base, current_resource.payload_json
-              FROM matched_overlays AS overlay
-              JOIN {schema}.provider_directory_source AS source ON source.source_id = overlay.source_id
-              JOIN current_datasets AS dataset
-                ON dataset.endpoint_id = source.endpoint_id AND dataset.run_id = overlay.last_seen_run_id{unified_watermark_filter}
-              JOIN LATERAL (
-                  SELECT CASE
-                             WHEN overlay.resource_type = 'PractitionerRole' THEN resource.payload_json::jsonb
-                             ELSE NULL::jsonb
-                         END AS payload_json
-                    FROM {schema}.provider_directory_dataset_resource AS resource
-                   WHERE resource.dataset_id = dataset.dataset_id
-                     AND resource.resource_type = overlay.resource_type
-                     AND resource.resource_id = overlay.resource_id
-                   OFFSET 0
-              ) AS current_resource ON true
-        )
-        SELECT
-            npi,
-            'practice'::varchar AS type,
-            first_line,
-            second_line,
-            city_name,
-            state_name,
-            state_code,
-            postal_code,
-            country_code,
-            telephone_number,
-            fax_number,
-            phone_number,
-            fax_number_digits,
-            {formatted_address_select},
-            {lat_select},
-            {long_select},
-            address_key,
-            {premise_select},
-            address_precision,
-            ARRAY['provider_directory_fhir']::varchar[] AS address_sources,
-            ARRAY_AGG(overlay.source_record_id ORDER BY overlay.source_record_id)::varchar[] AS source_record_ids,
-            COUNT(DISTINCT overlay.source_id)::integer AS source_count,
-            COUNT(DISTINCT COALESCE(NULLIF(overlay.canonical_api_base, ''), overlay.source_id))::integer AS independent_source_count,
-            (COUNT(DISTINCT COALESCE(NULLIF(overlay.canonical_api_base, ''), overlay.source_id)) > 1)::boolean AS multi_source_confirmed,
-            {location_status_select} AS location_status,
-            MAX(source_updated_at) AS updated_at
-          FROM visible_overlay AS overlay
-      GROUP BY
-            npi, first_line, second_line, city_name, state_name, state_code,
-            postal_code, country_code, telephone_number, fax_number, phone_number,
-            fax_number_digits, address_key, address_precision{coordinate_group_by}{premise_group_by}
-      ORDER BY first_line NULLS LAST, city_name NULLS LAST, address_key;
-"""
-
-
 async def _should_exclude_superseded_overlay_datasets(*, session: Any = None) -> bool:
     """Fence live overlay rows behind the unified address watermark when serving unified rows."""
     if not _is_unified_address_serving_requested():
@@ -12926,29 +12886,50 @@ def _provider_directory_overlay_query_sql(
     """Build the current-resource provider-directory address overlay query."""
     lat_select, long_select, coordinate_group_by = _overlay_coordinate_sql(overlay_columns)
     premise_select, premise_filter, premise_group_by = _overlay_premise_key_sql(overlay_columns)
-    overlay_table_sql = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
     schema = _runtime_db_schema()
-    return named_source_data_sql(
-        _PROVIDER_DIRECTORY_OVERLAY_QUERY_TEMPLATE.format(
+    return build_provider_directory_overlay_query_sql(
+        OverlayQuerySpec(
             schema=schema,
-            current_dataset_ctes_sql=directory_current_dataset_ctes_sql(schema),
-            overlay_table_sql=overlay_table_sql,
+            overlay_table_sql=_schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
+            editions=editions,
+            premise_select=premise_select,
             premise_filter=premise_filter,
+            premise_group_by=premise_group_by,
+            lat_select=lat_select,
+            long_select=long_select,
+            coordinate_group_by=coordinate_group_by,
+            formatted_address_select=_overlay_formatted_address_sql(overlay_columns),
             unified_watermark_filter=_overlay_unified_watermark_filter_sql(
                 schema,
                 exclude_superseded_by_unified=exclude_superseded_by_unified,
             ),
-            formatted_address_select=_overlay_formatted_address_sql(overlay_columns),
-            lat_select=lat_select,
-            long_select=long_select,
-            premise_select=premise_select,
-            location_status_select=_overlay_location_status_sql(),
-            coordinate_group_by=coordinate_group_by,
-            premise_group_by=premise_group_by,
         ),
-        schema,
-        editions,
-        plan_scalars=False,
+        overlay_columns,
+    )
+
+
+async def _expand_overlay_member_record_ids(addresses: Sequence[Any], *, session: Any = None) -> None:
+    """Expand collapsed representative source_record_ids to current-dataset members."""
+    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
+    has_member_column = has_cached_overlay_member_column(overlay_cache_key, session)
+    fhir_ids = collect_fhir_record_ids(addresses) if has_member_column else []
+    if not fhir_ids:
+        return
+    schema = _runtime_db_schema()
+    editions = (
+        prune_editions_for_fhir_ids(await _named_directory_editions(session, schema), fhir_ids)
+        if session is not None
+        else ()
+    )
+    await expand_member_record_ids(
+        addresses,
+        execute_stmt=_execute_stmt,
+        overlay_table_sql=overlay_cache_key,
+        schema=schema,
+        editions=editions,
+        session=session,
+        has_member_column=has_member_column,
+        on_missing_column=lambda: mark_overlay_member_column_absent(overlay_cache_key, session),
     )
 
 
@@ -13016,8 +12997,19 @@ async def _fetch_provider_directory_address_overlay(
     ).get(int(npi), [])
 
 
-def _location_status_query(schema: str, overlay_table_sql: str, editions=()) -> Any:
-    return location_status_query(schema, overlay_table_sql, editions)
+def _location_status_query(
+    schema: str,
+    overlay_table_sql: str,
+    editions=(),
+    *,
+    has_member_record_ids: bool = True,
+) -> Any:
+    return location_status_query(
+        schema,
+        overlay_table_sql,
+        editions,
+        has_member_record_ids=has_member_record_ids,
+    )
 
 
 async def _fetch_location_status_by_record_id(
@@ -13040,20 +13032,24 @@ async def _fetch_location_status_by_record_id(
         return {}
     try:
         overlay_table_sql = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-        use_passed_session = use_request_session and session is not None
-        async with (
-            provider_directory_read_snapshot(db, session, reuse=use_passed_session) as status_session,
-            provider_read_savepoint(status_session)
-            if use_passed_session or (getattr(status_session, "info", {}).get("api_reader_verified") is True)
-            else contextlib.nullcontext(),
-        ):
-            editions = prune_editions_for_record_ids(
-                await _named_directory_editions(status_session, _runtime_db_schema()), normalized_record_ids
-            )
-            status_query = _location_status_query(_runtime_db_schema(), overlay_table_sql, editions=editions)
-            return await read_office_statuses(
-                _execute_stmt, status_session, status_query, normalized_record_ids, offices
-            )
+        runner = StatusQueryRunner(
+            database=db,
+            execute_stmt=_execute_stmt,
+            resolve_editions=_named_directory_editions,
+            prune_editions=prune_editions_for_record_ids,
+            build_status_query=_location_status_query,
+            read_snapshot=provider_directory_read_snapshot,
+            read_savepoint=provider_read_savepoint,
+        )
+        return await fetch_location_statuses_with_fallback(
+            runner,
+            schema=_runtime_db_schema(),
+            overlay_table_sql=overlay_table_sql,
+            normalized_record_ids=normalized_record_ids,
+            offices=offices,
+            session=session,
+            use_request_session=use_request_session,
+        )
     except sanic.exceptions.ServiceUnavailable:
         raise
     except Exception as exc:
@@ -13103,22 +13099,25 @@ async def _apply_location_statuses(
     can_group = (
         len(source_record_ids) >= MIN_BATCH_ROLES and not fail_closed and current_network_address_scope() is None
     )
-    status_by_record_id = (
-        await _fetch_location_status_by_record_id(
-            source_record_ids,
-            session=session,
-            use_request_session=use_request_session,
-            fail_closed=fail_closed,
-            **({"offices": addresses} if can_group else {}),
+    members_by_representative: dict[str, list[str]] = {}
+    with collect_status_members(members_by_representative):
+        status_by_record_id = (
+            await _fetch_location_status_by_record_id(
+                source_record_ids,
+                session=session,
+                use_request_session=use_request_session,
+                fail_closed=fail_closed,
+                **({"offices": addresses} if can_group else {}),
+            )
+            if source_record_ids
+            else {}
         )
-        if source_record_ids
-        else {}
-    )
     for address in addresses:
         if not isinstance(address, dict):
             continue
+        effective_record_ids = expand_record_id_list(address.get("source_record_ids"), members_by_representative)
         directory_status = _location_status_from_source_records(
-            address.get("source_record_ids"),
+            effective_record_ids,
             status_by_record_id,
         )
         raw_sources = address.get("address_sources") or []
