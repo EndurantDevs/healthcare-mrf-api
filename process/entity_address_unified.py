@@ -20,12 +20,6 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateColumn
 
 from api import ptg2_geo_projection as geo_projection
-from api.ptg2_geo_policy import (
-    provider_address_identity_coherence_sql,
-    provider_address_identity_reference_joins_sql,
-    provider_address_point_coherence_sql,
-    provider_address_point_reference_join_sql,
-)
 from db.models import (
     EntityAddressEvidence,
     EntityAddressMedicationBridge,
@@ -44,6 +38,7 @@ from process import entity_address_archive_fill as archive_fill
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_cutover_blockers as cutover_blockers
+from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_partial_projection as partial_projection
 from process import entity_address_preparation_admission as preparation_admission
 from process import entity_address_prepared_doctors as prepared_doctors
@@ -5212,78 +5207,6 @@ def _coordinate_missing_or_invalid_sql(alias: str) -> str:
     )
 
 
-def _geo_projection_reference_sql(db_schema: str, *, dependency_bindings=None) -> tuple[str, str, str]:
-    """Build the exact legacy identity predicate and point join for projection."""
-
-    identity_joins_sql = provider_address_identity_reference_joins_sql(
-        "target",
-        schema_name=db_schema,
-        geo_zip_alias="projection_geo_zip",
-        zip_state_alias="projection_zip_state",
-        dependency_bindings=dependency_bindings,
-    )
-    identity_predicate_sql = provider_address_identity_coherence_sql(
-        "target",
-        schema_name=db_schema,
-        use_projection=False,
-        reference_aliases=("projection_geo_zip", "projection_zip_state"),
-    )
-    point_join_sql = provider_address_point_reference_join_sql(
-        "target",
-        zcta_alias="projection_zcta",
-        schema_name=db_schema,
-        dependency_bindings=dependency_bindings,
-    )
-    point_predicate_sql = provider_address_point_coherence_sql(
-        "target",
-        use_projection=False,
-        zcta_alias="projection_zcta",
-    )
-    return identity_joins_sql, identity_predicate_sql, f"LEFT {point_join_sql} AND {point_predicate_sql}"
-
-
-def _geo_projection_filter_sql(*, force: bool) -> str:
-    """Select every row for reused stages, otherwise only stale projections."""
-
-    valid_source_ids = ", ".join(str(source_id) for source_id in geo_projection.GEO_EVIDENCE_SOURCE_IDS)
-    return (
-        "TRUE"
-        if force
-        else f"""(
-                target.geo_assurance_version = {geo_projection.GEO_ASSURANCE_VERSION}
-            AND target.geo_evidence_source_id IN ({valid_source_ids})
-            AND target.geo_identity_coherent IS NOT NULL
-            AND target.geo_point_coherent IS NOT NULL
-         ) IS NOT TRUE"""
-    )
-
-
-def _geo_projection_targets_cte_sql(db_schema: str, stage_table: str, *, force: bool, dependency_bindings) -> str:
-    """Read each selected stage row once with its spatial coherence and stored projection."""
-
-    identity_joins_sql, identity_predicate_sql, point_join_sql = _geo_projection_reference_sql(
-        db_schema, dependency_bindings=dependency_bindings
-    )
-    return f"""projection_targets AS MATERIALIZED (
-        SELECT
-            target.location_key,
-            target.npi,
-            target.address_key,
-            target.premise_key,
-            target.address_source_mask,
-            target.geo_evidence_source_id AS stored_evidence_source_id,
-            target.geo_identity_coherent AS stored_identity_coherent,
-            target.geo_point_coherent AS stored_point_coherent,
-            target.geo_assurance_version AS stored_assurance_version,
-            COALESCE({identity_predicate_sql}, FALSE) AS geo_identity_coherent,
-            (projection_zcta.zcta5ce IS NOT NULL) AS geo_point_coherent
-          FROM {db_schema}.{stage_table} AS target
-          {identity_joins_sql}
-          {point_join_sql}
-         WHERE {_geo_projection_filter_sql(force=force)}
-    )"""
-
-
 def _materialize_geo_assurance_sql(
     db_schema: str,
     stage_table: str,
@@ -5303,7 +5226,7 @@ def _materialize_geo_assurance_sql(
             "(target.address_source_mask & 4) <> 0 AND (evidence.source_bits & 4) <> 0 AND anchor.npi IS NOT NULL"
         ),
     )
-    targets_cte_sql = _geo_projection_targets_cte_sql(
+    targets_cte_sql = geo_rewrite.projection_targets_cte_sql(
         db_schema, stage_table, force=force, dependency_bindings=dependency_bindings
     )
     evidence_ctes_sql = geo_projection.projection_evidence_ctes_sql(
@@ -5345,16 +5268,44 @@ def _apply_geo_assurance_changes_sql(db_schema: str, stage_table: str) -> str:
     """
 
 
-async def _apply_geo_assurance_projection(db_schema: str, stage_table: str, **options) -> int:
-    """Classify the stage in parallel, update the rows that differ and return how many did."""
+async def _can_rewrite_locked_geo_stage(db_schema, stage_table, context) -> bool:
+    """Stabilize a fresh stage before classification, leaving managed preparations unchanged."""
+    if (
+        not geo_rewrite.is_fresh_stage(stage_table, context)
+        or candidate_preparation.current() is not None
+        or preparation_admission._ADMISSION.get() is not None
+        or preparation_admission.ordinary_preparation.current() is not None
+    ):
+        return False
+    schema = _validate_schema_name(db_schema)
+    await db.status(f"LOCK TABLE {schema}.{stage_table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+    return await _stage_table_persistence(schema, stage_table) == "u" and await _is_location_primary_key_validated(
+        schema, stage_table
+    )
+
+
+async def _apply_geo_assurance_projection(
+    db_schema: str, stage_table: str, *, rewrite: bool, **options
+) -> tuple[int, str]:
+    """Classify the stage in parallel and return the changed count and table to validate."""
 
     # The evidence CTEs have no statistics; one misread row count would pick a quadratic nested loop.
     await db.status("SET LOCAL enable_nestloop = off;")
     await db.status(_materialize_geo_assurance_sql(db_schema, stage_table, **options))
     await db.status("SET LOCAL enable_nestloop TO DEFAULT;")
-    changed_rows = _coerce_rowcount(await db.status(_apply_geo_assurance_changes_sql(db_schema, stage_table)))
+    projected_table = stage_table
+    changed_rows = None
+    if rewrite:
+        compact = _compact_stage_table_name(stage_table)
+        changed_rows = await geo_rewrite.copy_if_complete(
+            db, db_schema, stage_table, compact, GEO_ASSURANCE_CHANGES_TABLE
+        )
+        if changed_rows is not None:
+            projected_table = compact
+    if changed_rows is None:
+        changed_rows = _coerce_rowcount(await db.status(_apply_geo_assurance_changes_sql(db_schema, stage_table)))
     await db.status(f"DROP TABLE pg_temp.{GEO_ASSURANCE_CHANGES_TABLE};")
-    return int(changed_rows or 0)
+    return int(changed_rows or 0), projected_table
 
 
 def _invalid_geo_assurance_projection_sql(db_schema: str, stage_table: str) -> str:
@@ -5473,13 +5424,20 @@ async def _project_geo_assurance_transaction(
         await prepared_doctors._lock_geo_projection_inputs(db_schema, dependency_bindings, named_bindings)
         # Named input metadata does not establish current semantic freshness.
         should_force_projection = True
-        changed_rows = await _apply_geo_assurance_projection(
-            db_schema, stage_table, force=should_force_projection, **binding_options
+        rewrite = (
+            record_candidate and not force and await _can_rewrite_locked_geo_stage(db_schema, stage_table, context)
+        )
+        changed_rows, projected_table = await _apply_geo_assurance_projection(
+            db_schema, stage_table, rewrite=rewrite, force=should_force_projection, **binding_options
         )
         projected_rows = int(
-            await preparation_admission.read_scalar(db, f"SELECT COUNT(*) FROM {db_schema}.{stage_table};") or 0
+            await preparation_admission.read_scalar(db, f"SELECT COUNT(*) FROM {db_schema}.{projected_table};") or 0
         )
-        invalid_rows = await _validate_geo_assurance_projection(db_schema, stage_table)
+        invalid_rows = await _validate_geo_assurance_projection(db_schema, projected_table)
+        if projected_table != stage_table:
+            if projected_rows != changed_rows:
+                raise RuntimeError("Geo assurance replacement row count changed")
+            await geo_rewrite.replace_stage(db, db_schema, stage_table, projected_table)
         candidate_sql = prepared_doctors._geo_assurance_candidate_receipt_sql(
             db_schema, stage_table, projected_rows, binding_options, record_candidate=record_candidate
         )
@@ -5488,6 +5446,11 @@ async def _project_geo_assurance_transaction(
             raise RuntimeError("geo assurance stage disappeared before receipt")
     if context is not None:
         context["geo_assurance_changed_rows"] = changed_rows
+        # A forced snapshot restore persists this context and accepts only durable fields.
+        if projected_table != stage_table:
+            context["geo_assurance_direct_logged"] = True
+        else:
+            context.pop("geo_assurance_direct_logged", None)
     return (
         projected_rows,
         invalid_rows,
@@ -12873,11 +12836,15 @@ async def publish_entity_address_unified_generation(
     )
     compaction_started = time.monotonic()
     # Rewriting the whole heap pays off only when the projection replaced a large part of it.
-    context["geo_assurance_compaction"] = await _compact_geo_assurance_stage(
-        db_schema,
-        stage_cls.__tablename__,
-        mostly_unchanged=context.get("geo_assurance_changed_rows", stage_rows) * 10 < stage_rows,
-    )
+    if context.pop("geo_assurance_direct_logged", False):
+        await _ensure_promoted_stage_logged(db_schema, stage_cls.__tablename__)
+        context["geo_assurance_compaction"] = "direct_logged"
+    else:
+        context["geo_assurance_compaction"] = await _compact_geo_assurance_stage(
+            db_schema,
+            stage_cls.__tablename__,
+            mostly_unchanged=context.get("geo_assurance_changed_rows", stage_rows) * 10 < stage_rows,
+        )
     _record_phase_timing(
         context,
         "entity-address-unified compacting geo assurance",

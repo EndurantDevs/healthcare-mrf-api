@@ -330,7 +330,7 @@ async def test_geo_projection_refusal_propagates_into_the_transaction_context(mo
         address.geo_projection, "projection_dependency_bindings_match_sql", lambda *_: "dependencies_match"
     )
     monkeypatch.setattr(address.geo_projection, "projection_state_available_sql", lambda *_: "projection_available")
-    project = AsyncMock(return_value=2)
+    project = AsyncMock(return_value=(2, "stage"))
     monkeypatch.setattr(address, "_apply_geo_assurance_projection", project)
     monkeypatch.setattr(address, "_validate_geo_assurance_projection", AsyncMock(return_value=0))
     monkeypatch.setattr(
