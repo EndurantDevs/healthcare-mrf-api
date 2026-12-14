@@ -318,13 +318,11 @@ def evidence_insert_sql(*, schema: str, projection: SourceProjection) -> str:
             {projection.source_bit},
             '{projection.name}'
         FROM {TARGET_TABLE} AS target
-        WHERE EXISTS (
+        WHERE {_quote_ident(schema)}.addr_key_from_identity_v1(target.identity_key) = target.address_key
+          AND EXISTS (
             SELECT 1
             FROM {source_relation} AS source
             WHERE {key_expression}
-              AND {_quote_ident(schema)}.addr_key_v1(
-                        {components}
-                  ) = target.address_key
               AND {_quote_ident(schema)}.addr_identity_key_v1(
                         {components}
                   ) = target.identity_key
