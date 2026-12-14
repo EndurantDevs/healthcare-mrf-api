@@ -1170,9 +1170,13 @@ async def _recover(directory, task):
 
 
 async def maybe_recover(directory, ctx, task):
-    """Dispatch the fixed recovery action in a clean ordinary context only."""
+    """Dispatch fixed ordinary recovery or overlay-rekey actions cleanly."""
+    from process import provider_directory_address_overlay_rekey as overlay_rekey
+
     if not is_recovery_request("provider-directory-fhir", task):
-        return None
+        control_run_id = directory._clean_text(ctx.get("control_run_id")) if isinstance(ctx, dict) else None
+        task_run_id = directory._clean_text(task.get("run_id")) if isinstance(task, dict) else None
+        return await overlay_rekey.maybe_rekey(directory, ctx, task, run_id=control_run_id or task_run_id)
     receipts.require(directory.db._transaction_binding() is None, "ordinary_binding_required")
     await directory.ensure_database(bool(ctx.get("context", {}).get("test_mode")))
     result = await asyncio.create_task(_recover(directory, task), context=contextvars.Context())

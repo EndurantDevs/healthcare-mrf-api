@@ -755,6 +755,28 @@ def _require_selected_directory_route(params, route, policy):
                     raise ValueError(f"{adapter.capture.PREFIX}_{suffix}")
 
 
+def _is_ordinary_overlay_launch(params_by_name):
+    """Recognize closed ordinary overlay followup or rekey jobs without source credentials."""
+    if not isinstance(params_by_name, dict):
+        return False
+    if params_by_name.get("publish_artifacts_targets") == "address_overlay_rekey":
+        from process.provider_directory_address_overlay_rekey import is_ordinary_overlay_rekey_request
+
+        if not is_ordinary_overlay_rekey_request(params_by_name):
+            raise ValueError("fhir_source_worker_admission_unavailable")
+        return True
+    if params_by_name.get("provider_directory_dataset_followup_stage") != "address_overlay":
+        return False
+    from process.provider_directory_generic_source_artifacts import ordinary_overlay_followup
+
+    directory = import_module("process.provider_directory_fhir")
+    if ordinary_overlay_followup(directory, params_by_name) is None:
+        return False
+    if {"test_mode", "run_id"}.intersection(params_by_name):
+        raise ValueError("fhir_source_worker_admission_unavailable")
+    return True
+
+
 def admit_fhir_source_worker_launch(admitted_run):
     """Require the configured immutable source image and original queued identity."""
     if admitted_run.get("importer") != _IMPORTER:
@@ -772,17 +794,8 @@ def admit_fhir_source_worker_launch(admitted_run):
     ):
         raise ValueError("fhir_source_worker_admission_unavailable")
     params_by_name = admitted_run.get("params")
-    if (
-        isinstance(params_by_name, dict)
-        and params_by_name.get("provider_directory_dataset_followup_stage") == "address_overlay"
-    ):
-        from process.provider_directory_generic_source_artifacts import ordinary_overlay_followup
-
-        directory = import_module("process.provider_directory_fhir")
-        if ordinary_overlay_followup(directory, params_by_name) is not None:
-            if {"test_mode", "run_id"}.intersection(params_by_name):
-                raise ValueError("fhir_source_worker_admission_unavailable")
-            return None
+    if _is_ordinary_overlay_launch(params_by_name):
+        return None
     from process.ext.source_http_proxy import SourceProxyConfig
 
     policy = SourceProxyConfig.from_environment()
