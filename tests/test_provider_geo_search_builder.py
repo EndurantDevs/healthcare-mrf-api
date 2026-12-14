@@ -48,6 +48,8 @@ class _Connection:
         if sql.startswith("SET LOCAL statement_timeout"):
             self.statement_timeout = sql.split("=", 1)[1].strip().strip("'")
         if sql.startswith('INSERT INTO "mrf"."provider_geo_search_g'):
+            if "ctid >=" not in sql:
+                return
             if self.answers["batch_lock_failures"]:
                 self.answers["batch_lock_failures"] -= 1
                 raise asyncpg.LockNotAvailableError("canceling statement due to lock timeout")
@@ -63,6 +65,8 @@ class _Connection:
         self.statements.append((sql, args))
         if "attname = 'layout'" in sql:
             return self.answers.get("has_layout", True)
+        if "to_regclass('tiger.zcta5')" in sql:
+            return self.answers.get("has_zcta", True)
         if "SELECT EXISTS" in sql:
             return self._next("is_current")
         if "pg_try_advisory_xact_lock_shared(hashtextextended" in sql:
@@ -120,14 +124,20 @@ async def test_current_generation_is_left_alone():
     assert connection.statements[-2][0] == "SELECT pg_advisory_unlock($1)"
     current_sql, current_args = connection.statements[-1]
     assert current_sql.startswith("SELECT EXISTS")
-    assert "s.layout = $2" in current_sql and current_args == (True, 5, "mrf")
+    assert "s.layout = $2" in current_sql and current_args == (True, builder.LAYOUT, "mrf")
     assert "attrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', $3::text, s.table_name))" in current_sql
     assert "attname = 'entity_type_code'" in current_sql
+    assert "attname = 'zip5_valid'" in current_sql
     assert "attnum > 0 AND NOT attisdropped AND atttypid = 'pg_catalog.int4'::pg_catalog.regtype" in current_sql
+
+
+def _find_statement_index(statements: list[str], prefix: str) -> int:
+    return next(idx for idx, sql in enumerate(statements) if sql.startswith(prefix))
 
 
 @pytest.mark.asyncio
 async def test_build_indexes_and_analyzes_before_switching_the_pointer():
+    """Verify staged load, zip5_valid materialization, indexes, ANALYZE, and atomic pointer switch."""
     connection = _Connection(generation=3, retired=[{"generation": 1, "table_name": "provider_geo_search_g1"}])
     published = await builder.rebuild_provider_geo_search(connection, uses_service_locations=False)
     assert published == {
@@ -137,16 +147,8 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
         "include_service_locations": False,
     }
     executed_statements = [sql for sql, _args in connection.statements]
-    load = executed_statements.index(
-        next(
-            sql
-            for sql in executed_statements
-            if sql.startswith('INSERT INTO "mrf"."provider_geo_search_g3_load_addresses"')
-        )
-    )
-    build = executed_statements.index(
-        next(sql for sql in executed_statements if sql.startswith('CREATE TABLE "mrf"."provider_geo_search_g3" AS'))
-    )
+    load = _find_statement_index(executed_statements, 'INSERT INTO "mrf"."provider_geo_search_g3_load_addresses"')
+    build = _find_statement_index(executed_statements, 'CREATE TABLE "mrf"."provider_geo_search_g3" AS')
     geo_index = executed_statements.index(
         'CREATE INDEX provider_geo_search_g3_geo ON "mrf"."provider_geo_search_g3" USING gist (geo) INCLUDE (address_score)'
     )
@@ -166,7 +168,8 @@ async def test_build_indexes_and_analyzes_before_switching_the_pointer():
     npi_copy = connection.executed('INSERT INTO "mrf"."provider_geo_search_g3_load_npis"')
     assert len(npi_copy) == 1 and 'SELECT d.npi, d.entity_type_code FROM "mrf"."npi" AS d' in npi_copy[0]
     assert 'JOIN "mrf"."provider_geo_search_g3_load_npis" AS d ON d.npi = a.npi' in executed_statements[build]
-    assert "e.entity_type_code" in executed_statements[build]
+    assert "e.entity_type_code" in executed_statements[build] and "AS zip5_valid" in executed_statements[build]
+    assert connection.executed('ALTER TABLE "mrf"."provider_geo_search_g3" ALTER COLUMN zip5_valid SET NOT NULL')
     assert "ORDER BY (address_score >= 45) DESC," in executed_statements[build]
     assert "public.ST_GeoHash(" in executed_statements[build]
     assert "entity_address_unified" not in executed_statements[build]

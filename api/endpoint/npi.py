@@ -79,6 +79,7 @@ from api.network_address_scope import (
     scoped_address_parameters,
     scoped_address_relation_sql,
     scoped_address_statement,
+    scoped_geo_search_capabilities,
     scoped_geo_search_relation_sql,
 )
 from api.network_read_execution import qualified_relation_sql
@@ -167,10 +168,12 @@ from api.provider_geo_cursor import decode_nearby_cursor as _decode_nearby_curso
 from api.provider_geo_cursor import encode_nearby_cursor as _encode_nearby_cursor
 from api.provider_geo_search import (
     ProviderGeoSearch,
+    collect_nearby_page_rows,
     nearby_search_fields,
     nearest_first_pages,
     provider_geo_search_sql,
     request_geo_search,
+    resolve_nearby_taxonomy_arrays,
 )
 from api.provider_geo_sql import (
     EXACT_GEO_PRECISION_CLAUSE,
@@ -4513,6 +4516,7 @@ def _nearby_sql_query(
     """Return normalized query fragments for native and imported nearby SQL."""
 
     network_search_sql = scoped_geo_search_relation_sql(address_table_sql, extra_clause, ilike_clause)
+    network_capabilities = scoped_geo_search_capabilities() if network_search_sql else None
     return NearbySqlQuery(
         taxonomy_conditions=taxonomy_conditions,
         extra_clause=extra_clause,
@@ -4522,7 +4526,13 @@ def _nearby_sql_query(
         address_table_sql=address_table_sql,
         geo_precision_clause=geo_precision_clause,
         geo_type_clause=_nearby_geo_type_clause(address_table_sql),
-        **nearby_search_fields(network_search_sql, provider_search, extra_clause, ilike_clause),
+        **nearby_search_fields(
+            network_search_sql,
+            provider_search,
+            extra_clause,
+            ilike_clause,
+            network_capabilities=network_capabilities,
+        ),
     )
 
 
@@ -4580,7 +4590,7 @@ def _build_nearby_count_sql(
     )
 
 
-_NEARBY_CURSOR_IGNORED_PARAMS = frozenset({"cursor", "include_total", "limit"})
+_NEARBY_CURSOR_IGNORED_PARAMS = frozenset({"cursor", "include_total", "limit", "paginate"})
 
 
 def _nearby_cursor_scope(args: Mapping[str, Any]) -> str:
@@ -9993,6 +10003,7 @@ async def get_near_npi(
     request.args.get("limit")
     request.args.get("count_only")
     request.args.get("include_total")
+    request.args.get("paginate")
     request.args.get("cursor")
     request.args.get("zip_codes")
     request.args.get("radius")
@@ -10049,16 +10060,15 @@ async def get_near_npi(
     if import_context is not None and limit > 50:
         raise sanic.exceptions.InvalidUsage("custom-import geo limit must not exceed 50")
     include_total = _is_truthy_arg(args.get("include_total"), default=False)
+    is_paginate_requested = _is_truthy_arg(args.get("paginate"), default=False)
     is_count_only = _is_truthy_arg(args.get("count_only"), default=False)
     cursor_raw = str(args.get("cursor") or "").strip()
     if import_context is not None:
-        if not include_total:
-            raise sanic.exceptions.InvalidUsage("custom-import geo pages require exact totals")
         is_pagination_requested = True
         cursor_scope = None
         initial_cursor = None
     else:
-        is_pagination_requested = include_total or bool(cursor_raw)
+        is_pagination_requested = include_total or is_paginate_requested or bool(cursor_raw)
         cursor_scope = _nearby_cursor_scope(args)
         initial_cursor = _decode_nearby_cursor(cursor_raw, cursor_scope) if cursor_raw else None
     zip_codes = []
@@ -10153,7 +10163,7 @@ async def get_near_npi(
                 return response.json(
                     {
                         "items": [],
-                        "total_count": 0,
+                        "total_count": 0 if include_total else None,
                         "next_cursor": None,
                         "has_more": False,
                         "result_identity": ["npi", "address_key"],
@@ -10315,6 +10325,14 @@ async def get_near_npi(
         if state_filter is not None:
             query_parameters_by_name["state"] = state_filter
         query_parameters_by_name = scoped_address_parameters(query_parameters_by_name)
+        resolved_taxonomy = (
+            await resolve_nearby_taxonomy_arrays(request_session, taxonomy_conditions, query_parameters_by_name)
+            if taxonomy_clauses
+            else None
+        )
+        if resolved_taxonomy is not None:
+            query_parameters_by_name["_resolved_taxonomy_int_codes"] = resolved_taxonomy[0]
+            query_parameters_by_name["_resolved_taxonomy_codes"] = resolved_taxonomy[1]
         geo_precision_clause = _exact_geo_precision_clause(address_table_sql)
         nearby_query = replace(
             _nearby_sql_query(
@@ -10328,6 +10346,7 @@ async def get_near_npi(
                 provider_search=provider_search,
             ),
             plan_member_sql=plan_member_sql,
+            use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
         )
         use_search_page = is_pagination_requested or bool(taxonomy_clauses) or bool(nearby_query.search_table_sql)
         imported_statements = None
@@ -10354,22 +10373,14 @@ async def get_near_npi(
                 plan_member_sql=plan_member_sql,
                 extra_filters=extra_filters,
                 legacy_page_clauses=legacy_page_clauses,
+                include_total=include_total,
             )
 
         async def fetch_nearby_rows() -> list[Any]:
             """Fetch an exact imported page or enough native KNN rows for one page."""
             if imported_statements is not None:
-                return await _fetch_imported_geo_page(
-                    db,
-                    import_context,
-                    request_session,
-                    imported_statements,
-                )
+                return await _fetch_imported_geo_page(db, import_context, request_session, imported_statements)
             target_identities = limit + 1 if is_pagination_requested else limit
-            candidate_limit = max((target_identities + 1) * 4, 16)
-            batch_cursor = initial_cursor
-            collected_rows: list[Any] = []
-            collected_identities: set[tuple[int, str]] = set()
             first_page_search = (
                 bool(nearby_query.search_table_sql)
                 and not (nearby_query.search_provider_facts and bool(nearby_query.ilike_clause))
@@ -10380,33 +10391,16 @@ async def get_near_npi(
                 _provider_list_connection(db, import_context, request_session) as conn,
                 nearest_first_pages(conn, first_page_search),
             ):
-                for _batch_number in range(100):
-                    cursor_clause, cursor_parameters_by_name = _nearby_cursor_filter(batch_cursor)
-                    batch_parameters_by_name = {
-                        **query_parameters_by_name,
-                        **cursor_parameters_by_name,
-                    }
-                    batch_rows = await fetch_nearby_batch(
-                        conn,
-                        nearby_query if use_search_page else replace(nearby_query, search_table_sql=None),
-                        cursor_clause,
-                        {**batch_parameters_by_name, "limit": candidate_limit},
-                        {"use_search_page": use_search_page, "legacy_page_clauses": legacy_page_clauses},
-                        is_requested_continuation=initial_cursor is not None,
-                    )
-                    if not batch_rows:
-                        break
-                    collected_rows.extend(batch_rows)
-                    batch_identities, last_cursor = nearby_batch_identities(batch_rows)
-                    collected_identities.update(batch_identities)
-
-                    if len(collected_identities) >= target_identities:
-                        break
-                    if last_cursor is None or last_cursor == batch_cursor:
-                        break
-                    batch_cursor = last_cursor
-
-            return collected_rows
+                return await collect_nearby_page_rows(
+                    conn,
+                    nearby_query,
+                    query_parameters_by_name,
+                    initial_cursor,
+                    target_identities,
+                    {"use_search_page": use_search_page, "legacy_page_clauses": legacy_page_clauses},
+                    _nearby_cursor_filter,
+                    fetch_nearby_batch,
+                )
 
         async def fetch_exact_total() -> int:
             """Count exact provider-address matches without the page limit."""
@@ -10437,16 +10431,16 @@ async def get_near_npi(
 
         if imported_statements is not None:
             res_q = await fetch_nearby_rows()
-            total_count = page_total(res_q)
-            if total_count is None:
+            total_count = page_total(res_q) if include_total else None
+            if include_total and total_count is None:
                 raise RuntimeError("custom-import geo count is required")
-        elif is_pagination_requested and (nearby_query.ilike_clause or current_network_address_scope() is not None):
+        elif not include_total or not is_pagination_requested:
+            res_q, total_count = await fetch_nearby_rows(), None
+        elif nearby_query.ilike_clause or current_network_address_scope() is not None:
             res_q = await fetch_nearby_rows()
             total_count = await fetch_page_total(res_q)
-        elif is_pagination_requested:
-            res_q, total_count = await gather_reader_calls(db, fetch_nearby_rows(), fetch_page_total())
         else:
-            res_q, total_count = await fetch_nearby_rows(), None
+            res_q, total_count = await gather_reader_calls(db, fetch_nearby_rows(), fetch_page_total())
 
         for provider_record in res_q:
             row_mapping = getattr(provider_record, "_mapping", None)
@@ -10556,12 +10550,13 @@ async def get_near_npi(
                 except (TypeError, ValueError) as exc:
                     raise RuntimeError("custom-import geo page identity is unavailable") from exc
             elif distance_value is not None and npi_value is not None and address_key_value:
+                counted = (int(total_count), counted_with) if include_total and total_count is not None else None
                 next_cursor = _encode_nearby_cursor(
                     cursor_scope,
                     float(distance_value),
                     int(npi_value),
                     str(address_key_value),
-                    (int(total_count or 0), counted_with),
+                    counted,
                 )
         for provider_result in provider_results:
             if isinstance(provider_result, dict):
@@ -10579,7 +10574,7 @@ async def get_near_npi(
         if is_pagination_requested:
             response_by_key = {
                 "items": provider_results,
-                "total_count": int(total_count or 0),
+                "total_count": int(total_count) if total_count is not None else None,
                 "next_cursor": next_cursor,
                 "has_more": bool(has_more),
                 "result_identity": ["npi", "address_key"],

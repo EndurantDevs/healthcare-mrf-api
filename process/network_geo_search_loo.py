@@ -3,10 +3,35 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
 from process.network_phase_transactions import with_build_settings
+
+_DEFAULT_MIN_ADDRESS_SCORE = 45
+_NPI_GENERATION_KEY = (
+    "CASE WHEN origin_lineage_id IS NOT NULL AND origin_generation IS NOT NULL AND published_at IS NOT NULL THEN "
+    "jsonb_build_object("
+    "'origin_lineage_id', origin_lineage_id::text, "
+    "'origin_generation', origin_generation, "
+    "'published_at', published_at::text) END"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _GeoSearchEnrichmentInputs:
+    npi_table: str | None = None
+    npi_taxonomy_table: str | None = None
+    nucc_table: str | None = None
+    npi_generation_table: str | None = None
+    zcta_table: str | None = None
+
+    @property
+    def has_provider_facts(self) -> bool:
+        """True when NPI, taxonomy, and NUCC source tables are all available."""
+        return bool(self.npi_table and self.npi_taxonomy_table and self.nucc_table)
 
 
 def _qualified(relation: CompactAddressRelation) -> str:
@@ -177,6 +202,49 @@ def network_loo_scores_update_sql(
     """
 
 
+def _enrichment_ctes_and_joins(
+    enrichment: _GeoSearchEnrichmentInputs | None,
+) -> tuple[list[str], list[str], dict[str, str]]:
+    ctes: list[str] = []
+    joins: list[str] = []
+    expr_by_col = {
+        "entity_type_code": "NULL::integer AS entity_type_code",
+        "primary_taxonomy_array": "NULL::integer[] AS primary_taxonomy_array",
+        "npi_exists": "false AS npi_exists",
+        "zip5_valid": "true AS zip5_valid",
+    }
+    if enrichment is None:
+        return ctes, joins, expr_by_col
+    if enrichment.has_provider_facts:
+        ctes.append(
+            f"""_primary_tax AS (
+        SELECT t.npi,
+               array_agg(DISTINCT n.int_code ORDER BY n.int_code) FILTER (WHERE n.int_code IS NOT NULL) AS int_codes
+          FROM {enrichment.npi_taxonomy_table} AS t
+          JOIN {enrichment.nucc_table} AS n ON n.code = t.healthcare_provider_taxonomy_code
+         WHERE UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'
+           AND t.healthcare_provider_taxonomy_code IS NOT NULL
+         GROUP BY t.npi
+    )"""
+        )
+        joins.append(f"LEFT JOIN {enrichment.npi_table} AS _npi ON _npi.npi = g.npi")
+        joins.append("LEFT JOIN _primary_tax AS _pt ON _pt.npi = g.npi")
+        expr_by_col["entity_type_code"] = "_npi.entity_type_code AS entity_type_code"
+        expr_by_col["primary_taxonomy_array"] = "_pt.int_codes AS primary_taxonomy_array"
+        expr_by_col["npi_exists"] = "(_npi.npi IS NOT NULL) AS npi_exists"
+    if enrichment.zcta_table:
+        ctes.append(
+            f"""_zcta AS MATERIALIZED (
+        SELECT DISTINCT CAST(zcta5ce AS text) AS zcta5ce
+          FROM {enrichment.zcta_table}
+         WHERE zcta5ce IS NOT NULL
+    )"""
+        )
+        joins.append("LEFT JOIN _zcta ON _zcta.zcta5ce = g.zip5")
+        expr_by_col["zip5_valid"] = "(g.zip5 IS NULL OR _zcta.zcta5ce IS NOT NULL) AS zip5_valid"
+    return ctes, joins, expr_by_col
+
+
 def network_loo_geo_insert_sql(
     target_table: str,
     staged_table: str,
@@ -186,16 +254,17 @@ def network_loo_geo_insert_sql(
     networks_by_parent: Mapping[str, Sequence[int]],
     *,
     has_inline_logits: bool = False,
-    address_rows: str | None = None,
+    enrichment: _GeoSearchEnrichmentInputs | None = None,
 ) -> str:
-    """Build GeoHash-ordered INSERT into ``network_geo_search`` with inline LOO scores.
+    """Build score-and-GeoHash-ordered INSERT into ``network_geo_search`` with inline LOO scores.
 
-    Computes ``network_scores`` and ``max_network_score`` per row during the single
-    ordered copy from the unlogged staging table, avoiding both a multi-billion-row
-    global unnest/sort and a full-table post-copy ``UPDATE`` rewrite.
+    Computes ``network_scores``, ``max_network_score``, and optional v3 provider/ZCTA columns per
+    row during the single ordered copy from the unlogged staging table, avoiding both a
+    multi-billion-row global unnest/sort and a full-table post-copy ``UPDATE`` rewrite.
     """
     parent_values_sql, all_ids_sql = _parent_nets_cte_and_all_ids(networks_by_parent)
     lateral_sql = _loo_lateral_subquery_sql(credit_table, has_inline_logits=has_inline_logits)
+    enrichment_ctes, enrichment_joins, enrichment_exprs = _enrichment_ctes_and_joins(enrichment)
     col_list = ",".join(compact_identifier(col) for col in columns)
     select_exprs: list[str] = []
     for col in columns:
@@ -204,24 +273,35 @@ def network_loo_geo_insert_sql(
             select_exprs.append("COALESCE(loo.max_score, g.max_network_score) AS max_network_score")
         elif col == "network_scores":
             select_exprs.append("COALESCE(loo.scores, g.network_scores) AS network_scores")
+        elif col in enrichment_exprs:
+            select_exprs.append(enrichment_exprs[col])
         else:
             select_exprs.append(f"g.{ident}")
     select_list = ",\n        ".join(select_exprs)
-    return f"""
-    WITH parent_nets(parent_key, net_ids) AS (
+    cte_blocks = [
+        f"""parent_nets(parent_key, net_ids) AS (
         VALUES {parent_values_sql}
+    )""",
+        *enrichment_ctes,
+    ]
+    address_source = (
+        base_address_table if base_address_table.lstrip().startswith(("(", "ONLY ")) else f"ONLY {base_address_table}"
     )
+    join_suffix = ("\n      " + "\n      ".join(enrichment_joins)) if enrichment_joins else ""
+    return f"""
+    WITH {", ".join(cte_blocks)}
     INSERT INTO {target_table} ({col_list})
     SELECT
         {select_list}
       FROM {staged_table} AS g
-      LEFT JOIN {address_rows or f"ONLY {base_address_table}"} AS a
+      LEFT JOIN {address_source} AS a
         ON a.location_key = g.location_key
        AND a.global_logit IS NOT NULL
        AND a.building_key IS NOT NULL
        AND g.canonical_network_ids && {all_ids_sql}
-      LEFT JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL
-     ORDER BY public.ST_GeoHash(g.geo::public.geometry), g.location_key
+      LEFT JOIN LATERAL {lateral_sql} AS loo ON a.location_key IS NOT NULL{join_suffix}
+     ORDER BY (COALESCE(loo.max_score, g.max_network_score) >= {_DEFAULT_MIN_ADDRESS_SCORE}) DESC,
+              public.ST_GeoHash(g.geo::public.geometry), g.location_key
     """
 
 
@@ -371,6 +451,99 @@ async def resolve_loo_score_inputs(
     return (credit_table, networks_by_parent, has_inline_logits) if networks_by_parent else None
 
 
+async def _resolve_enrichment_inputs(connection, base_relation: CompactAddressRelation) -> _GeoSearchEnrichmentInputs:
+    base_candidates = _unique_schemas(base_relation.schema_name, "mrf")
+    npi_table = await _resolve_selectable_relation(connection, base_candidates, "npi")
+    npi_taxonomy_table = await _resolve_selectable_relation(connection, base_candidates, "npi_taxonomy")
+    nucc_table = await _resolve_selectable_relation(connection, base_candidates, "nucc_taxonomy")
+    npi_generation_table = await _resolve_selectable_relation(connection, base_candidates, "npi_result_generation")
+    if npi_table:
+        has_entity_type = bool(
+            await connection.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                     WHERE attrelid = to_regclass($1::text)
+                       AND attname = 'entity_type_code'
+                       AND attnum > 0 AND NOT attisdropped
+                )
+                """,
+                npi_table,
+            )
+        )
+        if not has_entity_type:
+            npi_table = None
+    if nucc_table:
+        has_int_code = bool(
+            await connection.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                     WHERE attrelid = to_regclass($1::text)
+                       AND attname = 'int_code'
+                       AND attnum > 0 AND NOT attisdropped
+                )
+                """,
+                nucc_table,
+            )
+        )
+        if not has_int_code:
+            nucc_table = None
+    zcta_table = await _resolve_selectable_relation(connection, ("tiger",), "zcta5")
+    if zcta_table and not await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {zcta_table})"):
+        zcta_table = None
+    return _GeoSearchEnrichmentInputs(
+        npi_table=npi_table,
+        npi_taxonomy_table=npi_taxonomy_table,
+        nucc_table=nucc_table,
+        npi_generation_table=npi_generation_table,
+        zcta_table=zcta_table,
+    )
+
+
+async def _read_npi_generation_key(connection, npi_generation_table: str | None) -> dict[str, object] | None:
+    if not npi_generation_table:
+        return None
+    raw = await connection.fetchval(f"SELECT ({_NPI_GENERATION_KEY})::text FROM {npi_generation_table} LIMIT 1")
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if (
+        type(parsed) is dict
+        and set(parsed) == {"origin_lineage_id", "origin_generation", "published_at"}
+        and type(parsed["origin_lineage_id"]) is str
+        and type(parsed["origin_generation"]) is int
+        and type(parsed["published_at"]) is str
+    ):
+        return parsed
+    return None
+
+
+def _plain_geo_insert_sql(
+    target_table: str,
+    staged_table: str,
+    staged_columns: Sequence[str],
+    extra_columns: Sequence[str],
+    enrichment: _GeoSearchEnrichmentInputs,
+) -> str:
+    enrichment_ctes, enrichment_joins, enrichment_exprs = _enrichment_ctes_and_joins(enrichment)
+    all_columns = (*staged_columns, *extra_columns)
+    col_list = ",".join(compact_identifier(col) for col in all_columns)
+    select_exprs = [
+        enrichment_exprs[col] if col in enrichment_exprs else f"g.{compact_identifier(col)}" for col in all_columns
+    ]
+    cte_prefix = f"WITH {', '.join(enrichment_ctes)}\n    " if enrichment_ctes else ""
+    join_suffix = ("\n      " + "\n      ".join(enrichment_joins)) if enrichment_joins else ""
+    return f"""
+    {cte_prefix}INSERT INTO {target_table} ({col_list})
+    SELECT
+        {",\n        ".join(select_exprs)}
+      FROM {staged_table} AS g{join_suffix}
+     ORDER BY (g.max_network_score >= {_DEFAULT_MIN_ADDRESS_SCORE}) DESC,
+              public.ST_GeoHash(g.geo::public.geometry), g.location_key
+    """
+
+
 async def copy_geo_search_with_loo_scores(
     connection,
     target_table: str,
@@ -378,19 +551,15 @@ async def copy_geo_search_with_loo_scores(
     layout: CompactNetworkLayout,
     *,
     control_schema: str | None = None,
-) -> str:
-    """Copy staged geo-search rows in GeoHash order, computing LOO scores inline when available."""
-    loo_credit_plan = await resolve_loo_score_inputs(
-        connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
+) -> tuple[str, dict[str, object]]:
+    """Copy staged geo-search rows in score+GeoHash order, computing LOO scores and v3 facts inline."""
+    enrichment = await _resolve_enrichment_inputs(connection, layout.base)
+    npi_input_before = (
+        await _read_npi_generation_key(connection, enrichment.npi_generation_table)
+        if enrichment.has_provider_facts
+        else None
     )
-    if loo_credit_plan is None:
-        return await with_build_settings(
-            connection,
-            f"INSERT INTO {target_table} SELECT * FROM {staged_table} "
-            "ORDER BY public.ST_GeoHash(geo::public.geometry),location_key",
-            extra_settings=(("work_mem", "2GB"),),
-        )
-    credit_table, networks_by_parent, has_inline_logits = loo_credit_plan
+    extra_columns = ("entity_type_code", "primary_taxonomy_array", "npi_exists", "zip5_valid")
     attribute_rows = await connection.fetch(
         """
         SELECT attname
@@ -403,14 +572,32 @@ async def copy_geo_search_with_loo_scores(
         staged_table,
     )
     staged_columns = tuple(str(attribute_row["attname"]) for attribute_row in attribute_rows)
-    insert_sql = network_loo_geo_insert_sql(
-        target_table,
-        staged_table,
-        _qualified(layout.base),
-        credit_table,
-        staged_columns,
-        networks_by_parent,
-        has_inline_logits=has_inline_logits,
-        address_rows=score_address_rows(layout),
+    loo_credit_plan = await resolve_loo_score_inputs(
+        connection, layout.base, custom_relation=layout.custom, control_schema=control_schema
     )
-    return await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "2GB"),))
+    if loo_credit_plan is None:
+        insert_sql = _plain_geo_insert_sql(target_table, staged_table, staged_columns, extra_columns, enrichment)
+    else:
+        credit_table, networks_by_parent, has_inline_logits = loo_credit_plan
+        insert_sql = network_loo_geo_insert_sql(
+            target_table,
+            staged_table,
+            score_address_rows(layout),
+            credit_table,
+            (*staged_columns, *extra_columns),
+            networks_by_parent,
+            has_inline_logits=has_inline_logits,
+            enrichment=enrichment,
+        )
+    status = await with_build_settings(connection, insert_sql, extra_settings=(("work_mem", "2GB"),))
+    npi_input_after = (
+        await _read_npi_generation_key(connection, enrichment.npi_generation_table)
+        if npi_input_before is not None
+        else None
+    )
+    npi_input = npi_input_before if npi_input_before is not None and npi_input_before == npi_input_after else None
+    return status, {
+        "zip5_valid_populated": bool(enrichment.zcta_table),
+        "provider_facts_populated": bool(enrichment.has_provider_facts and npi_input is not None),
+        "npi_input": npi_input,
+    }

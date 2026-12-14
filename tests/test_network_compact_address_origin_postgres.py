@@ -739,7 +739,13 @@ async def _api_rows(held, generation_id):
             assert parameters == (generation_id,)
             assert manifest._api_approved_relation == approved_relation
             assert approved_relation == CompactAddressRelation(held.fixture.control_schema, "registry_approved_record")
-            assert set(entry.keys()) == {"candidate_json", "manifest_json", "approved_rows", "address_heap"}
+            assert set(entry.keys()) == {
+                "candidate_json",
+                "manifest_json",
+                "approved_rows",
+                "address_heap",
+                "geo_search_npi_current",
+            }
             assert manifest.compact_layout.artifacts == held.current.compact_layout.artifacts
             async with network_address_read_session_scope(session, manifest, (42,)) as scope:
                 relation, arguments = compact_address_native_sql(

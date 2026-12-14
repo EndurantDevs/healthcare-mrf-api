@@ -38,7 +38,8 @@ _PUBLISHED_SQL = """SELECT jsonb_build_object(
  'manifest_sha256',manifest.manifest_sha256,'eligible',manifest.eligible)::text AS manifest_json,
  {approved_rows} AS approved_rows,
  (SELECT {address_heap} FROM (SELECT candidate.validation_json#>'{{serving_readiness,address_artifact}}' AS artifact) a
-  WHERE a.artifact->>'contract'='network_address_artifact.postgres.v1' AND a.artifact->>'revision'='2') AS address_heap
+  WHERE a.artifact->>'contract'='network_address_artifact.postgres.v1' AND a.artifact->>'revision'='2') AS address_heap,
+ {geo_search_npi_current} AS geo_search_npi_current
  FROM (
   SELECT manifest.* FROM {control}.network_serving_manifest manifest
   WHERE manifest.generation_id=coalesce($1::bigint,
@@ -78,6 +79,30 @@ _ADDRESS_HEAP_SQL = """(SELECT jsonb_build_object(
 )
 
 
+_GEO_SEARCH_NPI_CURRENT_SQL = """(SELECT CASE
+ WHEN candidate.validation_json#>>'{serving_readiness,geo_search,provider_facts_populated}'<>'true'
+  OR candidate.validation_json#>>'{serving_readiness,geo_search,npi_input,origin_lineage_id}' IS NULL
+  OR candidate.validation_json#>>'{serving_readiness,geo_search,npi_input,origin_generation}' IS NULL
+  OR candidate.validation_json#>>'{serving_readiness,geo_search,npi_input,published_at}' IS NULL THEN false
+ ELSE (SELECT CASE
+  WHEN npi_gen.oid IS NOT NULL
+   AND coalesce(has_table_privilege(npi_gen.oid,'SELECT'),false)
+  THEN coalesce((xpath('/row/ok/text()',query_to_xml(format(
+   'SELECT origin_lineage_id=%L::uuid AND origin_generation=%L::bigint AND published_at=%L::timestamptz AS ok '
+   'FROM %s LIMIT 1',
+   candidate.validation_json#>>'{serving_readiness,geo_search,npi_input,origin_lineage_id}',
+   candidate.validation_json#>>'{serving_readiness,geo_search,npi_input,origin_generation}',
+   candidate.validation_json#>>'{serving_readiness,geo_search,npi_input,published_at}',
+   npi_gen.oid::regclass::text),
+   true,true,'')))[1]::text::boolean,false)
+  ELSE false END
+  FROM (SELECT coalesce(
+   to_regclass(format('%I.npi_result_generation',
+    coalesce(candidate.validation_json#>>'{serving_readiness,geo_search,sources,base,schema_name}','mrf'))),
+   to_regclass('mrf.npi_result_generation')) AS oid) npi_gen)
+ END)"""
+
+
 _APPROVED_ROWS_SQL = """(SELECT coalesce(sum(jsonb_array_length(record_json->'memberships_json')),0)::bigint
   FROM {control}.registry_approved_record WHERE approved_revision=candidate.approved_custom_revision
    AND record_kind='membership' AND record_json->'archived'='false'::jsonb)"""
@@ -91,6 +116,7 @@ def published_api_pin_statement(control_schema, *, approved=True):
         control=control,
         approved_rows=approved_rows,
         address_heap=_ADDRESS_HEAP_SQL,
+        geo_search_npi_current=_GEO_SEARCH_NPI_CURRENT_SQL,
         pin_table=_PIN_TABLE_CASE,
     )
 
@@ -99,7 +125,7 @@ def _named_relation(document):
     return CompactAddressRelation(document["schema_name"], document["table_name"])
 
 
-def _bind_layout_extensions(layout, schema, serving, search):
+def _bind_layout_extensions(layout, schema, serving, search, *, geo_search_npi_current: bool = False):
     slice_version = serving.get("slice_contract_version", 1)
     if slice_version != 1:
         from process.network_compact_layout import bind_compact_slice_contract
@@ -109,7 +135,8 @@ def _bind_layout_extensions(layout, schema, serving, search):
         )
     if type(search) is dict:
         from process.network_compact_layout import bind_compact_geo_search
-        from process.network_geo_search import CONTRACT as GEO_SEARCH_V2_CONTRACT
+        from process.network_geo_search import CONTRACT as GEO_SEARCH_V3_CONTRACT
+        from process.network_geo_search import V2_CONTRACT as GEO_SEARCH_V2_CONTRACT
 
         bind_compact_geo_search(layout, CompactAddressRelation(schema, search["table_name"]))
         object.__setattr__(layout, "_city_search", serving.get("city_search") is True)
@@ -117,7 +144,20 @@ def _bind_layout_extensions(layout, schema, serving, search):
         object.__setattr__(
             layout,
             "_geo_search_has_address_scores",
-            search.get("contract") == GEO_SEARCH_V2_CONTRACT and search.get("scores_populated", True) is True,
+            search.get("contract") in (GEO_SEARCH_V2_CONTRACT, GEO_SEARCH_V3_CONTRACT)
+            and search.get("scores_populated", True) is True,
+        )
+        object.__setattr__(
+            layout,
+            "_geo_search_has_zip5_valid",
+            search.get("contract") == GEO_SEARCH_V3_CONTRACT and search.get("zip5_valid_populated") is True,
+        )
+        object.__setattr__(
+            layout,
+            "_geo_search_has_provider_facts",
+            search.get("contract") == GEO_SEARCH_V3_CONTRACT
+            and search.get("provider_facts_populated") is True
+            and bool(geo_search_npi_current),
         )
     if type(serving.get("network_stats")) is dict:
         from process.network_compact_layout import bind_compact_network_stats
@@ -130,7 +170,7 @@ def _bind_layout_extensions(layout, schema, serving, search):
     return layout
 
 
-def published_network_layout(candidate, *, retained_base_name=None):
+def published_network_layout(candidate, *, retained_base_name=None, geo_search_npi_current: bool = False):
     """Decode the published layout while accepting historical metadata's extra fields."""
     if candidate["validation_json"] is None:
         return None
@@ -170,7 +210,7 @@ def published_network_layout(candidate, *, retained_base_name=None):
     ):
         raise NetworkServingReadUnavailable("Independent network generation references predecessor serving data")
     layout = CompactNetworkLayout(CompactAddressRelation(schema, "network_slice_ref"), base, edges, custom)
-    return _bind_layout_extensions(layout, schema, serving, search)
+    return _bind_layout_extensions(layout, schema, serving, search, geo_search_npi_current=geo_search_npi_current)
 
 
 def _saved_address_artifact(candidate):
@@ -228,8 +268,12 @@ def _decode_published_pin(entry, schema, *, approved=True, retained_base_name=No
     if entry is None:
         raise NetworkServingReadUnavailable("Published network generation is unavailable")
     candidate = _object(entry["candidate_json"])
+    npi_current = bool(entry["geo_search_npi_current"]) if "geo_search_npi_current" in entry.keys() else False
     manifest = _pinned_manifest(
-        entry, layout=published_network_layout(candidate, retained_base_name=retained_base_name)
+        entry,
+        layout=published_network_layout(
+            candidate, retained_base_name=retained_base_name, geo_search_npi_current=npi_current
+        ),
     )
     if not approved:
         return manifest, None, None

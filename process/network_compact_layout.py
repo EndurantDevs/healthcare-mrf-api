@@ -106,8 +106,18 @@ class CompactNetworkLayout:
 
     @property
     def has_geo_search_address_scores(self) -> bool:
-        """Report whether the bound network_geo_search receipt uses v2 LOO address score columns."""
+        """Report whether the bound network_geo_search receipt uses v2+ LOO address score columns."""
         return bool(self.geo_search is not None and getattr(self, "_geo_search_has_address_scores", False))
+
+    @property
+    def has_geo_search_zip5_valid(self) -> bool:
+        """Report whether the bound network_geo_search receipt populates precomputed ZCTA zip5_valid."""
+        return bool(self.geo_search is not None and getattr(self, "_geo_search_has_zip5_valid", False))
+
+    @property
+    def has_geo_search_provider_facts(self) -> bool:
+        """Report whether the bound network_geo_search v3 provider facts are fresh for this read."""
+        return bool(self.geo_search is not None and getattr(self, "_geo_search_has_provider_facts", False))
 
     @property
     def city_search(self):
@@ -242,6 +252,8 @@ def replace_compact_layout_base(layout, base):
         "_has_dict_network_ids",
         "_geo_search",
         "_geo_search_has_address_scores",
+        "_geo_search_has_zip5_valid",
+        "_geo_search_has_provider_facts",
         "_city_search",
         "_network_search",
         "_network_stats_schema",
@@ -252,10 +264,11 @@ def replace_compact_layout_base(layout, base):
     return updated
 
 
-def bind_compact_geo_search_candidate(layout, candidate):
+def bind_compact_geo_search_candidate(layout, candidate, *, geo_search_npi_current: bool = False):
     """Bind an optional receipt after the caller authenticates candidate custody."""
     from process.network_compact_readiness import slice_contract_version
-    from process.network_geo_search import CONTRACT as GEO_SEARCH_V2_CONTRACT
+    from process.network_geo_search import CONTRACT as GEO_SEARCH_V3_CONTRACT
+    from process.network_geo_search import V2_CONTRACT as GEO_SEARCH_V2_CONTRACT
     from process.network_geo_search import geo_search_receipt, geo_search_relation
     from process.network_stats_contract import has_network_stats_state_gin, network_stats_receipt, network_stats_schema
 
@@ -278,7 +291,20 @@ def bind_compact_geo_search_candidate(layout, candidate):
         object.__setattr__(
             bound,
             "_geo_search_has_address_scores",
-            search.get("contract") == GEO_SEARCH_V2_CONTRACT and search.get("scores_populated", True) is True,
+            search.get("contract") in (GEO_SEARCH_V2_CONTRACT, GEO_SEARCH_V3_CONTRACT)
+            and search.get("scores_populated", True) is True,
+        )
+        object.__setattr__(
+            bound,
+            "_geo_search_has_zip5_valid",
+            search.get("contract") == GEO_SEARCH_V3_CONTRACT and search.get("zip5_valid_populated") is True,
+        )
+        object.__setattr__(
+            bound,
+            "_geo_search_has_provider_facts",
+            search.get("contract") == GEO_SEARCH_V3_CONTRACT
+            and search.get("provider_facts_populated") is True
+            and bool(geo_search_npi_current),
         )
     stats_descriptor = network_stats_receipt(candidate)
     return bind_compact_network_stats(

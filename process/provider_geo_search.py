@@ -49,6 +49,7 @@ LEGACY_SEARCH_COLUMNS = frozenset(
 SEARCH_COLUMNS = LEGACY_SEARCH_COLUMNS | {"zip5", "postal_code"}
 ENTITY_TYPE_COLUMN = "entity_type_code"
 ADDRESS_SCORE_COLUMN = "address_score"
+ZIP5_VALID_COLUMN = "zip5_valid"
 DEFAULT_MIN_ADDRESS_SCORE = 45
 NPI_INDEX_SUFFIX = "_npi_def45"
 # Price pages read plan members by ZIP or state without a per-plan copy of provider addresses, at any score floor.
@@ -60,11 +61,12 @@ _SERVICE_LOCATION_TYPES = ("primary", "secondary", "practice", "site")
 _TYPE_RANK = (
     "CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END"
 )
-# Publish the new column layout independently while readers can still use layouts 3 and 4 during rollout.
+# Publish the new column layout independently while readers can still use layouts 3, 4 and 5 during rollout.
 PRIOR_LEGACY_LAYOUT = 3
 LEGACY_LAYOUT = 3
 LAYOUT_WITH_ZIP = 4
-LAYOUT = 5
+LAYOUT_WITH_SCORE = 5
+LAYOUT = 6
 # A generation without published origin (for example after a manual restore) has no usable identity.
 _GENERATION_KEY = (
     "CASE WHEN origin_lineage_id IS NOT NULL AND origin_generation IS NOT NULL THEN "
@@ -138,6 +140,15 @@ def geo_address_score_column_available(relation: str) -> str:
     )
 
 
+def geo_zip5_valid_column_available(relation: str) -> str:
+    """Check for the optional boolean zip5_valid column on a trusted regclass expression."""
+    return (
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        f"WHERE attrelid = {relation} AND attname = '{ZIP5_VALID_COLUMN}' "
+        "AND attnum > 0 AND NOT attisdropped AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)"
+    )
+
+
 def geo_npi_index_available(relation: str) -> str:
     """Check for the valid NPI lookup index on a trusted regclass expression."""
     return (
@@ -156,6 +167,7 @@ _STAGE_COLUMNS = {
     f"address_precision text, taxonomy_array integer[], zip5 text, postal_code text, {ADDRESS_SCORE_COLUMN} smallint",
     "npis": f"npi bigint NOT NULL, {ENTITY_TYPE_COLUMN} integer",
     "primary": "npi bigint NOT NULL, code text NOT NULL",
+    "zcta": "zcta5ce text NOT NULL",
 }
 
 
@@ -229,15 +241,21 @@ WITH eligible AS (
     SELECT t.npi, array_agg(DISTINCT t.code ORDER BY t.code) AS codes
       FROM {relation_by_stage["primary"]} AS t
      GROUP BY t.npi
+), zcta_flag AS (
+    SELECT EXISTS (SELECT 1 FROM {relation_by_stage["zcta"]}) AS has_zcta
 ), placed AS (
     -- Keep one preferred row per score so a lower-scoring primary cannot hide
     -- an eligible practice. The reader applies the score floor before ranking the office.
     SELECT e.npi, e.address_key, e.location_key, e.lat, e.long, e.state_name, e.type, e.address_precision,
            e.taxonomy_array, e.zip5, e.postal_code, e.{ADDRESS_SCORE_COLUMN}, e.{ENTITY_TYPE_COLUMN},
            primary_taxonomy.codes AS primary_taxonomy_codes,
+           (e.zip5 IS NULL OR NOT zcta_flag.has_zcta OR EXISTS (
+               SELECT 1 FROM {relation_by_stage["zcta"]} AS z WHERE z.zcta5ce = e.zip5
+           )) AS {ZIP5_VALID_COLUMN},
            public.Geography(public.ST_MakePoint(e.long::double precision, e.lat::double precision)) AS geo,
            count(*) OVER (PARTITION BY e.npi, e.address_key) > 1 AS shares_identity
       FROM eligible AS e
+      CROSS JOIN zcta_flag
       LEFT JOIN primary_taxonomy ON primary_taxonomy.npi = e.npi
      WHERE e.group_rank = 1
 )
@@ -298,7 +316,8 @@ async def _is_current(connection, schema: str, *, uses_service_locations: bool) 
             f"""SELECT EXISTS (SELECT 1 FROM {_state(schema)} AS s
                  WHERE s.is_current AND s.layout = $2 AND s.include_service_locations = $1
                    AND s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql})
-                   AND {geo_entity_type_column_available(current_relation)})""",
+                   AND {geo_entity_type_column_available(current_relation)}
+                   AND {geo_zip5_valid_column_available(current_relation)})""",
             uses_service_locations,
             LAYOUT,
             schema,
@@ -382,6 +401,27 @@ async def _load_rows(connection, schema: str, load_table: str, *, uses_service_l
             storage_relation(schema, source),
         )
         await _copy_in_block_ranges(connection, template, alias, int(blocks or 0), pace)
+    await _load_zcta_stage(connection, schema, load_table)
+
+
+async def _load_zcta_stage(connection, schema: str, load_table: str) -> None:
+    """Copy Census ZCTA5 codes once when tiger.zcta5 is present and readable.
+
+    tiger.zcta5 is a read-only inheritance parent (pg_relation_size is 0 on the parent),
+    so copy its distinct zcta5ce values directly instead of scanning by ctid blocks.
+    """
+    has_zcta = await connection.fetchval(
+        "SELECT to_regclass('tiger.zcta5') IS NOT NULL "
+        "AND COALESCE(has_table_privilege(to_regclass('tiger.zcta5'), 'SELECT'), false)"
+    )
+    if not has_zcta:
+        return
+    zcta_stage = storage_relation(schema, _stage_tables(load_table)["zcta"])
+    async with connection.transaction():
+        await connection.execute(f"SET LOCAL lock_timeout = '{_BATCH_LOCK_TIMEOUT}'")
+        await connection.execute(
+            f"INSERT INTO {zcta_stage} SELECT DISTINCT CAST(zcta5ce AS text) FROM tiger.zcta5 WHERE zcta5ce IS NOT NULL"
+        )
 
 
 async def _index_projection(connection, table: str, relation: str, index_driver: _IndexDriver | None) -> None:
@@ -431,6 +471,7 @@ async def _finish_generation(
     relation = storage_relation(schema, table)
     await connection.execute(f"DROP TABLE IF EXISTS {relation}")
     await connection.execute(_projection_sql(schema, load_table, table))
+    await connection.execute(f"ALTER TABLE {relation} ALTER COLUMN {ZIP5_VALID_COLUMN} SET NOT NULL")
     # Index-only lookups need the visibility map from the first read, not from the first autovacuum.
     await connection.execute(f"VACUUM {relation}")
     for name in _stage_tables(load_table).values():

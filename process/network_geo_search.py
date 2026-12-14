@@ -31,7 +31,8 @@ from process.network_phase_transactions import build_settings_scope, commit_phas
 
 TABLE = "network_geo_search"
 LEGACY_CONTRACT = "network_geo_search.postgres.v1"
-CONTRACT = "network_geo_search.postgres.v2"
+V2_CONTRACT = "network_geo_search.postgres.v2"
+CONTRACT = "network_geo_search.postgres.v3"
 DEFAULT_MIN_ADDRESS_SCORE = 45
 LEGACY_SEARCH_COLUMNS = (
     "location_key",
@@ -61,6 +62,12 @@ SCORE_SEARCH_COLUMNS = (
     "network_scores",
     "canonical_network_ids",
 )
+PROVIDER_FACT_COLUMNS = (
+    "entity_type_code",
+    "primary_taxonomy_array",
+    "npi_exists",
+)
+ZIP5_VALID_COLUMN = "zip5_valid"
 SEARCH_COLUMNS = (*LEGACY_SEARCH_COLUMNS, "confidence_score")
 _REQUIRED_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi")
 _LOCATION_COLUMNS = (*_REQUIRED_LOCATION_COLUMNS, "county_fips")
@@ -68,10 +75,12 @@ _ADDRESS_COLUMNS = (
     ",".join("a." + compact_identifier(name) for name in _REQUIRED_LOCATION_COLUMNS)
     + ",county_fips::text AS county_fips"
 )
-_COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids", "max_network_score", "network_scores")
+_STAGED_COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids", "max_network_score", "network_scores")
+_COLUMNS = (*_STAGED_COLUMNS, *PROVIDER_FACT_COLUMNS, ZIP5_VALID_COLUMN)
 _CITY_INDEX = TABLE + "_city_page"
 _NETWORK_INDEX = TABLE + "_networks"
 _DEFAULT_SCORE_INDEX = TABLE + "_gn_def45"
+_TAXONOMY_SCORE_INDEX = TABLE + "_gn_tax_def45"
 _BATCH_ROWS = 200_000
 _SCOPE_FIELDS = ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name")
 _FIELDS = {"contract", "scope", "table_name", "row_count", "sources", "indexes", "sha256"}
@@ -103,12 +112,27 @@ def _json(value):
     return json.loads(value) if isinstance(value, str) else value
 
 
+def _is_valid_npi_input(value) -> bool:
+    return (
+        type(value) is dict
+        and set(value) == {"origin_lineage_id", "origin_generation", "published_at"}
+        and type(value["origin_lineage_id"]) is str
+        and type(value["origin_generation"]) is int
+        and type(value["published_at"]) is str
+    )
+
+
 def _descriptor(receipt):
+    """Validate and normalize one network_geo_search readiness receipt."""
+    optional_keys = {"scores_populated", "zip5_valid_populated", "provider_facts_populated", "npi_input"}
     _require(
         type(receipt) is dict
-        and _FIELDS <= set(receipt) <= (_FIELDS | {"table_oid", "scores_populated"})
+        and _FIELDS <= set(receipt) <= (_FIELDS | {"table_oid"} | optional_keys)
         and type(receipt.get("scores_populated", True)) is bool
-        and receipt["contract"] in (CONTRACT, LEGACY_CONTRACT)
+        and type(receipt.get("zip5_valid_populated", False)) is bool
+        and type(receipt.get("provider_facts_populated", False)) is bool
+        and ("npi_input" not in receipt or _is_valid_npi_input(receipt["npi_input"]))
+        and receipt["contract"] in (CONTRACT, V2_CONTRACT, LEGACY_CONTRACT)
     )
     # The digest covers the raw stored receipt, so historical and named receipts both verify unchanged.
     _require(receipt["sha256"] == _digest({key: entry for key, entry in receipt.items() if key != "sha256"}))
@@ -134,9 +158,10 @@ def _descriptor(receipt):
     indexes = [{field: index[field] for field in ("name", "definition")} for index in receipt["indexes"]]
     _require({index["name"] for index in indexes} == {TABLE + "_pkey", TABLE + "_gn"})
     _require(all(type(index["definition"]) is str and 0 < len(index["definition"]) < 8192 for index in indexes))
+    extra_by_key = {key: receipt[key] for key in optional_keys if key in receipt}
     return {
         **{key: receipt[key] for key in _FIELDS},
-        **({"scores_populated": receipt["scores_populated"]} if "scores_populated" in receipt else {}),
+        **extra_by_key,
         "sources": json.loads(json.dumps(asdict(layout))),
         "indexes": indexes,
     }
@@ -185,10 +210,10 @@ def _normalized_index_definition(definition):
 def _require_index_profile(descriptor):
     table = descriptor["scope"]["schema_name"] + "." + TABLE
     predicate = "type=ANY ARRAY['primary','secondary','practice','site'] AND COALESCE(address_precision,'')<>'city_zip' AND lat IS NOT NULL AND long IS NOT NULL"
-    is_v2 = descriptor.get("contract") == CONTRACT
+    is_scored = descriptor.get("contract") in (CONTRACT, V2_CONTRACT)
     gn_def = (
         f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) INCLUDE(max_network_score) WHERE {predicate}"
-        if is_v2
+        if is_scored
         else f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids gist__intbig_ops) WHERE {predicate}"
     )
     expected_by_name = {
@@ -366,7 +391,7 @@ def _batch_ctes(layout, *, has_after=False):
 
 
 def _projection_statements(target_table, layout):
-    columns = ",".join(compact_identifier(name) for name in _COLUMNS)
+    columns = ",".join(compact_identifier(name) for name in _STAGED_COLUMNS)
     tail = f""", inserted AS (INSERT INTO {target_table} ({columns}) SELECT {columns} FROM expected
       RETURNING 1)
     SELECT (SELECT last_key FROM bounds) AS last_key, accepted.row_count,
@@ -404,7 +429,7 @@ def _single_artifact_page_sql(
 ):
     """Project one ordered batch of pre-aggregated location network arrays against pinned addresses."""
     columns = ",".join("a." + compact_identifier(name) for name in _LOCATION_COLUMNS)
-    target_columns = ",".join(compact_identifier(name) for name in _COLUMNS)
+    target_columns = ",".join(compact_identifier(name) for name in _STAGED_COLUMNS)
     key_predicate = "location_key>$1::text" if has_after else "$1::text IS NULL"
     office_arms = _office_page_arms(layout)
     return f"""WITH networks AS MATERIALIZED (
@@ -504,18 +529,30 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     await network_publication_step("Preparing geographic search")
     table = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE)
     staged = compact_identifier(copy_target.schema_name) + "." + compact_identifier(TABLE + "_staged")
-    shape_query = (
+    staged_shape_query = (
         f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids,"
         "0::smallint AS max_network_score,ARRAY[]::smallint[] AS network_scores "
         f"FROM ONLY {_qualified(layout.base)} a"
     )
-    shape = f"AS {with_optional_address_county(shape_query)} WITH NO DATA"
+    table_shape_query = (
+        f"SELECT {_ADDRESS_COLUMNS},{_GEO} AS geo,ARRAY[]::integer[] AS canonical_network_ids,"
+        "0::smallint AS max_network_score,ARRAY[]::smallint[] AS network_scores,"
+        "NULL::integer AS entity_type_code,NULL::integer[] AS primary_taxonomy_array,"
+        "false AS npi_exists,true AS zip5_valid "
+        f"FROM ONLY {_qualified(layout.base)} a"
+    )
+    staged_shape = f"AS {with_optional_address_county(staged_shape_query)} WITH NO DATA"
+    table_shape = f"AS {with_optional_address_county(table_shape_query)} WITH NO DATA"
     # Partial output of a build that failed after a phase commit is rebuilt from scratch.
     await connection.execute(f"DROP TABLE IF EXISTS {staged},{table}")
-    await connection.execute(f"CREATE UNLOGGED TABLE {staged} {shape}")
-    await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {shape}")
+    await connection.execute(f"CREATE UNLOGGED TABLE {staged} {staged_shape}")
+    await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
     await connection.execute(
-        f"ALTER TABLE {table} ALTER COLUMN canonical_network_ids SET NOT NULL, ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
+        f"ALTER TABLE {table} "
+        "ALTER COLUMN canonical_network_ids SET NOT NULL, "
+        "ALTER COLUMN npi_exists SET NOT NULL, "
+        "ALTER COLUMN zip5_valid SET NOT NULL, "
+        "ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
     )
     async with build_settings_scope(connection):
         if len(layout.artifacts) == 1:
@@ -527,8 +564,8 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
     from process import network_phase_transactions as phases
 
     current_base = await phases.phase_address_heap(connection, layout.base)
-    # Store neighbouring offices on the same heap pages and compute LOO scores inline to avoid heap bloat.
-    copied_status = await copy_geo_search_with_loo_scores(
+    # Store neighbouring offices on the same heap pages and compute LOO scores and provider facts inline.
+    copied_status, enrichment = await copy_geo_search_with_loo_scores(
         connection, table, staged, replace_compact_layout_base(layout, current_base), control_schema=control_schema
     )
     _require(int(copied_status.removeprefix("INSERT 0 ")) == inserted)
@@ -537,7 +574,7 @@ async def _build_projection(connection, copy_target, layout, *, index_pool=None,
         await _build_geo_search_index(connection, table)
     else:
         await _build_geo_search_index(connection, table, index_pool=index_pool)
-    return inserted
+    return inserted, enrichment
 
 
 async def _run_index_statement(pool, statement):
@@ -551,19 +588,22 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
     from process.network_phase_transactions import is_phase_pinned
     from process.registry_network_import_progress import network_publication_step
 
-    await network_publication_step("Building geographic search index", unit="index", total=5)
+    await network_publication_step("Building geographic search index", unit="index", total=6)
     index_statements = (
         f"CREATE UNIQUE INDEX {TABLE}_pkey ON {qualified_table} (location_key)",
         f"CREATE INDEX {TABLE}_gn ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) "
         f"INCLUDE (max_network_score) WHERE {_PREDICATE}",
         f"CREATE INDEX {_DEFAULT_SCORE_INDEX} ON {qualified_table} USING gist (geo,canonical_network_ids public.gist__intbig_ops) "
         f"WHERE {_PREDICATE} AND max_network_score >= {DEFAULT_MIN_ADDRESS_SCORE}",
+        f"CREATE INDEX {_TAXONOMY_SCORE_INDEX} ON {qualified_table} "
+        "USING gist (geo,canonical_network_ids public.gist__intbig_ops,taxonomy_array public.gist__intbig_ops) "
+        f"WHERE {_PREDICATE} AND max_network_score >= {DEFAULT_MIN_ADDRESS_SCORE}",
         f"CREATE INDEX {_CITY_INDEX} ON {qualified_table} (state_name,city_name,(coalesce(npi,inferred_npi))) "
         "INCLUDE (max_network_score) WHERE type IN ('primary','secondary','practice','site')",
         f"CREATE INDEX {_NETWORK_INDEX} ON {qualified_table} USING gin (canonical_network_ids public.gin__int_ops)",
     )
     if index_pool is not None and is_phase_pinned(connection):
-        # Commit the sorted heap before parallel worker connections build all 4 indexes concurrently.
+        # Commit the sorted heap before parallel worker connections build all 6 indexes concurrently.
         await commit_phase(connection)
         await asyncio.gather(*(_run_index_statement(index_pool, stmt) for stmt in index_statements))
         await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {TABLE}_pkey")
@@ -574,7 +614,7 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
                 await connection.execute(statement)
             await connection.execute(f"ALTER TABLE {qualified_table} ADD PRIMARY KEY USING INDEX {TABLE}_pkey")
             await connection.execute(f"ANALYZE {qualified_table}")
-    await network_publication_step("Building geographic search index", unit="index", done=5, total=5)
+    await network_publication_step("Building geographic search index", unit="index", done=6, total=6)
 
 
 async def _has_v5_populated_scores(connection, qualified_table: str, layout: CompactNetworkLayout, count: int) -> bool:
@@ -609,7 +649,7 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
         == {artifact.candidate_id for artifact in layout.artifacts}
     )
     async with phase_savepoint(connection):
-        count = await _build_projection(
+        count, enrichment = await _build_projection(
             connection, copy_target, layout, index_pool=index_pool, control_schema=control_schema
         )
         qualified_table = compact_identifier(copy_target.schema_name) + "." + TABLE
@@ -626,15 +666,21 @@ async def prepare_network_geo_search(connection, copy_target, layout, *, index_p
             "table_name": TABLE,
             "row_count": count,
             "sources": json.loads(json.dumps(asdict(layout))),
-            # Keep the spatial receipt readable by readers that predate city and network pages.
+            # Keep the spatial receipt readable by readers that predate city, network and taxonomy indexes.
             "indexes": [
                 {field: index_record[field] for field in ("name", *_INDEX_FIELDS)}
                 for index_record in indexes
-                if index_record["name"] not in (_CITY_INDEX, _NETWORK_INDEX, _DEFAULT_SCORE_INDEX)
+                if index_record["name"]
+                not in (_CITY_INDEX, _NETWORK_INDEX, _DEFAULT_SCORE_INDEX, _TAXONOMY_SCORE_INDEX)
             ],
         }
         if not has_populated_scores:
             descriptor_by_field["scores_populated"] = False
+        if enrichment["zip5_valid_populated"]:
+            descriptor_by_field["zip5_valid_populated"] = True
+        if enrichment["provider_facts_populated"] and enrichment["npi_input"] is not None:
+            descriptor_by_field["provider_facts_populated"] = True
+            descriptor_by_field["npi_input"] = enrichment["npi_input"]
         descriptor_by_field["sha256"] = _digest(descriptor_by_field)
         require_geo_search_index_records(indexes, descriptor_by_field)
         return descriptor_by_field

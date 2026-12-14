@@ -4048,6 +4048,14 @@ paths:
           description: |
             Return the paginated response envelope with an exact
             provider-address total, next cursor, and has-more flag.
+        - name: paginate
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: |
+            Return the cursor-paginated page object even when `include_total=false`,
+            leaving `total_count` as `null` while preserving `has_more` and `next_cursor`.
         - name: count_only
           in: query
           schema:
@@ -4097,8 +4105,9 @@ paths:
       responses:
         '200':
           description: |
-            Legacy array by default. When `include_total=true` or `cursor` is
-            supplied, returns an exact cursor-paginated provider-address page.
+            Legacy array by default. When `include_total=true`, `paginate=true`,
+            or `cursor` is supplied, returns an exact cursor-paginated
+            provider-address page (`total_count` is `null` when `include_total=false`).
             When `count_only=true`, returns only the exact count.
           content:
             application/json:
@@ -11103,6 +11112,7 @@ components:
         long: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         medication_code_system: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         medication_codes: {$ref: '#/components/schemas/RegistryManagedNativeString'}
+        paginate: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         plan_release_id: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         primary_only: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         procedure_code_system: {$ref: '#/components/schemas/RegistryManagedNativeString'}
@@ -18603,7 +18613,8 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Exact number of matching provider-address identities before pagination.
+          nullable: true
+          description: Exact number of matching provider-address identities before pagination, or null when `include_total=false`.
         next_cursor:
           type: string
           nullable: true
